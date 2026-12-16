@@ -40,6 +40,10 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         "/api/repos/{owner}/{name}/tables/query",
         axum::routing::post(super::query::execute),
     );
+    let routes = routes.route(
+        "/api/repos/{owner}/{name}/tables/compute",
+        get(super::query::access::manage).put(super::query::access::manage),
+    );
     routes.layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -214,6 +218,7 @@ struct Selection {
 #[derive(Default, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergBrowserView {
+    can_compute: bool,
     connection: Option<IcebergConnection>,
     commit: Option<String>,
     namespaces: Vec<String>,
@@ -431,6 +436,9 @@ async fn browse_view(
     let current = app::membership(&server, &principal, &repository).await?;
     if !current.s3_access || !current.principal.can_read(repository.id) {
         return Err(app::Error::NotFound.into());
+    }
+    if view.table.is_some() {
+        view.can_compute = super::query::access::allowed(&server, &repository, &current).await?;
     }
     Ok(view)
 }

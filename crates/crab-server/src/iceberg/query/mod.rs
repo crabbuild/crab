@@ -1,4 +1,5 @@
-//! Synchronous, admin-only qualification of retained table scans and native SQL.
+//! Synchronous, authorized execution of retained table scans and native SQL.
+pub(super) mod access;
 pub(super) mod batch;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -34,7 +35,8 @@ use crate::{
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
+#[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergQuery"))]
+pub(crate) struct Request {
     request_id: Uuid,
     rev: String,
     inputs: Vec<Source>,
@@ -43,12 +45,26 @@ pub(super) struct Request {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
+#[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergSource"))]
+pub(crate) struct Source {
     alias: String,
     namespace: Vec<String>,
     table: String,
     snapshot: Option<String>,
 }
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct IcebergQueryInput<'a> {
+    alias: &'a str,
+    uuid: Uuid,
+    schema: i32,
+    snapshot: Option<String>,
+    scan: super::dependencies::scan::Metrics,
+}
+
+#[cfg(test)]
+pub(crate) use super::dependencies::scan::Metrics;
 
 impl Request {
     fn tables(&self) -> Result<Vec<(TableName, Option<i64>)>, CatalogError> {
@@ -81,12 +97,7 @@ pub(super) async fn execute(
     Json(request): Json<Request>,
 ) -> Result<Response, CatalogError> {
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
-    let principal = super::admit(&server, &principal, &repository).await?;
-    if server.s3.is_none() || principal.is_local() || !principal.can_admin(repository.id) {
-        return Err(CatalogError::Forbidden(
-            "Table queries require administrator access and S3".into(),
-        ));
-    }
+    let principal = access::require(&server, &repository, &principal).await?;
     let actor = app::actor(&principal).map_err(super::app_failure)?;
     let (reference, _) = crab_s3_gateway::namespace::resolve_reference(&request.rev)
         .map_err(|_| CatalogError::BadRequest("Choose a Git branch, tag, or commit".into()))?;
@@ -239,18 +250,7 @@ pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
     if current.ownership_epoch != repo.ownership_epoch || current.identity != repo.identity {
         return Err(super::missing_repository());
     }
-    let principal = super::admit(&catalog.server, &catalog.principal, &current).await?;
-    // Persisted table actors have a write ceiling even when the current
-    // durable account role is Admin. Only the public caller needs full
-    // credential authority to submit and receive results.
-    let allowed = if principal.is_persisted_actor() {
-        principal.write_role(repo.id) == Some(crate::RepositoryAccess::Admin)
-    } else {
-        principal.can_admin(repo.id)
-    };
-    if principal.identity().is_none() || !allowed {
-        return Err(CatalogError::Forbidden("Table query access changed".into()));
-    }
+    access::require(&catalog.server, &current, &catalog.principal).await?;
     Ok(())
 }
 
@@ -301,14 +301,18 @@ async fn run(
         .inputs
         .iter()
         .zip(rows)
-        .map(|(source, ((table, schema, snapshot), metrics))| {
-            serde_json::json!({
-                "alias": source.alias, "uuid": table, "schema": schema,
-                "scan": metrics, "snapshot": snapshot.map(|s| s.to_string())
-            })
-        })
-        .collect();
-    Ok((commit, serde_json::Value::Array(inputs).to_string(), bytes))
+        .map(
+            |(source, ((table, schema, snapshot), metrics))| IcebergQueryInput {
+                alias: &source.alias,
+                uuid: table,
+                schema,
+                snapshot: snapshot.map(|s| s.to_string()),
+                scan: metrics,
+            },
+        )
+        .collect::<Vec<_>>();
+    let inputs = serde_json::to_string(&inputs).map_err(|_| busy())?;
+    Ok((commit, inputs, bytes))
 }
 
 pub(super) async fn persisted(
@@ -322,13 +326,10 @@ pub(super) async fn persisted(
     {
         return Err(busy());
     }
-    // A task carries no session, object path or storage credential. Restore
-    // only the scheduling account and require its current administrator grant.
-    let actor = Principal::table_maintenance(repo.id, job.actor.clone());
-    let principal = super::admit(server, &actor, repo).await?;
-    if principal.write_role(repo.id) != Some(crate::RepositoryAccess::Admin) {
-        return Err(super::missing_repository());
-    }
+    // Peer and recovery work must recheck the durable grant without borrowing
+    // the scheduling browser session or the maintenance worker's write ceiling.
+    let actor = Principal::table_query(repo.id, job.actor.clone());
+    let principal = access::require(server, repo, &actor).await?;
     let request = serde_json::from_str(&job.request).map_err(|_| busy())?;
     Ok((
         Catalog {

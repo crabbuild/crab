@@ -80,6 +80,8 @@ pub(in crate::cells) fn initialize(
             | (dataset_exports::Change::ID, true)
             | (dataset_exports::Inspect::ID, false)
             | (dataset_sql::Change::ID, true)
+            | (iceberg_compute::Set::ID, true)
+            | (iceberg_compute::Get::ID, false)
             | (iceberg_query::Change::ID, true)
             | (dataset_sql::Inspect::ID, false)
             | (iceberg_query::Inspect::ID, false)

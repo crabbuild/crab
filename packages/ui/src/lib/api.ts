@@ -777,6 +777,12 @@ export function parentHex(path: string) {
     if (path.slice(offset, offset + 2) === "2f") return path.slice(0, offset);
   return "";
 }
+export function encodePath(path: string) {
+  return Array.from(new TextEncoder().encode(path), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 export function displayHex(path: string) {
   const bytes = path.match(/../g)?.map((value) => parseInt(value, 16)) ?? [];
   const components: number[][] = [[]];

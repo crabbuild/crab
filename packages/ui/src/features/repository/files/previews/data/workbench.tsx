@@ -7,6 +7,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import {
+  type ReactNode,
   lazy,
   Suspense,
   useEffect,
@@ -166,7 +167,7 @@ function ResultChart({ data }: { data: TableData }) {
   );
 }
 
-function Schema({
+export function Schema({
   relations,
   onInsert,
   onSelect,
@@ -674,111 +675,48 @@ export function DataWorkbench({
           onInsert={insertColumn}
           onSelect={setRelationName}
         />
-        <div className="data-results">
-          <div className="data-results-toolbar">
-            {result?.mode === "explain" ? (
-              <strong>Query plan</strong>
-            ) : (
-              <ToggleGroup
-                role="group"
-                type="single"
-                variant="outline"
-                spacing={0}
-                aria-label="Result view"
-                value={view}
-                onValueChange={(value) => {
-                  if (value === "chart" || value === "table") setView(value);
-                }}
-              >
-                <ToggleGroupItem
-                  value="table"
-                  role="button"
-                  aria-pressed={view === "table"}
-                  aria-checked={undefined}
-                >
-                  <TableIcon /> Table
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="chart"
-                  role="button"
-                  aria-pressed={view === "chart"}
-                  aria-checked={undefined}
-                >
-                  <GraphIcon /> Chart
-                </ToggleGroupItem>
-              </ToggleGroup>
-            )}
-            <div className="data-results-actions">
-              <span className="data-query-stats" aria-live="polite">
-                {phase === "starting" ? (
-                  <>
-                    <Spinner /> Loading engine
-                    {engineProgress !== undefined && ` · ${engineProgress}%`}
-                  </>
-                ) : phase === "running" ? (
-                  <>
-                    <Spinner />
-                    {operation === "explain"
-                      ? "Building query plan…"
-                      : "Running locally…"}
-                  </>
-                ) : phase === "cancelling" ? (
-                  "Stopping query…"
-                ) : result ? (
-                  <>
-                    {result.mode === "query" && (
-                      <>{result.data.rows.length.toLocaleString()} rows · </>
+        <QueryResults
+          data={result?.data}
+          explain={result?.mode === "explain" ? engine : undefined}
+          shortName={shortName}
+          view={view}
+          setView={setView}
+          stats={
+            <span className="data-query-stats" aria-live="polite">
+              {phase === "starting" ? (
+                <>
+                  <Spinner /> Loading engine
+                  {engineProgress !== undefined && ` · ${engineProgress}%`}
+                </>
+              ) : phase === "running" ? (
+                <>
+                  <Spinner />
+                  {operation === "explain"
+                    ? "Building query plan…"
+                    : "Running locally…"}
+                </>
+              ) : phase === "cancelling" ? (
+                "Stopping query…"
+              ) : result ? (
+                <>
+                  {result.mode === "query" && (
+                    <>{result.data.rows.length.toLocaleString()} rows · </>
+                  )}
+                  {result.elapsedMs.toFixed(0)} ms
+                  {result.mode === "query" &&
+                    session?.sourceRows !== undefined && (
+                      <> · {session.sourceRows.toLocaleString()} source rows</>
                     )}
-                    {result.elapsedMs.toFixed(0)} ms
-                    {result.mode === "query" &&
-                      session?.sourceRows !== undefined && (
-                        <>
-                          {" "}
-                          · {session.sourceRows.toLocaleString()} source rows
-                        </>
-                      )}
-                    {result.truncated && (
-                      <> · {MAX_QUERY_ROWS.toLocaleString()} row cap</>
-                    )}
-                  </>
-                ) : (
-                  "Engine unavailable"
-                )}
-              </span>
-              {result && (
-                <div className="data-result-downloads">
-                  <Button
-                    variant="outline"
-                    aria-label="Download query result as CSV"
-                    onClick={() =>
-                      downloadResult(result.data, "csv", shortName)
-                    }
-                  >
-                    <DownloadIcon data-icon="inline-start" />
-                    CSV
-                  </Button>
-                  <Button
-                    variant="outline"
-                    aria-label="Download query result as JSON"
-                    onClick={() =>
-                      downloadResult(result.data, "json", shortName)
-                    }
-                  >
-                    JSON
-                  </Button>
-                </div>
+                  {result.truncated && (
+                    <> · {MAX_QUERY_ROWS.toLocaleString()} row cap</>
+                  )}
+                </>
+              ) : (
+                "Engine unavailable"
               )}
-            </div>
-          </div>
-          {result &&
-            (result.mode === "explain" ? (
-              <QueryPlan data={result.data} engine={engine} />
-            ) : view === "chart" ? (
-              <ResultChart data={result.data} />
-            ) : (
-              <DataTable data={result.data} name="Query results" />
-            ))}
-        </div>
+            </span>
+          }
+        />
       </div>
       <footer className="data-workbench-footnote">
         Results and run history stay in this browser. Queries return at most{" "}
@@ -790,5 +728,90 @@ export function DataWorkbench({
             : "CSV and JSON scan source bytes; project only needed columns and use Parquet for repeated large-data analysis."}
       </footer>
     </section>
+  );
+}
+
+export function QueryResults({
+  data,
+  explain,
+  shortName,
+  view,
+  setView,
+  stats,
+}: {
+  data?: TableData;
+  explain?: "SQLite" | "DuckDB";
+  shortName: string;
+  view: "chart" | "table";
+  setView: (view: "chart" | "table") => void;
+  stats: ReactNode;
+}) {
+  return (
+    <div className="data-results">
+      <div className="data-results-toolbar">
+        {explain ? (
+          <strong>Query plan</strong>
+        ) : (
+          <ToggleGroup
+            role="group"
+            type="single"
+            variant="outline"
+            spacing={0}
+            aria-label="Result view"
+            value={view}
+            onValueChange={(value) => {
+              if (value === "chart" || value === "table") setView(value);
+            }}
+          >
+            <ToggleGroupItem
+              value="table"
+              role="button"
+              aria-pressed={view === "table"}
+              aria-checked={undefined}
+            >
+              <TableIcon /> Table
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="chart"
+              role="button"
+              aria-pressed={view === "chart"}
+              aria-checked={undefined}
+            >
+              <GraphIcon /> Chart
+            </ToggleGroupItem>
+          </ToggleGroup>
+        )}
+        <div className="data-results-actions">
+          {stats}
+          {data && (
+            <div className="data-result-downloads">
+              <Button
+                variant="outline"
+                aria-label="Download query result as CSV"
+                onClick={() => downloadResult(data, "csv", shortName)}
+              >
+                <DownloadIcon data-icon="inline-start" />
+                CSV
+              </Button>
+              <Button
+                variant="outline"
+                aria-label="Download query result as JSON"
+                onClick={() => downloadResult(data, "json", shortName)}
+              >
+                JSON
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
+      {data &&
+        (explain ? (
+          <QueryPlan data={data} engine={explain} />
+        ) : view === "chart" ? (
+          <ResultChart data={data} />
+        ) : (
+          <DataTable data={data} name="Query results" />
+        ))}
+    </div>
   );
 }

@@ -774,3 +774,134 @@ async fn retry_pins_survive_a_burst_and_rejected_siblings() {
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
+    let (h, _s3, _key, alice, _) = setup().await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let root = "/api/repos/team/private/tables";
+    let access = format!("{root}/compute");
+    let detail = format!("{root}?rev=dev&namespace=analytics&table=first");
+    let query = format!("{root}/query");
+    let view = h.json(&detail, &bob).await;
+    assert_eq!(view["can_compute"], false);
+    let request = json!({"request_id":Uuid::now_v7(),"rev":view["commit"],"inputs":[{"alias":"data","namespace":["analytics"],"table":"first"}],"sql":"SELECT * FROM data"});
+    assert_eq!(
+        h.write(Method::POST, &query, &bob, request.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let policy = h.json(&access, &alice).await;
+    let unknown = json!({"revision":policy["revision"],"subject":"not-a-member","grant":true});
+    assert_eq!(
+        h.write(Method::PUT, &access, &alice, unknown)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let grant = json!({"revision":policy["revision"],"subject":"bob-id","grant":true});
+    assert_eq!(
+        h.write(Method::PUT, &access, &bob, grant.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let granted: Value = h
+        .write(Method::PUT, &access, &alice, grant.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.write(Method::PUT, &access, &alice, grant).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.json(&detail, &bob).await["can_compute"], true);
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let peer = crate::auth::Principal::table_query(
+        repo.id,
+        crate::auth::Identity {
+            issuer: h.provider.issuer.clone(),
+            subject: "bob-id".into(),
+            name: "Bob".into(),
+        },
+    );
+    let check = async || crate::iceberg::query::access::require(&h.server, &repo, &peer).await;
+    assert!(!check().await.unwrap().can_write(repo.id));
+    let remove = json!({"revision":granted["revision"],"subject":"bob-id","grant":false});
+    h.write(Method::PUT, &access, &alice, remove)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert!(check().await.is_err());
+    assert_eq!(
+        h.write(Method::POST, &query, &bob, request).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires agent-browser, the built UI and native SQL worker"]
+async fn browser_queries_pinned_rows_with_a_compute_grant() {
+    use crate::tests::http::browser::Browser;
+    let (h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[41, 42, 43]]).await;
+    let access = "/api/repos/team/private/tables/compute";
+    let policy = h.json(access, &alice).await;
+    h.write(
+        Method::PUT,
+        access,
+        &alice,
+        json!({"revision":policy["revision"],"subject":"bob-id","grant":true}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    *h.provider.mode.lock().await = "member".into();
+    let browser = Browser::new("iceberg-sql");
+    let url = format!(
+        "{}/team/private/tables/dev?namespace=analytics&table=first",
+        h.origin
+    );
+    browser.run(&["open", &url]).await;
+    browser.sign_in().await;
+    browser.run(&["wait", "--text", "Run on server"]).await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Run on server",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", "--text", "Query profile"]).await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"Array.from(document.querySelectorAll('.data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#,
+        ])
+        .await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"document.querySelector('[aria-label="SQL workbench"] a[title^="Open or copy"]').href.match(/tables\/[a-f0-9]{40}\?/) && !performance.getEntriesByType('resource').some(r => r.name.includes('/tables/rows'))"#,
+        ])
+        .await;
+    drop(browser);
+    h.close().await;
+}
