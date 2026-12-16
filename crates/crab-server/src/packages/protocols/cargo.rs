@@ -247,6 +247,7 @@ async fn handle_sparse_index(
             "features": features,
             "yanked": ver.record.yanked,
             "links": meta.get("links").cloned().unwrap_or(Value::Null),
+            "rust_version": meta.get("rust_version").cloned().unwrap_or(Value::Null),
             "v": 2,
         });
         let line = serde_json::to_string(&entry)
@@ -299,7 +300,7 @@ async fn handle_cargo_publish(
         .checked_add(meta_len)
         .filter(|&end| end + 4 <= raw.len())
         .ok_or_else(|| ProtocolError::bad_request("invalid Cargo metadata length prefix"))?;
-    let meta: Value = serde_json::from_slice(&raw[4..meta_end])
+    let mut meta: Value = serde_json::from_slice(&raw[4..meta_end])
         .map_err(|_| ProtocolError::bad_request("invalid Cargo publish JSON metadata"))?;
     let crate_len = u32::from_le_bytes([
         raw[meta_end],
@@ -342,6 +343,16 @@ async fn handle_cargo_publish(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let filename = format!("{display_name}-{version}.crate");
+    let deps = match meta.get("deps").and_then(Value::as_array) {
+        Some(deps) => deps
+            .iter()
+            .map(index_dependency)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    if let Some(fields) = meta.as_object_mut() {
+        fields.insert("deps".to_owned(), Value::Array(deps));
+    }
 
     stage_and_commit_asset(
         server,
@@ -383,6 +394,36 @@ async fn handle_cargo_publish(
         }
     }))
     .into_response())
+}
+
+/// Converts one `cargo publish` dependency into its sparse index form.
+///
+/// Publish names the real package plus the manifest rename; the index names the
+/// rename, moves the real name to `package`, and calls the requirement `req`.
+/// Cargo rejects publish-shaped entries, so no dependent crate could resolve.
+fn index_dependency(dep: &Value) -> Result<Value, ProtocolError> {
+    let text = |key: &str| dep.get(key).and_then(Value::as_str);
+    let (Some(package), Some(req)) = (text("name"), text("version_req")) else {
+        return Err(ProtocolError::bad_request(
+            "invalid Cargo dependency metadata",
+        ));
+    };
+    let (name, renamed) = match text("explicit_name_in_toml") {
+        Some(rename) => (rename, Some(package)),
+        None => (package, None),
+    };
+    let field = |key: &str, default: Value| dep.get(key).cloned().unwrap_or(default);
+    Ok(json!({
+        "name": name,
+        "req": req,
+        "features": field("features", json!([])),
+        "optional": field("optional", Value::Bool(false)),
+        "default_features": field("default_features", Value::Bool(true)),
+        "target": field("target", Value::Null),
+        "kind": field("kind", json!("normal")),
+        "registry": field("registry", Value::Null),
+        "package": renamed,
+    }))
 }
 
 fn extract_sparse_crate_name(index_tail: &str) -> Result<&str, ProtocolError> {

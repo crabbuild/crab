@@ -1548,7 +1548,9 @@ async fn upload_package_asset_handler(
     let bytes = axum::body::to_bytes(body, MAX_UI_ASSET_UPLOAD_BYTES)
         .await
         .map_err(|_| PackageError::Invalid("uploaded asset exceeds 64 MiB browser upload limit"))?;
-    let digests = protocols::compute_asset_digests(&bytes);
+    let digests = protocols::asset_digests(bytes.clone())
+        .await
+        .ok_or(PackageError::Unavailable)?;
     let storage = package_storage(&server)?;
     let staged = storage
         .stage_body_to_blob(
@@ -1595,19 +1597,27 @@ async fn upload_package_asset_handler(
         )
         .await?
         .output;
+    if !matches!(
+        outcome,
+        PublishPackageOutcome::Published {
+            discard_staged_blob: false,
+            ..
+        }
+    ) {
+        storage
+            .delete_blob_best_effort(
+                record.id,
+                record.storage_generation,
+                staged.locator_id,
+                staged.storage_kind,
+            )
+            .await;
+    }
     match outcome {
         PublishPackageOutcome::Published { .. } => Ok((StatusCode::CREATED, Json(outcome))),
         PublishPackageOutcome::VersionExists
         | PublishPackageOutcome::AssetConflict
         | PublishPackageOutcome::VersionDeleted => {
-            storage
-                .delete_blob_best_effort(
-                    record.id,
-                    record.storage_generation,
-                    staged.locator_id,
-                    staged.storage_kind,
-                )
-                .await;
             Err(PackageError::Conflict("package asset conflicts with existing version").into())
         }
     }

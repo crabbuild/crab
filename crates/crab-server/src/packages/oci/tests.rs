@@ -3756,3 +3756,138 @@ async fn live_docker_runnable_image_update_roundtrip() {
     serve_task.await.unwrap();
     close(&server).await;
 }
+
+fn granted_actions(jwt: &str) -> Value {
+    let payload = jwt.split('.').nth(1).unwrap();
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap(),
+    )
+    .unwrap();
+    claims["access"][0]["actions"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_wildcard_scope_grants_only_held_actions() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let registry =
+        create_test_registry(&app, "acme", "containers", RegistryVisibility::Private).await;
+    let write_tok = create_test_token(&app, registry.id, "push", TokenScope::Write).await;
+    let read_tok = create_test_token(&app, registry.id, "pull", TokenScope::Read).await;
+    // containers/image (skopeo, podman) requests "*" to delete images.
+    let scope = ["repository:acme/containers/app:*"];
+
+    let write = exchange_bearer(&app, &write_tok.secret, &scope).await;
+    let read = exchange_bearer(&app, &read_tok.secret, &scope).await;
+    assert_eq!(
+        (granted_actions(&write), granted_actions(&read)),
+        (json!(["pull", "push", "delete"]), json!(["pull"]))
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_endpoint_rejects_more_scopes_than_clients_send() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let registry =
+        create_test_registry(&app, "acme", "containers", RegistryVisibility::Private).await;
+    let token = create_test_token(&app, registry.id, "pull", TokenScope::Read).await;
+    let scopes: String = (0..33)
+        .map(|n| format!("&scope=repository:acme/containers/app{n}:pull"))
+        .collect();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v2/token?service=localhost%3A8788{scopes}"))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, basic_auth(&token.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    close(&server).await;
+}
+
+#[tokio::test]
+async fn revoked_personal_token_stops_its_bearer_token() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+    let h = Harness::with_ci_key("packages").await;
+    let cookie = h.login().await;
+    h.choose_username(&cookie, "alice").await;
+    let (organization, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", organization.simple());
+    let cookie = h.login().await;
+    let registry = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &cookie,
+            json!({"slug": "containers", "ecosystem": "oci", "display_name": "Containers",
+                "description": "", "visibility": RegistryVisibility::Private}),
+        )
+        .await;
+    assert_eq!(registry.status(), StatusCode::CREATED);
+    let session = h.json("/api/session", &cookie).await;
+    let issued: Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/personal-access-tokens",
+            &cookie,
+            json!({"name": "docker", "scopes": ["repo"], "expires_in_days": 7,
+                "request_id": Uuid::now_v7(), "expected_sign_in_id": session["sign_in_id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let repo = format!("{owner}/containers/app");
+    let reply: Value = h
+        .http
+        .get(format!(
+            "{}/v2/token?scope=repository:{repo}:pull",
+            h.origin
+        ))
+        .basic_auth("alice", issued["credential"]["token"].as_str())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let probe = || {
+        h.http
+            .get(format!(
+                "{}/v2/{repo}/blobs/sha256:{}",
+                h.origin,
+                "0".repeat(64)
+            ))
+            .bearer_auth(reply["token"].as_str().unwrap())
+            .send()
+    };
+    let before = probe().await.unwrap().status();
+    let pat = issued["credential"]["id"].as_str().unwrap();
+    let revoked = h
+        .write(
+            reqwest::Method::DELETE,
+            &format!("/api/personal-access-tokens/{pat}"),
+            &cookie,
+            json!({}),
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+
+    // The bearer token is still unexpired, but its credential is gone.
+    let after = probe().await.unwrap().status();
+    assert_eq!(
+        (before, after),
+        (StatusCode::NOT_FOUND, StatusCode::UNAUTHORIZED)
+    );
+    h.close().await;
+}

@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::{
     CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, stage_and_commit_asset,
@@ -15,10 +16,11 @@ use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListActivePackageVersions, ResolvePackageAsset, ResolvePackageAssetInput,
+            ListActivePackageVersions, PackageAssetRecord, ResolvePackageAsset,
+            ResolvePackageAssetInput,
         },
     },
-    packages::{ECOSYSTEM_MAVEN, cells},
+    packages::{ECOSYSTEM_MAVEN, cells, storage::hex_lower},
     server::Server,
 };
 
@@ -223,7 +225,16 @@ async fn build_maven_metadata_xml(
     trimmed: &str,
 ) -> Result<String, ProtocolError> {
     let prefix = trimmed.trim_end_matches("/maven-metadata.xml");
-    let segments: Vec<&str> = prefix.split('/').collect();
+    let mut segments: Vec<&str> = prefix.split('/').collect();
+    // Resolvers read `{group}/{artifact}/{version}-SNAPSHOT/maven-metadata.xml`
+    // to find the timestamped file names of the newest snapshot build.
+    let snapshot = segments
+        .last()
+        .filter(|last| segments.len() >= 3 && last.ends_with("-SNAPSHOT"))
+        .copied();
+    if snapshot.is_some() {
+        segments.pop();
+    }
     if segments.len() < 2 {
         return Err(ProtocolError::bad_request("invalid Maven metadata path"));
     }
@@ -252,11 +263,34 @@ async fn build_maven_metadata_xml(
         return Err(ProtocolError::not_found("Maven metadata not found"));
     };
 
-    let latest = detail
+    if let Some(version) = snapshot {
+        let (timestamp, build) = detail
+            .versions
+            .iter()
+            .find(|v| v.record.version == version)
+            .and_then(|v| latest_snapshot_build(artifact, version, &v.assets))
+            .ok_or_else(|| ProtocolError::not_found("Maven snapshot metadata not found"))?;
+        let (group, artifact) = (escape_xml(&group), escape_xml(artifact));
+        return Ok(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n  <groupId>{group}</groupId>\n  <artifactId>{artifact}</artifactId>\n  <version>{}</version>\n  <versioning>\n    <snapshot>\n      <timestamp>{timestamp}</timestamp>\n      <buildNumber>{build}</buildNumber>\n    </snapshot>\n    <lastUpdated>{}</lastUpdated>\n  </versioning>\n</metadata>\n",
+            escape_xml(version),
+            timestamp.replace('.', ""),
+        ));
+    }
+
+    // Versions arrive newest first; `release` must never name a snapshot.
+    let latest = detail.versions.first().map(|v| v.record.version.as_str());
+    let release = detail
         .versions
-        .first()
+        .iter()
         .map(|v| v.record.version.as_str())
-        .unwrap_or("");
+        .find(|v| !v.ends_with("-SNAPSHOT"));
+    let tag = |name: &str, value: Option<&str>| {
+        value.map_or_else(String::new, |v| {
+            format!("    <{name}>{}</{name}>\n", escape_xml(v))
+        })
+    };
+    let (group, artifact) = (escape_xml(&group), escape_xml(artifact));
     let versions_xml: String = detail
         .versions
         .iter()
@@ -269,12 +303,42 @@ async fn build_maven_metadata_xml(
         })
         .collect();
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <versioning>\n    <latest>{}</latest>\n    <release>{}</release>\n    <versions>\n{versions_xml}    </versions>\n  </versioning>\n</metadata>\n",
-        escape_xml(&group),
-        escape_xml(artifact),
-        escape_xml(latest),
-        escape_xml(latest),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>{group}</groupId>\n  <artifactId>{artifact}</artifactId>\n  <versioning>\n{}{}    <versions>\n{versions_xml}    </versions>\n  </versioning>\n</metadata>\n",
+        tag("latest", latest),
+        tag("release", release),
     ))
+}
+
+/// Newest `(timestamp, buildNumber)` among a snapshot's deployed files, which
+/// are named `{artifact}-{base}-{yyyyMMdd.HHmmss}-{build}[-{classifier}].{ext}`.
+fn latest_snapshot_build(
+    artifact: &str,
+    version: &str,
+    assets: &[PackageAssetRecord],
+) -> Option<(String, u64)> {
+    let prefix = format!("{artifact}-{}-", version.strip_suffix("-SNAPSHOT")?);
+    assets
+        .iter()
+        .filter_map(|asset| {
+            let rest = asset.filename.strip_prefix(&prefix)?;
+            let (timestamp, rest) = rest.split_at_checked(15)?;
+            let well_formed = timestamp.bytes().enumerate().all(|(i, b)| {
+                if i == 8 {
+                    b == b'.'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+            if !well_formed {
+                return None;
+            }
+            let build = rest.strip_prefix('-')?;
+            let end = build
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(build.len());
+            Some((timestamp.to_owned(), build[..end].parse().ok()?))
+        })
+        .max()
 }
 
 async fn serve_checksum_or_metadata_checksum(
@@ -292,6 +356,7 @@ async fn serve_checksum_or_metadata_checksum(
         let val = select_checksum(
             &digests.sha256,
             Some(&digests.sha1),
+            Some(&digests.sha512_sri),
             Some(&digests.md5),
             ext,
         );
@@ -334,15 +399,27 @@ async fn serve_checksum_or_metadata_checksum(
     let val = select_checksum(
         &resolved.asset.digest,
         resolved.asset.sha1.as_deref(),
+        resolved.asset.sha512_sri.as_deref(),
         resolved.asset.md5.as_deref(),
         ext,
     );
     text_response("text/plain; charset=utf-8", val.into_bytes(), head_only)
 }
 
-fn select_checksum(sha256: &str, sha1: Option<&str>, md5: Option<&str>, ext: &str) -> String {
+fn select_checksum(
+    sha256: &str,
+    sha1: Option<&str>,
+    sha512_sri: Option<&str>,
+    md5: Option<&str>,
+    ext: &str,
+) -> String {
     match ext {
         ".sha256" => sha256.strip_prefix("sha256:").unwrap_or(sha256).to_owned(),
+        ".sha512" => sha512_sri
+            .and_then(|sri| sri.strip_prefix("sha512-"))
+            .and_then(|encoded| STANDARD.decode(encoded).ok())
+            .map(|raw| hex_lower(&raw))
+            .unwrap_or_default(),
         ".sha1" => sha1.unwrap_or_default().to_owned(),
         ".md5" => md5.unwrap_or_default().to_owned(),
         _ => String::new(),
@@ -350,7 +427,7 @@ fn select_checksum(sha256: &str, sha1: Option<&str>, md5: Option<&str>, ext: &st
 }
 
 fn split_checksum_suffix(path: &str) -> Option<(&str, &str)> {
-    for ext in [".sha256", ".sha1", ".md5"] {
+    for ext in [".sha256", ".sha512", ".sha1", ".md5"] {
         if let Some(base) = path.strip_suffix(ext) {
             return Some((base, ext));
         }
