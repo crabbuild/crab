@@ -8,9 +8,12 @@ use super::{
     CLASS, PolicyUpdateOutcome, advance, artifacts::tombstone_version, load_metadata,
     next_policy_revision, now_u64, record_event, req_text, req_u64, require_active_metadata,
 };
-use crate::cells::{
-    Error, Result,
-    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+use crate::{
+    cells::{
+        Error, Result,
+        application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+    },
+    packages::ECOSYSTEM_RUBYGEMS,
 };
 
 #[cfg(test)]
@@ -187,13 +190,16 @@ impl Read for PreviewRetention {
     type Output = RetentionPreview;
 
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
-        require_active_metadata(context)?;
+        let metadata = require_active_metadata(context)?;
         let policy = match input.policy {
             Some(policy) => Some(policy.validate()?),
             None => load_policy(context)?,
         };
-        let mut counted = match policy {
-            Some(policy) => candidates(context, policy, MAX_COUNTED + 1)?,
+        let mut counted: Vec<RetentionCandidate> = match policy {
+            Some(policy) => candidates(context, &metadata.ecosystem, policy, MAX_COUNTED + 1)?
+                .into_iter()
+                .map(|due| due.candidate)
+                .collect(),
             None => Vec::new(),
         };
         let truncated = counted.len() > MAX_COUNTED;
@@ -240,18 +246,17 @@ impl Mutation for ApplyRetention {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        require_active_metadata(context)?;
+        let metadata = require_active_metadata(context)?;
         let Some(policy) = load_policy(context)? else {
             return Ok(MutationResult::Success(RetentionApplied {
                 removed: 0,
                 more: false,
             }));
         };
-        let mut due = candidates(context, policy, APPLY_BATCH + 1)?;
-        let more = due.len() > APPLY_BATCH;
-        due.truncate(APPLY_BATCH);
+        let mut due = candidates(context, &metadata.ecosystem, policy, APPLY_BATCH + 1)?;
+        let more = take_batch(&mut due, APPLY_BATCH);
         let now = now_u64(context.now_ms())?;
-        for candidate in &due {
+        for Due { candidate, .. } in &due {
             tombstone_version(
                 context,
                 &candidate.package,
@@ -270,38 +275,87 @@ impl Mutation for ApplyRetention {
     }
 }
 
-/// Live versions the rules remove, oldest first: beyond each package's newest
-/// `keep_latest`, published at or before the age cutoff, and untagged, since a
-/// tag names a version someone still resolves. Yanked versions rank after the
-/// rest, so a yanked release never displaces the newest installable ones.
+/// A version the rules remove, and the release it belongs to.
+struct Due {
+    release: String,
+    candidate: RetentionCandidate,
+}
+
+/// Keeps the first `batch` versions of `due`, ending early rather than split
+/// a release across commands, so no client sees a release with only some of
+/// its builds removed. Only a release larger than the batch spans commands.
+/// Returns whether versions remain.
+fn take_batch(due: &mut Vec<Due>, batch: usize) -> bool {
+    let Some(next) = due.get(batch) else {
+        return false;
+    };
+    let end = due
+        .iter()
+        .position(|other| {
+            other.candidate.package == next.candidate.package && other.release == next.release
+        })
+        .filter(|&start| start > 0)
+        .unwrap_or(batch);
+    due.truncate(end);
+    true
+}
+
+/// Live versions the rules remove, oldest release first. The rules count
+/// releases: beyond each package's newest `keep_latest`, with every build
+/// published at or before the age cutoff and none tagged, since a tag names a
+/// version someone still resolves. A release without an installable build
+/// ranks after the rest, so a yanked release never displaces the newest
+/// installable ones. A release is one version, except in RubyGems.
 fn candidates(
     context: &Transaction<'_>,
+    ecosystem: &str,
     policy: RetentionPolicy,
     limit: usize,
-) -> Result<Vec<RetentionCandidate>> {
+) -> Result<Vec<Due>> {
     let now = now_u64(context.now_ms())?;
     let cutoff = now.saturating_sub(u64::from(policy.delete_after_days) * DAY_MS);
+    // RubyGems stores each platform build of a gem version as its own
+    // version, `VERSION-PLATFORM`, and gem versions never contain `-`.
+    // Bundler resolves every platform of a release, so builds stay together.
+    let release = if ecosystem == ECOSYSTEM_RUBYGEMS {
+        "CASE WHEN instr(version, '-') > 0
+              THEN substr(version, 1, instr(version, '-') - 1) ELSE version END"
+    } else {
+        "version"
+    };
     let rows = context.query(
-        "SELECT ranked.package, ranked.version, ranked.created_at_ms,
-                (SELECT COALESCE(SUM(a.size), 0) FROM pkg_assets a
-                 WHERE a.package = ranked.package AND a.version = ranked.version)
-         FROM (
-             SELECT package, version, created_at_ms,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY package
-                        ORDER BY yanked ASC, created_at_ms DESC, version DESC
-                    ) AS position
-             FROM pkg_versions
-             WHERE deleted_at_ms IS NULL
-         ) AS ranked
-         WHERE ranked.position > ?
-           AND ranked.created_at_ms <= ?
-           AND NOT EXISTS (
-               SELECT 1 FROM pkg_tags t
-               WHERE t.package = ranked.package AND t.version = ranked.version
-           )
-         ORDER BY ranked.created_at_ms ASC, ranked.package ASC, ranked.version ASC
-         LIMIT ?",
+        &format!(
+            "WITH builds AS (
+                 SELECT package, version, created_at_ms, yanked, {release} AS release,
+                        EXISTS (SELECT 1 FROM pkg_tags t
+                                WHERE t.package = v.package AND t.version = v.version)
+                            AS tagged
+                 FROM pkg_versions v
+                 WHERE deleted_at_ms IS NULL
+             ),
+             releases AS (
+                 SELECT package, release, MIN(yanked) AS yanked, MAX(tagged) AS tagged,
+                        MIN(created_at_ms) AS first_ms, MAX(created_at_ms) AS last_ms
+                 FROM builds
+                 GROUP BY package, release
+             ),
+             ranked AS (
+                 SELECT *,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY package
+                            ORDER BY yanked ASC, first_ms DESC, release DESC
+                        ) AS position
+                 FROM releases
+             )
+             SELECT b.package, b.version, b.created_at_ms, b.release,
+                    (SELECT COALESCE(SUM(a.size), 0) FROM pkg_assets a
+                     WHERE a.package = b.package AND a.version = b.version)
+             FROM ranked r
+             JOIN builds b ON b.package = r.package AND b.release = r.release
+             WHERE r.position > ? AND r.last_ms <= ? AND r.tagged = 0
+             ORDER BY r.first_ms ASC, r.package ASC, r.release ASC, b.version ASC
+             LIMIT ?"
+        ),
         &[
             SqlValue::Integer(policy.keep_latest.into()),
             SqlValue::Integer(cutoff as i64),
@@ -311,11 +365,14 @@ fn candidates(
     rows.rows
         .iter()
         .map(|row| {
-            Ok(RetentionCandidate {
-                package: req_text(&row[0])?,
-                version: req_text(&row[1])?,
-                created_at_ms: req_u64(&row[2])?,
-                size: req_u64(&row[3])?,
+            Ok(Due {
+                release: req_text(&row[3])?,
+                candidate: RetentionCandidate {
+                    package: req_text(&row[0])?,
+                    version: req_text(&row[1])?,
+                    created_at_ms: req_u64(&row[2])?,
+                    size: req_u64(&row[4])?,
+                },
             })
         })
         .collect()
