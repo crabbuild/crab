@@ -175,6 +175,7 @@ pub(super) async fn execute(
         return Err(busy());
     }
     let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
+    ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
         repository,
@@ -188,7 +189,6 @@ pub(super) async fn execute(
     // recovery if the process dies before it can release its attempt.
     let task = server.receives.spawn(timing::scope(started, async move {
         Phase::Admit.end();
-        let _ticket = ticket;
         let _bulk = bulk;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let candidate = tokio::select! {
@@ -207,15 +207,15 @@ pub(super) async fn execute(
                 submission,
             },
         };
+        let siblings = ticket.submitting()?;
         let shared = candidate.as_ref().is_ok_and(Pinned::shared);
         let claimed = batch::submit(
             &catalog.server,
             &catalog.repository,
             input,
-            batch::Window::claim(&catalog.server, shared),
+            batch::Window::claim(&catalog.server, shared, siblings),
         )
         .await;
-        Phase::Claim.end();
         let (bound, resume, window) = match claimed {
             Ok((Outcome::Unresolved, _)) => return Err(candidate.err().unwrap_or_else(busy)),
             Ok((Outcome::Claimed(commit), window)) => (commit, None, window),
@@ -280,7 +280,6 @@ pub(super) async fn execute(
             if outcome != Outcome::Accepted {
                 return Err(busy());
             }
-            Phase::Release.end();
             let output = result?;
             if !background {
                 authorize(&catalog).await?;

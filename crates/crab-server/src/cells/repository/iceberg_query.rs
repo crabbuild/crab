@@ -453,13 +453,14 @@ impl Read for Inspect {
 
 pub(crate) struct Change;
 
-struct Admissions {
+struct Batch {
+    history: history::Page,
     active: Option<Vec<(String, Ledger)>>,
     prune: usize,
 }
 
 fn claim(
-    batch: &mut Admissions,
+    batch: &mut Batch,
     cx: &Transaction<'_>,
     attempt: Attempt,
     action: Action,
@@ -531,7 +532,7 @@ fn claim(
         if submission.background {
             binding.background = Some(attempt.lease);
         }
-        history::begin(
+        batch.history.begin(
             cx,
             attempt,
             submission,
@@ -574,7 +575,8 @@ impl Mutation for Change {
             return Err(Error::Invalid("Invalid query batch size"));
         }
         let shared = inputs.len() > 1;
-        let mut batch = Admissions {
+        let mut batch = Batch {
+            history: history::Page::default(),
             active: None,
             prune: MAX_ACTIVE * inputs.len(),
         };
@@ -585,7 +587,7 @@ impl Mutation for Change {
                 claim(&mut batch, cx, input.attempt, input.action)?
             } else {
                 batch.active = None;
-                change(cx, input, shared)?
+                change(cx, input, shared, &mut batch.history)?
             };
             match result {
                 MutationResult::Success(outcome) => {
@@ -596,6 +598,7 @@ impl Mutation for Change {
             }
         }
         Ok(if accepted {
+            batch.history.flush(cx)?;
             MutationResult::Success(outcomes)
         } else {
             MutationResult::Rejected(outcomes)
@@ -603,7 +606,12 @@ impl Mutation for Change {
     }
 }
 
-fn change(cx: &mut Transaction<'_>, input: Input, shared: bool) -> Result<MutationResult<Outcome>> {
+fn change(
+    cx: &mut Transaction<'_>,
+    input: Input,
+    shared: bool,
+    history: &mut history::Page,
+) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
     let id = live(attempt.request);
     let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
@@ -653,7 +661,7 @@ fn change(cx: &mut Transaction<'_>, input: Input, shared: bool) -> Result<Mutati
         {
             // Keep the receipt through the last lease that can start inside the
             // retry window. An abandoned local attempt still expires in 90 s.
-            history::retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
+            history.retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
         }
         let outcome = match outcome {
             Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
@@ -666,7 +674,7 @@ fn change(cx: &mut Transaction<'_>, input: Input, shared: bool) -> Result<Mutati
                 lease: background.unwrap_or(attempt.lease),
                 ..attempt
             };
-            history::finish(cx, original, done)?;
+            history.finish(cx, original, done)?;
         }
         if cleanup {
             cx.delete_document(&id)?;

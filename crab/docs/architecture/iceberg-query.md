@@ -130,13 +130,16 @@ on the deployment and compaction schedule.
   view first. One claim transaction records the actor, placement, ownership
   and request digest together with the commit before any table lookup.
   An isolated local query uses two ledger mutations including release.
-  Each replica collects overlapping claims and releases while a commit
-  is in flight for that repository. With multiple occupied query slots,
-  a claim sharing a live or warm view can wait up to four milliseconds
-  for readers still opening Git. If all local SQL slots are occupied,
-  the limit rises to 20 ms to avoid a second claim blocking releases.
-  The queue flushes at the number of slots occupied at submission.
-  Scheduling can take longer.
+  A command loads the bounded history page on the first accepted history
+  change, applies accepted changes in order and writes the page once.
+  The history, background results and lease changes commit atomically.
+  Each replica collects overlapping claims and releases while a command
+  is in flight for that repository. For a shared live or warm view, the
+  first claim can wait up to 12 ms for other coordinators opening Git
+  on this repository, or 20 ms if the node is full. The queue flushes
+  when it reaches the count of those opens plus the submitting claim.
+  Other repositories, slot waiters, peer scans and executing queries
+  cannot increase the target. Scheduling can take longer.
   Fresh claims admitted together share one [release window](../../../crates/crab-server/src/iceberg/query/batch.rs).
   The first successful release flushes as soon as the queue reaches the
   number of fresh claims. For fast Cell writes it waits at most one eighth
@@ -221,7 +224,10 @@ are included.
 | `admit` | Repository and compute access, request validation, coordinator admission and slot wait |
 | `view` | GC barriers, opening the Git view and resolving a revision, including a pinned retry |
 | `retain` | Establishing or waiting for a GC claim and acquiring a pin |
-| `claim`, `release` | Repository Cell admission and fenced release, including batch queues and run history writes |
+| `claim_queue`, `release_queue` | Time after submission collecting siblings until the target or deadline, whichever comes first |
+| `claim_dispatch`, `release_dispatch` | Remaining wait to start the command, including a prior in-flight batch and dispatcher scheduling |
+| `claim_cell`, `release_cell` | Repository Cell command through the durable reply, including ingress, routing, retries, transaction and output gate |
+| `claim_handoff`, `release_handoff` | Coordinator preparation before submission and resumption after the command returns |
 | `bind` | Resolving source tables, metadata and schemas |
 | `plan` | Worker launch and waiting for DataFusion plans after binding |
 | `manifests` | Preparing input scans, including manifest pruning and delete preparation |
@@ -230,11 +236,20 @@ are included.
 | `finish` | Finishing the Git read, checking the pin and encoding input metrics |
 | `authorize` | Coordinator access checks after binding, scan preparation and release |
 
+Sum the four `claim_*` intervals **per request** to recover Cell
+admission time. Sum `release_*` the same way for fenced release.
+Only a caller present during collection accrues queue time. A second
+wave behind an earlier command counts that wait as dispatch. Every
+sibling reports the shared command duration once. The Cell interval
+measures the wait for a committed reply, including any identical retry.
+It cannot isolate the object store PUT inside Cellar.
+
 The worker can start while the server binds tables. Peer work can overlap
 local reads. Treat `execute` as elapsed time outside those local intervals.
 It includes waits for peers and does not measure worker CPU or sum remote
 I/O. The [Spark qualification](../../../crates/crab-server/tests/qualify_iceberg.py)
-reports the mean phase times of the requests at or above client p95.
+reports admission and release p95 and the mean phase times of the
+requests at or above client p95.
 `client` covers decoding and result checks after the HTTP client has
 buffered the response. `outside` covers transport, body transfer, outer
 dispatch and any additional forwarding hop. The forwarding replica

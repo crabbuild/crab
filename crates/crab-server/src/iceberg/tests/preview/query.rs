@@ -1258,3 +1258,83 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     assert_eq!(bytes.as_deref(), Some("Yg=="));
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() {
+    use crate::{
+        app,
+        cells::repository::{
+            iceberg_history::{Completion, History, State, Submission},
+            iceberg_query::{Action, Attempt, Change, Input, Outcome},
+        },
+    };
+    let h = Harness::with_ci_key("iceberg-history-batch").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let new_attempt = || Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let (a, b) = (new_attempt(), new_attempt());
+    let begin = |attempt| Input {
+        attempt,
+        action: Action::Begin {
+            digest: "digest".into(),
+            commit: Some("pin".into()),
+            submission: Submission {
+                owner: "actor".into(),
+                background: false,
+                statement_hash: "hash".into(),
+            },
+        },
+    };
+    let finish = |attempt| Input {
+        attempt,
+        action: Action::Finish {
+            defer: false,
+            done: Completion {
+                state: State::Completed,
+                inputs: None,
+                result_bytes: 0,
+                ipc: None,
+            },
+        },
+    };
+    let stale = Attempt {
+        lease: Uuid::now_v7(),
+        ..a
+    };
+    let outcomes = cell
+        .client
+        .command::<Change>(
+            &cell.target,
+            app::mutation_identity().unwrap(),
+            vec![begin(a), finish(stale), begin(b), finish(a)],
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Claimed(Some("pin".into())),
+            Outcome::Expired,
+            Outcome::Claimed(Some("pin".into())),
+            Outcome::Accepted,
+        ]
+    );
+    let (runs, _) = cell
+        .client
+        .query::<History>(&cell.target, None, ("actor".into(), None))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].id == b.lease && runs[0].state == State::Running);
+    assert!(runs[1].id == a.lease && runs[1].state == State::Completed);
+    h.close().await;
+}

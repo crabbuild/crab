@@ -12,7 +12,14 @@ use super::*;
 use crate::cells::{RepositoryCell, repository::iceberg_query::MAX_ACTIVE};
 use tokio::{sync::oneshot, time::Instant};
 
-type Pending = (Input, oneshot::Sender<(Outcome, Window)>);
+type Pending = (Input, oneshot::Sender<Reply>);
+
+struct Reply {
+    outcome: Outcome,
+    window: Window,
+    collected: Option<Instant>,
+    command: std::ops::Range<Instant>,
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Window {
@@ -22,20 +29,16 @@ pub(super) struct Window {
 }
 
 impl Window {
-    pub(super) fn claim(server: &Server, shared: bool) -> Self {
-        if !shared {
+    pub(super) fn claim(server: &Server, shared: bool, siblings: usize) -> Self {
+        if !shared || siblings == 0 {
             return Self::default();
         }
-        // At capacity a split admission can block the first releases
-        // behind a second durable claim. Give concurrent Git opens time
-        // to catch up, but never wait for unoccupied slots.
-        let available = server.iceberg.queries.available_permits();
+        // A split admission serializes an extra durable write ahead of
+        // release. Stop collecting as soon as the other opens arrive.
+        let full = server.iceberg.queries.available_permits() == 0;
         Self {
-            target: server
-                .cell_capacity
-                .iceberg_slots()
-                .saturating_sub(available),
-            wait: Duration::from_millis(if available == 0 { 20 } else { 4 }),
+            target: siblings + 1,
+            wait: Duration::from_millis(if full { 20 } else { 12 }),
             release_started: None,
         }
     }
@@ -76,7 +79,7 @@ impl Window {
 #[derive(Default)]
 struct Queue {
     pending: Vec<Pending>,
-    flush: Option<(usize, oneshot::Sender<()>)>,
+    flush: Option<(usize, oneshot::Sender<Instant>)>,
 }
 
 impl Queue {
@@ -86,11 +89,11 @@ impl Queue {
             .flush
             .take_if(|(target, _)| self.pending.len() >= *target)
         {
-            let _ = signal.send(());
+            let _ = signal.send(Instant::now());
         }
     }
 
-    fn collect_until(&mut self, window: Window) -> Option<oneshot::Receiver<()>> {
+    fn collect_until(&mut self, window: Window) -> Option<oneshot::Receiver<Instant>> {
         if window.target <= self.pending.len() || window.wait < Duration::from_millis(1) {
             return None;
         }
@@ -112,22 +115,33 @@ pub(super) async fn submit(
     let pressure = server.iceberg.pressure.clone();
     let cell = app::repository_cell(server, repo).map_err(super::super::app_failure)?;
     let immediate = async |input| {
-        let outcome = pressure
-            .observe(send(&cell, vec![input]))
-            .await?
-            .pop()
-            .ok_or_else(busy)?;
-        Ok((accepted(outcome)?, Window::default()))
+        let (mut outcomes, command) = pressure.observe(send(&cell, vec![input])).await?;
+        Ok::<_, CatalogError>(Reply {
+            outcome: outcomes.pop().ok_or_else(busy)?,
+            window: Window::default(),
+            collected: None,
+            command,
+        })
     };
-    if !matches!(
-        input.action,
-        Action::Claim { .. } | Action::Release | Action::Begin { .. } | Action::Finish { .. }
-    ) {
-        return immediate(input).await;
-    }
+    let timer = match input.action {
+        Action::Begin { .. } => Some(timing::Batch::Claim),
+        Action::Finish { .. } => Some(timing::Batch::Release),
+        Action::Claim { .. } | Action::Release => None,
+        _ => {
+            let reply = immediate(input).await?;
+            return Ok((accepted(reply.outcome)?, reply.window));
+        }
+    };
+    let submitted = Instant::now();
+    let finish = |reply: Reply| {
+        if let Some(timer) = timer {
+            timer.end(submitted, reply.collected, reply.command);
+        }
+        Ok((accepted(reply.outcome)?, reply.window))
+    };
     let (tx, rx) = oneshot::channel();
     let mut pending = Some((input, tx));
-    let deadline = Instant::now() + window.wait;
+    let deadline = submitted + window.wait;
     let (first, ready) = {
         let mut batches = server.iceberg.batches.0.lock().map_err(|_| busy())?;
         let first = !batches.contains_key(&repo.id);
@@ -145,16 +159,19 @@ pub(super) async fn submit(
         (first, ready)
     };
     if let Some((input, _)) = pending {
-        return immediate(input).await;
+        return finish(immediate(input).await?);
     }
     if first {
         // The first HTTP request may disconnect. Flush its siblings under
         // the server tracker, without holding a lock across the Cell call.
         let batches = server.iceberg.batches.clone();
         server.receives.spawn(async move {
-            if let Some(ready) = ready {
-                let _ = tokio::time::timeout_at(deadline, ready).await;
-            }
+            // A delayed wake must not inflate collection. A follower
+            // arriving after the signal spends its whole wait in dispatch.
+            let mut collected = match ready {
+                Some(ready) => Some(collection_end(deadline, ready).await),
+                None => None,
+            };
             loop {
                 // The Cell serializes commits. Collect arrivals during that
                 // round trip, with no batching timer on the isolated path.
@@ -172,28 +189,46 @@ pub(super) async fn submit(
                     std::mem::take(queued).pending
                 };
                 let (inputs, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-                let started = Instant::now();
-                if let Ok(outcomes) = pressure.observe(send(&cell, inputs)).await {
-                    let release = Window::release(&outcomes, started.elapsed());
+                let collected = collected.take();
+                if let Ok((outcomes, command)) = pressure.observe(send(&cell, inputs)).await {
+                    let window = Window::release(&outcomes, command.end - command.start);
                     for (reply, outcome) in replies.into_iter().zip(outcomes) {
-                        let _ = reply.send((outcome, release.clone()));
+                        let _ = reply.send(Reply {
+                            outcome,
+                            window: window.clone(),
+                            collected,
+                            command: command.clone(),
+                        });
                     }
                 }
             }
         });
     }
-    let (outcome, window) = rx.await.map_err(|_| busy())?;
-    Ok((accepted(outcome)?, window))
+    finish(rx.await.map_err(|_| busy())?)
 }
 
-async fn send(cell: &RepositoryCell, inputs: Vec<Input>) -> Result<Vec<Outcome>, CatalogError> {
+async fn collection_end(deadline: Instant, ready: oneshot::Receiver<Instant>) -> Instant {
+    match tokio::time::timeout_at(deadline, ready).await {
+        Ok(Ok(full)) => full.min(deadline),
+        _ => deadline,
+    }
+}
+
+async fn send(
+    cell: &RepositoryCell,
+    inputs: Vec<Input>,
+) -> Result<(Vec<Outcome>, std::ops::Range<Instant>), CatalogError> {
     let identity = app::mutation_identity().map_err(super::super::app_failure)?;
-    app::command_output(
-        cell.client
-            .command::<Change>(&cell.target, identity, inputs)
-            .await,
-    )
-    .map_err(super::super::app_failure)
+    let started = Instant::now();
+    let result = cell
+        .client
+        .command::<Change>(&cell.target, identity, inputs)
+        .await;
+    let command = started..Instant::now();
+    Ok((
+        app::command_output(result).map_err(super::super::app_failure)?,
+        command,
+    ))
 }
 
 #[cfg(test)]
@@ -227,23 +262,26 @@ mod tests {
         let mut ready = queue.collect_until(window).unwrap();
         assert_eq!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         queue.push(release());
-        assert_eq!(ready.try_recv(), Ok(()));
+        assert!(ready.try_recv().is_ok());
     }
 
     #[tokio::test]
     async fn only_a_full_node_extends_collection_for_shared_claims() {
         let server = crate::tests::server::fixture_without_cells().await;
-        let slots = server.iceberg.queries.available_permits();
-        let ordinary = Window::claim(&server, true);
-        let _held = server
-            .iceberg
-            .queries
-            .try_acquire_many(slots as u32)
-            .unwrap();
-        let full = Window::claim(&server, true);
+        // The small fixture normally has a single slot. Exercise two
+        // concurrent opens with spare capacity, then saturate the node.
+        let queries = &server.iceberg.queries;
+        queries.add_permits(2);
+        let slots = queries.available_permits();
+        let _opening = queries.try_acquire_many(2).unwrap();
+        let ordinary = Window::claim(&server, true, 1);
+        assert_eq!(ordinary.target, 2);
+        let _held = queries.try_acquire_many((slots - 2) as u32).unwrap();
+        let full = Window::claim(&server, true, slots - 1);
+        assert!(Window::claim(&server, true, 0).wait.is_zero());
         assert_eq!(full.target, slots);
         assert!(full.wait > ordinary.wait);
-        assert!(Window::claim(&server, false).wait.is_zero());
+        assert!(Window::claim(&server, false, 1).wait.is_zero());
     }
 
     #[test]
@@ -273,6 +311,22 @@ mod tests {
         });
         flushed.unwrap().unwrap();
         assert!(Instant::now() < deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_dispatch_excludes_wakeup_lag_and_late_arrivals_from_collection() {
+        for delay in [3, 12] {
+            let (tx, rx) = oneshot::channel();
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(8);
+            tokio::time::advance(Duration::from_millis(delay)).await;
+            let full = Instant::now();
+            tx.send(full).unwrap();
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let end = collection_end(deadline, rx).await;
+            assert_eq!(end - start, Duration::from_millis(delay.min(8)));
+            assert_eq!(end.saturating_duration_since(full), Duration::ZERO);
+        }
     }
 
     #[tokio::test(start_paused = true)]
