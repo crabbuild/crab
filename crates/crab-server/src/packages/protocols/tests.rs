@@ -1806,3 +1806,166 @@ async fn nuget_versions_differing_only_in_case_or_metadata_collide() {
     );
     close(&server).await;
 }
+
+/// A gem archive whose `metadata.gz` holds the specification fields that
+/// RubyGems publication reads, with a runtime dependency on rake.
+fn gem_archive(name: &str, version: &str) -> Vec<u8> {
+    use std::io::Write as _;
+    let specification = format!(
+        "--- !ruby/object:Gem::Specification
+name: {name}
+version: !ruby/object:Gem::Version
+  version: {version}
+platform: ruby
+date: 2026-12-16 00:00:00.000000000 Z
+dependencies:
+- !ruby/object:Gem::Dependency
+  name: rake
+  requirement: !ruby/object:Gem::Requirement
+    requirements:
+    - - \">=\"
+      - !ruby/object:Gem::Version
+        version: '12.0'
+  type: :runtime
+summary: {name} summary
+"
+    );
+    let mut metadata = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    metadata.write_all(specification.as_bytes()).unwrap();
+    let metadata = metadata.finish().unwrap();
+    let mut header = tar::Header::new_ustar();
+    header.set_size(metadata.len() as u64);
+    header.set_mode(0o444);
+    header.set_path("metadata.gz").unwrap();
+    header.set_cksum();
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append(&header, metadata.as_slice()).unwrap();
+    archive.into_inner().unwrap()
+}
+
+/// Sends a request the way `gem` does: the API key is the whole
+/// Authorization value.
+async fn gem_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    secret: &str,
+    content_type: &str,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(format!("/pkg/acme/gems/rubygems/{path}"))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, secret)
+                .header("content-type", content_type)
+                .body(body.into())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rubygems_push_serves_the_compact_index_and_the_gem() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "gems",
+        "rubygems",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "gem-ci", TokenScope::Write).await;
+    let gem = gem_archive("crab_probe", "1.2.0");
+    let push = gem_request(
+        &app,
+        "POST",
+        "api/v1/gems",
+        &tok.secret,
+        "application/octet-stream",
+        gem.clone(),
+    )
+    .await;
+    assert_eq!(push.status(), StatusCode::OK);
+
+    let mut bodies = Vec::new();
+    for path in ["versions", "info/crab_probe", "gems/crab_probe-1.2.0.gem"] {
+        let response =
+            gem_request(&app, "GET", path, &tok.secret, "text/plain", Body::empty()).await;
+        bodies.push(bytes_body(response).await);
+    }
+    let hex = crate::packages::storage::hex_lower;
+    let info = format!(
+        "---\n1.2.0 rake:>= 12.0|checksum:{}\n",
+        hex(&<sha2::Sha256 as sha2::Digest>::digest(&gem))
+    );
+    let md5 = <md5::Md5 as md5::Digest>::digest(info.as_bytes());
+    let versions = format!("---\ncrab_probe 1.2.0 {}\n", hex(&md5));
+    assert_eq!(bodies, [versions.into_bytes(), info.into_bytes(), gem]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rubygems_yank_withdraws_the_version_from_indexes_and_downloads() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "gems",
+        "rubygems",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "gem-ci", TokenScope::Write).await;
+    let gem = gem_archive("crab_probe", "1.2.0");
+    let binary = "application/octet-stream";
+    gem_request(&app, "POST", "api/v1/gems", &tok.secret, binary, gem).await;
+    let yank = gem_request(
+        &app,
+        "DELETE",
+        "api/v1/gems/yank",
+        &tok.secret,
+        "application/x-www-form-urlencoded",
+        "gem_name=crab_probe&version=1.2.0",
+    )
+    .await;
+    assert_eq!(yank.status(), StatusCode::OK);
+
+    let mut observed = Vec::new();
+    for path in [
+        "versions",
+        "info/crab_probe",
+        "gems/crab_probe-1.2.0.gem",
+        "quick/Marshal.4.8/crab_probe-1.2.0.gemspec.rz",
+    ] {
+        let response =
+            gem_request(&app, "GET", path, &tok.secret, "text/plain", Body::empty()).await;
+        let status = response.status();
+        let body = bytes_body(response).await;
+        observed.push((
+            status,
+            if status == StatusCode::OK {
+                body
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    let empty_index = b"---\n".to_vec();
+    assert_eq!(
+        observed,
+        [
+            (StatusCode::OK, empty_index.clone()),
+            (StatusCode::OK, empty_index),
+            (StatusCode::NOT_FOUND, Vec::new()),
+            (StatusCode::NOT_FOUND, Vec::new()),
+        ]
+    );
+    close(&server).await;
+}

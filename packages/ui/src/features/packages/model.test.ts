@@ -220,6 +220,21 @@ describe("packages helpers", () => {
     ]);
   });
 
+  it("installs a platform gem by its gem version alone", () => {
+    expect(
+      buildInstallCommand({
+        ecosystem: "rubygems",
+        host: "localhost:8788",
+        owner: "acme",
+        registrySlug: "gems",
+        packageName: "crab_native",
+        version: "1.0.0-x86_64-linux",
+      }),
+    ).toBe(
+      "gem install crab_native -v 1.0.0 --source http://localhost:8788/pkg/acme/gems/rubygems/",
+    );
+  });
+
   it("formats short digests cleanly", () => {
     expect(
       shortDigest(

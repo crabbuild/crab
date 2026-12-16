@@ -1210,6 +1210,72 @@ impl Read for ListActivePackageVersions {
     }
 }
 
+/// The most versions [`ListRegistryVersions`] returns before its caller must
+/// refuse to build a registry-wide index.
+pub(crate) const MAX_INDEXED_VERSIONS: usize = 20_000;
+
+/// One non-deleted version in a registry-wide index, with its first asset's
+/// digest.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedVersion {
+    pub package: String,
+    pub version: String,
+    pub yanked: bool,
+    pub metadata_json: Option<String>,
+    pub digest: Option<String>,
+}
+
+/// Lists every non-deleted version in publication order, for protocols whose
+/// index names all packages at once, in one read instead of one per package.
+/// Returns at most `MAX_INDEXED_VERSIONS + 1` rows, so a caller can tell that
+/// an index would be truncated.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListRegistryVersions;
+
+impl Read for ListRegistryVersions {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 51;
+    type Input = ();
+    type Output = Vec<IndexedVersion>;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(Vec::new());
+        };
+        if metadata.retired {
+            return Ok(Vec::new());
+        }
+        // Same order as GetPackageDetail reversed, so a per-package index
+        // renders byte-identically from either read.
+        let rows = context.query(
+            "SELECT v.package, v.version, v.yanked, v.metadata_json,
+                    (SELECT a.digest FROM pkg_assets a
+                     WHERE a.package = v.package AND a.version = v.version
+                     ORDER BY a.filename ASC
+                     LIMIT 1)
+             FROM pkg_versions v
+             WHERE v.deleted_at_ms IS NULL
+             ORDER BY v.package ASC, v.created_at_ms ASC, v.version ASC
+             LIMIT ?",
+            &[SqlValue::Integer((MAX_INDEXED_VERSIONS + 1) as i64)],
+        )?;
+        rows.rows
+            .iter()
+            .map(|row| {
+                Ok(IndexedVersion {
+                    package: req_text(&row[0])?,
+                    version: req_text(&row[1])?,
+                    yanked: req_u64(&row[2])? != 0,
+                    metadata_json: opt_text(&row[3])?,
+                    digest: opt_text(&row[4])?,
+                })
+            })
+            .collect()
+    }
+}
+
 fn upsert_pkg_tag(
     context: &Transaction<'_>,
     package: &str,

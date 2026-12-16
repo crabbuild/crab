@@ -262,6 +262,7 @@ export type PackageEcosystem =
   | "cargo"
   | "maven"
   | "nuget"
+  | "rubygems"
   | "generic";
 
 export interface EcosystemInfo {
@@ -318,6 +319,13 @@ export const ECOSYSTEM_LIST: EcosystemInfo[] = [
     defaultSlug: "nuget",
     description:
       "dotnet nuget push & unlist, V3 restore, registrations & search",
+  },
+  {
+    id: "rubygems",
+    label: "Ruby / RubyGems",
+    shortLabel: "RubyGems",
+    defaultSlug: "gems",
+    description: "gem push & yank, Bundler compact index & gem install",
   },
   {
     id: "generic",
@@ -500,6 +508,7 @@ export function ecosystemEndpointDisplay(
   if (ecosystem === "cargo") return `sparse+${base}/index/`;
   if (ecosystem === "pypi") return `${base}/simple/`;
   if (ecosystem === "nuget") return `${base}/v3/index.json`;
+  if (ecosystem === "rubygems") return `${base}/`;
   return base;
 }
 
@@ -791,6 +800,14 @@ export function buildInstallCommand({
         ? `dotnet add package ${id} --version ${version} --source ${base}/v3/index.json`
         : `dotnet add package ${id} --source ${base}/v3/index.json`;
     }
+    case "rubygems": {
+      // A platform gem's version is stored as VERSION-PLATFORM; gem install
+      // takes the gem version alone and picks the platform itself.
+      const gemVersion = version?.split("-")[0];
+      return gemVersion
+        ? `gem install ${packageName} -v ${gemVersion} --source ${base}/`
+        : `gem install ${packageName} --source ${base}/`;
+    }
     default: {
       const targetFile = filename || "artifact.tar.gz";
       return `curl -fsSL -O ${base}/${packageName}/${version ?? "1.0.0"}/${targetFile}`;
@@ -1035,6 +1052,59 @@ export function buildEcosystemSnippets({
               description:
                 "Unlisted versions leave search and dotnet add package; projects that pin them still restore.",
               code: `dotnet nuget delete ${id} ${version} --source ${name} --api-key ${tokenPlaceholder} --non-interactive`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (ecosystem === "rubygems") {
+    const gem = packageName || "acme_sdk";
+    const gemVersion = version.split("-")[0];
+    const source = `${origin.replace("://", `://crab:${tokenPlaceholder}@`)}/pkg/${owner}/${registrySlug}/rubygems/`;
+    return {
+      endpointUrl: `${base}/`,
+      tabs: [
+        {
+          key: "bundler",
+          label: "Bundler",
+          blocks: [
+            {
+              title: "Add the Source to Your Gemfile",
+              code: `source "${base}/" do\n  gem "${gem}", "~> ${gemVersion}"\nend`,
+            },
+            {
+              title: "Store the Token & Install",
+              description:
+                "Use a read-scoped token or anonymous access if public.",
+              code: `bundle config set --global ${base}/ crab:${tokenPlaceholder}\nbundle install`,
+            },
+          ],
+        },
+        {
+          key: "gem",
+          label: "gem CLI",
+          blocks: [
+            {
+              title: "Build & Push a Gem",
+              code: `gem build ${gem}.gemspec\nGEM_HOST_API_KEY=${tokenPlaceholder} gem push --host ${base} ${gem}-${gemVersion}.gem`,
+            },
+            {
+              title: "Install a Gem",
+              code: `gem install ${gem} --clear-sources --source ${source}`,
+            },
+          ],
+        },
+        {
+          key: "yank",
+          label: "Yank",
+          blocks: [
+            {
+              title: "Withdraw a Gem Version",
+              description:
+                "Yanked versions leave every index and stop downloading.",
+              code: `GEM_HOST_API_KEY=${tokenPlaceholder} gem yank ${gem} -v ${gemVersion} --host ${base}`,
             },
           ],
         },

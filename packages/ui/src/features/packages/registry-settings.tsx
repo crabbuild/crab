@@ -272,7 +272,9 @@ export function RegistrySettings({
                             ? `curl -fsSL -u crab:${createdSecret.secret} --upload-file artifact.jar "${base}/com/acme/lib/1.0.0/lib-1.0.0.jar"`
                             : registry.ecosystem === "nuget"
                               ? `dotnet nuget push My.Package.1.0.0.nupkg --source ${base}/v3/index.json --api-key ${createdSecret.secret}`
-                              : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" "${base}/<pkg>/<version>/<file>"`;
+                              : registry.ecosystem === "rubygems"
+                                ? `GEM_HOST_API_KEY=${createdSecret.secret} gem push --host ${base} my_gem-1.0.0.gem`
+                                : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" "${base}/<pkg>/<version>/<file>"`;
                 return (
                   <div
                     role="status"
