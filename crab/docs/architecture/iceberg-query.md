@@ -135,7 +135,8 @@ on the deployment and compaction schedule.
   a claim sharing a live or warm view can wait up to four milliseconds
   for readers still opening Git. If all local SQL slots are occupied,
   the limit rises to 20 ms to avoid a second claim blocking releases.
-  Reaching the number of occupied slots at submission flushes the queue. Scheduling can take longer.
+  The queue flushes at the number of slots occupied at submission.
+  Scheduling can take longer.
   Fresh claims admitted together share one [release window](../../../crates/crab-server/src/iceberg/query/batch.rs).
   The first successful release flushes as soon as the queue reaches the
   number of fresh claims. For fast Cell writes it waits at most one eighth
@@ -994,14 +995,71 @@ orders. All 480 extra responses matched. Across the repeats mixed p95
 fell from 1,848 to 1,684 ms and grouped p95 from 2,542 to 1,423 ms.
 Release commands rose from 69 to 81 and release p95 from 461 to 724 ms.
 Faster owner lookup and admission do not guarantee cheaper release.
-Measure release batch sizes on undelayed mixed traffic before tuning
-the collection timer.
+The next experiment measures release batch sizes on undelayed mixed traffic.
 
 The separate two-replica RustFS test killed the coordinator during
 scalar and grouped scans. Both retries reused two recovered tasks and
 returned the expected rows at the original commit. The five-minute
 three-replica Spark comparison matched all 867 admitted requests,
 returned 289 busy responses and left zero active retention claims.
+
+#### Undelayed mixed releases on local RustFS
+
+Compared `fbc4298d57d` with `b5c97b3e14e`. Both include the same compute
+checks, per-account limits and durable run history from `6075e8a8b1c`.
+An earlier experiment with four clients on the previous base cut release
+commands from 239 to 209 for 480 requests per build, but raised release
+p95 from 59 to 72 ms. Median admission was 29 ms. Fast and slow scans
+finished about 25 ms apart. Waiting for two thirds of a cheap commit
+often meant paying for both the wait and another commit. The revised
+window keeps that wait short when writes are cheap.
+
+Two clients on one account submitted 40 waves per trial after a warm-up
+wave. Range and partition reads alternated with a scalar aggregate and
+a grouped count. Each query used a fresh UUIDv7. Each release binary ran
+alone against the same RustFS repository without a proxy or added delay.
+The client checked Arrow rows, the Git commit, local execution and all
+18 timing intervals. New Repository Cell command receipts counted the
+durable writes carrying release outcomes. A command could carry one or
+both releases. Wall time includes HTTP and decoding. Phase percentiles
+are independent and use inclusive interpolation.
+
+Each series used six paired trials, three in each order, with 480 timed
+queries per build. The second and fourth series reversed the order of each pair in the
+preceding series. Other builds ran on this Mac. In the last two series,
+a one-second sampler saw a Rust compiler or Clippy in 182 of 346 and
+422 of 506 samples respectively through the last trial. The host was
+shared and the runs did not impose a memory cap.
+
+| Series | Release commands | Release p95 (ms) | End-to-end p95 (ms) |
+| --- | ---: | ---: | ---: |
+| A | 402 → 319 | 323.3 → 287.5 | 711.6 → 597.4 |
+| A reversed | 391 → 355 | 583.9 → 711.6 | 1,255.9 → 1,993.1 |
+| B | 405 → 312 | 623.6 → 430.4 | 1,187.2 → 1,059.5 |
+| B reversed | 280 → 262 | 511.8 → 655.6 | 1,239.0 → 1,482.9 |
+| All | 1,478 → 1,248 | 491.7 → 552.9 | 1,185.0 → 1,241.2 |
+
+All 3,840 queries matched. Each build recorded 1,920 claims and 1,920
+accepted releases. Two-release commands rose from 442 to 672, reducing
+release commands by 15.6%. Claim commands went from 994 to 995.
+Median release fell from 132.5 to 115.8 ms. Release p95 fell in 13 of
+24 pairs but rose 12.4% across all requests. End-to-end p95 rose 4.7%.
+The two series with compiler sampling pooled to 580.5 versus 544.0 ms
+for release p95. The first two pooled to 411.3 versus 554.2 ms.
+No pairs were removed.
+
+The tail regression remains open. On the slowest 5% of end-to-end
+requests, mean admission grew from 548 to 743 ms while mean release
+changed from 745 to 737 ms. Those samples include both queue time and
+Cell time. Separate collection, dispatcher backlog and the actual Cell
+round trip on a dedicated host before changing the timer again.
+
+The separate three-replica gate matched Spark on all 630 admitted queries
+in 315 waves and returned 630 busy responses. Retention drained at shutdown.
+The two-replica coordinator-loss gate timed out once checking grouped
+worker readiness and stopped once at account provisioning with HTTP 409.
+An unchanged run with a fresh prefix recovered two tasks per retry and
+matched the original commit for both scalar and grouped queries.
 
 #### Local recovery drill
 
