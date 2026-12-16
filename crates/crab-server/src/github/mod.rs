@@ -160,15 +160,9 @@ impl Context {
         headers: &HeaderMap,
     ) -> Self {
         let host = headers.get(header::HOST).cloned();
-        let origin = match &server.auth {
-            Some(auth) => auth.origin(),
-            None => format!(
-                "http://{}",
-                host.as_ref()
-                    .and_then(|host| host.to_str().ok())
-                    .unwrap_or("localhost")
-            ),
-        };
+        let origin = server
+            .public_origin(host.as_ref().and_then(|host| host.to_str().ok()))
+            .unwrap_or_else(|| "http://localhost".to_owned());
         Self {
             native: Native::new(dispatch, principal, host),
             server,

@@ -85,6 +85,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | Owner path | Owns |
 | --- | --- |
 | `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
+| `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
 | `git/receive/push_attribution.rs` | Records the exact planned Git transaction and committed predecessor for PR auto-merge. |
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
 | `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |

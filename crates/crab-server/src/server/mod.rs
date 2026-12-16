@@ -206,6 +206,15 @@ impl Server {
         self.cells.clone()
     }
 
+    /// The origin of URLs handed to clients: the configured sign-in origin,
+    /// else the loopback host that a local-trust request named.
+    pub(crate) fn public_origin(&self, host: Option<&str>) -> Option<String> {
+        self.auth
+            .as_ref()
+            .map(crate::auth::Authentication::origin)
+            .or_else(|| host.map(|host| format!("http://{host}")))
+    }
+
     pub(crate) fn owns_repository(&self, proof: &crate::cells::application::OwnerProof) -> bool {
         self.owner_routing
             .as_ref()
