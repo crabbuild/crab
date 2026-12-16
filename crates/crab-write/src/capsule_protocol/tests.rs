@@ -180,20 +180,19 @@ impl crab_storage::MultipartUploadSource for MemorySource {
     }
 }
 
-#[tokio::test]
-async fn streamed_publication_stores_the_canonical_run_and_publishes_every_ref() {
+fn streamed_fixture(
+    transaction: &CapsuleTransaction,
+) -> (
+    crab_metadata::capsule_protocol::StreamedLeafRun,
+    Arc<MemorySource>,
+    CapsuleRun,
+) {
     use crab_metadata::capsule_protocol::{DetachedGitPack, DetachedPackCapsule, StreamedLeafRun};
-    let store = Store::new(Arc::new(InMemory::new()));
-    let router = StoreLayout::new(store, "repositories/streamed".to_owned());
-    let base = initialize(&router, &"1".repeat(64), "refs/heads/main")
-        .await
-        .unwrap();
-    let transaction = multi_ref_transaction(&base);
     let pack = Bytes::from(vec![7; 3 * 1024 * 1024]);
     let members = vec![vec![[4; 20]]];
     let expected = CapsuleRun::leaf_with_member_oids(
         Capsule::build(
-            &transaction,
+            transaction,
             vec![
                 CapsuleGitPack::new(
                     pack.clone(),
@@ -211,12 +210,12 @@ async fn streamed_publication_stores_the_canonical_run_and_publishes_every_ref()
         members.clone(),
     )
     .unwrap();
-    let prefix = DetachedPackCapsule::prefix(&transaction).unwrap();
+    let prefix = DetachedPackCapsule::prefix(transaction).unwrap();
     let mut hasher = blake3::Hasher::new();
     hasher.update(&prefix);
     hasher.update(&pack);
     let detached = DetachedPackCapsule::build(
-        &transaction,
+        transaction,
         DetachedGitPack {
             length: pack.len() as u64,
             blake3: blake3::hash(&pack).to_hex().to_string(),
@@ -235,6 +234,104 @@ async fn streamed_publication_stores_the_canonical_run_and_publishes_every_ref()
     wire.extend_from_slice(&pack);
     wire.extend_from_slice(run.suffix());
     let body = Arc::new(MemorySource(Bytes::from(wire)));
+    (run, body, expected)
+}
+
+#[tokio::test]
+async fn initial_streamed_publication_uses_one_metadata_write_and_supports_later_pushes() {
+    let observer = Arc::new(RecordingObserver::default());
+    let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/initial".to_owned());
+    let base = initialize(&router, &"1".repeat(64), "refs/heads/main")
+        .await
+        .unwrap();
+    let creation = multi_ref_transaction(&base);
+    let (run, body, _) = streamed_fixture(&creation);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    observer.observations.lock().unwrap().clear();
+    let published = publish_initial_streamed(&router, base, &creation, &run, body, &cancel)
+        .await
+        .unwrap();
+    let metadata = observer
+        .observations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|item| item.operation)
+        .filter(|op| {
+            !matches!(
+                op,
+                StorageOperation::MultipartStart
+                    | StorageOperation::MultipartPart
+                    | StorageOperation::MultipartComplete
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(metadata, [StorageOperation::Head, StorageOperation::Put]);
+    let root = published.record().root();
+    assert_eq!(root.generation(), 1);
+    assert_eq!(root.capsule_frontier()[0].hash(), run.hash());
+    for edit in creation.edits() {
+        assert_eq!(
+            root.refs().get(edit.ref_name()).map(String::as_str),
+            edit.new_oid()
+        );
+    }
+
+    let update = transaction(&published, Some(&"2".repeat(40)), &"5".repeat(40));
+    publish(&router, published, &update, capsule(&update))
+        .await
+        .unwrap();
+    let current = open_root(&router).await.unwrap();
+    for (name, digit) in [("refs/heads/main", "5"), ("refs/heads/feature", "3")] {
+        let head = read_ref_head(&router, current.record().root(), name)
+            .await
+            .unwrap();
+        assert_eq!(head.visible.oid(), Some(digit.repeat(40).as_str()));
+    }
+}
+
+#[tokio::test]
+async fn initial_publication_recovers_a_lost_root_reply_and_rejects_a_stale_writer() {
+    let inner = Arc::new(InMemory::new());
+    let seed = StoreLayout::new(Store::new(inner.clone()), "repositories/lost".to_owned());
+    let base = initialize(&seed, &"1".repeat(64), "refs/heads/main")
+        .await
+        .unwrap();
+    let fault = Arc::new(LostHeadReplyStore {
+        inner,
+        head_path: seed.capsule_root_path().to_string(),
+        lost: AtomicBool::new(false),
+        reject: AtomicBool::new(false),
+        reject_once: AtomicBool::new(false),
+    });
+    let router = StoreLayout::new(Store::new(fault.clone()), seed.repo_prefix().to_owned());
+    let creation = multi_ref_transaction(&base);
+    let (run, body, _) = streamed_fixture(&creation);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let published = publish_initial_streamed(&router, base.clone(), &creation, &run, body, &cancel)
+        .await
+        .unwrap();
+    assert!(fault.lost.load(Ordering::Acquire));
+    let stale = transaction(&base, None, &"6".repeat(40));
+    let (run, body, _) = streamed_fixture(&stale);
+    let result = publish_initial_streamed(&router, base, &stale, &run, body, &cancel).await;
+    assert!(matches!(result, Err(WriteError::CapsuleRootChanged { .. })));
+    assert_eq!(
+        open_root(&router).await.unwrap().record().digest(),
+        published.record().digest()
+    );
+}
+
+#[tokio::test]
+async fn streamed_publication_stores_the_canonical_run_and_publishes_every_ref() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store, "repositories/streamed".to_owned());
+    let base = initialize(&router, &"1".repeat(64), "refs/heads/main")
+        .await
+        .unwrap();
+    let transaction = multi_ref_transaction(&base);
+    let (run, body, expected) = streamed_fixture(&transaction);
     let cancel = tokio_util::sync::CancellationToken::new();
     publish_streamed(&router, base, &transaction, &run, body.clone(), &cancel)
         .await

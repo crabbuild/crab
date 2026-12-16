@@ -496,34 +496,11 @@ pub async fn publish_prepared_checked(
     publish_refs(router, base, &transaction, refs, check).await
 }
 
-/// Upload a streamed leaf run, then publish it through the same ref heads.
-///
-/// `body` must yield the run's exact wire bytes; the upload verifies them
-/// against the run's BLAKE3 identity before completing. The run is stored
-/// before any ref head is prepared, so frontier compaction reads it like any
-/// other source. Callers hold ref leases and GC fences exactly as for
-/// [`publish`], and check cancellation before calling.
-pub async fn publish_streamed(
-    router: &StoreLayout<Store>,
-    base: RootSnapshot,
+fn streamed_transaction_id(
+    base: &RootSnapshot,
     transaction: &CapsuleTransaction,
     run: &crab_metadata::capsule_protocol::StreamedLeafRun,
-    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<RootSnapshot> {
-    publish_streamed_authorized(router, base, transaction, run, body, cancel, None).await
-}
-
-/// Stream and verify the immutable run before asking its visibility authority to commit.
-pub async fn publish_streamed_authorized(
-    router: &StoreLayout<Store>,
-    base: RootSnapshot,
-    transaction: &CapsuleTransaction,
-    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
-    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
-    cancel: &tokio_util::sync::CancellationToken,
-    authority: Option<PublicationAuthority<'_>>,
-) -> Result<RootSnapshot> {
+) -> Result<String> {
     base.record().root().require_current_format()?;
     if let Some(fence) = base.record().root().gc_fence() {
         return Err(WriteError::CapsuleGcFenced {
@@ -543,29 +520,16 @@ pub async fn publish_streamed_authorized(
                     .to_owned(),
         });
     }
-    let root = base.record().root();
-    let snapshots = futures_util::stream::iter(
-        transaction
-            .edits()
-            .iter()
-            .cloned()
-            .map(|edit| async move { read_ref_head(router, root, edit.ref_name()).await }),
-    )
-    .buffered(REF_PREPARATION_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
-    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
-        if snapshot.visible.oid() != edit.expected_old() {
-            return Err(WriteError::RefChanged {
-                ref_name: edit.ref_name().to_owned(),
-                path: router
-                    .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(
-                        edit.ref_name(),
-                    ))
-                    .to_string(),
-            });
-        }
-    }
+    Ok(transaction_id)
+}
+
+async fn upload_streamed_run(
+    router: &StoreLayout<Store>,
+    transaction_id: &str,
+    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
+    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<CapsulePointer> {
     let started = Instant::now();
     let path = router.capsule_path(run.hash());
     // A retried publication finds its own content-addressed run already stored.
@@ -599,7 +563,7 @@ pub async fn publish_streamed_authorized(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git capsule publication phase finished"
     );
-    let pointer = &CapsulePointer::new(
+    Ok(CapsulePointer::new(
         run.hash(),
         run.size(),
         run.control_offset(),
@@ -608,7 +572,137 @@ pub async fn publish_streamed_authorized(
         run.level(),
         run.transaction_ids(),
         run.newest_base_root_digest(),
+    )?)
+}
+
+/// Install the first complete ref map and its verified run in one root CAS.
+///
+/// Only for an unpublished, exclusively leased import whose entire ref namespace
+/// is empty. Ordinary writers must use independent ref heads after cutover.
+pub async fn publish_initial_streamed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
+    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RootSnapshot> {
+    let transaction_id = streamed_transaction_id(&base, transaction, run)?;
+    let root = base.record().root();
+    let path = router.capsule_root_path();
+    if !root.is_pristine_origin() || transaction.plan_id().is_some() {
+        return Err(WriteError::CapsuleRootChanged {
+            path: path.to_string(),
+        });
+    }
+    let mut refs = std::collections::BTreeMap::new();
+    let mut peeled = std::collections::BTreeMap::new();
+    for edit in transaction.edits() {
+        let (None, Some(oid)) = (edit.expected_old(), edit.new_oid()) else {
+            return Err(WriteError::RefChanged {
+                ref_name: edit.ref_name().to_owned(),
+                path: path.to_string(),
+            });
+        };
+        refs.insert(edit.ref_name().to_owned(), oid.to_owned());
+        if let Some(target) = edit.peeled_oid() {
+            peeled.insert(edit.ref_name().to_owned(), target.to_owned());
+        }
+    }
+    if !refs.contains_key(root.head()) {
+        return Err(WriteError::CapsuleRootChanged {
+            path: path.to_string(),
+        });
+    }
+    let pointer = upload_streamed_run(router, &transaction_id, run, body, cancel).await?;
+    let next = root.advance(
+        base.record().digest(),
+        refs,
+        peeled,
+        vec![pointer],
+        &transaction_id,
     )?;
+    let candidate = RootRecord::encode(next)?;
+    if cancel.is_cancelled() {
+        return Err(WriteError::Cancelled);
+    }
+    // A retry after a lost response can report a conflict even though this
+    // exact run committed. Only the authenticated candidate proves success.
+    match router
+        .store()
+        .update(&path, candidate.bytes().clone(), base.etag().clone())
+        .await
+    {
+        Ok(etag) => Ok(base.committed_successor(candidate, etag)?),
+        Err(source) => match open_root(router).await {
+            Ok(actual) if actual.record().digest() == candidate.digest() => Ok(actual),
+            Ok(_) if matches!(source, StorageError::StateConflict { .. }) => {
+                Err(WriteError::CapsuleRootChanged {
+                    path: path.to_string(),
+                })
+            }
+            other => Err(WriteError::CapsuleCommitUncertain {
+                transaction_id,
+                source: Box::new(source),
+                verification: other.err().map(Box::new),
+            }),
+        },
+    }
+}
+
+/// Upload a streamed leaf run, then publish it through the same ref heads.
+///
+/// `body` must yield the run's exact wire bytes; the upload verifies them
+/// against the run's BLAKE3 identity before completing. The run is stored
+/// before any ref head is prepared, so frontier compaction reads it like any
+/// other source. Callers hold ref leases and GC fences exactly as for
+/// [`publish`], and check cancellation before calling.
+pub async fn publish_streamed(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
+    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<RootSnapshot> {
+    publish_streamed_authorized(router, base, transaction, run, body, cancel, None).await
+}
+
+/// Stream and verify the immutable run before asking its visibility authority to commit.
+pub async fn publish_streamed_authorized(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    run: &crab_metadata::capsule_protocol::StreamedLeafRun,
+    body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
+    cancel: &tokio_util::sync::CancellationToken,
+    authority: Option<PublicationAuthority<'_>>,
+) -> Result<RootSnapshot> {
+    let transaction_id = streamed_transaction_id(&base, transaction, run)?;
+    let root = base.record().root();
+    let snapshots = futures_util::stream::iter(
+        transaction
+            .edits()
+            .iter()
+            .cloned()
+            .map(|edit| async move { read_ref_head(router, root, edit.ref_name()).await }),
+    )
+    .buffered(REF_PREPARATION_CONCURRENCY)
+    .try_collect::<Vec<_>>()
+    .await?;
+    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
+        if snapshot.visible.oid() != edit.expected_old() {
+            return Err(WriteError::RefChanged {
+                ref_name: edit.ref_name().to_owned(),
+                path: router
+                    .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(
+                        edit.ref_name(),
+                    ))
+                    .to_string(),
+            });
+        }
+    }
+    let pointer = &upload_streamed_run(router, &transaction_id, run, body, cancel).await?;
     let generation = root.generation();
     let transaction_key = transaction_id.as_str();
     let prepared =

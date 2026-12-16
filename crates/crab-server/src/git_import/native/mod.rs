@@ -22,6 +22,7 @@ use crab_metadata::git_visibility::{
     GIT_VISIBILITY_EDIT_VERSION, GitVisibilityDictionary, GitVisibilityEdit, GitVisibilityObjects,
 };
 use crab_storage::Store;
+use crab_write::capsule_protocol::{publish_initial_streamed, publish_streamed};
 use futures_util::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -689,6 +690,25 @@ pub(super) struct LfsSource<'a> {
     pub(super) token: Option<&'a str>,
 }
 
+/// Staged source and the admission evidence for its pending destination.
+pub(super) struct InitialPack<'a> {
+    pub(super) staged: &'a Staged,
+    pub(super) path: &'a Path,
+    pub(super) discovered: &'a Discovered,
+    pub(super) fresh: bool,
+}
+
+// Readers fetch the root on subsequent operations. Bound the added ref map
+// independently of the much larger limit for archived source snapshots.
+const INITIAL_REF_BYTES: usize = 64 * 1024;
+
+fn compact_initial_refs(discovered: &Discovered) -> bool {
+    let names = discovered.refs.keys().chain(discovered.peeled.keys());
+    // JSON punctuation and a hex SHA-1, allowing escaping in the ref name.
+    let bytes = names.map(|name| 2 * name.len() + 46).sum::<usize>();
+    discovered.refs.len() > 1 && bytes <= INITIAL_REF_BYTES
+}
+
 /// Publish a staged pack's refs into an empty destination under ref leases and GC fences.
 ///
 /// Ruleset checks and LFS payload copies run inside the same leases, after the
@@ -697,16 +717,29 @@ pub(super) async fn publish(
     server: &crate::server::Server,
     job: &super::jobs::Writer,
     repository: &crate::repository::Repository,
-    staged_pack: (&Staged, &Path),
-    discovered: &Discovered,
+    initial: InitialPack<'_>,
     rules: &super::workflow::ImportRules,
     lfs: LfsSource<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
-    let (staged, path) = staged_pack;
-    let names = discovered.refs.keys().cloned().collect::<Vec<_>>();
+    let InitialPack {
+        staged,
+        path,
+        discovered,
+        fresh,
+    } = initial;
     let store = &repository.store;
     let head = format!("refs/heads/{}", discovered.head);
+    // Only pre-pin admission proves the entire prefix was empty. A
+    // resumed worker may inherit invisible prepared heads from a prior job.
+    let bootstrap = fresh && compact_initial_refs(discovered);
+    // No client can write this pending destination. Every attempt shares
+    // the pinned default branch lease, including retries using per-ref CAS.
+    let names = if bootstrap {
+        vec![head.clone()]
+    } else {
+        discovered.refs.keys().cloned().collect()
+    };
     let cancel = cancel.child_token();
     let source_intent = || {
         Ok::<_, ImportError>(intent::SourceIntent::new(
@@ -853,15 +886,12 @@ pub(super) async fn publish(
                 .await
                 .map_err(|error| ImportError::Setup(crate::Error::Billing(Box::new(error))))?;
         }
-        crab_write::capsule_protocol::publish_streamed(
-            &repository.layout,
-            base,
-            &transaction,
-            &run,
-            body,
-            &cancel,
-        )
-        .await?;
+        let layout = &repository.layout;
+        if bootstrap {
+            publish_initial_streamed(layout, base, &transaction, &run, body, &cancel).await?;
+        } else {
+            publish_streamed(layout, base, &transaction, &run, body, &cancel).await?;
+        }
         Ok(())
     }
     .await;
