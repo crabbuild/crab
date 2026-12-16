@@ -12,6 +12,9 @@ use crate::cells::{
 };
 
 const UPLOAD_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+// Expired sessions each new session closes. Abandoned pushes are rare, so a
+// small batch keeps up without a background scan.
+const EXPIRED_UPLOADS_PER_START: i64 = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -69,13 +72,21 @@ pub(crate) struct StartUploadInput {
     pub actor: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartedUpload {
+    pub upload: UploadRecord,
+    /// Parts of expired sessions this start closed, for the caller to delete.
+    pub expired_part_keys: Vec<String>,
+}
+
 pub(crate) struct StartUpload;
 
 impl Mutation for StartUpload {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 20;
     type Input = StartUploadInput;
-    type Output = UploadRecord;
+    type Output = StartedUpload;
 
     fn execute(
         context: &mut Transaction<'_>,
@@ -87,11 +98,15 @@ impl Mutation for StartUpload {
         }
         if let Some(existing) = load_upload(context, input.upload_id)? {
             if existing.image == input.image && existing.actor == input.actor {
-                return Ok(MutationResult::Success(existing));
+                return Ok(MutationResult::Success(StartedUpload {
+                    upload: existing,
+                    expired_part_keys: Vec::new(),
+                }));
             }
             return Err(Error::RequestConflict);
         }
         let now = now_u64(context.now_ms())?;
+        let expired_part_keys = close_expired_uploads(context, now)?;
         let expires_at_ms = now.saturating_add(UPLOAD_TTL_MS);
         context.query(
             "INSERT INTO oci_uploads
@@ -110,10 +125,51 @@ impl Mutation for StartUpload {
             ],
         )?;
         advance(context)?;
-        let record =
+        let upload =
             load_upload(context, input.upload_id)?.ok_or(Error::Invalid("upload missing"))?;
-        Ok(MutationResult::Success(record))
+        Ok(MutationResult::Success(StartedUpload {
+            upload,
+            expired_part_keys,
+        }))
     }
+}
+
+/// Cancels a bounded batch of expired sessions and returns their part keys.
+/// Append and complete already refuse expired sessions, so this only gives
+/// back the storage that abandoned pushes left behind.
+fn close_expired_uploads(context: &Transaction<'_>, now: u64) -> Result<Vec<String>> {
+    let expired = context.query(
+        "SELECT upload_id FROM oci_uploads
+         WHERE state = 'active' AND expires_at_ms <= ?
+         ORDER BY expires_at_ms
+         LIMIT ?",
+        &[
+            SqlValue::Integer(now as i64),
+            SqlValue::Integer(EXPIRED_UPLOADS_PER_START),
+        ],
+    )?;
+    let mut keys = Vec::new();
+    for row in expired.rows {
+        let upload_id = SqlValue::Blob(req_uuid(&row[0])?.as_bytes().to_vec());
+        let parts = context.query(
+            "SELECT object_key FROM oci_upload_parts WHERE upload_id = ?",
+            std::slice::from_ref(&upload_id),
+        )?;
+        for part in parts.rows {
+            keys.push(req_text(&part[0])?);
+        }
+        context.query(
+            "DELETE FROM oci_upload_parts WHERE upload_id = ?",
+            std::slice::from_ref(&upload_id),
+        )?;
+        context.query(
+            "UPDATE oci_uploads
+             SET state = 'cancelled', revision = revision + 1, updated_at_ms = ?
+             WHERE upload_id = ?",
+            &[SqlValue::Integer(now as i64), upload_id],
+        )?;
+    }
+    Ok(keys)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

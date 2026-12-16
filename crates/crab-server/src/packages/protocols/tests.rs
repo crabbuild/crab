@@ -975,3 +975,358 @@ async fn npm_publish_without_tarball_is_rejected() {
     assert_eq!(put.status(), StatusCode::BAD_REQUEST);
     close(&server).await;
 }
+
+fn npm_publish_body(version: &str) -> String {
+    let tgz = [b"\x1f\x8b\x08\x00".as_slice(), version.as_bytes()].concat();
+    json!({
+        "name": "hello",
+        "dist-tags": { "latest": version },
+        "versions": { version: { "name": "hello", "version": version } },
+        "_attachments": { format!("hello-{version}.tgz"): { "data": STANDARD.encode(tgz) } }
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_unpublish_removes_one_version_then_the_package() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "npm-admin", TokenScope::Admin).await;
+    for version in ["1.0.0", "1.1.0"] {
+        let put = send(
+            &app,
+            "PUT",
+            "/pkg/acme/js/npm/hello",
+            &tok.secret,
+            npm_publish_body(version),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+    }
+    let packument = json!({
+        "name": "hello",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": { "name": "hello", "version": "1.0.0" } }
+    });
+    // `npm unpublish hello@1.1.0` saves the packument without that version, then
+    // deletes the tarball at its URL path joined onto the registry URL.
+    let mut statuses = vec![
+        send(
+            &app,
+            "PUT",
+            "/pkg/acme/js/npm/hello/-rev/undefined",
+            &tok.secret,
+            packument.to_string(),
+        )
+        .await
+        .status(),
+        send(
+            &app,
+            "DELETE",
+            "/pkg/acme/js/npm/pkg/acme/js/npm/hello/-/hello-1.1.0.tgz/-rev/undefined",
+            &tok.secret,
+            Body::empty(),
+        )
+        .await
+        .status(),
+    ];
+    let read = json_body(
+        send(
+            &app,
+            "GET",
+            "/pkg/acme/js/npm/hello",
+            &tok.secret,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    // `npm unpublish hello --force` removes the rest.
+    for method in ["DELETE", "GET"] {
+        let uri = match method {
+            "DELETE" => "/pkg/acme/js/npm/hello/-rev/undefined",
+            _ => "/pkg/acme/js/npm/hello",
+        };
+        statuses.push(
+            send(&app, method, uri, &tok.secret, Body::empty())
+                .await
+                .status(),
+        );
+    }
+
+    let versions: Vec<&str> = read["versions"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        (statuses, read["dist-tags"].clone(), versions),
+        (
+            vec![
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND
+            ],
+            json!({ "latest": "1.0.0" }),
+            vec!["1.0.0"]
+        )
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_unpublish_needs_an_admin_token() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "npm-ci", TokenScope::Write).await;
+    let put = send(
+        &app,
+        "PUT",
+        "/pkg/acme/js/npm/hello",
+        &tok.secret,
+        npm_publish_body("1.0.0"),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    let delete = send(
+        &app,
+        "DELETE",
+        "/pkg/acme/js/npm/hello/-rev/undefined",
+        &tok.secret,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cargo_search_finds_crates_by_name() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "crates", "cargo", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "cargo-ci", TokenScope::Write).await;
+    for name in ["serde-lite", "tokio-lite"] {
+        let meta = json!({ "name": name, "vers": "0.1.0", "deps": [], "features": {},
+            "description": format!("{name} crate") });
+        let put = send(
+            &app,
+            "PUT",
+            "/pkg/acme/crates/cargo/api/v1/crates/new",
+            &tok.secret,
+            cargo_publish_body(&meta, name.as_bytes()),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::OK);
+    }
+
+    // Cargo treats `-` and `_` alike in crate names.
+    let found = json_body(
+        send(
+            &app,
+            "GET",
+            "/pkg/acme/crates/cargo/api/v1/crates?q=Serde_Lite&per_page=10",
+            &tok.secret,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        found,
+        json!({
+            "crates": [{ "name": "serde-lite", "max_version": "0.1.0", "description": "serde-lite crate" }],
+            "meta": { "total": 1 }
+        })
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maven_checksum_uploads_must_match_the_stored_file() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(&app, "acme", "java", "maven", RegistryVisibility::Private).await;
+    let tok = create_token(&app, reg.id, "deploy", TokenScope::Write).await;
+    let jar = "/pkg/acme/java/maven/com/acme/hello/1.0.0/hello-1.0.0.jar";
+    assert_eq!(
+        send(&app, "PUT", jar, &tok.secret, "jar-bytes")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let sha256 =
+        crate::packages::storage::hex_lower(&<sha2::Sha256 as sha2::Digest>::digest(b"jar-bytes"));
+
+    let mut statuses = Vec::new();
+    for checksum in [sha256.to_uppercase(), "0".repeat(64)] {
+        let uri = format!("{jar}.sha256");
+        statuses.push(
+            send(&app, "PUT", &uri, &tok.secret, checksum)
+                .await
+                .status(),
+        );
+    }
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::BAD_REQUEST]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_and_private_registries_answer_alike() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let other = create_registry(&app, "acme", "other", "npm", RegistryVisibility::Private).await;
+    let foreign = create_token(&app, other.id, "npm-ci", TokenScope::Read).await;
+    let probe = |registry: &str, credential: Option<&str>| {
+        let mut request = Request::builder()
+            .uri(format!("/pkg/acme/{registry}/npm/hello"))
+            .header("host", "localhost:8788");
+        if let Some(secret) = credential {
+            request = request.header(header::AUTHORIZATION, bearer(secret));
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+
+    let mut statuses = Vec::new();
+    for credential in [None, Some(foreign.secret.as_str())] {
+        statuses.push([
+            probe("js", credential).await.unwrap().status(),
+            probe("missing", credential).await.unwrap().status(),
+        ]);
+    }
+    assert_eq!(statuses, [[StatusCode::UNAUTHORIZED; 2]; 2]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_member_accounts_see_private_registries_as_missing() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+    let h = Harness::with_ci_key("packages").await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (organization, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", organization.simple());
+    let alice = h.login().await;
+    let created = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &alice,
+            json!({"slug": "js", "ecosystem": "npm", "display_name": "JS",
+                "description": "", "visibility": RegistryVisibility::Private}),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    h.choose_username(&bob, "bob").await;
+    let session = h.json("/api/session", &bob).await;
+    let issued: Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/personal-access-tokens",
+            &bob,
+            json!({"name": "npm", "scopes": ["repo"], "expires_in_days": 7,
+                "request_id": Uuid::now_v7(), "expected_sign_in_id": session["sign_in_id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let token = issued["credential"]["token"].as_str().unwrap();
+    let probe = |registry: &str| {
+        h.http
+            .get(format!("{}/pkg/{owner}/{registry}/npm/hello", h.origin))
+            .bearer_auth(token)
+            .send()
+    };
+
+    let statuses = [
+        probe("js").await.unwrap().status(),
+        probe("missing").await.unwrap().status(),
+    ];
+    assert_eq!(statuses, [StatusCode::NOT_FOUND; 2]);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_are_refused_rather_than_queued_when_memory_is_reserved() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "ci", TokenScope::Write).await;
+    let uri = "/pkg/acme/files/generic/tool/1.0.0/tool.bin";
+    // A write whose working memory is the whole budget leaves none for uploads.
+    let budget_mib = server.hub_writes.bytes().0 / (1024 * 1024);
+    let (held, _) = server
+        .hub_writes
+        .read_body(
+            &server,
+            "test",
+            &Default::default(),
+            Body::empty(),
+            budget_mib,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let busy = send(&app, "PUT", uri, &tok.secret, "bytes").await;
+    let retry_after = busy.headers().get(header::RETRY_AFTER).cloned();
+    drop(held);
+    let stored = send(&app, "PUT", uri, &tok.secret, "bytes").await.status();
+    assert_eq!(
+        (busy.status(), retry_after, stored),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(header::HeaderValue::from_static("1")),
+            StatusCode::CREATED
+        )
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_declaring_more_than_the_limit_are_refused_unread() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "ci", TokenScope::Write).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/pkg/acme/files/generic/tool/1.0.0/tool.bin")
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, bearer(&tok.secret))
+                .header(header::CONTENT_LENGTH, u64::MAX.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    close(&server).await;
+}

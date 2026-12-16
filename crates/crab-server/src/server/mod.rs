@@ -89,6 +89,7 @@ pub(crate) struct Server {
     pub(crate) dataset_requests: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) dataset_projections: TransferAdmission,
+    /// Memory budget for buffered Hub writes and package registry uploads.
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     #[cfg(feature = "provider-cdn")]

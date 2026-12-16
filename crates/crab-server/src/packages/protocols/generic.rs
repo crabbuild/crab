@@ -66,9 +66,8 @@ pub(super) async fn dispatch(
                 ProtocolAction::Write,
             )
             .await?;
-            let bytes = axum::body::to_bytes(body, MAX_GENERIC_UPLOAD_BYTES)
-                .await
-                .map_err(|_| ProtocolError::bad_request("Generic artifact exceeds size limit"))?;
+            let (_reservation, bytes) =
+                super::read_upload(&server, &headers, body, MAX_GENERIC_UPLOAD_BYTES).await?;
             let tags = query.tag.into_iter().filter(|t| !t.is_empty()).collect();
             let (outcome, digests, size) = stage_and_commit_asset(
                 &server,

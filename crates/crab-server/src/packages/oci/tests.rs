@@ -3774,16 +3774,73 @@ async fn token_wildcard_scope_grants_only_held_actions() {
     let app = http::router(Arc::clone(&server));
     let registry =
         create_test_registry(&app, "acme", "containers", RegistryVisibility::Private).await;
+    let admin_tok = create_test_token(&app, registry.id, "admin", TokenScope::Admin).await;
     let write_tok = create_test_token(&app, registry.id, "push", TokenScope::Write).await;
     let read_tok = create_test_token(&app, registry.id, "pull", TokenScope::Read).await;
     // containers/image (skopeo, podman) requests "*" to delete images.
     let scope = ["repository:acme/containers/app:*"];
 
+    let admin = exchange_bearer(&app, &admin_tok.secret, &scope).await;
     let write = exchange_bearer(&app, &write_tok.secret, &scope).await;
     let read = exchange_bearer(&app, &read_tok.secret, &scope).await;
     assert_eq!(
-        (granted_actions(&write), granted_actions(&read)),
-        (json!(["pull", "push", "delete"]), json!(["pull"]))
+        [&admin, &write, &read].map(|jwt| granted_actions(jwt)),
+        [
+            json!(["pull", "push", "delete"]),
+            json!(["pull", "push"]),
+            json!(["pull"])
+        ]
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_and_unreadable_repositories_answer_alike() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    create_test_registry(&app, "acme", "private", RegistryVisibility::Private).await;
+    create_test_registry(&app, "acme", "open", RegistryVisibility::Public).await;
+    let other = create_test_registry(&app, "acme", "other", RegistryVisibility::Private).await;
+    let foreign = create_test_token(&app, other.id, "pull", TokenScope::Read).await;
+    // Anonymous pull tokens are issued for public repositories only.
+    let anonymous: Value = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v2/token?service=localhost%3A8788&scope=repository:acme/open/app:pull")
+                    .header("host", "localhost:8788")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let anonymous = format!("Bearer {}", anonymous["token"].as_str().unwrap());
+    let probe = |registry: &str, credential: Option<String>| {
+        let mut request = Request::builder()
+            .uri(format!("/v2/acme/{registry}/app/manifests/latest"))
+            .header("host", "localhost:8788");
+        if let Some(credential) = credential {
+            request = request.header(header::AUTHORIZATION, credential);
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+
+    let mut statuses = Vec::new();
+    for credential in [None, Some(anonymous), Some(basic_auth(&foreign.secret))] {
+        statuses.push([
+            probe("private", credential.clone()).await.unwrap().status(),
+            probe("missing", credential).await.unwrap().status(),
+        ]);
+    }
+    assert_eq!(
+        statuses,
+        [
+            [StatusCode::UNAUTHORIZED; 2],
+            [StatusCode::UNAUTHORIZED; 2],
+            [StatusCode::NOT_FOUND; 2]
+        ]
     );
     close(&server).await;
 }

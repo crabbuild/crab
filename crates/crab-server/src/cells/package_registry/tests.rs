@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use super::{
-    ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
+    CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
     blobs::{CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput},
     manifests::{
         ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, ManifestEdgeInput,
@@ -19,7 +19,8 @@ use super::{
     },
 };
 use crate::cells::{
-    Address, MutationIdentity,
+    Address, MutationIdentity, Result,
+    application::{Mutation, MutationResult, SqlValue, Transaction},
     package_registry_catalog::{
         ActivateRegistry, ActivateRegistryInput, BeginRetireRegistry, FinishRetireRegistry,
         ListOwnerRegistries, ListOwnerRegistriesInput, ReserveOutcome, ReserveRegistry,
@@ -31,6 +32,98 @@ use crate::cells::{
 
 fn id() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
+}
+
+/// Moves an upload session's expiry back to its creation time.
+pub(super) struct ExpireUpload;
+
+impl Mutation for ExpireUpload {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 990;
+    type Input = Uuid;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, upload_id: Uuid) -> Result<MutationResult<()>> {
+        context.query(
+            "UPDATE oci_uploads SET expires_at_ms = created_at_ms WHERE upload_id = ?",
+            &[SqlValue::Blob(upload_id.as_bytes().to_vec())],
+        )?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_an_upload_reclaims_parts_of_expired_sessions() {
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+    let reg_id = Uuid::now_v7();
+    let addr = Address::PackageRegistry(reg_id);
+    client.initialize(addr).await.unwrap();
+    client
+        .command::<ConfigureRegistry>(
+            addr,
+            id(),
+            ConfigureRegistryInput {
+                id: reg_id,
+                owner: "acme".into(),
+                slug: "oci".into(),
+                ecosystem: "oci".into(),
+                display_name: "OCI".into(),
+                description: String::new(),
+                visibility: RegistryVisibility::Private,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let start = || async {
+        client
+            .command::<StartUpload>(
+                addr,
+                id(),
+                StartUploadInput {
+                    upload_id: Uuid::now_v7(),
+                    image: "app".into(),
+                    actor: "local".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .output
+    };
+    let abandoned = start().await.upload.upload_id;
+    client
+        .command::<AppendUploadPart>(
+            addr,
+            id(),
+            AppendUploadPartInput {
+                upload_id: abandoned,
+                image: "app".into(),
+                expected_offset: 0,
+                length: 4,
+                object_key: "abandoned-part".into(),
+                sha256: "aa".repeat(32),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .command::<ExpireUpload>(addr, id(), abandoned)
+        .await
+        .unwrap();
+
+    let reclaimed = [start().await, start().await].map(|started| started.expired_part_keys);
+
+    assert_eq!(reclaimed, [vec!["abandoned-part".to_owned()], Vec::new()]);
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

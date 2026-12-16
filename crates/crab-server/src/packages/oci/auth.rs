@@ -406,31 +406,37 @@ pub(crate) async fn authorize_repo(
             OciError::unauthorized(Some(bearer_challenge(server, headers, Some(&scope_hint))))
         })?;
         let claims = data.claims;
-        let Some(registry) = record else {
-            return Err(OciError::new(
-                OciErrorCode::NameUnknown,
-                "repository name not known",
-            ));
-        };
         if claims.anonymous {
-            if action == OciAction::Pull && registry.visibility == RegistryVisibility::Public {
-                return Ok(AuthorizedOci {
-                    registry,
-                    actor: "anonymous".into(),
-                });
-            }
-            return Err(OciError::unauthorized(Some(bearer_challenge(
-                server,
-                headers,
-                Some(&scope_hint),
-            ))));
+            return match record {
+                Some(registry)
+                    if action == OciAction::Pull
+                        && registry.visibility == RegistryVisibility::Public =>
+                {
+                    Ok(AuthorizedOci {
+                        registry,
+                        actor: "anonymous".into(),
+                    })
+                }
+                _ => Err(OciError::unauthorized(Some(bearer_challenge(
+                    server,
+                    headers,
+                    Some(&scope_hint),
+                )))),
+            };
         }
+        let Some(registry) = record else {
+            return Err(name_unknown());
+        };
 
         if let (Some(token_reg_id), Some(token_id), Some(digest_hex)) =
             (claims.registry_id, claims.token_id, claims.token_digest)
         {
             if token_reg_id != registry.id {
-                return Err(OciError::denied("token is scoped to a different registry"));
+                return Err(unless_visible(
+                    &registry,
+                    false,
+                    OciError::denied("token is scoped to a different registry"),
+                ));
             }
             let verified =
                 verify_claim_package_token(server, token_reg_id, token_id, &digest_hex).await?;
@@ -453,11 +459,15 @@ pub(crate) async fn authorize_repo(
                     Some(&scope_hint),
                 ))));
             };
-            if pat_allowed_actions(server, &principal, &registry, &[action])
-                .await?
-                .is_empty()
-            {
-                return Err(OciError::denied("insufficient permissions for registry"));
+            let allowed =
+                pat_allowed_actions(server, &principal, &registry, &[OciAction::Pull, action])
+                    .await?;
+            if !allowed.contains(&action) {
+                return Err(unless_visible(
+                    &registry,
+                    allowed.contains(&OciAction::Pull),
+                    OciError::denied("insufficient permissions for registry"),
+                ));
             }
         } else {
             return Err(OciError::unauthorized(Some(bearer_challenge(
@@ -501,13 +511,14 @@ pub(crate) async fn authorize_repo(
                 ))));
             };
             let Some(registry) = record else {
-                return Err(OciError::new(
-                    OciErrorCode::NameUnknown,
-                    "repository name not known",
-                ));
+                return Err(name_unknown());
             };
             if registry.id != registry_id {
-                return Err(OciError::denied("token is scoped to a different registry"));
+                return Err(unless_visible(
+                    &registry,
+                    false,
+                    OciError::denied("token is scoped to a different registry"),
+                ));
             }
             if !scope_allows_action(verified.scope, action) {
                 return Err(OciError::denied("insufficient token scope"));
@@ -519,14 +530,17 @@ pub(crate) async fn authorize_repo(
         }
         BasicCred::PersonalToken(principal) => {
             let Some(registry) = record else {
-                return Err(OciError::new(
-                    OciErrorCode::NameUnknown,
-                    "repository name not known",
-                ));
+                return Err(name_unknown());
             };
-            let allowed = pat_allowed_actions(server, &principal, &registry, &[action]).await?;
+            let allowed =
+                pat_allowed_actions(server, &principal, &registry, &[OciAction::Pull, action])
+                    .await?;
             if !allowed.contains(&action) {
-                return Err(OciError::denied("insufficient permissions for registry"));
+                return Err(unless_visible(
+                    &registry,
+                    allowed.contains(&OciAction::Pull),
+                    OciError::denied("insufficient permissions for registry"),
+                ));
             }
             let actor = principal
                 .identity()
@@ -555,6 +569,20 @@ pub(crate) async fn authorize_repo(
                 Some(&scope_hint),
             ))))
         }
+    }
+}
+
+fn name_unknown() -> OciError {
+    OciError::new(OciErrorCode::NameUnknown, "repository name not known")
+}
+
+/// Callers that cannot pull a registry get the answer an unknown name gets, so
+/// responses never reveal whether a private registry exists.
+fn unless_visible(registry: &RegistryRecord, can_pull: bool, err: OciError) -> OciError {
+    if can_pull || registry.visibility == RegistryVisibility::Public {
+        err
+    } else {
+        name_unknown()
     }
 }
 
@@ -708,61 +736,51 @@ async fn pat_allowed_actions(
         issuer: identity.issuer.clone(),
         subject: identity.subject.clone(),
     };
-    let is_member = identity_belongs_to_owner(server, &key, &registry.owner).await?;
-    let mut allowed = Vec::new();
-    for &action in requested {
-        let permit = match action {
-            OciAction::Pull => {
-                registry.visibility == RegistryVisibility::Public
-                    || (has_repo_scope
-                        && (is_member || registry.visibility == RegistryVisibility::Internal)
-                        && (is_member
-                            || identity_is_any_org_member(server, &key, &registry.owner).await?))
-            }
-            OciAction::Push | OciAction::Delete => has_repo_scope && is_member,
-        };
-        if permit {
-            allowed.push(action);
-        }
-    }
-    Ok(allowed)
+    let role = owner_role(server, &key, &registry.owner).await?;
+    let member = has_repo_scope && role.is_some();
+    Ok(requested
+        .iter()
+        .copied()
+        .filter(|action| match action {
+            OciAction::Pull => member || registry.visibility == RegistryVisibility::Public,
+            OciAction::Push => member,
+            // Deleting is registry administration, as in the management API.
+            OciAction::Delete => has_repo_scope && role == Some(OrgRole::Owner),
+        })
+        .collect())
 }
 
-async fn identity_is_any_org_member(
+/// The caller's role in the organization that owns a registry, or `None` when
+/// they are not an active member.
+pub(crate) async fn owner_role(
     server: &Server,
     identity: &IdentityKey,
     owner: &str,
-) -> Result<bool, OciError> {
-    identity_belongs_to_owner(server, identity, owner).await
-}
-
-pub(crate) async fn identity_belongs_to_owner(
-    server: &Server,
-    identity: &IdentityKey,
-    owner: &str,
-) -> Result<bool, OciError> {
-    let Ok(actor) = crate::repository::access::actor_id(server, identity.clone()).await else {
-        return Ok(false);
-    };
-    let Some(actor_id) = actor else {
-        return Ok(false);
+) -> Result<Option<OrgRole>, OciError> {
+    let Ok(Some(actor_id)) = crate::repository::access::actor_id(server, identity.clone()).await
+    else {
+        return Ok(None);
     };
     let cells = cells(server)?;
-    if let Ok(observed) = cells
+    let Ok(observed) = cells
         .query::<ResolveOrganizationHandle>(Address::Directory, None, owner.to_owned())
         .await
-        && let Some(org_id) = observed.output
-    {
-        return Ok(cells
-            .query::<GetOrganization>(
-                Address::Organization(org_id),
-                None,
-                Caller { actor: actor_id },
-            )
-            .await
-            .is_ok_and(|res| res.output.is_some()));
-    }
-    Ok(false)
+    else {
+        return Ok(None);
+    };
+    let Some(org_id) = observed.output else {
+        return Ok(None);
+    };
+    Ok(cells
+        .query::<GetOrganization>(
+            Address::Organization(org_id),
+            None,
+            Caller { actor: actor_id },
+        )
+        .await
+        .ok()
+        .and_then(|res| res.output)
+        .map(|view| view.role))
 }
 
 pub(crate) async fn authorize_owner_management(

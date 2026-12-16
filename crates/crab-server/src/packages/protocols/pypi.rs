@@ -147,7 +147,11 @@ async fn handle_simple_root(
     .await?;
     let summaries = cells(server)
         .map_err(ProtocolError::from)?
-        .query::<ListPackageSummaries>(Address::PackageRegistry(auth.registry.id), None, ())
+        .query::<ListPackageSummaries>(
+            Address::PackageRegistry(auth.registry.id),
+            None,
+            String::new(),
+        )
         .await?
         .output;
 
@@ -327,9 +331,8 @@ async fn handle_twine_upload(
     let boundary = extract_multipart_boundary(content_type)
         .ok_or_else(|| ProtocolError::bad_request("missing multipart boundary parameter"))?;
 
-    let raw = axum::body::to_bytes(body, MAX_PYPI_UPLOAD_BYTES)
-        .await
-        .map_err(|_| ProtocolError::bad_request("PyPI upload body exceeds limit"))?;
+    let (_reservation, raw) =
+        super::read_upload(server, headers, body, MAX_PYPI_UPLOAD_BYTES).await?;
     let mut form = parse_multipart(&raw, &boundary)?;
 
     let raw_name = form

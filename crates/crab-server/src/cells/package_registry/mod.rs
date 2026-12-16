@@ -378,6 +378,8 @@ pub(in crate::cells) fn dispatch_mutation(
         tokens::CreateToken::ID => invoke_mutation::<tokens::CreateToken>(context, input),
         tokens::RevokeToken::ID => invoke_mutation::<tokens::RevokeToken>(context, input),
         uploads::StartUpload::ID => invoke_mutation::<uploads::StartUpload>(context, input),
+        #[cfg(test)]
+        tests::ExpireUpload::ID => invoke_mutation::<tests::ExpireUpload>(context, input),
         uploads::AppendUploadPart::ID => {
             invoke_mutation::<uploads::AppendUploadPart>(context, input)
         }

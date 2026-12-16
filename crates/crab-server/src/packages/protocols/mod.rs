@@ -22,12 +22,14 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use serde_json::json;
 use sha2::{Digest as _, Sha256, Sha512};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
     auth::personal_tokens::Scope as PatScope,
     cells::{
         Address,
         directory::IdentityKey,
+        organization::Role as OrgRole,
         package_registry::RegistryVisibility,
         package_registry::{
             RegistryRecord,
@@ -36,10 +38,10 @@ use crate::{
             tokens::TokenScope,
         },
     },
+    huggingface::WriteRefusal,
     packages::{
-        PackageError, cell_identity, cells, get_registry_by_id,
-        oci::auth::identity_belongs_to_owner, package_storage, parse_token_secret,
-        resolve_registry, verify_registry_token,
+        PackageError, cell_identity, cells, get_registry_by_id, oci::auth::owner_role,
+        package_storage, parse_token_secret, resolve_registry, verify_registry_token,
     },
     server::{Server, http::is_local_host},
 };
@@ -175,6 +177,15 @@ impl ProtocolError {
         }
     }
 
+    fn too_large(maximum: usize) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "too_large",
+            message: format!("this server accepts uploads of up to {maximum} bytes"),
+            challenge: false,
+        }
+    }
+
     pub(crate) fn range_not_satisfiable() -> Self {
         Self {
             status: StatusCode::RANGE_NOT_SATISFIABLE,
@@ -223,6 +234,10 @@ impl IntoResponse for ProtocolError {
                 ),
             );
         }
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
         resp
     }
 }
@@ -235,80 +250,120 @@ pub(crate) async fn authorize_protocol(
     expected_ecosystem: &str,
     action: ProtocolAction,
 ) -> Result<AuthorizedProtocol, ProtocolError> {
-    let Some(route) = resolve_registry(server, owner, registry_slug).await? else {
-        return Err(ProtocolError::not_found("package registry not found"));
+    let registry = match resolve_registry(server, owner, registry_slug).await? {
+        Some(route) => get_registry_by_id(server, route.registry_id)
+            .await?
+            .filter(|registry| registry.ecosystem == expected_ecosystem),
+        None => None,
     };
-    let Some(registry) = get_registry_by_id(server, route.registry_id).await? else {
-        return Err(ProtocolError::not_found("package registry not found"));
-    };
-    if registry.ecosystem != expected_ecosystem {
-        return Err(ProtocolError::not_found("ecosystem mismatch for registry"));
-    }
-
-    let raw_secret = extract_auth_secret(headers)?;
-    match raw_secret {
-        None => {
-            if action == ProtocolAction::Read && registry.visibility == RegistryVisibility::Public {
-                return Ok(AuthorizedProtocol {
+    // Unknown registries answer exactly like ones the caller cannot read, so a
+    // response never reveals whether a private registry exists.
+    let Some(secret) = extract_auth_secret(headers)? else {
+        return match registry {
+            Some(registry)
+                if action == ProtocolAction::Read
+                    && registry.visibility == RegistryVisibility::Public =>
+            {
+                Ok(AuthorizedProtocol {
                     registry,
                     actor: "anonymous".into(),
-                });
+                })
             }
-            Err(ProtocolError::unauthorized(
+            _ => Err(ProtocolError::unauthorized(
                 "authentication required for package registry",
-            ))
+            )),
+        };
+    };
+    if parse_token_secret(&secret).is_some() {
+        let verified = match &registry {
+            Some(registry) => verify_registry_token(server, registry.id, &secret).await?,
+            None => None,
+        };
+        let (Some(registry), Some(verified)) = (registry, verified) else {
+            return Err(ProtocolError::unauthorized("invalid or revoked token"));
+        };
+        if !scope_allows_protocol_action(verified.scope, action) {
+            return Err(ProtocolError::forbidden(
+                "registry token scope is insufficient for this operation",
+            ));
         }
-        Some(secret) => {
-            if parse_token_secret(&secret).is_some() {
-                let Some(verified) = verify_registry_token(server, registry.id, &secret).await?
-                else {
-                    return Err(ProtocolError::unauthorized("invalid or revoked token"));
-                };
-                if !scope_allows_protocol_action(verified.scope, action) {
-                    return Err(ProtocolError::forbidden(
-                        "registry token scope is insufficient for this operation",
-                    ));
-                }
-                return Ok(AuthorizedProtocol {
-                    registry,
-                    actor: format!("token:{}", verified.token_id),
-                });
-            }
-            if let Some(auth) = &server.auth
-                && let Some(principal) = auth.verify_oci_personal_token(&secret).await
-            {
-                let Some(identity) = principal.identity() else {
-                    return Err(ProtocolError::unauthorized("invalid credential"));
-                };
-                let key = IdentityKey {
-                    issuer: identity.issuer.clone(),
-                    subject: identity.subject.clone(),
-                };
-                let is_member = identity_belongs_to_owner(server, &key, &registry.owner)
-                    .await
-                    .map_err(|_| ProtocolError::unavailable("failed to verify membership"))?;
-                let has_repo = principal
-                    .personal_token()
-                    .is_some_and(|pat| pat.has(PatScope::Repo));
-                let allowed = match action {
-                    ProtocolAction::Read => {
-                        registry.visibility == RegistryVisibility::Public || (has_repo && is_member)
-                    }
-                    ProtocolAction::Write | ProtocolAction::Delete => has_repo && is_member,
-                };
-                if !allowed {
-                    return Err(ProtocolError::forbidden(
-                        "account permissions are insufficient for this organization registry",
-                    ));
-                }
-                return Ok(AuthorizedProtocol {
-                    registry,
-                    actor: format!("{}:{}", identity.issuer, identity.subject),
-                });
-            }
-            Err(ProtocolError::unauthorized("invalid package credential"))
-        }
+        return Ok(AuthorizedProtocol {
+            registry,
+            actor: format!("token:{}", verified.token_id),
+        });
     }
+    let Some(principal) = (match &server.auth {
+        Some(auth) => auth.verify_oci_personal_token(&secret).await,
+        None => None,
+    }) else {
+        return Err(ProtocolError::unauthorized("invalid package credential"));
+    };
+    let Some(identity) = principal.identity() else {
+        return Err(ProtocolError::unauthorized("invalid credential"));
+    };
+    let key = IdentityKey {
+        issuer: identity.issuer.clone(),
+        subject: identity.subject.clone(),
+    };
+    let role = match &registry {
+        Some(registry) => owner_role(server, &key, &registry.owner)
+            .await
+            .map_err(|_| ProtocolError::unavailable("failed to verify membership"))?,
+        None => None,
+    };
+    let has_repo = principal
+        .personal_token()
+        .is_some_and(|pat| pat.has(PatScope::Repo));
+    let member = has_repo && role.is_some();
+    let Some(registry) =
+        registry.filter(|registry| member || registry.visibility == RegistryVisibility::Public)
+    else {
+        return Err(ProtocolError::not_found("package registry not found"));
+    };
+    let allowed = match action {
+        ProtocolAction::Read => true,
+        ProtocolAction::Write => member,
+        // Deleting is registry administration, as in the management API.
+        ProtocolAction::Delete => has_repo && role == Some(OrgRole::Owner),
+    };
+    if !allowed {
+        return Err(ProtocolError::forbidden(
+            "account permissions are insufficient for this organization registry",
+        ));
+    }
+    Ok(AuthorizedProtocol {
+        registry,
+        actor: format!("{}:{}", identity.issuer, identity.subject),
+    })
+}
+
+/// Reads a buffered upload after reserving memory for it in the budget shared
+/// with Hub writes, so concurrent large publishes get a retryable 503 instead
+/// of exhausting memory. Hold the reservation until the upload is stored.
+pub(crate) async fn read_upload(
+    server: &Server,
+    headers: &HeaderMap,
+    body: Body,
+    maximum: usize,
+) -> Result<(OwnedSemaphorePermit, Bytes), ProtocolError> {
+    server
+        .hub_writes
+        .read_body(server, "package", headers, body, 0, maximum)
+        .await
+        .map_err(|refusal| match refusal {
+            WriteRefusal::TooLarge(maximum) => ProtocolError::too_large(maximum),
+            WriteRefusal::Busy => {
+                ProtocolError::unavailable("upload capacity is busy; retry shortly")
+            }
+            WriteRefusal::TimedOut => ProtocolError {
+                status: StatusCode::REQUEST_TIMEOUT,
+                code: "timeout",
+                message: "timed out receiving the upload".into(),
+                challenge: false,
+            },
+            WriteRefusal::InvalidLength => ProtocolError::bad_request("invalid content length"),
+            WriteRefusal::Unreadable => ProtocolError::bad_request("the upload could not be read"),
+        })
 }
 
 fn extract_auth_secret(headers: &HeaderMap) -> Result<Option<String>, ProtocolError> {

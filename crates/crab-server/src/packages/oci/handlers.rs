@@ -245,7 +245,7 @@ async fn handle_upload_initiate(
 
     let upload_id = Uuid::now_v7();
     let cells = cells(server)?;
-    let upload = cells
+    let started = cells
         .command::<StartUpload>(
             Address::PackageRegistry(auth.registry.id),
             cell_identity()?,
@@ -257,8 +257,11 @@ async fn handle_upload_initiate(
         )
         .await?
         .output;
+    package_storage(server)?
+        .delete_keys_best_effort(&started.expired_part_keys)
+        .await;
     let mut response = StatusCode::ACCEPTED.into_response();
-    set_upload_progress_headers(&mut response, repo, upload.upload_id, 0)?;
+    set_upload_progress_headers(&mut response, repo, started.upload.upload_id, 0)?;
     Ok(with_v2_header(response))
 }
 

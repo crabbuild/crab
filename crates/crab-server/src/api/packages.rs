@@ -7,7 +7,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -267,7 +267,7 @@ async fn summarize_registry_usage(
     }
 
     let Ok(res) = registry_cells
-        .query::<ListPackageSummaries>(addr, None, ())
+        .query::<ListPackageSummaries>(addr, None, String::new())
         .await
     else {
         return RegistryUsageSummary::default();
@@ -1026,7 +1026,7 @@ async fn set_alias_handler(
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
-    let actor = authorize_owner_management(&server, &principal, &record.owner, false).await?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
     let outcome = cells(&server)?
         .command::<SetTagAlias>(
             Address::PackageRegistry(registry_id),
@@ -1201,7 +1201,7 @@ async fn list_packages_handler(
         .ok_or(PackageError::NotFound)?;
     let _actor = authorize_owner_management(&server, &principal, &record.owner, false).await?;
     let packages = cells(&server)?
-        .query::<ListPackageSummaries>(Address::PackageRegistry(registry_id), None, ())
+        .query::<ListPackageSummaries>(Address::PackageRegistry(registry_id), None, String::new())
         .await?
         .output;
     Ok(Json(PackagesListResponse { packages }))
@@ -1527,6 +1527,7 @@ async fn upload_package_asset_handler(
     Extension(principal): Extension<Principal>,
     Path(registry_id): Path<Uuid>,
     Query(query): Query<UploadAssetQuery>,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<PublishPackageOutcome>), ApiPkgError> {
     let package = query.package.trim().to_owned();
@@ -1545,9 +1546,16 @@ async fn upload_package_asset_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
-    let bytes = axum::body::to_bytes(body, MAX_UI_ASSET_UPLOAD_BYTES)
-        .await
-        .map_err(|_| PackageError::Invalid("uploaded asset exceeds 64 MiB browser upload limit"))?;
+    let (_reservation, bytes) =
+        protocols::read_upload(&server, &headers, body, MAX_UI_ASSET_UPLOAD_BYTES)
+            .await
+            .map_err(|error| match error.status {
+                StatusCode::SERVICE_UNAVAILABLE => PackageError::Unavailable,
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    PackageError::Invalid("uploaded asset exceeds 64 MiB browser upload limit")
+                }
+                _ => PackageError::Invalid("uploaded asset could not be read"),
+            })?;
     let digests = protocols::asset_digests(bytes.clone())
         .await
         .ok_or(PackageError::Unavailable)?;
