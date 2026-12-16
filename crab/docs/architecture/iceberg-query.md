@@ -1,10 +1,10 @@
 # Server-side SQL for Crab Tables
 
-**Crab v2 preview, 15 December 2026.** The synchronous worker
-supports bounded scans and distributed execution on up to four replicas. The asynchronous
-service and general distributed planning remain proposals. The
+**Crab v2 preview, 15 December 2026.** The native worker supports foreground
+and background scans on up to four replicas. Dedicated worker pools and
+general distributed planning remain proposals. The
 [Tables workbench](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
-uses the synchronous endpoint. A separate local preview runs DuckDB in the browser.
+uses the same endpoint for both modes. A separate local preview runs DuckDB in the browser.
 
 ## Native worker preview
 
@@ -45,6 +45,45 @@ The synchronous response is an Arrow IPC stream with `Cache-Control: no-store`.
 `X-Crab-Commit` gives the full Git commit. `X-Crab-Table-Inputs` contains
 a JSON array with each alias, table UUID, schema ID and snapshot ID as a
 string or null. Read the Arrow schema before decoding numeric results.
+
+### Background requests and retention
+
+Append `?background=true` to the same POST. HTTP 202 returns `{"id":"…"}`
+once the Repository Cell commits a run ID and Git binding together.
+Accepted work continues after the HTTP client leaves. Use the same
+UUIDv7 and body to retry a lost acknowledgement. A changed statement, actor,
+mode or repository generation conflicts. A retry can return an ID whose
+result has already rotated out. Start a new request for a fresh execution.
+
+- GET `/api/repos/{owner}/{name}/tables/queries` lists the caller's runs,
+  newest first, inside the repository's 24-entry window. Active attempts
+  survive rollover. The response includes statement digests, timestamps,
+  execution status and successful input profiles. SQL text stays out of
+  the receipts. Distributed checkpoints can contain the original request.
+- GET the same URL with `?result=<id>` for one completed background Arrow
+  stream with the original commit and input headers. Both reads recheck
+  compute and repository access. An inaccessible or rotated result returns
+  404 to an otherwise authorized reader. Removing compute blocks both reads.
+- Results over 64 KiB get status `result_too_large` with the measured size.
+  Foreground output stays ephemeral. An admission evicts the oldest inactive
+  entry and deletes its result atomically when full. Idle repositories keep
+  these records indefinitely. This window cannot serve as a compliance log.
+- A lost local attempt becomes interrupted after its lease. Once a distributed
+  plan is registered, a replacement coordinator can finish under a new lease
+  and publish to the original ID. The receipt outlives the 15-minute retry
+  window by one lease for recovery. Shutdown can cancel a running attempt.
+
+For a single local query, admission and completion still use two Cell mutations.
+Each touches one metadata page. Completion adds at most one encoded result
+document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
+base64 plus a metadata document bounded by 128 KiB. This excludes Cell
+replication, journal and backup overhead. Opening history makes one HTTP
+request and reads no table files. An explicit result download reads one
+result document. There is no idle polling, table LIST, HEAD or GET for
+history or result reads. Object storage costs for Cell persistence depend
+on the deployment and compaction schedule.
+
+### Execution and admission
 
 - The [shared reader](../../../crates/crab-server/src/iceberg/snapshot.rs)
   captures a native GC claim for the view used for Git lookups. Overlapping
@@ -89,10 +128,14 @@ string or null. Read the Arrow schema before decoding numeric results.
   the smaller of CPU job credits and half the effective memory divided
   by 544 MiB, clamped to one through four slots. With enough credits,
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
-  Requests that encounter a full pool or node pressure receive HTTP 503.
+  Each replica admits up to eight coordinators including waiters, two
+  per account and three per organization across repositories. Accepted
+  contenders queue in arrival order for up to two seconds. Pressure,
+  queue saturation and timeouts return HTTP 503. The replica limits do
+  not enforce a fleet-wide CPU, scan or monetary budget.
   It shares bulk read admission and gives planning and execution a 45-second
   deadline. It rechecks current access before dispatch and delivery.
-  Disconnect and shutdown cancel the attempt. A stale lease cannot release
+  Disconnect cancels foreground work. Shutdown cancels both modes. A stale lease cannot release
   a successor or deliver output. A retry with changed inputs returns 409.
 - The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
   accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
@@ -106,7 +149,9 @@ string or null. Read the Arrow schema before decoding numeric results.
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
   [selected ranges](#range-planning) and rows. DataFusion receives a
-  128 MiB operator pool with internal operator spill disabled. The
+  128 MiB operator pool and a private scratch directory with a 512 MiB
+  spill reservation per native worker. Operators that support spill can
+  use this directory. Other allocations can still fail. The
   distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
@@ -406,6 +451,13 @@ phase. The fixture runs three Cellar hosts in one process, each with a
 4 GiB admission profile and separate native worker children. A profile
 sets admission limits. It does not impose an OS memory limit.
 
+The mixed run compares p95 latency for a one-commit Git history page and
+the Tables catalog before and during SQL. Each phase issues 20 reads of
+each endpoint and checks the returned Git head. These are 80 extra HTTP
+requests per drill. Compare each measurement with the deployment's latency
+budget before allowing more capacity. These probes exclude push latency
+and do not simulate a provider outage.
+
 On a shared Mac, the debug build matched Spark 4.0.3 and Iceberg Java
 1.11.0 on a 108,000-row grouped scan. Three mappers exchanged 1,310,856
 bytes, exceeding their former combined 786,432-byte limit. Each reducer
@@ -663,6 +715,30 @@ and memory pressure varied on the same host. Sharing reduced storage
 traffic, but p95 increased in three pairs. Repeat on isolated hosts with
 per-stage latency and memory measurements before setting a latency target.
 Sustained pressure and repeated failover across physical hosts remain open.
+
+#### Local recovery drill
+
+Use a mounted scratch directory for `TMPDIR`. Install RustFS and the AWS
+CLI and use the pinned boto3 and PyIceberg interpreter from the architecture
+workflow. Build the server and UI above. Use the two **libtest executables**
+printed by the following commands.
+
+```sh
+cargo test -p crab-server --locked --lib --no-run
+cargo test -p crab-cli --locked --lib --no-run
+"$CRAB_ICEBERG_PYTHON" -B crates/crab-server/tests/qualify_iceberg_recovery.py \
+  "$SERVER_TEST" "$CLI_TEST" --repeats 2
+```
+
+The [runner](../../../crates/crab-server/tests/qualify_iceberg_recovery.py)
+creates a loopback RustFS process with random credentials and a versioned
+bucket. It runs isolated provider, repository GC and recovery tests and checks
+the stopped prefix against a fresh copy. Copy cost scales with the entire
+fixture. Include one full source read, destination write and verification
+read per object plus version listing, inventories and tags. Only run against
+disposable fixtures. Add `--crash` for the longer two-process coordinator
+kill test. Copy integrity does not prove that a restored service can reopen
+the tables. The full release gate separately starts a fresh server.
 
 #### Measured data and delete requests
 
@@ -1197,8 +1273,9 @@ decoder to make types align.
 submits one query at a time per workbench. The browser checks the returned
 commit, aliases and snapshots before displaying Arrow results and scan metrics.
 Stopping aborts the synchronous request and discards its result. Worker cleanup
-is subject to disconnect detection and execution deadlines. No job history,
-resumption or persistent result pages are exposed in this UI.
+is subject to disconnect detection and execution deadlines. **Run in background** adds a
+private receipt to [query history](#background-requests-and-retention).
+Refresh on demand and open small retained results for charting and export.
 
 ### Proposed asynchronous workflow
 

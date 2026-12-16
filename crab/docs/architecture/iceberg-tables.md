@@ -146,6 +146,34 @@ spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
   sql report.sql --explain
 ```
 
+### Operator quality checks
+
+Use a trusted SQL file that returns one row per violation, for example
+`SELECT id FROM crab.analytics.sales WHERE id IS NULL`. The checker requests
+a single constant if a violation exists. A scheduled runner can collect
+the JSON status, SQL digest and elapsed milliseconds from stdout. Exit 0
+means pass, 2 indicates a violation on a completed check, and an engine
+exception fails the job. Command-line errors also exit 2, so require the
+JSON status. Keep SQL and exception logs restricted to operators.
+
+```sh
+spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+  --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
+  check violations.sql
+
+python3 crates/crab-server/deploy/iceberg_jobs.py trino-check violations.sql \
+  --coordinator "$TRINO_ORIGIN" --user "$TRINO_USER" --catalog crab
+```
+
+Trino uses the coordinator's preconfigured Crab catalog. Install the
+workflow's Trino client and provide `TRINO_JWT` from the operator's secret
+store. Use a read-only identity and HTTPS. Schedule these commands in an
+external scheduler with concurrency one, a timeout and a scan budget.
+Even a one-row violation check may read the full selected snapshot.
+Crab does not install a timer or run operator jobs with browser credentials.
+
+### Rewrite options
+
 The [rewrite procedure](https://iceberg.apache.org/docs/latest/spark-procedures/#rewrite_data_files)
 groups files by partition and applies deletes through Iceberg. Specify
 `--sort` repeatedly for ascending top-level keys or omit it for bin packing.
@@ -1015,6 +1043,11 @@ maintenance on up to two of them concurrently. Settings bind to the repository's
   metadata and keep their snapshots.
 - **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
   up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
+  Planning allows one list up to 32 MiB and up to 128 manifests totaling
+  32 MiB. The planner skips a group over budget before fetching manifests.
+  A cold list and two manifests cost three GETs. On a versioned store,
+  unchanged cached projections cost three HEADs with zero body bytes.
+  The planner still reads selected data and publication verifies the result.
   The data files must have matching Parquet schemas and metadata. Tables with
   active delete files, a non-default sort order, encryption, or other file
   formats are skipped. The rewrite preserves Parquet row groups and field IDs.
