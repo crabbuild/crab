@@ -922,6 +922,8 @@ test("organization owners delete and restore repositories", async ({
       return route.fulfill({ json: { version: 0, enabled: ["merge_commit"] } });
     if (pathname.endsWith("/pulls/recent-pushes"))
       return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/releases"))
+      return route.fulfill({ json: { items: [], next: null } });
     if (pathname === deletion) {
       if (request.method() === "GET")
         return route.fulfill({

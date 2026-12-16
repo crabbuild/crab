@@ -154,9 +154,11 @@ export function repoHref(
     suffix =
       action === "new"
         ? "/releases/new"
-        : release
-          ? `/releases/${action === "edit" ? "edit" : "tag"}/${encodeURIComponent(release)}`
-          : "/releases";
+        : action === "latest" && !release
+          ? "/releases/latest"
+          : release
+            ? `/releases/${action === "edit" ? "edit" : "tag"}/${encodeURIComponent(release)}`
+            : "/releases";
   } else if (view === "settings") {
     suffix = `/settings${section && section !== "general" ? `/${section === "members" ? "access" : section}` : ""}`;
   } else {
@@ -349,6 +351,8 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
       if (!tail.length) return { ...route, view: "releases" };
       if (tail[0] === "new" && tail.length === 1)
         return { ...route, view: "releases", action: "new" };
+      if (tail[0] === "latest" && tail.length === 1)
+        return { ...route, view: "releases", action: "latest" };
       if (["tag", "edit"].includes(tail[0]) && tail[1])
         return {
           ...route,

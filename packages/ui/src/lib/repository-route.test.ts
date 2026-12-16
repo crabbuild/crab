@@ -180,6 +180,11 @@ describe("GitHub repository addresses", () => {
       { action: "new" },
     ],
     [
+      { view: "releases", action: "latest" },
+      "/team/repo.name/releases/latest",
+      { action: "latest" },
+    ],
+    [
       { view: "settings", section: "members" },
       "/team/repo.name/settings/access",
       { section: "members" },
