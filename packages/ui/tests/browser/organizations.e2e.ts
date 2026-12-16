@@ -316,6 +316,8 @@ async function fixture(page: Page) {
         },
       });
     }
+    if (path.startsWith("/api/actors/by-handle/") || path === "/api/profile")
+      return route.fulfill({ status: 404 });
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
   return state;

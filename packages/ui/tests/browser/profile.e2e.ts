@@ -51,6 +51,14 @@ async function fixture(page: Page, suggestedHandle?: string) {
     }
     if (path === `/api/actors/${id}`)
       return route.fulfill({ json: state.profile });
+    if (path === `/api/actors/${id}/repositories`) {
+      state.reads.push(request.url());
+      return route.fulfill({ json: { repositories: [], next: null } });
+    }
+    if (path === "/api/profile/review-availability")
+      return route.fulfill({
+        json: { version: 0, busy: false, expires_at_ms: null },
+      });
     expect(path).toBe("/api/profile");
     if (!state.ready)
       return route.fulfill({
@@ -492,4 +500,218 @@ test("local sessions retain profile access without presenting SSO sign-out or Gi
   await expect(
     page.getByRole("heading", { name: "Public profile", exact: true }),
   ).toBeVisible();
+});
+
+test("personal home page resolves /{handle}/ with popular repositories, contribution heatmap, and organizations", async ({
+  page,
+}) => {
+  const actorId = "01900000-0000-7000-8000-000000000099";
+  const orgId = "01900000-0000-7000-8000-0000000000aa";
+  const now = Date.now();
+  const profile: Profile = {
+    id: actorId,
+    handle: "forhappy",
+    name: "Haiping Fu",
+    version: 1,
+    created_at_ms: now - 30 * 86_400_000,
+    updated_at_ms: now - 86_400_000,
+  };
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    if (path === "/api/session")
+      return route.fulfill({
+        json: {
+          authenticated: true,
+          mode: "github",
+          csrf: "csrf",
+          user: {
+            issuer: "https://github.com",
+            subject: "42",
+            name: "Haiping Fu",
+          },
+        },
+      });
+    if (path === "/api/notifications/unread")
+      return route.fulfill({ json: { unread: false } });
+    if (path === "/api/organizations/by-handle/forhappy")
+      return route.fulfill({ status: 404 });
+    if (path === "/api/actors/by-handle/forhappy")
+      return route.fulfill({ json: profile });
+    if (path === "/api/profile") return route.fulfill({ json: { profile } });
+    if (path === `/api/actors/${actorId}/repositories`)
+      return route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "01900000-0000-7000-8000-0000000000r1",
+              owner: "forhappy",
+              name: "crab",
+              description: "Git for any file at any scale",
+              visibility: "public",
+              archived: false,
+              fork: false,
+              topics: ["rust", "git"],
+              metadata_updated_at_ms: now - 3_600_000,
+            },
+          ],
+          next: null,
+        },
+      });
+    if (path === "/api/organizations")
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              kind: "member",
+              role: "owner",
+              organization: {
+                id: orgId,
+                handle: "crabbuild",
+                name: "Crab Build",
+                description: "",
+                version: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+              },
+            },
+          ],
+          next: null,
+        },
+      });
+    if (path === "/api/profile/review-availability")
+      return route.fulfill({
+        json: { version: 0, busy: false, expires_at_ms: null },
+      });
+    if (path === "/api/personal-work") {
+      const kind = url.searchParams.get("kind");
+      return route.fulfill({
+        json: {
+          items:
+            kind === "pull"
+              ? [
+                  {
+                    repository: { id: "r1", owner: "forhappy", name: "crab" },
+                    kind: "pull",
+                    number: 7,
+                    title: "Add personal home page",
+                    state: "merged",
+                    draft: false,
+                    created_at: now - 86_400_000,
+                    updated_at: now - 86_400_000,
+                    sort_value: 1,
+                  },
+                ]
+              : [],
+          next: null,
+        },
+      });
+    }
+    return route.fulfill({ json: { items: [], next: null } });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/forhappy/");
+  await expect(
+    page.getByRole("heading", { name: "Haiping Fu", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("@forhappy", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Edit profile", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "crab", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: /2 contributions in the last year/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Crab Build", exact: true }),
+  ).toBeVisible();
+
+  for (const theme of ["light", "dark"] as const) {
+    await selectTheme(page, theme);
+    await expectNoAccessibilityViolations(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    390,
+  );
+  await expectNoAccessibilityViolations(page);
+});
+
+test("personal home page renders unclaimed GitHub handle and allows one-click profile claim", async ({
+  page,
+}) => {
+  const actorId = "01900000-0000-7000-8000-000000000088";
+  let claimed: Profile | null = null;
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/session")
+      return route.fulfill({
+        json: {
+          authenticated: true,
+          mode: "github",
+          csrf: "csrf",
+          user: {
+            issuer: "https://github.com",
+            subject: "42",
+            name: "forhappy",
+          },
+        },
+      });
+    if (path === "/api/notifications/unread")
+      return route.fulfill({ json: { unread: false } });
+    if (path === "/api/organizations/by-handle/forhappy")
+      return route.fulfill({ status: 404 });
+    if (path === "/api/actors/by-handle/forhappy")
+      return claimed
+        ? route.fulfill({ json: claimed })
+        : route.fulfill({ status: 404 });
+    if (path === "/api/profile") {
+      if (request.method() === "POST") {
+        const body = request.postDataJSON() as { handle: string; name: string };
+        claimed = {
+          id: actorId,
+          handle: body.handle,
+          name: body.name,
+          version: 1,
+          created_at_ms: Date.now(),
+          updated_at_ms: Date.now(),
+        };
+        return route.fulfill({ status: 201, json: claimed });
+      }
+      return route.fulfill({
+        json: {
+          profile: claimed,
+          suggested_handle: claimed ? undefined : "forhappy",
+        },
+      });
+    }
+    if (
+      path === "/api/repos/personal" ||
+      path === `/api/actors/${actorId}/repositories`
+    )
+      return route.fulfill({ json: { repositories: [], next: null } });
+    if (path === "/api/profile/review-availability")
+      return route.fulfill({
+        json: { version: 0, busy: false, expires_at_ms: null },
+      });
+    return route.fulfill({ json: { items: [], next: null } });
+  });
+
+  await page.goto("/forhappy/");
+  await expect(page.getByText("@forhappy", { exact: true })).toBeVisible();
+  const claim = page.getByRole("button", {
+    name: "Claim @forhappy",
+    exact: true,
+  });
+  await expect(claim).toBeVisible();
+  await claim.click();
+  await expect(
+    page.getByRole("link", { name: "Edit profile", exact: true }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
 });

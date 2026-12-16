@@ -379,3 +379,95 @@ async fn avatar_persists_before_and_after_profile_enrollment_and_validates_input
     );
     h.close().await;
 }
+
+#[tokio::test]
+async fn actor_by_handle_resolves_normalized_handles_follows_renames_and_requires_session() {
+    let h = Harness::new_github().await;
+    h.initialize_directory().await;
+    let alice = h.login().await;
+    let not_found = h
+        .http
+        .get(format!("{}/api/actors/by-handle/octocat", h.origin))
+        .header(header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    let created: Value = h
+        .write(
+            Method::POST,
+            "/api/profile",
+            &alice,
+            registration("octocat"),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.json("/api/actors/by-handle/OctoCat", &alice).await,
+        created
+    );
+    let renamed: Value = h
+        .write(
+            Method::PATCH,
+            "/api/profile",
+            &alice,
+            json!({"version": created["version"], "handle": "crab-cat", "name": created["name"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.http
+            .get(format!("{}/api/actors/by-handle/octocat", h.origin))
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.json("/api/actors/by-handle/crab-cat", &alice).await,
+        renamed
+    );
+    assert_eq!(
+        h.http
+            .get(format!("{}/api/actors/by-handle/Bad--Handle", h.origin))
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let unauthenticated = h
+        .http
+        .get(format!("{}/api/actors/by-handle/crab-cat", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    let token = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &alice,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let pat_response = h
+        .http
+        .get(format!("{}/api/actors/by-handle/crab-cat", h.origin))
+        .basic_auth("crab", token["token"].as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pat_response.status(), StatusCode::UNAUTHORIZED);
+    h.close().await;
+}

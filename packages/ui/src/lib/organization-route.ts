@@ -68,3 +68,18 @@ export function organizationHref(
     "organization";
   return `${prefix}/${encodeURIComponent(slugSource)}--${organization.id}${section}`;
 }
+
+export function profileHref(
+  profile: { id: string; handle?: string },
+  section = "",
+) {
+  const handle = profile.handle?.trim().toLowerCase();
+  if (
+    handle &&
+    validOrganizationHandle(handle) &&
+    (section === "" || section.startsWith("?"))
+  ) {
+    return `/${encodeURIComponent(handle)}${section}`;
+  }
+  return `/-/users/${encodeURIComponent(profile.id)}${section}`;
+}

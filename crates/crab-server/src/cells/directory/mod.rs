@@ -139,6 +139,20 @@ impl Read for GetActor {
     }
 }
 
+pub(crate) struct GetActorByHandle;
+
+impl Read for GetActorByHandle {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 36;
+    type Input = String;
+    type Output = Option<ActorProfile>;
+
+    fn execute(context: &mut Transaction<'_>, handle: String) -> Result<Self::Output> {
+        validate_handle(&handle).map_err(Error::Invalid)?;
+        profile_by_handle(context, &handle)
+    }
+}
+
 pub(crate) struct GetDirectoryRevision;
 
 impl Read for GetDirectoryRevision {
@@ -217,6 +231,19 @@ fn profile(context: &Transaction<'_>, id: Uuid) -> Result<Option<ActorProfile>> 
     Ok(Some(actor))
 }
 
+fn profile_by_handle(context: &Transaction<'_>, handle: &str) -> Result<Option<ActorProfile>> {
+    let rows = context.query(
+        &format!("SELECT {COLUMNS} FROM profiles p WHERE p.handle = ?"),
+        &[SqlValue::Text(handle.into())],
+    )?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(None);
+    };
+    let mut actor = ActorProfile::try_from(row.as_slice())?;
+    actor.avatar = avatar::load(context, actor.id)?;
+    Ok(Some(actor))
+}
+
 fn own_profile(context: &Transaction<'_>, identity: &IdentityKey) -> Result<Option<ActorProfile>> {
     let rows = context.query(
         &format!("SELECT {COLUMNS} FROM profiles p JOIN accounts a ON a.id = p.id WHERE a.issuer = ? AND a.subject = ?"),
@@ -263,6 +290,7 @@ pub(in crate::cells) fn dispatch_read(
         GetDirectoryState::ID => invoke_read::<GetDirectoryState>(context, input),
         GetOwnProfile::ID => invoke_read::<GetOwnProfile>(context, input),
         GetActor::ID => invoke_read::<GetActor>(context, input),
+        GetActorByHandle::ID => invoke_read::<GetActorByHandle>(context, input),
         GetDirectoryRevision::ID => invoke_read::<GetDirectoryRevision>(context, input),
         LookupActors::ID => invoke_read::<LookupActors>(context, input),
         ResolveHandles::ID => invoke_read::<ResolveHandles>(context, input),

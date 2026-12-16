@@ -38,8 +38,15 @@ import {
   matchOrganizationHandleRoute,
   matchOrganizationRoute,
   organizationHref,
+  profileHref,
 } from "@/lib/organization-route";
-import type { AvatarConfig, OrganizationView, Session } from "@/lib/contracts";
+import type {
+  ActorProfile,
+  AvatarConfig,
+  OrganizationView,
+  OwnProfile,
+  Session,
+} from "@/lib/contracts";
 import {
   TeamFeedback,
   useTeamCommands,
@@ -287,6 +294,43 @@ export function App() {
     { identity: teamAccount, session: transportSession },
   );
   const viewedOrganization = organizationView.data?.organization;
+  const lookupHandleActor = Boolean(
+    authenticated &&
+    organizationHandle &&
+    !organizationView.loading &&
+    !organizationView.data &&
+    organizationView.status === 404,
+  );
+  const handleActor = useRequest<ActorProfile>(
+    lookupHandleActor && organizationHandle
+      ? `/api/actors/by-handle/${encodeURIComponent(organizationHandle)}`
+      : null,
+    undefined,
+    undefined,
+    { identity: teamAccount, session: transportSession },
+  );
+  const lookupUnclaimedHandle = Boolean(
+    lookupHandleActor &&
+    !handleActor.loading &&
+    !handleActor.data &&
+    handleActor.status === 404,
+  );
+  const unclaimedOwnProfile = useRequest<OwnProfile>(
+    lookupUnclaimedHandle ? "/api/profile" : null,
+    undefined,
+    undefined,
+    { identity: teamAccount, session: transportSession },
+  );
+  const unclaimedHandleMatch = Boolean(
+    lookupUnclaimedHandle &&
+    organizationHandle &&
+    unclaimedOwnProfile.data &&
+    !unclaimedOwnProfile.data.profile &&
+    unclaimedOwnProfile.data.suggested_handle === organizationHandle,
+  );
+  const viewedUserHandle =
+    handleActor.data?.handle ??
+    (unclaimedHandleMatch ? organizationHandle : undefined);
   useLayoutEffect(() => {
     if (document.activeElement === document.body)
       document.getElementById("main")?.focus();
@@ -405,35 +449,39 @@ export function App() {
       ? `${repositoryOrganization?.name ?? repo.owner}/${repo.name} · Crab`
       : viewedOrganization
         ? `${viewedOrganization.name} · Crab`
-        : newOrganization
-          ? "New organization · Crab"
-          : organizations
-            ? "Your organizations · Crab"
-            : homeDashboard
-              ? "Dashboard · Crab"
-              : newRepository
-                ? "New repository · Crab"
-                : importRepository
-                  ? "Import a repository · Crab"
-                  : profileSettings
-                    ? "Settings · Crab"
-                    : subscriptions
-                      ? "Subscriptions · Crab"
-                      : watched
-                        ? "Watched repositories · Crab"
-                        : inbox
-                          ? "Notifications · Crab"
-                          : transferId
-                            ? "Repository transfer · Crab"
-                            : projectWorkspace
-                              ? "Projects · Crab"
-                              : codeSearch
-                                ? "Search code · Crab"
-                                : myWork
-                                  ? "My work · Crab"
-                                  : workSearch
-                                    ? "Search issues and pull requests · Crab"
-                                    : "Repositories · Crab";
+        : handleActor.data
+          ? `${handleActor.data.name} (${handleActor.data.handle}) · Crab`
+          : unclaimedHandleMatch && organizationHandle
+            ? `${session.data?.user?.name || organizationHandle} (${organizationHandle}) · Crab`
+            : newOrganization
+              ? "New organization · Crab"
+              : organizations
+                ? "Your organizations · Crab"
+                : homeDashboard
+                  ? "Dashboard · Crab"
+                  : newRepository
+                    ? "New repository · Crab"
+                    : importRepository
+                      ? "Import a repository · Crab"
+                      : profileSettings
+                        ? "Settings · Crab"
+                        : subscriptions
+                          ? "Subscriptions · Crab"
+                          : watched
+                            ? "Watched repositories · Crab"
+                            : inbox
+                              ? "Notifications · Crab"
+                              : transferId
+                                ? "Repository transfer · Crab"
+                                : projectWorkspace
+                                  ? "Projects · Crab"
+                                  : codeSearch
+                                    ? "Search code · Crab"
+                                    : myWork
+                                      ? "My work · Crab"
+                                      : workSearch
+                                        ? "Search issues and pull requests · Crab"
+                                        : "Repositories · Crab";
   }, [
     authenticated,
     publicView,
@@ -453,6 +501,10 @@ export function App() {
     myWork,
     workSearch,
     viewedOrganization,
+    handleActor.data,
+    unclaimedHandleMatch,
+    organizationHandle,
+    session.data?.user?.name,
     newOrganization,
     organizations,
   ]);
@@ -553,40 +605,46 @@ export function App() {
                         contextLabel={
                           viewedOrganization
                             ? viewedOrganization.name
-                            : organizations || newOrganization
-                              ? "Organizations"
-                              : homeDashboard
-                                ? "Dashboard"
-                                : profileSettings
-                                  ? "Settings"
-                                  : projectWorkspace
-                                    ? "Projects"
-                                    : allRepositories ||
-                                        personalRepositories ||
-                                        publicRepositories ||
-                                        newRepository ||
-                                        importRepository
-                                      ? "Repositories"
-                                      : "Dashboard"
+                            : viewedUserHandle
+                              ? viewedUserHandle
+                              : organizations || newOrganization
+                                ? "Organizations"
+                                : homeDashboard
+                                  ? "Dashboard"
+                                  : profileSettings
+                                    ? "Settings"
+                                    : projectWorkspace
+                                      ? "Projects"
+                                      : allRepositories ||
+                                          personalRepositories ||
+                                          publicRepositories ||
+                                          newRepository ||
+                                          importRepository
+                                        ? "Repositories"
+                                        : "Dashboard"
                         }
                         contextHref={
                           viewedOrganization
                             ? organizationHref(viewedOrganization)
-                            : organizations || newOrganization
-                              ? "/-/organizations"
-                              : homeDashboard
-                                ? "/"
-                                : profileSettings
-                                  ? "/-/settings"
-                                  : projectWorkspace
-                                    ? `/-/organizations/${projectWorkspace}/projects`
-                                    : allRepositories ||
-                                        personalRepositories ||
-                                        publicRepositories ||
-                                        newRepository ||
-                                        importRepository
-                                      ? "/-/repositories"
-                                      : "/"
+                            : handleActor.data
+                              ? profileHref(handleActor.data)
+                              : unclaimedHandleMatch && organizationHandle
+                                ? `/${encodeURIComponent(organizationHandle)}`
+                                : organizations || newOrganization
+                                  ? "/-/organizations"
+                                  : homeDashboard
+                                    ? "/"
+                                    : profileSettings
+                                      ? "/-/settings"
+                                      : projectWorkspace
+                                        ? `/-/organizations/${projectWorkspace}/projects`
+                                        : allRepositories ||
+                                            personalRepositories ||
+                                            publicRepositories ||
+                                            newRepository ||
+                                            importRepository
+                                          ? "/-/repositories"
+                                          : "/"
                         }
                         notificationsActive={notifications}
                         theme={theme}
@@ -708,6 +766,64 @@ export function App() {
                                 id={organizationRoute[1]}
                                 csrf={session.data.csrf ?? ""}
                               />
+                            ) : organizationHandle && lookupHandleActor ? (
+                              handleActor.loading ||
+                              (lookupUnclaimedHandle &&
+                                unclaimedOwnProfile.loading) ? (
+                                <p role="status" className="notice">
+                                  <Spinner /> Loading…
+                                </p>
+                              ) : handleActor.data ? (
+                                <UserProfile
+                                  key={`${teamAccount}:${handleActor.data.id}`}
+                                  id={handleActor.data.id}
+                                  preloaded={handleActor.data}
+                                  handleRoute={organizationHandle}
+                                  session={session.data}
+                                  csrf={session.data.csrf ?? ""}
+                                  avatar={currentAvatar}
+                                  url={url}
+                                />
+                              ) : unclaimedHandleMatch ? (
+                                <UserProfile
+                                  key={`${teamAccount}:unclaimed:${organizationHandle}`}
+                                  unclaimed={{
+                                    handle: organizationHandle,
+                                    name:
+                                      session.data.user?.name ||
+                                      organizationHandle,
+                                    avatar:
+                                      currentAvatar ??
+                                      unclaimedOwnProfile.data?.avatar ??
+                                      null,
+                                  }}
+                                  handleRoute={organizationHandle}
+                                  session={session.data}
+                                  csrf={session.data.csrf ?? ""}
+                                  avatar={currentAvatar}
+                                  url={url}
+                                  onProfileClaimed={() => {
+                                    handleActor.retry();
+                                    unclaimedOwnProfile.retry();
+                                  }}
+                                />
+                              ) : handleActor.status === 404 ? (
+                                <div className="notice error" role="alert">
+                                  <h1>Page not found</h1>
+                                  <p>
+                                    We couldn’t find an organization or user
+                                    named @{organizationHandle}.
+                                  </p>
+                                  <Link href="/">Back to home</Link>
+                                </div>
+                              ) : (
+                                <Result
+                                  state={handleActor}
+                                  timingLabel="Profile"
+                                >
+                                  {() => null}
+                                </Result>
+                              )
                             ) : (
                               <OrganizationPage
                                 commands={teamCommands}
@@ -742,9 +858,12 @@ export function App() {
                           />
                         ) : actorRoute ? (
                           <UserProfile
-                            key={actorRoute[1]}
+                            key={`${teamAccount}:${actorRoute[1]}`}
                             id={actorRoute[1]}
                             repositories={Boolean(actorRoute[2])}
+                            session={session.data}
+                            csrf={session.data.csrf ?? ""}
+                            avatar={currentAvatar}
                             url={url}
                           />
                         ) : datasets ? (

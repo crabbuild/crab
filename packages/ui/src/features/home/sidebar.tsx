@@ -473,7 +473,7 @@ export function HomeSidebar({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {context.kind === "organization" && (
+        {context.kind === "organization" ? (
           <div className="mt-1 px-2">
             <Link
               href={organizationHref(context.entry.organization)}
@@ -482,6 +482,17 @@ export function HomeSidebar({
               Open {context.entry.organization.name} page →
             </Link>
           </div>
+        ) : (
+          accountHandle && (
+            <div className="mt-1 px-2">
+              <Link
+                href={`/${encodeURIComponent(accountHandle)}`}
+                className="text-xs text-(--info) hover:underline"
+              >
+                Open personal page →
+              </Link>
+            </div>
+          )
         )}
 
         <nav
