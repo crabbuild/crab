@@ -32,7 +32,7 @@ pub(in crate::iceberg) async fn interrupt_after_one_partition(
     let catalog = Catalog {
         server: server.clone(),
         repository: repo.clone(),
-        principal: crate::auth::Principal::table_maintenance(repo.id, actor.clone()),
+        principal: crate::auth::Principal::table_query(repo.id, actor.clone()),
         reference: "refs/heads/dev".into(),
     };
     let reader = Pinned::open(&catalog).await.unwrap();

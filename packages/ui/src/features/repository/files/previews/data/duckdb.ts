@@ -2,7 +2,7 @@ import * as duckdb from "@duckdb/duckdb-wasm";
 import { loadIcebergSource } from "./iceberg";
 import duckdbWasm from "@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm?url";
 import duckdbWorker from "@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js?url";
-import { DataType } from "apache-arrow/type";
+import { batchesToTableData, type ArrowResult } from "./arrow-result";
 import {
   boundedReadQuery,
   defaultDataQuery,
@@ -17,66 +17,11 @@ import {
   type QuerySession,
   type QuerySource,
 } from "./query";
-import {
-  decodeDelimitedText,
-  MAX_PREVIEW_BYTES,
-  type TableData,
-} from "../model";
+import { decodeDelimitedText, MAX_PREVIEW_BYTES } from "../model";
 
 // Worker responses carry CSP and are cached immutably. Change this revision
 // whenever the worker's allowed network policy changes to avoid stale policy.
 const DUCKDB_WORKER_POLICY = "duckdb-extensions-v1";
-
-type ArrowResult = {
-  getChildAt(index: number): {
-    get(index: number): unknown;
-    type: DataType;
-  } | null;
-  numRows: number;
-  schema: { fields: Array<{ name: string }> };
-};
-
-function batchesToTableData(
-  batches: ArrowResult[],
-  columns: string[],
-): TableData {
-  const totalRows = batches.reduce((total, batch) => total + batch.numRows, 0);
-  const rows: unknown[][] = [];
-  for (const batch of batches) {
-    const vectors = columns.map((_, index) => batch.getChildAt(index));
-    for (
-      let row = 0;
-      row < batch.numRows && rows.length < MAX_QUERY_ROWS;
-      row += 1
-    )
-      rows.push(
-        vectors.map((vector) => {
-          const value = vector?.get(row);
-          if (value == null || !DataType.isDecimal(vector?.type)) return value;
-          // Arrow's decimal values stringify to unscaled integer digits.
-          // Keep HUGEINT exact and apply the scale without rounding in JS.
-          const scale = vector.type.scale;
-          const integer = BigInt(String(value));
-          if (scale <= 0) return integer * 10n ** BigInt(-scale);
-          const negative = integer < 0n;
-          const digits = String(negative ? -integer : integer).padStart(
-            scale + 1,
-            "0",
-          );
-          return `${negative ? "-" : ""}${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
-        }),
-      );
-  }
-  return {
-    columns,
-    rows,
-    totalRows: rows.length,
-    note:
-      totalRows > MAX_QUERY_ROWS
-        ? `Result capped at ${MAX_QUERY_ROWS.toLocaleString()} rows. Add filters or aggregation to narrow it.`
-        : undefined,
-  };
-}
 
 function sourceExpression(format: QueryFormat, fileName: string) {
   const file = sqlString(fileName);
@@ -239,7 +184,7 @@ export async function createDuckDbQuerySession(
         explain ? explainReadQuery(sql) : boundedReadQuery(sql),
       );
       return {
-        data: batchesToTableData(table.batches, table.columns),
+        data: batchesToTableData(table.batches, table.columns, MAX_QUERY_ROWS),
         elapsedMs: performance.now() - started,
         truncated: !explain && table.numRows > MAX_QUERY_ROWS,
       } satisfies QueryResult;

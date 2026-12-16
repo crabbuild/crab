@@ -19,7 +19,7 @@ deploy. Historical runtime receipts do not qualify this implementation.
 | Area | What you get | Details |
 | --- | --- | --- |
 | Browse | Files, history, blame, search, previews, and GitHub-style URLs | [Repository browser](docs/browser.md), [browser APIs](docs/repository-apis.md) |
-| Iceberg Tables | Git-pinned table previews and built-in server SQL for repository administrators | [Native worker preview](../../crab/docs/architecture/iceberg-query.md#native-worker-preview) |
+| Iceberg Tables | Git-pinned table previews and a [SQL workbench](docs/browser.md#iceberg-sql-workbench) for admins and members with compute grants | [Native worker preview](../../crab/docs/architecture/iceberg-query.md#native-worker-preview) |
 | Datasets | Commit-pinned splits, SQL workbench, Hugging Face snapshots, and Python library integration | [Data Studio](docs/browser.md#data-studio) |
 | Git | Clone, fetch, and push with scoped tokens; Git LFS | [Git transport](docs/git.md) |
 | Collaboration | Issues, pull requests, reviews, labels, milestones, and merges | [Collaboration](docs/collaboration.md) |

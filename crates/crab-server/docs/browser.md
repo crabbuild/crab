@@ -319,6 +319,34 @@ Release pages address tags directly. The release tag API uses the existing
 unique tag index and the same repository permissions and draft visibility as
 numbered reads.
 
+## Iceberg SQL workbench
+
+Open **Tables**, choose a namespace and table, then use **Run on server**.
+Repository administrators can open **SQL compute access** in the Tables list
+to grant or revoke compute for direct members. Users also need current table
+and S3 access. Removing membership pauses a grant until the account rejoins.
+
+- Start with the sample query or enter one read-only SELECT against `data`.
+  Add a second table by name, such as `analytics.customers`, to join it as
+  `other` at the same commit. Use Ctrl+Space for completions or insert fields
+  from the schema. Run with Ctrl+Enter or Command+Enter.
+- Use up to eight query tabs. **Save SQL** stores the name and statement in
+  this browser for the signed-in account and table. On a writable branch,
+  **Commit new SQL file** adds a new `queries/<name>.sql` at the displayed
+  head. Check the statement before sharing it with repository readers.
+- **Query profile** shows the executed SQL and each input's schema, snapshot,
+  manifests, files, row groups, physical rows and storage reads. Elapsed time
+  includes network transfer and decoding. Chart the result or export CSV or
+  JSON. **Stop query** aborts the request. A retry starts a fresh execution.
+- Copy **Pinned revision** to share the commit and table selections. The link
+  excludes SQL and results. A historical selection keeps its snapshot ID and
+  recorded schema. The default selection uses the current schema and snapshot
+  at that commit. Recipients need access and the revision must still be retained.
+
+The server sends bounded query results. **Open rows and SQL** separately
+downloads physical snapshot files for local DuckDB queries, including deleted
+row contents. See [native SQL limits](../../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
+
 ## Data Studio
 
 Open **Datasets** in a repository to browse and query data. The revision

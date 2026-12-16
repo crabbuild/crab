@@ -15,7 +15,8 @@ import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import { TableActions } from "./table-actions";
-import { TableRows } from "./table-rows";
+import { ComputeAccess } from "./table-compute";
+import { TableRows, topLevelColumns } from "./table-rows";
 import { TableMaintenance } from "./tables-maintenance";
 import { RevisionPicker } from "./refs/picker";
 
@@ -77,6 +78,7 @@ export default function RepositoryTables({
       </div>
       <Result state={state} timingLabel="Iceberg tables">
         {({
+          can_compute,
           connection,
           commit,
           namespaces,
@@ -154,22 +156,33 @@ export default function RepositoryTables({
                     })
                   }
                 >
-                  {commit && namespace && table && (
-                    <TableRows
-                      key={JSON.stringify([
-                        repo.id,
-                        commit,
-                        namespace,
-                        table,
-                        snapshot,
-                      ])}
-                      snapshot={snapshot}
-                      repo={repo}
-                      commit={commit}
-                      namespace={namespace}
-                      table={table}
-                    />
-                  )}
+                  {(schema) =>
+                    commit &&
+                    namespace &&
+                    table && (
+                      <TableRows
+                        key={JSON.stringify([
+                          repo.id,
+                          commit,
+                          namespace,
+                          table,
+                          snapshot,
+                          url.searchParams.get("other"),
+                        ])}
+                        csrf={csrf}
+                        canCompute={can_compute}
+                        reference={connection.reference}
+                        current={detail.current_snapshot}
+                        schema={schema}
+                        other={url.searchParams.get("other") ?? undefined}
+                        snapshot={snapshot}
+                        repo={repo}
+                        commit={commit}
+                        namespace={namespace}
+                        table={table}
+                      />
+                    )
+                  }
                 </TableDetails>
               ) : (
                 <section className="space-y-3" aria-label="Catalog entries">
@@ -304,6 +317,9 @@ export default function RepositoryTables({
                   </Link>
                 )}
               </details>
+              {account && repo.can_admin && !table && (
+                <ComputeAccess repo={repo} csrf={csrf} />
+              )}
               <TableMaintenance repo={repo} csrf={csrf} refs={refs} />
             </div>
           ) : (
@@ -365,7 +381,7 @@ function TableDetails({
   table: IcebergTableView;
   selected?: string;
   snapshotLink: (id?: string) => string;
-  children: ReactNode;
+  children: (schema: ReturnType<typeof topLevelColumns>) => ReactNode;
 }) {
   const recent = table.snapshots.length;
   const schema = topLevelColumns(table.schema);
@@ -388,7 +404,7 @@ function TableDetails({
         </div>
       )}
       <SnapshotStats table={table} selected={selected} />
-      {children}
+      {children(schema)}
       <section className="space-y-2">
         <h3 className="text-sm font-semibold">
           {selected === undefined ? "Current schema" : "Snapshot schema"}
@@ -482,42 +498,6 @@ function TableDetails({
       </section>
     </article>
   );
-}
-
-function topLevelColumns(schema: unknown) {
-  if (
-    typeof schema !== "object" ||
-    schema === null ||
-    !("fields" in schema) ||
-    !Array.isArray(schema.fields)
-  )
-    return [];
-  return (schema.fields as unknown[]).flatMap((field) => {
-    if (
-      typeof field !== "object" ||
-      field === null ||
-      !("name" in field) ||
-      typeof field.name !== "string" ||
-      !("type" in field)
-    )
-      return [];
-    const type =
-      typeof field.type === "string"
-        ? field.type
-        : typeof field.type === "object" &&
-            field.type !== null &&
-            "type" in field.type &&
-            typeof field.type.type === "string"
-          ? field.type.type
-          : "—";
-    return [
-      {
-        name: field.name,
-        type,
-        required: "required" in field && field.required === true,
-      },
-    ];
-  });
 }
 
 const snapshotMetrics = [

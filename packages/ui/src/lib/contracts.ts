@@ -53,6 +53,21 @@ export type SessionMode = "local" | "oidc" | "github";
 export type Session = { sign_in_id: string | null, authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
 
 // prettier-ignore
+export type IcebergCompute = { revision: string, subjects: Array<string>, };
+
+// prettier-ignore
+export type IcebergSource = { alias: string, namespace: Array<string>, table: string, snapshot: string | null, };
+
+// prettier-ignore
+export type IcebergQuery = { request_id: string, rev: string, inputs: Array<IcebergSource>, sql: string, };
+
+// prettier-ignore
+export type IcebergScan = { manifests: number, selected_manifests: number, manifest_bytes: number, manifest_version_hits: number, prefetched_groups: number, peak_window_bytes: number, runtime_filter: boolean, remote_groups: number, remote_tasks: number, remote_reducers: number, reused_tasks: number, exchange_bytes: number, checkpoint_bytes: number, remote_bytes: number, task_replays: number, files: number, selected_files: number, groups: number, selected_groups: number, selected_rows: number, peak_group_bytes: number, read_bytes: number, reads: number, };
+
+// prettier-ignore
+export type IcebergQueryInput = { alias: string, uuid: string, schema: number, snapshot: string | null, scan: IcebergScan, };
+
+// prettier-ignore
 export type IcebergConnection = { warehouse: string, reference: string, s3_endpoint: string | null, region: string, };
 
 // prettier-ignore
@@ -62,7 +77,7 @@ export type IcebergSnapshot = { id: string, operation: string, totals: { [key in
 export type IcebergTableView = { name: string, location: string, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, };
 
 // prettier-ignore
-export type IcebergBrowserView = { connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, next_cursor: string | null, table: IcebergTableView | null, };
+export type IcebergBrowserView = { can_compute: boolean, connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, next_cursor: string | null, table: IcebergTableView | null, };
 
 // prettier-ignore
 export type IcebergRetention = { min_snapshots: number, max_snapshot_age_hours: number, };

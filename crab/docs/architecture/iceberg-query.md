@@ -1,9 +1,10 @@
 # Server-side SQL for Crab Tables
 
-**Crab v2 preview, 13 December 2026.** The synchronous worker
+**Crab v2 preview, 15 December 2026.** The synchronous worker
 supports bounded scans and distributed execution on up to four replicas. The asynchronous
-service, general distributed planning and workbench remain proposals. The existing
-[Tables preview](iceberg-tables.md#preview-status) still runs SQL locally.
+service and general distributed planning remain proposals. The
+[Tables workbench](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+uses the synchronous endpoint. A separate local preview runs DuckDB in the browser.
 
 ## Native worker preview
 
@@ -11,10 +12,24 @@ Deploy one `crab-server` executable. The server starts a copy of itself as
 an isolated worker for each SQL execution. Both use the same protocol by
 construction. No extra build feature or worker service is required.
 Use a dedicated qualification deployment with authentication and S3 enabled.
-An authenticated repository administrator needs the current table read grant.
-Local unauthenticated mode and public visibility do not grant compute access.
+Server SQL requires a browser session, current table read access and S3 access.
+Repository admins have compute by role. They can grant it to direct members in
+**Tables → SQL compute access**. Public visibility alone and unauthenticated
+local mode cannot authorize compute. Grants persist across membership removal,
+become inactive and resume if the same subject rejoins. Revoke the grant to
+remove it permanently.
+
+Admins read the policy with GET `/api/repos/{owner}/{name}/tables/compute`.
+PUT the returned `revision`, member `subject` and boolean `grant` to the same
+route with the repository mutation headers. Reload on a revision conflict.
+The Repository Cell scopes grants to issuer, repository, ownership epoch and
+placement generation. Admission, peer reads and delivery recheck access.
+
+The browser smoke test uses `agent-browser` and headless Chromium. Use the
+CI stack size for the debug HTTP fixtures.
 
 ```sh
+export RUST_MIN_STACK=8388608
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bins
 cargo test -p crab-server --locked --bin crab-server sql_worker::
@@ -224,7 +239,7 @@ to three peers. All servers need the same server build,
 catalog storage, account authority and access to the same Repository Cells.
 The private mTLS request contains a repository UUID, attempt, task ordinal
 and destination generation. The peer obtains the statement and identity
-from the Cell. It checks the current durable administrator role, account
+from the Cell. It checks the current durable admin role or compute grant, account
 suspension, S3 policy, placement and ownership. A session's transient group
 claims cannot authorize background reads. Only an authorized caller at the
 public endpoint can receive the final result.
@@ -1178,14 +1193,14 @@ decoder to make types align.
 
 ## Workbench and operations
 
-Keep **Preview locally** and **Run on server** explicit in
-[TableRows](../../../packages/ui/src/features/repository/table-rows.tsx).
-The server action submits SQL and the selected inputs directly, without
-downloading `tables/rows`. Start with the selected table aliased to `data`.
-Offer a second input from the same commit and display its fully qualified
-name, schema and selected snapshot. A revision change must clear the old
-result and detach its poller. Never silently run a failed query on a
-different engine.
+[Run on server](../../../packages/ui/src/features/repository/table-workbench.tsx)
+submits one query at a time per workbench. The browser checks the returned
+commit, aliases and snapshots before displaying Arrow results and scan metrics.
+Stopping aborts the synchronous request and discards its result. Worker cleanup
+is subject to disconnect detection and execution deadlines. No job history,
+resumption or persistent result pages are exposed in this UI.
+
+### Proposed asynchronous workflow
 
 Show queued, running, cancelling, cancelled, failed, completed and expired
 states. Distinguish a successful empty result from a cancelled job. Include

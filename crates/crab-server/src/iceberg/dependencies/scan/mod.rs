@@ -65,7 +65,8 @@ impl Budget {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub(in crate::iceberg) struct Metrics {
+#[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergScan"))]
+pub(crate) struct Metrics {
     manifests: usize,
     selected_manifests: usize,
     manifest_bytes: u64,

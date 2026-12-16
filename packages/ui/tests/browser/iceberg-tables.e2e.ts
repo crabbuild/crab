@@ -561,3 +561,327 @@ test("distinguishes Spark field ID zero from an absent Parquet ID", async ({
     timeout: 20000,
   });
 });
+
+test("server workbench pins both inputs, saves SQL and receives only Arrow results", async ({
+  page,
+}) => {
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const lifecycle = await mockSnapshots(page, previewSchema);
+  const snapshot = "9007199254740995";
+  const sql = "SELECT event_id FROM data";
+  let files = 0;
+  let attempts = 0;
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "sql-csrf",
+        sign_in_id: "sql-session",
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
+  await page.route("**/tables/rows*", (route) => {
+    files++;
+    return route.abort();
+  });
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) => {
+      const url = new URL(route.request().url());
+      const second = url.searchParams.get("table") === "dim";
+      if (second) expect(url.searchParams.get("rev")).toBe(lifecycle.head);
+      return route.fulfill({
+        json: {
+          can_compute: true,
+          commit: lifecycle.head,
+          connection: {
+            warehouse: "team/project/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          namespaces: [],
+          tables: [],
+          table: {
+            name: second ? "analytics.dim" : "analytics.events",
+            location: "s3://fixture--tables/events",
+            schema: previewSchema,
+            current_snapshot: "712",
+            snapshot_count: 0,
+            snapshots: [],
+          },
+        },
+      });
+    },
+  );
+  const requests = new Set<string>();
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    async (route) => {
+      const request = route.request();
+      const payload = request.postDataJSON();
+      expect(request.headers()["x-csrf-token"]).toBe("sql-csrf");
+      expect(request.headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      expect(payload.request_id).toMatch(
+        /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/,
+      );
+      requests.add(payload.request_id);
+      expect(payload).toMatchObject({
+        rev: lifecycle.head,
+        sql,
+        inputs: [
+          {
+            alias: "data",
+            namespace: ["analytics"],
+            table: "events",
+            snapshot,
+          },
+          {
+            alias: "other",
+            namespace: ["analytics"],
+            table: "dim",
+            snapshot: null,
+          },
+        ],
+      });
+      attempts++;
+      if (attempts === 1) await blocked;
+      if (attempts === 2)
+        return route.fulfill({
+          status: 503,
+          json: { error: { message: "Busy" } },
+        });
+      const scan = {
+        manifests: 3,
+        selected_manifests: 1,
+        manifest_bytes: 123,
+        files: 4,
+        selected_files: 1,
+        groups: 32,
+        selected_groups: 2,
+        read_bytes: 1024,
+        selected_rows: 100,
+        reads: 3,
+        remote_tasks: 0,
+        exchange_bytes: 0,
+      };
+      return route.fulfill({
+        contentType: "application/vnd.apache.arrow.stream",
+        headers: {
+          "X-Crab-Commit": attempts === 4 ? "a".repeat(40) : lifecycle.head,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            { alias: "data", snapshot, schema: 1, uuid: "first", scan },
+            {
+              alias: "other",
+              snapshot: "712",
+              schema: 2,
+              uuid: "second",
+              scan,
+            },
+          ]),
+        },
+        body: Buffer.from(
+          tableToIPC(
+            tableFromArrays({
+              event_id: BigInt64Array.from([9007199254740993n]),
+            }),
+          ),
+        ),
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&snapshot=" +
+      snapshot,
+  );
+  const bench = page.getByRole("region", { name: "SQL workbench" });
+  const editor = bench.getByRole("textbox", { name: "SQL query" });
+  await bench.getByText("Add a second table", { exact: false }).click();
+  await bench.getByLabel("Second table").fill("analytics.dim");
+  await bench.getByRole("button", { name: "Add as other" }).click();
+  await expect(bench.getByText(/analytics[.]dim.*Snapshot 712/)).toBeVisible();
+  await editor.fill("SELECT even");
+  await editor.press("Control+Space");
+  await expect(page.getByRole("option", { name: /event_id/ })).toBeVisible();
+  await editor.press("Enter");
+  await expect(editor).toHaveText("SELECT event_id");
+  await editor.fill(sql);
+  await bench.getByLabel("Query name").fill("Event IDs");
+  await bench.getByRole("button", { name: "Save SQL" }).click();
+  await bench.getByLabel("New query").click();
+  await expect(editor).toContainText("LIMIT 100");
+  await bench.getByRole("button", { name: "Event IDs", exact: true }).click();
+  await expect(editor).toContainText(sql);
+  const run = bench.getByRole("button", { name: "Run on server" });
+  await run.click();
+  await expect.poll(() => attempts).toEqual(1);
+  await bench.getByRole("button", { name: "Stop query" }).click();
+  release();
+  await expect(bench.getByText("Query cancelled.")).toBeVisible();
+  await run.click();
+  await expect(bench.getByRole("alert")).toContainText("Wait for capacity");
+  await run.click();
+  await expect(
+    bench.getByRole("cell", { name: "9007199254740993" }),
+  ).toBeVisible();
+  await bench.getByText(/Query profile/).click();
+  await expect(bench.getByText("1 of 4").first()).toBeVisible();
+  await expect(
+    bench.getByRole("button", { name: "Download query result as JSON" }),
+  ).toBeVisible();
+  await bench.getByRole("button", { name: "Chart", exact: true }).click();
+  await expect(
+    bench.getByRole("region", { name: "Query result chart" }),
+  ).toBeVisible();
+  const download = page.waitForEvent("download");
+  await bench
+    .getByRole("button", { name: "Download query result as JSON" })
+    .click();
+  const { readFile } = await import("node:fs/promises");
+  expect(
+    JSON.parse(await readFile(await (await download).path(), "utf8")),
+  ).toEqual([{ event_id: "9007199254740993" }]);
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    (route) => {
+      const { request_id, branch, path_hex, content, expected_head } = route
+        .request()
+        .postDataJSON();
+      expect({ branch, content, expected_head }).toEqual({
+        branch: "refs/heads/main",
+        content: sql,
+        expected_head: lifecycle.head,
+      });
+      expect(Buffer.from(path_hex, "hex").toString()).toBe(
+        "queries/Event IDs.sql",
+      );
+      return route.fulfill({
+        json: {
+          request_id,
+          repository_id: lifecycle.repositoryId,
+          branch,
+          path_hex,
+          commit: "c".repeat(40),
+        },
+      });
+    },
+  );
+  await bench.getByRole("button", { name: "Commit new SQL file" }).click();
+  await expect(
+    bench.getByRole("link", { name: "Committed cccccccc" }),
+  ).toBeVisible();
+  const pinned = bench.getByRole("link", { name: "Pinned revision" });
+  await expect(pinned).toHaveAttribute(
+    "href",
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events&snapshot=${snapshot}&other=analytics.dim`,
+  );
+  await pinned.click();
+  await bench.getByLabel("Saved SQL").selectOption({ label: "Event IDs" });
+  await expect(editor).toContainText(sql);
+  await run.click();
+  await expect(bench.getByRole("alert")).toContainText(
+    "different or incomplete query inputs",
+  );
+  await expect(bench.getByRole("cell")).toHaveCount(0);
+  expect(requests.size).toBe(4);
+  expect(files).toBe(0);
+});
+
+test("admins grant and revoke compute independently of membership", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "admin-csrf",
+        sign_in_id: "admin",
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: lifecycle.repositoryId,
+              owner: "team",
+              name: "project",
+              access: "write",
+              can_admin: true,
+              archived: false,
+              protected_branches: [],
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/members"),
+    (route) =>
+      route.fulfill({
+        json: {
+          members: [{ name: "Bob", subject: "bob", access: "read" }],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables"),
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          namespaces: ["analytics"],
+          tables: [],
+          commit: lifecycle.head,
+        },
+      }),
+  );
+  let revision = 0;
+  let granted = false;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/compute"),
+    (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        expect(request.headers()["x-csrf-token"]).toBe("admin-csrf");
+        expect(request.headers()["x-crab-repository-id"]).toBe(
+          lifecycle.repositoryId,
+        );
+        expect(request.postDataJSON()).toEqual({
+          revision: String(revision),
+          grant: !granted,
+          subject: "bob",
+        });
+        granted = !granted;
+        revision++;
+      }
+      return route.fulfill({
+        json: { revision: String(revision), subjects: granted ? ["bob"] : [] },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main");
+  await page.getByText("SQL compute access", { exact: true }).click();
+  const grant = page.getByRole("button", { name: "Grant compute" });
+  await grant.click();
+  await page.getByRole("button", { name: "Revoke grant" }).click();
+  await expect(grant).toBeVisible();
+  expect(revision).toBe(2);
+});

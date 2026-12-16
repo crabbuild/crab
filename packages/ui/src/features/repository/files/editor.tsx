@@ -30,6 +30,7 @@ import {
 } from "@primer/octicons-react";
 import {
   displayHex,
+  encodePath,
   endpoint,
   navigate,
   parentHex,
@@ -84,12 +85,6 @@ function commitDestination(
     });
   }
   return repoHref(repo, direct);
-}
-
-function encodePath(path: string) {
-  return Array.from(new TextEncoder().encode(path), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
 }
 
 function joinPath(directoryHex: string, name: string) {

@@ -19,8 +19,9 @@ commit on that branch. It needs `[s3]`; without it the catalog answers 404.
 It is not for production data. See the [parity assessment](iceberg-parity.md)
 for engine coverage, operational limits, and proposed release criteria.
 The [native SQL preview](iceberg-query.md#native-worker-preview) runs bounded
-joins at one Git commit in a separate DataFusion process. It requires an
-authenticated repository administrator. The server launches its own executable
+joins at one Git commit in a separate DataFusion process. It requires a
+signed-in repository admin or direct member with a compute grant and current
+table access. The server launches its own executable
 as the worker.
 
 What runs:
@@ -74,14 +75,16 @@ What runs:
   to move the Iceberg main ref in a new Git commit. The schema, named refs,
   retention policy and next row ID survive. The displayed branch head is
   required and a retry with the same request ID recovers the original result.
-  **Rows and SQL** opens the current snapshot with the current schema by default.
+  **SQL workbench** runs server queries against the displayed Git commit and
+  returns bounded Arrow results and per-input scan metrics. **Rows and SQL**
+  opens a separate local preview. Both use the current schema by default.
   Select one of the 50 recent snapshot IDs to pin the Git commit and query
   that snapshot with its recorded schema. Both the table detail and rows
   endpoints accept an optional decimal `snapshot` ID. IDs stay strings in the
   browser to preserve all 64 bits. A missing snapshot returns 404. Only a
   snapshot without a recorded schema ID uses the current schema during time
   travel, following [Iceberg Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L336-L351).
-  The server resolves that snapshot's live files and the browser runs read-only
+  For local preview the server resolves live files and the browser runs read-only
   DuckDB SQL against them, without exposing object credentials. The browser
   supports flat v2 and v3 Parquet schemas with boolean, integer, long, float,
   double, and string columns. It projects by Iceberg field ID across adds,

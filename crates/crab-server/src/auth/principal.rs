@@ -28,6 +28,7 @@ enum Credential {
     Import(Arc<crate::git_import::ReceiveGrant>),
     AutoMerge(Identity),
     TableMaintenance(Identity),
+    TableQuery(Identity),
 }
 
 #[derive(Clone, Copy)]
@@ -256,10 +257,32 @@ impl Principal {
         }
     }
 
+    pub(crate) fn table_query(repository: Uuid, actor: Identity) -> Self {
+        Self {
+            credential: Credential::TableQuery(actor),
+            ..Self::anonymous().scoped_to_repository(Some(repository))
+        }
+    }
+
+    pub(crate) fn is_table_query(&self) -> bool {
+        matches!(self.credential, Credential::TableQuery(_))
+    }
+
+    // Peer scans only get Read. Preserve the durable role solely for deciding
+    // whether they need a separate compute grant.
+    pub(crate) fn table_query_admin(&self, repository: Uuid) -> bool {
+        (self.has_browser_session() && self.can_admin(repository))
+            || (self.is_table_query()
+                && self.can_read(repository)
+                && self
+                    .grant
+                    .is_some_and(|grant| grant.role == RepositoryAccess::Admin))
+    }
+
     pub(crate) fn is_persisted_actor(&self) -> bool {
         matches!(
             self.credential,
-            Credential::AutoMerge(_) | Credential::TableMaintenance(_)
+            Credential::AutoMerge(_) | Credential::TableMaintenance(_) | Credential::TableQuery(_)
         )
     }
 
@@ -418,7 +441,8 @@ impl Principal {
             Credential::Local
             | Credential::Import(_)
             | Credential::AutoMerge(_)
-            | Credential::TableMaintenance(_) => true,
+            | Credential::TableMaintenance(_)
+            | Credential::TableQuery(_) => true,
             Credential::User(session) => session.active(),
             Credential::Token(token) => token.active(),
             Credential::S3(key) => key.active(),
@@ -439,9 +463,9 @@ impl Principal {
             Credential::Automation(credential) if credential.active() => {
                 Some(credential.identity())
             }
-            Credential::AutoMerge(actor) | Credential::TableMaintenance(actor) => {
-                Some(actor.clone())
-            }
+            Credential::AutoMerge(actor)
+            | Credential::TableMaintenance(actor)
+            | Credential::TableQuery(actor) => Some(actor.clone()),
             Credential::Import(_) => Some(Identity {
                 issuer: "urn:crab:git-import".into(),
                 subject: "import-worker".into(),
@@ -508,6 +532,7 @@ impl Principal {
                     token.access,
                 ))
             }
+            Credential::TableQuery(actor) => Some((actor, &[][..], RepositoryAccess::Read)),
             // A background job can outlive the scheduling session. Only
             // current durable repository and organization grants qualify it.
             Credential::AutoMerge(actor) | Credential::TableMaintenance(actor) => {

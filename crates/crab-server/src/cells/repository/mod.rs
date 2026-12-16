@@ -32,6 +32,7 @@ pub(crate) mod dataset_sql;
 pub(crate) mod deploy_tokens;
 pub(crate) mod file_commands;
 pub(crate) mod git_publication;
+pub(crate) mod iceberg_compute;
 pub(crate) mod iceberg_maintenance;
 pub(crate) mod iceberg_query;
 pub(crate) mod integrations;
