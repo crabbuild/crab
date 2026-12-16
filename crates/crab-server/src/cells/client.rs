@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     Address, Error, Result,
     application::{self, Mutation, MutationIdentity, Read},
+    timing::{self, CommandTiming},
 };
 pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 
@@ -139,7 +140,7 @@ impl CellClient {
     }
 
     pub(crate) async fn repository_owner(&self, id: Uuid) -> Result<application::OwnerProof> {
-        let reply = self
+        let (reply, _) = self
             .call(
                 Address::Repository(id),
                 application::REPOSITORY_OWNER,
@@ -158,21 +159,33 @@ impl CellClient {
         identity: MutationIdentity,
         input: C::Input,
     ) -> Result<Committed<C::Output>> {
+        Ok(self.timed_command::<C>(target, identity, input).await?.0)
+    }
+
+    pub(crate) async fn timed_command<C: Mutation>(
+        &self,
+        target: impl Into<Address>,
+        identity: MutationIdentity,
+        input: C::Input,
+    ) -> Result<(Committed<C::Output>, CommandTiming)> {
         let target = target.into();
         if target.class() != C::CLASS {
             return Err(Error::Invalid("command belongs to another Cell authority"));
         }
-        let reply = self
+        let (reply, timing) = self
             .call(target, C::ID, Some(identity), input, None, REQUEST_BUDGET)
             .await?;
         let output = serde_json::from_value(reply.output)?;
-        Ok(Committed {
-            output,
-            receipt: Receipt {
-                target,
-                revision: reply.revision,
+        Ok((
+            Committed {
+                output,
+                receipt: Receipt {
+                    target,
+                    revision: reply.revision,
+                },
             },
-        })
+            timing,
+        ))
     }
 
     pub(crate) async fn query<Q: Read>(
@@ -198,7 +211,7 @@ impl CellClient {
         if minimum.is_some_and(|receipt| receipt.target != target) {
             return Err(Error::Invalid("read receipt belongs to another Cell"));
         }
-        let reply = self
+        let (reply, _) = self
             .call(
                 target,
                 Q::ID,
@@ -226,7 +239,7 @@ impl CellClient {
         input: impl Serialize,
         minimum: Option<u64>,
         budget: Duration,
-    ) -> Result<application::Reply> {
+    ) -> Result<(application::Reply, CommandTiming)> {
         let request = application::Request {
             target,
             operation,
@@ -243,13 +256,15 @@ impl CellClient {
                 .header("content-type", "application/json")
                 .body(Body::from(bytes.clone()))
                 .map_err(Error::sdk)?;
+            let start = timing::mark();
             let response = self.ingress.call(request).await;
+            let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
             let status = response.status();
             let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
                 .await
                 .map_err(Error::sdk)?;
             match status {
-                StatusCode::OK => Ok(serde_json::from_slice(&bytes)?),
+                StatusCode::OK => Ok((serde_json::from_slice(&bytes)?, timing)),
                 StatusCode::CONFLICT => Err(Error::RequestConflict),
                 StatusCode::FORBIDDEN => Err(Error::AccessDenied),
                 StatusCode::GONE => Err(Error::Expired),

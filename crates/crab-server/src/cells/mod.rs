@@ -12,6 +12,8 @@ pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;
 pub(crate) mod planning;
 mod records;
+mod timing;
+pub(crate) use timing::CommandTiming;
 pub(crate) mod runtime;
 pub(crate) mod tenant;
 pub(crate) mod xet_index;

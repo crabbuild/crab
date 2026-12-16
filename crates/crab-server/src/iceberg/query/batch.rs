@@ -9,16 +9,23 @@ use std::{
 };
 
 use super::*;
-use crate::cells::{RepositoryCell, repository::iceberg_query::MAX_ACTIVE};
+use crate::cells::{CommandTiming, RepositoryCell, repository::iceberg_query::MAX_ACTIVE};
 use tokio::{sync::oneshot, time::Instant};
 
 type Pending = (Input, oneshot::Sender<Reply>);
+
+#[derive(Clone)]
+pub(super) struct Command {
+    pub start: Instant,
+    pub end: Instant,
+    pub timing: CommandTiming,
+}
 
 struct Reply {
     outcome: Outcome,
     window: Window,
     collected: Option<Instant>,
-    command: std::ops::Range<Instant>,
+    command: Command,
 }
 
 #[derive(Default, Clone)]
@@ -53,12 +60,14 @@ impl Window {
         if target < 2 {
             return Self::default();
         }
-        // Mixed scans often finish about 30 ms apart. On fast storage
-        // collecting near-simultaneous completions is cheaper than waiting
-        // almost that long and still paying for a second commit.
+        // A partial wait just short of the sibling's arrival pays both the
+        // timer and a second serialized commit. Grow the window faster
+        // once a second write costs more than the typical scan skew.
         let wait = elapsed
             .saturating_sub(Duration::from_millis(30))
-            .max(elapsed / 8);
+            .saturating_mul(2)
+            .max(elapsed / 8)
+            .min(elapsed);
         Self {
             target,
             wait: wait.min(Duration::from_millis(20 * target as u64)),
@@ -220,18 +229,21 @@ async fn collection_end(deadline: Instant, ready: oneshot::Receiver<Instant>) ->
 async fn send(
     cell: &RepositoryCell,
     inputs: Vec<Input>,
-) -> Result<(Vec<Outcome>, std::ops::Range<Instant>), CatalogError> {
+) -> Result<(Vec<Outcome>, Command), CatalogError> {
     let identity = app::mutation_identity().map_err(super::super::app_failure)?;
     let started = Instant::now();
-    let result = cell
+    let (result, timing) = cell
         .client
-        .command::<Change>(&cell.target, identity, inputs)
-        .await;
-    let command = started..Instant::now();
-    Ok((
-        app::command_output(result).map_err(super::super::app_failure)?,
-        command,
-    ))
+        .timed_command::<Change>(&cell.target, identity, inputs)
+        .await
+        .map_err(app::Error::Cell)
+        .map_err(super::super::app_failure)?;
+    let command = Command {
+        start: started,
+        end: Instant::now(),
+        timing,
+    };
+    Ok((result.output, command))
 }
 
 #[cfg(test)]
@@ -309,6 +321,14 @@ mod tests {
         let siblings = [const { Outcome::Claimed(None) }; 2];
         let window = Window::release(&siblings, Duration::from_millis(32));
         assert_eq!(window.wait, Duration::from_millis(4));
+    }
+
+    #[test]
+    fn moderately_expensive_writes_cover_mixed_scan_skew_within_one_write() {
+        let siblings = [const { Outcome::Claimed(None) }; 2];
+        let elapsed = Duration::from_millis(50);
+        let window = Window::release(&siblings, elapsed);
+        assert!(window.wait > Duration::from_millis(30) && window.wait < elapsed);
     }
 
     #[tokio::test(start_paused = true)]

@@ -123,8 +123,11 @@ on the deployment and compaction schedule.
   Consecutive accepted claims in one command reuse the live scan,
   updated in input order. A rejection or any other action invalidates it.
   The first pin write sweeps expired pins once in issuance order, up to
-  four per input in the command (16 maximum). Retained storage scales with admissions in the retry window. Idle repositories
-  retain expired pins until new admissions. Checkpoints address the
+  four per input in the command (16 maximum). The range stops before
+  the first live UUIDv7 millisecond so an empty sweep skips decoding
+  live pins. The transaction still checks each stored expiry before deletion.
+  Retained storage scales with admissions in the retry window. Idle
+  repositories retain expired pins until new admissions. Checkpoints address the
   request ID directly and verify the active lease. Live and recoverable
   attempts cannot be displaced by unrelated requests. The server captures a candidate Git
   view first. One claim transaction records the actor, placement, ownership
@@ -146,10 +149,11 @@ on the deployment and compaction schedule.
   Fresh claims admitted together share one [release window](../../../crates/crab-server/src/iceberg/query/batch.rs).
   The first successful release flushes as soon as the queue reaches the
   number of fresh claims. For fast Cell writes it waits at most one eighth
-  of the admission round trip. If subtracting 30 ms from that round trip
-  gives a longer window, use that instead. This allows for the observed
-  spread of mixed scans when a second write would be expensive.
-  The cap is 20 ms per fresh claim, at most 80 ms for four.
+  of the admission round trip. For slower writes, use twice the time
+  above 30 ms when that gives a longer window. This lets mixed scans
+  finish together when a second serialized write would be expensive.
+  The cap is one admission round trip or 20 ms per fresh claim,
+  whichever is shorter. Four claims can wait at most 80 ms.
   The deadline starts at submission. Joining an in-flight command
   consumes the window too, so a late sibling cannot restart the timer.
   Delays below 1 ms are skipped. Isolated requests, errors and recovery
@@ -229,7 +233,10 @@ are included.
 | `retain` | Establishing or waiting for a GC claim and acquiring a pin |
 | `claim_queue`, `release_queue` | Time after submission collecting siblings until the target or deadline, whichever comes first |
 | `claim_dispatch`, `release_dispatch` | Remaining wait to start the command, including a prior in-flight batch and dispatcher scheduling |
-| `claim_cell`, `release_cell` | Repository Cell command through the durable reply, including ingress, routing, retries, transaction and output gate |
+| `claim_ingress`, `release_ingress` | Final local attempt from SDK ingress through owner dispatch, decoding and transaction setup |
+| `claim_transaction`, `release_transaction` | Synchronous owner transaction, including replay lookup, domain work and receipt |
+| `claim_gate`, `release_gate` | Prepared owner response until Cellar returns the gated answer to the namespace caller |
+| `claim_transport`, `release_transport` | Remaining command time, including encoding, SDK return, decoding and earlier attempts |
 | `claim_handoff`, `release_handoff` | Coordinator preparation before submission and resumption after the command returns |
 | `bind` | Resolving source tables, metadata and schemas |
 | `plan` | Worker launch and waiting for DataFusion plans after binding |
@@ -239,13 +246,21 @@ are included.
 | `finish` | Finishing the Git read, checking the pin and encoding input metrics |
 | `authorize` | Coordinator access checks after binding, scan preparation and release |
 
-Sum the four `claim_*` intervals **per request** to recover Cell
+Sum the seven `claim_*` intervals **per request** to recover Cell
 admission time. Sum `release_*` the same way for fenced release.
 Only a caller present during collection accrues queue time. A second
 wave behind an earlier command counts that wait as dispatch. Every
-sibling reports the shared command duration once. The Cell interval
-measures the wait for a committed reply, including any identical retry.
-It cannot isolate the object store PUT inside Cellar.
+sibling reports the shared command duration once. The four command
+intervals add up to the former Cell round trip.
+
+The [private timing marks](../../../crates/crab-server/src/cells/timing.rs)
+are local to one process. A command answered by another process after
+an ownership change reports its entire round trip in `*_transport`.
+A retried command attributes only its final successful attempt to
+ingress, transaction and gate. The gate interval includes SDK scheduling
+and delivery around the proof. It cannot isolate a single object PUT.
+Cellar still runs its ordinary output gate. No additional synchronization
+request or timing data enters the durable receipt.
 
 The worker can start while the server binds tables. Peer work can overlap
 local reads. Treat `execute` as elapsed time outside those local intervals.
@@ -1135,6 +1150,87 @@ requests for all four components.
 The Cell command dominated both tails. The next measurement should
 separate ingress, transaction execution and Cellar's durability gate
 inside that call. More collection time cannot remove those costs.
+
+#### Cell command timing on local RustFS
+
+Compared optimized builds of `5fc97ec4d31` and `636f7332c84` using the
+[build-free protocol](#build-free-mixed-sql-on-local-rustfs). We repeated
+the 12-pair series after the first series showed large swings. Each series
+ran six pairs in each order. All 3,840 timed requests in 24 accepted pairs
+matched the Arrow rows and pinned Git commit. Each local response exposed
+30 non-overlapping durations. The monitor recorded 2,065 samples across
+accepted pairs. It also checked for frontend builds. Twelve interrupted
+pairs were repeated. This was a shared Mac with build-free windows.
+Storage latency and other host activity were uncontrolled.
+
+| Series | Admission p95 (ms) | Release p95 (ms) | End-to-end p95 (ms) |
+| --- | ---: | ---: | ---: |
+| First 12 pairs | 242.56 → 237.19 | 261.53 → 276.09 | 565.63 → 633.66 |
+| Second 12 pairs | 193.38 → 207.01 | 217.53 → 188.48 | 468.46 → 441.22 |
+| All 24 pairs | 222.16 → 221.74 | 241.69 → 230.66 | 531.99 → 539.42 |
+
+Release commands fell from 1,431 to 1,003 for 1,920 completions per build.
+The number of paired releases rose from 489 to 917 of 960 waves. Admission
+commands changed from 960 to 962. Median end-to-end time fell from 188.88
+to 175.04 ms. Release p95 fell in 14 pairs and by 4.6% overall. Leaving out
+any one pair still showed a decrease between 1.6% and 14.0%. Admission
+p95 fell in 12 pairs. Leaving out one pair moved its change from a 2.5%
+decrease to a 4.0% increase. Admission remains effectively flat.
+
+The slowest 96 requests per stage on the revised build averaged the
+following durations. The final column includes coordinator handoff.
+
+| Stage | Collection (ms) | Dispatch (ms) | Ingress (ms) | Transaction (ms) | Gate (ms) | Other (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Admission | 0.35 | 0.01 | 0.35 | 3.17 | 340.81 | 0.10 |
+| Release | 12.98 | 25.70 | 0.45 | 3.14 | 361.46 | 0.14 |
+
+Mean dispatch time for the slowest releases fell from 42.80 to 25.70 ms.
+The entire slowest 5% still averaged 403.86 ms, up from 359.47 ms. Slow
+admissions averaged 344.80 ms, up from 325.29 ms. The durability gate
+dominates both tails. The next measurement should separate local log
+capture, object upload and proof notification inside Cellar.
+
+#### Controlled durability delay
+
+A separate loopback proxy counted RustFS requests during the timed waves.
+We repeated this check after the initial proxy reported framing errors.
+The repeat had no framing errors. It included two pairs per condition,
+one in each order, with 160 verified queries per build per condition.
+The proxy added either zero or 100 ms to every LTX PUT. None of these
+640 queries contributes to the direct results above.
+
+| Revised build, median (ms) | No delay | +100 ms |
+| --- | ---: | ---: |
+| Admission ingress | 0.28 | 0.35 |
+| Admission transaction | 0.57 | 0.71 |
+| Admission gate | 50.91 | 155.65 |
+| Release ingress | 0.40 | 0.40 |
+| Release transaction | 0.50 | 0.49 |
+| Release gate | 53.01 | 153.00 |
+
+The induced wait appeared in the gate interval. Under delay, admission
+p95 changed from 300.08 to 302.01 ms and release p95 from 285.94 to
+318.47 ms. The two builds already cap collection at 40 ms for a pair
+when claims are this expensive. Neither tail improved under delay.
+
+| Observed S3 operations and body bytes | No delay, control → revised | +100 ms, control → revised |
+| --- | ---: | ---: |
+| GET excluding ranges and lists | 2,781 → 2,737 | 3,020 → 3,097 |
+| Range GET | 2,852 → 2,852 | 2,852 → 2,852 |
+| HEAD | 24 → 24 | 24 → 24 |
+| LIST | 458 → 458 | 503 → 513 |
+| PUT | 276 → 235 | 256 → 272 |
+| DELETE | 0 → 0 | 0 → 0 |
+| LTX PUTs within total PUTs | 210 → 168 | 172 → 173 |
+| Request bytes | 5,385,963 → 4,825,075 | 5,231,122 → 5,142,812 |
+| Response bytes | 139,334,572 → 139,327,444 | 139,480,091 → 139,505,442 |
+
+Counts include background traffic and retries within each window.
+Byte totals use reported content lengths and exclude headers. They do
+not measure storage retained after compaction. The admission sweep
+still reads at most 16 expired pins per command and adds no new
+persistent keys or idle work.
 
 #### Local recovery drill
 

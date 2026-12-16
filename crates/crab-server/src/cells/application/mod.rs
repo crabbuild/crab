@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Address, Error, Result, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, tenant, xet_index,
+    package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
 mod catalog_recovery;
@@ -131,6 +131,22 @@ impl<'a> Transaction<'a> {
             cellar::sdk::storage::ListOptions {
                 end: before.map(str::to_owned),
                 reverse: true,
+                ..Default::default()
+            },
+            limit,
+        )
+    }
+
+    pub(in crate::cells) fn oldest_before<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        end: String,
+        limit: usize,
+    ) -> Result<Vec<(String, T)>> {
+        self.document_page(
+            prefix,
+            cellar::sdk::storage::ListOptions {
+                end: Some(end),
                 ..Default::default()
             },
             limit,
@@ -462,6 +478,10 @@ impl Cell for ApplicationCell {
             let storage = context.storage()?;
             storage.sql_cursor("PRAGMA foreign_keys = ON", &[])?;
             let now_ms = super::unix_now_ms()?;
+            let measured = self.class == repository::CLASS
+                && request.operation == repository::iceberg_query::Change::ID
+                && request.mutation.is_some();
+            let started = measured.then(timing::mark);
             let reply = storage.transaction_sync(|storage| {
                 if request.target.class() != self.class
                     || context
@@ -522,6 +542,7 @@ impl Cell for ApplicationCell {
                 }
                 Ok(reply)
             });
+            let ended = measured.then(timing::mark);
             let response = match reply {
                 Ok(reply) => {
                     let bytes = serde_json::to_vec(&reply)?;
@@ -558,7 +579,11 @@ impl Cell for ApplicationCell {
                 }
             };
             // SDK response construction retains Cellar's ownership and durability gate.
-            Ok(Output::Http(response.into_http(&context)?))
+            let mut response = response.into_http(&context)?;
+            if let (Some(start), Some(end)) = (started, ended) {
+                timing::stamp(&mut response.headers, start, end);
+            }
+            Ok(Output::Http(response))
         })
     }
 }
@@ -788,11 +813,12 @@ pub(crate) fn compiled_with_xet_limit(
             let body = request_bytes(&context, request.body).await?;
             let target = Address::parse(url.path())?;
             request.body = cellar::engine_api::RequestBody::Bytes(body.into());
-            let response = context
+            let mut response = context
                 .namespace(target.namespace())?
                 .get_by_name(&target.name())
                 .fetch(&context, request)
                 .await?;
+            timing::gated(&mut response.headers);
             Ok(Output::Http(response))
         })
     })

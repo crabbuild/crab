@@ -778,6 +778,59 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_timing_is_attempt_local_and_excluded_from_the_replay_receipt() {
+    use crate::{
+        app,
+        cells::repository::iceberg_query::{Action, Attempt, Change, Input},
+    };
+    let h = Harness::with_ci_key("iceberg-timing").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let identity = app::mutation_identity().unwrap();
+    let attempt = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let execute = async || {
+        let inputs = vec![Input {
+            attempt,
+            action: Action::Claim {
+                digest: "query".into(),
+                commit: Some("original".into()),
+            },
+        }];
+        let (receipt, timing) = cell
+            .client
+            .timed_command::<Change>(&cell.target, identity, inputs)
+            .await
+            .unwrap();
+        assert!(
+            !timing.ingress.is_zero() && !timing.transaction.is_zero() && !timing.gate.is_zero(),
+            "{timing:?}"
+        );
+        receipt
+    };
+    let original = execute().await;
+    assert_eq!(original, execute().await);
+    cell.client
+        .command::<Change>(
+            &cell.target,
+            app::mutation_identity().unwrap(),
+            vec![Input {
+                attempt,
+                action: Action::Release,
+            }],
+        )
+        .await
+        .unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn retry_pins_survive_a_burst_and_rejected_siblings() {
     use crate::{
         app,
