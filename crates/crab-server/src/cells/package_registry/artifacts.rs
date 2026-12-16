@@ -658,55 +658,65 @@ impl Mutation for SoftDeletePackageVersion {
             return Ok(MutationResult::Success(false));
         }
         let now = now_u64(context.now_ms())?;
-        let tag_rows = context.query(
-            "SELECT tag FROM pkg_tags WHERE package = ? AND version = ?",
-            &[
-                SqlValue::Text(input.package.clone()),
-                SqlValue::Text(input.version.clone()),
-            ],
-        )?;
-        for row in tag_rows.rows {
-            let tag = req_text(&row[0])?;
-            context.query(
-                "INSERT INTO pkg_tag_history(package, tag, previous_version, new_version, actor, created_at_ms)
-                 VALUES (?, ?, ?, NULL, ?, ?)",
-                &[
-                    SqlValue::Text(input.package.clone()),
-                    SqlValue::Text(tag),
-                    SqlValue::Text(input.version.clone()),
-                    SqlValue::Text(input.actor.clone()),
-                    SqlValue::Integer(now as i64),
-                ],
-            )?;
-        }
-        context.query(
-            "DELETE FROM pkg_tags WHERE package = ? AND version = ?",
-            &[
-                SqlValue::Text(input.package.clone()),
-                SqlValue::Text(input.version.clone()),
-            ],
-        )?;
-        context.query(
-            "UPDATE pkg_versions SET deleted_at_ms = ?, updated_at_ms = ? WHERE package = ? AND version = ?",
-            &[
-                SqlValue::Integer(now as i64),
-                SqlValue::Integer(now as i64),
-                SqlValue::Text(input.package.clone()),
-                SqlValue::Text(input.version.clone()),
-            ],
-        )?;
-        record_event(
-            context,
-            "package.version_deleted",
-            &input.actor,
-            serde_json::json!({
-                "package": input.package,
-                "version": input.version,
-            }),
-        )?;
+        tombstone_version(context, &input.package, &input.version, &input.actor, now)?;
         advance(context)?;
         Ok(MutationResult::Success(true))
     }
+}
+
+/// Hides a live version and releases its tags, recording both, so it stays
+/// restorable for the restore window. Callers advance the revision.
+pub(super) fn tombstone_version(
+    context: &Transaction<'_>,
+    package: &str,
+    version: &str,
+    actor: &str,
+    now: u64,
+) -> Result<()> {
+    let coordinate = [
+        SqlValue::Text(package.to_owned()),
+        SqlValue::Text(version.to_owned()),
+    ];
+    let tag_rows = context.query(
+        "SELECT tag FROM pkg_tags WHERE package = ? AND version = ?",
+        &coordinate,
+    )?;
+    for row in tag_rows.rows {
+        let tag = req_text(&row[0])?;
+        context.query(
+            "INSERT INTO pkg_tag_history(package, tag, previous_version, new_version, actor, created_at_ms)
+             VALUES (?, ?, ?, NULL, ?, ?)",
+            &[
+                SqlValue::Text(package.to_owned()),
+                SqlValue::Text(tag),
+                SqlValue::Text(version.to_owned()),
+                SqlValue::Text(actor.to_owned()),
+                SqlValue::Integer(now as i64),
+            ],
+        )?;
+    }
+    context.query(
+        "DELETE FROM pkg_tags WHERE package = ? AND version = ?",
+        &coordinate,
+    )?;
+    context.query(
+        "UPDATE pkg_versions SET deleted_at_ms = ?, updated_at_ms = ? WHERE package = ? AND version = ?",
+        &[
+            SqlValue::Integer(now as i64),
+            SqlValue::Integer(now as i64),
+            SqlValue::Text(package.to_owned()),
+            SqlValue::Text(version.to_owned()),
+        ],
+    )?;
+    record_event(
+        context,
+        "package.version_deleted",
+        actor,
+        serde_json::json!({
+            "package": package,
+            "version": version,
+        }),
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

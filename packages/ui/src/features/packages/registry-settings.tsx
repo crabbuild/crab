@@ -44,6 +44,7 @@ import {
 } from "./api";
 import { CopyButton } from "./copy-button";
 import { ecosystemProfile } from "./ecosystem-meta";
+import { RetentionSettings } from "./retention-settings";
 
 const SCOPE_LABELS: { scope: TokenScope; label: string }[] = [
   { scope: "read", label: "Read" },
@@ -610,6 +611,15 @@ export function RegistrySettings({
               </form>
             </CardContent>
           </Card>
+
+          {registry.ecosystem !== "oci" && (
+            <RetentionSettings
+              registry={registry}
+              csrf={csrf}
+              owner={owner}
+              onUpdated={onUpdated}
+            />
+          )}
 
           {owner && (
             <Card className="border-destructive-border">

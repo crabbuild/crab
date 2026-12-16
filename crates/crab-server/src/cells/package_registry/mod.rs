@@ -12,6 +12,7 @@ use super::{
 pub(crate) mod artifacts;
 pub(crate) mod blobs;
 pub(crate) mod manifests;
+pub(crate) mod retention;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tokens;
@@ -65,6 +66,8 @@ pub(crate) struct RegistryRecord {
     pub retired: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub retention: Option<retention::RetentionPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -198,11 +201,7 @@ impl Mutation for UpdateRegistryPolicy {
                 current_revision: current.policy_revision,
             }));
         }
-        let next_policy = current
-            .policy_revision
-            .checked_add(1)
-            .filter(|v| *v <= MAX_VERSION)
-            .ok_or(Error::Invalid("policy revision exhausted"))?;
+        let next_policy = next_policy_revision(&current)?;
         let now = now_u64(context.now_ms())?;
         let display_name = input.display_name.unwrap_or(current.display_name);
         let description = input.description.unwrap_or(current.description);
@@ -325,6 +324,13 @@ pub(in crate::cells) fn initialize(
     if pkg_tables.rows.is_empty() {
         context.install_schema(artifacts::UPGRADE_PKG_TABLES_SQL)?;
     }
+    let retention_table = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_retention'",
+        &[],
+    )?;
+    if retention_table.rows.is_empty() {
+        context.install_schema(retention::TABLE_SQL)?;
+    }
     Ok(())
 }
 
@@ -362,6 +368,9 @@ pub(in crate::cells) fn dispatch_read(
         artifacts::ListActivePackageVersions::ID => {
             invoke_read::<artifacts::ListActivePackageVersions>(context, input)
         }
+        retention::PreviewRetention::ID => {
+            invoke_read::<retention::PreviewRetention>(context, input)
+        }
         _ => Err(Error::Invalid("unknown package registry query")),
     }
 }
@@ -380,6 +389,10 @@ pub(in crate::cells) fn dispatch_mutation(
         uploads::StartUpload::ID => invoke_mutation::<uploads::StartUpload>(context, input),
         #[cfg(test)]
         tests::ExpireUpload::ID => invoke_mutation::<tests::ExpireUpload>(context, input),
+        #[cfg(test)]
+        retention::tests::BackdateVersion::ID => {
+            invoke_mutation::<retention::tests::BackdateVersion>(context, input)
+        }
         uploads::AppendUploadPart::ID => {
             invoke_mutation::<uploads::AppendUploadPart>(context, input)
         }
@@ -410,6 +423,12 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         artifacts::RestorePackageVersion::ID => {
             invoke_mutation::<artifacts::RestorePackageVersion>(context, input)
+        }
+        retention::SetRetentionPolicy::ID => {
+            invoke_mutation::<retention::SetRetentionPolicy>(context, input)
+        }
+        retention::ApplyRetention::ID => {
+            invoke_mutation::<retention::ApplyRetention>(context, input)
         }
         _ => Err(Error::Invalid("unknown package registry command")),
     }
@@ -471,7 +490,16 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
         retired: *retired != 0,
         created_at_ms: to_u64(*created_at_ms)?,
         updated_at_ms: to_u64(*updated_at_ms)?,
+        retention: retention::load_policy(context)?,
     }))
+}
+
+fn next_policy_revision(current: &RegistryRecord) -> Result<u64> {
+    current
+        .policy_revision
+        .checked_add(1)
+        .filter(|v| *v <= MAX_VERSION)
+        .ok_or(Error::Invalid("policy revision exhausted"))
 }
 
 pub(super) fn require_active_metadata(context: &Transaction<'_>) -> Result<RegistryRecord> {

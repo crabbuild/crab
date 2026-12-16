@@ -8,6 +8,7 @@ import {
   normalizeDockerInstruction,
   packagesHref,
   parsePackagesRouteState,
+  retentionRules,
   shortDigest,
   summarizeXetLayers,
   type InspectLayerView,
@@ -272,5 +273,25 @@ describe("packages helpers", () => {
     expect(digestSnippets.imageRef).toBe(
       "registry.crab.build/acme/containers/api@sha256:deadbeef",
     );
+  });
+
+  it("accepts only whole retention values the server accepts", () => {
+    expect(
+      [
+        ["0", "1"],
+        ["3650", "1000"],
+        ["3651", "5"],
+        ["30", "0"],
+        ["1.5", "5"],
+        ["", "5"],
+      ].map(([days, keep]) => retentionRules(days, keep)),
+    ).toEqual([
+      { delete_after_days: 0, keep_latest: 1 },
+      { delete_after_days: 3650, keep_latest: 1000 },
+      null,
+      null,
+      null,
+      null,
+    ]);
   });
 });

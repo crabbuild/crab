@@ -32,3 +32,11 @@ CREATE TABLE package_registry_catalog_command_receipts (
 
 CREATE INDEX package_registry_catalog_command_receipts_expiry
 ON package_registry_catalog_command_receipts(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS package_registry_retention (
+    registry_id BLOB PRIMARY KEY CHECK (length(registry_id) = 16),
+    due_at_ms INTEGER NOT NULL CHECK (due_at_ms >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS package_registry_retention_due
+ON package_registry_retention(due_at_ms);

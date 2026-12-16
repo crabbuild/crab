@@ -40,6 +40,7 @@ use crate::{
                 RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
                 SetTagAliasInput, TagAliasView, TagHistoryEntry,
             },
+            retention::{RetentionApplied, RetentionPolicy, RetentionPreview},
             tokens::{TokenScope, TokenSummary},
         },
         package_registry_catalog::RegistryRoute,
@@ -47,9 +48,9 @@ use crate::{
     packages::{
         CreatedRegistryToken, ECOSYSTEM_OCI, PackageError, cell_identity, cells, create_registry,
         create_registry_token, get_registry_by_id, list_owner_registries, list_registry_tokens,
-        oci::auth::authorize_owner_management, package_storage, protocols, retire_registry,
-        revoke_registry_token, update_registry_policy, valid_image_name, valid_sha256_digest,
-        valid_tag, xet::XetRecipeSummary,
+        oci::auth::authorize_owner_management, package_storage, protocols, retention,
+        retire_registry, revoke_registry_token, update_registry_policy, valid_image_name,
+        valid_sha256_digest, valid_tag, xet::XetRecipeSummary,
     },
     server::Server,
 };
@@ -124,6 +125,18 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/api/package-registries/{registry_id}/tokens/{token_id}",
             delete(revoke_token_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/retention",
+            put(save_retention_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/retention/preview",
+            get(preview_retention_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/retention/apply",
+            post(apply_retention_handler),
         )
         .layer(DefaultBodyLimit::max(64 * 1024));
 
@@ -423,6 +436,83 @@ async fn update_registry_handler(
     )
     .await?;
     Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveRetentionRequest {
+    expected_policy_revision: u64,
+    /// The rules to keep, or `null` to keep every version.
+    retention: Option<RetentionPolicy>,
+}
+
+async fn save_retention_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Json(input): Json<SaveRetentionRequest>,
+) -> Result<Json<RegistryRecord>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let updated = retention::save(
+        &server,
+        &record,
+        input.expected_policy_revision,
+        input.retention,
+        actor,
+    )
+    .await?;
+    Ok(Json(updated))
+}
+
+/// Rules to preview; without both fields the preview uses the saved rules.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionPreviewQuery {
+    delete_after_days: Option<u32>,
+    keep_latest: Option<u32>,
+}
+
+async fn preview_retention_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<RetentionPreviewQuery>,
+) -> Result<Json<RetentionPreview>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let policy = match (query.delete_after_days, query.keep_latest) {
+        (Some(delete_after_days), Some(keep_latest)) => Some(RetentionPolicy {
+            delete_after_days,
+            keep_latest,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(PackageError::Invalid(
+                "a preview needs both delete_after_days and keep_latest",
+            )
+            .into());
+        }
+    };
+    let preview = retention::preview(&server, &record, policy, 50).await?;
+    Ok(Json(preview))
+}
+
+async fn apply_retention_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+) -> Result<Json<RetentionApplied>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let applied = retention::apply(&server, record.id, &actor).await?;
+    Ok(Json(applied))
 }
 
 async fn delete_registry_handler(
