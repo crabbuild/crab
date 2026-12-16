@@ -166,10 +166,11 @@ pub(super) async fn import_repository(
             .and_then(|source| source.organization)
     });
     let (document, _) = catalog.load().await.map_err(ImportError::Catalog)?;
-    if let Some(record) = document.repositories.iter().find(|record| {
+    let record = document.repositories.iter().find(|record| {
         record.owner.eq_ignore_ascii_case(&request.owner)
             && record.name.eq_ignore_ascii_case(&request.name)
-    }) {
+    });
+    if let Some(record) = record {
         if record.id != id
             || record.owner != request.owner
             || record.name != request.name
@@ -186,17 +187,19 @@ pub(super) async fn import_repository(
             // already have advanced the new repository since it became visible.
             return install_destination(server, &catalog, id).await;
         }
-        let snapshot = job
-            .snapshot()
-            .await?
-            .ok_or(ImportError::DestinationChanged)?;
-        job.require_full_capture().await?;
+    }
+    // The lease pins an immutable snapshot. Reuse the verified map through
+    // reconciliation and fetch so large resumes decode it only once.
+    job.require_full_capture().await?;
+    let saved = job.snapshot().await?;
+    if let Some(record) = record {
+        let snapshot = saved.as_ref().ok_or(ImportError::DestinationChanged)?;
         if let Some(owner) = organization {
             owner
                 .initialize_properties(server, job, record.id, &request.properties)
                 .await?;
         }
-        let repository = open_destination(&catalog, record, &snapshot).await?;
+        let repository = open_destination(&catalog, record, snapshot).await?;
         let view = repository
             .open_ref_view()
             .await
@@ -211,7 +214,7 @@ pub(super) async fn import_repository(
                 id,
                 organization,
                 fork.as_deref(),
-                &snapshot,
+                snapshot,
             )
             .await;
         }
@@ -220,9 +223,7 @@ pub(super) async fn import_repository(
         {
             return Err(ImportError::DestinationChanged);
         }
-    }
-    job.require_full_capture().await?;
-    if job.snapshot().await?.is_none() {
+    } else if saved.is_none() {
         // A new-format pre-pin crash may capture once only if no durable
         // destination or Git staging exists. A partial prior attempt is not a new intent.
         let root = catalog.root();
@@ -258,7 +259,7 @@ pub(super) async fn import_repository(
             account,
             id,
             namespace,
-            &catalog,
+            saved,
             cancellation,
         )
         .await;
@@ -335,7 +336,6 @@ pub(super) async fn import_repository(
                 None => (request.source.as_str(), None),
             };
             let key = key.as_ref().map(|value| value.as_str());
-            let saved = job.snapshot().await?;
             if let Some(snapshot) = &saved {
                 super::git::fetch_snapshot(
                     &mirror,
@@ -477,22 +477,26 @@ async fn import_source(
     account: &ImportAccount,
     id: Uuid,
     namespace: BrowserNamespace,
-    catalog: &CatalogStore,
+    saved: Option<jobs::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ImportError> {
+    let catalog = server.catalog.as_ref().ok_or(ImportError::Unavailable)?;
     let organization = account.organization;
     job.update(jobs::State::Running, "Reading Git refs").await?;
     let remote = Remote::new(&request.source, request.token.as_deref())?;
-    let snapshot = match job.snapshot().await? {
-        Some(snapshot) => snapshot,
+    let resuming = saved.is_some();
+    let (snapshot, discovered) = match saved {
+        Some(snapshot) => {
+            let discovered = snapshot.discovered()?;
+            (snapshot, discovered)
+        }
         None => {
             let discovered = native::discover(&remote).await?;
             let snapshot = job.capture(&discovered).await?;
             job.pin(&snapshot).await?;
-            snapshot
+            (snapshot, discovered)
         }
     };
-    let discovered = snapshot.discovered()?;
     job.update(jobs::State::Running, "Preparing Crab repository")
         .await?;
     let record = reserve_destination(
@@ -535,7 +539,14 @@ async fn import_source(
     let staging = root.path(&format!(
         ".crab/http-server/v1/git-imports/staging/{id}.pack"
     ));
-    let staged = match native::rescan(&root.store, &staging).await? {
+    // Pre-pin admission already proved staging absent. Only a pinned attempt
+    // could have uploaded a reusable pack before this worker took over.
+    let cached = if resuming {
+        native::rescan(&root.store, &staging).await?
+    } else {
+        None
+    };
+    let staged = match cached {
         Some(staged) => staged,
         None => {
             job.update(

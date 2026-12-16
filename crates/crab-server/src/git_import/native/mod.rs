@@ -37,10 +37,12 @@ const MAX_IMPORT_REFS: usize = 100_000;
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const PARTS_IN_FLIGHT: usize = 4;
 const CHANNEL_CHUNKS: usize = 8;
-// Delta bases plus re-read windows bound pass-two memory near 1 GiB per import.
+// Resident bytes replace the window cache. Either source plus delta bases
+// stays within the same 1 GiB cache budget per import.
 const BASE_CACHE_BYTES: usize = 768 * 1024 * 1024;
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 const WINDOW_SLOTS: usize = 64;
+const RESIDENT_BYTES: u64 = WINDOW_BYTES * WINDOW_SLOTS as u64;
 const LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 // Matches native receive validation: every object, entry, and history read counts.
@@ -143,7 +145,7 @@ pub(super) async fn discover(remote: &Remote) -> Result<Discovered, ImportError>
 pub(super) struct Staged {
     pub(super) table: Arc<PackTable>,
     pub(super) blake3: String,
-    resident: Option<Bytes>,
+    resident: Option<Resident>,
 }
 
 /// Fetch a pack for `wants` into `path`, verifying its frames as it streams.
@@ -158,16 +160,22 @@ pub(super) async fn stage(
     let mut response = std::pin::pin!(remote.fetch(wants, haves).await?);
     let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let scanner = tokio::task::spawn_blocking(move || scan(receiver));
-    let mut upload = None;
+    let mut upload: Option<Box<dyn object_store::MultipartUpload>> = None;
     let result = async {
         let mut decoder = crab_git::fetch_wire::FetchResponse::new();
         let mut part = Vec::with_capacity(PART_BYTES);
-        let mut pending = FuturesUnordered::new();
+        let mut pending = FuturesUnordered::<object_store::UploadPart>::new();
+        let mut resident = Some(Resident::default());
         let mut hasher = blake3::Hasher::new();
         let mut size = 0u64;
         loop {
             let chunk = tokio::select! {
                 () = cancel.cancelled() => return Err(ImportError::Cancelled),
+                // Drive each part as soon as it is queued, even on a slow source.
+                Some(result) = pending.next(), if !pending.is_empty() => {
+                    result.map_err(storage)?;
+                    continue;
+                }
                 chunk = response.next() => chunk,
             };
             let Some(chunk) = chunk else { break };
@@ -183,25 +191,36 @@ pub(super) async fn stage(
             }
             hasher.update(&pack);
             size += pack.len() as u64;
-            part.extend_from_slice(&pack);
-            if sender.send(Bytes::from(pack)).await.is_err() {
+            if size > RESIDENT_BYTES {
+                resident = None;
+            }
+            let pack = Bytes::from(pack);
+            if sender.send(pack.clone()).await.is_err() {
                 // The scanner stopped early; its error is reported below.
                 break;
             }
-            if part.len() >= PART_BYTES && upload.is_none() {
-                upload = Some(store.create_multipart_upload(path).await?);
-            }
-            if let Some(upload) = &mut upload {
-                while part.len() >= PART_BYTES {
-                    let rest = part.split_off(PART_BYTES);
-                    pending.push(
-                        upload.put_part(Bytes::from(std::mem::replace(&mut part, rest)).into()),
-                    );
-                    while pending.len() >= PARTS_IN_FLIGHT {
-                        if let Some(result) = pending.next().await {
-                            result.map_err(storage)?;
-                        }
-                    }
+            let mut remaining = &pack[..];
+            while !remaining.is_empty() {
+                let take = remaining.len().min(PART_BYTES - part.len());
+                part.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+                if part.len() < PART_BYTES {
+                    break;
+                }
+                let upload = match &mut upload {
+                    Some(upload) => upload,
+                    None => upload.insert(store.create_multipart_upload(path).await?),
+                };
+                let bytes =
+                    Bytes::from(std::mem::replace(&mut part, Vec::with_capacity(PART_BYTES)));
+                if let Some(cache) = &mut resident {
+                    cache.parts.push(bytes.clone());
+                }
+                pending.push(upload.put_part(bytes.into()));
+                if pending.len() >= PARTS_IN_FLIGHT
+                    && let Some(result) = pending.next().await
+                {
+                    result.map_err(storage)?;
                 }
             }
         }
@@ -214,27 +233,26 @@ pub(super) async fn stage(
         if table.size() != size {
             return Err(ImportError::Git("The Git source pack was truncated".into()));
         }
-        let resident = if let Some(upload) = &mut upload {
-            if !part.is_empty() {
-                pending.push(upload.put_part(Bytes::from(part).into()));
+        if !part.is_empty() {
+            let bytes = Bytes::from(part);
+            if let Some(upload) = &mut upload {
+                pending.push(upload.put_part(bytes.clone().into()));
+            } else {
+                store.put_overwrite(path, bytes.clone()).await?;
             }
-            while let Some(result) = pending.next().await {
-                result.map_err(storage)?;
+            if let Some(cache) = &mut resident {
+                cache.parts.push(bytes);
             }
-            None
-        } else {
-            Some(Bytes::from(part))
-        };
+        }
+        while let Some(result) = pending.next().await {
+            result.map_err(storage)?;
+        }
         Ok((table, size, *hasher.finalize().as_bytes(), resident))
     }
     .await;
     match result {
         Ok((table, size, hash, resident)) => {
-            if let Some(bytes) = &resident {
-                // Retain the exact durable pack for both later passes. The
-                // existing multipart part size caps resident memory per job.
-                store.put_overwrite(path, bytes.clone()).await?;
-            } else if let Some(mut upload) = upload {
+            if let Some(mut upload) = upload {
                 store
                     .complete_multipart_upload(&mut *upload, path, size, &hash)
                     .await?;
@@ -258,7 +276,7 @@ pub(super) async fn stage(
 
 /// Re-scan a staged pack left by an interrupted attempt.
 pub(super) async fn rescan(store: &Store, path: &Path) -> Result<Option<Staged>, ImportError> {
-    let (_, _, mut stream) = match store.get_stream(path, None).await {
+    let (meta, _, mut stream) = match store.get_stream(path, None).await {
         Ok(found) => found,
         Err(crab_storage::StorageError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -266,8 +284,13 @@ pub(super) async fn rescan(store: &Store, path: &Path) -> Result<Option<Staged>,
     let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let scanner = tokio::task::spawn_blocking(move || scan(receiver));
     let mut hasher = blake3::Hasher::new();
+    let mut resident =
+        (meta.size <= RESIDENT_BYTES).then(|| Vec::with_capacity(meta.size as usize));
     while let Some(chunk) = stream.try_next().await? {
         hasher.update(&chunk);
+        if let Some(bytes) = &mut resident {
+            bytes.extend_from_slice(&chunk);
+        }
         if sender.send(chunk).await.is_err() {
             break;
         }
@@ -280,7 +303,15 @@ pub(super) async fn rescan(store: &Store, path: &Path) -> Result<Option<Staged>,
         Ok(table) => Ok(Some(Staged {
             table: Arc::new(table),
             blake3: hasher.finalize().to_hex().to_string(),
-            resident: None,
+            resident: resident.map(|bytes| {
+                // Keep resolver input bounded even if the provider returned one large chunk.
+                let bytes = Bytes::from(bytes);
+                let parts = bytes
+                    .chunks(PART_BYTES)
+                    .map(|chunk| bytes.slice_ref(chunk))
+                    .collect();
+                Resident { parts }
+            }),
         })),
         // An incomplete or damaged leftover is refetched rather than trusted.
         Err(_) => Ok(None),
@@ -344,8 +375,9 @@ pub(super) async fn index<G: Admit>(
     cancel: &CancellationToken,
 ) -> Result<Indexed<G>, ImportError> {
     let stream = match &staged.resident {
-        Some(bytes) => Box::pin(futures_util::stream::iter([Ok(bytes.clone())]))
-            as crab_storage::store::StorageByteStream,
+        Some(cache) => Box::pin(futures_util::stream::iter(
+            cache.parts.clone().into_iter().map(Ok),
+        )) as crab_storage::store::StorageByteStream,
         None => store.get_stream(path, None).await?.2,
     };
     index_stream(store, path, stream, staged, prefix, graph, cancel).await
@@ -364,18 +396,14 @@ async fn index_stream<G: Admit>(
     let handle = tokio::runtime::Handle::current();
     let (reader, reader_path) = (store.clone(), path.clone());
     let table = Arc::clone(&staged.table);
-    let resident = staged.resident.clone();
+    let mut resident = staged.resident.clone();
     let worker_cancel = cancel.child_token();
     let watched = worker_cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&prefix);
-        let mut source = WindowedSource::new(
+        let mut windows = WindowedSource::new(
             |start, end| {
-                if let Some(bytes) = &resident {
-                    // WindowedSource checks each bound against the same pack table.
-                    return Ok(bytes[start as usize..end as usize].to_vec());
-                }
                 handle
                     .block_on(read_range(&reader, &reader_path, start, end))
                     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
@@ -384,6 +412,10 @@ async fn index_stream<G: Admit>(
             WINDOW_BYTES,
             WINDOW_SLOTS,
         );
+        let source: &mut dyn crab_git::pack_stream::EntrySource = match &mut resident {
+            Some(parts) => parts,
+            None => &mut windows,
+        };
         let graph = std::cell::RefCell::new(graph);
         let mut sink = |object: crab_git::pack_stream::ResolvedObject<'_>| {
             graph
@@ -393,10 +425,14 @@ async fn index_stream<G: Admit>(
         let resolving = watched.clone();
         let mut resolver = PackResolver::new(&table, LIMITS, move || resolving.is_cancelled())?;
         while let Some(chunk) = receiver.blocking_recv() {
-            hasher.update(&chunk);
-            resolver.feed(&chunk, &mut source, &mut sink)?;
+            // Initial imports verify resident bytes before the transaction prefix
+            // exists. Only the later prefixed hash can identify the run.
+            if !prefix.is_empty() {
+                hasher.update(&chunk);
+            }
+            resolver.feed(&chunk, source, &mut sink)?;
         }
-        let pack = resolver.finish_inspecting(&mut source, &mut sink, &mut |read| {
+        let pack = resolver.finish_inspecting(source, &mut sink, &mut |read| {
             if watched.is_cancelled() {
                 return Err(Box::new(ImportError::Cancelled) as SinkError);
             }
@@ -451,15 +487,48 @@ async fn index_stream<G: Admit>(
     }
 }
 
+// Reuse the multipart buffers instead of also filling the remote window cache.
+// A rescan supplies a single contiguous buffer regardless of provider chunking.
+#[derive(Clone, Default)]
+struct Resident {
+    parts: Vec<Bytes>,
+}
+
+impl Resident {
+    fn append(&self, mut start: usize, mut end: usize, out: &mut Vec<u8>) {
+        for part in &self.parts {
+            if start < part.len() {
+                out.extend_from_slice(&part[start..end.min(part.len())]);
+            }
+            if end <= part.len() {
+                break;
+            }
+            start = start.saturating_sub(part.len());
+            end -= part.len();
+        }
+    }
+}
+
+impl crab_git::pack_stream::EntrySource for Resident {
+    fn read(&mut self, start: u64, end: u64) -> Result<Vec<u8>, SinkError> {
+        let mut bytes = Vec::with_capacity((end - start) as usize);
+        self.append(start as usize, end as usize, &mut bytes);
+        Ok(bytes)
+    }
+}
+
 async fn read_range(
     store: &Store,
     path: &Path,
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, ImportError> {
-    let (_, _, stream) = store.get_stream(path, Some(start..end)).await?;
-    let chunks = stream.try_collect::<Vec<_>>().await?;
-    Ok(chunks.concat())
+    let (_, _, mut stream) = store.get_stream(path, Some(start..end)).await?;
+    let mut bytes = Vec::with_capacity((end - start) as usize);
+    while let Some(chunk) = stream.try_next().await? {
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Ref edits and the verified peeled target of every annotated tag.
@@ -576,7 +645,7 @@ pub(super) struct RunBody {
     pub(super) prefix: Bytes,
     pub(super) pack_length: u64,
     pub(super) suffix: Bytes,
-    resident: Option<Bytes>,
+    resident: Option<Resident>,
 }
 
 #[async_trait::async_trait]
@@ -597,10 +666,11 @@ impl crab_storage::MultipartUploadSource for RunBody {
         if start < stop {
             let (start, stop) = (start - prefix, stop - prefix);
             if let Some(resident) = &self.resident {
-                bytes.extend_from_slice(&resident[start as usize..stop as usize]);
+                resident.append(start as usize, stop as usize, &mut bytes);
             } else {
-                let (_, _, stream) = self.store.get_stream(&self.path, Some(start..stop)).await?;
-                for chunk in stream.try_collect::<Vec<_>>().await? {
+                let (_, _, mut stream) =
+                    self.store.get_stream(&self.path, Some(start..stop)).await?;
+                while let Some(chunk) = stream.try_next().await? {
                     bytes.extend_from_slice(&chunk);
                 }
             }
@@ -702,9 +772,18 @@ pub(super) async fn publish(
             hasher,
         } = match prepared? {
             Some((mut verified, bytes)) => {
-                verified.hasher = blake3::Hasher::new();
-                verified.hasher.update(&prefix);
-                verified.hasher.update(bytes);
+                let prefix = prefix.clone();
+                let parts = bytes.parts.clone();
+                verified.hasher = tokio::task::spawn_blocking(move || {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(&prefix);
+                    for part in parts {
+                        hasher.update(&part);
+                    }
+                    hasher
+                })
+                .await
+                .map_err(|error| ImportError::Io(std::io::Error::other(error)))?;
                 verified
             }
             None => {

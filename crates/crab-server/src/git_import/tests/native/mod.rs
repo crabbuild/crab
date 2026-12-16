@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+use crab_storage::test_support::{CountingObjectStore, ObjectReadKind};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -13,13 +14,13 @@ use super::wait_for_state;
 use crate::tests::{git::success as git, git_host::GitHost, http::Harness};
 
 pub(super) async fn harness(prefix: &str) -> Harness {
-    let h = Harness::new_with_store_and_prefix(
-        false,
-        false,
-        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
-        prefix,
-    )
-    .await;
+    harness_with_store(prefix, Arc::new(object_store::memory::InMemory::new())).await
+}
+
+async fn harness_with_store(prefix: &str, origin: Arc<dyn object_store::ObjectStore>) -> Harness {
+    let h =
+        Harness::new_with_store_and_prefix(false, false, crab_storage::Store::new(origin), prefix)
+            .await;
     h.initialize_directory().await;
     h.server
         .catalog()
@@ -350,8 +351,117 @@ async fn external_import_rejects_managed_native_pointers_without_publishing_refs
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn multipart_import_publishes_without_downloading_staged_bytes() {
+    let count = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = harness_with_store("native-import-multipart", count.clone()).await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main", "."]).await;
+    // Incompressible contents force a full 16 MiB upload part and a short tail.
+    let mut payload = vec![0; 20 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut payload);
+    std::fs::write(source.join("asset"), payload).unwrap();
+    git(&source, &["add", "asset"]).await;
+    git(&source, &["commit", "-m", "asset"]).await;
+    let host = GitHost::serve(sources.path()).await;
+
+    count.reset();
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    let reads = count.requests();
+    let staging = reads
+        .iter()
+        .filter(|read| read.location.contains("/git-imports/staging/"))
+        .map(|read| read.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(staging, [ObjectReadKind::Head]);
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "imported".into()))
+        .unwrap();
+    assert_eq!(
+        repository.open_ref_view().await.unwrap().refs(),
+        &branches_and_tags(&source).await
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measures Git LFS import against a local store with simulated request latency"]
+async fn imports_lfs_batches_with_bounded_object_requests() {
+    use object_store::throttle::ThrottledStore;
+    use std::time::{Duration, Instant};
+
+    let origin = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        Default::default(),
+    ));
+    let count = Arc::new(CountingObjectStore::new(origin.clone()));
+    let h = harness_with_store("native-import-batches", count.clone()).await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main", "."]).await;
+    let host = GitHost::serve(sources.path()).await;
+    for i in 0..300 {
+        let payload = format!("payload-{i}").repeat(1024);
+        host.offer_lfs(payload.as_bytes());
+        let pointer = crab_git::LfsPointer {
+            oid: Sha256::digest(payload.as_bytes()).into(),
+            size: payload.len() as u64,
+            extensions: Vec::new(),
+        };
+        std::fs::write(source.join(format!("{i}.bin")), pointer.serialize()).unwrap();
+    }
+    git(&source, &["add", "."]).await;
+    git(&source, &["commit", "-m", "LFS"]).await;
+    origin.config_mut(|config| {
+        config.wait_get_per_call = Duration::from_millis(10);
+        config.wait_put_per_call = Duration::from_millis(10);
+        config.wait_delete_per_call = Duration::from_millis(10);
+    });
+    count.reset();
+    let started = Instant::now();
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    eprintln!("300 LFS objects imported in {:?}", started.elapsed());
+    let reads = count.requests();
+    let payload_reads = reads
+        .iter()
+        .filter(|read| read.location.contains("/lfs/objects/"))
+        .collect::<Vec<_>>();
+    // One preflight and one race check at upload. Freshly verified uploads
+    // prove their contents without an extra read before publication.
+    assert_eq!(payload_reads.len(), 600);
+    assert!(
+        payload_reads
+            .iter()
+            .all(|read| read.kind == ObjectReadKind::Head)
+    );
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "imported".into()))
+        .unwrap();
+    assert_eq!(
+        repository.open_ref_view().await.unwrap().refs(),
+        &branches_and_tags(&source).await
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
-    let h = harness("native-import-lfs").await;
+    let count = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = harness_with_store("native-import-lfs", count.clone()).await;
     let cookie = h.login().await;
     let sources = tempfile::tempdir().unwrap();
     let source = sources.path().join("source");
@@ -380,6 +490,7 @@ async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
         "a failed import publishes no repository"
     );
 
+    count.reset();
     host.offer_lfs(&payload);
     let resumed = h
         .write(
@@ -392,6 +503,18 @@ async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
     assert_eq!(resumed.status(), StatusCode::ACCEPTED);
     wait_for_state(&h, &cookie, &status, "succeeded").await;
     assert_eq!(host.fetches(), 1, "the resumed job reuses its staged pack");
+    let reads = count.requests();
+    for path in ["/snapshots/", "/git-imports/staging/"] {
+        let bodies = reads
+            .iter()
+            .filter(|read| {
+                read.location.contains("/git-imports/")
+                    && read.location.contains(path)
+                    && read.kind != ObjectReadKind::Head
+            })
+            .count();
+        assert_eq!(bodies, 1, "resume should read {path} only once");
+    }
 
     let repository = h
         .server
