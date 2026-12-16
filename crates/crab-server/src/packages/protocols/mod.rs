@@ -5,6 +5,7 @@ mod multipart;
 pub(crate) mod npm;
 mod nuget;
 pub(crate) mod pypi;
+pub(crate) mod rubygems;
 #[cfg(test)]
 mod tests;
 
@@ -65,6 +66,10 @@ pub(crate) fn router(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/pkg/{owner}/{registry}/maven/{*tail}",
             any(maven::dispatch),
+        )
+        .route(
+            "/pkg/{owner}/{registry}/rubygems/{*tail}",
+            any(rubygems::dispatch),
         )
         .route(
             "/pkg/{owner}/{registry}/generic/{*tail}",

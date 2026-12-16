@@ -212,6 +212,38 @@ export const ECOSYSTEM_PROFILES: Record<PackageEcosystem, EcosystemProfile> = {
       "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300",
     accentTileClass: "border-blue-500/20 bg-blue-500/5",
   },
+  rubygems: {
+    id: "rubygems",
+    name: "Ruby / RubyGems",
+    shortLabel: "RubyGems",
+    protocolBadge: "Compact Index",
+    itemLabel: "Gem",
+    itemLabelPlural: "Gems",
+    versionLabelPlural: "Versions",
+    assetLabelPlural: "Gem Files",
+    highlights: [
+      "Bundler compact index (versions, info & names) with SHA-256 checksums",
+      "gem push with the token as API key; platform gems publish side by side",
+      "gem yank withdraws a version from every index and download",
+    ],
+    tokenPlaceholder: "e.g. gem-release-ci or bundler-readonly",
+    tokenScopes: {
+      read: "Resolve the compact index & install gems with Bundler",
+      write: "Push new gem versions & yank releases via the gem CLI",
+      admin: "Full gem push, yank & version management",
+    },
+    visibilityDetails: {
+      private: "Only scoped tokens and org members can resolve gems.",
+      internal:
+        "All organization members can install gems; gem push needs write.",
+      public:
+        "Anonymous compact index & gem downloads; push/yank require auth.",
+    },
+    supportsBrowserUpload: false,
+    accentBadgeClass:
+      "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300",
+    accentTileClass: "border-red-500/20 bg-red-500/5",
+  },
   generic: {
     id: "generic",
     name: "Generic Artifacts",
@@ -386,6 +418,22 @@ export function EcosystemIcon({
             strokeLinecap="round"
             strokeLinejoin="round"
             fill="none"
+          />
+        </svg>
+      );
+    case "rubygems":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={className}>
+          {/* Faceted gem: crown above, pavilion below */}
+          <path d="M7 3.5h10l4 5H3l4-5Z" fill="#F43F5E" />
+          <path d="M3 8.5h18L12 21 3 8.5Z" fill="#BE123C" />
+          <path
+            d="M7 3.5 9.5 8.5 12 3.5l2.5 5L17 3.5M9.5 8.5 12 21l2.5-12.5"
+            stroke="#FFE4E6"
+            strokeWidth="0.9"
+            strokeLinejoin="round"
+            fill="none"
+            opacity="0.85"
           />
         </svg>
       );

@@ -3739,6 +3739,7 @@ dependencies = [
  "sqlx-core",
  "sqlx-postgres",
  "sysinfo 0.38.4",
+ "tar",
  "tempfile",
  "thiserror 2.0.18",
  "tikv-jemallocator",

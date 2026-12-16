@@ -39,6 +39,7 @@ pub(crate) const ECOSYSTEM_PYPI: &str = "pypi";
 pub(crate) const ECOSYSTEM_CARGO: &str = "cargo";
 pub(crate) const ECOSYSTEM_MAVEN: &str = "maven";
 pub(crate) const ECOSYSTEM_NUGET: &str = "nuget";
+pub(crate) const ECOSYSTEM_RUBYGEMS: &str = "rubygems";
 pub(crate) const ECOSYSTEM_GENERIC: &str = "generic";
 
 pub(crate) fn is_supported_ecosystem(value: &str) -> bool {
@@ -50,6 +51,7 @@ pub(crate) fn is_supported_ecosystem(value: &str) -> bool {
             | ECOSYSTEM_CARGO
             | ECOSYSTEM_MAVEN
             | ECOSYSTEM_NUGET
+            | ECOSYSTEM_RUBYGEMS
             | ECOSYSTEM_GENERIC
     )
 }

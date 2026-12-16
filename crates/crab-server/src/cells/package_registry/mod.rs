@@ -374,6 +374,9 @@ pub(in crate::cells) fn dispatch_read(
         retention::PreviewRetention::ID => {
             invoke_read::<retention::PreviewRetention>(context, input)
         }
+        artifacts::ListRegistryVersions::ID => {
+            invoke_read::<artifacts::ListRegistryVersions>(context, input)
+        }
         _ => Err(Error::Invalid("unknown package registry query")),
     }
 }
