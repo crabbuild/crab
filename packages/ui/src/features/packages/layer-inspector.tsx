@@ -39,6 +39,7 @@ import { formatBytes } from "@/lib/format";
 import {
   buildIntegrationSnippets,
   formatPlatform,
+  isHelmChart,
   mutatePackage,
   normalizeDockerInstruction,
   registryHostFromLocation,
@@ -166,6 +167,8 @@ export function LayerInspector({
     image,
     reference,
   });
+  const helmChart = isHelmChart(inspectState.data?.manifest);
+  const pullCommand = helmChart ? snippets.helmPull : snippets.dockerPull;
 
   const currentTagRevision = useMemo(() => {
     const trimmed = aliasTag.trim();
@@ -279,12 +282,8 @@ export function LayerInspector({
             </Badge>
           </div>
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
-            <span className="truncate">{snippets.dockerPull}</span>
-            <CopyButton
-              value={snippets.dockerPull}
-              label="Copy pull"
-              size="xs"
-            />
+            <span className="truncate">{pullCommand}</span>
+            <CopyButton value={pullCommand} label="Copy pull" size="xs" />
           </div>
         </div>
 
@@ -327,6 +326,7 @@ export function LayerInspector({
         registrySlug={registry.slug}
         image={image}
         reference={reference}
+        helmChart={helmChart}
         onManageTokens={onManageTokens}
       />
 

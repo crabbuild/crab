@@ -582,12 +582,23 @@ export function registryHostFromLocation() {
   return window.location.host || "localhost:8788";
 }
 
+/** Helm stores each chart as an OCI artifact with this config media type. */
+const HELM_CHART_CONFIG = "application/vnd.cncf.helm.config.v1+json";
+
+export function isHelmChart(manifest?: ManifestRecord | null) {
+  return manifest?.artifact_type === HELM_CHART_CONFIG;
+}
+
 export interface IntegrationSnippets {
   repoPath: string;
   imageRef: string;
   dockerLogin: string;
   dockerBuildPush: string;
   dockerPull: string;
+  helmLogin: string;
+  helmPush: string;
+  helmPull: string;
+  helmInstall: string;
   githubActions: string;
   kubernetesSecret: string;
   kubernetesPod: string;
@@ -615,6 +626,21 @@ export function buildIntegrationSnippets({
   const imageRef = reference.startsWith("sha256:")
     ? `${repoPath}@${reference}`
     : `${repoPath}:${reference}`;
+  // Helm pushes a chart into the repository above its name and tags it with
+  // the chart version, writing SemVer build metadata's "+" as "_". Without a
+  // version, Helm takes the newest chart.
+  const chart = targetImage.split("/").pop() || targetImage;
+  const chartVersion =
+    reference.startsWith("sha256:") || reference === "latest"
+      ? null
+      : reference.replace(/_/g, "+");
+  const chartRef = chartVersion
+    ? `oci://${repoPath} --version ${chartVersion}`
+    : `oci://${reference === "latest" ? repoPath : imageRef}`;
+  const plainHttp =
+    host.startsWith("localhost") || host.startsWith("127.0.0.1")
+      ? " --plain-http"
+      : "";
 
   return {
     repoPath,
@@ -625,6 +651,13 @@ export function buildIntegrationSnippets({
       `docker push ${repoPath}:${reference.startsWith("sha256:") ? "latest" : reference}`,
     ].join("\n"),
     dockerPull: `docker pull ${imageRef}`,
+    helmLogin: `echo "${tokenPlaceholder}" | helm registry login ${host} -u crab --password-stdin${plainHttp}`,
+    helmPush: [
+      `helm package ./${chart}`,
+      `helm push ${chart}-${chartVersion ?? "0.1.0"}.tgz oci://${repoPath.slice(0, -chart.length - 1)}${plainHttp}`,
+    ].join("\n"),
+    helmPull: `helm pull ${chartRef}${plainHttp}`,
+    helmInstall: `helm install ${chart} ${chartRef}${plainHttp}`,
     githubActions: [
       "name: Publish Container Image",
       "on:",
