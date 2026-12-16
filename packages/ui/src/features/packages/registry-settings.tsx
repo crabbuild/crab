@@ -270,7 +270,9 @@ export function RegistrySettings({
                           ? `npm config set //${host}/pkg/${registry.owner}/${registry.slug}/npm/:_authToken "${createdSecret.secret}"`
                           : registry.ecosystem === "maven"
                             ? `curl -fsSL -u crab:${createdSecret.secret} --upload-file artifact.jar "${base}/com/acme/lib/1.0.0/lib-1.0.0.jar"`
-                            : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" "${base}/<pkg>/<version>/<file>"`;
+                            : registry.ecosystem === "nuget"
+                              ? `dotnet nuget push My.Package.1.0.0.nupkg --source ${base}/v3/index.json --api-key ${createdSecret.secret}`
+                              : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" "${base}/<pkg>/<version>/<file>"`;
                 return (
                   <div
                     role="status"

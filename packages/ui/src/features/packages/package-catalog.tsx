@@ -273,6 +273,7 @@ export function PackageCatalog({
                         owner: organization.handle,
                         registrySlug: registry.slug,
                         packageName: item.package,
+                        displayName: item.display_name,
                         version: item.latest_version,
                       });
                       const isMavenCoord =

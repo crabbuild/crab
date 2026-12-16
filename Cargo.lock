@@ -3720,6 +3720,7 @@ dependencies = [
  "parquet 59.3.1",
  "parquet-format-safe",
  "pulldown-cmark",
+ "quick-xml 0.37.5",
  "rand 0.9.4",
  "regex",
  "regex-syntax",

@@ -1529,3 +1529,280 @@ async fn retention_rules_are_refused_for_container_registries() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     close(&server).await;
 }
+
+fn nuget_package(id: &str, version: &str) -> Vec<u8> {
+    use std::io::Write as _;
+    let nuspec = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <authors>Crab</authors>
+    <description>{id} for tests</description>
+  </metadata>
+</package>"#
+    );
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    archive
+        .start_file(
+            format!("{id}.nuspec"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    archive.write_all(nuspec.as_bytes()).unwrap();
+    archive.finish().unwrap().into_inner()
+}
+
+/// Sends a request the way `dotnet nuget` does: the API key in its own
+/// header, source credentials as Basic authorization, and a pushed package
+/// as the one part of a multipart form.
+async fn nuget_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    api_key: Option<&str>,
+    credentials: Option<&str>,
+    package: Option<Vec<u8>>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/pkg/acme/nupkgs/nuget/{path}"))
+        .header("host", "localhost:8788");
+    if let Some(key) = api_key {
+        request = request.header("X-NuGet-ApiKey", key);
+    }
+    if let Some(secret) = credentials {
+        request = request.header(header::AUTHORIZATION, basic(secret));
+    }
+    let body = match package {
+        Some(package) => {
+            request = request.header(
+                "content-type",
+                "multipart/form-data; boundary=\"crab-boundary\"",
+            );
+            let mut body = b"--crab-boundary\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=package; filename=package.nupkg; filename*=utf-8''package.nupkg\r\n\r\n".to_vec();
+            body.extend_from_slice(&package);
+            body.extend_from_slice(b"\r\n--crab-boundary--\r\n");
+            Body::from(body)
+        }
+        None => Body::empty(),
+    };
+    app.clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn nuget_registry(app: &Router) -> (RegistryRecord, CreatedRegistryToken) {
+    let reg = create_registry(app, "acme", "nupkgs", "nuget", RegistryVisibility::Private).await;
+    let token = create_token(app, reg.id, "nuget-ci", TokenScope::Write).await;
+    (reg, token)
+}
+
+/// The types NuGet.Protocol looks up for publishing, restore, registrations
+/// and search: a service index without one hides that resource from dotnet.
+#[tokio::test(flavor = "multi_thread")]
+async fn nuget_service_index_names_the_types_dotnet_looks_up() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (_, tok) = nuget_registry(&app).await;
+    let index = nuget_request(&app, "GET", "v3/index.json", None, Some(&tok.secret), None).await;
+    let index = json_body(index).await;
+    let types: Vec<&str> = index["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|resource| resource["@type"].as_str())
+        .collect();
+    let missing: Vec<&str> = [
+        "PackagePublish/2.0.0",
+        "PackageBaseAddress/3.0.0",
+        "RegistrationsBaseUrl/3.6.0",
+        "SearchQueryService/3.0.0-beta",
+    ]
+    .into_iter()
+    .filter(|wanted| !types.contains(wanted))
+    .collect();
+    assert!(missing.is_empty(), "missing {missing:?}");
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nuget_push_serves_restore_registrations_and_search() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (_, tok) = nuget_registry(&app).await;
+    let stable = nuget_package("Crab.Lib", "1.0.0");
+    for package in [stable.clone(), nuget_package("Crab.Lib", "1.1.0-Beta.1")] {
+        let push = nuget_request(
+            &app,
+            "PUT",
+            "api/v2/package",
+            Some(&tok.secret),
+            None,
+            Some(package),
+        )
+        .await;
+        assert_eq!(push.status(), StatusCode::CREATED);
+    }
+
+    let read = |path: &'static str| {
+        let app = app.clone();
+        let secret = tok.secret.clone();
+        async move { nuget_request(&app, "GET", path, None, Some(&secret), None).await }
+    };
+    let index = json_body(read("v3-flatcontainer/crab.lib/index.json").await).await;
+    let nupkg =
+        bytes_body(read("v3-flatcontainer/crab.lib/1.0.0/crab.lib.1.0.0.nupkg").await).await;
+    let registration = json_body(read("registration/crab.lib/index.json").await).await;
+    let entries: Vec<Value> = registration["items"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|leaf| {
+            json!([
+                leaf["catalogEntry"]["id"],
+                leaf["catalogEntry"]["version"],
+                leaf["catalogEntry"]["listed"],
+            ])
+        })
+        .collect();
+    let stable_search = json_body(read("search?q=crab").await).await;
+    let prerelease_search = json_body(read("search?q=crab&prerelease=true").await).await;
+    assert_eq!(
+        (
+            index,
+            nupkg == stable,
+            entries,
+            stable_search["data"][0]["version"].clone(),
+            prerelease_search["data"][0]["version"].clone(),
+        ),
+        (
+            json!({ "versions": ["1.0.0", "1.1.0-beta.1"] }),
+            true,
+            vec![
+                json!(["Crab.Lib", "1.0.0", true]),
+                json!(["Crab.Lib", "1.1.0-Beta.1", true]),
+            ],
+            json!("1.0.0"),
+            json!("1.1.0-Beta.1"),
+        )
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nuget_unlisting_leaves_search_but_keeps_restore() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (_, tok) = nuget_registry(&app).await;
+    let key = Some(tok.secret.as_str());
+    let package = Some(nuget_package("Crab.Lib", "1.0.0"));
+    nuget_request(&app, "PUT", "api/v2/package", key, None, package).await;
+    let unlist = nuget_request(
+        &app,
+        "DELETE",
+        "api/v2/package/Crab.Lib/1.0.0",
+        key,
+        None,
+        None,
+    )
+    .await;
+
+    let mut observed = vec![unlist.status().as_u16().to_string()];
+    for path in [
+        "v3-flatcontainer/crab.lib/1.0.0/crab.lib.1.0.0.nupkg",
+        "registration/crab.lib/index.json",
+        "registration/crab.lib/1.0.0.json",
+        "search?q=crab",
+    ] {
+        let response = nuget_request(&app, "GET", path, None, Some(&tok.secret), None).await;
+        let status = response.status();
+        let body = bytes_body(response).await;
+        observed.push(match path {
+            "registration/crab.lib/index.json" => {
+                let document: Value = serde_json::from_slice(&body).unwrap();
+                document["items"][0]["items"][0]["catalogEntry"]["listed"].to_string()
+            }
+            "registration/crab.lib/1.0.0.json" => {
+                let document: Value = serde_json::from_slice(&body).unwrap();
+                document["listed"].to_string()
+            }
+            "search?q=crab" => {
+                let document: Value = serde_json::from_slice(&body).unwrap();
+                document["data"].to_string()
+            }
+            _ => status.as_u16().to_string(),
+        });
+    }
+    let relist = nuget_request(
+        &app,
+        "POST",
+        "api/v2/package/Crab.Lib/1.0.0",
+        key,
+        None,
+        None,
+    )
+    .await;
+    observed.push(relist.status().as_u16().to_string());
+    let search = nuget_request(&app, "GET", "search?q=crab", None, Some(&tok.secret), None).await;
+    observed.push(json_body(search).await["data"][0]["version"].to_string());
+    assert_eq!(
+        observed,
+        ["204", "200", "false", "false", "[]", "200", "\"1.0.0\""]
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nuget_publishing_follows_the_api_key_not_source_credentials() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, write) = nuget_registry(&app).await;
+    let read = create_token(&app, reg.id, "nuget-restore", TokenScope::Read).await;
+    let mut statuses = Vec::new();
+    for (key, credentials) in [(&read.secret, &write.secret), (&write.secret, &read.secret)] {
+        let push = nuget_request(
+            &app,
+            "PUT",
+            "api/v2/package",
+            Some(key),
+            Some(credentials),
+            Some(nuget_package("Crab.Lib", "1.0.0")),
+        )
+        .await;
+        statuses.push(push.status());
+    }
+    assert_eq!(statuses, [StatusCode::FORBIDDEN, StatusCode::CREATED]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nuget_versions_differing_only_in_case_or_metadata_collide() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (_, tok) = nuget_registry(&app).await;
+    let mut statuses = Vec::new();
+    for version in ["1.0.0-beta", "1.0.0-BETA", "1.0.0-beta+build.7"] {
+        let push = nuget_request(
+            &app,
+            "PUT",
+            "api/v2/package",
+            Some(&tok.secret),
+            None,
+            Some(nuget_package("Crab.Lib", version)),
+        )
+        .await;
+        statuses.push(push.status());
+    }
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::CREATED,
+            StatusCode::CONFLICT,
+            StatusCode::CONFLICT
+        ]
+    );
+    close(&server).await;
+}

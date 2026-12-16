@@ -187,6 +187,37 @@ describe("packages helpers", () => {
     );
   });
 
+  it("installs NuGet packages by their own id rather than the registry key", () => {
+    expect(
+      buildInstallCommand({
+        ecosystem: "nuget",
+        host: "crab.example",
+        owner: "acme",
+        registrySlug: "nupkgs",
+        packageName: "crab.lib",
+        displayName: "Crab.Lib",
+        version: "1.0.0",
+      }),
+    ).toBe(
+      "dotnet add package Crab.Lib --version 1.0.0 --source https://crab.example/pkg/acme/nupkgs/nuget/v3/index.json",
+    );
+  });
+
+  it("allows plain HTTP only for local NuGet sources", () => {
+    const add = (host: string) =>
+      buildEcosystemSnippets({
+        ecosystem: "nuget",
+        host,
+        owner: "acme",
+        registrySlug: "nupkgs",
+        packageName: "Acme.Sdk",
+      }).tabs[0].blocks[0].code;
+    expect([add("localhost:8788"), add("crab.example")]).toEqual([
+      "dotnet nuget add source http://localhost:8788/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password <CRAB_PKG_TOKEN> --store-password-in-clear-text --allow-insecure-connections",
+      "dotnet nuget add source https://crab.example/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password <CRAB_PKG_TOKEN> --store-password-in-clear-text",
+    ]);
+  });
+
   it("formats short digests cleanly", () => {
     expect(
       shortDigest(

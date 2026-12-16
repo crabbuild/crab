@@ -1,7 +1,9 @@
 pub(crate) mod cargo;
 pub(crate) mod generic;
 pub(crate) mod maven;
+mod multipart;
 pub(crate) mod npm;
+mod nuget;
 pub(crate) mod pypi;
 #[cfg(test)]
 mod tests;
@@ -67,6 +69,10 @@ pub(crate) fn router(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/pkg/{owner}/{registry}/generic/{*tail}",
             any(generic::dispatch),
+        )
+        .route(
+            "/pkg/{owner}/{registry}/nuget/{*tail}",
+            any(nuget::dispatch),
         )
         .layer(DefaultBodyLimit::max(MAX_PROTOCOL_UPLOAD_BYTES))
         .layer(middleware::from_fn_with_state(server, protocol_boundary))

@@ -1090,6 +1090,107 @@ impl Read for ResolvePackageAsset {
     }
 }
 
+/// A page of a package's versions stops once its rows encode to this many
+/// bytes, so a page fits a Cell reply whatever its metadata holds.
+const VERSION_PAGE_BYTES: usize = 1024 * 1024;
+/// Every row counts at least this much toward a page, which bounds the rows
+/// one page reads.
+const VERSION_ROW_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListPackageVersionsInput {
+    pub package: String,
+    /// The last version of the previous page.
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageVersionPage {
+    pub versions: Vec<PackageVersionRecord>,
+    pub more: bool,
+}
+
+/// Pages through every non-deleted version of one package in version-key
+/// order, for protocols whose indexes name all of a package's versions.
+pub(crate) struct ListPackageVersions;
+
+impl Read for ListPackageVersions {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 55;
+    type Input = ListPackageVersionsInput;
+    type Output = PackageVersionPage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = PackageVersionPage::default();
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(page);
+        };
+        if metadata.retired {
+            return Ok(page);
+        }
+        // The running total keeps the SQL result within its limit; the
+        // encoded size below decides the page, since escaping can grow a row.
+        let rows = context.query(
+            "SELECT package, version, display_name, publication_id, summary, description,
+                    license, author, homepage, metadata_json, yanked, yank_reason,
+                    deleted_at_ms, published_by, created_at_ms, updated_at_ms
+             FROM (
+                 SELECT *,
+                        SUM(LENGTH(CAST(display_name || summary || description
+                                        || COALESCE(license, '') || COALESCE(author, '')
+                                        || COALESCE(homepage, '')
+                                        || COALESCE(metadata_json, '')
+                                        || COALESCE(yank_reason, '') || published_by
+                                        AS BLOB)) + ?)
+                            OVER (ORDER BY version) AS running,
+                        ROW_NUMBER() OVER (ORDER BY version) AS position
+                 FROM (
+                     SELECT * FROM pkg_versions
+                     WHERE package = ? AND deleted_at_ms IS NULL AND version > ?
+                     ORDER BY version
+                     LIMIT ?
+                 )
+             )
+             WHERE position = 1 OR running <= ?
+             ORDER BY version",
+            &[
+                SqlValue::Integer(VERSION_ROW_BYTES as i64),
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.after.unwrap_or_default()),
+                SqlValue::Integer((VERSION_PAGE_BYTES / VERSION_ROW_BYTES + 1) as i64),
+                SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+            ],
+        )?;
+        let mut bytes = 0usize;
+        for row in &rows.rows {
+            let record = decode_version(row)?;
+            bytes = bytes.saturating_add(serde_json::to_vec(&record)?.len());
+            if bytes > VERSION_PAGE_BYTES && !page.versions.is_empty() {
+                break;
+            }
+            page.versions.push(record);
+        }
+        let Some(last) = page.versions.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                "SELECT 1 FROM pkg_versions
+                 WHERE package = ? AND deleted_at_ms IS NULL AND version > ?
+                 LIMIT 1",
+                &[
+                    SqlValue::Text(input.package),
+                    SqlValue::Text(last.version.clone()),
+                ],
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
+    }
+}
+
 pub(crate) struct ListActivePackageVersions;
 
 impl Read for ListActivePackageVersions {

@@ -246,6 +246,7 @@ export function PackageInspector({
           owner: registry.owner,
           registrySlug: registry.slug,
           packageName: detail.package,
+          displayName: detail.display_name,
           version: activeVersion,
           filename: currentVer?.assets[0]?.filename,
         });
@@ -273,6 +274,19 @@ export function PackageInspector({
             return cargoDeps.map((item) => {
               const obj = item as Record<string, unknown>;
               return [String(obj.name ?? "dep"), String(obj.req ?? "*")];
+            });
+          }
+          const nugetGroups = meta.dependencyGroups;
+          if (Array.isArray(nugetGroups)) {
+            return nugetGroups.flatMap((group) => {
+              const { targetFramework, dependencies } = group as {
+                targetFramework?: string;
+                dependencies?: { id: string; range?: string }[];
+              };
+              return (dependencies ?? []).map((dep): [string, string] => [
+                dep.id,
+                `${dep.range ?? "*"}${targetFramework ? ` (${targetFramework})` : ""}`,
+              ]);
             });
           }
           return [];
