@@ -433,7 +433,7 @@ export function OrganizationPackages({
           <h2 className="m-0 text-lg font-semibold">Organization Packages</h2>
           <p className="mt-1 mb-0 text-sm text-muted-foreground">
             Multi-ecosystem registries (OCI, PyPI, npm, Cargo, Maven, NuGet,
-            Generic) scoped to{" "}
+            RubyGems, Generic) scoped to{" "}
             <span className="font-mono">{organization.handle}</span> with Xet
             chunk deduplication.
           </p>

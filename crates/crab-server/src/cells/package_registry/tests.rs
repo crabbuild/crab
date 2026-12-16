@@ -3,8 +3,8 @@ use uuid::Uuid;
 use super::{
     CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
     artifacts::{
-        ListPackageVersions, ListPackageVersionsInput, PublishPackageAsset,
-        PublishPackageAssetInput,
+        ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
+        ListRegistryVersionsInput, PublishPackageAsset, PublishPackageAssetInput,
     },
     blobs::{
         BlobStorageKind, CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput,
@@ -619,27 +619,28 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
     .unwrap();
 }
 
-/// Rows within the SQL budget whose escaped text alone would overflow one
-/// reply still page through, one row at a time.
-#[tokio::test(flavor = "multi_thread")]
-async fn version_pages_stay_within_the_reply_limit() {
+/// A test node holding one registry of `ecosystem`, with `assets` published
+/// in order.
+async fn registry_with(
+    ecosystem: &str,
+    assets: Vec<PublishPackageAssetInput>,
+) -> (tempfile::TempDir, runtime::RunningCells, Address) {
     let local = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
-    let client = &node.client;
     let reg_id = Uuid::now_v7();
     let addr = Address::PackageRegistry(reg_id);
-    client.initialize(addr).await.unwrap();
-    client
+    node.client.initialize(addr).await.unwrap();
+    node.client
         .command::<ConfigureRegistry>(
             addr,
             id(),
             ConfigureRegistryInput {
                 id: reg_id,
                 owner: "acme".into(),
-                slug: "nupkgs".into(),
-                ecosystem: "nuget".into(),
-                display_name: "nupkgs".into(),
+                slug: ecosystem.into(),
+                ecosystem: ecosystem.into(),
+                display_name: ecosystem.into(),
                 description: String::new(),
                 visibility: RegistryVisibility::Private,
                 actor: "local".into(),
@@ -647,47 +648,71 @@ async fn version_pages_stay_within_the_reply_limit() {
         )
         .await
         .unwrap();
-    // A control character takes six bytes once escaped in a reply.
-    let description = "\u{1}".repeat(250_000);
-    for version in ["1.0.0", "2.0.0", "3.0.0"] {
-        client
-            .command::<PublishPackageAsset>(
-                addr,
-                id(),
-                PublishPackageAssetInput {
-                    package: "crab.lib".into(),
-                    display_name: "Crab.Lib".into(),
-                    version: version.into(),
-                    summary: String::new(),
-                    description: description.clone(),
-                    license: None,
-                    author: None,
-                    homepage: None,
-                    metadata_json: None,
-                    filename: format!("crab.lib.{version}.nupkg"),
-                    digest: format!("sha256:{:064x}", Uuid::now_v7().as_u128()),
-                    sha1: None,
-                    sha512_sri: None,
-                    md5: None,
-                    media_type: "application/octet-stream".into(),
-                    size: 10,
-                    locator_id: Uuid::now_v7(),
-                    storage_generation: 1,
-                    storage_kind: BlobStorageKind::Whole,
-                    asset_metadata_json: None,
-                    tags: Vec::new(),
-                    allow_multi_asset: false,
-                    actor: "local".into(),
-                },
-            )
+    for asset in assets {
+        node.client
+            .command::<PublishPackageAsset>(addr, id(), asset)
             .await
             .unwrap();
     }
+    (local, node, addr)
+}
+
+/// A version of `package` with one asset and no metadata.
+fn asset(package: &str, version: &str) -> PublishPackageAssetInput {
+    PublishPackageAssetInput {
+        package: package.into(),
+        display_name: package.into(),
+        version: version.into(),
+        summary: String::new(),
+        description: String::new(),
+        license: None,
+        author: None,
+        homepage: None,
+        metadata_json: None,
+        filename: format!("{package}-{version}"),
+        digest: format!("sha256:{:064x}", Uuid::now_v7().as_u128()),
+        sha1: None,
+        sha512_sri: None,
+        md5: None,
+        media_type: "application/octet-stream".into(),
+        size: 10,
+        locator_id: Uuid::now_v7(),
+        storage_generation: 1,
+        storage_kind: BlobStorageKind::Whole,
+        asset_metadata_json: None,
+        tags: Vec::new(),
+        allow_multi_asset: false,
+        actor: "local".into(),
+    }
+}
+
+async fn shutdown(node: runtime::RunningCells) {
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Rows within the SQL budget whose escaped text alone would overflow one
+/// reply still page through, one row at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_pages_stay_within_the_reply_limit() {
+    // A control character takes six bytes once escaped in a reply.
+    let description = "\u{1}".repeat(250_000);
+    let assets = ["1.0.0", "2.0.0", "3.0.0"].map(|version| PublishPackageAssetInput {
+        description: description.clone(),
+        ..asset("crab.lib", version)
+    });
+    let (_local, node, addr) = registry_with("nuget", assets.into()).await;
 
     let mut pages = Vec::new();
     let mut after = None;
     loop {
-        let page = client
+        let page = node
+            .client
             .query::<ListPackageVersions>(
                 addr,
                 None,
@@ -711,11 +736,67 @@ async fn version_pages_stay_within_the_reply_limit() {
         }
     }
     assert_eq!(pages, [["1.0.0"], ["2.0.0"], ["3.0.0"]]);
-    runtime::finish_shutdown(
-        node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    shutdown(node).await;
+}
+
+/// Index pages cover every version, of the whole registry or of one package,
+/// even when each row's escaped metadata fills a reply on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn index_pages_cover_every_version_within_the_reply_limit() {
+    // A control character takes six bytes once escaped in a reply.
+    let metadata = "\u{1}".repeat(250_000);
+    let assets = [
+        ("crab_a", "1.0.0"),
+        ("crab_a", "2.0.0"),
+        ("crab_b", "1.0.0"),
+    ]
+    .map(|(package, version)| PublishPackageAssetInput {
+        metadata_json: Some(metadata.clone()),
+        ..asset(package, version)
+    });
+    let (_local, node, addr) = registry_with("rubygems", assets.into()).await;
+
+    let mut listed = Vec::new();
+    for package in [None, Some("crab_a")] {
+        let mut pages = Vec::new();
+        let mut after = None;
+        loop {
+            let page = node
+                .client
+                .query::<ListRegistryVersions>(
+                    addr,
+                    None,
+                    ListRegistryVersionsInput {
+                        package: package.map(str::to_owned),
+                        after,
+                    },
+                )
+                .await
+                .unwrap()
+                .output;
+            pages.push(
+                page.versions
+                    .iter()
+                    .map(|version| format!("{} {}", version.package, version.version))
+                    .collect::<Vec<_>>(),
+            );
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        listed.push(pages);
+    }
+    assert_eq!(
+        listed,
+        [
+            vec![
+                vec!["crab_a 1.0.0"],
+                vec!["crab_a 2.0.0"],
+                vec!["crab_b 1.0.0"]
+            ],
+            vec![vec!["crab_a 1.0.0"], vec!["crab_a 2.0.0"]],
+        ]
+    );
+    shutdown(node).await;
 }

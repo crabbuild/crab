@@ -200,7 +200,8 @@ when it cannot. A failed build leaves the previous generation readable.
   removed version stays restorable for the restore window. A registry's rules
   keep each package's newest N versions, ranking yanked versions last, and
   every tagged version. They remove the rest once they are at least D days old.
-  Saving rules first enrolls the registry in the registry catalog. A sweep
+  A RubyGems version counts once with all its platform builds, which stay or
+  go together and age from the newest build. Saving rules first enrolls the registry in the registry catalog. A sweep
   claims due registries there once a day, so replicas never repeat a registry,
   and an idle fleet costs one catalog read an hour. Container image registries
   take no rules yet. Until registry GC lands, tombstones are not purged and

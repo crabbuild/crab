@@ -32,7 +32,7 @@ use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            IndexedVersion, ListActivePackageVersions, ListRegistryVersions, MAX_INDEXED_VERSIONS,
+            IndexedVersion, ListRegistryVersions, ListRegistryVersionsInput, MAX_INDEXED_VERSIONS,
             ResolvePackageAsset, ResolvePackageAssetInput, ResolvedPackageAsset, SetPackageYank,
             SetPackageYankInput,
         },
@@ -84,23 +84,23 @@ pub(super) async fn dispatch(
     let (content_type, body) = match path {
         "versions" => (
             TEXT,
-            versions_file(&indexed(&server, &auth).await?).into_bytes(),
+            versions_file(&indexed(&server, &auth, None).await?).into_bytes(),
         ),
         "names" => (
             TEXT,
-            names_file(&indexed(&server, &auth).await?).into_bytes(),
+            names_file(&indexed(&server, &auth, None).await?).into_bytes(),
         ),
         "specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth).await?, Listing::Released)?,
+            specs_file(&indexed(&server, &auth, None).await?, Listing::Released)?,
         ),
         "latest_specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth).await?, Listing::Latest)?,
+            specs_file(&indexed(&server, &auth, None).await?, Listing::Latest)?,
         ),
         "prerelease_specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth).await?, Listing::Prerelease)?,
+            specs_file(&indexed(&server, &auth, None).await?, Listing::Prerelease)?,
         ),
         _ => {
             if let Some(name) = path.strip_prefix("info/") {
@@ -260,28 +260,45 @@ async fn yank(
     )))
 }
 
-/// Every version in the registry, for the indexes that name all gems. A
-/// registry past the read's bound refuses, rather than serve an index that
-/// silently omits gems.
+/// Every version of one gem, or of every gem, in publication order. A gem's
+/// info file and the MD5 `versions` lists for it come from this same read,
+/// so they always agree. Past the bound an index refuses, rather than
+/// silently omit versions.
 async fn indexed(
     server: &Server,
     auth: &AuthorizedProtocol,
+    gem: Option<&str>,
 ) -> Result<Vec<IndexedVersion>, ProtocolError> {
-    let versions = cells(server)?
-        .query::<ListRegistryVersions>(Address::PackageRegistry(auth.registry.id), None, ())
-        .await?
-        .output;
-    if versions.len() > MAX_INDEXED_VERSIONS {
-        return Err(ProtocolError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "index_too_large",
-            message: format!(
-                "this registry holds more than {MAX_INDEXED_VERSIONS} gem versions, more than its index lists; delete unused versions"
-            ),
-            challenge: false,
-        });
+    let mut versions = Vec::new();
+    let mut after = None;
+    loop {
+        let page = cells(server)?
+            .query::<ListRegistryVersions>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                ListRegistryVersionsInput {
+                    package: gem.map(str::to_owned),
+                    after,
+                },
+            )
+            .await?
+            .output;
+        versions.extend(page.versions);
+        if versions.len() > MAX_INDEXED_VERSIONS {
+            return Err(ProtocolError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "index_too_large",
+                message: format!(
+                    "this index would list more than {MAX_INDEXED_VERSIONS} gem versions; delete unused versions"
+                ),
+                challenge: false,
+            });
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(versions);
+        }
     }
-    Ok(versions)
 }
 
 async fn info(
@@ -289,62 +306,34 @@ async fn info(
     auth: &AuthorizedProtocol,
     name: &str,
 ) -> Result<String, ProtocolError> {
-    let gem = cells(server)?
-        .query::<ListActivePackageVersions>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            name.to_owned(),
-        )
-        .await?
-        .output
-        .ok_or_else(|| ProtocolError::not_found("gem not found"))?;
-    // The detail read lists newest first; the index lists in publication order.
-    let rows = gem.versions.iter().rev().map(|version| Row {
-        version: &version.record.version,
-        yanked: version.record.yanked,
-        resolution: version.record.metadata_json.as_deref(),
-        digest: version.assets.first().map(|asset| asset.digest.as_str()),
-    });
-    Ok(info_file(rows).0)
-}
-
-/// One version, as both the per-gem and the registry-wide read return it.
-struct Row<'a> {
-    version: &'a str,
-    yanked: bool,
-    resolution: Option<&'a str>,
-    digest: Option<&'a str>,
-}
-
-impl<'a> From<&'a IndexedVersion> for Row<'a> {
-    fn from(version: &'a IndexedVersion) -> Self {
-        Self {
-            version: &version.version,
-            yanked: version.yanked,
-            resolution: version.metadata_json.as_deref(),
-            digest: version.digest.as_deref(),
-        }
+    let gem = indexed(server, auth, Some(name)).await?;
+    if gem.is_empty() {
+        return Err(ProtocolError::not_found("gem not found"));
     }
+    Ok(info_file(&gem).0)
 }
 
-/// The compact index `info/{gem}` file and the versions it lists, in
-/// publication order. `versions` carries each info file's MD5, and Bundler
-/// refetches an info file whenever the two disagree, so both reads build the
-/// file here from rows in the same order.
-fn info_file<'a>(rows: impl IntoIterator<Item = Row<'a>>) -> (String, Vec<&'a str>) {
+/// The compact index `info/{gem}` file and the versions it lists, from one
+/// gem's versions in publication order. `versions` carries each info file's
+/// MD5, and Bundler refetches an info file whenever the two disagree.
+fn info_file(gem: &[IndexedVersion]) -> (String, Vec<&str>) {
     let mut file = String::from("---\n");
     let mut versions = Vec::new();
-    for row in rows.into_iter().filter(|row| !row.yanked) {
-        let resolution = row
-            .resolution
+    for version in gem.iter().filter(|version| !version.yanked) {
+        let resolution = version
+            .metadata_json
+            .as_deref()
             .and_then(|json| serde_json::from_str::<Resolution>(json).ok());
-        let checksum = row.digest.and_then(|digest| digest.strip_prefix("sha256:"));
+        let checksum = version
+            .digest
+            .as_deref()
+            .and_then(|digest| digest.strip_prefix("sha256:"));
         let (Some(resolution), Some(checksum)) = (resolution, checksum) else {
             continue;
         };
-        file.push_str(&info_line(row.version, &resolution, checksum));
+        file.push_str(&info_line(&version.version, &resolution, checksum));
         file.push('\n');
-        versions.push(row.version);
+        versions.push(version.version.as_str());
     }
     (file, versions)
 }
@@ -392,7 +381,7 @@ fn info_line(version: &str, resolution: &Resolution, checksum: &str) -> String {
 fn versions_file(versions: &[IndexedVersion]) -> String {
     let mut file = String::from("---\n");
     for gem in versions.chunk_by(|left, right| left.package == right.package) {
-        let (info, listed) = info_file(gem.iter().map(Row::from));
+        let (info, listed) = info_file(gem);
         if listed.is_empty() {
             continue;
         }

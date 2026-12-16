@@ -1,8 +1,8 @@
 use uuid::Uuid;
 
 use super::{
-    ApplyRetention, ApplyRetentionInput, PreviewRetention, PreviewRetentionInput, RetentionPolicy,
-    SetRetentionPolicy, SetRetentionPolicyInput,
+    ApplyRetention, ApplyRetentionInput, Due, PreviewRetention, PreviewRetentionInput,
+    RetentionCandidate, RetentionPolicy, SetRetentionPolicy, SetRetentionPolicyInput, take_batch,
 };
 use crate::cells::{
     Address, CellClient, MutationIdentity, Result,
@@ -72,8 +72,8 @@ async fn shutdown(node: RunningCells) {
     .unwrap();
 }
 
-/// An npm registry holding `versions`, each published `days` ago.
-async fn registry(client: &CellClient, versions: &[(&str, &str, i64)]) -> Address {
+/// A registry of `ecosystem` holding `versions`, each published `days` ago.
+async fn registry(client: &CellClient, ecosystem: &str, versions: &[(&str, &str, i64)]) -> Address {
     let registry_id = Uuid::now_v7();
     let addr = Address::PackageRegistry(registry_id);
     client.initialize(addr).await.unwrap();
@@ -84,9 +84,9 @@ async fn registry(client: &CellClient, versions: &[(&str, &str, i64)]) -> Addres
             ConfigureRegistryInput {
                 id: registry_id,
                 owner: "acme".into(),
-                slug: "npm".into(),
-                ecosystem: "npm".into(),
-                display_name: "npm".into(),
+                slug: ecosystem.into(),
+                ecosystem: ecosystem.into(),
+                display_name: ecosystem.into(),
                 description: String::new(),
                 visibility: RegistryVisibility::Private,
                 actor: "local".into(),
@@ -159,6 +159,7 @@ async fn retention_selects_versions_beyond_the_newest_and_past_the_age() {
     let (_dir, node) = node().await;
     let addr = registry(
         &node.client,
+        "npm",
         &[
             ("a", "1.0.0", 43),
             ("a", "2.0.0", 42),
@@ -191,6 +192,7 @@ async fn retention_keeps_tagged_versions() {
     let (_dir, node) = node().await;
     let addr = registry(
         &node.client,
+        "npm",
         &[("a", "1.0.0", 3), ("a", "2.0.0", 2), ("a", "3.0.0", 1)],
     )
     .await;
@@ -228,6 +230,7 @@ async fn retention_ranks_yanked_versions_after_installable_ones() {
     let (_dir, node) = node().await;
     let addr = registry(
         &node.client,
+        "npm",
         &[("a", "1.0.0", 3), ("a", "2.0.0", 2), ("a", "3.0.0", 1)],
     )
     .await;
@@ -261,10 +264,114 @@ async fn retention_ranks_yanked_versions_after_installable_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn retention_removes_a_gem_release_with_all_its_platform_builds() {
+    let (_dir, node) = node().await;
+    let addr = registry(
+        &node.client,
+        "rubygems",
+        &[
+            ("native", "1.0.0", 40),
+            ("native", "1.0.0-x86_64-linux", 39),
+            ("native", "2.0.0", 35),
+            ("native", "2.0.0-x86_64-linux", 34),
+        ],
+    )
+    .await;
+
+    let due = candidates(
+        &node.client,
+        addr,
+        RetentionPolicy {
+            delete_after_days: 30,
+            keep_latest: 1,
+        },
+    )
+    .await;
+
+    assert_eq!(due, ["native@1.0.0", "native@1.0.0-x86_64-linux"]);
+    shutdown(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_a_gem_release_until_its_newest_build_ages_out() {
+    let (_dir, node) = node().await;
+    let addr = registry(
+        &node.client,
+        "rubygems",
+        &[
+            ("native", "1.0.0", 40),
+            ("native", "2.0.0", 35),
+            ("native", "1.0.0-java", 5),
+        ],
+    )
+    .await;
+
+    let due = candidates(
+        &node.client,
+        addr,
+        RetentionPolicy {
+            delete_after_days: 30,
+            keep_latest: 1,
+        },
+    )
+    .await;
+
+    assert_eq!(due, Vec::<String>::new());
+    shutdown(node).await;
+}
+
+fn build(package: &str, release: &str, version: &str) -> Due {
+    Due {
+        release: release.into(),
+        candidate: RetentionCandidate {
+            package: package.into(),
+            version: version.into(),
+            created_at_ms: 0,
+            size: 0,
+        },
+    }
+}
+
+fn batch(mut due: Vec<Due>, size: usize) -> (Vec<String>, bool) {
+    let more = take_batch(&mut due, size);
+    let versions = due
+        .iter()
+        .map(|due| format!("{}@{}", due.candidate.package, due.candidate.version))
+        .collect();
+    (versions, more)
+}
+
+#[test]
+fn a_retention_batch_ends_before_a_release_it_would_split() {
+    let due = vec![
+        build("a", "1.0.0", "1.0.0"),
+        build("b", "1.0.0", "1.0.0"),
+        build("b", "1.0.0", "1.0.0-java"),
+    ];
+
+    assert_eq!(batch(due, 2), (vec!["a@1.0.0".to_owned()], true));
+}
+
+#[test]
+fn a_release_larger_than_a_retention_batch_spans_batches() {
+    let due = vec![
+        build("b", "1.0.0", "1.0.0"),
+        build("b", "1.0.0", "1.0.0-java"),
+        build("b", "1.0.0", "1.0.0-x86_64-linux"),
+    ];
+
+    assert_eq!(
+        batch(due, 2),
+        (vec!["b@1.0.0".to_owned(), "b@1.0.0-java".to_owned()], true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn applying_saved_retention_rules_removes_due_versions() {
     let (_dir, node) = node().await;
     let addr = registry(
         &node.client,
+        "npm",
         &[("a", "1.0.0", 40), ("a", "2.0.0", 35), ("a", "3.0.0", 0)],
     )
     .await;

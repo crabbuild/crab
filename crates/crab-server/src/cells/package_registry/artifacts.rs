@@ -1210,12 +1210,11 @@ impl Read for ListActivePackageVersions {
     }
 }
 
-/// The most versions [`ListRegistryVersions`] returns before its caller must
-/// refuse to build a registry-wide index.
+/// The most versions one index lists. Past it an index refuses rather than
+/// omit versions, which also bounds the pages one request reads.
 pub(crate) const MAX_INDEXED_VERSIONS: usize = 20_000;
 
-/// One non-deleted version in a registry-wide index, with its first asset's
-/// digest.
+/// One non-deleted version in an index, with its first asset's digest.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IndexedVersion {
@@ -1226,53 +1225,139 @@ pub(crate) struct IndexedVersion {
     pub digest: Option<String>,
 }
 
-/// Lists every non-deleted version in publication order, for protocols whose
-/// index names all packages at once, in one read instead of one per package.
-/// Returns at most `MAX_INDEXED_VERSIONS + 1` rows, so a caller can tell that
-/// an index would be truncated.
+/// The last version of a page, where the next page starts. The default
+/// precedes every version.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedPosition {
+    pub package: String,
+    pub created_at_ms: u64,
+    pub version: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ListRegistryVersionsInput {
+    /// One package's versions, or every package's.
+    pub package: Option<String>,
+    pub after: Option<IndexedPosition>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedVersionPage {
+    pub versions: Vec<IndexedVersion>,
+    /// Set while versions remain.
+    pub next: Option<IndexedPosition>,
+}
+
+/// Pages through non-deleted versions, each package's in publication order,
+/// for protocols whose indexes name every version of one package or of the
+/// whole registry. Both scopes page the same rows the same way, so an index
+/// built from one matches the other. Pages keep [`ListPackageVersions`]'s
+/// byte budget.
 pub(crate) struct ListRegistryVersions;
 
 impl Read for ListRegistryVersions {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 51;
-    type Input = ();
-    type Output = Vec<IndexedVersion>;
+    type Input = ListRegistryVersionsInput;
+    type Output = IndexedVersionPage;
 
-    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = IndexedVersionPage::default();
         let Some(metadata) = super::load_metadata(context)? else {
-            return Ok(Vec::new());
+            return Ok(page);
         };
         if metadata.retired {
-            return Ok(Vec::new());
+            return Ok(page);
         }
-        // Same order as GetPackageDetail reversed, so a per-package index
-        // renders byte-identically from either read.
+        let scope = match input.package {
+            Some(_) => "AND v.package = ?",
+            None => "",
+        };
+        let after = |position: &IndexedPosition| {
+            let mut parameters = vec![
+                SqlValue::Text(position.package.clone()),
+                SqlValue::Integer(position.created_at_ms as i64),
+                SqlValue::Text(position.version.clone()),
+            ];
+            parameters.extend(input.package.clone().map(SqlValue::Text));
+            parameters
+        };
+        let start = input.after.unwrap_or_default();
+        let mut parameters = vec![SqlValue::Integer(VERSION_ROW_BYTES as i64)];
+        parameters.extend(after(&start));
+        parameters.extend([
+            SqlValue::Integer((VERSION_PAGE_BYTES / VERSION_ROW_BYTES + 1) as i64),
+            SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+        ]);
+        // As in ListPackageVersions, the running total keeps the SQL result
+        // within its limit and the encoded size below decides the page.
         let rows = context.query(
-            "SELECT v.package, v.version, v.yanked, v.metadata_json,
-                    (SELECT a.digest FROM pkg_assets a
-                     WHERE a.package = v.package AND a.version = v.version
-                     ORDER BY a.filename ASC
-                     LIMIT 1)
-             FROM pkg_versions v
-             WHERE v.deleted_at_ms IS NULL
-             ORDER BY v.package ASC, v.created_at_ms ASC, v.version ASC
-             LIMIT ?",
-            &[SqlValue::Integer((MAX_INDEXED_VERSIONS + 1) as i64)],
+            &format!(
+                "SELECT package, version, yanked, metadata_json, digest, created_at_ms
+                 FROM (
+                     SELECT *,
+                            SUM(LENGTH(CAST(package || version || COALESCE(metadata_json, '')
+                                            || COALESCE(digest, '') AS BLOB)) + ?)
+                                OVER (ORDER BY package, created_at_ms, version) AS running,
+                            ROW_NUMBER() OVER (ORDER BY package, created_at_ms, version)
+                                AS position
+                     FROM (
+                         SELECT v.package, v.version, v.yanked, v.metadata_json,
+                                v.created_at_ms,
+                                (SELECT a.digest FROM pkg_assets a
+                                 WHERE a.package = v.package AND a.version = v.version
+                                 ORDER BY a.filename ASC
+                                 LIMIT 1) AS digest
+                         FROM pkg_versions v
+                         WHERE v.deleted_at_ms IS NULL
+                           AND (v.package, v.created_at_ms, v.version) > (?, ?, ?) {scope}
+                         ORDER BY v.package, v.created_at_ms, v.version
+                         LIMIT ?
+                     )
+                 )
+                 WHERE position = 1 OR running <= ?
+                 ORDER BY package, created_at_ms, version"
+            ),
+            &parameters,
         )?;
-        rows.rows
-            .iter()
-            .map(|row| {
-                Ok(IndexedVersion {
-                    package: req_text(&row[0])?,
-                    version: req_text(&row[1])?,
-                    yanked: req_u64(&row[2])? != 0,
-                    metadata_json: opt_text(&row[3])?,
-                    digest: opt_text(&row[4])?,
-                })
-            })
-            .collect()
+        let mut bytes = 0usize;
+        let mut last = None;
+        for row in &rows.rows {
+            let version = IndexedVersion {
+                package: req_text(&row[0])?,
+                version: req_text(&row[1])?,
+                yanked: req_u64(&row[2])? != 0,
+                metadata_json: opt_text(&row[3])?,
+                digest: opt_text(&row[4])?,
+            };
+            bytes = bytes.saturating_add(serde_json::to_vec(&version)?.len());
+            if bytes > VERSION_PAGE_BYTES && !page.versions.is_empty() {
+                break;
+            }
+            last = Some(IndexedPosition {
+                package: version.package.clone(),
+                created_at_ms: req_u64(&row[5])?,
+                version: version.version.clone(),
+            });
+            page.versions.push(version);
+        }
+        let Some(last) = last else {
+            return Ok(page);
+        };
+        let remaining = context.query(
+            &format!(
+                "SELECT 1 FROM pkg_versions v
+                 WHERE v.deleted_at_ms IS NULL
+                   AND (v.package, v.created_at_ms, v.version) > (?, ?, ?) {scope}
+                 LIMIT 1"
+            ),
+            &after(&last),
+        )?;
+        page.next = (!remaining.rows.is_empty()).then_some(last);
+        Ok(page)
     }
 }
 
