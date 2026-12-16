@@ -451,3 +451,60 @@ async fn transport_enforces_host_and_preserves_asset_cache_policy() {
     assert_eq!(response.status(), StatusCode::OK);
     server.shutdown_runtimes().await.unwrap();
 }
+
+#[tokio::test]
+async fn go_get_names_the_repository_that_serves_an_import_path() {
+    let server = Arc::new(Server::for_test(
+        RepositorySet::from(BTreeMap::<(String, String), Repository>::new()),
+        TransferAdmission::new(
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "test/.crab/http-server/v1/admission".into(),
+            1,
+        ),
+    ));
+    let app = router(Arc::clone(&server));
+    let tools = "127.0.0.1/acme/tools git http://127.0.0.1/acme/tools.git";
+    for (path, expected) in [
+        ("/acme/tools?go-get=1", Some(tools)),
+        ("/acme/tools/cmd/lint?go-get=1", Some(tools)),
+        ("/acme/tools", None),
+        ("/assets/tools?go-get=1", None),
+        ("/acme/to%22ols?go-get=1", None),
+    ] {
+        let request = Request::builder()
+            .uri(path)
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let page = String::from_utf8_lossy(&body);
+        let content = page
+            .split_once(r#"<meta name="go-import" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(content, _)| content);
+        assert_eq!(content, expected, "{path}");
+    }
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test]
+async fn go_get_answers_anonymous_discovery_under_sign_in() {
+    let h = crate::tests::http::Harness::new(false).await;
+    // Go discovers anonymously. A missing repository answers as a private one.
+    let page = h
+        .http
+        .get(format!("{}/acme/tools/cmd/lint?go-get=1", h.origin))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let authority = h.origin.trim_start_matches("http://");
+    let expected = format!(
+        r#"<meta name="go-import" content="{authority}/acme/tools git {}/acme/tools.git">"#,
+        h.origin
+    );
+    assert!(page.contains(&expected), "{page}");
+}

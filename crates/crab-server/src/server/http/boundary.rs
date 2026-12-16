@@ -149,12 +149,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         return StatusCode::FORBIDDEN.into_response();
     }
     let response_policy = if request.uri().path().starts_with("/assets/python-worker-") {
-        let origin = server
-            .auth
-            .as_ref()
-            .map(crate::auth::Authentication::origin)
-            .or_else(|| host.map(|host| format!("http://{host}")));
-        origin.and_then(|origin| python_worker_policy(request.uri().path(), &origin))
+        server
+            .public_origin(host)
+            .and_then(|origin| python_worker_policy(request.uri().path(), &origin))
     } else {
         None
     }

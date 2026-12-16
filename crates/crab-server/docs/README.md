@@ -25,6 +25,7 @@ limitations. Only native Cellar application storage is supported.
 | Recover file writes and release asset uploads | [File commands](repository-apis.md#browser-file-command-recovery), [release assets](repository-apis.md#recover-uploads-and-prepare-existing-release-asset-ledgers) |
 | Fork a repository | [Public and private forks](repository-apis.md#public-and-private-forks) |
 | Clone or fetch with native Git | [Git HTTP reads](git.md#git-http-reads) |
+| Use a repository as a Go module | [Fetch Go modules](git.md#fetch-go-modules) |
 | Transfer LFS objects | [Git LFS transfers](git.md#git-lfs-transfers) |
 | Push branches and tags | [Native Git push](git.md#native-git-push) |
 | Use issues, pulls, reviews, labels, or assignees | [Issues, pull requests and reviews](collaboration.md) |

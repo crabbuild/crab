@@ -118,6 +118,27 @@ Unknown content encodings return HTTP 415. Invalid gzip returns HTTP 400. Oversi
 
 HTTP responses end with a flush packet and end-of-file. They do not send the response-end packet used by the standard-input remote helper.
 
+### Fetch Go modules
+
+A repository serves as a Go module whose path is its address, such as
+`git.example.com/your_team/your_project`. Go commands request that path, or a
+package path beneath it, with `?go-get=1`. The server answers with a
+`go-import` tag that names the repository's Git URL. It builds the answer from
+the path alone, so the answer reveals nothing about private repositories. Go
+then fetches over Git, which checks access as usual.
+
+Tag releases `vX.Y.Z`. For private repositories, keep Go off the public proxy
+and checksum database. Go runs Git without prompts, so store the repository's
+credential first, as described in [Create a scoped Git token](#create-a-scoped-git-token).
+
+```sh
+go env -w GOPRIVATE=git.example.com
+go get git.example.com/your_team/your_project@v1.2.3
+```
+
+Module paths cannot include a port, so the public URL must use the default
+HTTPS port.
+
 ### Repeat native fetch qualification
 
 Configure a credential helper or `GIT_ASKPASS`, then run:

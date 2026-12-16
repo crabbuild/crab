@@ -2,7 +2,13 @@
 
 use super::Server;
 use crate::{api, assets, auth, git, git_import, github};
-use axum::{Json, Router, middleware, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    middleware,
+    response::Response,
+    routing::get,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -13,6 +19,15 @@ pub(crate) mod owner;
 
 pub(crate) async fn livez() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+/// Go module discovery uses repository page paths, so it answers before the
+/// browser application claims them.
+async fn fallback(State(server): State<Arc<Server>>, request: Request) -> Response {
+    match git::go_import::page(&server, &request) {
+        Some(page) => page,
+        None => assets::serve(request).await,
+    }
 }
 
 pub(crate) fn router(server: Arc<Server>) -> Router {
@@ -41,7 +56,7 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
     };
     let application = application
         .route("/livez", get(livez))
-        .fallback(assets::serve)
+        .fallback(fallback)
         // Wrap every domain router and fallback in the same identity/mutation
         // boundary; applying this inside one owner would leave siblings exposed.
         .layer(middleware::from_fn_with_state(
