@@ -39,6 +39,9 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
   bytes, and respects the persisted 64-segment/512-capsule ceilings. Selected
   windows may precede the new leaf; load each selected source by identity.
   Policy, I/O and tests: `crates/crab-write/src/capsule_protocol/compaction.rs`.
+- Only use `publish_initial_streamed` for an exclusively leased, unpublished
+  destination with a pristine root and no ref heads. Keep ordinary writers on
+  per-ref publication. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
 - A marker storage error can leave an uncertain commit. Await the commit future and resolve outcome rather than treating every error as rejection.
   Source: `crates/crab-write/src/journal.rs`.
 - Ref-head retries require readback of the exact original state and retain its

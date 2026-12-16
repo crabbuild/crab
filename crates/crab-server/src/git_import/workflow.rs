@@ -572,8 +572,12 @@ async fn import_source(
         server,
         job,
         &repository,
-        (&staged, &staging),
-        &discovered,
+        native::InitialPack {
+            staged: &staged,
+            path: &staging,
+            discovered: &discovered,
+            fresh: !resuming,
+        },
         &rules,
         native::LfsSource {
             url: &request.source,

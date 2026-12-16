@@ -881,8 +881,12 @@ private deployments.
 On success, the importing identity is the new repository's administrator for
 account-scoped imports in an authenticated deployment. A local-trust deployment
 uses the local operator. Crab pins the default branch and ref tips, reserves a
-destination, and publishes every ref in one capsule under ref leases and
-organization ruleset checks. The catalog exposes the repository after it
+destination, and checks organization rules before publishing every ref in one
+capsule. While the destination is hidden, an empty repository can install
+multiple refs and their peeled targets in one conditional root write under
+the pinned default branch lease. A conservative 64 KiB ref-map budget bounds
+later root reads. Single refs, larger maps, and resumed jobs use
+individual ref leases. The catalog exposes the repository after it
 verifies all refs and finishes Cell initialization. Git browse indexes and
 attribution are then rebuilt in the background. Each server allows four
 concurrent imports. A stalled source fails after two minutes without data. A

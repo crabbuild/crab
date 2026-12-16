@@ -139,6 +139,20 @@ async fn imports_exactly_the_sources_branches_and_tags_over_smart_http() {
     let view = repository.open_ref_view().await.unwrap();
     assert_eq!(view.head(), "refs/heads/trunk");
     assert_eq!(view.refs(), &expected);
+    let published = crab_write::capsule_protocol::open_root(&repository.layout)
+        .await
+        .unwrap();
+    assert_eq!(published.record().root().refs(), &expected);
+    assert_eq!(published.record().root().peeled_refs().len(), 1);
+    let heads = repository
+        .store
+        .list_prefix(&repository.layout.capsule_ref_heads_prefix())
+        .await
+        .unwrap();
+    assert!(
+        heads.is_empty(),
+        "initial publication wrote per-ref metadata"
+    );
     let catalog = h.server.catalog().unwrap();
     let root = catalog.root();
     let staging = root
@@ -589,6 +603,16 @@ async fn cached_import_keeps_original_refs_and_peeled_tags_after_source_drift() 
     let view = repository.open_ref_view().await.unwrap();
     assert_eq!(view.head(), "refs/heads/trunk");
     assert_eq!(view.refs(), &original);
+    let heads = repository
+        .store
+        .list_prefix(&repository.layout.capsule_ref_heads_prefix())
+        .await
+        .unwrap();
+    assert_eq!(
+        heads.len(),
+        original.len(),
+        "resumes use per-ref publication"
+    );
     let clone = tempfile::tempdir().unwrap();
     git(
         clone.path(),

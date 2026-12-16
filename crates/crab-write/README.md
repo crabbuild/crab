@@ -46,7 +46,10 @@ creates an immutable committed marker. A competing writer may abort a still
 preparing attempt, but cannot abort a committed one; a committed record with a
 missing marker is repaired before its prepared state is used.
 
-The repository root changes only for checkpoint and maintenance work, so distinct existing
+An exclusive initial import can install its verified run and complete ref map
+in the pristine root with one conditional write. The caller must prove that
+the destination is private and has no per-ref heads. After cutover, only
+checkpoint and maintenance work changes the root. Pushes to distinct existing
 refs share no foreground mutable object.
 
 Ref-name creation/deletion acquires independent conflict-domain leases with at
