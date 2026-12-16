@@ -1427,6 +1427,7 @@ fn build_asset_download_path(
         }
         "pypi" => format!("{base}/files/{package}/{version}/{filename}"),
         "cargo" => format!("{base}/api/v1/crates/{package}/{version}/download"),
+        "nuget" => format!("{base}/v3-flatcontainer/{package}/{version}/{filename}"),
         "maven" => {
             if let Some((group, artifact)) = package.split_once(':') {
                 let group_path = group.replace('.', "/");

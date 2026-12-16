@@ -181,6 +181,37 @@ export const ECOSYSTEM_PROFILES: Record<PackageEcosystem, EcosystemProfile> = {
       "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300",
     accentTileClass: "border-violet-500/20 bg-violet-500/5",
   },
+  nuget: {
+    id: "nuget",
+    name: ".NET / NuGet",
+    shortLabel: "NuGet",
+    protocolBadge: "NuGet V3",
+    itemLabel: "Package",
+    itemLabelPlural: "Packages",
+    versionLabelPlural: "Versions",
+    assetLabelPlural: ".nupkg Files",
+    highlights: [
+      "V3 service index, package content & registrations for dotnet restore",
+      "dotnet nuget push with the token as API key; one .nupkg per version",
+      "dotnet nuget delete unlists a version; restore of pinned versions continues",
+    ],
+    tokenPlaceholder: "e.g. nuget-release-ci or restore-readonly",
+    tokenScopes: {
+      read: "Restore packages & search the feed with dotnet or Visual Studio",
+      write: "Push packages and unlist or relist versions",
+      admin: "Full package push, unlisting & version management",
+    },
+    visibilityDetails: {
+      private: "Only scoped tokens and org members can restore packages.",
+      internal:
+        "All organization members can restore packages; pushes need write.",
+      public: "Anonymous restore & search; push and unlist require auth.",
+    },
+    supportsBrowserUpload: false,
+    accentBadgeClass:
+      "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+    accentTileClass: "border-blue-500/20 bg-blue-500/5",
+  },
   generic: {
     id: "generic",
     name: "Generic Artifacts",
@@ -331,6 +362,30 @@ export function EcosystemIcon({
             d="m7.2 8.6 4.8-3.8 4.8 3.8-4.8 6.4-4.8-6.4Z"
             fill="#E11D48"
             opacity="0.88"
+          />
+        </svg>
+      );
+    case "nuget":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={className}>
+          {/* Package lid and body */}
+          <rect x="2.5" y="4" width="19" height="5" rx="1.5" fill="#60A5FA" />
+          <rect
+            x="3.5"
+            y="8.5"
+            width="17"
+            height="12.5"
+            rx="2"
+            fill="#2563EB"
+          />
+          {/* Restore arrow */}
+          <path
+            d="M12 11v6.2m-3.2-3.1 3.2 3.2 3.2-3.2"
+            stroke="#DBEAFE"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            fill="none"
           />
         </svg>
       );

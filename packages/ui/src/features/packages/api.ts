@@ -261,6 +261,7 @@ export type PackageEcosystem =
   | "pypi"
   | "cargo"
   | "maven"
+  | "nuget"
   | "generic";
 
 export interface EcosystemInfo {
@@ -309,6 +310,14 @@ export const ECOSYSTEM_LIST: EcosystemInfo[] = [
     defaultSlug: "maven",
     description:
       "POM/JAR artifacts, auto-generated checksums & maven-metadata.xml",
+  },
+  {
+    id: "nuget",
+    label: ".NET / NuGet",
+    shortLabel: "NuGet",
+    defaultSlug: "nuget",
+    description:
+      "dotnet nuget push & unlist, V3 restore, registrations & search",
   },
   {
     id: "generic",
@@ -490,6 +499,7 @@ export function ecosystemEndpointDisplay(
   const base = `${origin}/pkg/${owner}/${slug}/${ecosystem}`;
   if (ecosystem === "cargo") return `sparse+${base}/index/`;
   if (ecosystem === "pypi") return `${base}/simple/`;
+  if (ecosystem === "nuget") return `${base}/v3/index.json`;
   return base;
 }
 
@@ -704,6 +714,7 @@ export function buildInstallCommand({
   owner,
   registrySlug,
   packageName,
+  displayName,
   version,
   filename,
 }: {
@@ -712,6 +723,8 @@ export function buildInstallCommand({
   owner: string;
   registrySlug: string;
   packageName: string;
+  /** The package's own spelling, where its registry key is normalized. */
+  displayName?: string | null;
   version?: string | null;
   filename?: string | null;
 }) {
@@ -737,6 +750,13 @@ export function buildInstallCommand({
       const [group = "com.example", artifact = packageName] =
         packageName.split(":");
       return `implementation("${group}:${artifact}:${version ?? "1.0.0"}")`;
+    }
+    case "nuget": {
+      // dotnet writes the id as typed into the project's PackageReference.
+      const id = displayName || packageName;
+      return version
+        ? `dotnet add package ${id} --version ${version} --source ${base}/v3/index.json`
+        : `dotnet add package ${id} --source ${base}/v3/index.json`;
     }
     default: {
       const targetFile = filename || "artifact.tar.gz";
@@ -935,6 +955,53 @@ export function buildEcosystemSnippets({
             {
               title: "pom.xml Distribution Management",
               code: `<distributionManagement>\n  <repository>\n    <id>crab-${registrySlug}</id>\n    <url>${base}</url>\n  </repository>\n</distributionManagement>`,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (ecosystem === "nuget") {
+    const id = packageName || "Acme.Sdk";
+    const source = `${base}/v3/index.json`;
+    const name = `crab-${registrySlug}`;
+    // NuGet refuses a plain HTTP source unless its configuration allows it.
+    const insecure = origin.startsWith("http://")
+      ? " --allow-insecure-connections"
+      : "";
+    return {
+      endpointUrl: source,
+      tabs: [
+        {
+          key: "dotnet",
+          label: "dotnet CLI",
+          blocks: [
+            {
+              title: "Add the Source",
+              description:
+                "Use a read-scoped token to restore; NuGet sends it when the registry asks.",
+              code: `dotnet nuget add source ${source} --name ${name} --username crab --password ${tokenPlaceholder} --store-password-in-clear-text${insecure}`,
+            },
+            {
+              title: "Add a Package",
+              code: `dotnet add package ${id} --version ${version} --source ${name}`,
+            },
+            {
+              title: "Pack & Push a Package",
+              code: `dotnet pack -c Release -o ./nupkgs\ndotnet nuget push ./nupkgs/${id}.${version}.nupkg --source ${name} --api-key ${tokenPlaceholder}`,
+            },
+          ],
+        },
+        {
+          key: "unlist",
+          label: "Unlist",
+          blocks: [
+            {
+              title: "Unlist a Package Version",
+              description:
+                "Unlisted versions leave search and dotnet add package; projects that pin them still restore.",
+              code: `dotnet nuget delete ${id} ${version} --source ${name} --api-key ${tokenPlaceholder} --non-interactive`,
             },
           ],
         },

@@ -2,7 +2,13 @@ use uuid::Uuid;
 
 use super::{
     CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
-    blobs::{CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput},
+    artifacts::{
+        ListPackageVersions, ListPackageVersionsInput, PublishPackageAsset,
+        PublishPackageAssetInput,
+    },
+    blobs::{
+        BlobStorageKind, CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput,
+    },
     manifests::{
         ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, ManifestEdgeInput,
         PutManifest, PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
@@ -604,6 +610,107 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
         .output;
     assert!(matches!(restored, RestoreOutcome::Restored(_)));
 
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+/// Rows within the SQL budget whose escaped text alone would overflow one
+/// reply still page through, one row at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_pages_stay_within_the_reply_limit() {
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+    let reg_id = Uuid::now_v7();
+    let addr = Address::PackageRegistry(reg_id);
+    client.initialize(addr).await.unwrap();
+    client
+        .command::<ConfigureRegistry>(
+            addr,
+            id(),
+            ConfigureRegistryInput {
+                id: reg_id,
+                owner: "acme".into(),
+                slug: "nupkgs".into(),
+                ecosystem: "nuget".into(),
+                display_name: "nupkgs".into(),
+                description: String::new(),
+                visibility: RegistryVisibility::Private,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    // A control character takes six bytes once escaped in a reply.
+    let description = "\u{1}".repeat(250_000);
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        client
+            .command::<PublishPackageAsset>(
+                addr,
+                id(),
+                PublishPackageAssetInput {
+                    package: "crab.lib".into(),
+                    display_name: "Crab.Lib".into(),
+                    version: version.into(),
+                    summary: String::new(),
+                    description: description.clone(),
+                    license: None,
+                    author: None,
+                    homepage: None,
+                    metadata_json: None,
+                    filename: format!("crab.lib.{version}.nupkg"),
+                    digest: format!("sha256:{:064x}", Uuid::now_v7().as_u128()),
+                    sha1: None,
+                    sha512_sri: None,
+                    md5: None,
+                    media_type: "application/octet-stream".into(),
+                    size: 10,
+                    locator_id: Uuid::now_v7(),
+                    storage_generation: 1,
+                    storage_kind: BlobStorageKind::Whole,
+                    asset_metadata_json: None,
+                    tags: Vec::new(),
+                    allow_multi_asset: false,
+                    actor: "local".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut pages = Vec::new();
+    let mut after = None;
+    loop {
+        let page = client
+            .query::<ListPackageVersions>(
+                addr,
+                None,
+                ListPackageVersionsInput {
+                    package: "crab.lib".into(),
+                    after,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        let versions: Vec<String> = page
+            .versions
+            .into_iter()
+            .map(|record| record.version)
+            .collect();
+        after = versions.last().cloned();
+        pages.push(versions);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(pages, [["1.0.0"], ["2.0.0"], ["3.0.0"]]);
     runtime::finish_shutdown(
         node.node
             .shutdown(cellar::sdk::ShutdownMode::Preserve)

@@ -26,7 +26,7 @@ function CommandBlock({
   code: string;
 }) {
   return (
-    <div className="rounded-lg border bg-card">
+    <div className="min-w-0 rounded-lg border bg-card">
       <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2">
         <div className="min-w-0">
           <div className="text-xs font-semibold text-foreground">{title}</div>

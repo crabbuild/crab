@@ -365,6 +365,9 @@ pub(in crate::cells) fn dispatch_read(
         artifacts::ResolvePackageAsset::ID => {
             invoke_read::<artifacts::ResolvePackageAsset>(context, input)
         }
+        artifacts::ListPackageVersions::ID => {
+            invoke_read::<artifacts::ListPackageVersions>(context, input)
+        }
         artifacts::ListActivePackageVersions::ID => {
             invoke_read::<artifacts::ListActivePackageVersions>(context, input)
         }
