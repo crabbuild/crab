@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from pathlib import Path
 
 
 def port():
@@ -173,7 +174,7 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, auth_only=False, collaboration=False):
+def hosted_round_trip(root, env, binary, *, auth_only=False, collaboration=False, web_login=False):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
@@ -235,25 +236,50 @@ state_key_file = "{root}/state"
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
         server = [binary, "--config", root / "server.toml"]
         proxy = start("caddy", "run", "--config", root / "Caddyfile")
-        app = start(*server, "serve")
         browser = Browser(root, host)
-        deadline = time.monotonic() + 60
-        while True:
-            if app.poll() is not None or proxy.poll() is not None:
-                raise RuntimeError("Crab Server or Caddy exited during startup")
-            try:
-                browser.request("/api/session")
-                break
-            except ssl.SSLError:
-                raise
-            except (OSError, ValueError):
-                if time.monotonic() > deadline:
+
+        def serve():
+            app = start(*server, "serve")
+            deadline = time.monotonic() + 60
+            while True:
+                if app.poll() is not None or proxy.poll() is not None:
+                    raise RuntimeError("Crab Server or Caddy exited during startup")
+                try:
+                    browser.request("/api/session")
+                    return app
+                except ssl.SSLError:
                     raise
-                time.sleep(0.3)
+                except (OSError, ValueError):
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.3)
+
+        app = serve()
         run(*server, "cells", "initialize-directory")
         run(*server, "cells", "prepare-security-audit")
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
+        if web_login:
+            home, client = isolated_client(root, env)
+            client["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+            script = Path(__file__).resolve().with_name("hosted_device.mjs")
+            with subprocess.Popen(["node", script, origin], cwd=home, env=client) as scenario:
+                try:
+                    deadline = time.monotonic() + 180
+                    while not (home / "approved").exists():
+                        if scenario.poll() is not None or time.monotonic() > deadline:
+                            raise RuntimeError("Browser scenario did not reach approval")
+                        time.sleep(0.1)
+                    app.terminate()
+                    app.wait(timeout=30)
+                    serve()
+                    (home / "restarted").touch()
+                    if scenario.wait(timeout=240):
+                        raise RuntimeError("Browser scenario failed after restart")
+                finally:
+                    if scenario.poll() is None:
+                        scenario.kill()
+            return
         credential = browser.sign_in(issuer, origin)
         if collaboration:
             from hosted_collaboration import collaborate
@@ -264,9 +290,7 @@ state_key_file = "{root}/state"
             exercise(root, env, browser, credential, auth_only=auth_only)
 
 
-def exercise(root, env, browser, credential, *, auth_only):
-    token = credential["token"]
-    credentials = [token.encode()]
+def isolated_client(root, env):
     # The actual client gets no object-store credentials, session cookie or server configuration.
     home = root / "client"
     home.mkdir()
@@ -275,6 +299,13 @@ def exercise(root, env, browser, credential, *, auth_only):
         "PATH", "CRAB_NO_KEYCHAIN", "SSL_CERT_FILE", "NO_PROXY",
     )}
     client.update(HOME=str(home), TMPDIR=str(home), GIT_SSL_CAINFO=env["SSL_CERT_FILE"])
+    return home, client
+
+
+def exercise(root, env, browser, credential, *, auth_only):
+    token = credential["token"]
+    credentials = [token.encode()]
+    home, client = isolated_client(root, env)
 
     def run(*args, cwd=home, data=None, fail=False):
         result = subprocess.run(args, input=data, cwd=cwd, env=client, capture_output=True, timeout=120)

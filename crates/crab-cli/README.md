@@ -7,17 +7,25 @@ that read and write object storage directly.
 
 ## Sign in to Crab Server
 
-Create a personal access token in Settings. Use the `repo` scope for private
-repositories and writes. Run the following commands with your server host.
+Run the following commands with your server host. Sign in to Crab in the
+browser, enter the code from your own terminal, review the host and account,
+then approve. The code expires after ten minutes.
 
 ```sh
-crab auth login --hostname git.example.com
+crab auth login --hostname git.example.com --web
 crab auth status --json
 crab api user
 ```
 
-Login hides typed input. For automation, pipe the token to
-`crab auth login --hostname git.example.com --with-token`. Repeat login
+Interactive login defaults to `--web`. Use `--headless` to print the URL and
+code without launching a browser. The server issues a one-day personal
+access token with `repo` and `read:org`. If approval is interrupted, check
+Settings for an unused **Crab CLI** token and revoke it before retrying.
+
+For automation, narrower scopes or servers without browser approval, create a
+personal access token in Settings. Run
+`crab auth login --hostname git.example.com --with-token` and type the token
+at the hidden prompt or pipe it from a secret manager. Repeat login
 with a replacement token to rotate it. Signing in as a different user keeps
 the previous account encrypted and selects the new one. Switch back with
 `crab auth switch --hostname git.example.com --user alice`. A switch checks

@@ -353,7 +353,7 @@ fn urlencoded(s: &str) -> String {
 ///
 /// On macOS uses `open`, on Linux uses `xdg-open`. If neither works,
 /// prints the URL to stderr for manual opening.
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
     } else if cfg!(target_os = "linux") {

@@ -120,6 +120,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         xet_key: None,
         credential_key: None,
         scim_key: None,
+        device_admission: Mutex::default(),
         scim_admission: Semaphore::new(4),
         admission: Semaphore::new(1),
         logout_admission: Semaphore::new(1),

@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { DeviceLogin } from "@/app/device-login";
 import { App } from "@/app";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppErrorBoundary } from "@/app/error-boundary";
@@ -28,7 +29,7 @@ if (
     <StrictMode>
       <AppErrorBoundary>
         <TooltipProvider>
-          <App />
+          {location.pathname === "/-/login/device" ? <DeviceLogin /> : <App />}
         </TooltipProvider>
       </AppErrorBoundary>
     </StrictMode>,

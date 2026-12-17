@@ -20,16 +20,21 @@ pub(super) struct Client<'a> {
     http: reqwest::Client,
 }
 
+pub(super) fn http_client() -> Result<reqwest::Client> {
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!("crab/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        // Creation and device redemption cannot be safely replayed.
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    Ok(http)
+}
+
 impl<'a> Client<'a> {
     pub fn new(host: &'a str, token: &'a str) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .user_agent(concat!("crab/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            // Creation does not accept a client idempotency key.
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let http = http_client()?;
         Ok(Self { host, token, http })
     }
 
