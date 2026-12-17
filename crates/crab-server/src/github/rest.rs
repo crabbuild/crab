@@ -101,7 +101,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 
 /// Request state for one REST handler.
 pub(super) struct Rest {
-    context: Context,
+    pub(super) context: Context,
     uri: Uri,
     accept: String,
 }
@@ -158,7 +158,7 @@ impl Rest {
 
     /// Runs `document` through the GraphQL resolvers. The first resolver
     /// error decides the HTTP status, mirroring GitHub's REST errors.
-    async fn graphql(&self, document: &str, variables: Value) -> Outcome<Value> {
+    pub(super) async fn graphql(&self, document: &str, variables: Value) -> Outcome<Value> {
         let schema = SCHEMA
             .as_ref()
             .map_err(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "GraphQL is unavailable"))?;
@@ -761,21 +761,6 @@ async fn create_repository(
     input: NewRepository,
 ) -> Outcome<Response> {
     rest.require_account()?;
-    if input.auto_init
-        || input
-            .gitignore_template
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        || input
-            .license_template
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-    {
-        return Err(failure(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "The GitHub API creates empty Crab repositories; add initial files in Crab or push them",
-        ));
-    }
     let private = match input.visibility.as_deref() {
         Some("public") => false,
         Some("private") => true,
@@ -812,6 +797,9 @@ async fn create_repository(
                 "description": input.description,
                 "visibility": if private { "PRIVATE" } else { "PUBLIC" },
                 "ownerId": owner_id,
+                "crabAddReadme": input.auto_init,
+                "crabGitignoreTemplate": input.gitignore_template,
+                "crabLicenseTemplate": input.license_template,
             }}),
         )
         .await?;
@@ -896,6 +884,7 @@ async fn delete_repository(
             Some(&json!({
                 "request_id": Uuid::now_v7(),
                 "version": status["version"],
+                "catalog_version": status["catalog_version"],
                 "confirmation": id["repository"]["nameWithOwner"],
             })),
         )

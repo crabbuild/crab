@@ -10,6 +10,7 @@ use crate::tests::{git, http::Harness};
 #[cfg(unix)]
 mod gh;
 mod https;
+mod repository_admin;
 mod server_auth;
 
 async fn token(h: &Harness, cookie: &str, scopes: &[&str]) -> String {

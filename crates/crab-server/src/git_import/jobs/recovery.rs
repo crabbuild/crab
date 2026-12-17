@@ -66,6 +66,7 @@ pub(crate) async fn recovery_job(
         visibility: document.status.visibility,
         properties: document.status.properties.clone(),
         fork_source: document.status.fork_source,
+        fork_head: document.status.fork_head.clone(),
         default_branch_only: document.status.default_branch_only,
         mirror: document.status.mirror,
         token: None,

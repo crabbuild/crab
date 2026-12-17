@@ -10,6 +10,7 @@ mod graphql;
 mod ids;
 mod native;
 mod objects;
+mod repository_admin;
 mod rest;
 
 #[cfg(test)]
@@ -92,6 +93,7 @@ pub(crate) fn error(status: StatusCode, message: &str) -> Response {
 
 pub(crate) fn routes(dispatch: Dispatch) -> Router<Arc<Server>> {
     rest::routes()
+        .merge(repository_admin::routes())
         .route(
             "/api/graphql",
             post(graphql).layer(DefaultBodyLimit::max(MAX_GRAPHQL_BODY_BYTES)),

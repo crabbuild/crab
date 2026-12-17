@@ -20,6 +20,7 @@ async fn durable_import_jobs_replay_across_instances_and_expire_without_a_worker
     let other = Jobs::new(&catalog, &identity("bob"));
     let import = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         source: "https://example.com/repo.git".into(),
@@ -134,6 +135,7 @@ async fn ready_publication_waits_for_active_worker_and_recovers_expired_outcome_
             let jobs = Jobs::new(&catalog, &actor);
             let request = ValidatedImport {
                 fork_source: None,
+                fork_head: None,
                 default_branch_only: false,
                 mirror: false,
                 source: "https://example.com/repo.git".into(),
@@ -261,6 +263,7 @@ pub(crate) async fn assert_retired_attempt_is_fenced_after_admission(
         visibility: document.status.visibility,
         properties: document.status.properties.clone(),
         fork_source: document.status.fork_source,
+        fork_head: document.status.fork_head.clone(),
         default_branch_only: document.status.default_branch_only,
         mirror: document.status.mirror,
         token: None,

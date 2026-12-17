@@ -1010,6 +1010,9 @@ type RemoveLabelsFromLabelablePayload {
 }
 
 input CreateRepositoryInput {
+  crabAddReadme: Boolean
+  crabGitignoreTemplate: String
+  crabLicenseTemplate: String
   clientMutationId: String
   description: String
   hasIssuesEnabled: Boolean

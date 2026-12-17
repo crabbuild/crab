@@ -627,9 +627,14 @@ An individually deleted fork cannot be restored on its own. The catalog
 retains a storage reservation after expiry. This workflow does not purge data
 from the configured object store.
 
-`GET /api/repositories/{repository}/deletion` returns eligibility, name
-version, and the number of affected forks. Send `request_id`, `version`, and
-`confirmation` to `DELETE` on the same path. Organization owners can list
+`GET /api/repositories/{repository}/deletion` returns eligibility, the name
+version, the catalog revision and counts of private and public forks. A
+browser sends `request_id`, `version` and `confirmation` to `DELETE` on the
+same path. The [CLI deletion operation](github-api.md#repository-administration)
+also requires a matching `catalog_version` and explicit consent to remove
+private forks. Public forks become independent repositories.
+
+Organization owners can list
 recent deletions at `GET /api/organizations/{organization}/deleted-repositories`
 and restore at `PUT /api/organizations/{organization}/deleted-repositories/{repository}`
 with `deletion_id`. Pass the returned `next` as `before` to page through

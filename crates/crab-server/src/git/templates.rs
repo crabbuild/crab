@@ -201,6 +201,14 @@ const LICENSE_TEMPLATES: &[LicenseSpec] = &[
     },
 ];
 
+pub(crate) fn gitignore_names() -> impl Iterator<Item = &'static str> {
+    GITIGNORE_TEMPLATES.iter().map(|(name, _)| *name)
+}
+
+pub(crate) fn license_names() -> impl Iterator<Item = &'static str> {
+    LICENSE_TEMPLATES.iter().map(|spec| spec.spdx)
+}
+
 pub(crate) fn validate_gitignore(name: &str) -> bool {
     gitignore_content(name).is_some()
 }
