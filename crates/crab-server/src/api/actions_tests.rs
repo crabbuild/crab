@@ -458,6 +458,47 @@ jobs:
         dispatch(body.clone()).await.json::<Value>().await.unwrap(),
         accepted
     );
+    let expire = async |id: &str| {
+        use tower::ServiceExt;
+        let route = format!("/internal/repositories/team/private/actions/runs/{id}/expire-source");
+        crate::server::management::router(h.server.clone(), axum::Router::new())
+            .oneshot(
+                axum::http::Request::post(route)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(expire(third.as_str().unwrap()).await, StatusCode::CONFLICT);
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
+    let cleanup = calls();
+    eprintln!("manual source expiration {cleanup:?}");
+    assert!(
+        cleanup.gets + cleanup.heads <= 192
+            && cleanup.puts <= 64
+            && cleanup.lists <= 8
+            && cleanup.deletes <= 24
+    );
+    assert!(cleanup.read_bytes <= 4 * 1024 * 1024 && cleanup.written_bytes <= 1024 * 1024);
+    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
+    let replay = calls();
+    eprintln!("replayed expiration {replay:?}");
+    assert_eq!(replay.puts + replay.deletes, 0);
+    let view = repo.open_view().await.unwrap();
+    for name in retained.names() {
+        assert!(!view.refs().contains_key(&name));
+    }
+    let expired = h.json(&detail, &alice).await;
+    assert!(expired["source"]["expired"]["transaction"].is_string());
+    assert_eq!(
+        dispatch(body.clone()).await.json::<Value>().await.unwrap(),
+        accepted
+    );
+    assert_eq!(h.json(&detail, &alice).await["source"], expired["source"]);
     let mut stale = body.clone();
     stale["submission_id"] = json!(uuid::Uuid::now_v7());
     assert_eq!(dispatch(stale).await.status(), StatusCode::CONFLICT);

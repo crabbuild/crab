@@ -69,6 +69,7 @@ pub(crate) struct Run {
     pub owner_epoch: u32,
     pub plan_digest: String,
     pub queued_ms: i64,
+    pub source_expires_ms: i64,
     pub queue_deadline_ms: i64,
     pub deadline_ms: i64,
 }

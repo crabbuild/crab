@@ -20,6 +20,7 @@ use std::{
 use uuid::Uuid;
 
 mod accounts;
+mod action_sources;
 mod assignments;
 mod directory;
 mod lifecycle;
@@ -51,6 +52,10 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .merge(assignments::routes())
         .merge(directory::routes())
         .merge(lifecycle::routes())
+        .route(
+            "/internal/repositories/{owner}/{name}/actions/runs/{run}/expire-source",
+            post(action_sources::expire),
+        )
         .merge(organizations::routes())
         .merge(provisioning::routes())
         .route("/healthz", get(liveness::status))

@@ -1,0 +1,156 @@
+//! Repository capacity remains charged across the executor's start and cleanup gates.
+use super::*;
+use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    pub run: Run,
+    pub job: usize,
+    pub executor: String,
+    pub manifest: String,
+}
+
+impl Assignment {
+    fn name(&self) -> Result<String> {
+        Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
+    }
+}
+
+// Only the trusted driver can report an open refusal or an observation from
+// the parent catalog. A command refusal on a ready child is not an open refusal.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Evidence {
+    Open,
+    OpenRefused(SandboxFailureKind),
+    Catalog(SandboxAllocation),
+}
+
+impl Evidence {
+    fn released(&self) -> bool {
+        matches!(self, Self::OpenRefused(_))
+            || matches!(self, Self::Catalog(child) if child.state == SandboxAllocationState::Deleted)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ExecutorPermit {
+    pub assignment: Assignment,
+    pub evidence: Evidence,
+}
+
+// A fresh transport request for an existing intent must observe the named
+// child. Only Cellar's own fresh reservation permits creation.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    Reserve(String),
+    Reconcile(String),
+    Recorded,
+}
+
+fn hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Mutation for ExecutorPermit {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6105;
+    type Input = Self;
+    type Output = Receipt;
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<Receipt>> {
+        let assignment = &input.assignment;
+        let run = &assignment.run;
+        let job = assignment.job;
+        let mut row = Lookup::execute(ctx, run.key.run)?
+            .filter(|entry| entry.run == *run)
+            .ok_or(Error::RequestConflict)?;
+        let name = assignment.name()?;
+        let receipt = format!("actions/v1/executors/{}/{job}", run.key.run);
+        let prior = ctx.document::<Self>(&receipt)?;
+        if let Some(saved) = prior.as_ref() {
+            if saved.assignment != *assignment {
+                return Err(Error::RequestConflict);
+            }
+            if saved.evidence == input.evidence {
+                return Ok(MutationResult::Success(
+                    if saved.evidence == Evidence::Open {
+                        Receipt::Reconcile(name)
+                    } else {
+                        Receipt::Recorded
+                    },
+                ));
+            }
+            if saved.evidence.released() || !row.executing.contains(&job) {
+                return Err(Error::RequestConflict);
+            }
+        }
+        match (prior.map(|p| p.evidence), &input.evidence) {
+            (None, Evidence::Open) => {
+                let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+                if row.pending
+                    || row.grant_at.is_some()
+                    || !ledger.eligible(&row, ctx.now_ms())
+                    || !row.permitted.contains(&job)
+                    || !hex(&assignment.executor, 64)
+                    || !hex(&assignment.manifest, 64)
+                    || !row.executing.insert(job)
+                {
+                    return Err(Error::RequestConflict);
+                }
+            }
+            (
+                Some(Evidence::Open),
+                Evidence::OpenRefused(SandboxFailureKind::Capacity | SandboxFailureKind::Refused),
+            ) => {}
+            (Some(Evidence::Open), Evidence::Catalog(child))
+                if child.name == name
+                    && child.generation > 0
+                    && child.revision > 0
+                    && hex(&child.parent_incarnation, 32)
+                    && hex(&child.parameters_digest, 64)
+                    && child
+                        .execution_name
+                        .strip_prefix("sandbox-")
+                        .is_some_and(|digest| hex(digest, 64))
+                    && child.execution_scope.contains(':')
+                    && !child.binding.is_empty()
+                    && child.state != SandboxAllocationState::Deleted => {}
+            (Some(Evidence::Catalog(mut original)), Evidence::Catalog(child)) => {
+                // Cellar advances only revision and state for this generation.
+                if child.revision <= original.revision
+                    || child.state != SandboxAllocationState::Deleted
+                {
+                    return Err(Error::RequestConflict);
+                }
+                original.revision = child.revision;
+                original.state = child.state;
+                if original != *child {
+                    return Err(Error::RequestConflict);
+                }
+            }
+            _ => return Err(Error::RequestConflict),
+        }
+        let released = input.evidence.released() && row.executing.remove(&job);
+        ctx.put_document(&receipt, &input)?;
+        ctx.put_document(&index(run.key.run), &row)?;
+        // The queue and executor can release in either order. Persist the row
+        // first because refill can choose another job in the same attempt.
+        if released && !row.permitted.contains(&job) {
+            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+            ledger.release(1)?;
+            ledger.refill(ctx)?;
+            schedule(ctx)?;
+        }
+        super::super::advance_revision(ctx)?;
+        Ok(MutationResult::Success(
+            if input.evidence == Evidence::Open {
+                Receipt::Reserve(name)
+            } else {
+                Receipt::Recorded
+            },
+        ))
+    }
+}

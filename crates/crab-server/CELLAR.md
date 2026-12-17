@@ -99,8 +99,19 @@ grant cannot shrink that set or restore a cancelled leg. Acknowledgement
 clears only the matching retry and job set. Cancellation preempts grant
 delivery, then reissues any surviving grants after acknowledgement.
 Group displacement and writer cancellation retain existing reservations
-until ActionRun confirms removal or delivers a terminal receipt. This
-release rule applies only while submissions to an executor are disabled.
+until ActionRun confirms removal or delivers a terminal receipt. The ledger
+counts the union of queued reservations and executor claims. The private
+executor command binds an acknowledged job to the frozen run, executor and
+manifest before open. A second request reconciles the same name. Only a
+definite open refusal before allocation or a later Deleted record for the
+same catalog generation releases that claim. A terminal receipt retries
+while any claim remains. The runner that supplies these observations is
+still gated.
+
+The private source cleanup command fences one finished manual run after
+its retention deadline. It keeps the original admission and a permanent
+deletion receipt. Retry a deleting run by its original ID to reconcile
+the Capsule plan. No alarm enumerates runs for collection.
 A fully skipped dispatch never takes a concurrency group and concludes as
 `invalid_workflow`. The first committed terminal state survives retries.
 The run retries its receipt until the Repository releases its queue charge.

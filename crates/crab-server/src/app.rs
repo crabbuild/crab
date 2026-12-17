@@ -1000,7 +1000,7 @@ impl IntoResponse for Error {
             Self::ActionSource(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "actions_source_pending",
-                "Retry the same submission to recover the workflow source",
+                "Retry the same request to confirm the workflow source transaction",
             ),
             Self::Release(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
