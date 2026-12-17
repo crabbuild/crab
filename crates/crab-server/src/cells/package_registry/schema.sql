@@ -194,6 +194,9 @@ ON pkg_assets(filename);
 CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
 ON pkg_versions(package, created_at_ms, version);
 
+CREATE INDEX IF NOT EXISTS pkg_versions_state
+ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
+
 CREATE TABLE IF NOT EXISTS pkg_tags (
     package TEXT NOT NULL,
     tag TEXT NOT NULL,

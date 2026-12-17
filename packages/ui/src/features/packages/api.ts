@@ -155,8 +155,10 @@ export interface ImageSummary {
 }
 
 export interface ImagesResponse {
-  images: string[];
   summaries: ImageSummary[];
+  /** Every image matching the search, listed or not. */
+  total: number;
+  more: boolean;
 }
 
 export interface ManifestEdgeInput {
@@ -408,8 +410,12 @@ export interface PackageSummary {
   updated_at_ms: number;
 }
 
+/** One page of a registry's packages, in name order. */
 export interface PackagesListResponse {
   packages: PackageSummary[];
+  /** Every package matching the search, listed or not. */
+  total: number;
+  more: boolean;
 }
 
 export interface PackageVersionRecord {

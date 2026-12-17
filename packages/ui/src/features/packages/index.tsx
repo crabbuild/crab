@@ -78,11 +78,21 @@ import { IntegrationDialog } from "./integration-dialog";
 import { LayerInspector } from "./layer-inspector";
 import { PackageCatalog } from "./package-catalog";
 import { PackageInspector } from "./package-inspector";
+import { ListError, usePagedList } from "./paged-list";
 import { RegistrySettings } from "./registry-settings";
 
 function defaultImageReference(summary: ImageSummary) {
   if (summary.tags.length > 0) return summary.tags[0].tag;
   return summary.latest_manifest?.digest ?? "latest";
+}
+
+/** The page of images after those shown. */
+function imagesAfter(url: string, shown: ImageSummary[]) {
+  return `${url}&skip=${shown.length}`;
+}
+
+function imagePage(reply: ImagesResponse) {
+  return { entries: reply.summaries, more: reply.more };
 }
 
 function ImageCatalog({
@@ -97,8 +107,32 @@ function ImageCatalog({
   onOpenIntegrate: () => void;
 }) {
   const [filter, setFilter] = useState("");
-  const imagesState = useRequest<ImagesResponse>(
-    `/api/package-registries/${encodeURIComponent(registry.id)}/images`,
+  const [rev, setRev] = useState(0);
+  // The registry searches every image, so typing waits for a pause.
+  const [search, setSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(filter.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [filter]);
+  const list = usePagedList(
+    `/api/package-registries/${encodeURIComponent(registry.id)}/images?q=${encodeURIComponent(search)}`,
+    rev,
+    imagesAfter,
+    imagePage,
+  );
+  // While a search reads, the results before it stay, so the search box
+  // keeps its focus.
+  const [shown, setShown] = useState<{
+    reply: ImagesResponse;
+    entries: ImageSummary[];
+  }>();
+  if (list.reply && list.reply !== shown?.reply)
+    setShown({ reply: list.reply, entries: list.entries });
+  // Offsets shift when an image is pushed between pages, which can list an
+  // image twice.
+  const listed = (shown?.entries ?? []).filter(
+    (item, index, all) =>
+      all.findIndex((other) => other.image === item.image) === index,
   );
   const host = registryHostFromLocation();
   const quickSnippets = buildIntegrationSnippets({
@@ -110,16 +144,17 @@ function ImageCatalog({
   });
 
   return (
-    <Result state={imagesState} timingLabel="Container images">
-      {({ summaries }) => {
-        const needle = filter.trim().toLowerCase();
-        const filtered = summaries.filter((item) => {
-          if (!needle) return true;
-          if (item.image.toLowerCase().includes(needle)) return true;
-          return item.tags.some((t) => t.tag.toLowerCase().includes(needle));
-        });
-
-        if (summaries.length === 0) {
+    <Result
+      state={{
+        loading: !shown && !list.error,
+        data: shown && { ...shown.reply, summaries: listed },
+        error: shown ? undefined : list.error,
+        retry: () => setRev((value) => value + 1),
+      }}
+      timingLabel="Container images"
+    >
+      {({ summaries, total }) => {
+        if (!search && total === 0) {
           return (
             <Card>
               <CardHeader className="border-b">
@@ -191,12 +226,12 @@ function ImageCatalog({
                 <Input
                   value={filter}
                   onChange={(e) => setFilter(e.target.value)}
-                  placeholder="Filter images or tags..."
+                  placeholder="Search images..."
                   className="pl-8"
                 />
               </div>
               <div className="text-xs text-muted-foreground">
-                {filtered.length} of {summaries.length} images
+                {summaries.length} of {total} images
               </div>
             </div>
 
@@ -214,7 +249,17 @@ function ImageCatalog({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filtered.map((item) => {
+                  {summaries.length === 0 && (
+                    <TableRow>
+                      <TableCell
+                        colSpan={7}
+                        className="py-8 text-center text-sm text-muted-foreground"
+                      >
+                        No images match “{search}”.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {summaries.map((item) => {
                     const defaultRef = defaultImageReference(item);
                     const pull = buildIntegrationSnippets({
                       host,
@@ -327,6 +372,19 @@ function ImageCatalog({
                 </TableBody>
               </Table>
             </Card>
+            {list.error && <ListError message={list.error} />}
+            {list.more && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="justify-self-start"
+                disabled={list.pending}
+                onClick={list.showMore}
+              >
+                {list.pending ? "Loading images…" : "Show more images"}
+              </Button>
+            )}
           </div>
         );
       }}
@@ -348,12 +406,24 @@ export function OrganizationPackages({
   const [rev, setRev] = useState(0);
   const route = parsePackagesRouteState(url);
   const registriesUrl = `/api/owners/${encodeURIComponent(organization.handle)}/package-registries`;
+  // The overview reads every registry's record and usage. Load it once an
+  // overview shows, then keep it; a registry page alone reads only the catalog.
+  const [overviewShown, setOverviewShown] = useState(!route.registry);
+  if (!route.registry && !overviewShown) setOverviewShown(true);
   const registriesState = useRequest<RegistriesResponse>(
-    `${registriesUrl}?limit=100`,
+    overviewShown ? `${registriesUrl}?limit=100` : null,
     undefined,
     loadRegistries,
     { revision: rev },
   );
+  const routesState = useRequest<RegistriesResponse>(
+    overviewShown ? null : `${registriesUrl}?limit=100&routes_only=true`,
+    undefined,
+    loadRegistries,
+    { revision: rev },
+  );
+  const routes =
+    (overviewShown ? registriesState : routesState).data?.items ?? [];
   // A registry opens from its own read, so links work however long the list is.
   const registryState = useRequest<RegistryRecord>(
     route.registry
@@ -468,9 +538,10 @@ export function OrganizationPackages({
             const host = registryHostFromLocation();
             const isOci = activeRegistry.ecosystem === "oci";
             const activeProfile = ecosystemProfile(activeRegistry.ecosystem);
-            const sameEcosystemSiblings = (
-              registriesState.data?.registries ?? []
-            ).filter((r) => r.ecosystem === activeRegistry.ecosystem);
+            // Named by slug: display names would read each registry's Cell.
+            const sameEcosystemSiblings = routes.filter(
+              (r) => r.ecosystem === activeRegistry.ecosystem,
+            );
             const endpointLabel = ecosystemEndpointDisplay(
               activeRegistry.ecosystem,
               host,
@@ -549,8 +620,11 @@ export function OrganizationPackages({
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
                         {sameEcosystemSiblings.map((sibling) => (
-                          <SelectItem key={sibling.id} value={sibling.slug}>
-                            {sibling.display_name || sibling.slug}
+                          <SelectItem
+                            key={sibling.registry_id}
+                            value={sibling.slug}
+                          >
+                            {sibling.slug}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -561,11 +635,11 @@ export function OrganizationPackages({
                       <div className="flex flex-wrap items-center gap-1">
                         {sameEcosystemSiblings.map((sibling) => (
                           <Button
-                            key={sibling.id}
+                            key={sibling.registry_id}
                             type="button"
                             size="xs"
                             variant={
-                              sibling.id === activeRegistry.id
+                              sibling.registry_id === activeRegistry.id
                                 ? "secondary"
                                 : "ghost"
                             }
@@ -577,7 +651,7 @@ export function OrganizationPackages({
                               })
                             }
                           >
-                            {sibling.display_name || sibling.slug}
+                            {sibling.slug}
                           </Button>
                         ))}
                       </div>
@@ -749,6 +823,7 @@ export function OrganizationPackages({
                     />
                   ) : (
                     <ImageCatalog
+                      key={activeRegistry.id}
                       organization={organization}
                       registry={activeRegistry}
                       onSelectImage={(image, ref) =>
@@ -804,6 +879,7 @@ export function OrganizationPackages({
                   />
                 ) : (
                   <PackageCatalog
+                    key={activeRegistry.id}
                     organization={organization}
                     registry={activeRegistry}
                     owner={owner}

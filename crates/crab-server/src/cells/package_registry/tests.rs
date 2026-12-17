@@ -1,21 +1,25 @@
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
     CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
     artifacts::{
-        GetPackageDetail, GetPackageDetailInput, ListPackageFiles, ListPackageFilesInput,
-        ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
-        ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
-        ListVersionSummariesInput, PackageVersionActionInput, PublishPackageAsset,
-        PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
-        ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput, SoftDeletePackageVersion,
+        GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageFiles,
+        ListPackageFilesInput, ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
+        ListPackageTags, ListPackageTagsInput, ListPackageVersions, ListPackageVersionsInput,
+        ListRegistryVersions, ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput,
+        ListVersionSummaries, ListVersionSummariesInput, PackageVersionActionInput,
+        PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
+        ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
+        SetPackageYankInput, SetPackageYankOutcome, SoftDeletePackageVersion,
     },
     blobs::{
         BlobStorageKind, CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput,
     },
     manifests::{
-        ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, ManifestEdgeInput,
-        PutManifest, PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
+        ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, GetImageUsage,
+        ListImageSummaries, ListImageSummariesInput, ManifestEdgeInput, PutManifest,
+        PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
         RestoreManifest, RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
         SetTagAliasInput,
     },
@@ -29,7 +33,7 @@ use super::{
     },
 };
 use crate::cells::{
-    Address, Error, MutationIdentity, Result,
+    Address, MutationIdentity, Result,
     application::{Mutation, MutationResult, SqlValue, Transaction},
     package_registry_catalog::{
         ActivateRegistry, ActivateRegistryInput, BeginRetireRegistry, FinishRetireRegistry,
@@ -59,6 +63,49 @@ impl Mutation for ExpireUpload {
             &[SqlValue::Blob(upload_id.as_bytes().to_vec())],
         )?;
         Ok(MutationResult::Success(()))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) enum StateIndexProbe {
+    /// Leaves the registry as one created before the index.
+    Drop,
+    /// Plans a join from tags to live versions.
+    PlanTagJoin,
+}
+
+/// Drops `pkg_versions_state`, or reports how a tag join would use it.
+pub(super) struct InspectStateIndex;
+
+impl Mutation for InspectStateIndex {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 992;
+    type Input = StateIndexProbe;
+    type Output = Vec<String>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        probe: StateIndexProbe,
+    ) -> Result<MutationResult<Vec<String>>> {
+        let plans = match probe {
+            StateIndexProbe::Drop => {
+                context.install_schema("DROP INDEX pkg_versions_state;")?;
+                Vec::new()
+            }
+            StateIndexProbe::PlanTagJoin => context
+                .query(
+                    "EXPLAIN QUERY PLAN
+                     SELECT t.tag FROM pkg_tags t
+                     JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
+                     WHERE t.package = 'crab' AND v.deleted_at_ms IS NULL",
+                    &[],
+                )?
+                .rows
+                .iter()
+                .map(|row| super::req_text(&row[3]))
+                .collect::<Result<_>>()?,
+        };
+        Ok(MutationResult::Success(plans))
     }
 }
 
@@ -923,6 +970,30 @@ async fn publication_refuses_records_that_would_overflow_an_index_page() {
     shutdown(node).await;
 }
 
+/// A registry created before `pkg_versions_state` gains it on its next
+/// request, and a tag join then reads it instead of whole version rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_registries_gain_the_version_state_index() {
+    let (_local, node, addr) = registry_with("npm", vec![asset("crab", "1.0.0")]).await;
+    node.client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::Drop)
+        .await
+        .unwrap();
+    let plans = node
+        .client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::PlanTagJoin)
+        .await
+        .unwrap()
+        .output;
+    assert!(
+        plans
+            .iter()
+            .any(|plan| plan.contains("COVERING INDEX pkg_versions_state")),
+        "{plans:?}"
+    );
+    shutdown(node).await;
+}
+
 /// A yank reason cannot grow a version past what one index page holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn yanking_refuses_a_reason_that_would_overflow_an_index_page() {
@@ -941,8 +1012,10 @@ async fn yanking_refuses_a_reason_that_would_overflow_an_index_page() {
                 actor: "local".into(),
             },
         )
-        .await;
-    assert!(matches!(result, Err(Error::Invalid(_))));
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(result, SetPackageYankOutcome::TooLarge);
     shutdown(node).await;
 }
 
@@ -1277,6 +1350,402 @@ async fn package_page_reads_fit_versions_at_the_record_limit() {
             versions.more
         ),
         ("3.0.0".to_owned(), 3, false)
+    );
+    shutdown(node).await;
+}
+
+/// Package lists, the name index and registry usage each cover every
+/// package, however many the registry holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_reads_cover_every_package_past_one_page() {
+    let names: Vec<String> = (0..501).map(|n| format!("pkg-{n:03}")).collect();
+    let assets = names.iter().map(|name| asset(name, "1.0.0")).collect();
+    let (_local, node, addr) = registry_with("generic", assets).await;
+
+    let mut listed = Vec::new();
+    let mut total;
+    loop {
+        let page = node
+            .client
+            .query::<ListPackageSummaries>(
+                addr,
+                None,
+                ListPackageSummariesInput {
+                    name_contains: String::new(),
+                    skip: listed.len() as u64,
+                    limit: 100,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        total = page.total;
+        if page.packages.is_empty() {
+            break;
+        }
+        listed.extend(page.packages.into_iter().map(|summary| summary.package));
+    }
+    let mut indexed: Vec<String> = Vec::new();
+    loop {
+        let page = node
+            .client
+            .query::<ListPackageNames>(addr, None, indexed.last().cloned())
+            .await
+            .unwrap()
+            .output;
+        indexed.extend(page.names);
+        if !page.more {
+            break;
+        }
+    }
+    let usage = node
+        .client
+        .query::<GetPackageUsage>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        (
+            listed,
+            total,
+            indexed,
+            usage.package_count,
+            usage.asset_count
+        ),
+        (names.clone(), 501, names, 501, 501)
+    );
+    shutdown(node).await;
+}
+
+/// A package search matches names and display names whatever their case.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_search_ignores_case_in_names_and_display_names() {
+    let assets = vec![
+        asset("serde-lite", "1.0.0"),
+        PublishPackageAssetInput {
+            display_name: "Serde.Extra".into(),
+            ..asset("extra", "1.0.0")
+        },
+        asset("tokio-lite", "1.0.0"),
+    ];
+    let (_local, node, addr) = registry_with("nuget", assets).await;
+    let page = node
+        .client
+        .query::<ListPackageSummaries>(
+            addr,
+            None,
+            ListPackageSummariesInput {
+                name_contains: "SERDE".into(),
+                skip: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    let found: Vec<String> = page.packages.into_iter().map(|s| s.package).collect();
+    assert_eq!(
+        (found, page.total),
+        (vec!["extra".into(), "serde-lite".into()], 2)
+    );
+    shutdown(node).await;
+}
+
+/// Registry usage totals live versions and names the packages updated last,
+/// counting a tag moved later as an update.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_usage_counts_live_versions_and_names_recent_packages() {
+    let (_local, node, addr) = registry_with("npm", Vec::new()).await;
+    // Each step gets its own millisecond, so recency orders them.
+    let step = || tokio::time::sleep(std::time::Duration::from_millis(5));
+    for (package, version) in [
+        ("a", "1.0.0"),
+        ("b", "1.0.0"),
+        ("b", "2.0.0"),
+        ("c", "1.0.0"),
+        ("d", "1.0.0"),
+        ("e", "1.0.0"),
+    ] {
+        node.client
+            .command::<PublishPackageAsset>(addr, id(), asset(package, version))
+            .await
+            .unwrap();
+        step().await;
+    }
+    node.client
+        .command::<SoftDeletePackageVersion>(
+            addr,
+            id(),
+            PackageVersionActionInput {
+                package: "b".into(),
+                version: "2.0.0".into(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    step().await;
+    node.client
+        .command::<SetPackageTag>(
+            addr,
+            id(),
+            SetPackageTagInput {
+                package: "a".into(),
+                tag: "stable".into(),
+                target_version: "1.0.0".into(),
+                expected_revision: None,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let usage = node
+        .client
+        .query::<GetPackageUsage>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    let recent: Vec<String> = usage.recent.into_iter().map(|s| s.package).collect();
+    assert_eq!(
+        (usage.package_count, usage.version_count, recent),
+        (5, 5, ["a", "e", "d", "c"].map(String::from).to_vec())
+    );
+    shutdown(node).await;
+}
+
+/// A package's tags page by name once they pass what one reply holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_tags_page_past_one_reply() {
+    let (_local, node, addr) = registry_with("npm", vec![asset("crab", "1.0.0")]).await;
+    let tags: Vec<String> = (0..20)
+        .map(|n| format!("{n:02}{}", "t".repeat(60 * 1024)))
+        .collect();
+    for tag in &tags {
+        node.client
+            .command::<SetPackageTag>(
+                addr,
+                id(),
+                SetPackageTagInput {
+                    package: "crab".into(),
+                    tag: tag.clone(),
+                    target_version: "1.0.0".into(),
+                    expected_revision: None,
+                    actor: "local".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut pages = Vec::new();
+    let mut after = None;
+    loop {
+        let page = node
+            .client
+            .query::<ListPackageTags>(
+                addr,
+                None,
+                ListPackageTagsInput {
+                    package: "crab".into(),
+                    after,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        let names: Vec<String> = page.tags.into_iter().map(|tag| tag.tag).collect();
+        after = names.last().cloned();
+        pages.push(names);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!((pages.len() > 1, pages.concat()), (true, tags));
+    shutdown(node).await;
+}
+
+/// Pushes a manifest of `image` whose one config blob, `config`, holds `size`
+/// bytes, tagged `tag` when one is given, and returns its digest.
+async fn push_image(
+    node: &runtime::RunningCells,
+    addr: Address,
+    image: &str,
+    tag: Option<&str>,
+    config: &str,
+    size: u64,
+) -> String {
+    node.client
+        .command::<CommitDirectBlob>(
+            addr,
+            id(),
+            CommitDirectBlobInput {
+                image: image.into(),
+                digest: config.into(),
+                size,
+                locator_id: Uuid::now_v7(),
+                storage_kind: Default::default(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let digest = format!("sha256:{:064x}", Uuid::now_v7().as_u128());
+    let pushed = node
+        .client
+        .command::<PutManifest>(
+            addr,
+            id(),
+            PutManifestInput {
+                image: image.into(),
+                digest: digest.clone(),
+                tag: tag.map(String::from),
+                publication_id: Uuid::now_v7(),
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                artifact_type: None,
+                subject_digest: None,
+                size: 128,
+                locator_id: Uuid::now_v7(),
+                config_digest: Some(config.into()),
+                annotations_json: None,
+                edges: vec![ManifestEdgeInput {
+                    child_kind: ChildKind::Config,
+                    child_digest: config.into(),
+                    media_type: "application/vnd.oci.image.config.v1+json".into(),
+                    size,
+                    platform_json: None,
+                }],
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(matches!(pushed, PutManifestOutcome::Committed { .. }));
+    digest
+}
+
+/// Image lists page through every image in name order, a search matches
+/// names whatever its case, and usage counts every image.
+#[tokio::test(flavor = "multi_thread")]
+async fn image_reads_cover_every_image_past_one_page() {
+    let (_local, node, addr) = registry_with("oci", Vec::new()).await;
+    let names: Vec<String> = (0..501).map(|n| format!("img-{n:03}")).collect();
+    let config = format!("sha256:{:064x}", 1);
+    for name in &names {
+        push_image(&node, addr, name, None, &config, 10).await;
+    }
+    let page = |name_contains: &str, skip: usize| ListImageSummariesInput {
+        name_contains: name_contains.into(),
+        skip: skip as u64,
+        limit: 100,
+    };
+    let mut listed = Vec::new();
+    let mut total;
+    loop {
+        let read = node
+            .client
+            .query::<ListImageSummaries>(addr, None, page("", listed.len()))
+            .await
+            .unwrap()
+            .output;
+        total = read.total;
+        listed.extend(read.summaries.into_iter().map(|summary| summary.image));
+        if !read.more {
+            break;
+        }
+    }
+    let searched = node
+        .client
+        .query::<ListImageSummaries>(addr, None, page("IMG-05", 0))
+        .await
+        .unwrap()
+        .output;
+    let usage = node
+        .client
+        .query::<GetImageUsage>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        (
+            listed,
+            total,
+            (searched.summaries.len(), searched.total),
+            (usage.image_count, usage.total_size_bytes)
+        ),
+        (names, 501, (10, 10), (501, 5010))
+    );
+    shutdown(node).await;
+}
+
+/// Registry usage totals live images, counting each image's distinct blobs,
+/// and names the images updated last, counting a tag moved later as an
+/// update.
+#[tokio::test(flavor = "multi_thread")]
+async fn image_usage_counts_live_images_and_names_recent_images() {
+    let (_local, node, addr) = registry_with("oci", Vec::new()).await;
+    // Each step gets its own millisecond, so recency orders them.
+    let step = || tokio::time::sleep(std::time::Duration::from_millis(5));
+    let mut digests = Vec::new();
+    for (image, tag, config, size) in [
+        ("a", Some("v1"), 1_u32, 10),
+        ("b", None, 2, 20),
+        ("b", None, 3, 5),
+        ("c", None, 1, 10),
+        ("d", None, 4, 7),
+        ("e", None, 5, 3),
+    ] {
+        let config = format!("sha256:{config:064x}");
+        digests.push(push_image(&node, addr, image, tag, &config, size).await);
+        step().await;
+    }
+    let deleted = node
+        .client
+        .command::<DeleteManifestOrTag>(
+            addr,
+            id(),
+            DeleteManifestOrTagInput {
+                image: "b".into(),
+                reference: digests[2].clone(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(deleted, DeleteOutcome::Deleted);
+    step().await;
+    node.client
+        .command::<SetTagAlias>(
+            addr,
+            id(),
+            SetTagAliasInput {
+                image: "a".into(),
+                tag: "stable".into(),
+                target_digest: digests[0].clone(),
+                expected_revision: 0,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let usage = node
+        .client
+        .query::<GetImageUsage>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    let recent: Vec<String> = usage.recent.into_iter().map(|s| s.image).collect();
+    assert_eq!(
+        (
+            (usage.image_count, usage.manifest_count, usage.tag_count),
+            usage.total_size_bytes,
+            recent
+        ),
+        (
+            (5, 5, 2),
+            50,
+            ["a", "e", "d", "c"].map(String::from).to_vec()
+        )
     );
     shutdown(node).await;
 }

@@ -15,6 +15,7 @@ use crate::{
             ConfigureRegistry, ConfigureRegistryInput, GetRegistry, PolicyUpdateOutcome,
             RegistryRecord, RegistryVisibility, RetireRegistry, RetireRegistryInput,
             UpdateRegistryPolicy, UpdateRegistryPolicyInput,
+            artifacts::{ListPackageTags, ListPackageTagsInput, PackageTagView},
             tokens::{
                 CreateToken, CreateTokenInput, ListTokens, RevokeToken, RevokeTokenInput,
                 TokenScope, TokenSummary, VerifiedToken, VerifyToken, VerifyTokenInput,
@@ -371,6 +372,32 @@ pub(crate) async fn get_registry_by_id(
         Ok(observed) => Ok(observed.output.filter(|record| !record.retired)),
         Err(CellError::NotInitialized) => Ok(None),
         Err(err) => Err(PackageError::Cell(err)),
+    }
+}
+
+/// Every tag on one package's non-deleted versions, read a page at a time.
+pub(crate) async fn package_tags(
+    server: &Server,
+    registry_id: Uuid,
+    package: &str,
+) -> Result<Vec<PackageTagView>, PackageError> {
+    let mut tags: Vec<PackageTagView> = Vec::new();
+    loop {
+        let page = cells(server)?
+            .query::<ListPackageTags>(
+                Address::PackageRegistry(registry_id),
+                None,
+                ListPackageTagsInput {
+                    package: package.to_owned(),
+                    after: tags.last().map(|tag| tag.tag.clone()),
+                },
+            )
+            .await?
+            .output;
+        tags.extend(page.tags);
+        if !page.more {
+            return Ok(tags);
+        }
     }
 }
 

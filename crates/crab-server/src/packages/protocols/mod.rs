@@ -38,8 +38,10 @@ use crate::{
             RegistryRecord,
             artifacts::{
                 IndexedFile, IndexedVersion, ListPackageFiles, ListPackageFilesInput,
+                ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
                 ListRegistryVersions, ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES,
-                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
+                PackageSummaryPage, PublishPackageAsset, PublishPackageAssetInput,
+                PublishPackageOutcome, SetPackageYankOutcome,
             },
             blobs::BlobRecord,
             tokens::TokenScope,
@@ -59,6 +61,8 @@ const MAX_PROTOCOL_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_INDEXED_VERSIONS: usize = 20_000;
 /// The most files one index lists, for indexes that list every file.
 const MAX_INDEXED_FILES: usize = 100_000;
+/// The most packages an index of every package lists.
+const MAX_INDEXED_PACKAGES: usize = 100_000;
 
 pub(crate) fn router(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
@@ -620,6 +624,67 @@ pub(crate) async fn indexed_versions(
     }
 }
 
+/// The names of every package with a live version, in name order, read a
+/// page at a time.
+pub(crate) async fn indexed_names(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+) -> Result<Vec<String>, ProtocolError> {
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        let page = cells(server)?
+            .query::<ListPackageNames>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                names.last().cloned(),
+            )
+            .await?
+            .output;
+        names.extend(page.names);
+        if names.len() > MAX_INDEXED_PACKAGES {
+            return Err(index_too_large(MAX_INDEXED_PACKAGES, "packages"));
+        }
+        if !page.more {
+            return Ok(names);
+        }
+    }
+}
+
+/// Up to `limit` packages whose name contains `text`, after its first `skip`
+/// matches, with the number of all matches. A page that its byte budget cut
+/// short is filled from the next.
+pub(crate) async fn matching_packages(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    text: &str,
+    skip: u64,
+    limit: usize,
+) -> Result<PackageSummaryPage, ProtocolError> {
+    let mut found = PackageSummaryPage::default();
+    loop {
+        let listed = found.packages.len();
+        let page = cells(server)?
+            .query::<ListPackageSummaries>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                ListPackageSummariesInput {
+                    name_contains: text.to_owned(),
+                    skip: skip.saturating_add(listed as u64),
+                    limit: limit - listed,
+                },
+            )
+            .await?
+            .output;
+        found.total = page.total;
+        let exhausted = page.packages.is_empty();
+        found.packages.extend(page.packages);
+        found.packages.truncate(limit);
+        if exhausted || found.packages.len() >= limit {
+            return Ok(found);
+        }
+    }
+}
+
 /// Every file of one package's non-deleted versions, or of one version, in
 /// version-key and file-name order, read a page at a time.
 pub(crate) async fn indexed_files(
@@ -654,14 +719,37 @@ pub(crate) async fn indexed_files(
     }
 }
 
+/// Clients retry a 5xx, but an index past its cap stays too large until
+/// versions are deleted, so it answers 409, which they report instead.
 fn index_too_large(limit: usize, entries: &str) -> ProtocolError {
     ProtocolError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
+        status: StatusCode::CONFLICT,
         code: "index_too_large",
         message: format!(
             "this index would list more than {limit} {entries}; delete unused versions"
         ),
         challenge: false,
+    }
+}
+
+/// Answers a yank, or its undoing, with 404 for a version not published and
+/// 413 for a reason the version cannot hold.
+pub(crate) fn yank_applied(
+    outcome: SetPackageYankOutcome,
+    missing: &'static str,
+) -> Result<(), ProtocolError> {
+    match outcome {
+        SetPackageYankOutcome::Updated(_) => Ok(()),
+        SetPackageYankOutcome::NotFound => Err(ProtocolError::not_found(missing)),
+        SetPackageYankOutcome::TooLarge => Err(ProtocolError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "too_large",
+            message: format!(
+                "this reason would grow the version's metadata past {MAX_VERSION_BYTES} bytes; \
+                 use a shorter one"
+            ),
+            challenge: false,
+        }),
     }
 }
 

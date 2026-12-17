@@ -20,16 +20,16 @@ use serde_json::{Value, json};
 use self::manifest::{Manifest, Registration, Version};
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
+    matching_packages,
     multipart::{extract_multipart_boundary, parse_multipart},
-    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
+    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response, yank_applied,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListPackageSummaries, ListPackageVersions, ListPackageVersionsInput,
-            PackageVersionRecord, ResolvePackageAsset, ResolvePackageAssetInput, SetPackageYank,
-            SetPackageYankInput,
+            ListPackageVersions, ListPackageVersionsInput, PackageVersionRecord,
+            ResolvePackageAsset, ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_NUGET, cell_identity, cells},
@@ -218,9 +218,9 @@ async fn set_listed(
     version: &str,
     listed: bool,
 ) -> Result<Response, ProtocolError> {
-    let not_found = || ProtocolError::not_found("package version not found");
-    let version = Version::parse(version).ok_or_else(not_found)?;
-    let changed = cells(server)?
+    const MISSING: &str = "package version not found";
+    let version = Version::parse(version).ok_or_else(|| ProtocolError::not_found(MISSING))?;
+    let outcome = cells(server)?
         .command::<SetPackageYank>(
             Address::PackageRegistry(auth.registry.id),
             cell_identity()?,
@@ -234,9 +234,7 @@ async fn set_listed(
         )
         .await?
         .output;
-    if changed.is_none() {
-        return Err(not_found());
-    }
+    yank_applied(outcome, MISSING)?;
     Ok(if listed {
         StatusCode::OK
     } else {
@@ -461,12 +459,9 @@ async fn search(
             _ => {}
         }
     }
-    let matches = cells(server)?
-        .query::<ListPackageSummaries>(Address::PackageRegistry(auth.registry.id), None, text)
-        .await?
-        .output;
+    let matches = matching_packages(server, auth, &text, skip, take).await?;
     let mut data = Vec::new();
-    for summary in matches.iter().skip(skip).take(take) {
+    for summary in &matches.packages {
         let id = &summary.package;
         let listed: Vec<Release> = releases(server, auth, id)
             .await?
@@ -522,7 +517,7 @@ async fn search(
             "versions": versions,
         }));
     }
-    Ok(json!({ "totalHits": matches.len(), "data": data }))
+    Ok(json!({ "totalHits": matches.total, "data": data }))
 }
 
 fn respond(content_type: &'static str, body: Vec<u8>, head: bool) -> Response {

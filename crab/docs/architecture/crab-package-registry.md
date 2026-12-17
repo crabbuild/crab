@@ -176,14 +176,22 @@ assets. Generated indexes refer only to committed, installable bytes.
 
 Generated indexes read a package's versions, and its files where a format lists
 every file, in pages that each fit one Cell reply, so they list every live
-version. Past 20,000 versions or 100,000 files an index refuses rather than omit
-any. Publication refuses a version whose stored metadata would encode past
+version. Past 20,000 versions, 100,000 files or, for an index of every package
+such as PyPI's root, 100,000 packages, an index answers 409 rather than omit
+any: clients retry a 5xx, but the index stays too large until versions are
+deleted. Package and container image lists, Cargo and NuGet search, a
+package's tags and registry usage likewise read in pages or SQL totals, so
+none stops at a fixed count. Tag pages and usage check versions through a
+narrow index of each version's state, since a lookup in the versions table
+reads every row it compares in full, README included.
+Publication refuses a version whose stored metadata would encode past
 1 MiB, or a file record past 256 KiB, so one version always fits a page. The
 package page reads one version's record with counts over every version, then
 pages through the versions, newest first and deleted ones included, and
 through the chosen version's files. A yank
 or deprecation message holds at most 16 KiB and counts toward its version's
-metadata. RubyGems downloads
+metadata; one that would grow the version past 1 MiB is refused with 413.
+RubyGems downloads
 name only `{name}-{version}.gem`, which can split into a gem name and version
 in several ways. Within a registry, each gem file name therefore belongs to the
 first gem that publishes it.
@@ -384,8 +392,10 @@ UUID resource routes under the existing API base.
 
 | Example route | Contract |
 | --- | --- |
-| `GET, POST /owners/{owner}/package-registries` | List or create. Creation takes ecosystem, display settings, visibility and initial grants. |
+| `GET, POST /owners/{owner}/package-registries` | List or create. A list reads each registry's record and usage; `routes_only=true` names registries from the catalog alone. Creation takes ecosystem, display settings, visibility and initial grants. |
 | `GET /owners/{owner}/package-registries/{slug}` | Inspect one registry by the slug in its links, without paging the owner's list. |
+| `GET /package-registries/{registryId}/packages` | Page packages in name order, 50 at a time. `q` matches names and display names ignoring case, `skip` offsets the page, and the reply counts every match. |
+| `GET /package-registries/{registryId}/images` | Page a container registry's images the same way. `q` matches image names. |
 | `GET, PATCH, DELETE /package-registries/{registryId}` | Inspect or update a registry or request retirement. Policy edits require the current revision. |
 | `GET /package-registries/{registryId}/packages/{packageId}/versions` | Return visible versions, checksums and asset metadata with a continuation cursor. |
 | `DELETE /package-registries/{registryId}/versions/{versionId}` and `POST` on its `/restore` subresource | Update the version's visibility and restore record. Return the resulting state or a typed conflict. |

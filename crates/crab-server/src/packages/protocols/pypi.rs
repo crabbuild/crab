@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::{
     CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, indexed_files,
-    indexed_versions,
+    indexed_names, indexed_versions,
     multipart::{extract_multipart_boundary, parse_multipart},
     stage_and_commit_asset, stream_blob_response,
 };
@@ -18,7 +18,7 @@ use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            IndexedVersion, ListPackageSummaries, ResolvePackageAsset, ResolvePackageAssetInput,
+            IndexedVersion, ResolvePackageAsset, ResolvePackageAssetInput,
         },
     },
     packages::{ECOSYSTEM_PYPI, cells},
@@ -145,21 +145,10 @@ async fn handle_simple_root(
         ProtocolAction::Read,
     )
     .await?;
-    let summaries = cells(server)
-        .map_err(ProtocolError::from)?
-        .query::<ListPackageSummaries>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            String::new(),
-        )
-        .await?
-        .output;
+    let names = indexed_names(server, &auth).await?;
 
     if wants_simple_json(headers) {
-        let projects: Vec<_> = summaries
-            .iter()
-            .map(|p| json!({ "name": p.package }))
-            .collect();
+        let projects: Vec<_> = names.iter().map(|name| json!({ "name": name })).collect();
         let body = serde_json::to_vec(&json!({
             "meta": { "api-version": "1.1" },
             "projects": projects,
@@ -171,8 +160,8 @@ async fn handle_simple_root(
     let mut html = String::from(
         "<!DOCTYPE html><html><head><meta name=\"pypi:repository-version\" content=\"1.1\"></head><body>\n",
     );
-    for pkg in &summaries {
-        let escaped = escape_html(&pkg.package);
+    for name in &names {
+        let escaped = escape_html(name);
         html.push_str(&format!(
             "  <a href=\"/pkg/{owner}/{registry}/pypi/simple/{escaped}/\">{escaped}</a><br/>\n"
         ));

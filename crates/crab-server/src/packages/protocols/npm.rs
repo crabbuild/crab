@@ -14,18 +14,19 @@ use serde_json::{Map, Value, json};
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
     indexed_versions, public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
+    yank_applied,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            DeletePackageTag, DeletePackageTagInput, IndexedVersion, ListPackageTags,
-            PackageTagView, PackageVersionActionInput, ResolvePackageAsset,
-            ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
-            SetPackageYankInput, SoftDeletePackageVersion,
+            DeletePackageTag, DeletePackageTagInput, IndexedVersion, PackageTagView,
+            PackageVersionActionInput, ResolvePackageAsset, ResolvePackageAssetInput,
+            SetPackageTag, SetPackageTagInput, SetPackageYank, SetPackageYankInput,
+            SoftDeletePackageVersion,
         },
     },
-    packages::{ECOSYSTEM_NPM, MAX_YANK_REASON_BYTES, cell_identity, cells},
+    packages::{ECOSYSTEM_NPM, MAX_YANK_REASON_BYTES, cell_identity, cells, package_tags},
     server::Server,
 };
 
@@ -77,7 +78,7 @@ pub(super) async fn dispatch(
                 ProtocolAction::Read,
             )
             .await?;
-            let tags: Map<String, Value> = package_tags(&server, &auth, &package)
+            let tags: Map<String, Value> = package_tags(&server, auth.registry.id, &package)
                 .await?
                 .into_iter()
                 .map(|t| (t.tag, Value::String(t.version)))
@@ -159,7 +160,7 @@ pub(super) async fn dispatch(
             let Some(newest) = versions.last() else {
                 return Err(ProtocolError::not_found("npm package not found"));
             };
-            let tags = package_tags(&server, &auth, &package).await?;
+            let tags = package_tags(&server, auth.registry.id, &package).await?;
             let abbreviated = headers
                 .get(header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
@@ -459,7 +460,7 @@ async fn set_npm_deprecations(
         if reason == deprecation(ver) {
             continue;
         }
-        cells(server)?
+        let outcome = cells(server)?
             .command::<SetPackageYank>(
                 Address::PackageRegistry(auth.registry.id),
                 cell_identity()?,
@@ -471,7 +472,9 @@ async fn set_npm_deprecations(
                     actor: auth.actor.clone(),
                 },
             )
-            .await?;
+            .await?
+            .output;
+        yank_applied(outcome, "package version not found")?;
     }
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -541,7 +544,7 @@ async fn handle_npm_unpublish(
                 .partition(|version| kept.contains_key(version));
             // Deleting a version drops its tags. Keep those the client moved to a
             // remaining version, as npm does for `latest`.
-            let retag = package_tags(server, &auth, &package)
+            let retag = package_tags(server, auth.registry.id, &package)
                 .await?
                 .into_iter()
                 .filter(|tag| removed.contains(&tag.version))
@@ -598,21 +601,6 @@ fn tarball_package(path: &str) -> Result<String, ProtocolError> {
         Some(scope) => normalize_npm_name(&format!("{scope}/{name}")),
         None => normalize_npm_name(name),
     }
-}
-
-async fn package_tags(
-    server: &Server,
-    auth: &AuthorizedProtocol,
-    package: &str,
-) -> Result<Vec<PackageTagView>, ProtocolError> {
-    Ok(cells(server)?
-        .query::<ListPackageTags>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            package.to_owned(),
-        )
-        .await?
-        .output)
 }
 
 /// A version's description: the README npm published with it.
