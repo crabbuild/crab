@@ -66,11 +66,36 @@ For same-repository PRs, `--delete-branch` requires the Crab extension
 `GET /api/v3/repos/{owner}/{repo}/pulls/{number}/head-branch` before merge.
 After merge the CLI refreshes the preview and posts the source UUID, version,
 saved head and request ID to the same path. A cleanup retry cannot merge a
-second time. The CLI refuses fork deletion and stacked-branch retargeting.
+second time. PR cleanup refuses to delete a fork or retarget stacked branches.
+
+Phase I adds [hosted repository administration](../../../crates/crab-cli/README.md#administer-hosted-repositories)
+and [guarded API operations](../../../crates/crab-server/docs/github-api.md#repository-administration).
+The [administration scenario](../../scripts/e2e/hosted_admin.py) uses two
+accounts, Git and Chromium. It checks initial files, versioned edits,
+rename and name reuse, archived push rejection, fork synchronization,
+private fork deletion, public fork detachment and restoration through
+organization settings. A token deletion preview binds the repository UUID,
+name version and catalog revision. Any catalog change can require another preview.
+
+Each administrative preview and submission performs one exact catalog
+lookup before the native operation. Metadata edits add no per-file object
+reads or writes at any repository size. Forks use the native import path
+plus a default-ref preview and a status read every two seconds for up to
+five minutes. The CLI stops polling on exit.
+
+The RustFS scenario exercises the normal 30-second request deadlines.
+During one run on a busy shared volume, invitation acceptance took 29.9 s.
+A loopback proxy observed 587 GETs, 10 HEADs, 25 LISTs, 543 PUTs and 87
+DELETEs in that window, including background work. This setup step uses
+the [full catalog transaction](../../../crates/crab-server/docs/cellar-architecture.md)
+for membership changes. Other runs hit HTTP 504 during setup or timed out
+during initial publication. Run the two scenarios sequentially in fresh
+buckets. A lost creation response can follow publication, so inspect the
+expected name before submitting another create.
 
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
-operations, packaged upgrades and the extended domains in I–N.
+operations, packaged upgrades and the extended domains in J–N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
@@ -81,12 +106,13 @@ The third runs that same scenario with an in-memory S3 emulator. It still
 executes the real CLI, Git and Crab Server binaries. The fourth runs the
 two-account collaboration test on RustFS.
 
-The final [browser scenario](../../scripts/e2e/hosted_device.mjs) needs Node.js,
+The [browser scenario](../../scripts/e2e/hosted_device.mjs) needs Node.js,
 the UI dependencies and Playwright Chromium. It uses an isolated HOME,
 captures the OS browser launch and drives the embedded page. The test pauses
 the terminal after preview so Crab Server can restart between approval and
 redemption. It checks denial, a private push and fresh clone, switching between
-two accounts, and revocation for both Git and the API.
+two accounts, and revocation for both Git and the API. The administration scenario
+uses the same Chromium installation for restoration.
 
 ```sh
 cargo build --locked -p crab-cli --bin crab -p crab-server --bin crab-server
@@ -97,6 +123,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 export PLAYWRIGHT_BROWSERS_PATH="$TMPDIR/crab-browsers"
 packages/ui/node_modules/.bin/playwright install chromium --only-shell
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
 ```
 
 The sections below describe the complete target, including remaining work.

@@ -174,7 +174,7 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, auth_only=False, collaboration=False, web_login=False):
+def hosted_round_trip(root, env, binary, *, scenario=None):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
@@ -259,7 +259,7 @@ state_key_file = "{root}/state"
         run(*server, "cells", "prepare-security-audit")
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
-        if web_login:
+        if scenario == "web-login":
             home, client = isolated_client(root, env)
             client["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
             script = Path(__file__).resolve().with_name("hosted_device.mjs")
@@ -281,13 +281,13 @@ state_key_file = "{root}/state"
                         scenario.kill()
             return
         credential = browser.sign_in(issuer, origin)
-        if collaboration:
+        if scenario in ("collaboration", "repo-admin"):
             from hosted_collaboration import collaborate
             bob = Browser(root, host)
             second = bob.sign_in(issuer, origin, "bob")
-            collaborate(root, env, browser, credential, bob, second)
+            collaborate(root, env, browser, credential, bob, second, admin=scenario == "repo-admin")
         else:
-            exercise(root, env, browser, credential, auth_only=auth_only)
+            exercise(root, env, browser, credential, auth_only=scenario == "auth-only")
 
 
 def isolated_client(root, env):
