@@ -365,7 +365,10 @@ fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
     let plan = fixture(MATRIX).unwrap();
     let mut observation = Observation::default();
     observation.runner.insert("os".into(), "Linux".into());
-    let prepare = |runtime: &Observation| plan.prepare_step(&BTreeMap::new(), 1, 1, runtime);
+    let prepare = |runtime: &Observation| {
+        plan.prepare_step(&BTreeMap::new(), 1, 1, runtime)
+            .map(|i| i.step)
+    };
     assert!(prepare(&observation).is_err());
     observation.files = Some(BTreeMap::new());
     assert!(prepare(&observation).unwrap().is_none());
@@ -393,6 +396,7 @@ fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
     let report = plan
         .prepare_step(&changes, 2, 0, &Observation::default())
         .unwrap()
+        .step
         .unwrap();
     assert_eq!(report["run"], "echo \"24.04\"");
 }
@@ -423,6 +427,7 @@ jobs:
     let prepare = |index, runtime: &Observation| {
         plan.prepare_step(&BTreeMap::new(), 0, index, runtime)
             .unwrap()
+            .step
     };
     assert!(prepare(1, &obs).is_none());
     assert_eq!(prepare(2, &obs).unwrap()["run"], "echo job-step-failure");
@@ -434,18 +439,27 @@ jobs:
 }
 
 #[test]
-fn shell_profile_never_discards_steps_actions_or_directories() {
+fn executor_requires_initial_checkout_and_supported_directories() {
+    let denied = fixture("on: workflow_dispatch\npermissions: {}\njobs: {test: {runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}]}}").unwrap();
+    assert!(!denied.supports_executor());
+    assert!(
+        denied
+            .prepare_step(&BTreeMap::new(), 0, 0, &Observation::default())
+            .is_err()
+    );
     for (steps, supported) in [
         ("[{run: echo ok}]", true),
-        ("[{run: echo ok}, {run: echo next}]", false),
-        ("[{uses: actions/checkout@v4}]", false),
+        ("[{run: echo ok}, {run: echo next}]", true),
+        ("[{uses: actions/checkout@v4}]", true),
+        ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
+        ("[{uses: actions/checkout@v4, with: {path: nested}}]", false),
         ("[{run: echo ok, working-directory: src}]", false),
     ] {
         let source = format!(
             "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: {steps}"
         );
         assert_eq!(
-            fixture(&source).unwrap().supports_shell_executor(),
+            fixture(&source).unwrap().supports_executor(),
             supported,
             "{steps}"
         );

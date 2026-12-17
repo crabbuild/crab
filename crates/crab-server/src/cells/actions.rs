@@ -459,6 +459,16 @@ impl Read for PrepareStep {
     type Output = Option<serde_json::Map<String, Value>>;
 
     fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<Self::Output> {
+        input.instruction(ctx).map(|instruction| instruction.step)
+    }
+}
+
+impl PrepareStep {
+    pub(super) fn instruction(
+        self,
+        ctx: &mut Transaction<'_>,
+    ) -> Result<crate::actions::plan::Instruction> {
+        let input = self;
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&input.run)
             || ctx.now_ms() >= input.run.queue_deadline_ms
             || !permits(ctx)?.contains(&input.job)

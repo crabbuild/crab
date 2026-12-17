@@ -24,6 +24,7 @@ use crate::{CellDurabilityMode, Config};
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) struct RunningCells {
+    pub executor: Option<Arc<super::enrollment::Enrollment>>,
     pub expirations: tokio::sync::mpsc::Receiver<super::actions::Key>,
     pub node: Node,
     pub client: Arc<CellClient>,
@@ -318,7 +319,7 @@ pub(crate) async fn start_with_buckets(
             executor: executor.clone(),
         })))?,
     };
-    if let Some(enrollment) = executor {
+    if let Some(enrollment) = &executor {
         application = enrollment.install(&mut services, &mut graph, application)?;
     }
     let applications = CompiledApplications::default()
@@ -330,6 +331,7 @@ pub(crate) async fn start_with_buckets(
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
+        executor,
         expirations,
         fleet,
         node,
@@ -401,7 +403,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None).await
+    start_test_node(directory, public_address, None, None).await
 }
 
 #[cfg(test)]
@@ -410,7 +412,7 @@ pub(crate) async fn test_node_with_application(
     public_address: SocketAddr,
     application: Arc<dyn cellar::sdk::Application>,
 ) -> RunningCells {
-    start_test_node(directory, public_address, Some(application)).await
+    start_test_node(directory, public_address, Some(application), None).await
 }
 
 #[cfg(test)]
@@ -418,6 +420,7 @@ async fn start_test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
     application: Option<Arc<dyn cellar::sdk::Application>>,
+    actions_executor: Option<crate::ActionsExecutorConfig>,
 ) -> RunningCells {
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = internal.local_addr().unwrap();
@@ -432,7 +435,7 @@ async fn start_test_node(
             region: None,
         },
         cells: crate::CellsConfig {
-            actions_executor: None,
+            actions_executor,
             data_dir: directory.join("node"),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: url::Url::parse(&format!("https://{address}")).unwrap(),
@@ -479,6 +482,7 @@ async fn start_test_node(
 
 #[cfg(test)]
 pub(crate) struct TestRuntime {
+    pub executor: Option<Arc<super::enrollment::Enrollment>>,
     pub client: Arc<CellClient>,
     node: tokio::sync::Mutex<Option<Node>>,
     directory: Option<tempfile::TempDir>,
@@ -488,16 +492,18 @@ pub(crate) struct TestRuntime {
 #[cfg(test)]
 impl TestRuntime {
     pub(crate) async fn start(public_address: SocketAddr) -> Arc<Self> {
-        Self::start_with_expirations(public_address).await.0
+        Self::start_with_expirations(public_address, None).await.0
     }
 
     pub(crate) async fn start_with_expirations(
         public_address: SocketAddr,
+        executor: Option<crate::ActionsExecutorConfig>,
     ) -> (Arc<Self>, tokio::sync::mpsc::Receiver<super::actions::Key>) {
         let directory = tempfile::TempDir::new().unwrap();
-        let started = test_node(directory.path(), public_address).await;
+        let started = start_test_node(directory.path(), public_address, None, executor).await;
         (
             Arc::new(Self {
+                executor: started.executor,
                 client: started.client,
                 node: tokio::sync::Mutex::new(Some(started.node)),
                 directory: Some(directory),

@@ -63,8 +63,8 @@ pub(super) fn retire(
     })
 }
 
-pub(super) fn command(step: Value, runner: Value, until: i64) -> Value {
-    let input = json!({"step": step, "runner":runner, "until":until});
+pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
+    let input = json!({"first": first, "runner":runner, "until":until});
     json!([
         "/usr/bin/env",
         "-i",
@@ -99,6 +99,70 @@ pub(super) fn open(context: &Context, name: &str) -> HandlerFuture<SandboxAlloca
     })
 }
 
+pub(super) fn submitted(
+    context: &Context,
+    child: &SandboxAllocation,
+) -> <HandlerFuture<bool> as std::future::Future>::Output {
+    let key = format!("actions/v1/command/{}", child.execution_scope);
+    Ok(context.storage()?.get_json(&key)?.is_some())
+}
+
+pub(super) struct Progress {
+    pub index: usize,
+    pub observation: Value,
+    pub terminated: bool,
+}
+
+// A reply can be lost after the process consumes its input. Retry only
+// the same numbered file. The running command reads each slot just once.
+pub(super) fn resume(
+    context: &Context,
+    child: SandboxAllocation,
+    index: usize,
+    step: Value,
+) -> HandlerFuture<()> {
+    let ctx = context.clone();
+    Box::pin(async move {
+        let storage = ctx.storage()?;
+        let key = format!("actions/v1/command/{}", child.execution_scope);
+        let mut saved = storage
+            .get_json(&key)?
+            .ok_or_else(|| std::io::Error::other("Missing Actions command"))?;
+        let mut bytes = serde_json::to_vec(&step)?;
+        bytes.push(b'\n');
+        if saved["index"] != index || bytes.len() > 65536 {
+            return Err(std::io::Error::other("Invalid Actions step").into());
+        }
+        let next = index + 1;
+        let path = format!("/tmp/job/step-{next}");
+        // Docker archive writes land below runsc's private root overlay.
+        // Publish inside that overlay with fixed code. Workflow data is a
+        // separate argument, never executable text in the delivery helper.
+        let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.from(process.argv[2],"base64"),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
+        let cmd = json!([
+            "/usr/bin/env",
+            "-i",
+            "/probe/runtime/bin/node",
+            "-e",
+            writer,
+            path,
+            STANDARD.encode(bytes)
+        ]);
+        let request = json!({"options":{"cmd":cmd},"max_bytes":1024});
+        let delivery = SandboxCatalog::open(&ctx)?
+            .execute_child(&ctx, &child, "container.exec_output", request)
+            .await?;
+        if delivery["exit_code"] != 0 {
+            return Err(std::io::Error::other("Actions step delivery failed").into());
+        }
+        saved["index"] = json!(next);
+        saved["data"] = json!("");
+        storage.put_json(&key, &saved)?;
+        storage.sync().await?;
+        Ok(())
+    })
+}
+
 // One managed execution per generation. A persisted intent without an
 // observed launch remains uncertain until lease recovery retires the child.
 pub(super) fn advance(
@@ -106,7 +170,7 @@ pub(super) fn advance(
     child: SandboxAllocation,
     manifest: &str,
     cmd: Value,
-) -> HandlerFuture<Option<Value>> {
+) -> HandlerFuture<Option<Progress>> {
     let ctx = context.clone();
     let input = execution(manifest);
     Box::pin(async move {
@@ -114,7 +178,7 @@ pub(super) fn advance(
         let catalog = SandboxCatalog::open(&ctx)?;
         let key = format!("actions/v1/command/{}", child.execution_scope);
         let Some(mut saved) = storage.get_json(&key)? else {
-            storage.put_json(&key, &json!({"input":input,"cursor":0,"data":""}))?;
+            storage.put_json(&key, &json!({"input":input,"cursor":0,"data":"","index":0}))?;
             storage.sync().await?;
             let mut request = input;
             request["cmd"] = cmd;
@@ -129,9 +193,10 @@ pub(super) fn advance(
         let status = catalog
             .execute_child(&ctx, &child, "container.execution.observe", input.clone())
             .await?;
-        if status["state"] != "terminated"
-            || status["exit_code"] != 0
-            || status["cancel_requested"] != false
+        let terminated = status["state"] == "terminated";
+        if status["cancel_requested"] != false
+            || (terminated && status["exit_code"] != 0)
+            || (!terminated && status["state"] != "running")
         {
             return Ok(None);
         }
@@ -139,14 +204,25 @@ pub(super) fn advance(
         let mut data = STANDARD.decode(saved["data"].as_str().ok_or_else(invalid)?)?;
         let position = status["position"]
             .as_u64()
-            .filter(|v| (1..=8).contains(v))
+            .filter(|v| *v <= 64)
             .ok_or_else(invalid)?;
         let cursor = status["cursor"]
             .as_u64()
             .filter(|v| *v <= position)
             .ok_or_else(invalid)?;
-        if cursor == position && saved["cursor"] == cursor {
-            return Ok(Some(serde_json::from_slice(&data)?));
+        if saved["cursor"] == cursor && data.ends_with(b"\n") {
+            let index = saved["index"]
+                .as_u64()
+                .filter(|v| *v < 8)
+                .ok_or_else(invalid)? as usize;
+            return Ok(Some(Progress {
+                index,
+                observation: serde_json::from_slice(&data)?,
+                terminated: terminated && cursor == position,
+            }));
+        }
+        if cursor == position {
+            return Ok(None);
         }
         let sequence = cursor + 1;
         if saved["cursor"] == cursor {
@@ -160,7 +236,7 @@ pub(super) fn advance(
             if frame["channel"] != "stdout"
                 || frame["sequence"] != sequence
                 || frame["chunk_digest"] != digest
-                || data.len() + bytes.len() > 2048
+                || data.len() + bytes.len() > 2049
             {
                 return Err(invalid().into());
             }

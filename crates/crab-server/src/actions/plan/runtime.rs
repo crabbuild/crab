@@ -106,27 +106,43 @@ impl Observation {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct Instruction {
+    pub step: Option<Fields>,
+    id: Option<String>,
+    pub count: usize,
+}
+
 impl Plan {
-    // One managed execution runs one shell step in a fresh workspace.
-    // Never silently drop an action, a second step or a requested directory.
-    pub(crate) fn supports_shell_executor(&self) -> bool {
-        self.pins.is_empty()
-            && self.sources.values().all(|source| {
-                let Ok((doc, _)) = source::parse(source, &mut None) else {
-                    return false;
-                };
-                doc["defaults"]["run"]["working-directory"].is_null()
-                    && doc["jobs"].as_object().is_some_and(|jobs| {
-                        jobs.values().all(|job| {
-                            job.get("uses").is_some()
-                                || (job["defaults"]["run"]["working-directory"].is_null()
-                                    && job["steps"].as_array().is_some_and(|steps| {
-                                        matches!(steps.as_slice(),
-                        [step] if step["run"].is_string() && step["working-directory"].is_null())
-                                    }))
-                        })
-                    })
-            })
+    // Checkout must precede any untrusted workspace writes. A checkout in
+    // a called workflow is subject to the caller's effective permissions.
+    pub(crate) fn supports_executor(&self) -> bool {
+        if !self.matches_catalog() {
+            return false;
+        }
+        for (path, source) in &self.sources {
+            let Ok((doc, _)) = source::parse(source, &mut None) else {
+                return false;
+            };
+            if !doc["defaults"]["run"]["working-directory"].is_null() {
+                return false;
+            }
+            // Matrix legs have the same step definitions but can inherit
+            // different permissions through reusable workflow calls.
+            for group in self.groups.iter().filter(|g| !g.call) {
+                for leg in &group.legs {
+                    let Some(job) = self.jobs.get(leg.start) else {
+                        return false;
+                    };
+                    if job.workflow == *path
+                        && !supported_job(&doc["jobs"][&group.name], job.contents_read)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn prepare_step(
@@ -135,7 +151,7 @@ impl Plan {
         job: usize,
         index: usize,
         runtime: &Observation,
-    ) -> Check<Option<Fields>> {
+    ) -> Check<Instruction> {
         let mut prepared = None;
         let states = self.walk(changes, |i, name, scope| {
             if i == job {
@@ -144,7 +160,22 @@ impl Plan {
                     .get(&self.jobs[i].workflow)
                     .ok_or("missing workflow")?;
                 let (doc, _) = source::parse(source, &mut None)?;
-                prepared = Some(prepare(&doc, &doc["jobs"][name], index, scope, runtime)?);
+                let job = &doc["jobs"][name];
+                let step = prepare(&doc, job, index, scope, runtime)?;
+                if step
+                    .as_ref()
+                    .and_then(|s| s.get("uses"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.starts_with("actions/checkout@"))
+                    && !self.jobs[i].contents_read
+                {
+                    return Err("checkout requires contents read permission");
+                }
+                prepared = Some(Instruction {
+                    step,
+                    id: job["steps"][index]["id"].as_str().map(str::to_owned),
+                    count: job["steps"].as_array().ok_or("missing steps")?.len(),
+                });
             }
             Ok(())
         })?;
@@ -153,6 +184,25 @@ impl Plan {
         }
         prepared.ok_or("missing step scope")
     }
+}
+
+fn supported_job(job: &Value, read: bool) -> bool {
+    let Some(steps) = job["steps"].as_array() else {
+        return false;
+    };
+    if !job["defaults"]["run"]["working-directory"].is_null() || !(1..=8).contains(&steps.len()) {
+        return false;
+    }
+    steps.iter().enumerate().all(|(index, step)| {
+        step["working-directory"].is_null()
+            && match step["uses"].as_str() {
+                None => step["run"].is_string(),
+                Some(name) if name.starts_with("actions/checkout@") => {
+                    read && index == 0 && step["with"]["path"].is_null()
+                }
+                Some(name) => name.starts_with("actions/setup-node@"),
+            }
+    })
 }
 
 fn prepare(

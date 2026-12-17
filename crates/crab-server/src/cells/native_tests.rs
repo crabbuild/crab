@@ -1128,7 +1128,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     };
     let expires = unix_now_ms().unwrap() + 120000;
     let document = serde_json::to_vec(&serde_json::json!({
-        "profile":"crab-shell-v1", "repository":repository, "owner_epoch":1,
+        "profile":"crab-steps-v1", "repository":repository, "owner_epoch":1,
         "commit":"a".repeat(40), "plan_digest":plan.digest().unwrap(),
         "executor":public(&key), "image":format!("sha256:{}", "5".repeat(64)),
         "fence_image":format!("sha256:{}", "6".repeat(64)), "expires_ms":expires,

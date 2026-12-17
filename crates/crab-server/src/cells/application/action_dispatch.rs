@@ -43,27 +43,29 @@ pub(super) async fn drive(
         _ => return Err(Error::Invalid("Unsupported Actions architecture")),
     };
     let runner = serde_json::json!({"os":"Linux", "arch":arch, "environment":"self-hosted"});
-    let request = actions::PrepareStep {
-        run: run.clone(),
-        job,
-        step: 0,
-        observation: Observation {
+    let storage = context.storage().map_err(Error::sdk)?;
+    let prepare = |step, observation| {
+        let request = actions::PrepareStep {
+            run: run.clone(),
+            job,
+            step,
+            observation,
+        };
+        let now = unix_now_ms()?;
+        storage
+            .transaction_sync(|s| Ok(request.instruction(&mut Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)
+    };
+    let first = prepare(
+        0,
+        Observation {
             runner: serde_json::from_value(runner.clone())?,
-            // The enrolled profile creates a new, empty directory for each job.
             files: Some(Default::default()),
             ..Default::default()
         },
-    };
-    let storage = context.storage().map_err(Error::sdk)?;
-    let step = storage
-        .transaction_sync(|s| {
-            Ok(actions::PrepareStep::execute(
-                &mut Transaction::alarm(s, now),
-                request,
-            )?)
-        })
-        .map_err(Error::sdk)?;
-    let step = serde_json::to_value(step)?;
+    )?;
+    let count = first.count;
+    let mut step = serde_json::to_value(first)?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
     let template = executor::command(step.clone(), runner.clone(), 0);
@@ -138,17 +140,56 @@ pub(super) async fn drive(
     if until <= unix_now_ms()? {
         return Ok(());
     }
+    if step["step"]["uses"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("actions/checkout@"))
+        && !executor::submitted(context, &child).map_err(Error::sdk)?
+    {
+        let server = host
+            .server
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::Unavailable)?;
+        let pack = Box::pin(checkout::pack(&server, run)).await?;
+        step["source"] = serde_json::json!({"commit":run.commit,"pack":pack});
+        // A transfer may outlive the grant or ownership epoch. The signed
+        // attempt binds the Git commit, not a particular pack encoding.
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), until))
+            || until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+    }
     let cmd = executor::command(step, runner.clone(), until);
-    let Some(value) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
+    let Some(progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
         .await
         .map_err(Error::sdk)?
     else {
         return Ok(());
     };
-    if value["runner"] != runner {
-        return Err(Error::Invalid("Actions runner metadata changed"));
+    if progress.observation["runner"] != runner || progress.index >= count {
+        return Err(Error::Invalid("Invalid Actions step observation"));
     }
-    let result: Observation = serde_json::from_value(value)?;
+    let result: Observation = serde_json::from_value(progress.observation)?;
+    let next = progress.index + 1;
+    if next < count {
+        let instruction = prepare(next, result)?;
+        if progress.terminated
+            || authority(context, &assignment).await?
+                != Some((Evidence::Catalog(child.clone()), until))
+            || until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+        let value = serde_json::to_value(instruction)?;
+        executor::resume(context, child, progress.index, value)
+            .await
+            .map_err(Error::sdk)?;
+        return Ok(());
+    }
+    if !progress.terminated {
+        return Ok(());
+    }
     let mut report = Report {
         assignment: assignment.clone(),
         sequence: 1,
