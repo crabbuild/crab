@@ -1667,6 +1667,44 @@ released the charge. Repeating retirement returned the identical failure
 receipt. The paced task test hit the PID limit once at 494 children.
 Neither run left test containers or custom networks.
 
+#### Fleet placement and disk contention
+
+The split-role qualification uses Crab's 10-second serving lease, default
+log publication timeout, 30-second replica durability budget and on-demand
+paging. It leaves batching and wake scheduling at SDK defaults. The test
+still requires admission in 10 seconds. A cold refresh can hold the shared
+[capacity claim](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/fleet/ownership.rs#L67-L90)
+for three sample intervals without a previous answer. The fixture samples
+once a second, allowing takeover within that window while reducing offered
+scans from 20 per second. This is a fixture setting. The server retains the
+five-second SDK interval.
+
+On a disposable Linux VM with the two pinned images above, stage
+[qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+beside the binary. Use the same disk as the fleet databases and an empty
+scratch directory. Run one probe at a time.
+
+```sh
+mkdir scratch
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc
+```
+
+The writer reuses 8 MiB and syncs 64 KiB per iteration with a 25 ms pause.
+The report measures the share of elapsed time when at least one task in
+the guest was stalled on I/O. Check the exit code, both node log seals,
+the surviving peer's exact deletion record and the empty Docker inventory.
+
+With released Cellar 0.2.2 on a two-CPU ARM64 VM, two initial trials
+with the default sample period and the old shorter lease and log budgets
+missed placement. Both reported a refresh in progress. This comparison
+changes multiple settings and does not isolate a cause. With the settings
+above, the unassisted run passed in 59.81 seconds. Three runs with the
+writer passed in 58.50, 51.67 and 63.76 seconds with 45.3%, 44.9% and 46.6%
+I/O pressure respectively. Each routed and retired a job at capacity,
+streamed the next job, sealed both logs and verified the deleted generation
+after handoff. No containers or custom bridges remained. These were two
+nodes on one host using a local SQLite bucket.
+
 #### Remaining Cellar gates
 
 These recovery cases cover process loss with local state and a surviving
@@ -1688,7 +1726,7 @@ remain open. Two release constraints also block production readiness.
   the final spool release. Prove refusal with unread output from exited
   children and reuse only after that memory is released.
 
-[Cellar #400](https://github.com/crabbuild/cellar/pull/400) proposes
+[Cellar #400](https://github.com/crabbuild/cellar/pull/400) merged
 `compute-2` and one reserved output spool per configured host instance. A native node test with a
 simulated Engine held unread data after exit, refused another submit at
 revision zero without creating an exec, replayed and read the first target,
