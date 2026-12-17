@@ -8,6 +8,7 @@ mod issue;
 mod label;
 mod pr;
 mod repo;
+mod repo_admin;
 
 use clap::{Args, Subcommand};
 use crab_auth::token_cache::{ServerLogin, ServerLogins};
@@ -38,7 +39,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Auth,
     },
-    /// Create, list, inspect and clone Crab Server repositories.
+    /// Create, clone and administer Crab Server repositories.
     Repo {
         #[command(flatten)]
         options: Options,

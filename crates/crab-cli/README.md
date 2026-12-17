@@ -66,6 +66,64 @@ git push -u origin HEAD
   After an uncertain create result, inspect the name with `crab repo view`
   before attempting another write.
 
+## Administer hosted repositories
+
+Choose initial files from the server's template catalog. A license preview
+uses “Contributors” as an example. Creation substitutes the actual owner.
+
+```sh
+crab repo gitignore list
+crab repo gitignore view Rust
+crab repo license list
+crab repo license view MIT
+crab repo create team/demo --private --add-readme --gitignore Rust --license MIT
+crab repo edit team/demo --description "Storage experiments"
+crab repo edit team/demo --add-topic rust,storage
+crab repo edit team/demo --homepage https://example.com --template
+crab repo rename experiments -R team/demo --yes
+crab repo archive team/experiments --yes
+crab repo unarchive team/experiments --yes
+```
+
+Each edit changes one independently versioned group. Combine homepage and
+template flags or add and remove topics in one call. Use `--template=false`
+to clear the template flag. Edits, renames and archive changes read the
+current version before writing. Pass `--expected-version N` to require a
+particular version. Rename preserves the repository UUID. Update existing
+Git remotes to the new clone URL.
+
+```sh
+crab repo fork team/experiments --preview
+crab repo fork team/experiments --default-branch-only
+crab repo sync alice/experiments --branch main --preview
+crab repo sync alice/experiments --branch main
+```
+
+Fork into your account by default or use `--org TEAM` and `--fork-name NAME`.
+The server checks the upstream default branch and commit when it captures
+the fork. Check the server's import history if the job is still pending
+after five minutes. Sync updates the hosted fork. It never force-pushes or
+changes your checkout. Pull locally after a successful sync.
+
+### Delete an organization repository
+
+Use `auth login --with-token` with a Settings token scoped for `repo` and
+`delete_repo`. Browser login omits deletion rights. An explicit repository
+name and the current organization's deletion permission are required.
+
+```sh
+crab repo delete team/experiments --preview
+crab repo delete team/experiments --confirm "$CONFIRMATION"
+```
+
+The first command prints eligibility, private forks to remove, public forks
+to detach and the exact confirmation for the second command. With `--json`,
+read `data.confirmation`. Without `--confirm`, deletion always stops after
+preview. Review the impact before explicitly adding `--include-private-forks`.
+A rename, name reuse or even an unrelated catalog change can invalidate
+the confirmation. Preview again and review the new result. Restore through
+**Deleted repositories** in the organization settings.
+
 ## Collaborate on Crab Server
 
 Use a token with `repo` for private repositories and `read:org` for
