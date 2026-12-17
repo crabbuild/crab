@@ -7,27 +7,32 @@ import {
   InputGroupAddon,
 } from "@/components/ui/input-group";
 import { Button } from "@/components/ui/button";
-import { useBrowserPreference } from "@/lib/browser-preference";
-import { useMediaQuery } from "@/lib/media-query";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { repoHref, repositoryRoute } from "@/lib/repository-route";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Input } from "@/components/ui/input";
+import {
+  repoHref,
+  repositoryRoute,
+  revisionAddress,
+} from "@/lib/repository-route";
+import { useMemo, useState } from "react";
 
-import { PanelLeftCloseIcon, PanelLeftOpenIcon } from "lucide-react";
 import {
+  CheckIcon,
   ChevronLeftIcon,
   DownloadIcon,
   GitCommitIcon,
-  ListUnorderedIcon,
   PencilIcon,
   SearchIcon,
   TagIcon,
   TrashIcon,
+  TriangleDownIcon,
+  XIcon,
 } from "@primer/octicons-react";
+import { ReleaseShell } from "./shell";
 import {
   endpoint,
   navigate,
@@ -148,6 +153,127 @@ function ReleaseMetaRow({
   );
 }
 
+function shortDigest(digest: string) {
+  const hex = digest.replace(/^sha256:/, "");
+  return `sha256:${hex.slice(0, 12)}…`;
+}
+
+function CompareTagMenu({
+  repo,
+  refs,
+  currentTag,
+}: {
+  repo: Repository;
+  refs: Refs;
+  currentTag: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const tags = useMemo(
+    () =>
+      refs.refs
+        .filter((ref) => ref.name.startsWith("refs/tags/"))
+        .map((ref) => ({
+          ref,
+          name: ref.name.slice("refs/tags/".length),
+          oid: ref.peeled ?? ref.oid,
+        }))
+        .reverse(),
+    [refs.refs],
+  );
+  if (tags.length === 0) return null;
+  const query = filter.trim().toLowerCase();
+  const visible = query
+    ? tags.filter((item) => item.name.toLowerCase().includes(query))
+    : tags;
+  const targetRevision = revisionAddress(refs, `refs/tags/${currentTag}`);
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setFilter("");
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="release-compare-btn gap-1"
+        >
+          Compare
+          <TriangleDownIcon aria-hidden="true" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="release-compare-popover p-0">
+        <div className="release-compare-header">
+          <span>Choose a tag to compare</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Close tag compare"
+            onClick={() => setOpen(false)}
+          >
+            <XIcon aria-hidden="true" />
+          </Button>
+        </div>
+        <div className="p-2">
+          <Input
+            aria-label="Filter tags"
+            placeholder="Filter tags…"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+        </div>
+        <div className="release-compare-list">
+          {visible.length ? (
+            visible.map((item) =>
+              item.name === currentTag ? (
+                <div
+                  key={item.ref.name}
+                  className="release-compare-item active"
+                  aria-current="true"
+                >
+                  <CheckIcon aria-hidden="true" />
+                  <span className="truncate">{item.name}</span>
+                </div>
+              ) : (
+                <Link
+                  key={item.ref.name}
+                  className="release-compare-item"
+                  href={repoHref(repo, {
+                    view: "commits",
+                    rev: targetRevision,
+                    since: item.oid,
+                  })}
+                  onClick={() => setOpen(false)}
+                >
+                  <span className="release-compare-spacer" aria-hidden="true" />
+                  <span className="truncate">{item.name}</span>
+                </Link>
+              ),
+            )
+          ) : (
+            <div className="px-3 py-2 text-xs text-muted-foreground">
+              No matching tags
+            </div>
+          )}
+        </div>
+        <div className="release-compare-footer">
+          <Link
+            href={repoHref(repo, { view: "tags" })}
+            onClick={() => setOpen(false)}
+          >
+            View all tags
+          </Link>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function SourceArchive({
   repo,
   release,
@@ -190,8 +316,11 @@ function SourceArchive({
         >
           <DownloadIcon aria-hidden="true" />
           <span className="release-asset-name">{asset.name}</span>
+          <small className="release-asset-digest">
+            {shortDigest(asset.digest)}
+          </small>
           <small className="release-asset-meta">
-            {asset.content_type} · {formatBytes(asset.size)}
+            {formatBytes(asset.size)}
           </small>
         </a>
       ))}
@@ -201,11 +330,13 @@ function SourceArchive({
 
 function ReleaseCard({
   repo,
+  refs,
   release,
   isLatest = false,
   manage,
 }: {
   repo: Repository;
+  refs: Refs;
   release: Release;
   isLatest?: boolean;
   manage?: { edit: () => void; remove: () => Promise<void> };
@@ -247,30 +378,41 @@ function ReleaseCard({
             </div>
             <ReleaseMetaRow repo={repo} release={release} />
           </div>
-          {manage && (
+          {(!release.draft || manage) && (
             <div className="release-header-actions">
-              <Button
-                aria-label={`Edit ${release.title}`}
-                title="Edit release"
-                size="icon-sm"
-                variant="outline"
-                onClick={manage.edit}
-              >
-                <PencilIcon data-icon="inline-start" aria-hidden="true" />
-              </Button>
-              <Button
-                aria-label={`Delete ${release.title}`}
-                title="Delete release"
-                size="icon-sm"
-                variant="outline"
-                className="release-delete-btn"
-                onClick={() => {
-                  setError(undefined);
-                  setConfirming(true);
-                }}
-              >
-                <TrashIcon data-icon="inline-start" aria-hidden="true" />
-              </Button>
+              {!release.draft && (
+                <CompareTagMenu
+                  repo={repo}
+                  refs={refs}
+                  currentTag={release.tag_name}
+                />
+              )}
+              {manage && (
+                <>
+                  <Button
+                    aria-label={`Edit ${release.title}`}
+                    title="Edit release"
+                    size="icon-sm"
+                    variant="outline"
+                    onClick={manage.edit}
+                  >
+                    <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    aria-label={`Delete ${release.title}`}
+                    title="Delete release"
+                    size="icon-sm"
+                    variant="outline"
+                    className="release-delete-btn"
+                    onClick={() => {
+                      setError(undefined);
+                      setConfirming(true);
+                    }}
+                  >
+                    <TrashIcon data-icon="inline-start" aria-hidden="true" />
+                  </Button>
+                </>
+              )}
             </div>
           )}
         </header>
@@ -330,7 +472,7 @@ function ReleaseCard({
         )}
         <DiscussionMarkdown>{release.body}</DiscussionMarkdown>
         {(!release.draft || (release.assets?.length ?? 0) > 0) && (
-          <footer>
+          <footer id="assets">
             <SourceArchive repo={repo} release={release} />
           </footer>
         )}
@@ -339,175 +481,16 @@ function ReleaseCard({
   );
 }
 
-function ReleaseShell({
-  repo,
-  items,
-  selectedTag,
-  title,
-  controls,
-  children,
-}: {
-  repo: Repository;
-  items?: Release[];
-  selectedTag?: string;
-  title?: ReactNode;
-  controls?: ReactNode;
-  children: ReactNode;
-}) {
-  const sidebarElement = useRef<HTMLElement>(null);
-  const compact = useMediaQuery("(max-width: 640px)");
-  const [sidebar, setSidebar] = useBrowserPreference("crab-release-sidebar", [
-    "expanded",
-    "collapsed",
-  ] as const);
-  const collapsed = !compact && sidebar === "collapsed";
-  const toggle = collapsed ? "Expand sidebar" : "Collapse sidebar";
-  const ToggleIcon = collapsed ? PanelLeftOpenIcon : PanelLeftCloseIcon;
-
-  useLayoutEffect(() => {
-    const element = sidebarElement.current;
-    if (!element || compact) return;
-    // Measure sticky position so the collapse button remains pinned in the viewport.
-    const update = () => {
-      const top = Math.max(0, element.getBoundingClientRect().top);
-      element.style.setProperty(
-        "--release-sidebar-height",
-        `${Math.max(200, innerHeight - top)}px`,
-      );
-    };
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(document.body);
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, { passive: true });
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update);
-    };
-  }, [compact]);
-
-  const navItems = [
-    {
-      label: "Releases",
-      href: repoHref(repo, { view: "releases" }),
-      active: true,
-    },
-    {
-      label: "Tags",
-      href: repoHref(repo, { view: "tags" }),
-      active: false,
-    },
-  ];
-
-  return (
-    <section className="releases-page">
-      <div
-        className="release-shell"
-        data-sidebar={compact ? undefined : sidebar}
-      >
-        <aside
-          ref={sidebarElement}
-          className="release-sidebar"
-          aria-label="Release navigation"
-        >
-          <nav className="release-sidebar-nav" aria-label="Releases and tags">
-            {navItems.map(({ label, href, active }) => (
-              <Tooltip key={label}>
-                <TooltipTrigger asChild>
-                  <Link
-                    className={active ? "active" : undefined}
-                    aria-label={label}
-                    aria-current={active ? "page" : undefined}
-                    href={href}
-                  >
-                    <TagIcon
-                      size={16}
-                      className="size-4 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span className="release-sidebar-label">{label}</span>
-                  </Link>
-                </TooltipTrigger>
-                {collapsed && (
-                  <TooltipContent side="right">{label}</TooltipContent>
-                )}
-              </Tooltip>
-            ))}
-          </nav>
-          {!collapsed && items && items.length > 0 && (
-            <div className="release-index" aria-label="Release list">
-              <h3>
-                <ListUnorderedIcon aria-hidden="true" />
-                Release list
-              </h3>
-              {items.map((release, index) => {
-                const active = selectedTag
-                  ? release.tag_name === selectedTag
-                  : index === 0;
-                return (
-                  <Link
-                    key={release.number}
-                    className={active ? "active" : undefined}
-                    href={repoHref(repo, {
-                      view: "releases",
-                      release: release.tag_name,
-                    })}
-                  >
-                    {release.tag_name}
-                  </Link>
-                );
-              })}
-            </div>
-          )}
-          {!compact && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="lg"
-                  className="release-sidebar-toggle h-11"
-                  aria-label={toggle}
-                  aria-expanded={!collapsed}
-                  onClick={() =>
-                    setSidebar(collapsed ? "expanded" : "collapsed")
-                  }
-                >
-                  <ToggleIcon data-icon="inline-start" aria-hidden="true" />
-                  <span className="release-sidebar-label">{toggle}</span>
-                </Button>
-              </TooltipTrigger>
-              {collapsed && (
-                <TooltipContent side="right">{toggle}</TooltipContent>
-              )}
-            </Tooltip>
-          )}
-        </aside>
-        <div className="release-main">
-          {(title || controls) && (
-            <div className="release-main-header">
-              <div className="release-main-title">{title}</div>
-              {controls && (
-                <div className="release-main-controls">{controls}</div>
-              )}
-            </div>
-          )}
-          {children}
-        </div>
-      </div>
-    </section>
-  );
-}
-
 function ReleaseList({
   repo,
+  refs,
   before,
   csrf,
   canManage,
   query,
 }: {
   repo: Repository;
+  refs: Refs;
   before?: string;
   csrf: string;
   canManage: boolean;
@@ -523,6 +506,7 @@ function ReleaseList({
   return (
     <ReleaseShell
       repo={repo}
+      active="releases"
       items={items}
       title={<h2>Releases</h2>}
       controls={
@@ -548,6 +532,7 @@ function ReleaseList({
                   <ReleaseCard
                     key={release.number}
                     repo={repo}
+                    refs={refs}
                     release={release}
                     isLatest={release.number === latestNumber}
                     manage={
@@ -614,12 +599,14 @@ function ReleaseList({
 
 function ReleaseDetail({
   repo,
+  refs,
   tag,
   number,
   csrf,
   canManage,
 }: {
   repo: Repository;
+  refs: Refs;
   tag: string;
   number?: string;
   csrf: string;
@@ -640,6 +627,7 @@ function ReleaseDetail({
   return (
     <ReleaseShell
       repo={repo}
+      active="releases"
       items={summary.data?.items}
       selectedTag={tag}
       title={
@@ -666,6 +654,7 @@ function ReleaseDetail({
           <div className="release-detail">
             <ReleaseCard
               repo={repo}
+              refs={refs}
               release={current}
               isLatest={current.number === latestNumber}
               manage={
@@ -707,10 +696,12 @@ function ReleaseDetail({
 
 function LatestRelease({
   repo,
+  refs,
   csrf,
   canManage,
 }: {
   repo: Repository;
+  refs: Refs;
   csrf: string;
   canManage: boolean;
 }) {
@@ -723,6 +714,7 @@ function LatestRelease({
   return (
     <ReleaseShell
       repo={repo}
+      active="releases"
       items={items}
       selectedTag={latest?.tag_name}
       title={
@@ -750,6 +742,7 @@ function LatestRelease({
             <div className="release-detail">
               <ReleaseCard
                 repo={repo}
+                refs={refs}
                 release={latest}
                 isLatest
                 manage={
@@ -817,7 +810,14 @@ export function Releases({
   if (route?.action === "new")
     return <NewRelease repo={repo} refs={refs} onPublished={onPublished} />;
   if (route?.action === "latest")
-    return <LatestRelease repo={repo} csrf={csrf} canManage={canManage} />;
+    return (
+      <LatestRelease
+        repo={repo}
+        refs={refs}
+        csrf={csrf}
+        canManage={canManage}
+      />
+    );
   if (selected && route?.action === "edit") {
     return (
       <section className="releases-page">
@@ -849,6 +849,7 @@ export function Releases({
     return (
       <ReleaseDetail
         repo={repo}
+        refs={refs}
         tag={selected}
         number={url.searchParams.get("release_number") ?? undefined}
         csrf={csrf}
@@ -859,6 +860,7 @@ export function Releases({
   return (
     <ReleaseList
       repo={repo}
+      refs={refs}
       before={url.searchParams.get("before") ?? undefined}
       csrf={csrf}
       canManage={canManage}

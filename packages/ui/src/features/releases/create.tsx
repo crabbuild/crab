@@ -65,11 +65,21 @@ function NewReleaseForm({
     [refs.refs],
   );
   const initial = (): ReleaseDraft => {
+    const requestedTag = new URLSearchParams(window.location.search)
+      .get("tag")
+      ?.trim();
+    const matchedTag = requestedTag
+      ? tags.find((ref) => refName(ref) === requestedTag)
+      : undefined;
     const branch = refs.head?.name ?? branches[0]?.name ?? "";
     return {
-      tag: "",
+      tag: requestedTag ?? "",
       branch,
-      target_oid: branches.find((ref) => ref.name === branch)?.oid ?? null,
+      target_oid:
+        matchedTag?.peeled ??
+        matchedTag?.oid ??
+        branches.find((ref) => ref.name === branch)?.oid ??
+        null,
       title: "",
       body: "",
       prerelease: false,
