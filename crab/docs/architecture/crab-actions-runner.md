@@ -1258,7 +1258,8 @@ helpers, the harness removes only empty bridges with the exact test host
 label and expected name. Each test uses unique temporary state. Production
 hosts reuse these networks across restarts and must retain them. The local
 output sink accepts synthetic fixtures only. Production needs redaction and
-durable object storage before acknowledgement. No server driver is enabled.
+durable object storage before acknowledgement. The fixture uses a test
+parent. It does not enroll a server or dispatch user workflows.
 
 On 2026-12-12 the Linux ARM64 test ran on Ubuntu 24.04, kernel 6.8.0-117,
 Docker 29.5.2 and gVisor release-20261207.4. The Go executable had SHA-256
@@ -1299,8 +1300,10 @@ open reply as an unresolved allocation.
 The expanded test ran against Cellar `163f730768d7`. Its container, adapter,
 node and sandbox lifecycle sources match the [merge of #395](https://github.com/crabbuild/cellar/commit/cbdfff2fda8b229e913b91aad1d4251ee7e98598).
 At the time of that source build both published crates were at 0.2.1.
-For source qualification only, stage `runsc/main.rs` and `runsc/host.rs` under `crates/cellar-container/tests/`
-in an isolated Cellar checkout. Build with
+For source qualification only, stage the harness under
+`crates/cellar-container/tests/runsc/` in an isolated Cellar checkout.
+Include `executor.rs`, `sandbox.rs` and `shell.cjs` from
+`crates/crab-server/src/cells/` alongside `main.rs` and `host.rs`. Build with
 `cargo test -p cellar-container --locked --no-run --target "$target" --test runsc`.
 Run that executable in the disposable VM. Use the published build procedure
 above for release qualification. The test image
@@ -2047,8 +2050,20 @@ Measure cold and warm provider request counts before rollout.
 #### Manual admission evidence
 
 The focused server suite uses the published Cellar 0.2.2 SDK. It covers
-the manual admission exit scenario with a bounded planning subset and
-execution disabled.
+the manual admission exit scenario with a bounded planning subset.
+The HTTP fixtures use the default configuration with execution disabled.
+
+- Run `node --test crates/crab-server/tests/actions/workspace.test.cjs` to
+  check the collector without Cellar. It runs fixed shell commands in
+  temporary directories.
+- On 2026-12-17 the Linux ARM64 `managed_workspace_observations` fixture
+  loaded the serving sandbox class, ran a fixed command and recovered a
+  SHA-256 file digest, step output and environment entry. A repeated read
+  returned the same observation. Retirement removed the container and
+  cgroup. One repeat exceeded Cellar's ten-second handler budget during
+  open and left a created container. After removing that test allocation
+  and its bridges, the same test passed without a timeout change.
+  This checks the managed command path separately from server admission.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits and previewed an unchanged Node workflow.
