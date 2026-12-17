@@ -228,6 +228,12 @@ impl Cell for Parent {
             let mut parts = request.url.split('/').skip(3);
             let name = parts.next().unwrap();
             let action = parts.next().unwrap();
+            if action == "owner" {
+                return Ok(Output::Http(
+                    http::Response::from_json(&json!(ctx.var("DOMAIN_MARKER").unwrap()))?
+                        .into_http(&ctx)?,
+                ));
+            }
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,

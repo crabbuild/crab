@@ -393,3 +393,127 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         result.expect("node: expected output before exit");
     });
 }
+
+// Each half runs on its own disposable Linux host. Only the loopback peer
+// forwards and the S3 emulator are shared. The expected observations are
+// passed to the verifier after takeover, never to Cellar's recovery path.
+#[test]
+#[ignore = "requires two isolated hosts and an empty local S3 emulator"]
+fn live_parent_handoff_between_hosts() {
+    let runtime = |threads| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let core = runtime(2);
+    runtime(4).block_on(async {
+        let role = fs::read_to_string("role").unwrap();
+        let name = role.trim();
+        let runner = name == "runner";
+        let profile = if runner {
+            Profile::load()
+        } else {
+            assert_eq!(name, "api");
+            let ids = fs::read_to_string("images").unwrap();
+            let mut ids = ids.split_whitespace();
+            Profile {
+                image: ids.next().unwrap().into(),
+                fence: ids.next().unwrap().into(),
+            }
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = profile.prepare(directory.path(), name, false).await;
+        let peer = if runner {
+            "127.0.0.1:19881"
+        } else {
+            "127.0.0.1:19882"
+        };
+        host.services.internal_listener = tokio::net::TcpListener::bind(peer).await.unwrap();
+        host.config.identity.advertise = peer.into();
+        let bucket = cellar::bucket::Bucket::open(
+            "s3://actions-fleet/probe",
+            Some("http://127.0.0.1:19880"),
+            "us-east-1",
+            Some(cellar::bucket::StaticCredentials {
+                access_key_id: "fixture".into(),
+                secret_access_key: "fixture".into(),
+                session_token: None,
+            }),
+            None,
+        )
+        .unwrap();
+        fleet(&mut host, &bucket, &core);
+        if runner {
+            profile.attach_engine(&mut host);
+        } else {
+            assert!(host.services.containers.is_none());
+        }
+        let (node, address) = launch(host).await;
+        let client = reqwest::Client::new();
+        let wait = async |path: &str| {
+            tokio::time::timeout(Duration::from_secs(100), async {
+                while !Path::new(path).try_exists().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        fs::File::create_new("ready").unwrap();
+        if !runner {
+            wait("begin").await;
+            assert_eq!(call(&client, &address, "lost", "owner").await, "api");
+            let first = unread(&client, &address).await;
+            let allocation = call(&client, &address, "lost", "allocation").await;
+            let frame = call(&client, &address, "lost", "read/0").await;
+            fs::write(
+                "witness",
+                serde_json::to_vec(&(allocation, first["target"].clone(), frame)).unwrap(),
+            )
+            .unwrap();
+            wait("release").await;
+            assert_stopped(
+                node.shutdown(ShutdownMode::Handoff).await.unwrap(),
+                ShutdownMode::Handoff,
+                true,
+            );
+            return;
+        }
+        wait("running").await;
+        let id = jobs(&profile.image);
+        let original = super::profile(&id, &profile.image);
+        assert_eq!(
+            docker(&[
+                "inspect",
+                "--format",
+                r#"{{index .Config.Labels "cellar.node"}}"#,
+                &id
+            ]),
+            "runner"
+        );
+        fs::File::create_new("checked").unwrap();
+        wait("recover").await;
+        let owner = call(&client, &address, "lost", "owner").await;
+        let allocation = call(&client, &address, "lost", "allocation").await;
+        let observed = call(&client, &address, "lost", "observe").await;
+        let frame = call(&client, &address, "lost", "read/0").await;
+        let live = jobs(&profile.image);
+        assert_eq!(call(&client, &address, "lost", "retire").await, true);
+        let retired = call(&client, &address, "lost", "allocation").await;
+        assert_absent(&id);
+        assert!(!original.group.try_exists().unwrap());
+        let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();
+        finish_test_host(&original.host).await;
+        assert_stopped(stopped, ShutdownMode::Preserve, true);
+        let expected: Value = serde_json::from_slice(&fs::read("witness").unwrap()).unwrap();
+        assert_eq!(owner, "runner");
+        assert_eq!(live, id);
+        assert_eq!(observed["state"], "running");
+        assert!(!observed["target"].is_null() && !frame.is_null());
+        assert_eq!(expected, json!([allocation, observed["target"], frame]));
+        assert_eq!(retired["state"], "deleted");
+        assert_eq!(retired["generation"], allocation["generation"]);
+    });
+}
