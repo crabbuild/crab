@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, io::Write as _, sync::Arc};
 use axum::{
     body::Body,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     response::{IntoResponse, Response},
 };
 use flate2::{
@@ -26,15 +26,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use self::gemspec::{Resolution, Specification, prerelease, split_version_key};
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
-    read_upload, stage_and_commit_asset, stream_blob_response,
+    indexed_versions, read_upload, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            IndexedVersion, ListRegistryVersions, ListRegistryVersionsInput, MAX_INDEXED_VERSIONS,
-            ResolvePackageAsset, ResolvePackageAssetInput, ResolvedPackageAsset, SetPackageYank,
-            SetPackageYankInput,
+            IndexedVersion, ResolvePackageAsset, ResolvePackageAssetInput, ResolvedPackageAsset,
+            SetPackageYank, SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_RUBYGEMS, cell_identity, cells, storage::hex_lower},
@@ -43,9 +42,6 @@ use crate::{
 
 const MAX_GEM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_YANK_FORM_BYTES: usize = 64 * 1024;
-/// Gem names may contain `-` before a digit, so a file name can split into a
-/// name and version in several ways. Each split costs one read.
-const MAX_NAME_SPLITS: usize = 8;
 const TEXT: &str = "text/plain; charset=utf-8";
 const BINARY: &str = "application/octet-stream";
 
@@ -84,23 +80,32 @@ pub(super) async fn dispatch(
     let (content_type, body) = match path {
         "versions" => (
             TEXT,
-            versions_file(&indexed(&server, &auth, None).await?).into_bytes(),
+            versions_file(&indexed_versions(&server, &auth, None).await?).into_bytes(),
         ),
         "names" => (
             TEXT,
-            names_file(&indexed(&server, &auth, None).await?).into_bytes(),
+            names_file(&indexed_versions(&server, &auth, None).await?).into_bytes(),
         ),
         "specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth, None).await?, Listing::Released)?,
+            specs_file(
+                &indexed_versions(&server, &auth, None).await?,
+                Listing::Released,
+            )?,
         ),
         "latest_specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth, None).await?, Listing::Latest)?,
+            specs_file(
+                &indexed_versions(&server, &auth, None).await?,
+                Listing::Latest,
+            )?,
         ),
         "prerelease_specs.4.8.gz" => (
             BINARY,
-            specs_file(&indexed(&server, &auth, None).await?, Listing::Prerelease)?,
+            specs_file(
+                &indexed_versions(&server, &auth, None).await?,
+                Listing::Prerelease,
+            )?,
         ),
         _ => {
             if let Some(name) = path.strip_prefix("info/") {
@@ -260,53 +265,14 @@ async fn yank(
     )))
 }
 
-/// Every version of one gem, or of every gem, in publication order. A gem's
-/// info file and the MD5 `versions` lists for it come from this same read,
-/// so they always agree. Past the bound an index refuses, rather than
-/// silently omit versions.
-async fn indexed(
-    server: &Server,
-    auth: &AuthorizedProtocol,
-    gem: Option<&str>,
-) -> Result<Vec<IndexedVersion>, ProtocolError> {
-    let mut versions = Vec::new();
-    let mut after = None;
-    loop {
-        let page = cells(server)?
-            .query::<ListRegistryVersions>(
-                Address::PackageRegistry(auth.registry.id),
-                None,
-                ListRegistryVersionsInput {
-                    package: gem.map(str::to_owned),
-                    after,
-                },
-            )
-            .await?
-            .output;
-        versions.extend(page.versions);
-        if versions.len() > MAX_INDEXED_VERSIONS {
-            return Err(ProtocolError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "index_too_large",
-                message: format!(
-                    "this index would list more than {MAX_INDEXED_VERSIONS} gem versions; delete unused versions"
-                ),
-                challenge: false,
-            });
-        }
-        after = page.next;
-        if after.is_none() {
-            return Ok(versions);
-        }
-    }
-}
-
 async fn info(
     server: &Server,
     auth: &AuthorizedProtocol,
     name: &str,
 ) -> Result<String, ProtocolError> {
-    let gem = indexed(server, auth, Some(name)).await?;
+    // A gem's info file and the `versions` MD5 of it come from the same
+    // rows, so the two always agree.
+    let gem = indexed_versions(server, auth, Some(name)).await?;
     if gem.is_empty() {
         return Err(ProtocolError::not_found("gem not found"));
     }
@@ -325,9 +291,9 @@ fn info_file(gem: &[IndexedVersion]) -> (String, Vec<&str>) {
             .as_deref()
             .and_then(|json| serde_json::from_str::<Resolution>(json).ok());
         let checksum = version
-            .digest
-            .as_deref()
-            .and_then(|digest| digest.strip_prefix("sha256:"));
+            .file
+            .as_ref()
+            .and_then(|file| file.digest.strip_prefix("sha256:"));
         let (Some(resolution), Some(checksum)) = (resolution, checksum) else {
             continue;
         };
@@ -484,39 +450,27 @@ async fn quick_specification(
 
 /// The gem file `{full_name}.gem`, unless its version is yanked: rubygems.org
 /// deletes yanked gems, and a lockfile pinned to one must fail, not install it.
+/// Gem names may contain `-` before a digit, so only the file name, which
+/// publication keeps unique across gems, says which gem a download names.
 async fn resolve_gem(
     server: &Server,
     auth: &AuthorizedProtocol,
     full_name: &str,
 ) -> Result<ResolvedPackageAsset, ProtocolError> {
-    let filename = format!("{full_name}.gem");
-    let splits = full_name
-        .match_indices('-')
-        .map(|(index, _)| (&full_name[..index], &full_name[index + 1..]))
-        .filter(|(name, version)| {
-            gemspec::valid_name(name) && version.starts_with(|c: char| c.is_ascii_digit())
-        })
-        .take(MAX_NAME_SPLITS);
-    for (name, version) in splits {
-        let resolved = cells(server)?
-            .query::<ResolvePackageAsset>(
-                Address::PackageRegistry(auth.registry.id),
-                None,
-                ResolvePackageAssetInput {
-                    package: name.to_owned(),
-                    version: Some(version.to_owned()),
-                    filename: filename.clone(),
-                },
-            )
-            .await?
-            .output;
-        match resolved {
-            Some(gem) if !gem.version.yanked => return Ok(gem),
-            Some(_) => break,
-            None => {}
-        }
-    }
-    Err(ProtocolError::not_found("gem not found"))
+    let gem = cells(server)?
+        .query::<ResolvePackageAsset>(
+            Address::PackageRegistry(auth.registry.id),
+            None,
+            ResolvePackageAssetInput {
+                package: None,
+                version: None,
+                filename: Some(format!("{full_name}.gem")),
+            },
+        )
+        .await?
+        .output;
+    gem.filter(|gem| !gem.version.yanked)
+        .ok_or_else(|| ProtocolError::not_found("gem not found"))
 }
 
 fn text(message: String) -> Response {

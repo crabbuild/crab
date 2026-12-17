@@ -125,9 +125,9 @@ pub(super) async fn dispatch(
                     Address::PackageRegistry(auth.registry.id),
                     None,
                     ResolvePackageAssetInput {
-                        package,
+                        package: Some(package),
                         version: Some(version),
-                        filename,
+                        filename: Some(filename),
                     },
                 )
                 .await?

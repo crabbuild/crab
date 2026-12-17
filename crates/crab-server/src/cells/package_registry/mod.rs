@@ -324,6 +324,14 @@ pub(in crate::cells) fn initialize(
     if pkg_tables.rows.is_empty() {
         context.install_schema(artifacts::UPGRADE_PKG_TABLES_SQL)?;
     }
+    let indexes = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index'
+         AND name IN ('pkg_assets_by_filename', 'pkg_versions_by_publication')",
+        &[],
+    )?;
+    if indexes.rows.len() < 2 {
+        context.install_schema(artifacts::INDEXES_SQL)?;
+    }
     let retention_table = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_retention'",
         &[],
@@ -368,9 +376,10 @@ pub(in crate::cells) fn dispatch_read(
         artifacts::ListPackageVersions::ID => {
             invoke_read::<artifacts::ListPackageVersions>(context, input)
         }
-        artifacts::ListActivePackageVersions::ID => {
-            invoke_read::<artifacts::ListActivePackageVersions>(context, input)
+        artifacts::ListPackageFiles::ID => {
+            invoke_read::<artifacts::ListPackageFiles>(context, input)
         }
+        artifacts::ListPackageTags::ID => invoke_read::<artifacts::ListPackageTags>(context, input),
         retention::PreviewRetention::ID => {
             invoke_read::<retention::PreviewRetention>(context, input)
         }

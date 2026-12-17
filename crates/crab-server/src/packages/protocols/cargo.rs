@@ -11,15 +11,15 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use super::{
-    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, public_base_url,
-    read_upload, stage_and_commit_asset, stream_blob_response,
+    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, indexed_versions,
+    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListActivePackageVersions, ListPackageSummaries, ResolvePackageAsset,
-            ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
+            ListPackageSummaries, ResolvePackageAsset, ResolvePackageAssetInput, SetPackageYank,
+            SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_CARGO, cell_identity, cells},
@@ -104,51 +104,21 @@ pub(super) async fn dispatch(
                     ProtocolAction::Read,
                 )
                 .await?;
-                let detail = cells(&server)
+                // A crate version's only file is its `.crate`.
+                let resolved = cells(&server)
                     .map_err(ProtocolError::from)?
-                    .query::<ListActivePackageVersions>(
+                    .query::<ResolvePackageAsset>(
                         Address::PackageRegistry(auth.registry.id),
                         None,
-                        crate_norm.clone(),
+                        ResolvePackageAssetInput {
+                            package: Some(crate_norm),
+                            version: Some(version.to_owned()),
+                            filename: None,
+                        },
                     )
                     .await?
                     .output
-                    .ok_or_else(|| ProtocolError::not_found("crate not found"))?;
-                let display_filename = format!("{}-{version}.crate", detail.display_name);
-                let norm_filename = format!("{crate_norm}-{version}.crate");
-                let resolved = {
-                    let first = cells(&server)
-                        .map_err(ProtocolError::from)?
-                        .query::<ResolvePackageAsset>(
-                            Address::PackageRegistry(auth.registry.id),
-                            None,
-                            ResolvePackageAssetInput {
-                                package: crate_norm.clone(),
-                                version: Some(version.to_owned()),
-                                filename: display_filename,
-                            },
-                        )
-                        .await?
-                        .output;
-                    if first.is_some() {
-                        first
-                    } else {
-                        cells(&server)
-                            .map_err(ProtocolError::from)?
-                            .query::<ResolvePackageAsset>(
-                                Address::PackageRegistry(auth.registry.id),
-                                None,
-                                ResolvePackageAssetInput {
-                                    package: crate_norm,
-                                    version: Some(version.to_owned()),
-                                    filename: norm_filename,
-                                },
-                            )
-                            .await?
-                            .output
-                    }
-                }
-                .ok_or_else(|| ProtocolError::not_found("crate version download not found"))?;
+                    .ok_or_else(|| ProtocolError::not_found("crate version download not found"))?;
                 return stream_blob_response(
                     &server,
                     &auth.registry,
@@ -262,30 +232,19 @@ async fn handle_sparse_index(
         ProtocolAction::Read,
     )
     .await?;
-    let Some(detail) = cells(server)
-        .map_err(ProtocolError::from)?
-        .query::<ListActivePackageVersions>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            crate_norm,
-        )
-        .await?
-        .output
-    else {
+    let versions = indexed_versions(server, &auth, Some(&crate_norm)).await?;
+    // Every line names the crate as its newest version publishes it.
+    let Some(newest) = versions.last() else {
         return Err(ProtocolError::not_found("crate index entry not found"));
     };
 
     let mut lines = String::new();
-    for ver in detail.versions.iter().rev() {
-        let Some(asset) = ver.assets.first() else {
+    for ver in &versions {
+        let Some(file) = &ver.file else {
             continue;
         };
-        let cksum = asset
-            .digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&asset.digest);
+        let cksum = file.digest.strip_prefix("sha256:").unwrap_or(&file.digest);
         let meta: Value = ver
-            .record
             .metadata_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -293,12 +252,12 @@ async fn handle_sparse_index(
         let deps = meta.get("deps").cloned().unwrap_or_else(|| json!([]));
         let features = meta.get("features").cloned().unwrap_or_else(|| json!({}));
         let entry = json!({
-            "name": detail.display_name,
-            "vers": ver.record.version,
+            "name": newest.display_name,
+            "vers": ver.version,
             "deps": deps,
             "cksum": cksum,
             "features": features,
-            "yanked": ver.record.yanked,
+            "yanked": ver.yanked,
             "links": meta.get("links").cloned().unwrap_or(Value::Null),
             "rust_version": meta.get("rust_version").cloned().unwrap_or(Value::Null),
             "v": 2,
@@ -401,8 +360,16 @@ async fn handle_cargo_publish(
             .collect::<Result<Vec<_>, _>>()?,
         None => Vec::new(),
     };
+    let description = meta
+        .get("readme")
+        .and_then(Value::as_str)
+        .unwrap_or(&summary)
+        .to_owned();
+    // The README is kept once, as the description, rather than in the
+    // metadata every sparse index page carries.
     if let Some(fields) = meta.as_object_mut() {
         fields.insert("deps".to_owned(), Value::Array(deps));
+        fields.remove("readme");
     }
 
     stage_and_commit_asset(
@@ -413,12 +380,8 @@ async fn handle_cargo_publish(
             package,
             display_name,
             version,
-            summary: summary.clone(),
-            description: meta
-                .get("readme")
-                .and_then(Value::as_str)
-                .unwrap_or(&summary)
-                .to_owned(),
+            summary,
+            description,
             license,
             author: meta
                 .get("authors")

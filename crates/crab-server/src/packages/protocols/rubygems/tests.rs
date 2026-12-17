@@ -8,7 +8,10 @@ use super::{
     gemspec::{Dependency, Details, Resolution, Specification, compare_versions},
     info_line, marshal, specs_file, versions_file,
 };
-use crate::{cells::package_registry::artifacts::IndexedVersion, packages::storage::hex_lower};
+use crate::{
+    cells::package_registry::artifacts::{IndexedFile, IndexedVersion},
+    packages::storage::hex_lower,
+};
 
 /// `metadata.gz` as `gem build` wrote it for a probe gem with one runtime and
 /// one development dependency.
@@ -118,12 +121,24 @@ fn indexed(package: &str, version: &str, yanked: bool, digest: &str) -> IndexedV
     IndexedVersion {
         package: package.to_owned(),
         version: version.to_owned(),
+        display_name: package.to_owned(),
         yanked,
+        yank_reason: None,
         metadata_json: Some(
             r#"{"platform":"ruby","dependencies":[],"required_ruby_version":[[">=","0"]],"required_rubygems_version":[[">=","0"]]}"#
                 .to_owned(),
         ),
-        digest: Some(format!("sha256:{digest}")),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        file: Some(IndexedFile {
+            version: version.to_owned(),
+            filename: format!("{package}-{version}.gem"),
+            digest: format!("sha256:{digest}"),
+            sha1: None,
+            sha512_sri: None,
+            md5: None,
+            size: 0,
+        }),
     }
 }
 

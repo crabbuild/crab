@@ -174,6 +174,17 @@ For protocols that publish files independently, such as Python distributions,
 commit each accepted asset atomically and preserve all previously accepted
 assets. Generated indexes refer only to committed, installable bytes.
 
+Generated indexes read a package's versions, and its files where a format lists
+every file, in pages that each fit one Cell reply, so they list every live
+version. Past 20,000 versions or 100,000 files an index refuses rather than omit
+any. Publication refuses a version whose stored metadata would encode past
+1 MiB, or a file record past 256 KiB, so one version always fits a page. A yank
+or deprecation message holds at most 16 KiB and counts toward its version's
+metadata. RubyGems downloads
+name only `{name}-{version}.gem`, which can split into a gem name and version
+in several ways. Within a registry, each gem file name therefore belongs to the
+first gem that publishes it.
+
 For signed and static repositories, build each index generation from one
 catalog snapshot. Upload the payloads, checksums, index files and signatures,
 then compare-and-swap the active generation. Concurrent publishers retry from

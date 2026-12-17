@@ -41,6 +41,9 @@ pub(crate) const ECOSYSTEM_MAVEN: &str = "maven";
 pub(crate) const ECOSYSTEM_NUGET: &str = "nuget";
 pub(crate) const ECOSYSTEM_RUBYGEMS: &str = "rubygems";
 pub(crate) const ECOSYSTEM_GENERIC: &str = "generic";
+/// The longest yank or deprecation message clients may set. The Cell also
+/// refuses any message that would grow a version past its metadata limit.
+pub(crate) const MAX_YANK_REASON_BYTES: usize = 16 * 1024;
 
 pub(crate) fn is_supported_ecosystem(value: &str) -> bool {
     matches!(
