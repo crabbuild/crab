@@ -1910,10 +1910,20 @@ inventory fails evaluation. The supported patterns are the same bounded
 subset as path filters. Matrix outputs merge in frozen leg order. Local
 calls expose only their declared links.
 
-Remaining gates include supplying these observations from a live trusted
-runner, step-time evaluation inside its workspace, enforcing running-job
-concurrency policies, and proving cancellation and lease loss against real
-children. The offline release verifier needs an independently provisioned
+The private ActionRun step read reuses the scheduler's call, dependency
+and matrix contexts. It reads the captured YAML and bounded observations
+without opening Git or the host filesystem. The caller supplies the
+workspace inventory and prior step outcomes. Only a held grant may
+prepare a step. This read neither verifies a heartbeat nor permits launch.
+The signed heartbeat now caps renewal at its own absolute expiry. When
+the Repository revokes an assignment the original parent requests managed
+cancellation for the bound manifest before destroying the generation.
+
+Remaining gates include collecting those observations inside a live trusted
+runner, driving steps from its current Repository lease, enforcing a local
+monotonic stop during loss of connectivity, running-job concurrency and
+proving the full dispatch-to-retirement path across owner loss. The offline
+release verifier needs an independently provisioned
 release key, approved images, provenance and upgrade evidence. Production
 activation and executor enrollment are still disabled. Automatic event
 capture and check selection remain Phase 4 work.
@@ -2083,7 +2093,22 @@ execution disabled.
   rejected a modified payload and a repeated sequence. A signed failure
   cancelled the sibling and queued a `failure()` cleanup job. The failed
   leg remained charged until the test supplied the matching tombstone.
+  A second test signed a two-second renewal. After expiration and revocation,
+  the Cells refused further step preparation, a late heartbeat and completion.
+  The original charge survived until the matching deletion receipt.
   This exercised the real Cell ledger with simulated child evidence.
+- The [Linux child test](../../../crates/crab-server/tests/actions/runsc/main.rs)
+  ran a fixed command in a dedicated Cellar 0.2.2 runsc allocation. The
+  parent armed a two-second deadline before submit. After observing
+  running state and output, the client only polled the allocation. The
+  parent alarm used the server retirement code. Three runs confirmed the
+  matching Deleted checkpoint, absent container and cgroup, and no success
+  result. This probe supplies its own deadline and permit. It does not
+  connect a production Repository to a Linux runner.
+- The same Linux host passed the managed execution suite and nine abrupt
+  owner exits. Retrying an already deleted generation after owner loss
+  must bypass the initial crash hook and reconcile its original permit.
+  Both the explicit cancel and deadline cases preserved their outcomes.
 - The [publication test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
   used a native catalog owner, Git pushes and HTTP dispatches. A removal
   and re-addition between dispatches changed only the restored file's

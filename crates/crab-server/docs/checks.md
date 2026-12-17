@@ -473,6 +473,11 @@ Runtime outputs remain unknown until their producer settles.
   runner. The internal results path evaluates job outputs using signed
   observations. It accepts up to 32 `hashFiles` patterns against a complete
   workspace digest inventory. The public API accepts no result submissions.
+- Private step preparation uses the captured workflow, matrix leg, settled
+  dependency outputs and observations for preceding named steps. It
+  resolves environment entries in workflow, job, prior environment file
+  and step order. After failure, steps without an explicit status check
+  are skipped. This does not enable execution of submitted workflows.
 
 - All events expose the top-level `github.workflow` name or file path.
   Manual and push events provide `github.event_name`, `github.ref` and

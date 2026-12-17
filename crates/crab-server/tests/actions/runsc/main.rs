@@ -186,7 +186,8 @@ impl Cell for Parent {
                 let storage = ctx.storage()?;
                 let deadline = storage.get_json("deadline")?.unwrap();
                 let catalog = SandboxCatalog::open(&ctx)?;
-                let child = catalog.get(&ctx, "timeout")?.unwrap();
+                let name = deadline["name"].as_str().unwrap();
+                let child = catalog.get(&ctx, name)?.unwrap();
                 if child.state != SandboxAllocationState::Ready
                     || deadline["scope"] != child.execution_scope
                     || scheduled_ms < deadline["at"].as_i64().unwrap()
@@ -197,8 +198,15 @@ impl Cell for Parent {
                     return Ok(Output::Done);
                 }
                 let permits = storage.get_json("permits")?.unwrap();
-                assert_eq!(permits["timeout"]["executor"], self.executor);
-                assert_eq!(permits["timeout"]["target"], allocation_key(&child));
+                assert_eq!(permits[name]["executor"], self.executor);
+                assert_eq!(permits[name]["target"], allocation_key(&child));
+                if name == "lease" {
+                    let manifest = permits[name]["manifest"].as_str().unwrap();
+                    assert_eq!(deadline["input"], executor::execution(manifest));
+                    let deleted = executor::retire(&ctx, child, manifest).await?.unwrap();
+                    assert_eq!(deleted.state, SandboxAllocationState::Deleted);
+                    return Ok(Output::Done);
+                }
                 let input = deadline["input"].clone();
                 let state = catalog
                     .execute_child(&ctx, &child, "container.execution.observe", input.clone())
@@ -243,7 +251,7 @@ impl Cell for Parent {
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
                 "tasks" => TASK_LIMIT,
-                "cancel" => "sleep 120 & echo child-started; wait",
+                "lease" | "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
                 "overflow" => "head -c 9437184 /dev/zero; sleep 120",
@@ -376,8 +384,11 @@ impl Cell for Parent {
                 }
             }
             let child = if action == "retire" {
-                let retired = executor::retire(&ctx, child).await?.unwrap();
-                if name == "retired" {
+                // Crash at the transition only. A new owner replaying a
+                // tombstone must reach permit reconciliation below.
+                let deleting = child.state != SandboxAllocationState::Deleted;
+                let retired = executor::retire(&ctx, child, &manifest).await?.unwrap();
+                if name == "retired" && deleting {
                     assert_eq!(retired.state, SandboxAllocationState::Deleted);
                     assert_eq!(fs::read_to_string("fault")?, name);
                     let receipt = storage
@@ -423,7 +434,7 @@ impl Cell for Parent {
             } else if action == "stale" {
                 let mut wrong = child.clone();
                 wrong.generation += 1;
-                assert!(executor::retire(&ctx, wrong).await?.is_none());
+                assert!(executor::retire(&ctx, wrong, &manifest).await?.is_none());
                 assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
                 json!(true)
             } else if action == "allocation" {
@@ -433,14 +444,14 @@ impl Cell for Parent {
             } else if action == "retire" {
                 json!(child.state == SandboxAllocationState::Deleted)
             } else {
-                let mut input = json!({"execution_id":"probe", "manifest_digest":manifest});
+                let mut input = executor::execution(&manifest);
                 let operation = match action {
                     "open" => {
                         input = json!({});
                         "container.capabilities"
                     }
                     "submit" => {
-                        if name == "timeout" {
+                        if matches!(name, "timeout" | "lease") {
                             let storage = ctx.storage()?;
                             // Never commit a deadline without its wake, or
                             // extend it on an identical submit retry.
@@ -456,7 +467,7 @@ impl Cell for Parent {
                                 let at = i64::try_from(now.as_millis())? + 2_000;
                                 tx.put_json(
                                     "deadline",
-                                    &json!({"at":at,"scope":child.execution_scope,"input":input}),
+                                    &json!({"name":name,"at":at,"scope":child.execution_scope,"input":input}),
                                 )?;
                                 tx.set_alarm(at)
                             })?;
@@ -1071,6 +1082,48 @@ fn jobs(image: &str) -> String {
         "--filter",
         "label=cellar.class=Sandbox",
     ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_lease_retires_running_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    admit(&client, &address, "lease").await;
+    let request = async |action: &str| call(&client, &address, "lease", action).await;
+    let id = jobs(&image);
+    let allocation = profile(&id, &image);
+    let original: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+    assert_eq!(request("stale").await, true);
+    let submitted = request("submit").await;
+    assert_eq!(submitted["target"]["container_id"], id);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = request("observe").await;
+        if state["state"] == "running" && state["position"].as_u64().unwrap() > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No client cancellation or renewal. Only the durable parent wake
+    // can stop the sleeping process and erase this generation.
+    loop {
+        let child: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+        if child.state == SandboxAllocationState::Deleted {
+            assert!(executor::same_child(original, &child));
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    assert!(request("result").await.is_null());
+    stop_local(node, &allocation.host).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

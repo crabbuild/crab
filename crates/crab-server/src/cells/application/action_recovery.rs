@@ -150,9 +150,10 @@ async fn retire(
             pending = true;
             continue;
         };
-        let Some(deleted) = crate::cells::executor::retire(context, original)
-            .await
-            .map_err(Error::sdk)?
+        let Some(deleted) =
+            crate::cells::executor::retire(context, original, &permit.assignment.manifest)
+                .await
+                .map_err(Error::sdk)?
         else {
             pending = true;
             continue;

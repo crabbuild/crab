@@ -37,6 +37,7 @@ impl Entry {
         ctx: &Transaction<'_>,
         job: usize,
         sequence: u64,
+        valid_until_ms: i64,
     ) -> Result<i64> {
         let minutes = *self.timeouts.get(job).ok_or(Error::RequestConflict)?;
         let deadline = self.leases.get(&job).map_or_else(
@@ -48,7 +49,9 @@ impl Entry {
             |lease| lease.deadline,
         );
         self.clear_lease(ctx, job)?;
-        let until = deadline.min(ctx.now_ms() + LEASE_MS);
+        // A delayed heartbeat cannot keep a lost executor alive beyond the
+        // deadline it signed, or extend the original job timeout.
+        let until = deadline.min(ctx.now_ms() + LEASE_MS).min(valid_until_ms);
         let id = self.run.key.run;
         ctx.put_document(&wake(id, job, until), &(until, id, job))?;
         self.leases.insert(
@@ -119,6 +122,7 @@ pub(super) fn expire(ctx: &Transaction<'_>) -> Result<()> {
 pub(crate) struct Report {
     pub assignment: Assignment,
     pub sequence: u64,
+    pub valid_until_ms: i64,
     pub result: Option<Observation>,
     pub signature: Vec<u8>,
 }
@@ -131,6 +135,7 @@ impl Report {
             "crab/actions/result/v1",
             permit,
             self.sequence,
+            self.valid_until_ms,
             &self.result,
         ))?)
     }
@@ -161,6 +166,7 @@ impl Mutation for Report {
             || row.stop.is_some()
             || !row.executing.contains(&job)
             || !row.permitted.contains(&job)
+            || input.valid_until_ms <= ctx.now_ms()
             || !lease.live(ctx.now_ms())
             || lease.sequence.checked_add(1) != Some(input.sequence)
             || state(ctx)?
@@ -181,7 +187,7 @@ impl Mutation for Report {
             row.observe(ctx, job, Change::Completed(result))?;
             None
         } else {
-            Some(row.renew(ctx, job, input.sequence)?)
+            Some(row.renew(ctx, job, input.sequence, input.valid_until_ms)?)
         };
         ctx.put_document(&index(id), &row)?;
         super::super::advance_revision(ctx)?;

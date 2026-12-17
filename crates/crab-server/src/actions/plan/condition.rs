@@ -24,8 +24,12 @@ impl Context<'_> {
         // Job conditions imply success() unless the expression contains a
         // status call. A quoted function name must not change that default.
         let evaluate = |value, saw_status: bool| {
-            let requires_success = self.step.is_none() && !saw_status;
-            if requires_success && self.settled.iter().any(|(_, state, _)| *state != "success") {
+            let unsuccessful = if self.step.is_some() {
+                self.runtime.is_some_and(|r| r.failed)
+            } else {
+                self.settled.iter().any(|(_, state, _)| *state != "success")
+            };
+            if !saw_status && unsuccessful {
                 Some(false)
             } else {
                 value
@@ -350,9 +354,17 @@ impl<'a> Evaluation<'a> {
                     if call.func == Always {
                         return Ok(Some(Value::Bool(true)));
                     }
-                    if self.context.step.is_some()
-                        || self.context.needs.len() != self.context.settled.len()
-                    {
+                    if self.context.step.is_some() {
+                        // Revoked jobs cannot request another step, even for always().
+                        return Ok(self.context.runtime.map(|r| {
+                            Value::Bool(match call.func {
+                                Success => !r.failed,
+                                Failure => r.failed,
+                                _ => false,
+                            })
+                        }));
+                    }
+                    if self.context.needs.len() != self.context.settled.len() {
                         return Ok(None);
                     }
                     return Ok(Some(Value::Bool(match call.func {

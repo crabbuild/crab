@@ -1,6 +1,10 @@
-//! Evaluate frozen job outputs against one authenticated, bounded observation.
+//! Evaluate frozen steps and job outputs against one authenticated, bounded observation.
 //! Only workspace digests cross the sandbox boundary. Never open a host path.
-use super::{Check, Value, event};
+use super::{
+    Change, Check, Fields, Plan, Value,
+    condition::{self, Context},
+    event, source,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -100,4 +104,143 @@ impl Observation {
         }
         Ok(Value::from(format!("{:x}", sha.finalize())))
     }
+}
+
+impl Plan {
+    pub(crate) fn prepare_step(
+        &self,
+        changes: &BTreeMap<usize, Change>,
+        job: usize,
+        index: usize,
+        runtime: &Observation,
+    ) -> Check<Option<Fields>> {
+        let mut prepared = None;
+        let states = self.walk(changes, |i, name, scope| {
+            if i == job {
+                let source = self
+                    .sources
+                    .get(&self.jobs[i].workflow)
+                    .ok_or("missing workflow")?;
+                let (doc, _) = source::parse(source, &mut None)?;
+                prepared = Some(prepare(&doc, &doc["jobs"][name], index, scope, runtime)?);
+            }
+            Ok(())
+        })?;
+        if states.get(job) != Some(&"queued") {
+            return Err("job is not runnable");
+        }
+        prepared.ok_or("missing step scope")
+    }
+}
+
+fn prepare(
+    doc: &Value,
+    job: &Value,
+    index: usize,
+    scope: &Context<'_>,
+    runtime: &Observation,
+) -> Check<Option<Fields>> {
+    let steps = job["steps"].as_array().ok_or("missing steps")?;
+    let step = steps
+        .get(index)
+        .and_then(Value::as_object)
+        .ok_or("invalid step index")?;
+    let ids = steps[..index]
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_ascii_lowercase))
+        .collect::<std::collections::BTreeSet<_>>();
+    if runtime.steps.len() != ids.len()
+        || !ids
+            .iter()
+            .all(|id| runtime.steps.keys().any(|k| k.eq_ignore_ascii_case(id)))
+    {
+        return Err("expected observations for preceding named steps");
+    }
+    let mut observed = runtime.clone();
+    observed.env.clear();
+    for layer in [doc, job] {
+        observed.env.extend(resolve_env(&layer["env"], scope)?);
+    }
+    // GITHUB_ENV from earlier steps overrides job defaults. Siblings in
+    // the current env map must all evaluate against the same prior values.
+    observed.env.extend(runtime.env.clone());
+    let context = Context {
+        step: Some(&ids),
+        runtime: Some(&observed),
+        ..*scope
+    };
+    let local = resolve_env(&steps[index]["env"], &context)?;
+    observed.env.extend(local);
+    let context = Context {
+        step: Some(&ids),
+        runtime: Some(&observed),
+        ..*scope
+    };
+    if !context
+        .condition(step.get("if"))?
+        .ok_or("unresolved step condition")?
+    {
+        return Ok(None);
+    }
+    let mut result = step.clone();
+    result.remove("if");
+    result.insert(
+        "env".into(),
+        serde_json::to_value(&observed.env).map_err(|_| "invalid environment")?,
+    );
+    if result.contains_key("run") {
+        for key in ["shell", "working-directory"] {
+            if let Some(v) = job["defaults"]["run"]
+                .get(key)
+                .or_else(|| doc["defaults"]["run"].get(key))
+            {
+                result.entry(key).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    for key in [
+        "name",
+        "run",
+        "shell",
+        "working-directory",
+        "timeout-minutes",
+        "continue-on-error",
+    ] {
+        if let Some(v) = result.get_mut(key) {
+            *v = context.template(v)?.ok_or("unresolved step value")?;
+        }
+    }
+    if let Some(args) = result.get_mut("with").and_then(Value::as_object_mut) {
+        for value in args.values_mut() {
+            *value = context.resolve(value)?;
+        }
+    }
+    if let Some(cmd) = result.get_mut("run") {
+        let script = condition::text(cmd)?;
+        if script.trim().is_empty() || script.contains('\0') || script.len() > 16 * 1024 {
+            return Err("invalid expanded step command");
+        }
+        *cmd = Value::String(script);
+    }
+    if observed
+        .env
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 2)
+        .sum::<usize>()
+        > 32768
+    {
+        return Err("environment exceeds 32 KiB");
+    }
+    Ok(Some(result))
+}
+
+fn resolve_env(env: &Value, scope: &Context<'_>) -> Check<BTreeMap<String, String>> {
+    env.as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| {
+            let value = scope.template(v)?.ok_or("unresolved environment")?;
+            Ok((k.clone(), condition::text(&value)?))
+        })
+        .collect()
 }
