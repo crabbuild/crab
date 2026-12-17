@@ -188,6 +188,12 @@ CREATE TABLE IF NOT EXISTS pkg_assets (
 CREATE INDEX IF NOT EXISTS pkg_assets_by_digest
 ON pkg_assets(digest);
 
+CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
+ON pkg_assets(filename);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
+ON pkg_versions(package, created_at_ms, version);
+
 CREATE TABLE IF NOT EXISTS pkg_tags (
     package TEXT NOT NULL,
     tag TEXT NOT NULL,

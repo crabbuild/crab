@@ -268,9 +268,9 @@ async fn content(
             Address::PackageRegistry(auth.registry.id),
             None,
             ResolvePackageAssetInput {
-                package: id,
+                package: Some(id),
                 version: Some(version),
-                filename: nupkg,
+                filename: Some(nupkg),
             },
         )
         .await?

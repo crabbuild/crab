@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     body::Body,
@@ -9,7 +9,8 @@ use axum::{
 use serde_json::json;
 
 use super::{
-    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
+    CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, indexed_files,
+    indexed_versions,
     multipart::{extract_multipart_boundary, parse_multipart},
     stage_and_commit_asset, stream_blob_response,
 };
@@ -17,8 +18,7 @@ use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListActivePackageVersions, ListPackageSummaries, ResolvePackageAsset,
-            ResolvePackageAssetInput,
+            IndexedVersion, ListPackageSummaries, ResolvePackageAsset, ResolvePackageAssetInput,
         },
     },
     packages::{ECOSYSTEM_PYPI, cells},
@@ -105,9 +105,9 @@ pub(super) async fn dispatch(
                 Address::PackageRegistry(auth.registry.id),
                 None,
                 ResolvePackageAssetInput {
-                    package,
+                    package: Some(package),
                     version: Some(version.to_owned()),
-                    filename: filename.to_owned(),
+                    filename: Some(filename.to_owned()),
                 },
             )
             .await?
@@ -199,66 +199,59 @@ async fn handle_simple_project(
         ProtocolAction::Read,
     )
     .await?;
-    let Some(detail) = cells(server)
-        .map_err(ProtocolError::from)?
-        .query::<ListActivePackageVersions>(
-            Address::PackageRegistry(auth.registry.id),
-            None,
-            project.clone(),
-        )
-        .await?
-        .output
-    else {
+    let versions = indexed_versions(server, &auth, Some(&project)).await?;
+    if versions.is_empty() {
         return Err(ProtocolError::not_found("PyPI project not found"));
-    };
+    }
+    let files = indexed_files(server, &auth, &project, None).await?;
+    // Requires-Python and yanking belong to each file's version. A version
+    // published between the two reads has no entry yet and is left out.
+    let releases: HashMap<&str, (Option<String>, &IndexedVersion)> = versions
+        .iter()
+        .map(|version| {
+            (
+                version.version.as_str(),
+                (requires_python(version), version),
+            )
+        })
+        .collect();
+    let listed = files.iter().filter_map(|file| {
+        let (requires_python, release) = releases.get(file.version.as_str())?;
+        let sha256 = file.digest.strip_prefix("sha256:").unwrap_or(&file.digest);
+        Some((file, sha256, requires_python.as_deref(), *release))
+    });
 
     if wants_simple_json(headers) {
-        let mut files = Vec::new();
-        for ver in &detail.versions {
-            let meta: serde_json::Value = ver
-                .record
-                .metadata_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({}));
-            let req_py = meta.get("requires_python").and_then(|v| v.as_str());
-            for asset in &ver.assets {
-                let sha256_hex = asset
-                    .digest
-                    .strip_prefix("sha256:")
-                    .unwrap_or(&asset.digest);
-                let mut hashes = json!({ "sha256": sha256_hex });
-                if let Some(md5) = &asset.md5 {
-                    hashes["md5"] = json!(md5);
-                }
-                let mut entry = json!({
-                    "filename": asset.filename,
-                    "url": format!(
-                        "/pkg/{owner}/{registry}/pypi/files/{}/{}/{}",
-                        project, ver.record.version, asset.filename
-                    ),
-                    "hashes": hashes,
-                    "size": asset.size,
-                });
-                if let Some(rp) = req_py
-                    && !rp.is_empty()
-                {
-                    entry["requires-python"] = json!(rp);
-                }
-                if ver.record.yanked {
-                    entry["yanked"] = ver
-                        .record
-                        .yank_reason
-                        .as_deref()
-                        .map_or(json!(true), |r| json!(r));
-                }
-                files.push(entry);
+        let mut entries = Vec::new();
+        for (file, sha256, requires_python, release) in listed {
+            let mut hashes = json!({ "sha256": sha256 });
+            if let Some(md5) = &file.md5 {
+                hashes["md5"] = json!(md5);
             }
+            let mut entry = json!({
+                "filename": file.filename,
+                "url": format!(
+                    "/pkg/{owner}/{registry}/pypi/files/{}/{}/{}",
+                    project, file.version, file.filename
+                ),
+                "hashes": hashes,
+                "size": file.size,
+            });
+            if let Some(requires_python) = requires_python {
+                entry["requires-python"] = json!(requires_python);
+            }
+            if release.yanked {
+                entry["yanked"] = release
+                    .yank_reason
+                    .as_deref()
+                    .map_or(json!(true), |reason| json!(reason));
+            }
+            entries.push(entry);
         }
         let body = serde_json::to_vec(&json!({
             "meta": { "api-version": "1.1" },
             "name": project,
-            "files": files,
+            "files": entries,
         }))
         .map_err(|_| ProtocolError::unavailable("failed to encode Simple API JSON"))?;
         return build_typed_response(PYPI_SIMPLE_JSON_CT, body, head_only);
@@ -269,43 +262,39 @@ async fn handle_simple_project(
         escape_html(&project),
         escape_html(&project)
     );
-    for ver in &detail.versions {
-        let meta: serde_json::Value = ver
-            .record
-            .metadata_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| json!({}));
-        let req_py = meta.get("requires_python").and_then(|v| v.as_str());
-        for asset in &ver.assets {
-            let sha256_hex = asset
-                .digest
-                .strip_prefix("sha256:")
-                .unwrap_or(&asset.digest);
-            let href = format!(
-                "/pkg/{owner}/{registry}/pypi/files/{}/{}/{}#sha256={sha256_hex}",
-                escape_html(&project),
-                escape_html(&ver.record.version),
-                escape_html(&asset.filename)
-            );
-            let mut attrs = String::new();
-            if let Some(rp) = req_py
-                && !rp.is_empty()
-            {
-                attrs.push_str(&format!(" data-requires-python=\"{}\"", escape_html(rp)));
-            }
-            if ver.record.yanked {
-                let reason = ver.record.yank_reason.as_deref().unwrap_or("yanked");
-                attrs.push_str(&format!(" data-yanked=\"{}\"", escape_html(reason)));
-            }
-            html.push_str(&format!(
-                "  <a href=\"{href}\"{attrs}>{}</a><br/>\n",
-                escape_html(&asset.filename)
+    for (file, sha256, requires_python, release) in listed {
+        let href = format!(
+            "/pkg/{owner}/{registry}/pypi/files/{}/{}/{}#sha256={sha256}",
+            escape_html(&project),
+            escape_html(&file.version),
+            escape_html(&file.filename)
+        );
+        let mut attrs = String::new();
+        if let Some(requires_python) = requires_python {
+            attrs.push_str(&format!(
+                " data-requires-python=\"{}\"",
+                escape_html(requires_python)
             ));
         }
+        if release.yanked {
+            let reason = release.yank_reason.as_deref().unwrap_or("yanked");
+            attrs.push_str(&format!(" data-yanked=\"{}\"", escape_html(reason)));
+        }
+        html.push_str(&format!(
+            "  <a href=\"{href}\"{attrs}>{}</a><br/>\n",
+            escape_html(&file.filename)
+        ));
     }
     html.push_str("</body></html>\n");
     build_typed_response("text/html; charset=utf-8", html.into_bytes(), head_only)
+}
+
+/// The version's `Requires-Python`, which twine sends with each upload.
+fn requires_python(version: &IndexedVersion) -> Option<String> {
+    let metadata: serde_json::Value =
+        serde_json::from_str(version.metadata_json.as_deref()?).ok()?;
+    let requires_python = metadata.get("requires_python")?.as_str()?;
+    (!requires_python.is_empty()).then(|| requires_python.to_owned())
 }
 
 async fn handle_twine_upload(

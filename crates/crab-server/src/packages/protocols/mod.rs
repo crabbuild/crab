@@ -36,7 +36,11 @@ use crate::{
         package_registry::RegistryVisibility,
         package_registry::{
             RegistryRecord,
-            artifacts::{PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome},
+            artifacts::{
+                IndexedFile, IndexedVersion, ListPackageFiles, ListPackageFilesInput,
+                ListRegistryVersions, ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES,
+                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
+            },
             blobs::BlobRecord,
             tokens::TokenScope,
         },
@@ -50,6 +54,11 @@ use crate::{
 };
 
 const MAX_PROTOCOL_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+/// The most versions one index lists. Past it an index refuses rather than
+/// silently omit versions, which also bounds the pages one request reads.
+const MAX_INDEXED_VERSIONS: usize = 20_000;
+/// The most files one index lists, for indexes that list every file.
+const MAX_INDEXED_FILES: usize = 100_000;
 
 pub(crate) fn router(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
@@ -564,6 +573,95 @@ pub(crate) async fn stage_and_commit_asset(
         PublishPackageOutcome::VersionDeleted => Err(ProtocolError::conflict(
             "package version is soft-deleted; restore or use a new version",
         )),
+        PublishPackageOutcome::FilenameTaken { package } => Err(ProtocolError::conflict(format!(
+            "package {package} already publishes a file with this name"
+        ))),
+        PublishPackageOutcome::TooLarge => Err(ProtocolError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "too_large",
+            message: format!(
+                "package metadata is too large: this server stores up to {MAX_VERSION_BYTES} bytes \
+                 of metadata per version and {MAX_FILE_BYTES} per file"
+            ),
+            challenge: false,
+        }),
+    }
+}
+
+/// Every non-deleted version of one package, or of the whole registry, each
+/// package's in publication order, read a page at a time.
+pub(crate) async fn indexed_versions(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    package: Option<&str>,
+) -> Result<Vec<IndexedVersion>, ProtocolError> {
+    let mut versions = Vec::new();
+    let mut after = None;
+    loop {
+        let page = cells(server)?
+            .query::<ListRegistryVersions>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                ListRegistryVersionsInput {
+                    package: package.map(str::to_owned),
+                    after,
+                },
+            )
+            .await?
+            .output;
+        versions.extend(page.versions);
+        if versions.len() > MAX_INDEXED_VERSIONS {
+            return Err(index_too_large(MAX_INDEXED_VERSIONS, "versions"));
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(versions);
+        }
+    }
+}
+
+/// Every file of one package's non-deleted versions, or of one version, in
+/// version-key and file-name order, read a page at a time.
+pub(crate) async fn indexed_files(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    package: &str,
+    version: Option<&str>,
+) -> Result<Vec<IndexedFile>, ProtocolError> {
+    let mut files: Vec<IndexedFile> = Vec::new();
+    loop {
+        let page = cells(server)?
+            .query::<ListPackageFiles>(
+                Address::PackageRegistry(auth.registry.id),
+                None,
+                ListPackageFilesInput {
+                    package: package.to_owned(),
+                    version: version.map(str::to_owned),
+                    after: files
+                        .last()
+                        .map(|file| (file.version.clone(), file.filename.clone())),
+                },
+            )
+            .await?
+            .output;
+        files.extend(page.files);
+        if files.len() > MAX_INDEXED_FILES {
+            return Err(index_too_large(MAX_INDEXED_FILES, "files"));
+        }
+        if !page.more {
+            return Ok(files);
+        }
+    }
+}
+
+fn index_too_large(limit: usize, entries: &str) -> ProtocolError {
+    ProtocolError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "index_too_large",
+        message: format!(
+            "this index would list more than {limit} {entries}; delete unused versions"
+        ),
+        challenge: false,
     }
 }
 

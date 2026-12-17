@@ -46,11 +46,11 @@ use crate::{
         package_registry_catalog::RegistryRoute,
     },
     packages::{
-        CreatedRegistryToken, ECOSYSTEM_OCI, PackageError, cell_identity, cells, create_registry,
-        create_registry_token, get_registry_by_id, list_owner_registries, list_registry_tokens,
-        oci::auth::authorize_owner_management, package_storage, protocols, retention,
-        retire_registry, revoke_registry_token, update_registry_policy, valid_image_name,
-        valid_sha256_digest, valid_tag, xet::XetRecipeSummary,
+        CreatedRegistryToken, ECOSYSTEM_OCI, MAX_YANK_REASON_BYTES, PackageError, cell_identity,
+        cells, create_registry, create_registry_token, get_registry_by_id, list_owner_registries,
+        list_registry_tokens, oci::auth::authorize_owner_management, package_storage, protocols,
+        retention, retire_registry, revoke_registry_token, update_registry_policy,
+        valid_image_name, valid_sha256_digest, valid_tag, xet::XetRecipeSummary,
     },
     server::Server,
 };
@@ -1509,6 +1509,13 @@ async fn set_package_yank_handler(
     if input.package.trim().is_empty() || input.version.trim().is_empty() {
         return Err(PackageError::Invalid("package and version are required").into());
     }
+    if input
+        .reason
+        .as_ref()
+        .is_some_and(|reason| reason.len() > MAX_YANK_REASON_BYTES)
+    {
+        return Err(PackageError::Invalid("yank reason is too long").into());
+    }
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
@@ -1719,6 +1726,13 @@ async fn upload_package_asset_handler(
         | PublishPackageOutcome::AssetConflict
         | PublishPackageOutcome::VersionDeleted => {
             Err(PackageError::Conflict("package asset conflicts with existing version").into())
+        }
+        PublishPackageOutcome::FilenameTaken { .. } => Err(PackageError::Conflict(
+            "another package already publishes a file with this name",
+        )
+        .into()),
+        PublishPackageOutcome::TooLarge => {
+            Err(PackageError::Invalid("package metadata is too large").into())
         }
     }
 }

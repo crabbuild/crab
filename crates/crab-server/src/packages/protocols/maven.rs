@@ -10,15 +10,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
-    stage_and_commit_asset, stream_blob_response,
+    indexed_files, indexed_versions, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
-        package_registry::artifacts::{
-            ListActivePackageVersions, PackageAssetRecord, PackageDetail, ResolvePackageAsset,
-            ResolvePackageAssetInput,
-        },
+        package_registry::artifacts::{IndexedFile, ResolvePackageAsset, ResolvePackageAssetInput},
     },
     packages::{ECOSYSTEM_MAVEN, cells, storage::hex_lower},
     server::Server,
@@ -211,9 +208,9 @@ pub(super) async fn dispatch(
                     Address::PackageRegistry(auth.registry.id),
                     None,
                     ResolvePackageAssetInput {
-                        package,
+                        package: Some(package),
                         version: Some(version.to_owned()),
-                        filename: filename.to_owned(),
+                        filename: Some(filename.to_owned()),
                     },
                 )
                 .await?
@@ -266,18 +263,11 @@ async fn build_maven_metadata_xml(
     {
         let snapshot_group = snapshot_group.join(".");
         let package = format!("{snapshot_group}:{snapshot_artifact}");
-        if let Some(stored) = active_versions(server, auth.registry.id, package)
-            .await?
-            .and_then(|detail| {
-                detail
-                    .versions
-                    .into_iter()
-                    .find(|v| v.record.version == *version)
-            })
-        {
-            let (timestamp, build) =
-                latest_snapshot_build(snapshot_artifact, version, &stored.assets)
-                    .ok_or_else(|| ProtocolError::not_found("Maven snapshot metadata not found"))?;
+        // Every stored version has a file, so files say the version is stored.
+        let files = indexed_files(server, &auth, &package, Some(version)).await?;
+        if !files.is_empty() {
+            let (timestamp, build) = latest_snapshot_build(snapshot_artifact, version, &files)
+                .ok_or_else(|| ProtocolError::not_found("Maven snapshot metadata not found"))?;
             return Ok(format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata modelVersion=\"1.1.0\">\n  <groupId>{}</groupId>\n  <artifactId>{}</artifactId>\n  <version>{}</version>\n  <versioning>\n    <snapshot>\n      <timestamp>{timestamp}</timestamp>\n      <buildNumber>{build}</buildNumber>\n    </snapshot>\n    <lastUpdated>{}</lastUpdated>\n  </versioning>\n</metadata>\n",
                 escape_xml(&snapshot_group),
@@ -288,18 +278,17 @@ async fn build_maven_metadata_xml(
         }
     }
     let group = group.join(".");
-    let Some(detail) =
-        active_versions(server, auth.registry.id, format!("{group}:{artifact}")).await?
-    else {
+    let versions = indexed_versions(server, &auth, Some(&format!("{group}:{artifact}"))).await?;
+    if versions.is_empty() {
         return Err(ProtocolError::not_found("Maven metadata not found"));
-    };
+    }
 
-    // Versions arrive newest first; `release` must never name a snapshot.
-    let latest = detail.versions.first().map(|v| v.record.version.as_str());
-    let release = detail
-        .versions
+    // Versions arrive oldest first; `release` must never name a snapshot.
+    let latest = versions.last().map(|v| v.version.as_str());
+    let release = versions
         .iter()
-        .map(|v| v.record.version.as_str())
+        .rev()
+        .map(|v| v.version.as_str())
         .find(|v| !v.ends_with("-SNAPSHOT"));
     let tag = |name: &str, value: Option<&str>| {
         value.map_or_else(String::new, |v| {
@@ -307,16 +296,9 @@ async fn build_maven_metadata_xml(
         })
     };
     let (group, artifact) = (escape_xml(&group), escape_xml(artifact));
-    let versions_xml: String = detail
-        .versions
+    let versions_xml: String = versions
         .iter()
-        .rev()
-        .map(|v| {
-            format!(
-                "      <version>{}</version>\n",
-                escape_xml(&v.record.version)
-            )
-        })
+        .map(|v| format!("      <version>{}</version>\n", escape_xml(&v.version)))
         .collect();
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <groupId>{group}</groupId>\n  <artifactId>{artifact}</artifactId>\n  <versioning>\n{}{}    <versions>\n{versions_xml}    </versions>\n  </versioning>\n</metadata>\n",
@@ -325,29 +307,18 @@ async fn build_maven_metadata_xml(
     ))
 }
 
-async fn active_versions(
-    server: &Server,
-    registry_id: uuid::Uuid,
-    package: String,
-) -> Result<Option<PackageDetail>, ProtocolError> {
-    Ok(cells(server)?
-        .query::<ListActivePackageVersions>(Address::PackageRegistry(registry_id), None, package)
-        .await?
-        .output)
-}
-
 /// Newest `(timestamp, buildNumber)` among a snapshot's deployed files, which
 /// are named `{artifact}-{base}-{yyyyMMdd.HHmmss}-{build}[-{classifier}].{ext}`.
 fn latest_snapshot_build(
     artifact: &str,
     version: &str,
-    assets: &[PackageAssetRecord],
+    files: &[IndexedFile],
 ) -> Option<(String, u64)> {
     let prefix = format!("{artifact}-{}-", version.strip_suffix("-SNAPSHOT")?);
-    assets
+    files
         .iter()
-        .filter_map(|asset| {
-            let rest = asset.filename.strip_prefix(&prefix)?;
+        .filter_map(|file| {
+            let rest = file.filename.strip_prefix(&prefix)?;
             let (timestamp, rest) = rest.split_at_checked(15)?;
             let well_formed = timestamp.bytes().enumerate().all(|(i, b)| {
                 if i == 8 {
@@ -424,9 +395,9 @@ async fn asset_checksum(
             Address::PackageRegistry(auth.registry.id),
             None,
             ResolvePackageAssetInput {
-                package,
+                package: Some(package),
                 version: Some(version.to_owned()),
-                filename: filename.to_owned(),
+                filename: Some(filename.to_owned()),
             },
         )
         .await?

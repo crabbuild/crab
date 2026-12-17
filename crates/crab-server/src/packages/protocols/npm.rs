@@ -13,19 +13,19 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
-    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
+    indexed_versions, public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            DeletePackageTag, DeletePackageTagInput, ListActivePackageVersions, PackageDetail,
-            PackageVersionActionInput, PackageVersionRecord, ResolvePackageAsset,
+            DeletePackageTag, DeletePackageTagInput, IndexedVersion, ListPackageTags,
+            PackageTagView, PackageVersionActionInput, ResolvePackageAsset,
             ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
             SetPackageYankInput, SoftDeletePackageVersion,
         },
     },
-    packages::{ECOSYSTEM_NPM, cell_identity, cells},
+    packages::{ECOSYSTEM_NPM, MAX_YANK_REASON_BYTES, cell_identity, cells},
     server::Server,
 };
 
@@ -77,15 +77,11 @@ pub(super) async fn dispatch(
                 ProtocolAction::Read,
             )
             .await?;
-            let detail = load_npm_detail(&server, auth.registry.id, &package).await?;
-            let tags: Map<String, Value> = detail
-                .map(|d| {
-                    d.tags
-                        .into_iter()
-                        .map(|t| (t.tag, Value::String(t.version)))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let tags: Map<String, Value> = package_tags(&server, &auth, &package)
+                .await?
+                .into_iter()
+                .map(|t| (t.tag, Value::String(t.version)))
+                .collect();
             return Ok(Json(Value::Object(tags)).into_response());
         }
         if let Some(tag) = after.strip_prefix('/')
@@ -126,9 +122,9 @@ pub(super) async fn dispatch(
                 Address::PackageRegistry(auth.registry.id),
                 None,
                 ResolvePackageAssetInput {
-                    package,
+                    package: Some(package),
                     version: None,
-                    filename: filename.to_owned(),
+                    filename: Some(filename.to_owned()),
                 },
             )
             .await?
@@ -159,15 +155,27 @@ pub(super) async fn dispatch(
                 ProtocolAction::Read,
             )
             .await?;
-            let Some(detail) = load_npm_detail(&server, auth.registry.id, &package).await? else {
+            let versions = indexed_versions(&server, &auth, Some(&package)).await?;
+            let Some(newest) = versions.last() else {
                 return Err(ProtocolError::not_found("npm package not found"));
             };
+            let tags = package_tags(&server, &auth, &package).await?;
             let abbreviated = headers
                 .get(header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|accept| accept.contains(NPM_ABBREVIATED_ACCEPT));
-            let base = public_base_url(&headers, &server);
-            let doc = build_packument(&base, &owner, &registry, &detail, abbreviated);
+            // Only full packuments carry the README, the newest version's.
+            let readme = if abbreviated {
+                String::new()
+            } else {
+                description(&server, &auth, newest).await?
+            };
+            let tarballs = format!(
+                "{}/pkg/{owner}/{registry}/npm/{}/-/",
+                public_base_url(&headers, &server),
+                package.replace('/', "%2F")
+            );
+            let doc = build_packument(&tarballs, &package, &versions, &tags, readme, abbreviated);
             let body_bytes = serde_json::to_vec(&doc)
                 .map_err(|_| ProtocolError::unavailable("failed to encode packument"))?;
             let mut resp = if method == Method::HEAD {
@@ -372,16 +380,22 @@ async fn handle_npm_publish(
         .get("homepage")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let description = payload
-        .get("readme")
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty())
+    // npm 7 and later send the README in the version manifest, older clients
+    // beside it.
+    let description = [payload.get("readme"), ver_meta.get("readme")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|readme| !readme.is_empty())
         .unwrap_or(&summary)
         .to_owned();
 
+    // The README is kept once, as the description that full packuments
+    // serve, rather than in the metadata every index page carries.
     let mut clean_meta = ver_meta.clone();
     if let Some(obj) = clean_meta.as_object_mut() {
         obj.remove("dist");
+        obj.remove("readme");
     }
 
     stage_and_commit_asset(
@@ -419,28 +433,30 @@ async fn set_npm_deprecations(
     package: &str,
     versions: &Map<String, Value>,
 ) -> Result<Response, ProtocolError> {
-    let current = load_npm_detail(server, auth.registry.id, package)
-        .await?
-        .map(|detail| detail.versions)
-        .unwrap_or_default();
+    let current = indexed_versions(server, auth, Some(package)).await?;
     // A publish that lost its tarball must still fail rather than look applied.
     if versions
         .keys()
-        .any(|version| !current.iter().any(|v| &v.record.version == version))
+        .any(|version| !current.iter().any(|v| &v.version == version))
     {
         return Err(ProtocolError::bad_request("missing npm _attachments map"));
     }
     for ver in &current {
         let Some(message) = versions
-            .get(&ver.record.version)
+            .get(&ver.version)
             .and_then(|meta| meta.get("deprecated"))
             .and_then(Value::as_str)
         else {
             continue;
         };
+        if message.len() > MAX_YANK_REASON_BYTES {
+            return Err(ProtocolError::bad_request(format!(
+                "deprecation messages are limited to {MAX_YANK_REASON_BYTES} bytes"
+            )));
+        }
         let reason = (!message.is_empty()).then(|| message.to_owned());
         // Clients echo every served message; only changed ones are edits.
-        if reason == deprecation(&ver.record) {
+        if reason == deprecation(ver) {
             continue;
         }
         cells(server)?
@@ -449,7 +465,7 @@ async fn set_npm_deprecations(
                 cell_identity()?,
                 SetPackageYankInput {
                     package: package.to_owned(),
-                    version: ver.record.version.clone(),
+                    version: ver.version.clone(),
                     yanked: reason.is_some(),
                     reason,
                     actor: auth.actor.clone(),
@@ -498,10 +514,11 @@ async fn handle_npm_unpublish(
         }
         (Method::DELETE, None) => {
             let package = normalize_npm_name(target)?;
-            let Some(detail) = load_npm_detail(server, auth.registry.id, &package).await? else {
+            let versions = indexed_versions(server, &auth, Some(&package)).await?;
+            if versions.is_empty() {
                 return Err(ProtocolError::not_found("npm package not found"));
-            };
-            let removed = detail.versions.into_iter().map(|v| v.record.version);
+            }
+            let removed = versions.into_iter().map(|v| v.version);
             (package, removed.collect(), Vec::new())
         }
         (Method::PUT, None) => {
@@ -514,18 +531,18 @@ async fn handle_npm_unpublish(
                 .get("versions")
                 .and_then(Value::as_object)
                 .ok_or_else(|| ProtocolError::bad_request("missing npm versions map"))?;
-            let Some(detail) = load_npm_detail(server, auth.registry.id, &package).await? else {
+            let versions = indexed_versions(server, &auth, Some(&package)).await?;
+            if versions.is_empty() {
                 return Err(ProtocolError::not_found("npm package not found"));
-            };
-            let (remaining, removed): (Vec<String>, Vec<String>) = detail
-                .versions
+            }
+            let (remaining, removed): (Vec<String>, Vec<String>) = versions
                 .into_iter()
-                .map(|v| v.record.version)
+                .map(|v| v.version)
                 .partition(|version| kept.contains_key(version));
             // Deleting a version drops its tags. Keep those the client moved to a
             // remaining version, as npm does for `latest`.
-            let retag = detail
-                .tags
+            let retag = package_tags(server, &auth, &package)
+                .await?
                 .into_iter()
                 .filter(|tag| removed.contains(&tag.version))
                 .filter_map(|tag| {
@@ -583,15 +600,14 @@ fn tarball_package(path: &str) -> Result<String, ProtocolError> {
     }
 }
 
-async fn load_npm_detail(
+async fn package_tags(
     server: &Server,
-    registry_id: uuid::Uuid,
+    auth: &AuthorizedProtocol,
     package: &str,
-) -> Result<Option<PackageDetail>, ProtocolError> {
-    Ok(cells(server)
-        .map_err(ProtocolError::from)?
-        .query::<ListActivePackageVersions>(
-            Address::PackageRegistry(registry_id),
+) -> Result<Vec<PackageTagView>, ProtocolError> {
+    Ok(cells(server)?
+        .query::<ListPackageTags>(
+            Address::PackageRegistry(auth.registry.id),
             None,
             package.to_owned(),
         )
@@ -599,55 +615,74 @@ async fn load_npm_detail(
         .output)
 }
 
+/// A version's description: the README npm published with it.
+async fn description(
+    server: &Server,
+    auth: &AuthorizedProtocol,
+    version: &IndexedVersion,
+) -> Result<String, ProtocolError> {
+    Ok(cells(server)?
+        .query::<ResolvePackageAsset>(
+            Address::PackageRegistry(auth.registry.id),
+            None,
+            ResolvePackageAssetInput {
+                package: Some(version.package.clone()),
+                version: Some(version.version.clone()),
+                filename: None,
+            },
+        )
+        .await?
+        .output
+        .map(|resolved| resolved.version.description)
+        .unwrap_or_default())
+}
+
+/// The packument of `versions`, oldest first, whose tarballs are under
+/// `tarballs`.
 fn build_packument(
-    base_url: &str,
-    owner: &str,
-    registry: &str,
-    detail: &PackageDetail,
+    tarballs: &str,
+    package: &str,
+    versions: &[IndexedVersion],
+    tags: &[PackageTagView],
+    readme: String,
     abbreviated: bool,
 ) -> Value {
     let mut dist_tags = Map::new();
-    for tag in &detail.tags {
+    for tag in tags {
         dist_tags.insert(tag.tag.clone(), Value::String(tag.version.clone()));
     }
     if !dist_tags.contains_key("latest")
-        && let Some(first) = detail.versions.first()
+        && let Some(newest) = versions.last()
     {
-        dist_tags.insert(
-            "latest".to_owned(),
-            Value::String(first.record.version.clone()),
-        );
+        dist_tags.insert("latest".to_owned(), Value::String(newest.version.clone()));
     }
 
     let mut versions_map = Map::new();
     let mut time_map = Map::new();
-    let encoded_pkg = detail.package.replace('/', "%2F");
 
-    for ver in &detail.versions {
+    for ver in versions {
         let mut ver_obj: Map<String, Value> = ver
-            .record
             .metadata_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
             .unwrap_or_default();
 
-        ver_obj.insert("name".into(), Value::String(detail.package.clone()));
-        ver_obj.insert("version".into(), Value::String(ver.record.version.clone()));
-        if let Some(reason) = deprecation(&ver.record) {
+        ver_obj.insert("name".into(), Value::String(package.to_owned()));
+        ver_obj.insert("version".into(), Value::String(ver.version.clone()));
+        if let Some(reason) = deprecation(ver) {
             ver_obj.insert("deprecated".into(), Value::String(reason));
         }
 
-        if let Some(asset) = ver.assets.first() {
-            let tarball = format!(
-                "{base_url}/pkg/{owner}/{registry}/npm/{encoded_pkg}/-/{}",
-                asset.filename
-            );
+        if let Some(file) = &ver.file {
             let mut dist = Map::new();
-            dist.insert("tarball".into(), Value::String(tarball));
-            if let Some(shasum) = &asset.sha1 {
+            dist.insert(
+                "tarball".into(),
+                Value::String(format!("{tarballs}{}", file.filename)),
+            );
+            if let Some(shasum) = &file.sha1 {
                 dist.insert("shasum".into(), Value::String(shasum.clone()));
             }
-            if let Some(sri) = &asset.sha512_sri {
+            if let Some(sri) = &file.sha512_sri {
                 dist.insert("integrity".into(), Value::String(sri.clone()));
             }
             ver_obj.insert("dist".into(), Value::Object(dist));
@@ -674,44 +709,35 @@ fn build_packument(
                     mini.insert(key.to_owned(), v.clone());
                 }
             }
-            versions_map.insert(ver.record.version.clone(), Value::Object(mini));
+            versions_map.insert(ver.version.clone(), Value::Object(mini));
         } else {
-            versions_map.insert(ver.record.version.clone(), Value::Object(ver_obj));
+            versions_map.insert(ver.version.clone(), Value::Object(ver_obj));
         }
 
-        time_map.insert(
-            ver.record.version.clone(),
-            npm_time(ver.record.created_at_ms),
-        );
+        time_map.insert(ver.version.clone(), npm_time(ver.created_at_ms));
     }
-    let modified = detail
-        .versions
+    let modified = versions
         .iter()
-        .map(|v| v.record.updated_at_ms)
-        .chain(detail.tags.iter().map(|t| t.updated_at_ms))
+        .map(|v| v.updated_at_ms)
+        .chain(tags.iter().map(|t| t.updated_at_ms))
         .max()
         .map_or(Value::Null, npm_time);
-    if let Some(created) = detail.versions.iter().map(|v| v.record.created_at_ms).min() {
+    if let Some(created) = versions.iter().map(|v| v.created_at_ms).min() {
         time_map.insert("created".into(), npm_time(created));
     }
     time_map.insert("modified".into(), modified.clone());
 
     if abbreviated {
         json!({
-            "name": detail.package,
+            "name": package,
             "modified": modified,
             "dist-tags": dist_tags,
             "versions": versions_map,
         })
     } else {
-        let readme = detail
-            .versions
-            .first()
-            .map(|v| v.record.description.clone())
-            .unwrap_or_default();
         json!({
-            "_id": detail.package,
-            "name": detail.package,
+            "_id": package,
+            "name": package,
             "dist-tags": dist_tags,
             "versions": versions_map,
             "time": time_map,
@@ -721,9 +747,9 @@ fn build_packument(
 }
 
 /// The `deprecated` message npm clients see for a version; yanks are deprecations.
-fn deprecation(record: &PackageVersionRecord) -> Option<String> {
-    record.yanked.then(|| {
-        record
+fn deprecation(version: &IndexedVersion) -> Option<String> {
+    version.yanked.then(|| {
+        version
             .yank_reason
             .clone()
             .unwrap_or_else(|| "This version has been deprecated".to_owned())

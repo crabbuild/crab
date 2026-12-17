@@ -8,10 +8,23 @@ use super::{
     blobs::{BlobRecord, BlobStorageKind, load_blob, upsert_registry_blob},
     now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
 };
-use crate::cells::{
-    Error, Result,
-    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+use crate::{
+    cells::{
+        Error, Result,
+        application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+    },
+    packages::ECOSYSTEM_RUBYGEMS,
 };
+
+/// Registries created before indexes paged through versions in publication
+/// order, and downloads looked files up by name alone, lack these indexes.
+pub(super) const INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
+ON pkg_assets(filename);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
+ON pkg_versions(package, created_at_ms, version);
+";
 
 pub(super) const UPGRADE_PKG_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS pkg_versions (
@@ -208,7 +221,21 @@ pub(crate) enum PublishPackageOutcome {
     VersionExists,
     AssetConflict,
     VersionDeleted,
+    /// RubyGems clients download `gems/{name}-{version}.gem`, which names a
+    /// gem only while no other gem publishes that file name.
+    FilenameTaken {
+        package: String,
+    },
+    /// The version's record would encode past [`MAX_VERSION_BYTES`], or the
+    /// file's past [`MAX_FILE_BYTES`].
+    TooLarge,
 }
+
+/// The most a version's record encodes to, so any one version fits an index
+/// page, and a download's reply alongside one of its files.
+pub(crate) const MAX_VERSION_BYTES: usize = VERSION_PAGE_BYTES;
+/// The most one file's record encodes to.
+pub(crate) const MAX_FILE_BYTES: usize = 256 * 1024;
 
 pub(crate) struct PublishPackageAsset;
 
@@ -231,8 +258,42 @@ impl Mutation for PublishPackageAsset {
         {
             return Err(Error::Invalid("package publication input is invalid"));
         }
+        if meta.ecosystem == ECOSYSTEM_RUBYGEMS {
+            // Deleted versions keep their file names, so a restore cannot
+            // collide either.
+            let owner = context.query(
+                "SELECT package FROM pkg_assets WHERE filename = ? AND package <> ? LIMIT 1",
+                &[
+                    SqlValue::Text(input.filename.clone()),
+                    SqlValue::Text(input.package.clone()),
+                ],
+            )?;
+            if let Some(row) = owner.rows.first() {
+                return Ok(MutationResult::Rejected(
+                    PublishPackageOutcome::FilenameTaken {
+                        package: req_text(&row[0])?,
+                    },
+                ));
+            }
+        }
 
         let now = now_u64(context.now_ms())?;
+        let asset = PackageAssetRecord {
+            package: input.package.clone(),
+            version: input.version.clone(),
+            filename: input.filename.clone(),
+            digest: input.digest.clone(),
+            sha1: input.sha1,
+            sha512_sri: input.sha512_sri,
+            md5: input.md5,
+            media_type: input.media_type,
+            size: input.size,
+            asset_metadata_json: input.asset_metadata_json,
+            created_at_ms: now,
+        };
+        if serde_json::to_vec(&asset)?.len() > MAX_FILE_BYTES {
+            return Ok(MutationResult::Rejected(PublishPackageOutcome::TooLarge));
+        }
         let existing_version = load_version(context, &input.package, &input.version)?;
         let (publication_id, created_version) = match existing_version {
             Some(ver) => {
@@ -311,6 +372,12 @@ impl Mutation for PublishPackageAsset {
                 (publication_id, true)
             }
         };
+        // Rejection rolls the version's insert or merge back.
+        let stored = load_version(context, &input.package, &input.version)?
+            .ok_or(Error::Invalid("published package version is missing"))?;
+        if serde_json::to_vec(&stored)?.len() > MAX_VERSION_BYTES {
+            return Ok(MutationResult::Rejected(PublishPackageOutcome::TooLarge));
+        }
 
         let (blob, _) = upsert_registry_blob(
             context,
@@ -346,17 +413,17 @@ impl Mutation for PublishPackageAsset {
                     media_type, size, asset_metadata_json, created_at_ms
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
-                    SqlValue::Text(input.package.clone()),
-                    SqlValue::Text(input.version.clone()),
-                    SqlValue::Text(input.filename.clone()),
-                    SqlValue::Text(input.digest.clone()),
-                    opt_sql_text(input.sha1),
-                    opt_sql_text(input.sha512_sri),
-                    opt_sql_text(input.md5),
-                    SqlValue::Text(input.media_type),
-                    SqlValue::Integer(input.size as i64),
-                    opt_sql_text(input.asset_metadata_json),
-                    SqlValue::Integer(now as i64),
+                    SqlValue::Text(asset.package),
+                    SqlValue::Text(asset.version),
+                    SqlValue::Text(asset.filename),
+                    SqlValue::Text(asset.digest),
+                    opt_sql_text(asset.sha1),
+                    opt_sql_text(asset.sha512_sri),
+                    opt_sql_text(asset.md5),
+                    SqlValue::Text(asset.media_type),
+                    SqlValue::Integer(asset.size as i64),
+                    opt_sql_text(asset.asset_metadata_json),
+                    SqlValue::Integer(asset.created_at_ms as i64),
                 ],
             )?;
             true
@@ -598,6 +665,17 @@ impl Mutation for SetPackageYank {
         } else {
             None
         };
+        let updated = PackageVersionRecord {
+            yanked: input.yanked,
+            yank_reason: reason.clone(),
+            updated_at_ms: now,
+            ..existing
+        };
+        if serde_json::to_vec(&updated)?.len() > MAX_VERSION_BYTES {
+            return Err(Error::Invalid(
+                "yank reason makes the package version too large",
+            ));
+        }
         context.query(
             "UPDATE pkg_versions
              SET yanked = ?, yank_reason = ?, updated_at_ms = ?
@@ -625,8 +703,7 @@ impl Mutation for SetPackageYank {
             }),
         )?;
         advance(context)?;
-        let updated = load_version(context, &input.package, &input.version)?;
-        Ok(MutationResult::Success(updated))
+        Ok(MutationResult::Success(Some(updated)))
     }
 }
 
@@ -1016,9 +1093,13 @@ impl Read for GetPackageDetail {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResolvePackageAssetInput {
-    pub package: String,
+    /// Any package's file when unset, for RubyGems, whose file names name
+    /// one gem each.
+    pub package: Option<String>,
+    /// The newest version with a matching file when unset.
     pub version: Option<String>,
-    pub filename: String,
+    /// The version's first file by name when unset.
+    pub filename: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1044,34 +1125,31 @@ impl Read for ResolvePackageAsset {
         if metadata.retired {
             return Ok(None);
         }
-        let asset_rows = match &input.version {
-            Some(version) => context.query(
+        let keys = [
+            ("a.package", input.package),
+            ("a.version", input.version),
+            ("a.filename", input.filename),
+        ];
+        let (columns, parameters): (Vec<_>, Vec<_>) = keys
+            .into_iter()
+            .filter_map(|(column, key)| Some((format!("{column} = ?"), SqlValue::Text(key?))))
+            .unzip();
+        if columns.is_empty() {
+            return Err(Error::Invalid("package asset lookup names no key"));
+        }
+        let asset_rows = context.query(
+            &format!(
                 "SELECT a.package, a.version, a.filename, a.digest, a.sha1, a.sha512_sri, a.md5,
                         a.media_type, a.size, a.asset_metadata_json, a.created_at_ms
                  FROM pkg_assets a
                  JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
-                 WHERE a.package = ? AND a.version = ? AND a.filename = ? AND v.deleted_at_ms IS NULL
+                 WHERE {} AND v.deleted_at_ms IS NULL
+                 ORDER BY v.created_at_ms DESC, a.filename ASC
                  LIMIT 1",
-                &[
-                    SqlValue::Text(input.package.clone()),
-                    SqlValue::Text(version.clone()),
-                    SqlValue::Text(input.filename.clone()),
-                ],
-            )?,
-            None => context.query(
-                "SELECT a.package, a.version, a.filename, a.digest, a.sha1, a.sha512_sri, a.md5,
-                        a.media_type, a.size, a.asset_metadata_json, a.created_at_ms
-                 FROM pkg_assets a
-                 JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
-                 WHERE a.package = ? AND a.filename = ? AND v.deleted_at_ms IS NULL
-                 ORDER BY v.created_at_ms DESC
-                 LIMIT 1",
-                &[
-                    SqlValue::Text(input.package.clone()),
-                    SqlValue::Text(input.filename.clone()),
-                ],
-            )?,
-        };
+                columns.join(" AND ")
+            ),
+            &parameters,
+        )?;
         let Some(row) = asset_rows.rows.first() else {
             return Ok(None);
         };
@@ -1090,12 +1168,51 @@ impl Read for ResolvePackageAsset {
     }
 }
 
-/// A page of a package's versions stops once its rows encode to this many
+/// A page of versions or files stops once its rows encode to this many
 /// bytes, so a page fits a Cell reply whatever its metadata holds.
 const VERSION_PAGE_BYTES: usize = 1024 * 1024;
-/// Every row counts at least this much toward a page, which bounds the rows
-/// one page reads.
+/// Every version row counts at least this much toward a page, which bounds
+/// the rows one page reads.
 const VERSION_ROW_BYTES: usize = 1024;
+/// File rows are smaller, so a page reads more of them.
+const FILE_ROW_BYTES: usize = 256;
+
+/// Selects `columns` from `rows`, a query ordered by `order` that reads at
+/// most one page of rows, keeping the SQL result within its limit: rows stop
+/// once their `text`, counted as at least the row minimum each, passes the
+/// page budget, though the first row always stays. Bind the row minimum
+/// before `rows`' own parameters and the budget after them.
+fn budgeted(columns: &str, rows: &str, text: &str, order: &str) -> String {
+    format!(
+        "SELECT {columns}
+         FROM (
+             SELECT *,
+                    SUM(LENGTH(CAST({text} AS BLOB)) + ?) OVER (ORDER BY {order}) AS running,
+                    ROW_NUMBER() OVER (ORDER BY {order}) AS position
+             FROM ({rows})
+         )
+         WHERE position = 1 OR running <= ?
+         ORDER BY {order}"
+    )
+}
+
+/// Keeps rows in order until their encoded size passes the page budget. The
+/// encoded size decides the page, since escaping can grow a row past its SQL
+/// text, and the first row always stays, so a page is never empty while rows
+/// remain.
+fn fill_page<T: Serialize>(rows: impl IntoIterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut page = Vec::new();
+    let mut bytes = 0usize;
+    for row in rows {
+        let row = row?;
+        bytes = bytes.saturating_add(serde_json::to_vec(&row)?.len());
+        if bytes > VERSION_PAGE_BYTES && !page.is_empty() {
+            break;
+        }
+        page.push(row);
+    }
+    Ok(page)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1113,7 +1230,7 @@ pub(crate) struct PackageVersionPage {
 }
 
 /// Pages through every non-deleted version of one package in version-key
-/// order, for protocols whose indexes name all of a package's versions.
+/// order, for protocols whose indexes carry each version's whole record.
 pub(crate) struct ListPackageVersions;
 
 impl Read for ListPackageVersions {
@@ -1130,31 +1247,20 @@ impl Read for ListPackageVersions {
         if metadata.retired {
             return Ok(page);
         }
-        // The running total keeps the SQL result within its limit; the
-        // encoded size below decides the page, since escaping can grow a row.
         let rows = context.query(
-            "SELECT package, version, display_name, publication_id, summary, description,
-                    license, author, homepage, metadata_json, yanked, yank_reason,
-                    deleted_at_ms, published_by, created_at_ms, updated_at_ms
-             FROM (
-                 SELECT *,
-                        SUM(LENGTH(CAST(display_name || summary || description
-                                        || COALESCE(license, '') || COALESCE(author, '')
-                                        || COALESCE(homepage, '')
-                                        || COALESCE(metadata_json, '')
-                                        || COALESCE(yank_reason, '') || published_by
-                                        AS BLOB)) + ?)
-                            OVER (ORDER BY version) AS running,
-                        ROW_NUMBER() OVER (ORDER BY version) AS position
-                 FROM (
-                     SELECT * FROM pkg_versions
-                     WHERE package = ? AND deleted_at_ms IS NULL AND version > ?
-                     ORDER BY version
-                     LIMIT ?
-                 )
-             )
-             WHERE position = 1 OR running <= ?
-             ORDER BY version",
+            &budgeted(
+                "package, version, display_name, publication_id, summary, description,
+                 license, author, homepage, metadata_json, yanked, yank_reason,
+                 deleted_at_ms, published_by, created_at_ms, updated_at_ms",
+                "SELECT * FROM pkg_versions
+                 WHERE package = ? AND deleted_at_ms IS NULL AND version > ?
+                 ORDER BY version
+                 LIMIT ?",
+                "display_name || summary || description || COALESCE(license, '')
+                 || COALESCE(author, '') || COALESCE(homepage, '')
+                 || COALESCE(metadata_json, '') || COALESCE(yank_reason, '') || published_by",
+                "version",
+            ),
             &[
                 SqlValue::Integer(VERSION_ROW_BYTES as i64),
                 SqlValue::Text(input.package.clone()),
@@ -1163,15 +1269,7 @@ impl Read for ListPackageVersions {
                 SqlValue::Integer(VERSION_PAGE_BYTES as i64),
             ],
         )?;
-        let mut bytes = 0usize;
-        for row in &rows.rows {
-            let record = decode_version(row)?;
-            bytes = bytes.saturating_add(serde_json::to_vec(&record)?.len());
-            if bytes > VERSION_PAGE_BYTES && !page.versions.is_empty() {
-                break;
-            }
-            page.versions.push(record);
-        }
+        page.versions = fill_page(rows.rows.iter().map(|row| decode_version(row)))?;
         let Some(last) = page.versions.last() else {
             return Ok(page);
         };
@@ -1191,38 +1289,34 @@ impl Read for ListPackageVersions {
     }
 }
 
-pub(crate) struct ListActivePackageVersions;
-
-impl Read for ListActivePackageVersions {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 50;
-    type Input = String;
-    type Output = Option<PackageDetail>;
-
-    fn execute(context: &mut Transaction<'_>, package: String) -> Result<Self::Output> {
-        GetPackageDetail::execute(
-            context,
-            GetPackageDetailInput {
-                package,
-                include_deleted: false,
-            },
-        )
-    }
-}
-
-/// The most versions one index lists. Past it an index refuses rather than
-/// omit versions, which also bounds the pages one request reads.
-pub(crate) const MAX_INDEXED_VERSIONS: usize = 20_000;
-
-/// One non-deleted version in an index, with its first asset's digest.
+/// One non-deleted version in an index.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IndexedVersion {
     pub package: String,
     pub version: String,
+    pub display_name: String,
     pub yanked: bool,
+    pub yank_reason: Option<String>,
     pub metadata_json: Option<String>,
-    pub digest: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    /// The version's first file by name: its only one in formats that
+    /// publish one file per version.
+    pub file: Option<IndexedFile>,
+}
+
+/// One file as an index lists it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedFile {
+    pub version: String,
+    pub filename: String,
+    pub digest: String,
+    pub sha1: Option<String>,
+    pub sha512_sri: Option<String>,
+    pub md5: Option<String>,
+    pub size: u64,
 }
 
 /// The last version of a page, where the next page starts. The default
@@ -1253,9 +1347,8 @@ pub(crate) struct IndexedVersionPage {
 
 /// Pages through non-deleted versions, each package's in publication order,
 /// for protocols whose indexes name every version of one package or of the
-/// whole registry. Both scopes page the same rows the same way, so an index
-/// built from one matches the other. Pages keep [`ListPackageVersions`]'s
-/// byte budget.
+/// whole registry. Both scopes list a package's versions alike, so an index
+/// built from one matches the other.
 pub(crate) struct ListRegistryVersions;
 
 impl Read for ListRegistryVersions {
@@ -1272,92 +1365,183 @@ impl Read for ListRegistryVersions {
         if metadata.retired {
             return Ok(page);
         }
-        let scope = match input.package {
-            Some(_) => "AND v.package = ?",
-            None => "",
+        // Both predicates seek `pkg_versions_by_publication` to the page.
+        let predicate = match input.package {
+            Some(_) => "v.package = ? AND (v.created_at_ms, v.version) > (?, ?)",
+            None => "(v.package, v.created_at_ms, v.version) > (?, ?, ?)",
         };
         let after = |position: &IndexedPosition| {
-            let mut parameters = vec![
-                SqlValue::Text(position.package.clone()),
+            let package = input.package.as_ref().unwrap_or(&position.package);
+            vec![
+                SqlValue::Text(package.clone()),
                 SqlValue::Integer(position.created_at_ms as i64),
                 SqlValue::Text(position.version.clone()),
-            ];
-            parameters.extend(input.package.clone().map(SqlValue::Text));
-            parameters
+            ]
         };
-        let start = input.after.unwrap_or_default();
+        let start = input.after.clone().unwrap_or_default();
         let mut parameters = vec![SqlValue::Integer(VERSION_ROW_BYTES as i64)];
         parameters.extend(after(&start));
         parameters.extend([
             SqlValue::Integer((VERSION_PAGE_BYTES / VERSION_ROW_BYTES + 1) as i64),
             SqlValue::Integer(VERSION_PAGE_BYTES as i64),
         ]);
-        // As in ListPackageVersions, the running total keeps the SQL result
-        // within its limit and the encoded size below decides the page.
         let rows = context.query(
-            &format!(
-                "SELECT package, version, yanked, metadata_json, digest, created_at_ms
-                 FROM (
-                     SELECT *,
-                            SUM(LENGTH(CAST(package || version || COALESCE(metadata_json, '')
-                                            || COALESCE(digest, '') AS BLOB)) + ?)
-                                OVER (ORDER BY package, created_at_ms, version) AS running,
-                            ROW_NUMBER() OVER (ORDER BY package, created_at_ms, version)
-                                AS position
-                     FROM (
-                         SELECT v.package, v.version, v.yanked, v.metadata_json,
-                                v.created_at_ms,
-                                (SELECT a.digest FROM pkg_assets a
-                                 WHERE a.package = v.package AND a.version = v.version
-                                 ORDER BY a.filename ASC
-                                 LIMIT 1) AS digest
-                         FROM pkg_versions v
-                         WHERE v.deleted_at_ms IS NULL
-                           AND (v.package, v.created_at_ms, v.version) > (?, ?, ?) {scope}
-                         ORDER BY v.package, v.created_at_ms, v.version
-                         LIMIT ?
-                     )
-                 )
-                 WHERE position = 1 OR running <= ?
-                 ORDER BY package, created_at_ms, version"
+            &budgeted(
+                "package, version, display_name, yanked, yank_reason, metadata_json,
+                 created_at_ms, updated_at_ms, filename, digest, sha1, sha512_sri, md5, size",
+                &format!(
+                    "SELECT v.package, v.version, v.display_name, v.yanked, v.yank_reason,
+                            v.metadata_json, v.created_at_ms, v.updated_at_ms, a.filename,
+                            a.digest, a.sha1, a.sha512_sri, a.md5, a.size
+                     FROM pkg_versions v
+                     LEFT JOIN pkg_assets a
+                       ON a.package = v.package AND a.version = v.version
+                      AND a.filename = (SELECT MIN(f.filename) FROM pkg_assets f
+                                        WHERE f.package = v.package AND f.version = v.version)
+                     WHERE {predicate} AND v.deleted_at_ms IS NULL
+                     ORDER BY v.package, v.created_at_ms, v.version
+                     LIMIT ?"
+                ),
+                "package || version || display_name || COALESCE(yank_reason, '')
+                 || COALESCE(metadata_json, '') || COALESCE(filename, '')
+                 || COALESCE(digest, '') || COALESCE(sha1, '') || COALESCE(sha512_sri, '')
+                 || COALESCE(md5, '')",
+                "package, created_at_ms, version",
             ),
             &parameters,
         )?;
-        let mut bytes = 0usize;
-        let mut last = None;
-        for row in &rows.rows {
-            let version = IndexedVersion {
-                package: req_text(&row[0])?,
-                version: req_text(&row[1])?,
-                yanked: req_u64(&row[2])? != 0,
-                metadata_json: opt_text(&row[3])?,
-                digest: opt_text(&row[4])?,
-            };
-            bytes = bytes.saturating_add(serde_json::to_vec(&version)?.len());
-            if bytes > VERSION_PAGE_BYTES && !page.versions.is_empty() {
-                break;
-            }
-            last = Some(IndexedPosition {
-                package: version.package.clone(),
-                created_at_ms: req_u64(&row[5])?,
-                version: version.version.clone(),
-            });
-            page.versions.push(version);
-        }
-        let Some(last) = last else {
+        page.versions = fill_page(rows.rows.iter().map(|row| decode_indexed(row)))?;
+        let Some(last) = page.versions.last() else {
             return Ok(page);
+        };
+        let last = IndexedPosition {
+            package: last.package.clone(),
+            created_at_ms: last.created_at_ms,
+            version: last.version.clone(),
         };
         let remaining = context.query(
             &format!(
                 "SELECT 1 FROM pkg_versions v
-                 WHERE v.deleted_at_ms IS NULL
-                   AND (v.package, v.created_at_ms, v.version) > (?, ?, ?) {scope}
+                 WHERE {predicate} AND v.deleted_at_ms IS NULL
                  LIMIT 1"
             ),
             &after(&last),
         )?;
         page.next = (!remaining.rows.is_empty()).then_some(last);
         Ok(page)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListPackageFilesInput {
+    pub package: String,
+    /// One version's files, or every version's.
+    pub version: Option<String>,
+    /// The version and file name of the previous page's last file.
+    pub after: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedFilePage {
+    pub files: Vec<IndexedFile>,
+    pub more: bool,
+}
+
+/// Pages through the files of one package's non-deleted versions, or of one
+/// version, in version-key and file-name order, for indexes that list every
+/// file rather than each version's first.
+pub(crate) struct ListPackageFiles;
+
+impl Read for ListPackageFiles {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 56;
+    type Input = ListPackageFilesInput;
+    type Output = IndexedFilePage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = IndexedFilePage::default();
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(page);
+        };
+        if metadata.retired {
+            return Ok(page);
+        }
+        // Both predicates seek the primary key to the page.
+        let predicate = match input.version {
+            Some(_) => "a.package = ? AND a.version = ? AND a.filename > ?",
+            None => "a.package = ? AND (a.version, a.filename) > (?, ?)",
+        };
+        let after = |(version, filename): (String, String)| {
+            vec![
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.version.clone().unwrap_or(version)),
+                SqlValue::Text(filename),
+            ]
+        };
+        let mut parameters = vec![SqlValue::Integer(FILE_ROW_BYTES as i64)];
+        parameters.extend(after(input.after.clone().unwrap_or_default()));
+        parameters.extend([
+            SqlValue::Integer((VERSION_PAGE_BYTES / FILE_ROW_BYTES + 1) as i64),
+            SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+        ]);
+        let rows = context.query(
+            &budgeted(
+                "version, filename, digest, sha1, sha512_sri, md5, size",
+                &format!(
+                    "SELECT a.version, a.filename, a.digest, a.sha1, a.sha512_sri, a.md5, a.size
+                     FROM pkg_assets a
+                     JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
+                     WHERE {predicate} AND v.deleted_at_ms IS NULL
+                     ORDER BY a.version, a.filename
+                     LIMIT ?"
+                ),
+                "version || filename || digest || COALESCE(sha1, '') || COALESCE(sha512_sri, '')
+                 || COALESCE(md5, '')",
+                "version, filename",
+            ),
+            &parameters,
+        )?;
+        page.files = fill_page(rows.rows.iter().map(|row| {
+            let [version, file @ ..] = row.as_slice() else {
+                return Err(Error::Invalid("package file row is invalid"));
+            };
+            decode_file(&req_text(version)?, file)
+        }))?;
+        let Some(last) = page.files.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                &format!(
+                    "SELECT 1 FROM pkg_assets a
+                     JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
+                     WHERE {predicate} AND v.deleted_at_ms IS NULL
+                     LIMIT 1"
+                ),
+                &after((last.version.clone(), last.filename.clone())),
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
+    }
+}
+
+/// The tags on one package's non-deleted versions.
+pub(crate) struct ListPackageTags;
+
+impl Read for ListPackageTags {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 57;
+    type Input = String;
+    type Output = Vec<PackageTagView>;
+
+    fn execute(context: &mut Transaction<'_>, package: String) -> Result<Self::Output> {
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => load_pkg_tags(context, &package),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 
@@ -1544,6 +1728,55 @@ fn decode_asset(row: &[SqlValue]) -> Result<PackageAssetRecord> {
         size: req_u64(size)?,
         asset_metadata_json: opt_text(asset_metadata_json)?,
         created_at_ms: req_u64(created_at_ms)?,
+    })
+}
+
+fn decode_indexed(row: &[SqlValue]) -> Result<IndexedVersion> {
+    let [
+        package,
+        version,
+        display_name,
+        yanked,
+        yank_reason,
+        metadata_json,
+        created_at_ms,
+        updated_at_ms,
+        file @ ..,
+    ] = row
+    else {
+        return Err(Error::Invalid("indexed package version row is invalid"));
+    };
+    let version = req_text(version)?;
+    // The file's columns are NULL for a version without files.
+    let file = match file.first() {
+        Some(SqlValue::Null) => None,
+        _ => Some(decode_file(&version, file)?),
+    };
+    Ok(IndexedVersion {
+        package: req_text(package)?,
+        version,
+        display_name: req_text(display_name)?,
+        yanked: req_u64(yanked)? != 0,
+        yank_reason: opt_text(yank_reason)?,
+        metadata_json: opt_text(metadata_json)?,
+        created_at_ms: req_u64(created_at_ms)?,
+        updated_at_ms: req_u64(updated_at_ms)?,
+        file,
+    })
+}
+
+fn decode_file(version: &str, row: &[SqlValue]) -> Result<IndexedFile> {
+    let [filename, digest, sha1, sha512_sri, md5, size] = row else {
+        return Err(Error::Invalid("indexed package file row is invalid"));
+    };
+    Ok(IndexedFile {
+        version: version.to_owned(),
+        filename: req_text(filename)?,
+        digest: req_text(digest)?,
+        sha1: opt_text(sha1)?,
+        sha512_sri: opt_text(sha512_sri)?,
+        md5: opt_text(md5)?,
+        size: req_u64(size)?,
     })
 }
 

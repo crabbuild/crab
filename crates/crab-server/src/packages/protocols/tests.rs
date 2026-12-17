@@ -1969,3 +1969,75 @@ async fn rubygems_yank_withdraws_the_version_from_indexes_and_downloads() {
     );
     close(&server).await;
 }
+
+/// npm 7 and later send each version's README inside its manifest. The full
+/// packument serves the newest README once, at its top, and keeps READMEs out
+/// of version objects, which every index page carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn npm_packument_serves_the_newest_readme_once() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let registry = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Public).await;
+    let token = create_token(&app, registry.id, "npm-ci", TokenScope::Write).await;
+    for version in ["1.0.0", "1.1.0"] {
+        let tarball = format!("readme-demo {version} tarball");
+        let publish = json!({
+            "_id": "readme-demo",
+            "name": "readme-demo",
+            "dist-tags": { "latest": version },
+            "versions": {
+                version: {
+                    "name": "readme-demo",
+                    "version": version,
+                    "readme": format!("# readme-demo {version}")
+                }
+            },
+            "_attachments": {
+                format!("readme-demo-{version}.tgz"): {
+                    "content_type": "application/octet-stream",
+                    "data": STANDARD.encode(&tarball),
+                    "length": tarball.len()
+                }
+            }
+        });
+        let published = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/pkg/acme/js/npm/readme-demo")
+                    .header("host", "localhost:8788")
+                    .header(header::AUTHORIZATION, bearer(&token.secret))
+                    .header("content-type", "application/json")
+                    .body(Body::from(publish.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(published.status(), StatusCode::CREATED);
+    }
+    let packument = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/pkg/acme/js/npm/readme-demo")
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let packument = json_body(packument).await;
+    let version_readmes: Vec<Option<Value>> = packument["versions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|version| version.get("readme").cloned())
+        .collect();
+    assert_eq!(
+        (packument["readme"].clone(), version_readmes),
+        (json!("# readme-demo 1.1.0"), vec![None, None])
+    );
+    close(&server).await;
+}

@@ -3,8 +3,10 @@ use uuid::Uuid;
 use super::{
     CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
     artifacts::{
-        ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
-        ListRegistryVersionsInput, PublishPackageAsset, PublishPackageAssetInput,
+        ListPackageFiles, ListPackageFilesInput, ListPackageVersions, ListPackageVersionsInput,
+        ListRegistryVersions, ListRegistryVersionsInput, PublishPackageAsset,
+        PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
+        ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
     },
     blobs::{
         BlobStorageKind, CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput,
@@ -25,7 +27,7 @@ use super::{
     },
 };
 use crate::cells::{
-    Address, MutationIdentity, Result,
+    Address, Error, MutationIdentity, Result,
     application::{Mutation, MutationResult, SqlValue, Transaction},
     package_registry_catalog::{
         ActivateRegistry, ActivateRegistryInput, BeginRetireRegistry, FinishRetireRegistry,
@@ -696,12 +698,13 @@ async fn shutdown(node: runtime::RunningCells) {
     .unwrap();
 }
 
-/// Rows within the SQL budget whose escaped text alone would overflow one
-/// reply still page through, one row at a time.
+/// Rows within the SQL budget whose escaped text fills a page on its own
+/// still page through, one row at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn version_pages_stay_within_the_reply_limit() {
-    // A control character takes six bytes once escaped in a reply.
-    let description = "\u{1}".repeat(250_000);
+    // A control character takes six bytes once escaped in a reply, so each
+    // version encodes to just under its limit.
+    let description = "\u{1}".repeat(170_000);
     let assets = ["1.0.0", "2.0.0", "3.0.0"].map(|version| PublishPackageAssetInput {
         description: description.clone(),
         ..asset("crab.lib", version)
@@ -740,11 +743,12 @@ async fn version_pages_stay_within_the_reply_limit() {
 }
 
 /// Index pages cover every version, of the whole registry or of one package,
-/// even when each row's escaped metadata fills a reply on its own.
+/// even when each row's escaped metadata fills a page on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn index_pages_cover_every_version_within_the_reply_limit() {
-    // A control character takes six bytes once escaped in a reply.
-    let metadata = "\u{1}".repeat(250_000);
+    // A control character takes six bytes once escaped in a reply, so each
+    // version encodes to just under its limit.
+    let metadata = "\u{1}".repeat(170_000);
     let assets = [
         ("crab_a", "1.0.0"),
         ("crab_a", "2.0.0"),
@@ -796,6 +800,237 @@ async fn index_pages_cover_every_version_within_the_reply_limit() {
                 vec!["crab_b 1.0.0"]
             ],
             vec![vec!["crab_a 1.0.0"], vec!["crab_a 2.0.0"]],
+        ]
+    );
+    shutdown(node).await;
+}
+
+/// File pages cover every file, of a package or of one version, even when a
+/// few files' escaped names fill a reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_pages_cover_every_file_within_the_reply_limit() {
+    // A control character takes six bytes once escaped in a reply.
+    let padding = "\u{1}".repeat(40_000);
+    let assets = ["1.0.0", "2.0.0"]
+        .into_iter()
+        .flat_map(|version| (0..5).map(move |file| (version, file)))
+        .map(|(version, file)| PublishPackageAssetInput {
+            filename: format!("{file}{padding}"),
+            allow_multi_asset: true,
+            ..asset("crab", version)
+        })
+        .collect();
+    let (_local, node, addr) = registry_with("maven", assets).await;
+
+    let mut listed = Vec::new();
+    for version in [None, Some("2.0.0")] {
+        let mut pages = Vec::new();
+        let mut after = None;
+        loop {
+            let page = node
+                .client
+                .query::<ListPackageFiles>(
+                    addr,
+                    None,
+                    ListPackageFilesInput {
+                        package: "crab".into(),
+                        version: version.map(str::to_owned),
+                        after,
+                    },
+                )
+                .await
+                .unwrap()
+                .output;
+            after = page
+                .files
+                .last()
+                .map(|file| (file.version.clone(), file.filename.clone()));
+            pages.push(
+                page.files
+                    .iter()
+                    .map(|file| format!("{} {}", file.version, &file.filename[..1]))
+                    .collect::<Vec<_>>(),
+            );
+            if !page.more {
+                break;
+            }
+        }
+        listed.push(pages);
+    }
+    assert_eq!(
+        listed,
+        [
+            vec![
+                vec!["1.0.0 0", "1.0.0 1", "1.0.0 2", "1.0.0 3"],
+                vec!["1.0.0 4", "2.0.0 0", "2.0.0 1", "2.0.0 2"],
+                vec!["2.0.0 3", "2.0.0 4"],
+            ],
+            vec![
+                vec!["2.0.0 0", "2.0.0 1", "2.0.0 2", "2.0.0 3"],
+                vec!["2.0.0 4"],
+            ],
+        ]
+    );
+    shutdown(node).await;
+}
+
+/// Publication refuses a version or a file whose record would not fit one
+/// index page, and keeps nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn publication_refuses_records_that_would_overflow_an_index_page() {
+    let (_local, node, addr) = registry_with("npm", Vec::new()).await;
+    // A control character takes six bytes once escaped in a reply.
+    let oversized = [
+        PublishPackageAssetInput {
+            metadata_json: Some("\u{1}".repeat(180_000)),
+            ..asset("crab", "1.0.0")
+        },
+        PublishPackageAssetInput {
+            filename: "\u{1}".repeat(50_000),
+            ..asset("crab", "1.0.0")
+        },
+    ];
+    let mut outcomes = Vec::new();
+    for input in oversized {
+        let outcome = node
+            .client
+            .command::<PublishPackageAsset>(addr, id(), input)
+            .await
+            .unwrap()
+            .output;
+        outcomes.push(outcome);
+    }
+    let stored = node
+        .client
+        .query::<ListRegistryVersions>(
+            addr,
+            None,
+            ListRegistryVersionsInput {
+                package: None,
+                after: None,
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .versions;
+    assert_eq!(
+        (outcomes, stored),
+        (vec![PublishPackageOutcome::TooLarge; 2], Vec::new())
+    );
+    shutdown(node).await;
+}
+
+/// A yank reason cannot grow a version past what one index page holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn yanking_refuses_a_reason_that_would_overflow_an_index_page() {
+    let (_local, node, addr) = registry_with("npm", vec![asset("crab", "1.0.0")]).await;
+    let result = node
+        .client
+        .command::<SetPackageYank>(
+            addr,
+            id(),
+            SetPackageYankInput {
+                package: "crab".into(),
+                version: "1.0.0".into(),
+                yanked: true,
+                // A control character takes six bytes once escaped in a reply.
+                reason: Some("\u{1}".repeat(180_000)),
+                actor: "local".into(),
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    shutdown(node).await;
+}
+
+/// RubyGems downloads name a gem by file name alone, so a second gem cannot
+/// publish a file name that another gem holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn rubygems_refuses_a_file_name_another_gem_publishes() {
+    // `a-1-2.gem` reads as gem `a-1` at 2 or as gem `a` at 1-2.
+    let first = PublishPackageAssetInput {
+        filename: "a-1-2.gem".into(),
+        ..asset("a-1", "2")
+    };
+    let (_local, node, addr) = registry_with("rubygems", vec![first]).await;
+    let outcome = node
+        .client
+        .command::<PublishPackageAsset>(
+            addr,
+            id(),
+            PublishPackageAssetInput {
+                filename: "a-1-2.gem".into(),
+                ..asset("a", "1-2")
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        outcome,
+        PublishPackageOutcome::FilenameTaken {
+            package: "a-1".into()
+        }
+    );
+    shutdown(node).await;
+}
+
+/// An asset lookup finds a file by any combination of package, version and
+/// file name, taking a version's first file when no name is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn asset_lookups_match_any_combination_of_keys() {
+    let assets = vec![
+        PublishPackageAssetInput {
+            filename: "b.crate".into(),
+            allow_multi_asset: true,
+            ..asset("crab", "1.0.0")
+        },
+        PublishPackageAssetInput {
+            filename: "a.crate".into(),
+            allow_multi_asset: true,
+            ..asset("crab", "1.0.0")
+        },
+        PublishPackageAssetInput {
+            filename: "c.gem".into(),
+            ..asset("crab", "2.0.0")
+        },
+    ];
+    let (_local, node, addr) = registry_with("cargo", assets).await;
+    let lookups = [
+        (None, None, Some("c.gem")),
+        (Some("crab"), Some("1.0.0"), None),
+        (Some("crab"), None, Some("b.crate")),
+        (None, None, Some("missing.gem")),
+    ];
+    let mut found = Vec::new();
+    for (package, version, filename) in lookups {
+        let resolved = node
+            .client
+            .query::<ResolvePackageAsset>(
+                addr,
+                None,
+                ResolvePackageAssetInput {
+                    package: package.map(str::to_owned),
+                    version: version.map(str::to_owned),
+                    filename: filename.map(str::to_owned),
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        found.push(
+            resolved
+                .map(|resolved| format!("{} {}", resolved.asset.version, resolved.asset.filename)),
+        );
+    }
+    assert_eq!(
+        found,
+        [
+            Some("2.0.0 c.gem".to_owned()),
+            Some("1.0.0 a.crate".to_owned()),
+            Some("1.0.0 b.crate".to_owned()),
+            None,
         ]
     );
     shutdown(node).await;
