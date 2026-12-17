@@ -576,7 +576,7 @@ Release those guards only after durable roots exist or a proven nonpublication.
 No later background task may try to pin a SHA already left unprotected.
 
 The target recovery protocol below still needs automatic reconciliation,
-reference accounting and safe cleanup. Manual dispatch currently requires
+reference accounting for shared roots and automatic cleanup. Manual dispatch currently requires
 the original request to retry an uncertain capture.
 
 Capture intent records the plan, exact before/after values and expected roots.
@@ -1856,11 +1856,15 @@ Only the matching attempt can record the grant for still-queued jobs before
 the queue deadline. Replay cannot shrink the accepted set. Cancellation
 preempts delivery and removes the affected receipts in the same transaction
 as the job changes. The Repository delivers any surviving set again.
-Run detail reports `reserved_jobs` and `permits_pending`. A stale delivery
-cannot return another attempt's capacity. Cancellation acknowledgement
-can release queued work because no sandbox submission is possible yet.
-Once execution is enabled, a job must keep its permit until the executor
-confirms a pre-submission refusal or retirement of the allocation.
+Run detail reports `reserved_jobs`, `permits_pending` and `executor_jobs`.
+A private Repository command binds an acknowledged reservation to the
+immutable attempt, job, executor and manifest before open. Retries
+reconcile the same name. The ledger keeps one charge while either the
+queue or the executor holds the job. An unknown outcome retains it.
+A typed open refusal before allocation or a newer Deleted record for
+the exact bound generation clears the executor claim. A terminal receipt
+waits for cleanup. These state transitions use the native Repository.
+The production runner still has to supply trusted catalog observations.
 
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
@@ -1883,7 +1887,7 @@ This is more restrictive than the proposed 256 KiB product budget.
 Remaining work includes observing changes between manual captures, full
 expression support, promotion after runtime results, running-job cancellation,
 trusted catalog and image selection, execution leases and the handoff
-from queued reservations to running-job permits. A deletion and re-add
+from the permit ledger to an authenticated runner. A deletion and re-add
 between captures is invisible to the registry. The unsigned planning catalog
 cannot authorize execution. Automatic capture and check selection remain
 Phase 4 work.
@@ -2003,9 +2007,9 @@ generation and execution scope, then fixes the command digest at submission.
 An ambiguous open keeps its charge. Only a proven open refusal before
 allocation or a matching deletion record releases it. A lost retirement
 reply can be reconciled from that record before returning the saved result.
-These two fixture slots are local to the trusted parent. Connecting
-Repository grants to this lifecycle, a production log sink and the
-runner role remains open.
+The two fixture slots remain local to the trusted parent. The Repository
+has a separate durable executor claim. Connecting it to this parent,
+a production log sink and the runner role remains open.
 
 Keep this phase's source-free fixture isolated. Public project execution remains
 closed until Phase 3 installs its machine-grant and checkout boundaries.
@@ -2047,8 +2051,15 @@ only establishes eligibility. The server verifies both creates against
 the plan receipt and records its transaction ID with the run. A retry
 can finish confirmation without resolving a moved branch. A tracked task
 drains leases even if the client disconnects. An uncertain capture stays
-charged pending recovery. There is no automatic reconciliation or expiry
-yet. The Git refs survive cancellation and terminal delivery.
+charged pending recovery. The Git refs survive cancellation and terminal
+delivery. After 30 days from admission, the private
+[cleanup route](../../../crates/crab-server/docs/checks.md#queue-a-manual-run-for-planning)
+can freeze a finished manual run with no outstanding charges, verify its
+original publication, and remove both refs in one fenced transaction.
+Retries recover the deletion receipt. The submission identity stays
+permanent. Cleanup targets one run because manual events have a single
+attempt and no checkout grants. Automatic reconciliation, scheduled
+collection and accounting for shared roots remain open.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one

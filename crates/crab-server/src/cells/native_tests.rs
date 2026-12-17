@@ -544,6 +544,84 @@ jobs:
     assert!(waiting.permitted.is_empty());
     let revision = received(&node.client, &matrix, 0).await;
     received(&node.client, &second, 0).await;
+    use crate::cells::repository::actions::permits::{
+        Assignment, Evidence, ExecutorPermit, Receipt,
+    };
+    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
+    let assignment = Assignment {
+        run: matrix.run.clone(),
+        job: 0,
+        executor: "a".repeat(64),
+        manifest: "b".repeat(64),
+    };
+    let update = async |client: &CellClient, assignment: Assignment, evidence| {
+        client
+            .command::<ExecutorPermit>(
+                repository,
+                identity(),
+                ExecutorPermit {
+                    assignment,
+                    evidence,
+                },
+            )
+            .await
+    };
+    let lookup = async |client: &CellClient| {
+        client
+            .query::<Lookup>(repository, None, matrix.run.key.run)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lookup(&node.client).await.grant_at.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Receipt::Reserve(name) = update(&node.client, assignment.clone(), Evidence::Open)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing reservation");
+    };
+    assert_eq!(
+        update(&node.client, assignment.clone(), Evidence::Open)
+            .await
+            .unwrap()
+            .output,
+        Receipt::Reconcile(name.clone())
+    );
+    assert!(matches!(
+        update(
+            &node.client,
+            assignment.clone(),
+            Evidence::OpenRefused(SandboxFailureKind::Unknown)
+        )
+        .await,
+        Err(Error::RequestConflict)
+    ));
+    let mut allocation = SandboxAllocation {
+        name,
+        parent_incarnation: "e".repeat(32),
+        generation: 1,
+        revision: 2,
+        binding: "SANDBOXES".into(),
+        parameters_digest: "c".repeat(64),
+        execution_name: format!("sandbox-{}", "f".repeat(64)),
+        execution_scope: format!("Sandbox:sandbox-{}", "f".repeat(64)),
+        state: SandboxAllocationState::Ready,
+    };
+    update(
+        &node.client,
+        assignment.clone(),
+        Evidence::Catalog(allocation.clone()),
+    )
+    .await
+    .unwrap();
     stop(node.node).await;
     let restored = runtime::test_node(local.path(), address).await;
     let client = &restored.client;
@@ -583,7 +661,54 @@ jobs:
     let replace =
         |group: &str| single.replace("work: {", &format!("work: {{concurrency: {group}, "));
     let replacement = submit(client, &replace("build-a")).await;
-    // The oldest waiter gets the slot when ActionRun confirms cancellation.
+    // The queue has cancelled the leg but a restarted executor still owns it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !permits(matrix.run.key.run).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lookup(client).await.executing, [0].into());
+    allocation.revision += 1;
+    allocation.state = SandboxAllocationState::Deleted;
+    let mut other = allocation.clone();
+    other.generation += 1;
+    for evidence in [
+        Evidence::Catalog(other),
+        Evidence::OpenRefused(SandboxFailureKind::Capacity),
+        Evidence::OpenRefused(SandboxFailureKind::Unknown),
+    ] {
+        assert!(matches!(
+            update(client, assignment.clone(), evidence).await,
+            Err(Error::RequestConflict)
+        ));
+    }
+    let mut changed = assignment.clone();
+    changed.executor = "d".repeat(64);
+    assert!(matches!(
+        update(client, changed, Evidence::Catalog(allocation.clone())).await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(permits(waiting.run.key.run).await.is_empty());
+    let release = async || {
+        update(
+            client,
+            assignment.clone(),
+            Evidence::Catalog(allocation.clone()),
+        )
+        .await
+        .unwrap()
+        .output
+    };
+    for _ in 0..2 {
+        assert_eq!(release().await, Receipt::Recorded);
+    }
+    assert!(matches!(
+        update(client, assignment.clone(), Evidence::Open).await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(lookup(client).await.executing.is_empty());
     let wait_permit = async |id| {
         tokio::time::timeout(Duration::from_secs(20), async {
             while permits(id).await.is_empty() {

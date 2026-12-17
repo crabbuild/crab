@@ -1,4 +1,7 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
+pub(crate) mod permits;
+pub(crate) mod retention;
+
 use super::collaboration::lifecycle::{
     LifecycleStatus, PrepareLifecycleInput, PrepareLifecycleOutcome,
 };
@@ -11,6 +14,12 @@ use crate::cells::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
+
+#[cfg(not(test))]
+const SOURCE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+// Exercise publication after the age boundary in the HTTP fixture.
+#[cfg(test)]
+const SOURCE_RETENTION_MS: i64 = 1000;
 
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
@@ -186,11 +195,13 @@ pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
     pub finished: bool,
+    pub source: retention::Source,
     groups: BTreeMap<String, Option<usize>>,
     unclaimed: BTreeMap<usize, String>,
     waiting: BTreeSet<usize>,
     pub permitted: BTreeSet<usize>,
-    grant_at: Option<i64>,
+    pub executing: BTreeSet<usize>,
+    pub(in crate::cells) grant_at: Option<i64>,
     cancellation: Option<Scope>,
     stop: Option<Stop>,
 }
@@ -475,6 +486,7 @@ impl Mutation for Admit {
             owner_epoch: binding.owner_epoch,
             plan_digest: plan.digest()?,
             queued_ms: now,
+            source_expires_ms: now + SOURCE_RETENTION_MS,
             queue_deadline_ms: now + QUEUE_MS,
             deadline_ms: now + 21_600_000,
         };
@@ -482,10 +494,12 @@ impl Mutation for Admit {
             run: run.clone(),
             pending: true,
             finished: false,
+            source: retention::Source::Retained,
             groups: BTreeMap::new(),
             unclaimed: BTreeMap::new(),
             waiting: BTreeSet::new(),
             permitted: BTreeSet::new(),
+            executing: BTreeSet::new(),
             grant_at: None,
             stop: None,
             cancellation: None,
@@ -628,8 +642,16 @@ impl State {
                 .is_some_and(|r| r.epoch == row.run.owner_epoch)
     }
 
-    // No sandbox can be submitted yet. Only ActionRun's acknowledged removal
-    // of queued work or its terminal receipt can return these reservations.
+    fn release(&mut self, count: usize) -> Result<()> {
+        self.occupied = self
+            .occupied
+            .checked_sub(count)
+            .ok_or(Error::Invalid("Actions permit underflow"))?;
+        Ok(())
+    }
+
+    // A cancelled job disappears from queue demand while its executor may
+    // still own a sandbox. Count the union so cleanup cannot oversubscribe.
     fn reconcile(
         &mut self,
         ctx: &mut Transaction<'_>,
@@ -644,12 +666,9 @@ impl State {
                 }
             }
         }
-        let previous = row.permitted.len();
+        let previous = row.permitted.union(&row.executing).count();
         row.permitted.retain(|job| ready.remove(job));
-        self.occupied = self
-            .occupied
-            .checked_sub(previous - row.permitted.len())
-            .ok_or(Error::Invalid("Actions permit underflow"))?;
+        self.release(previous - row.permitted.union(&row.executing).count())?;
         row.waiting = ready;
         let eligible = self.eligible(&row, ctx.now_ms());
         // A cancellation may have preempted delivery of surviving reservations.
@@ -663,6 +682,10 @@ impl State {
         }
         ctx.put_document(&index(key.run), &row)?;
 
+        self.refill(ctx)
+    }
+
+    fn refill(&mut self, ctx: &mut Transaction<'_>) -> Result<()> {
         // Rotate after one grant. A matrix cannot jump ahead of runs that
         // were already waiting when another slot became available.
         while self.occupied < JOB_LIMIT {
@@ -789,7 +812,9 @@ impl Mutation for Finish {
     fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
         let mut entry =
             Lookup::execute(ctx, run.key.run)?.ok_or(Error::Invalid("Unknown terminal run"))?;
-        if entry.run != run {
+        // Finish is retried by the ActionRun alarm. A terminal result alone
+        // cannot release groups, quota or source while cleanup is uncertain.
+        if entry.run != run || !entry.executing.is_empty() {
             return Err(Error::RequestConflict);
         }
         if !entry.finished {

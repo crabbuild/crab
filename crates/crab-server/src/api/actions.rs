@@ -382,88 +382,47 @@ async fn admit(
         .await
         .map_err(source_error)?;
     let refs = std::collections::BTreeSet::from([head.name.clone(), intent.reference.clone()]);
-    let names = refs
-        .iter()
-        .cloned()
-        .chain(source.names())
-        .collect::<std::collections::BTreeSet<_>>();
-    let ttl = crate::storage_root::POLICY_LEASE_TTL;
-    let plan = source.plan.clone();
     let binding = intent.binding.clone();
     let commit = intent.commit.clone();
     let source = &source;
-    let outcome = crab_remote::publication::with_capsule_plan::<_, ReceiveError, _, _>(
-        &repo.store,
-        &repo.layout,
-        &plan,
-        ttl,
-        &server.cancellation,
-        |scoped| async move {
-            crab_remote::publication::with_leases(
-                &repo.store,
-                &repo.layout,
-                names,
-                ttl,
-                &scoped,
-                |writers, scoped| async move {
-                    settings::with_ruleset_lease(
-                        server,
-                        settings::RulesetScope::Repository(repo),
-                        &scoped,
-                        |cancel| async move {
-                            authorize(server, principal, repo).await?;
-                            let live = repo.ref_view_for_refs(&refs).await?;
-                            if live.head() != head.name
-                                || live.refs().get(&head.name) != Some(&head.target.to_string())
-                                || live.refs().get(&intent.reference) != Some(&intent.commit)
-                            {
-                                return Err(ReceiveError::BranchChanged);
-                            }
-                            pin.ensure_valid().map_err(crate::Error::from)?;
-                            if cancel.is_cancelled() {
-                                return Err(ReceiveError::Cancelled);
-                            }
-                            let binding = intent.binding.clone();
-                            let expected = intent.commit.clone();
-                            let reservation = app::command_output(
-                                app::repository_cell(server, repo)?
-                                    .client
-                                    .command::<queue::Reserve>(
-                                        repo.id,
-                                        app::mutation_identity()?,
-                                        intent,
-                                    )
-                                    .await,
-                            )?;
-                            let Decision::Reserved(commit) = reservation else {
-                                return Ok(reservation);
-                            };
-                            if commit != expected {
-                                return Err(ReceiveError::BranchChanged);
-                            }
-                            let transaction = Box::pin(source.publish(
-                                server,
-                                repo,
-                                fence.as_ref(),
-                                &writers,
-                                &cancel,
-                            ))
-                            .await?;
-                            let proof = queue::Admit {
-                                binding,
-                                commit,
-                                transaction,
-                            };
-                            Ok(confirm(server, repo, proof).await?)
-                        },
-                    )
-                    .await
-                },
-            )
-            .await
-        },
-    )
-    .await;
+    let outcome = source
+        .with_leases(server, repo, refs.clone(), |writers, cancel| async move {
+            authorize(server, principal, repo).await?;
+            let live = repo.ref_view_for_refs(&refs).await?;
+            if live.head() != head.name
+                || live.refs().get(&head.name) != Some(&head.target.to_string())
+                || live.refs().get(&intent.reference) != Some(&intent.commit)
+            {
+                return Err(ReceiveError::BranchChanged);
+            }
+            pin.ensure_valid().map_err(crate::Error::from)?;
+            if cancel.is_cancelled() {
+                return Err(ReceiveError::Cancelled);
+            }
+            let binding = intent.binding.clone();
+            let expected = intent.commit.clone();
+            let reservation = app::command_output(
+                app::repository_cell(server, repo)?
+                    .client
+                    .command::<queue::Reserve>(repo.id, app::mutation_identity()?, intent)
+                    .await,
+            )?;
+            let Decision::Reserved(commit) = reservation else {
+                return Ok(reservation);
+            };
+            if commit != expected {
+                return Err(ReceiveError::BranchChanged);
+            }
+            let transaction =
+                Box::pin(source.publish(server, repo, fence.as_ref(), &writers, &cancel)).await?;
+            let proof = queue::Admit {
+                binding,
+                commit,
+                transaction,
+            };
+            Ok(confirm(server, repo, proof).await?)
+        })
+        .await;
     // An identical request can win the plan lease after our initial read.
     // Only the matching committed pair can resolve an attempted marker.
     if let Err(ReceiveError::Metadata(crab_metadata::error::MetadataError::PlanAlreadyAttempted {
@@ -544,10 +503,18 @@ pub(super) async fn run(
         .filter(|(i, job)| job.state == "queued" && entry.permitted.contains(i))
         .map(|(_, job)| &job.id)
         .collect();
+    let executor_jobs: Vec<_> = view
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| entry.executing.contains(i))
+        .map(|(_, job)| &job.id)
+        .collect();
     let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
     Ok(Json(json!({
         "run":view.run, "status":view.status, "superseded_by":superseded_by,
         "jobs":view.jobs, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "executor_jobs":executor_jobs, "source":entry.source,
         "execution_enabled":false
     })))
 }

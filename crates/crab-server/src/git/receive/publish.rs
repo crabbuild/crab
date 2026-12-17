@@ -2114,7 +2114,7 @@ fn dependency_limits() -> DependencyProofLimits {
 // Internal roots retain existing objects only. Never accept ref names, packs,
 // policy bypasses or a plan ID from the HTTP request.
 pub(crate) struct ActionSource {
-    pub plan: String,
+    plan: String,
     updates: [crab_git::receive_plan::RefUpdate; 2],
 }
 
@@ -2133,12 +2133,74 @@ impl ActionSource {
         Ok(Self { plan, updates })
     }
 
+    pub(crate) async fn removal(
+        repo: &Repository,
+        run: &crate::cells::actions::Run,
+    ) -> Result<Self> {
+        let mut source = Self::manual(repo, run.event, &run.commit)?;
+        if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
+            return Err(ReceiveError::BranchChanged);
+        }
+        // The original publication binds both names and old OIDs. Cleanup
+        // has its own stable plan so an unknown marker is never resubmitted.
+        source.plan =
+            blake3::hash(format!("expire:{}:{}", source.plan, run.source_transaction).as_bytes())
+                .to_string();
+        for update in &mut source.updates {
+            update.old = update.new.take();
+        }
+        Ok(source)
+    }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
         self.updates.iter().map(|edit| edit.name.clone())
     }
 
     pub(crate) async fn receipt(&self, repo: &Repository) -> Result<Option<String>> {
         committed_transaction(repo, &self.updates, &self.plan).await
+    }
+
+    // Capture and expiry must serialize against the same writers in the
+    // same order. Only capture also needs the selected and default branches.
+    pub(crate) async fn with_leases<T, Fut>(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        mut names: BTreeSet<String>,
+        operation: impl FnOnce(GcWriters, CancellationToken) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        names.extend(self.names());
+        let ttl = crate::storage_root::POLICY_LEASE_TTL;
+        crab_remote::publication::with_capsule_plan(
+            &repo.store,
+            &repo.layout,
+            &self.plan,
+            ttl,
+            &server.cancellation,
+            |scoped| async move {
+                crab_remote::publication::with_leases(
+                    &repo.store,
+                    &repo.layout,
+                    names,
+                    ttl,
+                    &scoped,
+                    |writers, scoped| async move {
+                        settings::with_ruleset_lease(
+                            server,
+                            settings::RulesetScope::Repository(repo),
+                            &scoped,
+                            |cancel| operation(writers, cancel),
+                        )
+                        .await
+                    },
+                )
+                .await
+            },
+        )
+        .await
     }
 
     // Caller holds the plan, source, destination and policy leases in that

@@ -38,6 +38,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == actions::Prepare::ID
         || id == actions::CancelRun::ID
+        || id == actions::permits::ExecutorPermit::ID
+        || id == actions::retention::Expire::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
@@ -350,6 +352,12 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         dataset_jobs::ExpireLease::ID => {
             invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
+        }
+        actions::permits::ExecutorPermit::ID => {
+            invoke_mutation::<actions::permits::ExecutorPermit>(context, input)
+        }
+        actions::retention::Expire::ID => {
+            invoke_mutation::<actions::retention::Expire>(context, input)
         }
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),

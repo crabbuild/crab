@@ -13,7 +13,20 @@ pub(crate) struct PausedGet {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct Requests {
+    pub gets: usize,
+    pub ranges: usize,
+    pub heads: usize,
+    pub puts: usize,
+    pub lists: usize,
+    pub deletes: usize,
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DelayedAuth {
+    pub(crate) requests: std::sync::Arc<std::sync::Mutex<Requests>>,
     inner: object_store::memory::InMemory,
     pub(crate) next: std::sync::Mutex<Option<PausedPut>>,
     pub(crate) next_create: std::sync::Mutex<Option<PausedPut>>,
@@ -38,6 +51,11 @@ impl object_store::ObjectStore for DelayedAuth {
         body: object_store::PutPayload,
         options: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        {
+            let mut calls = self.requests.lock().unwrap();
+            calls.puts += 1;
+            calls.written_bytes += body.content_length() as u64;
+        }
         let paused = {
             let mut next = self.next.lock().unwrap();
             if matches!(&options.mode, object_store::PutMode::Update(_))
@@ -128,7 +146,21 @@ impl object_store::ObjectStore for DelayedAuth {
         path: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let head = options.head;
+        let range = options.range.is_some();
         let result = self.inner.get_opts(path, options).await;
+        {
+            let mut calls = self.requests.lock().unwrap();
+            if head {
+                calls.heads += 1;
+            } else {
+                calls.gets += 1;
+                calls.ranges += usize::from(range);
+                if let Ok(response) = &result {
+                    calls.read_bytes += response.range.end - response.range.start;
+                }
+            }
+        }
         let paused = {
             let mut next = self.next_get.lock().unwrap();
             if next.as_ref().is_some_and(|paused| paused.path == *path) {
@@ -154,7 +186,13 @@ impl object_store::ObjectStore for DelayedAuth {
         >,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
-        self.inner.delete_stream(paths)
+        use futures_util::StreamExt;
+        let calls = self.requests.clone();
+        self.inner.delete_stream(
+            paths
+                .inspect(move |_| calls.lock().unwrap().deletes += 1)
+                .boxed(),
+        )
     }
 
     fn list(
@@ -162,6 +200,7 @@ impl object_store::ObjectStore for DelayedAuth {
         prefix: Option<&object_store::path::Path>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
+        self.requests.lock().unwrap().lists += 1;
         self.inner.list(prefix)
     }
 
@@ -169,6 +208,7 @@ impl object_store::ObjectStore for DelayedAuth {
         &self,
         prefix: Option<&object_store::path::Path>,
     ) -> object_store::Result<object_store::ListResult> {
+        self.requests.lock().unwrap().lists += 1;
         self.inner.list_with_delimiter(prefix).await
     }
 

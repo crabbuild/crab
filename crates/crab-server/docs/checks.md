@@ -521,15 +521,26 @@ When a slot returns, waiting attempts take turns, one job at a time.
 Reservations survive a restart. `permits_pending` is true while a queued
 run has reservations that its ActionRun has yet to record. A confirmed
 permit still leaves the job `queued`. It grants no credentials or permission
-to start a sandbox.
+to start a sandbox. `executor_jobs` lists jobs with outstanding executor
+claims. These remain charged during cleanup, even after cancellation.
 
 Crab records the selected commit under two hidden Git refs for the source
 and workflow definition. Both use the selected revision, including local
 workflow calls. The default branch determines eligibility. HTTP 202
 includes `run.event` and `run.source_transaction`. The refs outlive the
-temporary read claim, branch movement and cancellation. They currently
-have no expiry. Retaining Git objects alone cannot guarantee a checkout
-of Xet or LFS data.
+temporary read claim, branch movement and cancellation. Retaining Git
+objects alone cannot guarantee a checkout of Xet or LFS data.
+
+At or after `run.source_expires_ms` (30 days after admission), an operator
+can POST to the private management route
+`/internal/repositories/{owner}/{name}/actions/runs/{run}/expire-source`.
+It requires a terminal receipt and no outstanding reservations or executor
+claims. A premature request returns 409. Run detail shows `source` as
+`"retained"`, then `"deleting"` while the server verifies and removes both
+refs in one transaction. Retry the same route after an uncertain reply.
+Success and replay return 204. The run retains
+`{"expired":{"transaction":"…"}}` and its original submission receipt.
+There is no automatic sweep. Git GC still applies its normal grace period.
 
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
