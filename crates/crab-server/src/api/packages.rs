@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -24,23 +25,25 @@ use crate::{
         package_registry::{
             RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
             artifacts::{
-                GetPackageDetail, GetPackageDetailInput, ListPackageSummaries, ListPackageTags,
-                ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
-                ListVersionSummariesInput, PackageAssetRecord, PackageDetail, PackageSummary,
-                PackageTagView, PackageVersionActionInput, PackageVersionRecord,
-                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
-                RestorePackageVersion, RestorePackageVersionOutcome, SetPackageTag,
-                SetPackageTagInput, SetPackageTagOutcome, SetPackageYank, SetPackageYankInput,
-                SoftDeletePackageVersion, VersionSummaryPage,
+                GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageSummaries,
+                ListPackageSummariesInput, ListVersionFiles, ListVersionFilesInput,
+                ListVersionSummaries, ListVersionSummariesInput, PackageAssetRecord, PackageDetail,
+                PackageSummaryPage, PackageTagView, PackageVersionActionInput,
+                PackageVersionRecord, PublishPackageAsset, PublishPackageAssetInput,
+                PublishPackageOutcome, RestorePackageVersion, RestorePackageVersionOutcome,
+                SetPackageTag, SetPackageTagInput, SetPackageTagOutcome, SetPackageYank,
+                SetPackageYankInput, SetPackageYankOutcome, SoftDeletePackageVersion,
+                VersionSummaryPage,
             },
             blobs::{BlobRecord, BlobStorageKind},
             manifests::{
                 ChildKind, ChildManifestMeta, DeleteManifestOrTag, DeleteManifestOrTagInput,
-                DeleteOutcome, GetManifestInspectionMeta, GetManifestInspectionMetaInput,
-                ImageSummary, ListImageSummaries, ListVersions, ListVersionsInput,
-                ListVersionsOutput, ManifestInspectionMeta, ManifestRecord, RestoreManifest,
-                RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
-                SetTagAliasInput, TagAliasView, TagHistoryEntry,
+                DeleteOutcome, GetImageUsage, GetManifestInspectionMeta,
+                GetManifestInspectionMetaInput, ImageSummaryPage, ListImageSummaries,
+                ListImageSummariesInput, ListVersions, ListVersionsInput, ListVersionsOutput,
+                ManifestInspectionMeta, ManifestRecord, RestoreManifest, RestoreManifestInput,
+                RestoreOutcome, SetAliasOutcome, SetTagAlias, SetTagAliasInput, TagAliasView,
+                TagHistoryEntry,
             },
             retention::{RetentionApplied, RetentionPolicy, RetentionPreview},
             tokens::{TokenScope, TokenSummary},
@@ -50,8 +53,8 @@ use crate::{
     packages::{
         CreatedRegistryToken, ECOSYSTEM_OCI, MAX_YANK_REASON_BYTES, PackageError, cell_identity,
         cells, create_registry, create_registry_token, get_registry_by_id, list_owner_registries,
-        list_registry_tokens, oci::auth::authorize_owner_management, package_storage, protocols,
-        resolve_registry, retention, retire_registry, revoke_registry_token,
+        list_registry_tokens, oci::auth::authorize_owner_management, package_storage, package_tags,
+        protocols, resolve_registry, retention, retire_registry, revoke_registry_token,
         update_registry_policy, valid_image_name, valid_sha256_digest, valid_tag,
         xet::XetRecipeSummary,
     },
@@ -60,6 +63,8 @@ use crate::{
 
 const MAX_INSPECT_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UI_ASSET_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Packages, or container images, one page of a registry's list shows.
+const LIST_PAGE_ROWS: usize = 50;
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     let json_routes = Router::new()
@@ -209,6 +214,7 @@ impl IntoResponse for ApiPkgError {
 struct ListRegistriesQuery {
     after: Option<String>,
     limit: Option<usize>,
+    routes_only: bool,
 }
 
 #[derive(Serialize)]
@@ -246,84 +252,56 @@ async fn summarize_registry_usage(
     };
     let addr = Address::PackageRegistry(record.id);
     if record.ecosystem == ECOSYSTEM_OCI {
-        let Ok(res) = registry_cells
-            .query::<ListImageSummaries>(addr, None, ())
-            .await
-        else {
+        let Ok(usage) = registry_cells.query::<GetImageUsage>(addr, None, ()).await else {
             return RegistryUsageSummary::default();
         };
-        let mut summaries = res.output;
-        let package_count = u64::try_from(summaries.len()).unwrap_or(u64::MAX);
-        let version_count = summaries.iter().map(|s| s.manifest_count).sum();
-        let asset_count = summaries.iter().map(|s| s.tag_count).sum();
-        let total_size_bytes = summaries.iter().map(|s| s.total_size_bytes).sum();
-        let latest_updated_at_ms = summaries.iter().map(|s| s.updated_at_ms).max();
-        summaries.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.image.cmp(&b.image))
-        });
-        let sample_items = summaries
-            .into_iter()
-            .take(4)
-            .map(|item| {
-                let reference = item
-                    .tags
-                    .first()
-                    .map(|t| t.tag.clone())
-                    .or_else(|| item.latest_manifest.map(|m| m.digest));
-                RegistrySampleItem {
+        let usage = usage.output;
+        return RegistryUsageSummary {
+            package_count: usage.image_count,
+            version_count: usage.manifest_count,
+            asset_count: usage.tag_count,
+            total_size_bytes: usage.total_size_bytes,
+            latest_updated_at_ms: usage.recent.first().map(|item| item.updated_at_ms),
+            sample_items: usage
+                .recent
+                .into_iter()
+                .map(|item| RegistrySampleItem {
+                    reference: item
+                        .tags
+                        .first()
+                        .map(|tag| tag.tag.clone())
+                        .or_else(|| item.latest_manifest.map(|manifest| manifest.digest)),
                     name: item.image,
-                    reference,
                     size_bytes: item.total_size_bytes,
                     updated_at_ms: item.updated_at_ms,
-                }
-            })
-            .collect();
-        return RegistryUsageSummary {
-            package_count,
-            version_count,
-            asset_count,
-            total_size_bytes,
-            latest_updated_at_ms,
-            sample_items,
+                })
+                .collect(),
         };
     }
 
-    let Ok(res) = registry_cells
-        .query::<ListPackageSummaries>(addr, None, String::new())
+    let Ok(usage) = registry_cells
+        .query::<GetPackageUsage>(addr, None, ())
         .await
     else {
         return RegistryUsageSummary::default();
     };
-    let mut packages = res.output;
-    let package_count = u64::try_from(packages.len()).unwrap_or(u64::MAX);
-    let version_count = packages.iter().map(|p| p.version_count).sum();
-    let asset_count = packages.iter().map(|p| p.asset_count).sum();
-    let total_size_bytes = packages.iter().map(|p| p.total_size_bytes).sum();
-    let latest_updated_at_ms = packages.iter().map(|p| p.updated_at_ms).max();
-    packages.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| a.package.cmp(&b.package))
-    });
-    let sample_items = packages
-        .into_iter()
-        .take(4)
-        .map(|item| RegistrySampleItem {
-            name: item.package,
-            reference: item.latest_version,
-            size_bytes: item.total_size_bytes,
-            updated_at_ms: item.updated_at_ms,
-        })
-        .collect();
+    let usage = usage.output;
     RegistryUsageSummary {
-        package_count,
-        version_count,
-        asset_count,
-        total_size_bytes,
-        latest_updated_at_ms,
-        sample_items,
+        package_count: usage.package_count,
+        version_count: usage.version_count,
+        asset_count: usage.asset_count,
+        total_size_bytes: usage.total_size_bytes,
+        latest_updated_at_ms: usage.recent.first().map(|item| item.updated_at_ms),
+        sample_items: usage
+            .recent
+            .into_iter()
+            .map(|item| RegistrySampleItem {
+                name: item.package,
+                reference: item.latest_version,
+                size_bytes: item.total_size_bytes,
+                updated_at_ms: item.updated_at_ms,
+            })
+            .collect(),
     }
 }
 
@@ -336,14 +314,39 @@ async fn list_registries(
     let _actor = authorize_owner_management(&server, &principal, &owner, false).await?;
     let page =
         list_owner_registries(&server, &owner, query.after, query.limit.unwrap_or(50)).await?;
-    let mut registries = Vec::with_capacity(page.items.len());
-    let mut stats = HashMap::with_capacity(page.items.len());
-    for item in &page.items {
-        if let Some(record) = get_registry_by_id(&server, item.registry_id).await? {
-            let summary = summarize_registry_usage(&server, &record).await;
-            stats.insert(record.id, summary);
-            registries.push(record);
-        }
+    // A record and its usage each read the registry's own Cell. Views that
+    // only name registries take them from the catalog alone.
+    if query.routes_only {
+        return Ok(Json(RegistriesResponse {
+            items: page.items,
+            next_slug: page.next_slug,
+            registries: Vec::new(),
+            stats: HashMap::new(),
+        }));
+    }
+    // A cold Cell restores from storage first. After a restart, reading a
+    // page of cold registries one at a time outlasts the request deadline.
+    let ids: Vec<Uuid> = page.items.iter().map(|item| item.registry_id).collect();
+    let read: Vec<_> = stream::iter(ids)
+        .map(|registry_id| {
+            let server = &server;
+            async move {
+                let Some(record) = get_registry_by_id(server, registry_id).await? else {
+                    return Ok(None);
+                };
+                let summary = summarize_registry_usage(server, &record).await;
+                Ok::<_, PackageError>(Some((record, summary)))
+            }
+        })
+        .buffered(8)
+        .try_filter_map(|read| async { Ok(read) })
+        .try_collect()
+        .await?;
+    let mut registries = Vec::with_capacity(read.len());
+    let mut stats = HashMap::with_capacity(read.len());
+    for (record, summary) in read {
+        stats.insert(record.id, summary);
+        registries.push(record);
     }
     Ok(Json(RegistriesResponse {
         items: page.items,
@@ -556,30 +559,29 @@ async fn delete_registry_handler(
     Ok(Json(retired))
 }
 
-#[derive(Serialize)]
-struct ImagesResponse {
-    images: Vec<String>,
-    summaries: Vec<ImageSummary>,
-}
-
 async fn list_images_handler(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(registry_id): Path<Uuid>,
-) -> Result<Json<ImagesResponse>, ApiPkgError> {
+    Query(query): Query<ListQuery>,
+) -> Result<Json<ImageSummaryPage>, ApiPkgError> {
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
     let _actor = authorize_owner_management(&server, &principal, &record.owner, false).await?;
-    let summaries = cells(&server)?
-        .query::<ListImageSummaries>(Address::PackageRegistry(registry_id), None, ())
+    let page = cells(&server)?
+        .query::<ListImageSummaries>(
+            Address::PackageRegistry(registry_id),
+            None,
+            ListImageSummariesInput {
+                name_contains: query.q,
+                skip: query.skip,
+                limit: LIST_PAGE_ROWS,
+            },
+        )
         .await?
         .output;
-    let images = summaries
-        .iter()
-        .map(|summary| summary.image.clone())
-        .collect();
-    Ok(Json(ImagesResponse { images, summaries }))
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -1304,25 +1306,38 @@ async fn revoke_token_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize)]
-struct PackagesListResponse {
-    packages: Vec<PackageSummary>,
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ListQuery {
+    /// Only packages or images whose name contains this text, ignoring case.
+    q: String,
+    /// How many matches come before the page.
+    skip: u64,
 }
 
 async fn list_packages_handler(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(registry_id): Path<Uuid>,
-) -> Result<Json<PackagesListResponse>, ApiPkgError> {
+    Query(query): Query<ListQuery>,
+) -> Result<Json<PackageSummaryPage>, ApiPkgError> {
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
     let _actor = authorize_owner_management(&server, &principal, &record.owner, false).await?;
-    let packages = cells(&server)?
-        .query::<ListPackageSummaries>(Address::PackageRegistry(registry_id), None, String::new())
+    let page = cells(&server)?
+        .query::<ListPackageSummaries>(
+            Address::PackageRegistry(registry_id),
+            None,
+            ListPackageSummariesInput {
+                name_contains: query.q,
+                skip: query.skip,
+                limit: LIST_PAGE_ROWS,
+            },
+        )
         .await?
         .output;
-    Ok(Json(PackagesListResponse { packages }))
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -1396,10 +1411,7 @@ async fn package_detail_handler(
         None,
     )
     .await?;
-    let tags = cells(&server)?
-        .query::<ListPackageTags>(address, None, query.package.clone())
-        .await?
-        .output;
+    let tags = package_tags(&server, registry.id, &query.package).await?;
     Ok(Json(PackageDetailResponse {
         registry,
         package: query.package,
@@ -1647,7 +1659,7 @@ async fn set_package_yank_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
-    let updated = cells(&server)?
+    let outcome = cells(&server)?
         .command::<SetPackageYank>(
             Address::PackageRegistry(registry_id),
             cell_identity()?,
@@ -1660,9 +1672,15 @@ async fn set_package_yank_handler(
             },
         )
         .await?
-        .output
-        .ok_or(PackageError::NotFound)?;
-    Ok(Json(updated))
+        .output;
+    match outcome {
+        SetPackageYankOutcome::Updated(updated) => Ok(Json(*updated)),
+        SetPackageYankOutcome::NotFound => Err(PackageError::NotFound.into()),
+        SetPackageYankOutcome::TooLarge => Err(PackageError::Invalid(
+            "this reason would make the version's metadata too large; use a shorter one",
+        )
+        .into()),
+    }
 }
 
 #[derive(Deserialize)]

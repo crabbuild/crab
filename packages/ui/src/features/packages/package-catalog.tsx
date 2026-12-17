@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   PackageIcon,
   SearchIcon,
@@ -34,7 +34,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { useRequest } from "@/lib/api";
 import type { Organization } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
 import {
@@ -42,11 +41,22 @@ import {
   buildInstallCommand,
   ecosystemInfo,
   registryHostFromLocation,
+  type PackageSummary,
   type PackagesListResponse,
   type RegistryRecord,
 } from "./api";
 import { CopyButton } from "./copy-button";
 import { EcosystemIcon, ecosystemProfile } from "./ecosystem-meta";
+import { ListError, usePagedList } from "./paged-list";
+
+/** The page of packages after those shown. */
+function packagesAfter(url: string, shown: PackageSummary[]) {
+  return `${url}&skip=${shown.length}`;
+}
+
+function packagePage(reply: PackagesListResponse) {
+  return { entries: reply.packages, more: reply.more };
+}
 
 export function PackageCatalog({
   organization,
@@ -74,11 +84,31 @@ export function PackageCatalog({
   const [upBusy, setUpBusy] = useState(false);
   const [upError, setUpError] = useState<string>();
 
-  const state = useRequest<PackagesListResponse>(
-    `/api/package-registries/${encodeURIComponent(registry.id)}/packages`,
-    undefined,
-    undefined,
-    { revision: rev },
+  // The registry searches every package, so typing waits for a pause.
+  const [search, setSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(filter.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [filter]);
+  const list = usePagedList(
+    `/api/package-registries/${encodeURIComponent(registry.id)}/packages?q=${encodeURIComponent(search)}`,
+    rev,
+    packagesAfter,
+    packagePage,
+  );
+  // While a search reads, the results before it stay, so the search box
+  // keeps its focus.
+  const [shown, setShown] = useState<{
+    reply: PackagesListResponse;
+    entries: PackageSummary[];
+  }>();
+  if (list.reply && list.reply !== shown?.reply)
+    setShown({ reply: list.reply, entries: list.entries });
+  // Offsets shift when a package publishes between pages, which can list a
+  // package twice.
+  const listed = (shown?.entries ?? []).filter(
+    (item, index, all) =>
+      all.findIndex((other) => other.package === item.package) === index,
   );
 
   const host = registryHostFromLocation();
@@ -146,17 +176,17 @@ export function PackageCatalog({
 
   return (
     <>
-      <Result state={state} timingLabel={`${eco.shortLabel} packages`}>
-        {({ packages }) => {
-          const needle = filter.trim().toLowerCase();
-          const filtered = packages.filter((item) => {
-            if (!needle) return true;
-            if (item.package.toLowerCase().includes(needle)) return true;
-            if (item.display_name.toLowerCase().includes(needle)) return true;
-            return item.tags.some((t) => t.tag.toLowerCase().includes(needle));
-          });
-
-          if (packages.length === 0) {
+      <Result
+        state={{
+          loading: !shown && !list.error,
+          data: shown && { ...shown.reply, packages: listed },
+          error: shown ? undefined : list.error,
+          retry: () => setRev((value) => value + 1),
+        }}
+        timingLabel={`${eco.shortLabel} packages`}
+      >
+        {({ packages, total }) => {
+          if (!search && total === 0) {
             const firstTab = snippets.tabs[0];
             return (
               <Card>
@@ -223,13 +253,13 @@ export function PackageCatalog({
                   <Input
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
-                    placeholder={`Filter ${eco.shortLabel} ${profile.itemLabelPlural.toLowerCase()}...`}
+                    placeholder={`Search ${eco.shortLabel} ${profile.itemLabelPlural.toLowerCase()}...`}
                     className="pl-8"
                   />
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-muted-foreground tabular-nums">
-                    {filtered.length} of {packages.length}{" "}
+                    {packages.length} of {total}{" "}
                     {profile.itemLabelPlural.toLowerCase()}
                   </span>
                   {owner && profile.supportsBrowserUpload && (
@@ -266,7 +296,18 @@ export function PackageCatalog({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {filtered.map((item) => {
+                    {packages.length === 0 && (
+                      <TableRow>
+                        <TableCell
+                          colSpan={7}
+                          className="py-8 text-center text-sm text-muted-foreground"
+                        >
+                          No {profile.itemLabelPlural.toLowerCase()} match “
+                          {search}”.
+                        </TableCell>
+                      </TableRow>
+                    )}
+                    {packages.map((item) => {
                       const installCmd = buildInstallCommand({
                         ecosystem: registry.ecosystem,
                         host,
@@ -388,6 +429,21 @@ export function PackageCatalog({
                   </TableBody>
                 </Table>
               </Card>
+              {list.error && <ListError message={list.error} />}
+              {list.more && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="justify-self-start"
+                  disabled={list.pending}
+                  onClick={list.showMore}
+                >
+                  {list.pending
+                    ? `Loading ${profile.itemLabelPlural.toLowerCase()}…`
+                    : `Show more ${profile.itemLabelPlural.toLowerCase()}`}
+                </Button>
+              )}
             </div>
           );
         }}

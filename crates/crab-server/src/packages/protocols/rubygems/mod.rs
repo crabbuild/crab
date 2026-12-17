@@ -26,7 +26,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use self::gemspec::{Resolution, Specification, prerelease, split_version_key};
 use super::{
     AuthorizedProtocol, CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol,
-    indexed_versions, read_upload, stage_and_commit_asset, stream_blob_response,
+    indexed_versions, read_upload, stage_and_commit_asset, stream_blob_response, yank_applied,
 };
 use crate::{
     cells::{
@@ -243,7 +243,7 @@ async fn yank(
         Some(platform) => format!("{version}-{platform}"),
         None => version,
     };
-    let yanked = cells(server)?
+    let outcome = cells(server)?
         .command::<SetPackageYank>(
             Address::PackageRegistry(auth.registry.id),
             cell_identity()?,
@@ -257,9 +257,7 @@ async fn yank(
         )
         .await?
         .output;
-    if yanked.is_none() {
-        return Err(ProtocolError::not_found("gem version not found"));
-    }
+    yank_applied(outcome, "gem version not found")?;
     Ok(text(format!(
         "Successfully deleted gem: {name} ({version})"
     )))

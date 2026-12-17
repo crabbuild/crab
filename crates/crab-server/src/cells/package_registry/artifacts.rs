@@ -15,13 +15,18 @@ use crate::{
 };
 
 /// Registries created before indexes paged through versions in publication
-/// order, and downloads looked files up by name alone, lack these indexes.
+/// order, downloads looked files up by name alone, and joins read a version's
+/// state without its row, lack these indexes. Each key comparison in WITHOUT
+/// ROWID `pkg_versions` reads a row that spills past its page in full.
 pub(super) const INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
 ON pkg_assets(filename);
 
 CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
 ON pkg_versions(package, created_at_ms, version);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_state
+ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
 ";
 
 pub(super) const UPGRADE_PKG_TABLES_SQL: &str = "
@@ -142,6 +147,8 @@ pub(crate) struct PackageTagHistoryEntry {
     pub created_at_ms: u64,
 }
 
+/// One package as lists show it: its newest version, preferring the one
+/// tagged `latest`, with totals over its live versions.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackageSummary {
@@ -153,6 +160,7 @@ pub(crate) struct PackageSummary {
     pub total_size_bytes: u64,
     pub summary: String,
     pub license: Option<String>,
+    /// The package's first tags by name; the package page lists them all.
     pub tags: Vec<PackageTagView>,
     pub updated_at_ms: u64,
 }
@@ -634,13 +642,22 @@ pub(crate) struct SetPackageYankInput {
     pub actor: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum SetPackageYankOutcome {
+    Updated(Box<PackageVersionRecord>),
+    NotFound,
+    /// The reason would grow the version past what one index page holds.
+    TooLarge,
+}
+
 pub(crate) struct SetPackageYank;
 
 impl Mutation for SetPackageYank {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 44;
     type Input = SetPackageYankInput;
-    type Output = Option<PackageVersionRecord>;
+    type Output = SetPackageYankOutcome;
 
     fn execute(
         context: &mut Transaction<'_>,
@@ -648,10 +665,10 @@ impl Mutation for SetPackageYank {
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
-            return Ok(MutationResult::Success(None));
+            return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
         };
         if existing.deleted_at_ms.is_some() {
-            return Ok(MutationResult::Success(None));
+            return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
         }
         let now = now_u64(context.now_ms())?;
         let reason = if input.yanked {
@@ -666,9 +683,7 @@ impl Mutation for SetPackageYank {
             ..existing
         };
         if serde_json::to_vec(&updated)?.len() > MAX_VERSION_BYTES {
-            return Err(Error::Invalid(
-                "yank reason makes the package version too large",
-            ));
+            return Ok(MutationResult::Rejected(SetPackageYankOutcome::TooLarge));
         }
         context.query(
             "UPDATE pkg_versions
@@ -697,7 +712,9 @@ impl Mutation for SetPackageYank {
             }),
         )?;
         advance(context)?;
-        Ok(MutationResult::Success(Some(updated)))
+        Ok(MutationResult::Success(SetPackageYankOutcome::Updated(
+            Box::new(updated),
+        )))
     }
 }
 
@@ -863,104 +880,284 @@ impl Mutation for RestorePackageVersion {
     }
 }
 
-/// Lists packages whose name contains the input text; empty text lists all.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListPackageSummariesInput {
+    /// Only packages whose name or display name contains this text, ignoring
+    /// ASCII case.
+    pub name_contains: String,
+    /// How many matching packages, in name order, come before the page.
+    pub skip: u64,
+    /// The most packages the page lists, at most [`PAGE_ROWS`].
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageSummaryPage {
+    pub packages: Vec<PackageSummary>,
+    /// Every matching package, on this page or not.
+    pub total: u64,
+    /// Whether matches follow this page.
+    pub more: bool,
+}
+
+/// Lists a page of packages with a live version, in name order. Search
+/// protocols page by offset, so the page starts after `skip` matches.
 pub(crate) struct ListPackageSummaries;
 
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
-    type Input = String;
-    type Output = Vec<PackageSummary>;
+    type Input = ListPackageSummariesInput;
+    type Output = PackageSummaryPage;
 
-    fn execute(context: &mut Transaction<'_>, name_contains: String) -> Result<Self::Output> {
-        let Some(metadata) = super::load_metadata(context)? else {
-            return Ok(Vec::new());
-        };
-        if metadata.retired {
-            return Ok(Vec::new());
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = PackageSummaryPage::default();
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(page),
         }
-        let pkg_rows = context.query(
-            "SELECT DISTINCT package
-             FROM pkg_versions
-             WHERE deleted_at_ms IS NULL AND instr(package, ?) > 0
-             ORDER BY package ASC
-             LIMIT 500",
-            &[SqlValue::Text(name_contains)],
+        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
+        let matching = "FROM pkg_versions
+                        WHERE deleted_at_ms IS NULL
+                          AND (instr(lower(package), ?) > 0 OR instr(lower(display_name), ?) > 0)";
+        let total = context.query(
+            &format!("SELECT COUNT(DISTINCT package) {matching}"),
+            &[needle.clone(), needle.clone()],
         )?;
-        let mut summaries = Vec::with_capacity(pkg_rows.rows.len());
-        for row in pkg_rows.rows {
-            let package = req_text(&row[0])?;
-            let count_rows = context.query(
-                "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0)
-                 FROM pkg_versions
-                 WHERE package = ? AND deleted_at_ms IS NULL",
-                &[SqlValue::Text(package.clone())],
-            )?;
-            let (version_count, max_ver_ms) = match count_rows.rows.first() {
-                Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
-                None => (0, 0),
-            };
-            let latest_rows = context.query(
-                "SELECT package, version, display_name, publication_id, summary, description,
-                        license, author, homepage, metadata_json, yanked, yank_reason,
-                        deleted_at_ms, published_by, created_at_ms, updated_at_ms
-                 FROM pkg_versions
-                 WHERE package = ? AND deleted_at_ms IS NULL
-                 ORDER BY
-                   EXISTS (
-                     SELECT 1 FROM pkg_tags t
-                     WHERE t.package = pkg_versions.package
-                       AND t.version = pkg_versions.version
-                       AND t.tag = 'latest'
-                   ) DESC,
-                   yanked ASC,
-                   created_at_ms DESC,
-                   version DESC
-                 LIMIT 1",
-                &[SqlValue::Text(package.clone())],
-            )?;
-            let latest = latest_rows
+        page.total = match total.rows.first() {
+            Some(row) => req_u64(&row[0])?,
+            None => 0,
+        };
+        let names = context.query(
+            &format!("SELECT DISTINCT package {matching} ORDER BY package LIMIT ? OFFSET ?"),
+            &[
+                needle.clone(),
+                needle,
+                SqlValue::Integer(input.limit.clamp(1, PAGE_ROWS) as i64),
+                SqlValue::Integer(i64::try_from(input.skip).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        let context: &Transaction<'_> = context;
+        page.packages = fill_page(
+            names
                 .rows
-                .first()
-                .map(|r| decode_version(r))
-                .transpose()?;
-            let asset_rows = context.query(
-                "SELECT COUNT(*), COALESCE(SUM(a.size), 0)
-                 FROM pkg_assets a
-                 JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
-                 WHERE a.package = ? AND v.deleted_at_ms IS NULL",
-                &[SqlValue::Text(package.clone())],
-            )?;
-            let (asset_count, total_size_bytes) = match asset_rows.rows.first() {
-                Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
-                None => (0, 0),
-            };
-            let tags = load_pkg_tags(context, &package)?;
-            let updated_at_ms = tags
                 .iter()
-                .map(|t| t.updated_at_ms)
-                .max()
-                .unwrap_or(0)
-                .max(max_ver_ms);
-            summaries.push(PackageSummary {
-                display_name: latest
-                    .as_ref()
-                    .map_or_else(|| package.clone(), |v| v.display_name.clone()),
-                latest_version: latest.as_ref().map(|v| v.version.clone()),
-                summary: latest
-                    .as_ref()
-                    .map_or_else(String::new, |v| v.summary.clone()),
-                license: latest.and_then(|v| v.license),
-                package,
-                version_count,
-                asset_count,
-                total_size_bytes,
-                tags,
-                updated_at_ms,
-            });
-        }
-        Ok(summaries)
+                .map(|row| package_summary(context, &req_text(&row[0])?)),
+        )?;
+        page.more = input.skip.saturating_add(page.packages.len() as u64) < page.total;
+        Ok(page)
     }
+}
+
+/// Totals over a registry's live packages, and the packages updated last.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageUsage {
+    pub package_count: u64,
+    pub version_count: u64,
+    pub asset_count: u64,
+    pub total_size_bytes: u64,
+    /// Up to four packages, most recently updated first.
+    pub recent: Vec<PackageSummary>,
+}
+
+/// Counts a registry's live packages in SQL, so its totals cover every
+/// package for one bounded reply.
+pub(crate) struct GetPackageUsage;
+
+impl Read for GetPackageUsage {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 60;
+    type Input = ();
+    type Output = PackageUsage;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let mut usage = PackageUsage::default();
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(usage),
+        }
+        let versions = context.query(
+            "SELECT COUNT(DISTINCT package), COUNT(*) FROM pkg_versions
+             WHERE deleted_at_ms IS NULL",
+            &[],
+        )?;
+        let assets = context.query(
+            "SELECT COUNT(*), COALESCE(SUM(a.size), 0)
+             FROM pkg_assets a
+             JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
+             WHERE v.deleted_at_ms IS NULL",
+            &[],
+        )?;
+        let (Some(versions), Some(assets)) = (versions.rows.first(), assets.rows.first()) else {
+            return Err(Error::Invalid("package usage counts are missing"));
+        };
+        usage.package_count = req_u64(&versions[0])?;
+        usage.version_count = req_u64(&versions[1])?;
+        usage.asset_count = req_u64(&assets[0])?;
+        usage.total_size_bytes = req_u64(&assets[1])?;
+        // A package's update time counts its tag moves, as its summary does.
+        let recent = context.query(
+            "SELECT package FROM (
+                 SELECT package, updated_at_ms FROM pkg_versions
+                 WHERE deleted_at_ms IS NULL
+                 UNION ALL
+                 SELECT t.package, t.updated_at_ms
+                 FROM pkg_tags t
+                 JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
+                 WHERE v.deleted_at_ms IS NULL
+             )
+             GROUP BY package
+             ORDER BY MAX(updated_at_ms) DESC, package
+             LIMIT 4",
+            &[],
+        )?;
+        let context: &Transaction<'_> = context;
+        usage.recent = fill_page(
+            recent
+                .rows
+                .iter()
+                .map(|row| package_summary(context, &req_text(&row[0])?)),
+        )?;
+        Ok(usage)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageNamePage {
+    pub names: Vec<String>,
+    pub more: bool,
+}
+
+/// Pages through the names of packages with a live version, in name order,
+/// for indexes that list every package.
+pub(crate) struct ListPackageNames;
+
+impl Read for ListPackageNames {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 61;
+    /// The last name of the previous page.
+    type Input = Option<String>;
+    type Output = PackageNamePage;
+
+    fn execute(context: &mut Transaction<'_>, after: Self::Input) -> Result<Self::Output> {
+        let mut page = PackageNamePage::default();
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(page),
+        }
+        let names = "FROM pkg_versions WHERE deleted_at_ms IS NULL AND package > ?";
+        let rows = context.query(
+            &budgeted(
+                "package",
+                &format!("SELECT DISTINCT package {names} ORDER BY package LIMIT ?"),
+                "package",
+                "package",
+            ),
+            &[
+                SqlValue::Integer(NAME_ROW_BYTES as i64),
+                SqlValue::Text(after.unwrap_or_default()),
+                SqlValue::Integer((VERSION_PAGE_BYTES / NAME_ROW_BYTES + 1) as i64),
+                SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+            ],
+        )?;
+        page.names = fill_page(rows.rows.iter().map(|row| req_text(&row[0])))?;
+        let Some(last) = page.names.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                &format!("SELECT 1 {names} LIMIT 1"),
+                &[SqlValue::Text(last.clone())],
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
+    }
+}
+
+/// Summarizes one package with a live version.
+fn package_summary(context: &Transaction<'_>, package: &str) -> Result<PackageSummary> {
+    let name = SqlValue::Text(package.to_owned());
+    let counts = context.query(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0)
+         FROM pkg_versions
+         WHERE package = ? AND deleted_at_ms IS NULL",
+        std::slice::from_ref(&name),
+    )?;
+    let assets = context.query(
+        "SELECT COUNT(*), COALESCE(SUM(a.size), 0)
+         FROM pkg_assets a
+         JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
+         WHERE a.package = ? AND v.deleted_at_ms IS NULL",
+        std::slice::from_ref(&name),
+    )?;
+    let tag_updates = context.query(
+        "SELECT COALESCE(MAX(t.updated_at_ms), 0)
+         FROM pkg_tags t
+         JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
+         WHERE t.package = ? AND v.deleted_at_ms IS NULL",
+        std::slice::from_ref(&name),
+    )?;
+    let (Some(counts), Some(assets), Some(tag_updates)) = (
+        counts.rows.first(),
+        assets.rows.first(),
+        tag_updates.rows.first(),
+    ) else {
+        return Err(Error::Invalid("package summary counts are missing"));
+    };
+    let latest = context.query(
+        "SELECT version, display_name, summary, license
+         FROM pkg_versions
+         WHERE package = ? AND deleted_at_ms IS NULL
+         ORDER BY
+           EXISTS (
+             SELECT 1 FROM pkg_tags t
+             WHERE t.package = pkg_versions.package
+               AND t.version = pkg_versions.version
+               AND t.tag = 'latest'
+           ) DESC,
+           yanked ASC,
+           created_at_ms DESC,
+           version DESC
+         LIMIT 1",
+        std::slice::from_ref(&name),
+    )?;
+    let tags = context.query(
+        "SELECT t.tag, t.version, t.revision, t.updated_by, t.updated_at_ms
+         FROM pkg_tags t
+         JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
+         WHERE t.package = ? AND v.deleted_at_ms IS NULL
+         ORDER BY t.tag
+         LIMIT 3",
+        &[name],
+    )?;
+    let latest = latest.rows.first();
+    Ok(PackageSummary {
+        package: package.to_owned(),
+        display_name: match latest {
+            Some(row) => req_text(&row[1])?,
+            None => package.to_owned(),
+        },
+        latest_version: latest.map(|row| req_text(&row[0])).transpose()?,
+        version_count: req_u64(&counts[0])?,
+        asset_count: req_u64(&assets[0])?,
+        total_size_bytes: req_u64(&assets[1])?,
+        summary: latest
+            .map(|row| req_text(&row[2]))
+            .transpose()?
+            .unwrap_or_default(),
+        license: latest.map(|row| opt_text(&row[3])).transpose()?.flatten(),
+        tags: tags
+            .rows
+            .iter()
+            .map(|row| decode_tag(row))
+            .collect::<Result<_>>()?,
+        updated_at_ms: req_u64(&counts[1])?.max(req_u64(&tag_updates[0])?),
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1142,6 +1339,10 @@ const VERSION_PAGE_BYTES: usize = 1024 * 1024;
 const VERSION_ROW_BYTES: usize = 1024;
 /// File rows are smaller, so a page reads more of them.
 const FILE_ROW_BYTES: usize = 256;
+/// Tag rows are smaller still.
+const TAG_ROW_BYTES: usize = 128;
+/// A page of package names counts each at least this much.
+const NAME_ROW_BYTES: usize = 64;
 
 /// Selects `columns` from `rows`, a query ordered by `order` that reads at
 /// most one page of rows, keeping the SQL result within its limit: rows stop
@@ -1166,7 +1367,7 @@ fn budgeted(columns: &str, rows: &str, text: &str, order: &str) -> String {
 /// encoded size decides the page, since escaping can grow a row past its SQL
 /// text, and the first row always stays, so a page is never empty while rows
 /// remain.
-fn fill_page<T: Serialize>(rows: impl IntoIterator<Item = Result<T>>) -> Result<Vec<T>> {
+pub(super) fn fill_page<T: Serialize>(rows: impl IntoIterator<Item = Result<T>>) -> Result<Vec<T>> {
     let mut page = Vec::new();
     let mut bytes = 0usize;
     for row in rows {
@@ -1494,26 +1695,81 @@ impl Read for ListPackageFiles {
     }
 }
 
-/// The tags on one package's non-deleted versions.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListPackageTagsInput {
+    pub package: String,
+    /// The last tag of the previous page.
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageTagPage {
+    pub tags: Vec<PackageTagView>,
+    pub more: bool,
+}
+
+/// Pages through the tags on one package's non-deleted versions in name
+/// order.
 pub(crate) struct ListPackageTags;
 
 impl Read for ListPackageTags {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 57;
-    type Input = String;
-    type Output = Vec<PackageTagView>;
+    type Input = ListPackageTagsInput;
+    type Output = PackageTagPage;
 
-    fn execute(context: &mut Transaction<'_>, package: String) -> Result<Self::Output> {
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = PackageTagPage::default();
         match super::load_metadata(context)? {
-            Some(metadata) if !metadata.retired => load_pkg_tags(context, &package),
-            _ => Ok(Vec::new()),
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(page),
         }
+        let tags = "FROM pkg_tags t
+                    JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
+                    WHERE t.package = ? AND v.deleted_at_ms IS NULL AND t.tag > ?";
+        let rows = context.query(
+            &budgeted(
+                "tag, version, revision, updated_by, updated_at_ms",
+                &format!(
+                    "SELECT t.tag, t.version, t.revision, t.updated_by, t.updated_at_ms
+                     {tags}
+                     ORDER BY t.tag
+                     LIMIT ?"
+                ),
+                "tag || version || updated_by",
+                "tag",
+            ),
+            &[
+                SqlValue::Integer(TAG_ROW_BYTES as i64),
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.after.unwrap_or_default()),
+                SqlValue::Integer((VERSION_PAGE_BYTES / TAG_ROW_BYTES + 1) as i64),
+                SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+            ],
+        )?;
+        page.tags = fill_page(rows.rows.iter().map(|row| decode_tag(row)))?;
+        let Some(last) = page.tags.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                &format!("SELECT 1 {tags} LIMIT 1"),
+                &[
+                    SqlValue::Text(input.package),
+                    SqlValue::Text(last.tag.clone()),
+                ],
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
     }
 }
 
 /// The most rows one page of the package page lists. Each file listed can
 /// cost a storage read for its Xet recipe, so pages stay short.
-const PAGE_ROWS: usize = 100;
+pub(super) const PAGE_ROWS: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1816,27 +2072,17 @@ fn load_version_assets(
     rows.rows.iter().map(|r| decode_asset(r)).collect()
 }
 
-fn load_pkg_tags(context: &Transaction<'_>, package: &str) -> Result<Vec<PackageTagView>> {
-    let rows = context.query(
-        "SELECT t.tag, t.version, t.revision, t.updated_by, t.updated_at_ms
-         FROM pkg_tags t
-         JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
-         WHERE t.package = ? AND v.deleted_at_ms IS NULL
-         ORDER BY t.tag ASC",
-        &[SqlValue::Text(package.to_owned())],
-    )?;
-    rows.rows
-        .iter()
-        .map(|r| {
-            Ok(PackageTagView {
-                tag: req_text(&r[0])?,
-                version: req_text(&r[1])?,
-                revision: req_u64(&r[2])?,
-                updated_by: req_text(&r[3])?,
-                updated_at_ms: req_u64(&r[4])?,
-            })
-        })
-        .collect()
+fn decode_tag(row: &[SqlValue]) -> Result<PackageTagView> {
+    let [tag, version, revision, updated_by, updated_at_ms] = row else {
+        return Err(Error::Invalid("package tag row is invalid"));
+    };
+    Ok(PackageTagView {
+        tag: req_text(tag)?,
+        version: req_text(version)?,
+        revision: req_u64(revision)?,
+        updated_by: req_text(updated_by)?,
+        updated_at_ms: req_u64(updated_at_ms)?,
+    })
 }
 
 fn decode_version(row: &[SqlValue]) -> Result<PackageVersionRecord> {

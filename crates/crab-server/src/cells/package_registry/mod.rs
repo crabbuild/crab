@@ -326,10 +326,12 @@ pub(in crate::cells) fn initialize(
     }
     let indexes = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'index'
-         AND name IN ('pkg_assets_by_filename', 'pkg_versions_by_publication')",
+         AND name IN (
+             'pkg_assets_by_filename', 'pkg_versions_by_publication', 'pkg_versions_state'
+         )",
         &[],
     )?;
-    if indexes.rows.len() < 2 {
+    if indexes.rows.len() < 3 {
         context.install_schema(artifacts::INDEXES_SQL)?;
     }
     let retention_table = context.query(
@@ -361,11 +363,16 @@ pub(in crate::cells) fn dispatch_read(
         manifests::ListImageSummaries::ID => {
             invoke_read::<manifests::ListImageSummaries>(context, input)
         }
+        manifests::GetImageUsage::ID => invoke_read::<manifests::GetImageUsage>(context, input),
         manifests::GetManifestInspectionMeta::ID => {
             invoke_read::<manifests::GetManifestInspectionMeta>(context, input)
         }
         artifacts::ListPackageSummaries::ID => {
             invoke_read::<artifacts::ListPackageSummaries>(context, input)
+        }
+        artifacts::GetPackageUsage::ID => invoke_read::<artifacts::GetPackageUsage>(context, input),
+        artifacts::ListPackageNames::ID => {
+            invoke_read::<artifacts::ListPackageNames>(context, input)
         }
         artifacts::GetPackageDetail::ID => {
             invoke_read::<artifacts::GetPackageDetail>(context, input)
@@ -410,6 +417,8 @@ pub(in crate::cells) fn dispatch_mutation(
         uploads::StartUpload::ID => invoke_mutation::<uploads::StartUpload>(context, input),
         #[cfg(test)]
         tests::ExpireUpload::ID => invoke_mutation::<tests::ExpireUpload>(context, input),
+        #[cfg(test)]
+        tests::InspectStateIndex::ID => invoke_mutation::<tests::InspectStateIndex>(context, input),
         #[cfg(test)]
         retention::tests::BackdateVersion::ID => {
             invoke_mutation::<retention::tests::BackdateVersion>(context, input)

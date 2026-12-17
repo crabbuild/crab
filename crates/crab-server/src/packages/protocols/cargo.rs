@@ -12,14 +12,14 @@ use serde_json::{Value, json};
 
 use super::{
     CommitAssetParams, ProtocolAction, ProtocolError, authorize_protocol, indexed_versions,
-    public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
+    matching_packages, public_base_url, read_upload, stage_and_commit_asset, stream_blob_response,
+    yank_applied,
 };
 use crate::{
     cells::{
         Address,
         package_registry::artifacts::{
-            ListPackageSummaries, ResolvePackageAsset, ResolvePackageAssetInput, SetPackageYank,
-            SetPackageYankInput,
+            ResolvePackageAsset, ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
         },
     },
     packages::{ECOSYSTEM_CARGO, cell_identity, cells},
@@ -142,7 +142,7 @@ pub(super) async fn dispatch(
                     ProtocolAction::Write,
                 )
                 .await?;
-                let updated = cells(&server)
+                let outcome = cells(&server)
                     .map_err(ProtocolError::from)?
                     .command::<SetPackageYank>(
                         Address::PackageRegistry(auth.registry.id),
@@ -157,9 +157,7 @@ pub(super) async fn dispatch(
                     )
                     .await?
                     .output;
-                if updated.is_none() {
-                    return Err(ProtocolError::not_found("crate version not found"));
-                }
+                yank_applied(outcome, "crate version not found")?;
                 return Ok(Json(json!({ "ok": true })).into_response());
             }
         }
@@ -195,13 +193,10 @@ async fn handle_cargo_search(
             _ => {}
         }
     }
-    let matches = cells(server)?
-        .query::<ListPackageSummaries>(Address::PackageRegistry(auth.registry.id), None, text)
-        .await?
-        .output;
+    let matches = matching_packages(server, &auth, &text, 0, per_page).await?;
     let crates: Vec<Value> = matches
+        .packages
         .iter()
-        .take(per_page)
         .map(|summary| {
             json!({
                 "name": summary.display_name,
@@ -210,7 +205,7 @@ async fn handle_cargo_search(
             })
         })
         .collect();
-    Ok(Json(json!({ "crates": crates, "meta": { "total": matches.len() } })).into_response())
+    Ok(Json(json!({ "crates": crates, "meta": { "total": matches.total } })).into_response())
 }
 
 async fn handle_sparse_index(

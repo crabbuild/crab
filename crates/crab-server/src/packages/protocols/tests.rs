@@ -706,6 +706,89 @@ async fn owner_registry_list_pages_through_every_registry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn routes_only_list_names_registries_without_their_records_or_usage() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    create_registry(
+        &app,
+        "acme",
+        "tools",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    create_registry(&app, "acme", "web", "npm", RegistryVisibility::Private).await;
+    let page =
+        json_body(get(&app, "/api/owners/acme/package-registries?routes_only=true").await).await;
+    let named = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| (route["slug"].clone(), route["ecosystem"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (named, page["registries"].clone(), page["stats"].clone()),
+        (
+            vec![
+                (json!("tools"), json!("generic")),
+                (json!("web"), json!("npm"))
+            ],
+            json!([]),
+            json!({})
+        )
+    );
+    close(&server).await;
+}
+
+/// The package list searches names on the server and pages by offset,
+/// counting every match.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_list_searches_and_pages_every_package() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let tok = create_token(&app, reg.id, "ci", TokenScope::Write).await;
+    for name in ["alpha", "alphabet", "beta"] {
+        let uri = format!("/pkg/acme/files/generic/{name}/1.0.0/{name}.bin");
+        assert_eq!(
+            send(&app, "PUT", &uri, &tok.secret, "x").await.status(),
+            StatusCode::CREATED
+        );
+    }
+    let mut pages = Vec::new();
+    for query in ["?q=ALPHA", "?q=&skip=2"] {
+        let uri = format!("/api/package-registries/{}/packages{query}", reg.id);
+        let page = json_body(get(&app, &uri).await).await;
+        let names: Vec<Value> = page["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["package"].clone())
+            .collect();
+        pages.push((names, page["total"].clone(), page["more"].clone()));
+    }
+    assert_eq!(
+        pages,
+        [
+            (
+                vec![json!("alpha"), json!("alphabet")],
+                json!(2),
+                json!(false)
+            ),
+            (vec![json!("beta")], json!(3), json!(false)),
+        ]
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn registry_opens_by_slug_and_unknown_slugs_are_not_found() {
     let server = fixture().await;
     let app = http::router(Arc::clone(&server));

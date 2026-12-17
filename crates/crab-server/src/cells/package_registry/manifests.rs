@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::{
     CLASS, RESTORE_WINDOW_MS, advance,
+    artifacts::{PAGE_ROWS, fill_page},
     blobs::{BlobRecord, load_repo_blob},
     now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
 };
@@ -852,145 +853,265 @@ pub(crate) struct ImageSummary {
     pub updated_at_ms: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListImageSummariesInput {
+    /// Only images whose name contains this text. Image names are lowercase,
+    /// so the text matches lowercased.
+    pub name_contains: String,
+    /// How many matching images, in name order, come before the page.
+    pub skip: u64,
+    /// The most images the page lists, at most [`PAGE_ROWS`].
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageSummaryPage {
+    pub summaries: Vec<ImageSummary>,
+    /// Every matching image, on this page or not.
+    pub total: u64,
+    /// Whether matches follow this page.
+    pub more: bool,
+}
+
+/// Lists a page of images with a live manifest, in name order.
 pub(crate) struct ListImageSummaries;
 
 impl Read for ListImageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 39;
+    type Input = ListImageSummariesInput;
+    type Output = ImageSummaryPage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = ImageSummaryPage::default();
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(page),
+        }
+        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
+        let matching = "FROM oci_manifests WHERE deleted_at_ms IS NULL AND instr(image, ?) > 0";
+        let total = context.query(
+            &format!("SELECT COUNT(DISTINCT image) {matching}"),
+            std::slice::from_ref(&needle),
+        )?;
+        page.total = match total.rows.first() {
+            Some(row) => req_u64(&row[0])?,
+            None => 0,
+        };
+        let names = context.query(
+            &format!("SELECT DISTINCT image {matching} ORDER BY image LIMIT ? OFFSET ?"),
+            &[
+                needle,
+                SqlValue::Integer(input.limit.clamp(1, PAGE_ROWS) as i64),
+                SqlValue::Integer(i64::try_from(input.skip).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        let context: &Transaction<'_> = context;
+        page.summaries = fill_page(
+            names
+                .rows
+                .iter()
+                .map(|row| image_summary(context, req_text(&row[0])?)),
+        )?;
+        page.more = input.skip.saturating_add(page.summaries.len() as u64) < page.total;
+        Ok(page)
+    }
+}
+
+/// Totals over a registry's live images, and the images updated last.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageUsage {
+    pub image_count: u64,
+    pub manifest_count: u64,
+    pub tag_count: u64,
+    /// Each image's distinct config and layer bytes, summed over images, as
+    /// their summaries count them.
+    pub total_size_bytes: u64,
+    /// Up to four images, most recently updated first.
+    pub recent: Vec<ImageSummary>,
+}
+
+/// Counts a registry's live images in SQL, so its totals cover every image
+/// for one bounded reply.
+pub(crate) struct GetImageUsage;
+
+impl Read for GetImageUsage {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 62;
     type Input = ();
-    type Output = Vec<ImageSummary>;
+    type Output = ImageUsage;
 
     fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
-        let Some(metadata) = super::load_metadata(context)? else {
-            return Ok(Vec::new());
-        };
-        if metadata.retired {
-            return Ok(Vec::new());
+        let mut usage = ImageUsage::default();
+        match super::load_metadata(context)? {
+            Some(metadata) if !metadata.retired => {}
+            _ => return Ok(usage),
         }
-        let image_rows = context.query(
-            "SELECT DISTINCT image
-             FROM oci_manifests
-             WHERE deleted_at_ms IS NULL
-             ORDER BY image ASC
-             LIMIT 500",
+        let counts = context.query(
+            "SELECT
+                 (SELECT COUNT(DISTINCT image) FROM oci_manifests WHERE deleted_at_ms IS NULL),
+                 (SELECT COUNT(*) FROM oci_manifests WHERE deleted_at_ms IS NULL),
+                 (SELECT COUNT(*)
+                  FROM oci_tags t
+                  JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
+                  WHERE m.deleted_at_ms IS NULL),
+                 (SELECT COALESCE(SUM(size), 0)
+                  FROM (
+                      SELECT DISTINCT e.image, e.child_digest, e.size
+                      FROM oci_manifest_edges e
+                      JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
+                      WHERE m.deleted_at_ms IS NULL AND e.child_kind IN ('config', 'layer')
+                  ))",
             &[],
         )?;
-        let mut summaries = Vec::with_capacity(image_rows.rows.len());
-        for row in image_rows.rows {
-            let image = req_text(&row[0])?;
-            let count_rows = context.query(
-                "SELECT COUNT(*), COALESCE(MAX(created_at_ms), 0)
-                 FROM oci_manifests
-                 WHERE image = ? AND deleted_at_ms IS NULL",
-                &[SqlValue::Text(image.clone())],
-            )?;
-            let (manifest_count, max_manifest_ms) = match count_rows.rows.first() {
-                Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
-                None => (0, 0),
-            };
-            let latest_rows = context.query(
-                "SELECT m.image, m.digest, m.publication_id, m.media_type, m.artifact_type, m.subject_digest,
-                        m.size, m.locator_id, m.storage_generation, m.config_digest, m.annotations_json,
-                        m.deleted_at_ms, m.created_at_ms
-                 FROM oci_manifests m
-                 WHERE m.image = ? AND m.deleted_at_ms IS NULL
-                 ORDER BY
-                   (m.subject_digest IS NULL) DESC,
-                   EXISTS (SELECT 1 FROM oci_tags t WHERE t.image = m.image AND t.digest = m.digest) DESC,
-                   m.created_at_ms DESC,
-                   m.digest ASC
-                 LIMIT 1",
-                &[SqlValue::Text(image.clone())],
-            )?;
-            let latest_manifest = latest_rows
-                .rows
-                .first()
-                .map(|r| decode_manifest(r))
-                .transpose()?;
-            let tag_count_rows = context.query(
-                "SELECT COUNT(*)
+        let Some(counts) = counts.rows.first() else {
+            return Err(Error::Invalid("image usage counts are missing"));
+        };
+        usage.image_count = req_u64(&counts[0])?;
+        usage.manifest_count = req_u64(&counts[1])?;
+        usage.tag_count = req_u64(&counts[2])?;
+        usage.total_size_bytes = req_u64(&counts[3])?;
+        // An image's update time counts its tag moves, as its summary does.
+        let recent = context.query(
+            "SELECT image FROM (
+                 SELECT image, created_at_ms AS at_ms FROM oci_manifests
+                 WHERE deleted_at_ms IS NULL
+                 UNION ALL
+                 SELECT t.image, t.updated_at_ms
                  FROM oci_tags t
                  JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
-                 WHERE t.image = ? AND m.deleted_at_ms IS NULL",
-                &[SqlValue::Text(image.clone())],
-            )?;
-            let tag_count = tag_count_rows
-                .rows
-                .first()
-                .map(|r| req_u64(&r[0]))
-                .transpose()?
-                .unwrap_or(0);
-            let tag_rows = context.query(
-                "SELECT t.tag, t.revision, t.updated_at_ms
-                 FROM oci_tags t
-                 JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
-                 WHERE t.image = ? AND m.deleted_at_ms IS NULL
-                 ORDER BY t.updated_at_ms DESC, t.tag ASC
-                 LIMIT 24",
-                &[SqlValue::Text(image.clone())],
-            )?;
-            let tags: Vec<TagAliasView> = tag_rows
+                 WHERE m.deleted_at_ms IS NULL
+             )
+             GROUP BY image
+             ORDER BY MAX(at_ms) DESC, image
+             LIMIT 4",
+            &[],
+        )?;
+        let context: &Transaction<'_> = context;
+        usage.recent = fill_page(
+            recent
                 .rows
                 .iter()
-                .map(|r| {
-                    Ok(TagAliasView {
-                        tag: req_text(&r[0])?,
-                        revision: req_u64(&r[1])?,
-                        updated_at_ms: req_u64(&r[2])?,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            let size_rows = context.query(
-                "SELECT COALESCE(SUM(size), 0)
-                 FROM (
-                     SELECT DISTINCT e.child_digest, e.size
-                     FROM oci_manifest_edges e
-                     JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
-                     WHERE e.image = ?
-                       AND m.deleted_at_ms IS NULL
-                       AND e.child_kind IN ('config', 'layer')
-                 )",
-                &[SqlValue::Text(image.clone())],
-            )?;
-            let total_size_bytes = size_rows
-                .rows
-                .first()
-                .map(|r| req_u64(&r[0]))
-                .transpose()?
-                .unwrap_or(0);
-            let mut platforms = Vec::new();
-            let mut seen_platforms = HashSet::new();
-            if let Some(latest) = &latest_manifest {
-                for edge in load_edges(context, &image, &latest.digest)? {
-                    if edge.child_kind == ChildKind::Manifest
-                        && let Some(raw_platform) = edge.platform_json.as_deref()
-                        && let Some(label) = format_platform_label(raw_platform)
-                        && seen_platforms.insert(label.clone())
-                    {
-                        platforms.push(label);
-                    }
-                }
-            }
-            platforms.sort();
-            let updated_at_ms = tags
-                .iter()
-                .map(|tag| tag.updated_at_ms)
-                .max()
-                .unwrap_or(0)
-                .max(max_manifest_ms);
-            summaries.push(ImageSummary {
-                image,
-                manifest_count,
-                tag_count,
-                tags,
-                latest_manifest,
-                total_size_bytes,
-                platforms,
-                updated_at_ms,
-            });
-        }
-        Ok(summaries)
+                .map(|row| image_summary(context, req_text(&row[0])?)),
+        )?;
+        Ok(usage)
     }
+}
+
+fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummary> {
+    let count_rows = context.query(
+        "SELECT COUNT(*), COALESCE(MAX(created_at_ms), 0)
+         FROM oci_manifests
+         WHERE image = ? AND deleted_at_ms IS NULL",
+        &[SqlValue::Text(image.clone())],
+    )?;
+    let (manifest_count, max_manifest_ms) = match count_rows.rows.first() {
+        Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
+        None => (0, 0),
+    };
+    let latest_rows = context.query(
+        "SELECT m.image, m.digest, m.publication_id, m.media_type, m.artifact_type, m.subject_digest,
+                m.size, m.locator_id, m.storage_generation, m.config_digest, m.annotations_json,
+                m.deleted_at_ms, m.created_at_ms
+         FROM oci_manifests m
+         WHERE m.image = ? AND m.deleted_at_ms IS NULL
+         ORDER BY
+           (m.subject_digest IS NULL) DESC,
+           EXISTS (SELECT 1 FROM oci_tags t WHERE t.image = m.image AND t.digest = m.digest) DESC,
+           m.created_at_ms DESC,
+           m.digest ASC
+         LIMIT 1",
+        &[SqlValue::Text(image.clone())],
+    )?;
+    let latest_manifest = latest_rows
+        .rows
+        .first()
+        .map(|r| decode_manifest(r))
+        .transpose()?;
+    let tag_count_rows = context.query(
+        "SELECT COUNT(*)
+         FROM oci_tags t
+         JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
+         WHERE t.image = ? AND m.deleted_at_ms IS NULL",
+        &[SqlValue::Text(image.clone())],
+    )?;
+    let tag_count = tag_count_rows
+        .rows
+        .first()
+        .map(|r| req_u64(&r[0]))
+        .transpose()?
+        .unwrap_or(0);
+    let tag_rows = context.query(
+        "SELECT t.tag, t.revision, t.updated_at_ms
+         FROM oci_tags t
+         JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
+         WHERE t.image = ? AND m.deleted_at_ms IS NULL
+         ORDER BY t.updated_at_ms DESC, t.tag ASC
+         LIMIT 24",
+        &[SqlValue::Text(image.clone())],
+    )?;
+    let tags: Vec<TagAliasView> = tag_rows
+        .rows
+        .iter()
+        .map(|r| {
+            Ok(TagAliasView {
+                tag: req_text(&r[0])?,
+                revision: req_u64(&r[1])?,
+                updated_at_ms: req_u64(&r[2])?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let size_rows = context.query(
+        "SELECT COALESCE(SUM(size), 0)
+         FROM (
+             SELECT DISTINCT e.child_digest, e.size
+             FROM oci_manifest_edges e
+             JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
+             WHERE e.image = ?
+               AND m.deleted_at_ms IS NULL
+               AND e.child_kind IN ('config', 'layer')
+         )",
+        &[SqlValue::Text(image.clone())],
+    )?;
+    let total_size_bytes = size_rows
+        .rows
+        .first()
+        .map(|r| req_u64(&r[0]))
+        .transpose()?
+        .unwrap_or(0);
+    let mut platforms = Vec::new();
+    let mut seen_platforms = HashSet::new();
+    if let Some(latest) = &latest_manifest {
+        for edge in load_edges(context, &image, &latest.digest)? {
+            if edge.child_kind == ChildKind::Manifest
+                && let Some(raw_platform) = edge.platform_json.as_deref()
+                && let Some(label) = format_platform_label(raw_platform)
+                && seen_platforms.insert(label.clone())
+            {
+                platforms.push(label);
+            }
+        }
+    }
+    platforms.sort();
+    let updated_at_ms = tags
+        .iter()
+        .map(|tag| tag.updated_at_ms)
+        .max()
+        .unwrap_or(0)
+        .max(max_manifest_ms);
+    Ok(ImageSummary {
+        image,
+        manifest_count,
+        tag_count,
+        tags,
+        latest_manifest,
+        total_size_bytes,
+        platforms,
+        updated_at_ms,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

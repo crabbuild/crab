@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftIcon,
   DownloadIcon,
@@ -53,6 +53,7 @@ import {
   type RegistryRecord,
 } from "./api";
 import { CopyButton } from "./copy-button";
+import { ListError, usePagedList } from "./paged-list";
 import { IntegrationDialog } from "./integration-dialog";
 
 function parseMetadata(raw: string | null): Record<string, unknown> {
@@ -85,86 +86,16 @@ function summarizePackageXet(assets: PackageAssetView[]) {
   return { xetAssets, totalChunks, uniqueXorbs, packedBytes };
 }
 
-/** Every version of the package, newest first, read a page at a time. A
- * refresh reads back as many pages as were shown, so acting on an old
- * version keeps the list in place. */
-function useVersionList(url: string, revision: number) {
-  const [list, setList] = useState<{
-    url: string;
-    versions: PackageVersionSummary[];
-    more: boolean;
-  }>();
-  const [pending, setPending] = useState(true);
-  const [error, setError] = useState<string>();
-  const shown = useRef({ url, pages: 1 });
-  const active = useRef<AbortController>(null);
-  // A new account or session starts a new lifetime, which reads the list again.
-  const capture = useRequestLifetime({ scope: url });
+/** The page of versions older than the last one shown. */
+function versionsAfter(url: string, shown: PackageVersionSummary[]) {
+  const last = shown.at(-1);
+  return last
+    ? `${url}&before_ms=${last.created_at_ms}&before_version=${encodeURIComponent(last.version)}`
+    : url;
+}
 
-  const read = useCallback(
-    async (from: PackageVersionSummary[], pages: number) => {
-      active.current?.abort();
-      const controller = new AbortController();
-      active.current = controller;
-      const operation = capture(() => !controller.signal.aborted);
-      setPending(true);
-      setError(undefined);
-      try {
-        let versions = from;
-        let more = true;
-        for (let page = 0; page < pages && more; page += 1) {
-          const last = versions.at(-1);
-          const after = last
-            ? `&before_ms=${last.created_at_ms}&before_version=${encodeURIComponent(last.version)}`
-            : "";
-          const { data } = await request<PackageVersionPage>(
-            url + after,
-            controller.signal,
-            undefined,
-            undefined,
-            undefined,
-            operation.current,
-          );
-          operation.check();
-          versions = [...versions, ...data.versions];
-          more = data.more;
-        }
-        setList({ url, versions, more });
-      } catch (failure) {
-        if (!isStaleRequest(failure) && operation.current())
-          setError(
-            failure instanceof Error
-              ? failure.message
-              : "Could not load versions",
-          );
-      } finally {
-        if (active.current === controller) {
-          active.current = null;
-          setPending(false);
-        }
-      }
-    },
-    [capture, url],
-  );
-
-  useEffect(() => {
-    if (shown.current.url !== url) shown.current = { url, pages: 1 };
-    void read([], shown.current.pages);
-    return () => active.current?.abort();
-  }, [read, revision, url]);
-
-  const current = list?.url === url ? list : undefined;
-  return {
-    versions: current?.versions ?? [],
-    more: current?.more ?? false,
-    pending,
-    error,
-    showMore() {
-      if (!current || active.current) return;
-      shown.current.pages += 1;
-      void read(current.versions, 1);
-    },
-  };
+function versionPage(reply: PackageVersionPage) {
+  return { entries: reply.versions, more: reply.more };
 }
 
 /** One version's files: the first page from the package page's reply, then
@@ -332,17 +263,6 @@ function FileCard({ asset }: { asset: PackageAssetView }) {
   );
 }
 
-function ListError({ message }: { message: string }) {
-  return (
-    <p
-      role="alert"
-      className="m-0 rounded-lg border border-destructive-border bg-destructive-muted px-3 py-2 text-sm text-destructive-muted-foreground"
-    >
-      {message}
-    </p>
-  );
-}
-
 export function PackageInspector({
   registry,
   packageName,
@@ -388,9 +308,11 @@ export function PackageInspector({
     undefined,
     { revision: rev },
   );
-  const versionList = useVersionList(
+  const versionList = usePagedList(
     `${packagesUrl}/versions?${packageQuery}`,
     rev,
+    versionsAfter,
+    versionPage,
   );
 
   const host = registryHostFromLocation();
@@ -618,7 +540,7 @@ export function PackageInspector({
               <div className="flex flex-wrap items-center gap-2">
                 {detail.version_count > 1 && (
                   <div className="flex flex-wrap gap-1">
-                    {versionList.versions.slice(0, 4).map((v) => (
+                    {versionList.entries.slice(0, 4).map((v) => (
                       <Button
                         key={v.version}
                         type="button"
@@ -953,7 +875,7 @@ export function PackageInspector({
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {versionList.versions.map((ver) => {
+                      {versionList.entries.map((ver) => {
                         const isDeleted = ver.deleted_at_ms !== null;
                         return (
                           <TableRow key={ver.version}>
@@ -1047,9 +969,9 @@ export function PackageInspector({
                 {versionList.error && <ListError message={versionList.error} />}
                 <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                   <span>
-                    {versionList.pending && versionList.versions.length === 0
+                    {versionList.pending && versionList.entries.length === 0
                       ? "Loading versions…"
-                      : `Showing ${versionList.versions.length} of ${detail.version_count} versions`}
+                      : `Showing ${versionList.entries.length} of ${detail.version_count} versions`}
                   </span>
                   {versionList.more && (
                     <Button

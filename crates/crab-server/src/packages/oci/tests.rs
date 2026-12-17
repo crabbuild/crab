@@ -1449,7 +1449,10 @@ async fn oci_management_inspect_layers_config_xet_and_index() {
         .unwrap();
     assert_eq!(images_resp.status(), StatusCode::OK);
     let images_json = json_body(images_resp).await;
-    assert_eq!(images_json["images"], json!(["app-multi"]));
+    assert_eq!(
+        (&images_json["total"], &images_json["summaries"][0]["image"]),
+        (&json!(1), &json!("app-multi"))
+    );
     assert_eq!(images_json["summaries"][0]["tag_count"], 1);
     assert_eq!(images_json["summaries"][0]["tags"][0]["tag"], "latest");
     assert_eq!(
@@ -2387,11 +2390,11 @@ async fn live_docker_login_push_pull_end_to_end() {
         .json()
         .await
         .unwrap();
-    let image_names: Vec<&str> = images_json["images"]
+    let image_names: Vec<&str> = images_json["summaries"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|item| item.as_str())
+        .filter_map(|item| item["image"].as_str())
         .collect();
     assert!(
         image_names.contains(&"docker-e2e"),
