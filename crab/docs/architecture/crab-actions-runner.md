@@ -1938,9 +1938,21 @@ slot. Only the original command consumes that slot. Terminal reports
 require a drained stream and a successful collector exit. Discovery,
 preview and submissions without an approval stay inert.
 
-Remaining gates include arbitrary actions and checkout paths,
-durable redacted logs, renewal during long commands, a host-side monotonic
-stop through partitions and end-to-end failover of enrolled jobs. The
+The enrolled parent renews a confirmed running execution when at most
+30 seconds remain in the 60-second lease. The Repository verifies the
+next signed sequence against the original permit and clamps the expiry.
+The parent sends only the committed expiry signed for the child scope.
+A separate local receipt makes missed delivery replayable without
+changing the frame acknowledgement digest. Each renewal normally adds one
+managed status check, one Repository mutation, one sandbox write and one
+local receipt. It does no Git transfer. Idle runs have no heartbeat.
+
+The collector monitors the process group locally. It accepts a valid
+extension only before the previous deadline's five-second margin.
+A missed renewal prevents a success report and stops the process group.
+Remaining gates include a host-side stop independent of guest health,
+cross-host partition recovery, arbitrary actions and checkout paths,
+durable redacted logs and end-to-end failover of enrolled jobs. The
 release verifier still needs an independently provisioned release key,
 approved media, provenance and upgrade evidence. Automatic event capture
 and check selection remain Phase 4 work.
@@ -2284,11 +2296,14 @@ authority before launch. Only the approved tree reaches the sandbox.
 No repository credential crosses that boundary. Larger trees, nested
 checkouts, machine grants and their revocation remain open.
 
-Bound the transfer to 12 entries and 32 KiB of blob content. A directory
-lookup batches sizes for a single page of at most 12 entries. A truncated
-page stops traversal. A successful capture generates a pack of at most 14
-unique objects and 32 KiB. After recording submit intent, later observations
-do no Git work. Measure provider requests and replay costs before rollout.
+Bound the transfer to 128 entries and 2 MiB of blob content. A directory
+lookup batches sizes for one page of at most 128 entries. A truncated
+page stops traversal. A successful capture generates a pack of at most
+130 unique objects and 512 KiB. Recheck authority before staging up to
+eight 64 KiB chunks and again before submission. The collector verifies
+the complete pack digest before indexing. After recording submit intent,
+later observations do no Git work. Measure provider requests and replay
+costs before rollout.
 
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree

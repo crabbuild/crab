@@ -580,11 +580,15 @@ signed approval expiry, whichever comes first. No merge check is issued.
 operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout@v4`
-step can populate it with a small, shallow checkout from Crab.
+step can populate it with a shallow checkout from Crab with at most
+128 tree entries, 2 MiB of blobs and a 512 KiB pack.
 `actions/setup-node@v4` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
-credentials or Internet access. A different plan, commit or ownership
-epoch stays in the planning queue. Discovery and preview always return `execution_enabled: false`.
+credentials or Internet access. The enrolled executor can renew a running
+job beyond its initial minute within the approved deadlines. On loss of
+renewal the collector stops the active command group. A different plan,
+commit or ownership epoch stays in the planning queue. Discovery and
+preview always return `execution_enabled: false`.
 
 Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
 at `v4` or the corresponding full commit SHA in the

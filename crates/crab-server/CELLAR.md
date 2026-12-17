@@ -142,13 +142,13 @@ Sequence numbers start at one and advance by one. A stale sequence,
 changed assignment, expired lease or cancelled job cannot renew it.
 One ordered deadline key per leased job shares the Repository alarm.
 Expiry queues cancellation and retirement while keeping the executor charge.
-Each step reports up to 2 KiB of cumulative serialized observations.
+The durable job result is limited to 2 KiB.
 Only a trusted executor may supply non-secret output data and workspace
 digests. They stay in private Cell storage. Run detail exposes job states only.
 
 The private ActionRun step read requires the exact attempt and a held
 grant before the queue deadline. It evaluates a zero-based step against
-the frozen plan, prior job results and up to 2 KiB of caller observations.
+the frozen plan, prior job results and up to 32 KiB of caller observations.
 A skipped step returns null. This read changes no state and grants no
 execution authority. The executor must check the Repository lease before
 dispatch, including while revocation is in transit to ActionRun.
@@ -178,7 +178,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v1` |
+   | `profile` | `crab-steps-v2` |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `commit`, `plan_digest` | Reviewed 40-digit Git ID and 64-digit plan digest |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
@@ -198,8 +198,8 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v1` profile runs up to eight steps in a shared workspace.
-It replaces the unreleased shell profile. Review and sign the new profile
+The `crab-steps-v2` profile runs up to eight steps in a shared workspace.
+It replaces the unreleased v1 profile. Review and sign the new profile
 before enabling it. The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
@@ -213,21 +213,41 @@ against an adversarial workflow.
   the approved commit as a detached, shallow Git checkout. The server
   produces a pack from the retained commit and its tree. No remote,
   credentials or other history are installed. The native checkout
-  supports at most 12 tree entries including directories, 32 KiB of
-  Git blob data and a 32 KiB pack. Only regular files and directories
-  qualify. It does not hydrate LFS or Xet pointers.
+  supports at most 128 tree entries including directories, 2 MiB of
+  Git blob data and a 512 KiB pack. The sandbox verifies the SHA-256
+  of the reassembled chunks before Git indexes the pack. Only regular
+  files and directories qualify. It does not hydrate LFS or Xet pointers.
 - `actions/setup-node@v4` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
 - Checkout path overrides, later checkouts and working directory overrides
   are outside this profile. Other catalog revisions are subject to the
   same planner checks as manual admission.
 
-The 60-second lease includes opening and collection. Each command gets
-at most 30 seconds and must leave five seconds on the lease. Ordinary
-command logs are discarded. Use only non-secret single-line `NAME=value`
-entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector accepts up to
-64 entries, eight directory levels, 4 MiB of regular file content and
-2 KiB of cumulative serialized observations per step. The inventory
+Opening and collection count toward the 60-second lease. With at most
+30 seconds left, the parent checks that the managed execution is running
+and uncancelled. It signs the next sequence, waits for the Repository
+to commit the expiry, then delivers that signed expiry to the matching
+sandbox. A retry reads the committed sequence and resends any unconfirmed
+expiry. Renewal cannot extend the original job, queue, run or approval
+deadlines. A missing submit reply alone cannot authorize renewal.
+
+The collector checks its local deadline every 200 ms during a command.
+It uses the later of wall time and startup wall time plus monotonic elapsed
+time. A valid renewal must arrive before the five-second collection margin.
+Expiry or invalid evidence stops the current process group and prevents a
+success report. A step timeout also bounds the command independently.
+Retirement still requires the matching catalog tombstone. This watchdog
+assumes a responsive, trusted collector and synchronized clocks at launch.
+A stalled guest, killed collector or descendant that creates a new session
+requires host-level fencing. Never use the collector to isolate hostile code.
+
+Ordinary command logs are discarded. Use only non-secret single-line
+`NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
+accepts up to 160 entries, eight directory levels, 4 MiB of regular file
+content and 32 KiB of serialized observations per step. Step outcomes,
+environment, runner and outputs together must fit 2 KiB. Job outputs
+using `hashFiles` require the final inventory to fit that same durable
+result budget. Other jobs drop file digests at completion. The inventory
 excludes the checkout's Git metadata. It rejects symlinks and incomplete
 inventories. The server checkpoints each managed frame before acknowledgement
 and signs the result only after observing termination and a drained cursor.
