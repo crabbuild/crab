@@ -281,10 +281,13 @@ fn fleet(
     let native::Prepared {
         config, services, ..
     } = host;
-    config.actor.lease_ttl_ms = 5000;
+    // Use Crab's serving lease, log publication and replica proof budgets.
+    config.actor.lease_ttl_ms = 10_000;
     config.startup.recovery_retry_backoff = Duration::from_millis(config.actor.lease_ttl_ms);
-    config.maintenance.fleet_sample_period = Duration::from_millis(50);
-    config.maintenance.wake_period = Duration::from_millis(100);
+    // A cold refresh without a previous sample can block placement for
+    // three intervals. Allow takeover inside the 10s admission window
+    // without forcing a scan every 50ms on the same disk as the leases.
+    config.maintenance.fleet_sample_period = Duration::from_secs(1);
     config.startup.bootstrap_timeout = Duration::from_secs(20);
     services.core_executor = core.handle().clone();
     services.fleet = Some(NodeFleet {
@@ -299,8 +302,9 @@ fn fleet(
         lease_bucket: bucket.clone(),
         bucket: bucket.clone(),
         replication: ReplicationOptions {
-            flush_interval: Duration::ZERO,
-            compaction: None,
+            // Match Crab's on-demand paging and normal batched replication.
+            hydrate_bytes_per_second: 0,
+            durability_timeout: Duration::from_secs(30),
             ..Default::default()
         },
         log_transport: Arc::new(SignedPeerTransport::from_clients(
@@ -308,10 +312,7 @@ fn fleet(
             services.peer_http.clone(),
             services.peer_auth.clone(),
         )),
-        log: LogOptions {
-            record_publish_timeout: Duration::from_secs(3),
-            ..Default::default()
-        },
+        log: LogOptions::default(),
         fleet_durability: true,
     });
 }
@@ -370,13 +371,25 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         // Read the same retired generation through the surviving peer.
         let retired = call(&client, &address, "lost", "allocation").await;
         let api_stop = api.shutdown(ShutdownMode::Handoff).await;
-        let recovered = call(&client, &successor, "lost", "allocation").await;
+        // A fenced peer can close the read in flight. Defer its assertion so
+        // both nodes still shut down and the original host gets cleaned up.
+        let recovered = client
+            .get(format!("{successor}/lost/allocation"))
+            .send()
+            .await;
+        let recovered = match recovered.and_then(reqwest::Response::error_for_status) {
+            Ok(response) => response.bytes().await,
+            Err(error) => Err(error),
+        };
         let runner_stop = runner.shutdown(ShutdownMode::Preserve).await;
         finish_test_host(&allocation.host).await;
         assert_stopped(api_stop.unwrap(), ShutdownMode::Handoff, true);
         assert_eq!(retired["state"], "deleted");
-        assert_eq!(recovered, retired);
         assert_stopped(runner_stop.unwrap(), ShutdownMode::Preserve, true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&recovered.unwrap()).unwrap(),
+            retired
+        );
         result.expect("node: expected output before exit");
     });
 }
