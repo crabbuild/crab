@@ -110,7 +110,7 @@ project_id = "my-project"
 ### Step 2: Log in
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ```
@@ -120,7 +120,7 @@ Authenticated as alice@corp.example.com (gcp-workload-identity)
 ### Step 3: Verify
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ```

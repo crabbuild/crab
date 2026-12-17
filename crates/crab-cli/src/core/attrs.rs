@@ -52,7 +52,7 @@ impl AttrsReader {
     /// `repo_root`. Errors during parsing of an individual file are
     /// logged and skipped — we lean on `gix_attributes`'s own lenient
     /// behavior so a malformed `.gitattributes` in some nested
-    /// directory never breaks `crab status` for the whole repo.
+    /// directory never breaks `crab storage status` for the whole repo.
     pub fn open(repo_root: &Path) -> Result<Self> {
         let mut search = Search::default();
         let mut collection = MetadataCollection::default();

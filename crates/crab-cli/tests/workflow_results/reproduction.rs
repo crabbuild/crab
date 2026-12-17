@@ -23,7 +23,7 @@ members = sorted(str(p.relative_to(state)) + ('/' if p.is_dir() else '') for p i
 Path('metrics.json').write_text(json.dumps({'members':members, 'mode':stat.S_IMODE(state.joinpath('keep.txt').stat().st_mode)}))
 state.joinpath('stale.txt').unlink(missing_ok=True)
 state.joinpath('empty').mkdir(exist_ok=True)
-subprocess.run([os.environ['CRAB_WORKFLOW_EXECUTABLE'],'workflow','checkpoint'], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([os.environ['CRAB_WORKFLOW_EXECUTABLE'],'data','workflow','checkpoint'], check=True, stdout=subprocess.DEVNULL)
 "#).unwrap();
         fs::write(
             repo.join("crab.yaml"),

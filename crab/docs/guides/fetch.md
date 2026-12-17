@@ -111,7 +111,7 @@ you have read access to the configured remote.
 
 - [`crab hydrate`](hydrate.md) — materialize pointer files using cached objects.
 - [`crab prune`](prune.md) — trim eligible cache entries toward the configured budget.
-- [`crab cache stats`](cache.md) — inspect cache statistics.
+- [`crab storage cache stats`](cache.md) — inspect cache statistics.
 
 ## JSON Output
 

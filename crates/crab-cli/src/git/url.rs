@@ -32,10 +32,7 @@ impl CrabUrl {
     pub fn parse(url: &str) -> Result<Self> {
         crab_git::RepositoryLocator::parse(url, |_| false)
             .and_then(crab_git::RepositoryLocator::require_direct)
-            .map(|repository| Self {
-                bucket: repository.bucket,
-                repo_path: repository.repo_prefix,
-            })
+            .map(Self::from)
             .map_err(CrabError::from)
     }
 
@@ -48,10 +45,7 @@ impl CrabUrl {
     pub fn from_gix_url(url: &gix_url::Url) -> Result<Self> {
         crab_git::RepositoryLocator::from_gix_url(url, |_| false)
             .and_then(crab_git::RepositoryLocator::require_direct)
-            .map(|repository| Self {
-                bucket: repository.bucket,
-                repo_path: repository.repo_prefix,
-            })
+            .map(Self::from)
             .map_err(CrabError::from)
     }
 
@@ -59,6 +53,15 @@ impl CrabUrl {
     #[must_use]
     pub fn object_prefix(&self) -> ObjectPath {
         ObjectPath::from(self.repo_path.as_str())
+    }
+}
+
+impl From<crab_git::DirectRepository> for CrabUrl {
+    fn from(repository: crab_git::DirectRepository) -> Self {
+        Self {
+            bucket: repository.bucket,
+            repo_path: repository.repo_prefix,
+        }
     }
 }
 

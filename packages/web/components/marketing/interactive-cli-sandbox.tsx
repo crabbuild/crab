@@ -56,11 +56,11 @@ const SANDBOX_TABS: SandboxTab[] = [
   {
     id: "status",
     label: "Status & Cache",
-    command: "crab status",
+    command: "crab storage status",
     icon: RefreshCw,
     description: "Check which files are hydrated locally or remain as lightweight pointers to save disk space.",
     lines: [
-      "$ crab status",
+      "$ crab storage status",
       "Remote: crab://my-ml-datasets/my-repo",
       "",
       "Files tracked (4 files, 20.8 GiB total):",

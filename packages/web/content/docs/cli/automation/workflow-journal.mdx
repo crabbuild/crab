@@ -7,28 +7,28 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-# crab workflow journal
+# crab data workflow journal
 
-Inspect and prune the SQLite journals that `crab run` creates for each
+Inspect and prune the SQLite journals that `crab data run` creates for each
 workflow execution.
 
 ## Synopsis
 
 ```bash
-crab workflow journal show <RUN_ID> [--json]
-crab workflow journal ls [--json]
-crab workflow journal gc [--keep <N>] [--dry-run] [--json]
+crab data workflow journal show <RUN_ID> [--json]
+crab data workflow journal ls [--json]
+crab data workflow journal gc [--keep <N>] [--dry-run] [--json]
 ```
 
 ## Description
 
-Every workflow run executed by `crab run` writes a SQLite journal at
+Every workflow run executed by `crab data run` writes a SQLite journal at
 `.crab/workflow/runs/<run_id>/journal.db`. The journal records each stage's
 state trajectory — start, transitions, exit codes, timeouts, and stderr
 tails — so operators can diagnose crashes, stuck resumes, or unexpected
 failures after the fact.
 
-`crab workflow journal` exposes three subcommands for working with these
+`crab data workflow journal` exposes three subcommands for working with these
 journals:
 
 - **`show`** — replay the full stage trajectory for a single run. Useful
@@ -83,7 +83,7 @@ Remove the oldest terminal journals beyond the keep count.
 ### List all workflow journals
 
 ```bash
-crab workflow journal ls
+crab data workflow journal ls
 ```
 
 Output:
@@ -98,7 +98,7 @@ f0e1d2c3-b4a5-6789-0abc-def123456789  in_flight     1715356800
 ### Inspect a specific run's stage trajectory
 
 ```bash
-crab workflow journal show a1b2c3d4-e5f6-7890-abcd-ef1234567890
+crab data workflow journal show a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
 
 Output:
@@ -117,7 +117,7 @@ stages:
 ### Preview what gc would remove (dry run)
 
 ```bash
-crab workflow journal gc --dry-run --keep 10
+crab data workflow journal gc --dry-run --keep 10
 ```
 
 Shows which journals would be deleted without actually removing them.
@@ -125,7 +125,7 @@ Shows which journals would be deleted without actually removing them.
 ### Garbage-collect old journals, keeping the 20 most recent
 
 ```bash
-crab workflow journal gc --keep 20
+crab data workflow journal gc --keep 20
 ```
 
 Removes all terminal journals beyond the 20 most recent. In-flight journals
@@ -134,7 +134,7 @@ are always preserved regardless of the keep count.
 ### List journals as JSON for scripting
 
 ```bash
-crab workflow journal ls --json
+crab data workflow journal ls --json
 ```
 
 ## JSON Output
@@ -264,7 +264,7 @@ details and error handling conventions.
 
 ## Related Commands
 
-- [`crab workflow`](/docs/cli/automation/workflow-pipelines) — define and execute workflow pipelines.
-- [`crab workflow lockfile`](/docs/cli/automation/workflow-lockfile) — inspect workflow lockfiles.
-- [`crab run`](/docs/cli/automation/running-commands) — execute commands with workflow tracking.
+- [`crab data workflow`](/docs/cli/automation/workflow-pipelines) — define and execute workflow pipelines.
+- [`crab data workflow lockfile`](/docs/cli/automation/workflow-lockfile) — inspect workflow lockfiles.
+- [`crab data run`](/docs/cli/automation/running-commands) — execute commands with workflow tracking.
 - [`crab metrics`](/docs/cli/automation/metrics-tracking) — track metrics across workflow runs.

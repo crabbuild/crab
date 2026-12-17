@@ -83,20 +83,12 @@ pub fn retry_class(err: &CrabError) -> RetryClass {
         // needs, while a hard auth failure surfaces fatally.
         CrabError::PushPartialOutcome { source, .. } => retry_class(source),
         CrabError::GcPartialFailure { source, .. } => retry_class(source),
-        CrabError::ManagedRepository { diagnostic } => {
-            if matches!(
-                diagnostic,
-                crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. }
-            ) {
-                RetryClass::Transient
-            } else {
-                RetryClass::Fatal
-            }
-        }
         // Everything below is fatal: retrying won't change the outcome,
         // and the user wants the error now rather than after a minute
         // of pointless waiting.
-        CrabError::PushIntegrationFailed { .. }
+        CrabError::Server(_)
+        | CrabError::InvalidServiceProfile { .. }
+        | CrabError::PushIntegrationFailed { .. }
         | CrabError::NonFastForward { .. }
         | CrabError::RefAlreadyExists { .. }
         | CrabError::PushLockHeld { .. }

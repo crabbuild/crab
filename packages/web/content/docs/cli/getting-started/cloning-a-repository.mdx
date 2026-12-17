@@ -27,7 +27,7 @@ cd my-repo
 After cloning, your working tree contains pointer files. Check what's available:
 
 ```bash
-crab status
+crab storage status
 ```
 
 Then hydrate what you need:
@@ -100,7 +100,7 @@ pytest tests/
 Once cloned, you have a standard Crab repository. Common next steps:
 
 - `crab hydrate '*.bin'` — Materialize files you need to work with
-- `crab status` — See which files are pointers vs. hydrated
+- `crab storage status` — See which files are pointers vs. hydrated
 - `git pull` + `crab hydrate` — Get updates and hydrate new files
 
 ## Next Steps

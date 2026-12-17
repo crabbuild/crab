@@ -45,11 +45,11 @@ publication.
 
 - `add`, `reset`, `adopt`, `unadopt`, and `undo` change working-tree or index
   state; inspect staged changes before and after each operation.
-- `status`, `why`, `ls-files`, `diff`, and `diff-driver` explain pointer,
+- `storage status`, `why`, `ls-files`, `diff`, and `diff-driver` explain pointer,
   hydration, tracking, and chunk differences. Script against JSON schemas,
   not human wording.
 - `staging stats`, `staging verify`, and `staging clean` operate on the durable
-  add-time staging area. `cache` commands operate on reusable local objects.
+  add-time staging area. `storage cache` commands operate on reusable local objects.
 - `stat push-plan --verify` checks prepared xorb metadata; it does not replace
   authoritative staged bytes.
 - `data list/status` is read-only source/worktree evidence. Data imports reject

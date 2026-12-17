@@ -92,7 +92,7 @@ const enterpriseFeatures = [
     icon: Clock,
     title: "Automatic Token Refresh",
     description:
-      "The crab CLI handles token refresh transparently. Developers authenticate once with crab login and credentials renew in the background.",
+      "The crab CLI handles token refresh transparently. Developers authenticate once with crab storage auth login and credentials renew in the background.",
   },
   {
     icon: Shield,
@@ -115,7 +115,7 @@ const vendingSteps = [
     icon: Terminal,
     title: "Developer Authenticates",
     description:
-      "crab login opens the browser for OIDC sign-in with your corporate IdP. Supports authorization code + PKCE and device code flows.",
+      "crab storage auth login opens the browser for OIDC sign-in with your corporate IdP. Supports authorization code + PKCE and device code flows.",
   },
   {
     icon: FileKey,
@@ -211,12 +211,12 @@ const providerComparisonRows = [
 
 const loginDemoLines = [
   { text: "# Authenticate with your corporate IdP", type: "comment" as const },
-  { text: "crab login", type: "command" as const },
+  { text: "crab storage auth login", type: "command" as const },
   { text: "Opening browser for OIDC sign-in...", type: "output" as const },
   { text: "Authenticated as alice@corp.example.com (crab-auth)", type: "output" as const },
   { text: "", type: "output" as const },
   { text: "# Check auth status", type: "comment" as const },
-  { text: "crab auth status", type: "command" as const },
+  { text: "crab storage auth status", type: "command" as const },
   { text: "Provider:  crab-auth", type: "output" as const },
   { text: "Identity:  alice@corp.example.com", type: "output" as const },
   { text: "Endpoint:  https://auth.corp.example.com/v1/credentials", type: "output" as const },
@@ -307,7 +307,7 @@ export default function AuthPage() {
         diagram={
           <div className="mx-auto max-w-3xl">
             <TypingCode
-              title="crab auth"
+              title="crab storage auth"
               lines={loginDemoLines}
               charDelay={24}
               charJitter={14}

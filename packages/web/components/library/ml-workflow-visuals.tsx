@@ -36,7 +36,7 @@ const SCENARIOS: Scenario[] = [
     id: "first-run",
     label: "First run",
     change: "No cache exists yet",
-    command: "crab run --parallelism 2",
+    command: "crab data run --parallelism 2",
     reason:
       "Every content-addressed stage key is new, so the complete DAG executes.",
     stages: ["run", "run", "run", "run"],
@@ -45,7 +45,7 @@ const SCENARIOS: Scenario[] = [
     id: "same-inputs",
     label: "Same inputs",
     change: "Code, data, and params are unchanged",
-    command: "crab run",
+    command: "crab data run",
     reason:
       "All four stage keys match. Crab restores or keeps their recorded outputs.",
     stages: ["cache", "cache", "cache", "cache"],
@@ -54,7 +54,7 @@ const SCENARIOS: Scenario[] = [
     id: "training-code",
     label: "Train code changed",
     change: "src/train.py has new bytes",
-    command: "crab run --dry --explain-miss",
+    command: "crab data run --dry --explain-miss",
     reason:
       "Ingest and features still match. Train changes, so its downstream evaluation changes too.",
     stages: ["cache", "cache", "run", "run"],
@@ -63,7 +63,7 @@ const SCENARIOS: Scenario[] = [
     id: "raw-data",
     label: "Dataset changed",
     change: "data/transactions.csv has new rows",
-    command: "crab run --downstream ingest",
+    command: "crab data run --downstream ingest",
     reason:
       "The first stage key changes and invalidation follows every producer-to-consumer edge.",
     stages: ["run", "run", "run", "run"],

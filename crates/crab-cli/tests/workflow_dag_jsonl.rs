@@ -1,6 +1,6 @@
-//! Integration tests for `crab run --jsonl` in DAG mode.
+//! Integration tests for `crab data run --jsonl` in DAG mode.
 //!
-//! Scaffold a two-stage DAG (`step1 → step2`), run `crab run`
+//! Scaffold a two-stage DAG (`step1 → step2`), run `crab data run`
 //! with `--jsonl`, and assert the stream carries the expected
 //! sequence of `workflow.stage.*` events per stage followed by a
 //! terminal `workflow.run` summary line.
@@ -76,7 +76,7 @@ fn structured_cache_hit_hooks_keep_child_output_off_stdout() {
                 .current_dir(tmp.path())
                 .env("CRAB_CACHE_DIR", tmp.path().join("cache"))
                 .env("CRAB_WORKFLOW_ENABLED", "1")
-                .args(["run", mode]);
+                .args(["data", "run", mode]);
             command.args(target);
             assert!(command.output().unwrap().status.success());
             let output = command.output().unwrap();
@@ -137,7 +137,7 @@ fn structured_runs_keep_child_output_off_stdout() {
             .current_dir(tmp.path())
             .env("CRAB_CACHE_DIR", tmp.path().join("cache"))
             .env("CRAB_WORKFLOW_ENABLED", "1")
-            .args(["run", mode]);
+            .args(["data", "run", mode]);
         match target {
             "single" => {
                 command.arg("capture");
@@ -185,12 +185,12 @@ fn two_stage_dag_jsonl_emits_events_and_run_summary() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--jsonl"])
+        .args(["data", "run", "--jsonl"])
         .output()
-        .expect("crab run --jsonl should spawn");
+        .expect("crab data run --jsonl should spawn");
     assert!(
         output.status.success(),
-        "crab run exited {}: stderr={}",
+        "crab data run exited {}: stderr={}",
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
@@ -323,18 +323,18 @@ fn second_run_cache_hits_skip_produced_and_hashed_events() {
     let first = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run"])
+        .args(["data", "run"])
         .status()
-        .expect("first crab run should spawn");
+        .expect("first crab data run should spawn");
     assert!(first.success(), "first run must succeed: {first:?}");
 
     // Second run: same inputs → cache hit on both stages.
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--jsonl"])
+        .args(["data", "run", "--jsonl"])
         .output()
-        .expect("second crab run should spawn");
+        .expect("second crab data run should spawn");
     assert!(
         output.status.success(),
         "second run exited {}: stderr={}",

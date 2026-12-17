@@ -282,7 +282,7 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
             remediation: "\
   Free up disk space or move the crab cache/staging directory to a\n\
   larger partition. Run `crab staging clean` to purge stale data\n\
-  and `crab cache clean` to clear cached chunks.",
+  and `crab storage cache clean` to clear cached chunks.",
         }),
         "CRAB-E0042" => Some(ErrorExplanation {
             code: "CRAB-E0042",
@@ -844,15 +844,8 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
         "CRAB-E0140" => Some(ErrorExplanation {
             code: "CRAB-E0140",
             summary: "Managed repository request failed",
-            causes: "\
-  - The managed locator or installed service profile is invalid\n\
-  - Login is required or repository access is denied\n\
-  - The service API is incompatible or temporarily unavailable\n\
-  - A short-lived transfer grant expired",
-            remediation: "\
-  Follow the action in the error message. Login failures should be fixed with\n\
-  `crab login https://<authority>`. Compatibility failures require upgrading\n\
-  Crab or the service. Retry only service-unavailable or expired-grant errors.",
+            causes: "Crab Server rejected the request, Git could not access the repository, or a direct URL uses a reserved service authority.",
+            remediation: "For hosted repositories check `crab auth status`, visibility and the owner. For direct storage check the remote with `crab doctor`.",
         }),
         "CRAB-E0112" => Some(ErrorExplanation {
             code: "CRAB-E0112",
@@ -1332,7 +1325,7 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
     retry.max_attempts: 0, negative backoff multiplier)",
             remediation: "\
   Check the field named in the error message and provide a valid value.\n\
-  Run `crab run --validate` to see all validation errors at once.",
+  Run `crab data run --validate` to see all validation errors at once.",
         }),
         "CRAB-E0244" => Some(ErrorExplanation {
             code: "CRAB-E0244",
@@ -1364,7 +1357,7 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
   - SQLITE_FULL was returned during a journal write operation",
             remediation: "\
   Free disk space on the partition containing the `.crab/` directory.\n\
-  Previously committed stages remain intact. Run `crab run` again\n\
+  Previously committed stages remain intact. Run `crab data run` again\n\
   after freeing space to resume from the last committed state.",
         }),
         "CRAB-E0248" => Some(ErrorExplanation {
@@ -1395,6 +1388,7 @@ pub fn lookup(code: &str) -> Option<ErrorExplanation> {
 #[must_use]
 pub fn error_code(err: &CrabError) -> &'static str {
     match err {
+        CrabError::Server(_) => err.code(),
         CrabError::Read(error) => error.code(),
         CrabError::HydrationFailed { source, .. } | CrabError::PointerIntentUnknown { source } => {
             error_code(source)
@@ -1451,7 +1445,7 @@ pub fn error_code(err: &CrabError) -> &'static str {
         CrabError::LfsMigrationFailed { .. } => "CRAB-E0105",
         CrabError::LfsUnsupported { .. } => "CRAB-E0106",
         CrabError::CacheService { .. } => "CRAB-E0110",
-        CrabError::ManagedRepository { .. } => "CRAB-E0140",
+        CrabError::InvalidServiceProfile { .. } => "CRAB-E0140",
         CrabError::ImportPlanMismatch { .. } => "CRAB-E0114",
         CrabError::ImportNoJournal { .. } => "CRAB-E0115",
         CrabError::ImportSourceMustBeRaw { .. } => "CRAB-E0118",

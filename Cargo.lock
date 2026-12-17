@@ -3304,7 +3304,6 @@ dependencies = [
  "bytes",
  "chrono",
  "crab-auth",
- "crab-auth-store",
  "crab-cache",
  "crab-diff",
  "crab-git",

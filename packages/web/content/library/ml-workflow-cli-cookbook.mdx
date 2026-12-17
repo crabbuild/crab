@@ -22,7 +22,7 @@ diagramType: "Interactive command atlas"
 knowledgeCheck:
   question: "Which command is intentionally absent from the public command atlas?"
   options:
-    - "`crab workflow checkpoint`, because it is an internal stage-to-supervisor protocol"
+    - "`crab data workflow checkpoint`, because it is an internal stage-to-supervisor protocol"
     - "`crab metrics diff`, because metrics are not workflow evidence"
     - "`crab artifacts promote`, because labels cannot move"
   answer: 0
@@ -37,19 +37,19 @@ This cookbook closes the loop on the fraud-detection series. It covers every **p
 
 <WorkflowCommandAtlas />
 
-`crab workflow checkpoint` is deliberately absent. It is a hidden stage-to-supervisor control protocol, not a user command. Aliases such as `crab exp list` → `crab exp ls` and `crab exp branch` → `crab exp promote` do not add a second behavior boundary.
+`crab data workflow checkpoint` is deliberately absent. It is a hidden stage-to-supervisor control protocol, not a user command. Aliases such as `crab exp list` → `crab exp ls` and `crab exp branch` → `crab exp promote` do not add a second behavior boundary.
 
 ## Run and author stages
 
 ```bash
 # Declarative DAG
-crab run --validate
-crab run --dry --explain-miss
-crab run --parallelism 2 --json
+crab data run --validate
+crab data run --dry --explain-miss
+crab data run --parallelism 2 --json
 crab repro train --downstream
 
 # Inline cached stage
-crab run --name smoke-model \
+crab data run --name smoke-model \
   --deps models/fraud-model.pkl \
   --deps src/smoke_model.py \
   --outs metrics/smoke.json \
@@ -67,7 +67,7 @@ crab stage list --json
 
 # Shared stage policy
 crab freeze ingest train
-crab run
+crab data run
 crab unfreeze ingest train
 ```
 
@@ -76,35 +76,35 @@ Freeze changes the workflow declaration. Review and commit that YAML change when
 ## Inspect workflow state and lockfiles
 
 ```bash
-crab workflow status --json
-crab workflow dag
-crab workflow dag --format mermaid
+crab data workflow status --json
+crab data workflow dag
+crab data workflow dag --format mermaid
 
-crab workflow journal ls
-crab workflow journal show <run-id>
-crab workflow journal gc --keep 50
+crab data workflow journal ls
+crab data workflow journal show <run-id>
+crab data workflow journal gc --keep 50
 ```
 
 For a multi-team repository, preview and apply split lockfiles:
 
 ```bash
-crab workflow lockfile split --dry-run
-crab workflow lockfile split --update-config
-crab run --recursive --dry
+crab data workflow lockfile split --dry-run
+crab data workflow lockfile split --update-config
+crab data run --recursive --dry
 ```
 
 Resolve a Git conflict in one lockfile, then rerun affected stages:
 
 ```bash
-crab workflow lockfile resolve --path crab.lock
-crab run --dry --explain-miss
+crab data workflow lockfile resolve --path crab.lock
+crab data run --dry --explain-miss
 ```
 
 The top-level status surface can inspect the same workflow state:
 
 ```bash
-crab status --workflow --json
-crab status --workflow --why train
+crab data workflow status --json
+crab data workflow status --why train
 ```
 
 ## Run the complete experiment lifecycle
@@ -167,8 +167,8 @@ These commands require a configured, writable `crab://` remote. They are not
 part of the dependency-free local quickstart:
 
 ```bash
-crab run --cache-push
-crab workflow push-cache --all --json
+crab data run --cache-push
+crab data workflow push-cache --all --json
 crab exp push weekly-candidate
 crab exp pull weekly-candidate
 ```
@@ -188,7 +188,7 @@ crab plots diff origin/main HEAD --format html --output plot-diff.html
 crab plots templates
 ```
 
-These commands read recorded evidence. They do not execute a missing stage. Generate missing metrics or plot sources with `crab run` first.
+These commands read recorded evidence. They do not execute a missing stage. Generate missing metrics or plot sources with `crab data run` first.
 
 ## Manage immutable artifacts and mutable labels
 
@@ -239,4 +239,4 @@ Prefer the direct workflow spelling in pipeline documentation. Use the optimize 
   artifact creation, and environment promotion as separate reviewable decisions.
 </TakeawayBox>
 
-Keep the exact option tables nearby in the [`crab run`](/docs/cli/reference/crab-run), [`crab exp`](/docs/cli/reference/crab-exp), [`crab queue`](/docs/cli/reference/crab-queue), [`crab workflow`](/docs/cli/reference/crab-workflow), [`crab metrics`](/docs/cli/reference/crab-metrics), and [`crab plots`](/docs/cli/reference/crab-plots) references.
+Keep the exact option tables nearby in the [`crab data run`](/docs/cli/reference/crab-run), [`crab exp`](/docs/cli/reference/crab-exp), [`crab queue`](/docs/cli/reference/crab-queue), [`crab data workflow`](/docs/cli/reference/crab-workflow), [`crab metrics`](/docs/cli/reference/crab-metrics), and [`crab plots`](/docs/cli/reference/crab-plots) references.

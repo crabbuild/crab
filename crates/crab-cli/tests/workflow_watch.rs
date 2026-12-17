@@ -1,4 +1,4 @@
-//! Integration tests for `crab run --watch`.
+//! Integration tests for `crab data run --watch`.
 //!
 //! These tests are timing-sensitive and marked `#[ignore]` by default.
 //! Run with: `cargo test --test workflow_watch -- --ignored`

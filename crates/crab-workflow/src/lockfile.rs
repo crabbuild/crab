@@ -1197,7 +1197,7 @@ pub enum ResolveStrategy {
     Theirs,
     /// Re-derive the lockfile from both sides: union the stages,
     /// keep non-conflicted entries verbatim, and drop any stage
-    /// whose two sides disagree so the next `crab run` re-runs it.
+    /// whose two sides disagree so the next `crab data run` re-runs it.
     #[default]
     Recompute,
 }
@@ -1229,7 +1229,7 @@ pub struct ResolveOutcome {
     /// entries picked through on both sides).
     pub stages_kept: Vec<StageName>,
     /// Stages dropped because both sides disagreed under
-    /// [`ResolveStrategy::Recompute`]. Next `crab run` re-runs
+    /// [`ResolveStrategy::Recompute`]. Next `crab data run` re-runs
     /// them, which is the intended behavior for divergent recomputes.
     pub stages_dropped: Vec<StageName>,
 }
@@ -1300,7 +1300,7 @@ pub fn resolve_from_bytes(
 /// For every stage:
 /// - Present on only one side: kept verbatim.
 /// - Present on both sides, identical: kept verbatim.
-/// - Present on both sides, differing: dropped. Next `crab run`
+/// - Present on both sides, differing: dropped. Next `crab data run`
 ///   recomputes it from working-tree state. This module deliberately does
 ///   not rehash on disk until the executor exposes a `rehash_out` seam.
 ///   Dropping keeps the lockfile byte-identical regardless of which side

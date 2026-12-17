@@ -18,15 +18,15 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_crab")
 }
 
-/// Run `crab run --validate` in the given directory and return
+/// Run `crab data run --validate` in the given directory and return
 /// (exit status, stdout, stderr).
 fn run_validate(repo: &Path) -> (std::process::ExitStatus, String, String) {
     let output = Command::new(bin())
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--validate"])
+        .args(["data", "run", "--validate"])
         .output()
-        .expect("crab run --validate should spawn");
+        .expect("crab data run --validate should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     (output.status, stdout, stderr)

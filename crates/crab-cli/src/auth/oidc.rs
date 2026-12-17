@@ -1,4 +1,4 @@
-//! OIDC authentication flows for `crab login`.
+//! OIDC authentication flows for `crab storage auth login`.
 //!
 //! `crab-auth` owns provider-neutral discovery, refresh, and revocation.
 //! This CLI Adapter owns:

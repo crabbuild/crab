@@ -35,12 +35,12 @@ stages:
 | Reset | Selects an earlier checkpoint or discards active lineage | Requires an experiment identifier |
 
 Checkpoint outputs must be cached local files or directories. The field is
-included in the stage hash. crab run and crab repro reject checkpoint stages
+included in the stage hash. crab data run and crab repro reject checkpoint stages
 with an actionable error; use crab exp run once the experiment supervisor is
 configured for checkpoint acknowledgement. Crab never silently converts
 checkpoint: true to persist: true.
 
-For stage authors, the hidden crab workflow checkpoint control command is
+For stage authors, the hidden crab data workflow checkpoint control command is
 authenticated by inherited per-run state. It writes an atomic request under a
 private directory and returns success only after a supervisor acknowledgement.
 The control token is never a CLI argument, workflow hash input, journal field,

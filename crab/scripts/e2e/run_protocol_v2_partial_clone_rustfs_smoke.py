@@ -2479,7 +2479,7 @@ class ProtocolV2PartialCloneSmoke:
         with hold_cache_lock(cache.with_name(cache.name + ".crab-cache-use.lock")):
             busy = self.run_cmd(
                 "cache clean refuses active mirror owner",
-                [str(self.crab_bin), "cache", "clean"], control,
+                [str(self.crab_bin), "storage", "cache", "clean"], control,
                 extra_env=clean_env, check=False,
             )
             alias_busy = self.run_cmd(
@@ -2511,7 +2511,7 @@ class ProtocolV2PartialCloneSmoke:
 
         self.run_cmd(
             "clean idle payload beside retained mirror cache",
-            [str(self.crab_bin), "cache", "clean"], control, extra_env=clean_env,
+            [str(self.crab_bin), "storage", "cache", "clean"], control, extra_env=clean_env,
         )
         self.check(
             "idle-cache-clean-removes-payload-and-retains-mirror",
@@ -2640,7 +2640,7 @@ class ProtocolV2PartialCloneSmoke:
                 time.sleep(0.05)
             cleanup = self.run_cmd(
                 "cache cleanup during active mirror fetch",
-                [str(self.crab_bin), "cache", "clean"], control,
+                [str(self.crab_bin), "storage", "cache", "clean"], control,
                 check=False, extra_env={"CRAB_CACHE_DIR": str(state)},
             )
             self.check(
@@ -2669,7 +2669,7 @@ class ProtocolV2PartialCloneSmoke:
         )
         self.run_cmd(
             "clean mirror cache after cancelled fetch",
-            [str(self.crab_bin), "cache", "clean"], control,
+            [str(self.crab_bin), "storage", "cache", "clean"], control,
             extra_env={"CRAB_CACHE_DIR": str(state)},
         )
         self.check(

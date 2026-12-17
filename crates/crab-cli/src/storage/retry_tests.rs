@@ -175,17 +175,6 @@ fn classifies_auth_expired_as_fatal() {
     assert_eq!(retry_class(&err), RetryClass::Fatal);
 }
 
-#[test]
-fn classifies_managed_service_outage_as_transient() {
-    let err = CrabError::ManagedRepository {
-        diagnostic: crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable {
-            authority: "crab.build".to_owned(),
-        },
-    };
-
-    assert_eq!(retry_class(&err), RetryClass::Transient);
-}
-
 #[tokio::test(start_paused = true)]
 async fn retry_succeeds_after_transient_errors() {
     let policy = RetryPolicy::DEFAULT;

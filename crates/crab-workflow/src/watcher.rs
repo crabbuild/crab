@@ -1,4 +1,4 @@
-//! File watcher for `crab run --watch`.
+//! File watcher for `crab data run --watch`.
 //!
 //! Monitors declared dep paths for modifications using the `notify`
 //! crate (FSEvents on macOS, inotify on Linux). Events are debounced

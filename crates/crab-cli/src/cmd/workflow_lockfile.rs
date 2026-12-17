@@ -1,4 +1,4 @@
-//! `crab workflow lockfile resolve` — git-merge-conflict resolution
+//! `crab data workflow lockfile resolve` — git-merge-conflict resolution
 //! for `crab.lock`.
 //!
 //! Accepts the three strategies called out in R5:
@@ -9,7 +9,7 @@
 //! of the conflict invoked the command.
 //!
 //! On success the resolved lockfile is written back to disk (same
-//! canonical serializer as a normal `crab run` write) and a
+//! canonical serializer as a normal `crab data run` write) and a
 //! `workflow.lockfile_resolve` envelope is emitted describing which
 //! stages were kept or dropped. The caller exits 0 on a clean
 //! resolve, propagates the usual `CrabError` exit mapping on
@@ -26,10 +26,10 @@ use tracing::info;
 use crate::core::error::{CrabError, Result};
 use crate::core::output::{OutputMode, emit_json};
 
-/// Structured-output schema label for `crab workflow lockfile resolve`.
+/// Structured-output schema label for `crab data workflow lockfile resolve`.
 pub const WORKFLOW_LOCKFILE_RESOLVE_SCHEMA: &str = "workflow.lockfile_resolve";
 
-/// Clap args for `crab workflow lockfile resolve`.
+/// Clap args for `crab data workflow lockfile resolve`.
 ///
 /// The three strategy flags live in an `ArgGroup` so clap refuses
 /// `--ours --theirs` etc. at parse time. No `required = true` on the
@@ -56,7 +56,7 @@ pub struct ResolveArgs {
     /// Recompute the resolved lockfile from both sides (default).
     /// Stages present on only one side are kept verbatim; stages
     /// that disagree between sides are dropped so the next
-    /// `crab run` re-runs them from working-tree state.
+    /// `crab data run` re-runs them from working-tree state.
     #[arg(long, default_value_t = false)]
     pub recompute: bool,
 
@@ -170,13 +170,13 @@ fn emit(mode: OutputMode, path: &Path, outcome: &ResolveOutcome) -> Result<()> {
 mod tests;
 
 // ---------------------------------------------------------------------------
-// `crab workflow lockfile split` — migrate single → split layout.
+// `crab data workflow lockfile split` — migrate single → split layout.
 // ---------------------------------------------------------------------------
 
-/// Structured-output schema label for `crab workflow lockfile split`.
+/// Structured-output schema label for `crab data workflow lockfile split`.
 pub const WORKFLOW_LOCKFILE_SPLIT_SCHEMA: &str = "workflow.lockfile_split";
 
-/// Clap args for `crab workflow lockfile split`.
+/// Clap args for `crab data workflow lockfile split`.
 ///
 /// Reads the repo-root `crab.lock` (if any), partitions its stages
 /// by the workflow file that declared them, writes per-workflow
@@ -205,7 +205,7 @@ pub struct SplitArgs {
     pub keep: bool,
 
     /// Also flip `[workflow] lockfile = "split"` in the repo
-    /// `.crab/local.toml` so subsequent `crab run` invocations
+    /// `.crab/local.toml` so subsequent `crab data run` invocations
     /// use the new layout automatically.
     #[arg(long, default_value_t = false)]
     pub update_config: bool,
@@ -238,7 +238,7 @@ pub struct LockfileSplitFile {
     pub stage_count: usize,
 }
 
-/// CLI entry point for `crab workflow lockfile split`. Dispatches
+/// CLI entry point for `crab data workflow lockfile split`. Dispatches
 /// from `main.rs`.
 pub fn exec_split(args: SplitArgs) -> Result<()> {
     let cwd = std::env::current_dir().map_err(CrabError::Io)?;

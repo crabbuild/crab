@@ -32,7 +32,7 @@ through the normal experiment/Results path.
 To run the sweep yourself from a committed copy:
 
 ```bash
-crab run --validate
+crab data run --validate
 crab exp queue -S train.capacity=linear,interactions -S train.l2=0.001,0.1
 crab exp start --jobs 2
 crab results list --json

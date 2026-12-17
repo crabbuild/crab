@@ -6,7 +6,6 @@
 //! green/red checklist so users can quickly identify what's broken.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -317,6 +316,14 @@ pub async fn run_doctor_in(
     results.push(check_git_version());
     results.push(check_crab_binary());
     results.push(check_git_repo(root));
+    match crate::cmd::install::old_status_alias(root) {
+        Ok(true) => results.push(CheckResult::warn(
+            "Git aliases",
+            "Update git crab-status with `crab install --global --aliases`",
+        )),
+        Err(error) => results.push(CheckResult::warn("Git aliases", error.to_string())),
+        Ok(false) => {}
+    }
     results.push(check_filter_driver(root));
     results.push(check_gitattributes(root));
     results.push(check_crab_config(root));
@@ -558,10 +565,12 @@ fn check_crab_config(root: &Path) -> CheckResult {
 /// Check that `crab.toml` contains a valid remote URL.
 fn check_remote_url(root: &Path) -> CheckResult {
     match ProjectConfig::load_for_repo(root) {
-        Ok(Some(config)) => match crate::git::url::CrabUrl::parse(&config.remote.url) {
+        Ok(Some(config)) => match Config::resolve_for_repo(root)
+            .and_then(|local| crate::auth::direct_repository(&local, &config.remote.url))
+        {
             Ok(parsed) => CheckResult::ok(
                 "remote URL",
-                format!("crab://{}/{}", parsed.bucket, parsed.repo_path),
+                format!("crab://{}/{}", parsed.bucket, parsed.repo_prefix),
             ),
             Err(e) => CheckResult::fail("remote URL", format!("invalid: {e}")),
         },
@@ -639,7 +648,7 @@ fn check_auth() -> CheckResult {
                 CheckResult::warn(
                     "auth",
                     format!(
-                        "{} — tokens expired{} — run `crab login`",
+                        "{} — tokens expired{} — run `crab storage auth login`",
                         provider_name,
                         expiry.map(|e| format!(" ({e})")).unwrap_or_default(),
                     ),
@@ -656,7 +665,7 @@ fn check_auth() -> CheckResult {
         }
         Ok(None) => CheckResult::warn(
             "auth",
-            format!("{provider_name} — no cached tokens — run `crab login`"),
+            format!("{provider_name} — no cached tokens — run `crab storage auth login`"),
         ),
         Err(e) => CheckResult::warn(
             "auth",
@@ -1072,7 +1081,7 @@ fn cache_checks(report: &CacheHealthReport) -> Vec<CheckResult> {
         CheckResult::warn("local cache", summary)
     }];
     if report.over_budget == Some(true) {
-        checks.push(CheckResult::warn("cache budget", "allocated usage exceeds the effective budget; inspect `crab cache stats --json`. Prune removes only eligible payloads; retained state needs its owner's maintenance"));
+        checks.push(CheckResult::warn("cache budget", "allocated usage exceeds the effective budget; inspect `crab storage cache stats --json`. Prune removes only eligible payloads; retained state needs its owner's maintenance"));
     }
     for issue in &report.issues {
         let action = match issue.kind {
@@ -1102,7 +1111,7 @@ fn cache_checks(report: &CacheHealthReport) -> Vec<CheckResult> {
         });
     }
     if report.omitted_issues > 0 {
-        checks.push(CheckResult::warn("cache family", format!("{} additional issues omitted; inspect per-family counts with `crab cache stats --json`", report.omitted_issues)));
+        checks.push(CheckResult::warn("cache family", format!("{} additional issues omitted; inspect per-family counts with `crab storage cache stats --json`", report.omitted_issues)));
     }
     checks
 }

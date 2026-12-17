@@ -1,4 +1,4 @@
-//! Integration tests for `crab run` — happy-path cache semantics
+//! Integration tests for `crab data run` — happy-path cache semantics
 //! and orphan-sidecar sweep.
 //!
 //! Drives the real `crab` binary via `Command::new(env!("CARGO_BIN_EXE_crab"))`
@@ -25,7 +25,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_crab")
 }
 
-/// Run `crab run --name copy --deps a.txt --outs b.txt -- /bin/cp
+/// Run `crab data run --name copy --deps a.txt --outs b.txt -- /bin/cp
 /// a.txt b.txt` with `--json` so the caller can introspect whether
 /// the run was a cache hit.
 fn run_copy_stage_json(repo: &Path) -> (std::process::ExitStatus, serde_json::Value) {
@@ -33,11 +33,11 @@ fn run_copy_stage_json(repo: &Path) -> (std::process::ExitStatus, serde_json::Va
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", "copy", "--json", "--deps", "a.txt", "--outs", "b.txt", "--",
+            "data", "run", "--name", "copy", "--json", "--deps", "a.txt", "--outs", "b.txt", "--",
             "/bin/cp", "a.txt", "b.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|e| panic!("parse --json envelope failed: {e}; stdout={stdout:?}"));
@@ -51,11 +51,11 @@ fn run_copy_stage(repo: &Path) -> std::process::ExitStatus {
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ])
         .status()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 fn run_summary_stage_cache_hit(envelope: &serde_json::Value, stage_name: &str) -> bool {
@@ -252,6 +252,7 @@ fn nondeterministic_inline_stage_runs_on_second_invocation() {
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
             .args([
+                "data",
                 "run",
                 "--name",
                 "poll",
@@ -267,7 +268,7 @@ fn nondeterministic_inline_stage_runs_on_second_invocation() {
                 &script,
             ])
             .output()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -299,9 +300,9 @@ stages:
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "multi"])
+        .args(["data", "run", "multi"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -336,9 +337,9 @@ stages:
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "multi"])
+        .args(["data", "run", "multi"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         !output.status.success(),
         "cmd list with failing middle command must fail"
@@ -373,9 +374,9 @@ stages:
         let output = Command::new(bin())
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
-            .args(["run", "build"])
+            .args(["data", "run", "build"])
             .output()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -409,9 +410,9 @@ stages:
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -442,9 +443,9 @@ stages:
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -480,9 +481,9 @@ stages:
     let first = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--json", "report"])
+        .args(["data", "run", "--json", "report"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let first_stdout = String::from_utf8_lossy(&first.stdout).into_owned();
     let first_stderr = String::from_utf8_lossy(&first.stderr).into_owned();
     assert!(
@@ -499,9 +500,9 @@ stages:
     let second = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--json", "report"])
+        .args(["data", "run", "--json", "report"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let second_stdout = String::from_utf8_lossy(&second.stdout).into_owned();
     let second_stderr = String::from_utf8_lossy(&second.stderr).into_owned();
     assert!(
@@ -548,9 +549,9 @@ stages:
         let output = Command::new(bin())
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
-            .args(["run", "--json", "train"])
+            .args(["data", "run", "--json", "train"])
             .output()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -604,9 +605,9 @@ stages:
         let output = Command::new(bin())
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
-            .args(["run", "--json", "train"])
+            .args(["data", "run", "--json", "train"])
             .output()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -658,9 +659,9 @@ stages:
         let output = Command::new(bin())
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
-            .args(["run", "--json", "build"])
+            .args(["data", "run", "--json", "build"])
             .output()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
@@ -684,9 +685,9 @@ stages:
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--json", "build"])
+        .args(["data", "run", "--json", "build"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -718,7 +719,7 @@ fn orphan_sidecar_at_declared_out_path_is_swept() {
     assert!(orphan.exists(), "sanity: sidecar seeded");
 
     let status = run_copy_stage(tmp.path());
-    assert!(status.success(), "crab run should succeed: {status:?}");
+    assert!(status.success(), "crab data run should succeed: {status:?}");
 
     assert!(
         !orphan.exists(),
@@ -739,7 +740,7 @@ fn lockfile_written_after_inline_single_stage_run() {
     fs::write(tmp.path().join("a.txt"), b"lockfile-test").unwrap();
 
     let status = run_copy_stage(tmp.path());
-    assert!(status.success(), "crab run should succeed: {status:?}");
+    assert!(status.success(), "crab data run should succeed: {status:?}");
 
     let lockfile_path = tmp.path().join("crab.lock");
     assert!(
@@ -841,11 +842,11 @@ fn lockfile_preserves_entries_from_other_stages() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", "copy2", "--deps", "a.txt", "--outs", "c.txt", "--", "/bin/cp",
-            "a.txt", "c.txt",
+            "data", "run", "--name", "copy2", "--deps", "a.txt", "--outs", "c.txt", "--",
+            "/bin/cp", "a.txt", "c.txt",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(status.success());
 
     let lockfile_after_second = fs::read_to_string(tmp.path().join("crab.lock")).unwrap();

@@ -137,10 +137,10 @@ Run a narrow example first:
 
 ```bash
 crab hydrate 'models/encoder.safetensors' --jsonl | tee hydration.jsonl
-crab status
+crab storage status
 ```
 
-The JSONL stream preserves progress and the terminal result for diagnosis. `crab status` shows whether the working-tree path is hydrated or still a pointer.
+The JSONL stream preserves progress and the terminal result for diagnosis. `crab storage status` shows whether the working-tree path is hydrated or still a pointer.
 
 Patterns only choose which pointers enter the pipeline. They do not weaken verification:
 

@@ -1,4 +1,4 @@
-//! `crab workflow dag` — visualize the workflow DAG.
+//! `crab data workflow dag` — visualize the workflow DAG.
 //!
 //! Parses `crab.yaml` (respecting `[workflow] discover` / `--recursive`
 //! per R2), builds a [`Graph`][crab_workflow::Graph], and
@@ -20,7 +20,7 @@
 //!
 //! The command is pure-read — it doesn't open the journal, doesn't
 //! touch the cache, doesn't acquire the scheduler lock. Safe to run
-//! mid-execution of another `crab run`.
+//! mid-execution of another `crab data run`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -36,10 +36,10 @@ use crate::workflow::stage::StageName;
 use crate::workflow::stage::{Dep, Stage};
 use crab_workflow::{Graph, Workflow};
 
-/// Structured-output schema label for `crab workflow dag`.
+/// Structured-output schema label for `crab data workflow dag`.
 pub const WORKFLOW_DAG_SCHEMA: &str = "workflow.dag";
 
-/// Clap args for `crab workflow dag`.
+/// Clap args for `crab data workflow dag`.
 #[derive(Debug, Clone, Parser, Default)]
 pub struct DagArgs {
     /// Output format. ASCII is optimized for a terminal; Mermaid

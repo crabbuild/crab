@@ -1,4 +1,4 @@
-//! `crab status` — report hydration state of the working tree.
+//! `crab storage status` — report hydration state of the working tree.
 //!
 //! Walks the working tree, identifies crab-tracked files via
 //! `.gitattributes` `filter=crab` entries, and reports summary
@@ -463,7 +463,7 @@ pub fn run_unified_status(porcelain: bool, mode: OutputMode) -> Result<()> {
 pub fn run_unified_status_in(root: &Path, porcelain: bool, mode: OutputMode) -> Result<()> {
     let style = match mode {
         OutputMode::Json => {
-            // `crab status --json` is a stable structured-output contract
+            // `crab storage status --json` is a stable structured-output contract
             // documented as schema `status`. Keep the unified view for
             // human/porcelain output until a separate JSON schema ships.
             return run_status_in(root, porcelain, mode);
@@ -525,7 +525,7 @@ struct FileEntry {
     bytes: u64,
 }
 
-/// JSON payload for `crab status --json`.
+/// JSON payload for `crab storage status --json`.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct StatusPayload {
     total_tracked: u64,

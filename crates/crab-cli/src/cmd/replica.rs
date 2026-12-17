@@ -11846,12 +11846,7 @@ async fn publish_project_replica_discovery(root: &Path, cancel: &CancellationTok
     let Some(replication) = config.replication.as_ref() else {
         return Ok(());
     };
-    let cache_dir = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    let resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir);
-    let locator = resolver.classify(&primary)?;
-    if matches!(&locator, crab_git::RepositoryLocator::Managed(_)) {
-        return Ok(());
-    }
+    let locator = crate::auth::direct_repository(&config, &primary)?;
     let resolved = crate::auth::build_repository_store(
         &config,
         locator,

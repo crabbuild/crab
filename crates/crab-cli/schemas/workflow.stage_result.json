@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "WorkflowStageResult",
-  "description": "Single-envelope terminal payload for `crab run` (single-stage mode). Emitted under `--json` as `Envelope<WorkflowStageResult>` and under `--jsonl` as the final `result` event.",
+  "description": "Single-envelope terminal payload for `crab data run` (single-stage mode). Emitted under `--json` as `Envelope<WorkflowStageResult>` and under `--jsonl` as the final `result` event.",
   "type": "object",
   "required": [
     "attempts",

@@ -344,7 +344,7 @@ pub fn format_text(status: &PipelineStatus) -> String {
 /// Format the pipeline status as pretty-printed JSON.
 ///
 /// Uses `serde_json::to_string_pretty` for human-readable structured
-/// output when `--json` is passed to `crab status`.
+/// output when `--json` is passed to `crab data workflow status`.
 pub fn format_json(status: &PipelineStatus) -> std::result::Result<String, serde_json::Error> {
     serde_json::to_string_pretty(status)
 }

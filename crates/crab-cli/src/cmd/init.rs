@@ -247,6 +247,7 @@ async fn run_init_inner(
     // repository URLs are only a creation convenience; persisted Git remotes
     // stay on `crab://` so later commands route through `git-remote-crab`.
     let remote = parse_init_remote(url)?;
+    crate::auth::direct_repository(&Config::resolve_for_repo(root)?, &remote.canonical_url)?;
     let parsed = remote.parsed;
     let remote_url = remote.canonical_url;
     let host = parsed.bucket.clone();

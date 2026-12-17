@@ -2196,32 +2196,8 @@ async fn resolve_mount_read_context_from_remote_url(
     let config = crate::core::config::Config::resolve_local()?;
     crate::core::cdn::verify_qualification_cache(&config.cache)?;
     let cancel = tokio_util::sync::CancellationToken::new();
-    let cache_dir = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    let resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir);
-    let locator = resolver.classify(url)?;
-    let (layout, view_retention) = match locator {
-        crab_git::RepositoryLocator::Direct(repository) => {
-            let parsed = crate::git::url::CrabUrl {
-                bucket: repository.bucket,
-                repo_path: repository.repo_prefix,
-            };
-            select_mount_read_layout(&config, &parsed, &cancel).await?
-        }
-        managed @ crab_git::RepositoryLocator::Managed(_) => {
-            let resolved = crate::auth::build_repository_store(
-                &config,
-                managed,
-                crab_auth::TransferOperation::Hydrate,
-                crab_storage::cdn::CdnConsumer::Mount,
-                &cancel,
-            )
-            .await?;
-            (
-                crate::storage::StoreLayout::new(resolved.store, resolved.repository_prefix),
-                resolved.view_retention,
-            )
-        }
-    };
+    let parsed = crate::auth::direct_repository(&config, url)?.into();
+    let (layout, view_retention) = select_mount_read_layout(&config, &parsed, &cancel).await?;
     crate::core::cdn::verify_qualification_mount(&layout)?;
     let restore_availability = crate::cmd::hydrate_restore::build_restore_availability(
         &config,

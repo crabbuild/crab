@@ -9,7 +9,7 @@ meta:
 
 # Running Pipelines
 
-`crab run` is the primary workflow executor. `crab repro` is the DVC-compatible
+`crab data run` is the primary workflow executor. `crab repro` is the DVC-compatible
 spelling for the same command.
 
 ![Pipeline DAG flow: Crab resolves producer and consumer edges, skips cached stages, and executes stale stages in topological order.](./pipeline-dag-flow.svg)
@@ -18,7 +18,7 @@ spelling for the same command.
 
 ```bash
 # Fresh configs are enabled; set workflow.enabled false only to opt out.
-crab run --validate
+crab data run --validate
 ```
 
 `--validate` parses workflow files and checks semantic errors without running
@@ -27,7 +27,7 @@ commands. Use it in pre-commit hooks and CI before expensive jobs.
 ## Run the Full DAG
 
 ```bash
-crab run
+crab data run
 ```
 
 Crab discovers workflow files, builds the DAG, checks each stage against
@@ -36,14 +36,14 @@ Crab discovers workflow files, builds the DAG, checks each stage against
 Preview the plan:
 
 ```bash
-crab run --dry
-crab run --dry --explain-miss
+crab data run --dry
+crab data run --dry --explain-miss
 ```
 
 ## Target Specific Stages
 
 ```bash
-crab run train
+crab data run train
 crab repro train
 ```
 
@@ -61,7 +61,7 @@ stage. DVC-compatible target controls are available:
 Use `--stages <glob>` for Crab-native glob selection:
 
 ```bash
-crab run --stages "train*"
+crab data run --stages "train*"
 ```
 
 ## Cache Controls
@@ -81,7 +81,7 @@ hash breakdown used to compute the stage hash.
 ## Remote Data Controls
 
 ```bash
-crab run --pull --allow-missing
+crab data run --pull --allow-missing
 ```
 
 `--pull` downloads missing dependency files for stages that need to execute.
@@ -91,9 +91,9 @@ the lockfile. Together they make CI jobs hydrate only what changed.
 ## Concurrency and Locks
 
 ```bash
-crab run --parallelism 4
-crab run --no-wait
-crab run --lock-timeout 30
+crab data run --parallelism 4
+crab data run --no-wait
+crab data run --lock-timeout 30
 ```
 
 Crab holds a scheduler lock while running a workflow. Use `--no-wait` for CI
@@ -110,8 +110,8 @@ By default, a failed stage stops dependent work. Use partial-success modes for
 large DAGs:
 
 ```bash
-crab run --keep-going
-crab run --ignore-errors
+crab data run --keep-going
+crab data run --ignore-errors
 ```
 
 `--keep-going` skips downstream consumers of failed stages but continues
@@ -123,13 +123,13 @@ work even when producers failed.
 Use `--json` for one final envelope:
 
 ```bash
-crab run --json
+crab data run --json
 ```
 
 Use `--jsonl` for streaming automation:
 
 ```bash
-crab run --jsonl | tee workflow-events.jsonl
+crab data run --jsonl | tee workflow-events.jsonl
 ```
 
 JSONL events are best for CI logs, dashboards, and long-running jobs because
@@ -139,7 +139,7 @@ as they happen.
 ## Watch Mode
 
 ```bash
-crab run --watch
+crab data run --watch
 ```
 
 Watch mode executes once, then watches declared deps for changes and reruns
@@ -148,7 +148,7 @@ affected stages. Use it for local development, not unattended production jobs.
 ## Recursive Workflows
 
 ```bash
-crab run --recursive
+crab data run --recursive
 crab config set workflow.discover recursive
 ```
 

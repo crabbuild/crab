@@ -1,6 +1,6 @@
 ---
 title: "crab push"
-description: "Push staged Crab content and Git refs with concurrent uploads and managed protected publication."
+description: "Push staged Crab content and Git refs with concurrent uploads."
 meta:
   contentType: Reference
   goal: "Find the supported syntax and behavior for crab push."
@@ -30,35 +30,16 @@ crab push [OPTIONS] [REMOTE] [REFSPECS]...
 | `REMOTE` | No | Remote name or URL; auto-detects a Crab-compatible remote before falling back to the upstream remote or `origin` |
 | `REFSPECS` | No | Refspecs to push; defaults to the current branch |
 
-## Managed push
-
-When the remote is `crab://crab.build/acme/models` or another configured
-managed authority, Crab:
-
-1. Resolves the logical repository and current authorization.
-2. Submits estimated bytes and objects for service-owned quota and concurrency admission.
-3. Prepares a durable push session and exact staging scope.
-4. Flushes and verifies every required staged xorb and bundle object.
-5. Asks the service to recompute policy-relevant paths and validate Git connectivity.
-6. Finalizes through service-owned canonical credentials and per-ref serialization.
-
-The client never receives canonical manifest/ref write or delete permission.
-Identical finalize retries return the recorded terminal result rather than
-committing twice.
-
 ## Direct push
 
-Unconfigured non-`crab.build` authorities retain the existing direct BYOC push
-path. Direct pushes use five reusable repository-scoped admission objects,
+Direct pushes use five reusable repository-scoped admission objects,
 weighted by configured worker width and the estimated xorb plus newly reachable
 Git payload, to bound concurrent CPU, memory, and object-store pressure. A
 single large push can reserve up to four payload slots, leaving one slot for
 small work; an xorb client configured above 32 upload workers can reserve all
 five. These slots provide repository workload fairness within one
 cloud-credential trust domain; they do not identify or enforce quotas for
-separate teams. Use a managed authority when authenticated organization-level
-admission is required. Crab does not switch between managed and direct behavior
-after a failure.
+separate teams.
 
 ## Options
 
@@ -112,12 +93,6 @@ crab push
 crab push origin feature-model
 ```
 
-### Push directly to a canonical managed URL
-
-```bash
-crab push crab://crab.build/acme/models main
-```
-
 ### Dry run with structured output
 
 ```bash
@@ -150,8 +125,6 @@ pack and byte totals when pack generation finishes.
 
 ## Related
 
-- [Managed Service Quickstart](/docs/cli/managed-service)
-- [Managed and Direct Storage](/docs/cli/managed-service/direct-storage)
 - [`crab add`](/docs/cli/reference/crab-add)
 - [`crab fetch`](/docs/cli/reference/crab-fetch)
 - [Structured Output](/docs/cli/reference/structured-output)

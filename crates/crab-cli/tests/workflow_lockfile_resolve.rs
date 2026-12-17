@@ -1,4 +1,4 @@
-//! Integration tests for `crab workflow lockfile resolve`.
+//! Integration tests for `crab data workflow lockfile resolve`.
 //!
 //! Synthesizes a git-merge-conflict `crab.lock` (two canonical
 //! lockfile blocks glued together with git's `<<<<<<< / ======= /
@@ -84,17 +84,17 @@ fn make_conflicted_file(ours_stage_hex: &str, theirs_stage_hex: &str) -> String 
     out
 }
 
-/// Spawn `crab workflow lockfile resolve` with the given strategy
+/// Spawn `crab data workflow lockfile resolve` with the given strategy
 /// flag in `repo`. Returns the command's exit status and captured
 /// stdout bytes.
 fn run_resolve(repo: &Path, flag: &str) -> (std::process::ExitStatus, Vec<u8>) {
     let mut cmd = Command::new(bin());
     cmd.current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["workflow", "lockfile", "resolve", "--json", flag]);
+        .args(["data", "workflow", "lockfile", "resolve", "--json", flag]);
     let output = cmd
         .output()
-        .expect("crab workflow lockfile resolve should spawn");
+        .expect("crab data workflow lockfile resolve should spawn");
     (output.status, output.stdout)
 }
 
@@ -168,9 +168,9 @@ fn recompute_default_strategy_runs_when_no_flag_given() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["workflow", "lockfile", "resolve", "--json"])
+        .args(["data", "workflow", "lockfile", "resolve", "--json"])
         .output()
-        .expect("crab workflow lockfile resolve should spawn");
+        .expect("crab data workflow lockfile resolve should spawn");
     assert!(output.status.success(), "default resolve should succeed");
 
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -223,8 +223,8 @@ fn resolve_on_clean_file_exits_nonzero() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["workflow", "lockfile", "resolve", "--recompute"])
+        .args(["data", "workflow", "lockfile", "resolve", "--recompute"])
         .output()
-        .expect("crab workflow lockfile resolve should spawn");
+        .expect("crab data workflow lockfile resolve should spawn");
     assert!(!output.status.success(), "clean file must fail");
 }

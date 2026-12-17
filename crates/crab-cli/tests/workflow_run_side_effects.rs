@@ -114,9 +114,9 @@ fn on_cache_hit_fires_on_second_run() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "notify"])
+        .args(["data", "run", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -141,9 +141,9 @@ fn on_cache_hit_fires_on_second_run() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "notify"])
+        .args(["data", "run", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -171,9 +171,9 @@ fn hook_nonzero_exit_transitions_to_failed() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "notify"])
+        .args(["data", "run", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -185,9 +185,9 @@ fn hook_nonzero_exit_transitions_to_failed() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "notify"])
+        .args(["data", "run", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),
@@ -212,9 +212,9 @@ fn side_effects_without_hook_emits_warning_and_skipped_flag() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "notify"])
+        .args(["data", "run", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -228,9 +228,9 @@ fn side_effects_without_hook_emits_warning_and_skipped_flag() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_LOG", "warn")
-        .args(["run", "--json", "notify"])
+        .args(["data", "run", "--json", "notify"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -332,9 +332,9 @@ exit 0
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "flaky"])
+        .args(["data", "run", "flaky"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),

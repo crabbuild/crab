@@ -1,21 +1,16 @@
 //! Shared Crab Auth protected-push preparation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use crab_auth::PushRefUpdate;
-use crab_auth::managed::{
-    IdempotencyKey, PushAdmissionPlan, PushFinalizeRequest, PushReplicationRequest,
-};
 use crab_coordination::active_active::ActiveActiveReplicationConfig;
-use crab_git::ManagedRepository;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::config::Config;
 use crate::core::error::{CrabError, Result};
-use crate::git::push::{ProtectedPushBackend, ProtectedPushSession, PushCommitMetadata};
+use crate::git::push::{ProtectedPushSession, PushCommitMetadata};
 use crate::git::remote_helper::PushSpec;
 use crate::git::url::CrabUrl;
 use crate::storage::StoreLayout;
@@ -65,34 +60,17 @@ pub(crate) async fn finalize_capsule_push(
     store.flush_staging_object(&plan_path, plan_size).await?;
     crate::core::error::check_cancelled(cancel)?;
 
-    let response = match &session.backend {
-        ProtectedPushBackend::CrabAuth {
-            auth,
-            bucket,
-            prefix,
-            active_active_replication,
-        } => {
-            auth.finalize_push(
-                bucket,
-                prefix,
-                session.ref_updates.clone(),
-                &session.push_id,
-                active_active_replication.clone(),
-                session.active_active_writer.clone(),
-            )
-            .await?
-        }
-        ProtectedPushBackend::Managed {
-            token_cache_directory,
-            repository,
-            push_id,
-            request,
-        } => {
-            crab_auth_store::ManagedRepositoryResolver::new(token_cache_directory.clone())
-                .finalize_push(repository, *push_id, request, cancel)
-                .await?
-        }
-    };
+    let response = session
+        .auth
+        .finalize_push(
+            &session.bucket,
+            &session.prefix,
+            session.ref_updates.clone(),
+            &session.push_id,
+            session.active_active_replication.clone(),
+            session.active_active_writer.clone(),
+        )
+        .await?;
     if response.ref_updates != session.ref_updates {
         return Err(CrabError::AuthFailed {
             path: "protected capsule finalize returned mismatched ref updates".to_owned(),
@@ -183,190 +161,12 @@ pub(crate) async fn prepare_crab_auth_push(
         push_id: prepared.push_id,
         upload_prefix: prepared.upload_prefix,
         active_active_writer,
-        backend: ProtectedPushBackend::CrabAuth {
-            auth,
-            bucket: parsed_url.bucket.clone(),
-            prefix: parsed_url.repo_path.clone(),
-            active_active_replication,
-        },
+        auth,
+        bucket: parsed_url.bucket.clone(),
+        prefix: parsed_url.repo_path.clone(),
+        active_active_replication,
     };
     Ok(PreparedProtectedPush { store, session })
-}
-
-pub(crate) async fn prepare_managed_push(
-    config: &Config,
-    repository: &ManagedRepository,
-    read_store: &Store,
-    repository_prefix: &str,
-    specs: &[PushSpec],
-    staging: Option<&Arc<crab_staging::StagingAreaReadOnly>>,
-    cancel: &CancellationToken,
-) -> Result<PreparedProtectedPush> {
-    tracing::info!(repository = %repository.canonical_url(), "preparing managed push refs");
-    let ref_updates =
-        protected_push_ref_updates_from_store(read_store, repository_prefix, specs, cancel).await?;
-    let (active_active_replication, active_active_writer) = protected_push_active_active_context(
-        config,
-        &CrabUrl {
-            bucket: repository.authority.clone(),
-            repo_path: format!("{}/{}", repository.organization, repository.repository),
-        },
-    )?;
-    let replication = match (&active_active_replication, &active_active_writer) {
-        (Some(configuration), Some(writer)) => Some(PushReplicationRequest::ActiveActive {
-            writer: writer.clone(),
-            configuration: serde_json::to_value(configuration).map_err(|error| {
-                CrabError::Internal(format!("serialize managed push replication: {error}"))
-            })?,
-        }),
-        (None, None) => None,
-        _ => {
-            return Err(CrabError::Internal(
-                "managed active-active push context is incomplete".to_owned(),
-            ));
-        }
-    };
-    let plan = estimate_managed_push_plan(staging, &ref_updates)?;
-    let client_version = env!("CARGO_PKG_VERSION").to_owned();
-    let request_digest = blake3::hash(
-        &serde_json::to_vec(&(&ref_updates, &plan, &client_version, &replication)).map_err(
-            |error| CrabError::Internal(format!("serialize managed push admission: {error}")),
-        )?,
-    )
-    .to_hex()
-    .to_string();
-    let idempotency_key = IdempotencyKey::new(format!("crab-push-{}", &request_digest[..32]))
-        .map_err(|error| CrabError::Internal(format!("construct managed push key: {error}")))?;
-    let token_cache_directory =
-        crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    tracing::info!(repository = %repository.canonical_url(), "requesting managed push session");
-    let managed = crab_auth_store::ManagedRepositoryResolver::new(token_cache_directory.clone())
-        .prepare_push_for_updates(
-            repository,
-            ref_updates.clone(),
-            plan,
-            client_version,
-            replication,
-            &idempotency_key,
-            cancel,
-        )
-        .await?;
-    tracing::info!(
-        repository = %repository.canonical_url(),
-        push_id = %managed.prepared.push_id,
-        "managed push session prepared"
-    );
-    let staging = managed
-        .prepared
-        .staging_grant
-        .storage_scope
-        .staging
-        .as_ref()
-        .ok_or_else(|| {
-            CrabError::Internal("managed push grant omitted its staging scope".to_owned())
-        })?;
-    let push_id = managed.prepared.push_id;
-    let upload_prefix = staging.prefix.clone();
-    let request = PushFinalizeRequest {
-        schema_version: managed.request.schema_version,
-        repository_id: managed.request.repository_id,
-        ref_updates: managed.request.ref_updates,
-        plan: managed.request.plan,
-        client_version: managed.request.client_version,
-        replication: managed.request.replication,
-    };
-    Ok(PreparedProtectedPush {
-        store: Store::from_storage(managed.store.store),
-        session: ProtectedPushSession {
-            ref_updates,
-            push_id: push_id.simple().to_string(),
-            upload_prefix,
-            active_active_writer,
-            backend: ProtectedPushBackend::Managed {
-                token_cache_directory,
-                repository: repository.clone(),
-                push_id,
-                request,
-            },
-        },
-    })
-}
-
-fn estimate_managed_push_plan(
-    staging: Option<&Arc<crab_staging::StagingAreaReadOnly>>,
-    ref_updates: &[PushRefUpdate],
-) -> Result<PushAdmissionPlan> {
-    let (staging_bytes, staging_chunks, staging_files) =
-        match staging {
-            Some(staging) => staging.list_files()?.iter().fold(
-                (0u64, 0u64, 0u64),
-                |(bytes, chunks, files), file| {
-                    (
-                        bytes.saturating_add(file.total_bytes),
-                        chunks
-                            .saturating_add(file.committed_chunks)
-                            .saturating_add(file.pending_chunks),
-                        files.saturating_add(1),
-                    )
-                },
-            ),
-            None => (0, 0, 0),
-        };
-    let repository = std::env::current_dir().map_err(CrabError::Io)?;
-    let (git_bytes, git_objects) = estimate_git_object_delta(&repository, ref_updates)?;
-    Ok(build_admission_plan(
-        staging_bytes,
-        staging_chunks,
-        staging_files,
-        git_bytes,
-        git_objects,
-        ref_updates.len() as u64,
-    ))
-}
-
-fn build_admission_plan(
-    staging_bytes: u64,
-    staging_chunks: u64,
-    staging_files: u64,
-    git_bytes: u64,
-    git_objects: u64,
-    ref_updates: u64,
-) -> PushAdmissionPlan {
-    const FIXED_CONTROL_BYTES: u64 = 64 * 1024;
-    const PER_OBJECT_OVERHEAD_BYTES: u64 = 1024;
-    const FIXED_CONTROL_OBJECTS: u64 = 8;
-
-    let estimated_objects = staging_chunks
-        .saturating_add(staging_files.saturating_mul(4))
-        .saturating_add(git_objects)
-        .saturating_add(ref_updates.saturating_mul(4))
-        .saturating_add(FIXED_CONTROL_OBJECTS)
-        .max(1);
-    let estimated_bytes = staging_bytes
-        .saturating_add(git_bytes)
-        .saturating_add(FIXED_CONTROL_BYTES)
-        .saturating_add(estimated_objects.saturating_mul(PER_OBJECT_OVERHEAD_BYTES))
-        .max(1);
-    PushAdmissionPlan {
-        estimated_bytes,
-        estimated_objects,
-    }
-}
-
-fn estimate_git_object_delta(
-    repository: &Path,
-    ref_updates: &[PushRefUpdate],
-) -> Result<(u64, u64)> {
-    let tips = ref_updates
-        .iter()
-        .map(|update| update.new_oid.clone())
-        .collect::<Vec<_>>();
-    let excluded_tips = ref_updates
-        .iter()
-        .filter_map(|update| update.old_oid.as_deref())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    super::pack::estimate_reachable_object_bytes(Some(repository), None, &tips, &excluded_tips)
 }
 
 fn protected_push_active_active_context(

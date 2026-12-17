@@ -139,7 +139,7 @@ jobs:
           from pathlib import Path
           Path("output.txt").write_text("native-workflow", encoding="utf-8")
           PY
-          (cd "${smoke_root}" && "${CARGO_TARGET_DIR}/release/crab" run)
+          (cd "${smoke_root}" && "${CARGO_TARGET_DIR}/release/crab" data run)
           test "$(cat "${smoke_root}/output.txt")" = native-workflow
 
       - name: Execute a native workflow stage on Windows
@@ -161,7 +161,7 @@ jobs:
           '@ | Set-Content -Path (Join-Path $smokeRoot "write.py") -Encoding utf8
           Push-Location $smokeRoot
           try {
-            & "$env:CARGO_TARGET_DIR/release/crab.exe" run
+            & "$env:CARGO_TARGET_DIR/release/crab.exe" data run
             if ($LASTEXITCODE -ne 0) { throw "native workflow failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location

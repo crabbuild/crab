@@ -1,7 +1,7 @@
-//! Integration tests for `crab workflow journal`.
+//! Integration tests for `crab data workflow journal`.
 //!
 //! Drives the CLI binary end-to-end for the `show`, `ls`, and `gc`
-//! subcommands. The tests seed journals via `crab run` so the
+//! subcommands. The tests seed journals via `crab data run` so the
 //! on-disk layout matches what a real user would produce — nothing
 //! is faked at the SQLite layer.
 
@@ -24,7 +24,7 @@ fn bin() -> &'static str {
 }
 
 /// Write the minimal config that opts into the workflow layer so
-/// `crab run` doesn't bail with `WorkflowDisabled`.
+/// `crab data run` doesn't bail with `WorkflowDisabled`.
 fn enable_workflow(repo: &Path) {
     fs::create_dir_all(repo.join(".crab")).unwrap();
     fs::write(
@@ -44,7 +44,7 @@ fn run(repo: &Path, args: &[&str]) -> Output {
     cmd.output().expect("crab should spawn")
 }
 
-/// Seed a single-stage journal by running `crab run` with an
+/// Seed a single-stage journal by running `crab data run` with an
 /// inline copy command. `stage_name` is used for the `--name` flag
 /// so each seeded run produces a distinct stage_hash; callers that
 /// seed multiple runs in the same test pass different names.
@@ -54,6 +54,7 @@ fn seed_one_run(repo: &Path, stage_name: &str, src: &str, dst: &str) -> String {
     let output = run(
         repo,
         &[
+            "data",
             "run",
             "--name",
             stage_name,
@@ -103,7 +104,7 @@ fn ls_on_fresh_repo_reports_no_journals() {
     let tmp = TempDir::new().unwrap();
     enable_workflow(tmp.path());
 
-    let output = run(tmp.path(), &["workflow", "journal", "ls", "--json"]);
+    let output = run(tmp.path(), &["data", "workflow", "journal", "ls", "--json"]);
     assert!(
         output.status.success(),
         "ls failed: stderr={}",
@@ -120,7 +121,7 @@ fn ls_lists_seeded_journal_with_success_outcome() {
     enable_workflow(tmp.path());
     let run_id = seed_one_run(tmp.path(), "copy", "a.txt", "b.txt");
 
-    let output = run(tmp.path(), &["workflow", "journal", "ls", "--json"]);
+    let output = run(tmp.path(), &["data", "workflow", "journal", "ls", "--json"]);
     assert!(output.status.success());
     let v: Value = serde_json::from_slice(&output.stdout).unwrap();
     let journals = v.pointer("/data/journals").unwrap().as_array().unwrap();
@@ -128,7 +129,7 @@ fn ls_lists_seeded_journal_with_success_outcome() {
         .iter()
         .find(|j| j.get("run_id").and_then(Value::as_str) == Some(run_id.as_str()))
         .expect("seeded run_id should be listed");
-    // A clean `crab run` ends with a Success outcome once the
+    // A clean `crab data run` ends with a Success outcome once the
     // scheduler lock is released and `mark_run_outcome` runs.
     let outcome = mine.get("outcome").and_then(Value::as_str).unwrap();
     assert!(
@@ -145,7 +146,7 @@ fn show_emits_stage_rows_for_seeded_run() {
 
     let output = run(
         tmp.path(),
-        &["workflow", "journal", "show", &run_id, "--json"],
+        &["data", "workflow", "journal", "show", &run_id, "--json"],
     );
     assert!(
         output.status.success(),
@@ -179,7 +180,7 @@ fn show_missing_run_id_exits_nonzero() {
 
     let output = run(
         tmp.path(),
-        &["workflow", "journal", "show", phantom, "--json"],
+        &["data", "workflow", "journal", "show", phantom, "--json"],
     );
     assert!(
         !output.status.success(),
@@ -218,6 +219,7 @@ fn gc_keep_one_removes_older_terminal_runs() {
     let dry = run(
         tmp.path(),
         &[
+            "data",
             "workflow",
             "journal",
             "gc",
@@ -234,7 +236,7 @@ fn gc_keep_one_removes_older_terminal_runs() {
     // Real gc: keep only the newest terminal run.
     let gc = run(
         tmp.path(),
-        &["workflow", "journal", "gc", "--keep", "1", "--json"],
+        &["data", "workflow", "journal", "gc", "--keep", "1", "--json"],
     );
     assert!(
         gc.status.success(),

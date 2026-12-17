@@ -96,11 +96,11 @@ crab ls-files --name-only | grep 'models/' | xargs crab hydrate
 crab ls-files --json | jq '.data.files[] | select(.hydrated == false) | .name'
 ```
 
-## Difference from `crab status`
+## Difference from `crab storage status`
 
 | Command | Primary question | Important limit |
 | --- | --- | --- |
-| `crab status` | Is each selected path a pointer, size-matching hydration, or size-different file? | Hydrated versus modified is size-based |
+| `crab storage status` | Is each selected path a pointer, size-matching hydration, or size-different file? | Hydrated versus modified is size-based |
 | `crab ls-files` | Which working-tree paths match Crab tracking rules? | Full files do not expose their committed pointer hash |
 | `crab why <path>` | Which rule selected this path and what state was resolved? | Inspects one path at a time |
 

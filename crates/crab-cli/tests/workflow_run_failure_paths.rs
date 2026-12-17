@@ -1,4 +1,4 @@
-//! Integration tests for `crab run` — failure paths.
+//! Integration tests for `crab data run` — failure paths.
 //!
 //! Covers:
 //! - Non-zero exit from the user command (journal `Failed`, no
@@ -75,11 +75,11 @@ fn nonzero_exit_leaves_failed_journal_and_no_cache_entry() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", "fail", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/sh", "-c",
-            "exit 42",
+            "data", "run", "--name", "fail", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/sh",
+            "-c", "exit 42",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         !status.success(),
         "crab must fail when user cmd exits non-zero"
@@ -119,7 +119,7 @@ fn nonzero_exit_leaves_failed_journal_and_no_cache_entry() {
         stages_dir.display()
     );
 
-    // Phase-1 lockfile is not yet written by `crab run`, so its
+    // Phase-1 lockfile is not yet written by `crab data run`, so its
     // absence is the expected invariant.
     assert!(
         !tmp.path().join("crab.lock").exists(),
@@ -152,6 +152,7 @@ fn timeout_escalates_and_journal_records_timed_out() {
         // fire.
         .env("CRAB_WORKFLOW_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "1")
         .args([
+            "data",
             "run",
             "--name",
             "slow",
@@ -166,7 +167,7 @@ fn timeout_escalates_and_journal_records_timed_out() {
             "60",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     let elapsed = start.elapsed();
     assert!(
@@ -220,11 +221,11 @@ fn sigint_is_forwarded_to_child_and_run_terminates() {
         // snappy if SIGINT relay somehow fails to reap the child.
         .env("CRAB_WORKFLOW_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "1")
         .args([
-            "run", "--name", "sleeper", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/sh",
-            "-c", "sleep 30",
+            "data", "run", "--name", "sleeper", "--deps", "a.txt", "--outs", "b.txt", "--",
+            "/bin/sh", "-c", "sleep 30",
         ])
         .spawn()
-        .expect("crab run spawn");
+        .expect("crab data run spawn");
 
     // Wait for the supervisor to start the child. The per-stage log
     // file is the cleanest signal: the supervisor opens it
@@ -365,6 +366,7 @@ fn readonly_parent_dir_surfaces_io_error() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
+            "data",
             "run",
             "--name",
             "readonly",
@@ -378,7 +380,7 @@ fn readonly_parent_dir_surfaces_io_error() {
             "echo x > locked/out.txt",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         !status.success(),
         "run must fail when the declared out cannot be written"

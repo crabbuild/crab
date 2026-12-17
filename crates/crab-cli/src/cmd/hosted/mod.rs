@@ -1,0 +1,330 @@
+//! Crab Server commands. These run before any project or provider configuration.
+mod api;
+mod client;
+mod git;
+mod repo;
+
+use clap::{Args, Subcommand};
+use crab_auth::token_cache::{ServerLogin, ServerLogins};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    io::{self, IsTerminal, Read},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::core::{
+    error::{CrabError, ServerError as Error},
+    output::{OutputMode, emit_json},
+};
+use client::Client;
+
+type Result<T> = std::result::Result<T, Error>;
+type Accounts = BTreeMap<String, ServerLogin>;
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Sign in to Crab Server and configure Git.
+    Auth {
+        #[command(flatten)]
+        options: Options,
+        #[command(subcommand)]
+        action: Auth,
+    },
+    /// Create, list, inspect and clone Crab Server repositories.
+    Repo {
+        #[command(flatten)]
+        options: Options,
+        #[command(subcommand)]
+        action: repo::Repo,
+    },
+    /// Send an authenticated REST or GraphQL request to Crab Server.
+    Api(api::Api),
+}
+
+#[derive(Args)]
+pub struct Options {
+    /// HTTPS host, optionally including a port.
+    #[arg(long,global=true,value_parser=authority)]
+    hostname: Option<String>,
+    /// Print a versioned JSON result.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Auth {
+    /// Sign in using a personal access token from Crab Server Settings.
+    Login {
+        /// Read a token from standard input instead of a hidden prompt.
+        #[arg(long)]
+        with_token: bool,
+    },
+    /// Verify the signed-in account and granted permissions online.
+    Status,
+    /// Remove the local login and Crab's Git helper for this host.
+    Logout,
+    /// Install a Git credential helper for the selected HTTPS host.
+    SetupGit,
+    #[command(hide = true)]
+    GitCredential {
+        #[arg(long)]
+        generation: Option<Uuid>,
+        operation: String,
+    },
+}
+
+fn authority(value: &str) -> std::result::Result<String, &'static str> {
+    let invalid = "expected an HTTPS hostname or hostname:port";
+    if value.is_empty()
+        || value.ends_with(':')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    {
+        return Err(invalid);
+    }
+    let url = url::Url::parse(&format!("https://{value}")).map_err(|_| invalid)?;
+    if url.port() == Some(0) || url.host_str().is_none() {
+        return Err(invalid);
+    }
+    Ok(url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
+}
+
+fn select<'a>(
+    accounts: &'a Accounts,
+    hostname: Option<&'a str>,
+) -> Result<(&'a str, &'a ServerLogin)> {
+    let host = match hostname {
+        Some(host) => host,
+        None if accounts.len() > 1 => {
+            return Err(Error::Input(
+                "Multiple server logins. Specify --hostname HOST.",
+            ));
+        }
+        None => accounts.keys().next().map_or("", String::as_str),
+    };
+    let login = accounts.get(host).ok_or(Error::Access(
+        "No server login. Run crab auth login --hostname HOST.",
+    ))?;
+    Ok((host, login))
+}
+
+fn snapshot() -> Result<Accounts> {
+    tokio::task::block_in_place(|| Ok(ServerLogins::open()?.snapshot()?))
+}
+
+fn replace(host: &str, expected: Option<Uuid>, login: Option<ServerLogin>) -> Result<()> {
+    tokio::task::block_in_place(|| Ok(ServerLogins::open()?.replace(host, expected, login)?))
+}
+
+fn token_input(with_token: bool, json: bool) -> Result<String> {
+    let token = if with_token && !io::stdin().is_terminal() {
+        let mut token = String::new();
+        io::stdin().take(8193).read_to_string(&mut token)?;
+        if token.len() > 8192 {
+            return Err(Error::Input("Token input too large"));
+        }
+        token.trim_end_matches(['\r', '\n']).to_owned()
+    } else if !with_token && !json && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        eprint!("Personal access token: ");
+        console::Term::stderr().read_secure_line()?
+    } else {
+        return Err(Error::Input(
+            "Pipe a personal access token to crab auth login --hostname HOST --with-token",
+        ));
+    };
+    if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Input("Expected one personal access token"));
+    }
+    Ok(token)
+}
+
+#[derive(Serialize)]
+struct Identity<'a> {
+    host: &'a str,
+    login: &'a str,
+    scopes: Vec<String>,
+}
+
+impl Options {
+    fn print(
+        &self,
+        schema: &'static str,
+        data: impl Serialize,
+        text: impl FnOnce(),
+    ) -> crate::core::error::Result<()> {
+        if self.json {
+            emit_json(schema, "1.0", data)
+        } else {
+            text();
+            Ok(())
+        }
+    }
+}
+
+impl Command {
+    pub fn output_mode(&self) -> OutputMode {
+        match self {
+            Self::Auth { options, .. } | Self::Repo { options, .. } => {
+                OutputMode::from_flags(options.json, false)
+            }
+            Self::Api(_) => OutputMode::Text,
+        }
+    }
+
+    pub fn schema(&self) -> &'static str {
+        match self {
+            Self::Auth { action, .. } => match action {
+                Auth::Login { .. } => "server.auth.login",
+                Auth::Logout => "server.auth.logout",
+                Auth::Status => "server.auth.status",
+                Auth::SetupGit => "server.auth.setup-git",
+                Auth::GitCredential { .. } => "server.auth.git-credential",
+            },
+            Self::Repo { action, .. } => action.schema(),
+            Self::Api(_) => "server.api",
+        }
+    }
+
+    pub async fn run(self, cancel: &CancellationToken) -> crate::core::error::Result<()> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled()=>Err(CrabError::Cancelled),
+            result = self.execute()=>result,
+        }
+    }
+
+    async fn execute(self) -> crate::core::error::Result<()> {
+        let schema = self.schema();
+        match self {
+            Self::Auth { options, action } => action.run(&options, schema).await,
+            Self::Repo { options, action } => action.run(&options, &snapshot()?).await,
+            Self::Api(api) => Ok(api.run().await?),
+        }
+    }
+}
+
+impl Auth {
+    async fn run(self, options: &Options, schema: &'static str) -> crate::core::error::Result<()> {
+        let hostname = options.hostname.as_deref();
+        if let Self::GitCredential {
+            operation,
+            generation,
+        } = self
+        {
+            return Ok(git::credential(hostname, generation, &operation)?);
+        }
+        if let Self::Login { with_token } = self {
+            let host = hostname.ok_or(Error::Input(
+                "Specify the Crab Server host with --hostname HOST",
+            ))?;
+            let accounts = snapshot()?;
+            let token = tokio::task::block_in_place(|| token_input(with_token, options.json))?;
+            let viewer = Client::new(host, &token)?.viewer().await?;
+            let login = ServerLogin {
+                login: viewer.login.clone(),
+                node_id: viewer.node_id,
+                token,
+                generation: Uuid::now_v7(),
+            };
+            replace(host, accounts.get(host).map(|l| l.generation), Some(login))?;
+            let identity = Identity {
+                host,
+                login: &viewer.login,
+                scopes: viewer.scopes,
+            };
+            return options.print(schema, &identity, || {
+                println!("Signed in to {host} as {}", identity.login);
+                println!("Scopes: {}", identity.scopes.join(", "));
+            });
+        }
+        let accounts = snapshot()?;
+        let (host, login) = select(&accounts, hostname)?;
+        if matches!(self, Self::Logout) {
+            replace(host, Some(login.generation), None)?;
+            git::configure(host, false).await?;
+            return options.print(
+                schema,
+                serde_json::json!({"host":host,"login":login.login}),
+                || {
+                    println!(
+                        "Signed out of {host}. Revoke the token in Crab Server Settings if needed."
+                    );
+                },
+            );
+        }
+        let viewer = Client::new(host, &login.token)?.verify(login).await?;
+        let setup = matches!(self, Self::SetupGit);
+        if setup {
+            git::configure(host, true).await?;
+        }
+        let identity = Identity {
+            host,
+            login: &viewer.login,
+            scopes: viewer.scopes,
+        };
+        options.print(schema, &identity, || {
+            if setup {
+                println!("Configured Git for {host}");
+            }
+            println!("{host}  {}  {}", identity.login, identity.scopes.join(", "));
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_authority_canonicalizes_https_without_accepting_credentials_or_paths() {
+        for (value, expected) in [
+            ("HOST.test:443", "host.test"),
+            ("host.test:8443", "host.test:8443"),
+            ("[::1]:9443", "[::1]:9443"),
+        ] {
+            assert_eq!(authority(value).unwrap(), expected);
+        }
+        for value in [
+            "",
+            "http://host.test",
+            "host.test/",
+            "alice@host.test",
+            "host.test?token",
+            "host.test#",
+            "host.test:0",
+            "host.test:",
+            "host.test:65536",
+            "host.test%2fuser",
+            "host.test\\user",
+        ] {
+            assert!(authority(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn only_a_single_server_login_can_be_inferred() {
+        let mut accounts = Accounts::new();
+        assert!(matches!(select(&accounts, None), Err(Error::Access(_))));
+        let login = ServerLogin {
+            login: "alice".into(),
+            node_id: "u1".into(),
+            token: "test".into(),
+            generation: Uuid::now_v7(),
+        };
+        accounts.insert("host.test".into(), login.clone());
+        assert_eq!(select(&accounts, None).unwrap().0, "host.test");
+        assert!(matches!(
+            select(&accounts, Some("host.test:8443")),
+            Err(Error::Access(_))
+        ));
+        accounts.insert("host.test:8443".into(), login);
+        assert!(matches!(select(&accounts, None), Err(Error::Input(_))));
+        assert_eq!(
+            select(&accounts, Some("host.test:8443")).unwrap().0,
+            "host.test:8443"
+        );
+    }
+}

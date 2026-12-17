@@ -525,3 +525,87 @@ async fn concurrent_store_load_does_not_corrupt() {
     let final_tokens = cache.load("concurrent-prov").unwrap().unwrap();
     assert!(final_tokens.identity.subject == "task-a" || final_tokens.identity.subject == "task-b");
 }
+
+fn server_login() -> ServerLogin {
+    ServerLogin {
+        login: "alice".into(),
+        node_id: "U_alice".into(),
+        token: "test-only-opaque-value".into(),
+        generation: uuid::Uuid::now_v7(),
+    }
+}
+
+#[test]
+fn server_logout_and_rotation_cannot_overwrite_a_newer_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ServerLogins(TokenCache {
+        cache_dir: dir.path().into(),
+        key: [52; 32],
+    });
+    let original = server_login();
+    let stale = Some(original.generation);
+    store.replace("example.test", None, Some(original)).unwrap();
+    let rotated = server_login();
+    let generation = rotated.generation;
+    store.replace("example.test", stale, Some(rotated)).unwrap();
+    for replacement in [None, Some(server_login())] {
+        assert!(matches!(
+            store.replace("example.test", stale, replacement),
+            Err(AuthError::CredentialsExpired(_))
+        ));
+    }
+    assert_eq!(
+        store.snapshot().unwrap()["example.test"].generation,
+        generation
+    );
+    store
+        .replace("example.test", Some(generation), None)
+        .unwrap();
+    assert!(
+        store
+            .replace("example.test", Some(generation), Some(server_login()))
+            .is_err()
+    );
+    assert!(store.snapshot().unwrap().is_empty());
+}
+
+#[test]
+fn server_login_survives_provider_logout_and_other_origin_logout() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ServerLogins(TokenCache {
+        cache_dir: dir.path().into(),
+        key: [52; 32],
+    });
+    let first = server_login();
+    let generation = first.generation;
+    store.replace("example.test", None, Some(first)).unwrap();
+    store
+        .replace("example.test:8443", None, Some(server_login()))
+        .unwrap();
+    store.0.delete_all().unwrap();
+    store
+        .replace("example.test", Some(generation), None)
+        .unwrap();
+    let saved = store.snapshot().unwrap();
+    assert_eq!(saved.keys().collect::<Vec<_>>(), ["example.test:8443"]);
+}
+
+#[test]
+fn unreadable_server_credentials_are_never_treated_as_an_empty_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ServerLogins(TokenCache {
+        cache_dir: dir.path().into(),
+        key: [52; 32],
+    });
+    let path = dir.path().join(ServerLogins::FILE);
+    for bytes in [vec![0; 16], store.0.encrypt(b"[]").unwrap()] {
+        fs::write(&path, &bytes).unwrap();
+        assert!(store.snapshot().is_err());
+        assert!(
+            store
+                .replace("example.test", None, Some(server_login()))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}

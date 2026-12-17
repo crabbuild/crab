@@ -315,4 +315,4 @@ ensures shared config files are available to everyone.
 - [`crab dehydrate`](dehydrate.md) — replace hydrated files with pointers.
 - [`crab clone`](clone.md) — clone with automatic prefetch hydration.
 - [`crab config`](config.md) — read/write crab configuration.
-- [`crab status`](status.md) — see which files are hydrated vs. pointers.
+- [`crab storage status`](status.md) — see which files are hydrated vs. pointers.

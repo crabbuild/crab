@@ -27,7 +27,7 @@ generation. They use the canonical-v1 layout only when no v2 root exists, and
 report a corrupt v2 root as a failure instead of masking it with v1 metadata.
 
 Local-cache checks share the non-mutating report from
-[`crab cache stats`](/docs/cli/reference/crab-cache#stats): root privacy,
+[`crab storage cache stats`](/docs/cli/reference/crab-cache#stats): root privacy,
 per-family inspection failures, catalog availability, and allocated usage
 against the effective budget. Missing caches remain missing. Unsafe paths
 produce a failure with exact-path ownership/link/permission guidance; busy or

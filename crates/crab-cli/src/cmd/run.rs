@@ -1,19 +1,19 @@
-//! `crab run` — stage execution with content-addressed caching.
+//! `crab data run` — stage execution with content-addressed caching.
 //!
 //! Three invocation modes routed from a single [`RunArgs`]:
 //!
-//! 1. **Inline single-stage** (phase 1): `crab run --name foo --deps …
+//! 1. **Inline single-stage** (phase 1): `crab data run --name foo --deps …
 //!    --outs … -- cmd args`. Parses CLI flags into an ephemeral
 //!    [`Stage`], resolves path deps via whole-file blake3, and walks
 //!    the executor's state machine.
 //!
-//! 2. **Single-stage from `crab.yaml`** (phase 3): `crab run
+//! 2. **Single-stage from `crab.yaml`** (phase 3): `crab data run
 //!    <stage>` in a repo whose root contains a workflow yaml. Parses
 //!    yaml, picks the named stage, resolves its deps with the working
 //!    tree, lockfile, and in-memory run state, then executes via the
 //!    same executor the no-args DAG mode uses.
 //!
-//! 3. **No-args DAG** (phase 3): `crab run` with no positional and
+//! 3. **No-args DAG** (phase 3): `crab data run` with no positional and
 //!    no inline flags. Parses `crab.yaml`, builds the DAG,
 //!    topo-sorts, scans prior journals for non-terminal stages,
 //!    executes every stale stage in topological order, and writes
@@ -46,9 +46,9 @@
 //!   `StageDepMissing` at resolve time).
 //!
 //! Visualizing the DAG:
-//! - `crab workflow dag` renders the inferred producer →
+//! - `crab data workflow dag` renders the inferred producer →
 //!   consumer graph as ASCII or Mermaid (`--format mermaid`) so you
-//!   can inspect the schedule `crab run` would follow without
+//!   can inspect the schedule `crab data run` would follow without
 //!   executing anything.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,7 +109,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::core::output::WorkflowStageOut as StageResultOut;
 /// Re-export of the canonical single-envelope schema for
-/// `crab run` (single-stage mode). Kept as a `pub use` so
+/// `crab data run` (single-stage mode). Kept as a `pub use` so
 /// existing call sites — tests, integration harnesses — that
 /// referenced `cmd::run::StageResult` keep compiling.
 pub use crate::core::output::WorkflowStageResult as StageResult;
@@ -150,7 +150,7 @@ impl Default for RunInvocationOptions {
     }
 }
 
-/// CLI arguments for `crab run`.
+/// CLI arguments for `crab data run`.
 ///
 /// Matches the flag set called out in design §"Single stage". Fields
 /// are grouped so `clap` can render a readable `--help` output.
@@ -249,7 +249,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "SECS")]
     pub lock_timeout: Option<u64>,
 
-    /// Fail fast if another `crab run` already holds the
+    /// Fail fast if another `crab data run` already holds the
     /// scheduler lock. Equivalent to `--lock-timeout 0`; wins when
     /// both are set.
     #[arg(long, default_value_t = false)]
@@ -570,7 +570,7 @@ async fn run_inline_single_stage(
         .name
         .as_deref()
         .ok_or_else(|| CrabError::Configuration {
-            key: "--name is required for single-stage `crab run`".into(),
+            key: "--name is required for single-stage `crab data run`".into(),
             origin: "cli".into(),
         })?;
     let stage_name = StageName::parse(stage_name_str)?;
@@ -705,7 +705,7 @@ async fn run_inline_single_stage(
     sweep_orphans(&scheduler_lock, &workflow_root, repo_root, &outs)?;
 
     // Process-local metrics Arc. The counters bumped here are
-    // observability-only; they're not persisted across `crab run`
+    // observability-only; they're not persisted across `crab data run`
     // invocations (see R21 — counters live on the in-process
     // `Metrics` struct). Handing the executor a clone means miss
     // path / hit path / failure / retry attempts all land on the
@@ -917,7 +917,7 @@ async fn run_inline_single_stage(
             emit_jsonl_committed(jsonl.as_mut(), &stage_result);
 
             // Persist the lockfile entry for this inline stage so
-            // `crab status --workflow` reports it as up-to-date.
+            // `crab data workflow status` reports it as up-to-date.
             // The lockfile may already contain entries from prior
             // runs of other stages; we upsert this one and save.
             let lockfile_path = repo_root.join("crab.lock");
@@ -1122,7 +1122,7 @@ async fn replay_yaml_cache(
     )
 }
 
-/// `crab run --validate` path. Parses `crab.yaml`, runs all
+/// `crab data run --validate` path. Parses `crab.yaml`, runs all
 /// semantic checks, and reports all errors as a structured JSON
 /// array. Exits 0 on valid, 2 on any error.
 fn run_validate(repo_root: &Path, yaml_paths: &[PathBuf]) -> Result<()> {
@@ -1338,7 +1338,7 @@ fn yaml_error_to_json(err: &CrabError) -> serde_json::Value {
     }
 }
 
-/// Single-stage from yaml: `crab run <stage>`. Runs just the
+/// Single-stage from yaml: `crab data run <stage>`. Runs just the
 /// named stage, consulting the lockfile for producer outs rather
 /// than re-running the whole upstream chain. This is the
 /// "re-run this one thing with what I've got" path; phase 3's
@@ -1504,7 +1504,7 @@ async fn run_dag(
     let mut lockfile = lock_ctx.load(repo_root)?;
 
     // Acquire scheduler lock once for the whole DAG — design's
-    // concurrency model is "one `crab run` per repo".
+    // concurrency model is "one `crab data run` per repo".
     let lock_timeout = compute_lock_timeout(args, config);
     let scheduler_lock = SchedulerLock::acquire(&workflow_root, lock_timeout).await?;
 
@@ -2574,7 +2574,7 @@ async fn emit_not_started_shared(
 /// DAG mode stay in sync without a shared hand-built literal.
 ///
 /// `working_dir` anchors child processes to a specific directory.
-/// `crab run` always passes `None` (the child inherits the CLI's
+/// `crab data run` always passes `None` (the child inherits the CLI's
 /// cwd, which is the repo root). `crab exp run` passes the
 /// experiment tmpdir so stage commands resolve relative paths
 /// against the throwaway worktree (R23).
@@ -3718,7 +3718,8 @@ fn watch_target(args: &RunArgs) -> Result<Option<&str>> {
         || args.stages.is_some()
     {
         return Err(CrabError::Configuration {
-            key: "`crab run --watch` accepts at most one exact positional stage target".to_owned(),
+            key: "`crab data run --watch` accepts at most one exact positional stage target"
+                .to_owned(),
             origin: "cli".into(),
         });
     }
@@ -3727,7 +3728,7 @@ fn watch_target(args: &RunArgs) -> Result<Option<&str>> {
         1 => Ok(Some(args.cmd[0].as_str())),
         _ => Err(CrabError::Configuration {
             key: format!(
-                "`crab run --watch` accepts at most one positional stage target, got {}",
+                "`crab data run --watch` accepts at most one positional stage target, got {}",
                 args.cmd.len()
             ),
             origin: "cli".into(),

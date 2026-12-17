@@ -1,4 +1,4 @@
-//! Integration tests for `crab run` against a read-only output
+//! Integration tests for `crab data run` against a read-only output
 //! filesystem.
 //!
 //! Simulates a read-only mount via `chmod 0o555` on a parent
@@ -58,7 +58,7 @@ fn bin() -> &'static str {
 
 /// Read back every `stage_runs` row from the single run journal
 /// under `repo`. Assumes exactly one journal, which is the case for
-/// the one-shot `crab run` invocations these tests drive.
+/// the one-shot `crab data run` invocations these tests drive.
 fn single_journal_rows(repo: &Path) -> Vec<(String, i64, String)> {
     let runs_dir = repo.join(".crab/workflow/runs");
     let mut dirs: Vec<_> = fs::read_dir(&runs_dir)
@@ -152,6 +152,7 @@ fn readonly_output_dir_surfaces_clean_failure() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
+            "data",
             "run",
             "--name",
             "ro",
@@ -165,7 +166,7 @@ fn readonly_output_dir_surfaces_clean_failure() {
             "ro/out.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),
@@ -225,6 +226,7 @@ fn readonly_output_dir_blocks_persist_false_cleanup() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
+            "data",
             "run",
             "--name",
             "ro-cleanup",
@@ -243,7 +245,7 @@ fn readonly_output_dir_blocks_persist_false_cleanup() {
             "/bin/true",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),

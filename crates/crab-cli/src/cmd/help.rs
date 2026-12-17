@@ -7,6 +7,7 @@ use crate::core::style::CliStyle;
 
 /// User-facing top-level commands grouped by common task.
 pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
+    ("Crab Server", &["auth", "repo", "api"]),
     (
         "Get started",
         &["configure", "init", "setup", "clone", "mirror", "doctor"],
@@ -14,8 +15,7 @@ pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
     (
         "Repositories and everyday Git",
         &[
-            "add", "reset", "status", "push", "pull", "ship", "download", "worktree", "import",
-            "export",
+            "add", "reset", "push", "pull", "ship", "download", "worktree", "import", "export",
         ],
     ),
     (
@@ -44,7 +44,6 @@ pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
         &[
             "data",
             "artifacts",
-            "run",
             "repro",
             "stage",
             "freeze",
@@ -52,38 +51,23 @@ pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
             "exp",
             "results",
             "queue",
-            "workflow",
             "params",
             "metrics",
             "plots",
-            "release",
         ],
     ),
     (
         "Storage and performance",
         &[
-            "du", "stat", "gc", "fsck", "compact", "repack", "optimize", "tier", "metadb", "cache",
-            "staging", "replica",
+            "du", "stat", "gc", "fsck", "compact", "repack", "optimize", "tier", "metadb",
+            "storage", "staging", "replica",
         ],
     ),
     (
         "Mounts and compatibility",
         &["mount", "unmount", "daemon", "lfs"],
     ),
-    (
-        "Cloud access and teams",
-        &[
-            "login",
-            "logout",
-            "auth",
-            "organization",
-            "repo",
-            "member",
-            "service-account",
-            "audit",
-            "recover",
-        ],
-    ),
+    ("Audit and recovery", &["audit", "recover"]),
     (
         "Configuration and tools",
         &[
@@ -118,7 +102,7 @@ pub fn render_root_help(command: &Command) -> String {
         .unwrap_or(0);
     let mut output = format!(
         "{}\n\nUsage: crab [OPTIONS] [COMMAND]\n",
-        style.bold("Crab — serverless Git for large files and reproducible workflows")
+        style.bold("Crab — hosted repositories and serverless Git for large files and workflows")
     );
 
     for (heading, names) in COMMAND_SECTIONS {

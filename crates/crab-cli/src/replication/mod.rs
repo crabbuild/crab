@@ -8426,15 +8426,14 @@ impl<'a> StoreResolver<'a> {
                 None,
             ));
         }
-        let cache_dir =
-            crab_auth::token_cache::expand_token_cache_path(&self.config.auth.token_cache_path);
-        let resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir);
-        let locator = resolver.classify(&format!(
-            "crab://{}/{}",
-            self.primary_url.bucket, self.primary_url.repo_path
-        ))?;
-        let direct = matches!(&locator, crab_git::RepositoryLocator::Direct(_));
-        let transfer_operation = managed_read_operation(operation);
+        let locator = crate::auth::direct_repository(
+            self.config,
+            &format!(
+                "crab://{}/{}",
+                self.primary_url.bucket, self.primary_url.repo_path
+            ),
+        )?;
+        let transfer_operation = read_operation(operation);
         let cdn_consumer = crate::auth::cdn_consumer(operation);
         let resolved = crate::auth::build_repository_store(
             self.config,
@@ -8487,16 +8486,15 @@ impl<'a> StoreResolver<'a> {
                 None,
             ),
             ReadSource::Replica { name } => {
-                if direct
-                    && let Some(authorized) = crate::auth::authorize_replica_cdn(
-                        self.config,
-                        &selection.store,
-                        &repo_prefix,
-                        transfer_operation,
-                        cdn_consumer,
-                        self.cancel,
-                    )
-                    .await?
+                if let Some(authorized) = crate::auth::authorize_replica_cdn(
+                    self.config,
+                    &selection.store,
+                    &repo_prefix,
+                    transfer_operation,
+                    cdn_consumer,
+                    self.cancel,
+                )
+                .await?
                 {
                     // A private binding authorizes this replica only. Failure
                     // under that authority cannot select the bootstrap principal.
@@ -8534,17 +8532,14 @@ impl<'a> StoreResolver<'a> {
                             return Ok((primary, None));
                         }
                     };
-                    let mut store = selection.store.into_storage();
-                    if direct {
-                        store = crate::core::cdn::CdnBinding::attach_direct(
-                            &self.config.cdn,
-                            store,
-                            &repo_prefix,
-                            self.config.operation_timeout,
-                            cdn_consumer,
-                        )
-                        .await?;
-                    }
+                    let store = crate::core::cdn::CdnBinding::attach_direct(
+                        &self.config.cdn,
+                        selection.store.into_storage(),
+                        &repo_prefix,
+                        self.config.operation_timeout,
+                        cdn_consumer,
+                    )
+                    .await?;
                     (store, root, Some(primary))
                 }
             }
@@ -8581,7 +8576,7 @@ impl<'a> StoreResolver<'a> {
     }
 }
 
-fn managed_read_operation(operation: &str) -> crab_auth::TransferOperation {
+fn read_operation(operation: &str) -> crab_auth::TransferOperation {
     if operation.contains("hydrate") || operation.contains("smudge") {
         crab_auth::TransferOperation::Hydrate
     } else if operation.starts_with("clone") {

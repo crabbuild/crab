@@ -580,7 +580,7 @@ reachability; aborted transactions are left to the normal grace-period path.
 When replication is configured, replica-aware read paths choose the first
 read-enabled replica that is ready. Today that covers remote-helper fetch/list,
 direct `crab fetch`, clone shard sync, the hydrate shard path, FUSE mount
-hydration, chunk-level `crab diff` metadata reads, `crab run` workflow cache
+hydration, chunk-level `crab diff` metadata reads, `crab data run` workflow cache
 pulls, `crab exp pull` experiment metadata/snapshot downloads, LFS
 fetch/pull/smudge/checkout and migrate-export downloads, and SDK lazy reads.
 URL-opened SDK `refs()` and `resolve_rev()` now read the readiness-gated remote

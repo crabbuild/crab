@@ -45,7 +45,7 @@ Before you start, confirm you have:
 ```
 
 **Data flow**:
-1. Developer runs `crab login` → browser opens → authenticates at your IdP
+1. Developer runs `crab storage auth login` → browser opens → authenticates at your IdP
 2. IdP returns a signed JWT (ID token) → stored encrypted on developer's machine
 3. Developer runs `crab push` or `git push` → the client calls
    `/v1/push/prepare` with repo and refs
@@ -449,7 +449,7 @@ auth_endpoint = "$AUTH_URL/v1/credentials"
 EOF
 
 # Login — this opens your browser
-crab login
+crab storage auth login
 ```
 
 You should see:
@@ -461,7 +461,7 @@ Authenticated as alice@yourcompany.com (crab-auth)
 ### 5c. Test Crab Auth
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 Expected output:
@@ -533,7 +533,7 @@ Send this to your team:
    cd crab && make install
 
 2. Log in (one-time, opens browser):
-   crab login
+   crab storage auth login
 
 3. Clone a repository:
    crab clone crab://our-bucket/team/repo-name
@@ -548,7 +548,7 @@ For crab-auth repositories, `crab push` and `git push` always use
 with `operation=push` are rejected.
 
 Your credentials refresh automatically. If you see an auth error, run:
-   crab login
+   crab storage auth login
 ```
 
 ### 6c. CI/CD setup
@@ -557,7 +557,7 @@ For headless environments (CI runners, SSH sessions):
 
 ```bash
 # Option 1: Device code flow (interactive, for SSH sessions)
-crab login --headless
+crab storage auth login --headless
 
 # Option 2: Pre-authenticated token (for CI)
 # Store the refresh token as a CI secret, then:
@@ -622,14 +622,14 @@ tokens). No developer action needed.
 
 ## Troubleshooting
 
-### "crab login" opens browser but fails
+### "crab storage auth login" opens browser but fails
 
 **Cause**: The redirect URI doesn't match what's registered at your IdP.
 
 **Fix**: Ensure your IdP app registration has `http://127.0.0.1:*/callback`
 (with wildcard port) as an allowed redirect URI. Some IdPs require exact port
 matching — in that case, you may need to add several ports or use the device
-code flow (`crab login --headless`).
+code flow (`crab storage auth login --headless`).
 
 ### "Crab Auth endpoint returned 401"
 
@@ -639,16 +639,16 @@ code flow (`crab login --headless`).
 1. Is `CRAB_AUTH_JWKS_URL` correct? `curl` it and verify you get a JSON response with `keys`.
 2. Is `CRAB_AUTH_ISSUER` exactly matching the `iss` claim in your tokens? (No trailing slash difference)
 3. Is `CRAB_AUTH_AUDIENCE` matching the `aud` claim? (Must be your client_id)
-4. Has the token expired? Run `crab auth status` to check expiry.
+4. Has the token expired? Run `crab storage auth status` to check expiry.
 
-**Fix**: Run `crab logout && crab login` to get a fresh token.
+**Fix**: Run `crab storage auth logout && crab storage auth login` to get a fresh token.
 
 ### "Crab Auth endpoint returned 403"
 
 **Cause**: Your RBAC policy denied the request.
 
 **Check**:
-1. What identity is the token using? `crab auth status` shows the email.
+1. What identity is the token using? `crab storage auth status` shows the email.
 2. What groups does the token contain? Check your IdP's token preview/debugger.
 3. Does your `policy.yaml` have a rule matching that identity/group + repo + operation?
 
@@ -677,7 +677,7 @@ code flow (`crab login --headless`).
 
 **Cause**: No cached tokens found. The developer hasn't logged in.
 
-**Fix**: Run `crab login`.
+**Fix**: Run `crab storage auth login`.
 
 ### Tokens expire too quickly
 
@@ -685,7 +685,7 @@ code flow (`crab login --headless`).
 Refresh tokens last longer (days/weeks, set by your IdP).
 
 The crab CLI automatically refreshes tokens using the refresh token. If
-refresh tokens are disabled at your IdP, developers will need to `crab login`
+refresh tokens are disabled at your IdP, developers will need to `crab storage auth login`
 more frequently.
 
 **Recommendation**: Enable refresh tokens at your IdP with a 7-day lifetime.

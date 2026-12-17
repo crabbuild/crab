@@ -1,7 +1,7 @@
-//! Integration tests for `crab workflow dag`.
+//! Integration tests for `crab data workflow dag`.
 //!
 //! Exercises the CLI end-to-end: scaffold a repo with a multi-stage
-//! `crab.yaml`, run `crab workflow dag` in each format, and
+//! `crab.yaml`, run `crab data workflow dag` in each format, and
 //! assert the output shape. The JSON envelope is the strongest
 //! contract — it pins down stage order and edge list — so we drive
 //! most assertions off of it.
@@ -49,11 +49,11 @@ fn scaffold_linear_repo(root: &Path) {
 
 fn run_dag(repo: &Path, extra: &[&str]) -> (std::process::Output, String) {
     let mut cmd = Command::new(bin());
-    cmd.current_dir(repo).args(["workflow", "dag"]);
+    cmd.current_dir(repo).args(["data", "workflow", "dag"]);
     for a in extra {
         cmd.arg(a);
     }
-    let output = cmd.output().expect("crab workflow dag should spawn");
+    let output = cmd.output().expect("crab data workflow dag should spawn");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     (output, stderr)
 }

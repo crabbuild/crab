@@ -156,7 +156,7 @@ During checkout, Git sends the stored blob to `smudge`. Ordinary blobs pass thro
 
 ```bash
 git checkout FETCH_HEAD -- models/encoder.safetensors
-crab status
+crab storage status
 crab hydrate models/encoder.safetensors
 ```
 
@@ -207,7 +207,7 @@ git check-attr filter -- models/encoder.safetensors
 git show :models/encoder.safetensors
 git remote -v
 git ls-remote origin
-crab status
+crab storage status
 crab doctor
 crab fsck
 ```

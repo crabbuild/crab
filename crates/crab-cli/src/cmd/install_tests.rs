@@ -161,7 +161,7 @@ fn mirror_hook_install_preserves_custom_input_consumers_for_manual_merge() {
     std::fs::write(
         &hook,
         format!(
-            "#!/bin/sh\necho before\n{}crab status\necho after\n",
+            "#!/bin/sh\necho before\n{}crab storage status\necho after\n",
             OBSOLETE_MIRROR_PRE_PUSH_BODY
         ),
     )

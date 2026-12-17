@@ -9,6 +9,8 @@ use crate::tests::{git, http::Harness};
 
 #[cfg(unix)]
 mod gh;
+mod https;
+mod server_auth;
 
 async fn token(h: &Harness, cookie: &str, scopes: &[&str]) -> String {
     let session = h.json("/api/session", cookie).await;

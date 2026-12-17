@@ -2,9 +2,9 @@
 //!
 //! Scenario:
 //! 1. Scaffold a repo with a two-stage `crab.yaml` (`stage_a`,
-//!    `stage_b`) and run `crab run` — the lockfile records both
+//!    `stage_b`) and run `crab data run` — the lockfile records both
 //!    stages.
-//! 2. Remove `stage_b` from `crab.yaml` and run `crab run` again.
+//! 2. Remove `stage_b` from `crab.yaml` and run `crab data run` again.
 //! 3. The second run succeeds (orphan pruning is a `warn!`, never an
 //!    error) and `crab.lock` now contains `stage_a` only.
 //!
@@ -50,22 +50,22 @@ fn scaffold_two_stage_repo(root: &Path) {
 }
 
 /// Overwrite `crab.yaml` with a single-stage workflow, dropping
-/// `stage_b` so the next `crab run` prunes its lockfile entry.
+/// `stage_b` so the next `crab data run` prunes its lockfile entry.
 fn drop_stage_b(root: &Path) {
     let yaml = "stages:\n  \
             stage_a:\n    cmd: \"/bin/cp a.txt b.txt\"\n    deps:\n      - a.txt\n    outs:\n      - b.txt\n";
     fs::write(root.join("crab.yaml"), yaml).unwrap();
 }
 
-/// Run `crab run` in DAG mode and return the full `Output`. The
+/// Run `crab data run` in DAG mode and return the full `Output`. The
 /// caller decides whether to assert on stdout, stderr, or status.
 fn run_dag(repo: &Path) -> std::process::Output {
     Command::new(bin())
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run"])
+        .args(["data", "run"])
         .output()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 /// Read `crab.lock` as a UTF-8 string. The file is written

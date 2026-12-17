@@ -79,9 +79,7 @@ pub async fn build_restore_backend(
 
 /// Build the restore backend for the store that actually owns a read view.
 ///
-/// Managed repositories do not expose their physical bucket in the logical
-/// `crab://` URL.  Using the resolved store identity keeps restore requests on
-/// the same provider and bucket as the authenticated v2 read path.
+/// Use the authenticated read view so restores target the same provider and bucket.
 pub async fn build_restore_backend_for_store(
     config: &Config,
     store: &crate::storage::Store,

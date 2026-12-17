@@ -68,12 +68,12 @@ Check the selected path instead of assuming a zero exit status hydrated every
 file in a broad pattern:
 
 ```bash
-crab status
+crab storage status
 crab why models/v2.bin
 test -s models/v2.bin
 ```
 
-`crab status` gives the repository summary, while `crab why` explains the
+`crab storage status` gives the repository summary, while `crab why` explains the
 tracking rule and current representation for one path. The final shell check
 only proves that the file is nonempty; Crab's hydration path separately checks
 the reconstructed content hash before replacing the pointer atomically.

@@ -13,13 +13,13 @@ stable machine output, and evidence for every externally visible claim.
 - Repository setup: `configure`, `init`, `setup`, `clone`, `mirror`,
   `worktree`, `config`, `track`, `untrack`, `install`, `uninstall`, and
   `completions`.
-- Native large files: `add`, `reset`, `status`, `why`, `hydrate`, `dehydrate`,
-  `diff`, `ls-files`, `fetch`, `prune`, `du`, `stat`, `cache`, `staging`,
+- Native large files: `add`, `reset`, `storage status`, `why`, `hydrate`, `dehydrate`,
+  `diff`, `ls-files`, `fetch`, `prune`, `du`, `stat`, `storage cache`, `staging`,
   `adopt`, `unadopt`, `undo`, `migrate`, and selective `download`.
 - Git synchronization: `push`, `pull`, `ship`, `import`, `export`, locks, and
   the `crab://` remote helper.
-- Workflows: `run`, `repro`, `stage`, `freeze`, `unfreeze`, `exp`, `queue`,
-  `workflow`, `data`, `artifacts`, `params`, `metrics`, `plots`, and workflow
+- Workflows: `data run`, `repro`, `stage`, `freeze`, `unfreeze`, `exp`, `queue`,
+  `data workflow`, `data`, `artifacts`, `params`, `metrics`, `plots`, and workflow
   cache operations.
 - LFS compatibility: `lfs`, the transfer agent, and `optimize lfs`.
 - Storage operations: `gc`, `fsck`, `compact`, `repack`, `optimize`, `metadb`,
@@ -27,8 +27,7 @@ stable machine output, and evidence for every externally visible claim.
 - Tiers and replication: `tier`, `replica`, replica optimization, and
   coordinator lifecycle.
 - Mounts: `mount`, `unmount`, `daemon`, and virtual filesystem coordination.
-- Managed operations: authentication, organizations, repositories, members,
-  service accounts, audit, and release manifests.
+- Credentials and provenance: `storage auth`, `audit` and `data release`.
 - Recovery: `doctor`, `env`, `errors`, `logs`, `version`, `upgrade`, and
   `recover`.
 - Skill management: `skills list` and `skills install`.

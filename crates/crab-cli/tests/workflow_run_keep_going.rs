@@ -100,15 +100,15 @@ fn scaffold_diamond_repo(root: &Path) {
     .unwrap();
 }
 
-/// Run `crab run` in DAG mode with optional extra args.
+/// Run `crab data run` in DAG mode with optional extra args.
 fn run_dag(repo: &Path, extra: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(bin());
     cmd.current_dir(repo).env("CRAB_WORKFLOW_ENABLED", "1");
-    cmd.arg("run");
+    cmd.args(["data", "run"]);
     for a in extra {
         cmd.arg(a);
     }
-    cmd.output().expect("crab run should spawn")
+    cmd.output().expect("crab data run should spawn")
 }
 
 /// Check whether `crab.lock` contains a given stage name as a

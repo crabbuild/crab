@@ -36,7 +36,7 @@ differences in CI are:
 - You install Crab as a build step rather than from a package manager
 - Credentials come from environment variables or OIDC federation
 - You typically hydrate only the files needed for the current job
-- Workflow caching (`crab run --cache-only`) can skip expensive stages
+- Workflow caching (`crab data run --cache-only`) can skip expensive stages
 
 ## Prerequisites
 
@@ -147,13 +147,13 @@ stages instead of re-running expensive computations:
 
 ```bash
 # Fail if any stage is not cached (reproducibility check)
-crab run --cache-only
+crab data run --cache-only
 
 # Or run normally and push new cache entries for teammates
-crab run --cache-push
+crab data run --cache-push
 ```
 
-See [`crab run`](/docs/cli/automation/running-commands) for the full
+See [`crab data run`](/docs/cli/automation/running-commands) for the full
 option reference.
 
 ## Example: GitHub Actions
@@ -194,7 +194,7 @@ jobs:
         run: crab hydrate 'data/**' 'models/base.pkl'
 
       - name: Run training pipeline
-        run: crab run --cache-push
+        run: crab data run --cache-push
 
       - name: Push results
         run: |
@@ -234,7 +234,7 @@ train:
     - crab hydrate 'data/**'
 
     # Run pipeline with cache
-    - crab run --cache-push
+    - crab data run --cache-push
 
     # Push results
     - crab add models/ metrics/
@@ -254,7 +254,7 @@ train:
 needs. This reduces download time and egress costs.
 
 **Use `--cache-only` for reproducibility checks.** In PR pipelines, run
-`crab run --cache-only` to verify that all stages have cached results
+`crab data run --cache-only` to verify that all stages have cached results
 without re-executing anything. This catches cases where someone forgot
 to push their cache.
 
@@ -296,5 +296,5 @@ to avoid re-downloading on every run:
 - [`crab dehydrate`](/docs/cli/daily-workflow/dehydrating-files) — replace files with pointer blobs
 - [`crab add`](/docs/cli/daily-workflow/adding-files) — stage files for Crab tracking
 - [`crab push`](/docs/cli/daily-workflow/pushing-changes) — push objects to the remote
-- [`crab run`](/docs/cli/automation/running-commands) — execute workflow stages with caching
-- [`crab auth status`](/docs/cli/authentication/auth-status) — verify credential configuration
+- [`crab data run`](/docs/cli/automation/running-commands) — execute workflow stages with caching
+- [`crab storage auth status`](/docs/cli/authentication/auth-status) — verify credential configuration

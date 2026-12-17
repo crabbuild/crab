@@ -48,14 +48,6 @@ async fn publish_v2_ref(
 }
 
 #[test]
-fn admission_plan_conservatively_accounts_for_payload_and_object_overhead() {
-    let plan = build_admission_plan(2_000_000, 32, 2, 4_000, 6, 1);
-
-    assert_eq!(plan.estimated_objects, 58);
-    assert_eq!(plan.estimated_bytes, 2_128_928);
-}
-
-#[test]
 fn protected_capsule_commit_metadata_preserves_coordinator_metadata() {
     let response = crab_auth::PushFinalizeResponse {
         status: "updated".to_owned(),
@@ -193,74 +185,4 @@ async fn protected_remote_refs_does_not_fall_back_from_corrupt_v2() {
         .await,
         Err(CrabError::CorruptObject { .. })
     ));
-}
-
-#[test]
-fn git_object_delta_excludes_the_old_reachable_history() {
-    let _guard = crate::test::git_repo::CleanGitEnvGuard::new();
-    let repository = tempfile::tempdir().unwrap();
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Crab test"],
-        &["config", "user.email", "crab@example.invalid"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(repository.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    std::fs::write(repository.path().join("model.txt"), "first").unwrap();
-    assert!(
-        Command::new("git")
-            .current_dir(repository.path())
-            .args(["add", "model.txt"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .current_dir(repository.path())
-            .args(["commit", "-m", "first"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let old_oid = resolve_in(repository.path(), "HEAD");
-    std::fs::write(repository.path().join("model.txt"), "second version").unwrap();
-    assert!(
-        Command::new("git")
-            .current_dir(repository.path())
-            .args(["commit", "-am", "second"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let new_oid = resolve_in(repository.path(), "HEAD");
-    let (bytes, objects) = estimate_git_object_delta(
-        repository.path(),
-        &[PushRefUpdate {
-            ref_name: "refs/heads/main".to_owned(),
-            old_oid: Some(old_oid),
-            new_oid,
-        }],
-    )
-    .unwrap();
-
-    assert!(bytes > 0);
-    assert_eq!(objects, 3);
-}
-
-fn resolve_in(repository: &Path, revision: &str) -> String {
-    let output = Command::new("git")
-        .current_dir(repository)
-        .args(["rev-parse", revision])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }

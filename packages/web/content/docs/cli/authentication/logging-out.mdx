@@ -1,100 +1,24 @@
 ---
 title: "Logging Out"
-description: "Revoke when possible and remove managed-service or direct-provider tokens without deleting unrelated profiles."
+description: "Remove cached storage provider credentials."
 meta:
   contentType: How-to
-  goal: "Use Logging Out in an existing Crab repository and verify the result."
+  goal: "Remove cached storage provider credentials."
   audience: "Crab users completing this task in an existing repository."
 ---
 
 # Logging Out
 
-`crab logout` removes credentials from the local encrypted token cache. For a
-managed profile it also attempts best-effort revocation at the profile's OIDC
-provider.
+Remove cached storage provider credentials.
 
-```mermaid
-flowchart LR
-    Select[Select exact managed profile] --> Revoke[Attempt OIDC revocation]
-    Revoke --> Delete[Delete local token entry]
-    Revoke -.->|Unavailable or unsupported| Delete
-    Delete --> Keep[Keep non-secret profile and repository remotes]
-```
-
-## Active managed profile
+Run these commands in the repository whose storage credentials you want to clear.
 
 ```bash
-crab logout
+crab storage auth status
+crab storage auth logout
+crab storage auth status
 ```
 
-When a managed profile is active, this removes only its token entry. Other
-managed authorities and direct providers remain authenticated.
+On a shared machine use `crab storage auth logout --all` to clear all local provider tokens. To invalidate sessions on other devices, revoke them with your identity provider.
 
-## Specific managed authority
-
-```bash
-crab logout crab.build
-crab logout https://code.corp.example
-```
-
-The selector must resolve to an installed exact-authority profile. Crab does
-not probe arbitrary authorities during logout.
-
-## Every cached identity
-
-```bash
-crab logout --all
-```
-
-This removes every managed and direct-provider token entry. It is useful for
-machine decommissioning, but it is broader than switching accounts for one
-service.
-
-## Failure behavior
-
-Revocation is best-effort because local cleanup must still succeed when the IdP
-is unavailable or omits a revocation endpoint. Crab prefers the refresh token
-for revocation and falls back to the ID token. It deletes the local token entry
-after the attempt and never logs the token value.
-
-Logout does not delete:
-
-- installed non-secret service profiles;
-- `.git/config` or `crab.toml`;
-- managed repositories or memberships;
-- object-store data;
-- unrelated provider tokens unless `--all` is used.
-
-## Verify local removal
-
-Inspect authentication state after logging out:
-
-```bash
-crab logout crab.build
-crab auth status --json
-```
-
-The status output should no longer report a usable cached token for the
-selected identity. A non-secret service profile can still remain installed,
-and repository remotes can still point at that authority. The next operation
-that needs authentication should therefore return a login-required error
-rather than silently using a different credential.
-
-For machine decommissioning, run `crab logout --all`, verify local token state,
-and follow the identity provider's administrative revocation procedure if the
-device may have been compromised. Best-effort CLI revocation cannot replace an
-administrator disabling a stolen account or workload credential.
-
-## Choose the logout scope
-
-| Intent | Command | Preserved state |
-| --- | --- | --- |
-| Remove the active managed login | `crab logout` | Other authorities and direct providers |
-| Remove one installed authority | `crab logout <SERVICE>` | Every unrelated token entry |
-| Decommission the machine | `crab logout --all` | Non-secret profiles and repository remotes |
-
-## Related
-
-- [`crab logout` reference](/docs/cli/reference/crab-logout)
-- [Logging In](/docs/cli/authentication/logging-in)
-- [Managed Service Diagnostics](/docs/cli/managed-service/diagnostics)
+See the [`crab storage auth logout` reference](/docs/cli/reference/crab-logout).

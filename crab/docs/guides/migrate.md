@@ -168,7 +168,7 @@ crab migrate export --include '*.bin' --dry-run
 
 4. Verify the result:
    ```bash
-   crab status
+   crab storage status
    crab fsck
    ```
 

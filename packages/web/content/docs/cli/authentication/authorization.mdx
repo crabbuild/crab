@@ -17,7 +17,7 @@ specific repository and operation.
 
 For most enterprises, the recommended authorization model is:
 
-1. Developers run `crab login` against your IdP.
+1. Developers run `crab storage auth login` against your IdP.
 2. Read and maintenance operations call `/v1/credentials` with
    `{ id_token, repo_url, operation, client_version }`.
 3. Push calls `/v1/push/prepare`, uploads staged immutable data, then calls
@@ -207,8 +207,8 @@ scopes = "openid email profile offline_access"
 Developers then run:
 
 ```bash
-crab login
-crab auth status
+crab storage auth login
+crab storage auth status
 ```
 
 ### 7. Validate with real operations
@@ -219,7 +219,7 @@ Test both allowed and denied actions:
 crab clone crab://ml-bucket/datasets/public
 crab push
 crab fsck
-crab auth status --json
+crab storage auth status --json
 ```
 
 The auth service should log identity, repo URL, operation, decision, provider,

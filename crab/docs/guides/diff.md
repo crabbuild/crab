@@ -141,7 +141,7 @@ crab diff HEAD~1 -- models/
 ## Related Commands
 
 - [`crab diff-driver`](diff-driver.md) — git external diff driver for chunk-level diffs.
-- [`crab status`](status.md) — see current hydration state.
+- [`crab storage status`](status.md) — see current hydration state.
 - [`crab ls-files`](ls-files.md) — list tracked files.
 
 ## JSON Output

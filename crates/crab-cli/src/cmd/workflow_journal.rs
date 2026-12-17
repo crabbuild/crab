@@ -1,6 +1,6 @@
-//! `crab workflow journal` — inspect and prune workflow run journals.
+//! `crab data workflow journal` — inspect and prune workflow run journals.
 //!
-//! Runs under `crab run` leave a SQLite journal at
+//! Runs under `crab data run` leave a SQLite journal at
 //! `.crab/workflow/runs/<run_id>/journal.db`. This command group
 //! exposes three operator-facing views of those journals:
 //!
@@ -51,7 +51,7 @@ const MAX_WORKFLOW_GC_FAILURES: usize = 1_024;
 
 // ─── Clap surface ─────────────────────────────────────────────────────
 
-/// `crab workflow journal <sub>` dispatch.
+/// `crab data workflow journal <sub>` dispatch.
 #[derive(Debug, Clone, Subcommand)]
 pub enum JournalCmd {
     /// Print one journal's full stage trajectory.
@@ -62,7 +62,7 @@ pub enum JournalCmd {
     Gc(GcArgs),
 }
 
-/// Args for `crab workflow journal show <run_id>`.
+/// Args for `crab data workflow journal show <run_id>`.
 #[derive(Debug, Clone, Parser)]
 pub struct ShowArgs {
     /// UUID of the run to inspect.
@@ -80,7 +80,7 @@ impl ShowArgs {
     }
 }
 
-/// Args for `crab workflow journal ls`.
+/// Args for `crab data workflow journal ls`.
 #[derive(Debug, Clone, Parser, Default)]
 pub struct LsArgs {
     /// Structured JSON output.
@@ -94,7 +94,7 @@ impl LsArgs {
     }
 }
 
-/// Args for `crab workflow journal gc`.
+/// Args for `crab data workflow journal gc`.
 #[derive(Debug, Clone, Parser)]
 pub struct GcArgs {
     /// Number of most-recent terminal journals to keep. Default 50.
@@ -202,19 +202,19 @@ pub struct GcPayload {
 
 // ─── Entry points ─────────────────────────────────────────────────────
 
-/// `crab workflow journal show`.
+/// `crab data workflow journal show`.
 pub fn exec_show(args: ShowArgs) -> Result<()> {
     let repo_root = resolve_repo_root()?;
     run_show(&args, &repo_root, args.output_mode())
 }
 
-/// `crab workflow journal ls`.
+/// `crab data workflow journal ls`.
 pub fn exec_ls(args: LsArgs) -> Result<()> {
     let repo_root = resolve_repo_root()?;
     run_ls(&args, &repo_root, args.output_mode())
 }
 
-/// `crab workflow journal gc`.
+/// `crab data workflow journal gc`.
 pub fn exec_gc(args: GcArgs) -> Result<()> {
     exec_gc_with_cancel(args, &CancellationToken::new())
 }

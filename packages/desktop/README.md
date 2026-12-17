@@ -314,7 +314,7 @@ to the reviewed digest pinned in the issuer. A sidecar built with
 Default builds use the authorized origin. An approved public export can use
 the selected connection's native credentials. Set the receipt's absolute
 `path` and publisher-reported `sha256` in the public binding's
-`publication` field. Managed repositories use their managed service grants.
+`publication` field.
 
 ## Checks
 

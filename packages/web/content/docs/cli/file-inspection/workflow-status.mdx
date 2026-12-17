@@ -1,25 +1,25 @@
 ---
 title: "Workflow Status"
-description: "Report per-stage state of your declared workflow pipeline with crab workflow status"
+description: "Report per-stage state of your declared workflow pipeline with crab data workflow status"
 meta:
   contentType: How-to
   goal: "Use Workflow Status in an existing Crab repository and verify the result."
   audience: "Crab users completing this task in an existing repository."
 ---
 
-# crab workflow status
+# crab data workflow status
 
 Report per-stage state of your declared workflow pipeline.
 
 ## Synopsis
 
 ```bash
-crab workflow status [OPTIONS] [TARGET]...
+crab data workflow status [OPTIONS] [TARGET]...
 ```
 
 ## Description
 
-`crab workflow status` reports the workflow-layer state for every stage
+`crab data workflow status` reports the workflow-layer state for every stage
 declared in `crab.yaml`:
 whether the stage is:
 
@@ -35,7 +35,7 @@ When a stage is stale, the command identifies the first differing input
 category so you can identify why a rerun is needed.
 
 Use `--why <stage>` to drill into a single stage and get a field-by-field
-input-hash breakdown — the same information `crab run --explain-miss`
+input-hash breakdown — the same information `crab data run --explain-miss`
 surfaces, produced here without executing anything.
 
 ## Prerequisites
@@ -61,7 +61,7 @@ surfaces, produced here without executing anything.
 ### Check status of all workflow stages
 
 ```bash
-crab workflow status
+crab data workflow status
 ```
 
 Prints a human-readable table showing each stage's state, with stale stages
@@ -70,7 +70,7 @@ annotated with the reason for invalidation.
 ### Investigate why a specific stage is stale
 
 ```bash
-crab workflow status --why train
+crab data workflow status --why train
 ```
 
 Emits a field-by-field breakdown comparing current inputs against the
@@ -80,7 +80,7 @@ parameter, environment variable, or command changed.
 ### Get machine-readable status for CI scripts
 
 ```bash
-crab workflow status --json
+crab data workflow status --json
 ```
 
 Returns a structured JSON envelope with the `workflow.status` schema,
@@ -89,7 +89,7 @@ suitable for parsing in automation pipelines.
 ### Check status across a monorepo with multiple workflow files
 
 ```bash
-crab workflow status --recursive
+crab data workflow status --recursive
 ```
 
 Discovers and merges all `crab.yaml` files under the repository root,
@@ -100,7 +100,7 @@ reporting status for every stage across the entire project.
 Supports `--json`. Emits a single envelope with schema `workflow.status`.
 
 ```bash
-crab workflow status --json
+crab data workflow status --json
 ```
 
 ```json
@@ -134,7 +134,7 @@ crab workflow status --json
 ### `--why` JSON output
 
 ```bash
-crab workflow status --why train --json
+crab data workflow status --why train --json
 ```
 
 ```json
@@ -173,8 +173,8 @@ See [Structured Output](/docs/cli/reference/structured-output) for envelope deta
 
 ## Related Commands
 
-- [`crab status`](/docs/cli/file-inspection/file-status) — report hydration state of the working tree.
-- [`crab workflow`](/docs/cli/automation/workflow-pipelines) — define and manage workflow pipelines.
-- [`crab workflow journal`](/docs/cli/automation/workflow-journal) — inspect workflow run journals.
-- [`crab workflow lockfile`](/docs/cli/automation/workflow-lockfile) — manage the workflow lockfile.
-- [`crab run`](/docs/cli/automation/running-commands) — execute workflow stages (use `--explain-miss` for the same detail as `--why`).
+- [`crab storage status`](/docs/cli/file-inspection/file-status) — report hydration state of the working tree.
+- [`crab data workflow`](/docs/cli/automation/workflow-pipelines) — define and manage workflow pipelines.
+- [`crab data workflow journal`](/docs/cli/automation/workflow-journal) — inspect workflow run journals.
+- [`crab data workflow lockfile`](/docs/cli/automation/workflow-lockfile) — manage the workflow lockfile.
+- [`crab data run`](/docs/cli/automation/running-commands) — execute workflow stages (use `--explain-miss` for the same detail as `--why`).

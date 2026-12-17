@@ -23,32 +23,32 @@ see zero change unless they opt in to a federated provider.
 ### Check current auth status
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ### Log in with your corporate IdP
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 On desktop, this opens your browser. Over SSH, use `--headless` for device code
 flow:
 
 ```bash
-crab login --headless
+crab storage auth login --headless
 ```
 
 ### Log out
 
 ```bash
-crab logout
+crab storage auth logout
 ```
 
 ### Force a token refresh
 
 ```bash
-crab auth refresh
+crab storage auth refresh
 ```
 
 ## Configuration
@@ -129,8 +129,8 @@ expired tokens.
 
 ### Concurrent access
 
-File-level locking (`flock` on Unix) prevents concurrent `crab login` /
-`crab logout` from corrupting the token cache.
+File-level locking (`flock` on Unix) prevents concurrent `crab storage auth login` /
+`crab storage auth logout` from corrupting the token cache.
 
 ## Diagnostics
 
@@ -151,12 +151,12 @@ crab doctor
   ✓ credentials              bucket 'ml-models' reachable
 ```
 
-### crab auth status
+### crab storage auth status
 
 Detailed auth state with `--json` for scripting:
 
 ```bash
-crab auth status --json
+crab storage auth status --json
 ```
 
 ```json
@@ -184,12 +184,12 @@ You're using the default static provider. If you want federated auth, set
 crab config set auth.provider aws-oidc
 ```
 
-### "no cached tokens — run `crab login`"
+### "no cached tokens — run `crab storage auth login`"
 
 Your tokens have been cleared or you haven't logged in yet:
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ### "token refresh returned HTTP 400"
@@ -197,7 +197,7 @@ crab login
 Your refresh token has expired. Re-authenticate:
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ### "STS AccessDenied: Not authorized to perform sts:AssumeRoleWithWebIdentity"
@@ -211,7 +211,7 @@ includes your IdP's issuer URL.
 When working over SSH, crab can't open a browser. Use `--headless`:
 
 ```bash
-crab login --headless
+crab storage auth login --headless
 ```
 
 This displays a URL and code. Open the URL on any device, enter the code, and

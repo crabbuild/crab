@@ -657,7 +657,9 @@ impl CrabAuthProvider {
             .ok_or(AuthError::NoCredentials)?;
 
         let refresh_token = cached_tokens.refresh_token.as_deref().ok_or_else(|| {
-            AuthError::CredentialsExpired("no refresh token available; run `crab login`".into())
+            AuthError::CredentialsExpired(
+                "no refresh token available; run `crab storage auth login`".into(),
+            )
         })?;
 
         let discovery = crate::oidc::discover(&self.issuer_url).await?;
@@ -700,7 +702,9 @@ impl CrabAuthProvider {
             return Ok(current.id_token);
         }
         let refresh_token = current.refresh_token.as_deref().ok_or_else(|| {
-            AuthError::CredentialsExpired("no refresh token available; run `crab login`".into())
+            AuthError::CredentialsExpired(
+                "no refresh token available; run `crab storage auth login`".into(),
+            )
         })?;
         let discovery = crate::oidc::discover_with_client(&self.issuer_url, &self.http)
             .await

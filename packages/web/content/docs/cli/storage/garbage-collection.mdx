@@ -156,7 +156,7 @@ GC is not something you need to run constantly. Cloud storage is cheap, and the 
 |---------|----------------|-------|
 | `crab gc` | Unreachable objects | Remote (cloud storage) |
 | `crab prune` | Oldest cached chunks, xorbs, and shards beyond budget | Local cache |
-| `crab cache clean` | All cached objects | Local cache |
+| `crab storage cache clean` | All cached objects | Local cache |
 
 These are complementary: `crab gc` cleans the remote, `crab prune` cleans the local cache.
 

@@ -1,20 +1,20 @@
 ---
-title: "crab workflow"
+title: "crab data workflow"
 description: "Inspect and manage Crab workflow lockfiles, DAGs, journals, and stage caches."
 meta:
   contentType: Reference
-  goal: "Find the supported syntax and behavior for crab workflow."
+  goal: "Find the supported syntax and behavior for crab data workflow."
   audience: "Crab users who need exact command or configuration behavior."
 ---
 
-# crab workflow
+# crab data workflow
 
 Manage workflow-layer state for pipelines defined in `crab.yaml`.
 
 ## Synopsis
 
 ```bash
-crab workflow [OPTIONS] <COMMAND>
+crab data workflow [OPTIONS] <COMMAND>
 ```
 
 ## Commands
@@ -32,21 +32,21 @@ crab workflow [OPTIONS] <COMMAND>
 ### Inspect stage state
 
 ```bash
-crab workflow status
+crab data workflow status
 ```
 
 ### Render a DAG
 
 ```bash
-crab workflow dag
-crab workflow dag --format mermaid
+crab data workflow dag
+crab data workflow dag --format mermaid
 ```
 
 ### Inspect journals and publish cache entries
 
 ```bash
-crab workflow journal ls
-crab workflow push-cache --all
+crab data workflow journal ls
+crab data workflow push-cache --all
 ```
 
 The administrative commands do not all share the same mutation boundary.
@@ -62,5 +62,5 @@ subcommand.
 
 ## Related commands
 
-- [`crab run`](/docs/cli/reference/crab-run): execute workflow stages with caching.
+- [`crab data run`](/docs/cli/reference/crab-run): execute workflow stages with caching.
 - [`crab exp`](/docs/cli/reference/crab-exp): manage experiment runs.

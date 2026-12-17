@@ -56,7 +56,7 @@ Native reads, checkout/smudge, selective hydration and ordinary Git publication
 resolve exact Git intent from the authenticated captured catalog. Advanced
 transformations have a narrower first-release boundary: `crab dehydrate`, `crab unadopt`, `crab
 reset` (including `--sync`), `crab lfs convert`, native-related `crab lfs migrate`
-import/export, `crab release create` and `crab release verify --deep` refuse
+import/export, `crab data release create` and `crab data release verify --deep` refuse
 literal-bearing repositories before reconstruction, history rewrite, staging
 retirement or publication. Repositories containing only native managed content
 remain supported by those commands. Manifest-only release inspection/export
@@ -286,7 +286,7 @@ crab hydrate --manifest ci.txt --jsonl
 - [`crab dehydrate`](dehydrate.md) — replace hydrated files with pointers.
 - [`crab clone`](clone.md) — clone with optional selective hydration.
 - [`crab fetch`](fetch.md) — pre-fetch objects into the local cache.
-- [`crab status`](status.md) — see which files are hydrated vs. pointers.
+- [`crab storage status`](status.md) — see which files are hydrated vs. pointers.
 
 ## JSON Output
 

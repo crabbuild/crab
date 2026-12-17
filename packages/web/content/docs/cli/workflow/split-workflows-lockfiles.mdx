@@ -17,7 +17,7 @@ need multiple workflow files so teams can own different pipeline surfaces.
 Root mode is the default:
 
 ```bash
-crab run
+crab data run
 ```
 
 It reads the repo-root `crab.yaml` and root-level named workflow files.
@@ -25,8 +25,8 @@ It reads the repo-root `crab.yaml` and root-level named workflow files.
 Recursive mode discovers workflow files under the repository:
 
 ```bash
-crab run --recursive
-crab workflow dag --recursive
+crab data run --recursive
+crab data workflow dag --recursive
 ```
 
 Set the default:
@@ -111,13 +111,13 @@ Each `<name>.workflow.yaml` gets a matching `<name>.workflow.lock`.
 Preview:
 
 ```bash
-crab workflow lockfile split --dry-run
+crab data workflow lockfile split --dry-run
 ```
 
 Apply:
 
 ```bash
-crab workflow lockfile split --update-config
+crab data workflow lockfile split --update-config
 ```
 
 Review the generated lockfiles, then commit the workflow files, lockfiles, and
@@ -128,7 +128,7 @@ config change together.
 When git merge leaves conflict markers in a workflow lockfile:
 
 ```bash
-crab workflow lockfile resolve --path crab.lock
+crab data workflow lockfile resolve --path crab.lock
 ```
 
 The resolver keeps identical resolved stages and drops divergent stale entries
@@ -139,8 +139,8 @@ so the next run can recompute them safely.
 - Keep shared params, defaults, and top-level orchestration in `crab.yaml`.
 - Give each team a named `*.workflow.yaml`.
 - Use split lockfiles to reduce merge conflicts.
-- Use `crab workflow dag --recursive` in CI to prove the merged graph is valid.
-- Use `crab run --workflow <name>` or `crab run --stages <glob>` for targeted
+- Use `crab data workflow dag --recursive` in CI to prove the merged graph is valid.
+- Use `crab data run --workflow <name>` or `crab data run --stages <glob>` for targeted
   jobs.
 
 ## When to Stay Single-File

@@ -20,7 +20,6 @@ crab-types = { workspace = true }
 crab-storage = { workspace = true }
 crab-cache = { workspace = true, features = ["local-cache"] }
 crab-auth = { workspace = true }
-crab-auth-store = { workspace = true, features = ["managed-service"] }
 crab-workflow = { workspace = true }
 crab-diff = { workspace = true }
 crab-xet = { workspace = true, features = ["chunker"] }

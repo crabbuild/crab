@@ -95,19 +95,6 @@ pub async fn run_clone_in(
 
     check_cancelled(cancel)?;
 
-    let resolved_args = CloneArgs {
-        url: resolve_clone_url(&args.url)?,
-        directory: args.directory.clone(),
-        branch: args.branch.clone(),
-        depth: args.depth,
-        lazy: args.lazy,
-        include: args.include.clone(),
-        exclude: args.exclude.clone(),
-        sync_chunk_index: args.sync_chunk_index,
-        mode: args.mode,
-    };
-    let args = &resolved_args;
-
     let crab_remote = is_crab_url(&args.url);
 
     // Resolve the target directory name.
@@ -394,45 +381,6 @@ pub async fn run_clone_in(
     auto_hydrate_always_profile(&target_dir, args.mode, cancel).await;
 
     Ok(clone_summary)
-}
-
-fn resolve_clone_url(input: &str) -> Result<String> {
-    let Some((organization, repository)) = managed_shorthand_parts(input) else {
-        return Ok(input.to_owned());
-    };
-    let config = crate::core::config::Config::resolve_local()?;
-    let token_cache =
-        crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    let profiles =
-        crab_auth::ServiceProfileStore::new(crab_auth::service_profile_directory(&token_cache));
-    expand_managed_shorthand(input, organization, repository, &profiles)
-}
-
-fn expand_managed_shorthand(
-    input: &str,
-    organization: &str,
-    repository: &str,
-    profiles: &crab_auth::ServiceProfileStore,
-) -> Result<String> {
-    let Some(profile) = profiles.active()? else {
-        return Ok(input.to_owned());
-    };
-    crab_git::ManagedRepository::new(&profile.authority, organization, repository)
-        .map(|repository| repository.canonical_url())
-        .map_err(Into::into)
-}
-
-fn managed_shorthand_parts(input: &str) -> Option<(&str, &str)> {
-    if input.contains("://") || input.starts_with(['.', '/', '\\', '~']) {
-        return None;
-    }
-    let (organization, repository) = input.split_once('/')?;
-    if repository.contains('/')
-        || crab_git::ManagedRepository::new("crab.build", organization, repository).is_err()
-    {
-        return None;
-    }
-    Some((organization, repository))
 }
 
 /// Run a shard sync against the remote after `git clone` finishes.

@@ -88,7 +88,7 @@ blocking until that evidence exists.
 After migration, validate the result:
 
 ```bash
-crab run --validate
+crab data run --validate
 ```
 
 ## Conversion rules
@@ -176,7 +176,7 @@ After running `crab migrate from-dvc`:
 
 2. **Validate the pipeline.**
    ```bash
-   crab run --validate
+   crab data run --validate
    ```
    Fix any schema errors or undefined template references.
 
@@ -186,8 +186,8 @@ After running `crab migrate from-dvc`:
    hand-write a lockfile to bypass the journal. Resume with `crab migrate
    from-dvc --resume` after correcting the source or mapping.
 
-4. **Update CI scripts.** Replace `dvc repro` with `crab run` and
-   `dvc push` with `crab run --cache-push`.
+4. **Update CI scripts.** Replace `dvc repro` with `crab data run` and
+   `dvc push` with `crab data run --cache-push`.
 
 5. **Update `.gitignore`.** DVC adds entries like `/model.pkl` for
    tracked outputs. Crab uses the same pattern — your existing

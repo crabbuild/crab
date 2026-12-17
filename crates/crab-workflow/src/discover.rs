@@ -388,7 +388,7 @@ fn walk_collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         // Permission denied inside a repo we can otherwise read is
         // usually an unreadable hidden dir (`.Trash`, macOS
         // `.Spotlight-V100`, etc.). Skip rather than error out so a
-        // single unreadable subtree doesn't block `crab run`.
+        // single unreadable subtree doesn't block `crab data run`.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
         Err(e) => return Err(CrabError::Io(e)),
     };

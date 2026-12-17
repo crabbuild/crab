@@ -154,7 +154,7 @@ modified.
 
 - [`crab track`](track.md) — register file patterns for crab tracking.
 - [`crab reset`](reset.md) — unstage files and clean staging data.
-- [`crab status`](status.md) — see hydration state of tracked files.
+- [`crab storage status`](status.md) — see hydration state of tracked files.
 - [`crab staging stats`](staging.md) — inspect the staging area.
 
 ## JSON Output
@@ -241,7 +241,7 @@ Before the consolidation, four separate glob engines inside crab produced
 subtly different answers for the same pattern. A file at `dir/model.bin`
 matched `*.bin` under the clean filter but not under `crab add`'s
 walker. The pathspec engine used by git is the single source of truth now,
-so `crab add`, `crab hydrate`, `crab dehydrate`, `crab status`, the
+so `crab add`, `crab hydrate`, `crab dehydrate`, `crab storage status`, the
 clean filter, and the filter-process classifier all agree on whether any
 given path is tracked.
 

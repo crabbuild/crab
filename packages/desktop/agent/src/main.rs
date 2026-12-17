@@ -27,7 +27,6 @@ mod git_remote;
 mod git_worktree;
 mod handlers;
 mod indexer;
-mod managed_service;
 #[cfg(unix)]
 mod native_process;
 mod notebook_strip;

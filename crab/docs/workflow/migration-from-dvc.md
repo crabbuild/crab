@@ -75,7 +75,7 @@ proof that the destination was populated.
 After migration, validate the result:
 
 ```bash
-crab run --validate
+crab data run --validate
 ```
 
 ## Conversion rules
@@ -267,37 +267,37 @@ remain read-only and should be moved to a literal params file if you want
 comma-separated choices, `choice(...)`, and `range(...)` are queue-only, just
 like DVC: use `crab exp run --queue -S model.lr=0.001,0.01`.
 
-DVC target-selection commands map directly to `crab repro`, `crab run`, and
+DVC target-selection commands map directly to `crab repro`, `crab data run`, and
 `crab exp run`. `dvc repro train` can stay `crab repro train` and runs
-`train` plus upstream dependencies through the same executor as `crab run`.
+`train` plus upstream dependencies through the same executor as `crab data run`.
 Use `crab repro --single-item train` for DVC's `--single-item`,
 `crab repro --downstream train` for `--downstream`,
 `crab repro --pipeline train` for `--pipeline`,
 `crab repro --all-pipelines` for `--all-pipelines`, and
 `crab repro --glob 'train_*'` for `--glob`. DVC's `-R/--recursive` spelling is
-available as `crab repro -R <target>`, `crab run -R <target>`, or
+available as `crab repro -R <target>`, `crab data run --recursive <target>`, or
 `crab exp run -R <target>` for nested workflow discovery. DVC's
 `--force-downstream` maps to `crab repro --force-downstream <target>`,
-`crab run --force-downstream <target>`, or
+`crab data run --force-downstream <target>`, or
 `crab exp run --force-downstream <target>` and is preserved by queued
 experiments. DVC's `-i/--interactive` maps to
-`crab repro -i <target>`, `crab run -i <target>`, and
+`crab repro -i <target>`, `crab data run -i <target>`, and
 `crab exp run -i <target>`; Crab asks before each selected stage that would
 execute and treats a declined stage as an intentional skip for that run.
 Path-qualified DVC targets such as `models/dvc.yaml:train` are accepted as
 aliases for Crab's canonical nested name `models.train`; the same form works
 with `--glob`, for example `crab repro --glob 'models/dvc.yaml:train-*'`.
 DVC's `--dry` spelling is accepted as an alias for `crab repro --dry`,
-`crab run --dry-run`, and `crab exp run --dry`. Dry-run workflow DAGs print
+`crab data run --dry-run`, and `crab exp run --dry`. Dry-run workflow DAGs print
 the selected stage plan without executing commands or writing `crab.lock`;
 dry-run experiments do not persist experiment metadata.
-`crab repro --no-run-cache` and `crab run --no-run-cache` execute stage
+`crab repro --no-run-cache` and `crab data run --no-run-cache` execute stage
 commands even when a matching run-cache entry exists.
-Use `crab status --workflow [targets...]` as the DVC-style replacement for
+Use `crab data workflow status [targets...]` as the DVC-style replacement for
 `dvc status [targets...]` when you want pipeline freshness; preserve `--json`,
 `-R/--recursive`, and `-d/--with-deps` where used. `--why <stage>` is Crab's
 extra targeted stale-stage diagnosis.
-Plain `crab status` remains the Crab hydration/working-tree status view.
+Plain `crab storage status` remains the Crab hydration/working-tree status view.
 Use `crab stage list`, `crab stage list --all`, or
 `crab stage list -R pipelines/` as the DVC-style replacement for
 `dvc stage list`; `--name-only`, `--fail`, and path-qualified targets such as
@@ -313,17 +313,17 @@ authoring results. `-O/--outs-no-cache` also accepts absolute local paths and
 external URLs such as `file://`, HTTP(S), `s3://`, `gs://`, `azure://`, and
 `remote://` aliases backed by those URLs for DVC-style external outputs, which
 Crab tracks in `crab.lock` without caching.
-Use `crab workflow dag [target]` as the DVC-style replacement for `dvc dag`.
+Use `crab data workflow dag [target]` as the DVC-style replacement for `dvc dag`.
 Crab accepts `-o/--outs`, `--full`, `--md`, `--mermaid`, `--dot`, and
-`--collapse-foreach-matrix`; targets follow the same aliases as `crab run`,
+`--collapse-foreach-matrix`; targets follow the same aliases as `crab data run`,
 including `models/dvc.yaml:train`. Crab also keeps `--format ascii|mermaid|dot`,
 `--recursive`, and `--json` for terminal, nested-workflow, and scripted use.
 Use `crab freeze <stage>` and `crab unfreeze <stage>` as DVC-style replacements
 for `dvc freeze <stage>` and `dvc unfreeze <stage>`; path-qualified targets
 such as `models/dvc.yaml:train` resolve to the declaring nested `crab.yaml`.
-Frozen stages stay skipped even when `crab repro --force` or `crab run --force`
+Frozen stages stay skipped even when `crab repro --force` or `crab data run --force`
 is used, matching DVC. `dvc repro --no-commit` maps to
-`crab repro --no-commit` or `crab run --no-commit`: commands execute and
+`crab repro --no-commit` or `crab data run --no-commit`: commands execute and
 `crab.lock` is updated, but fresh run-cache entries and output xorbs are not
 written. The same target flags work for experiments, including queued
 experiments:
@@ -397,8 +397,8 @@ remote, and `crab exp pull <id>` or `crab exp pull --all` to download them in
 another checkout. Crab does not take DVC's separate Git remote argument here:
 the Crab remote is the object-store remote configured for the repository.
 Pulled experiments can be shown, diffed, and applied without rerunning the
-workflow. Stage-cache reuse is still explicit: use `crab workflow push-cache`
-and `crab run --pull-cache` when you want future runs to reuse published stage
+workflow. Stage-cache reuse is still explicit: use `crab data workflow push-cache`
+and `crab data run --pull-cache` when you want future runs to reuse published stage
 outputs.
 Then use `crab exp remove <id_or_name>` to delete specific local experiments,
 `crab exp remove --keep <winner_id_or_name>` to keep one or more winners and
@@ -423,7 +423,7 @@ After running `crab migrate from-dvc`:
 
 2. **Validate the pipeline.**
    ```bash
-   crab run --validate
+   crab data run --validate
    ```
    Fix any schema errors or undefined template references.
 
@@ -433,20 +433,20 @@ After running `crab migrate from-dvc`:
    source rather than hand-writing a lockfile.
 
 4. **Update CI scripts.** Use `crab repro` when you want to keep the DVC
-   command shape, or `crab run` as the native Crab spelling. Preserve target
+   command shape, or `crab data run` as the native Crab spelling. Preserve target
    flags such as `--single-item`, `--downstream`, `--pipeline`,
    `--all-pipelines`, `--glob`, `--force-downstream`, `-R/--recursive`,
    `--dry`, `-i/--interactive`, `--no-run-cache`, and `--no-commit`. Replace
-   `dvc status` checks with `crab status --workflow`, preserving targets,
+   `dvc status` checks with `crab data workflow status`, preserving targets,
    `--json`, `-d/--with-deps`, and `-R/--recursive` where used. Replace
    `dvc exp run --dry` with `crab exp run --dry`, and preserve experiment
    copy-path overlays and messages with `crab exp run -C <path> -m <message>`
    or `crab exp run --queue -C <path> -m <message>`. Preserve targeted
    workspace captures with `crab exp save -R <target> -m <message>`. Replace
    `dvc stage add` with `crab stage add`, replace `dvc stage list` with
-   `crab stage list`, replace `dvc dag` with `crab workflow dag`, replace
+   `crab stage list`, replace `dvc dag` with `crab data workflow dag`, replace
    `dvc exp clean` with `crab exp clean`, and replace `dvc push` with
-   `crab run --cache-push`.
+   `crab data run --cache-push`.
 
 5. **Update `.gitignore`.** DVC adds entries like `/model.pkl` for
    tracked outputs. Crab uses the same pattern — your existing

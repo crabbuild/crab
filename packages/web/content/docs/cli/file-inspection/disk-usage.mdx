@@ -53,7 +53,7 @@ Remote:              8.4 GB (crab://my-bucket/my-repo)
 | **Working tree (hydrated)** | Full file content on disk | `crab dehydrate` |
 | **Working tree (pointers)** | Tiny pointer stubs (~128 B each) | Nothing needed |
 | **Staging** | Chunks waiting to be pushed | `crab staging clean` after push |
-| **Local cache** | Previously downloaded chunks | `crab prune` or `crab cache clean` |
+| **Local cache** | Previously downloaded chunks | `crab prune` or `crab storage cache clean` |
 | **Remote** | All pushed xorbs and metadata | `crab gc` for unreachable objects |
 
 ## Reclaiming Space

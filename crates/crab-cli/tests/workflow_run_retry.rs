@@ -138,9 +138,9 @@ fn retry_succeeds_on_second_attempt() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "flaky"])
+        .args(["data", "run", "flaky"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -167,9 +167,9 @@ fn journal_records_both_attempts() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "flaky"])
+        .args(["data", "run", "flaky"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -235,9 +235,9 @@ fn jsonl_emits_retry_events() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--jsonl", "flaky"])
+        .args(["data", "run", "--jsonl", "flaky"])
         .output()
-        .expect("crab run --jsonl should spawn");
+        .expect("crab data run --jsonl should spawn");
 
     assert!(
         output.status.success(),
@@ -289,9 +289,9 @@ fn exhausted_retries_surface_error() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--json", "doomed"])
+        .args(["data", "run", "--json", "doomed"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),
@@ -399,9 +399,9 @@ exit 0
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--jsonl", "backoff_test"])
+        .args(["data", "run", "--jsonl", "backoff_test"])
         .output()
-        .expect("crab run --jsonl should spawn");
+        .expect("crab data run --jsonl should spawn");
 
     assert!(
         output.status.success(),

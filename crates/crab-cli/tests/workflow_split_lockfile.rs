@@ -3,12 +3,12 @@
 //! Covers the end-to-end lifecycle of the split layout:
 //!
 //! 1. A repo with `*.workflow.yaml` files in split mode writes
-//!    per-workflow lockfiles next to each yaml after `crab run`.
+//!    per-workflow lockfiles next to each yaml after `crab data run`.
 //! 2. Single-file repos in default mode keep writing the monolithic
 //!    `crab.lock` (backward compatibility).
-//! 3. `crab workflow lockfile split` migrates an existing
+//! 3. `crab data workflow lockfile split` migrates an existing
 //!    monolithic lockfile into per-workflow lockfiles.
-//! 4. After migration, `crab workflow status` reads the split
+//! 4. After migration, `crab data workflow status` reads the split
 //!    lockfiles transparently and reports correct per-stage state.
 
 #![allow(

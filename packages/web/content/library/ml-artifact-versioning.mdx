@@ -67,8 +67,8 @@ crab artifacts show fraud-model --json
 Run the selected workflow, review it, and commit reproducible state:
 
 ```bash
-crab run train --downstream
-crab workflow status
+crab data run train --downstream
+crab data workflow status
 crab metrics show
 
 git add models/fraud-model.pkl crab.lock metrics/ plots/

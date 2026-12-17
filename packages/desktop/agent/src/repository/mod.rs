@@ -62,10 +62,6 @@ pub struct FileMetadata {
     pub kind: ContentKind,
 }
 
-pub fn token_cache_directory() -> Result<PathBuf> {
-    Ok(browse_auth::UserConfiguration::load()?.token_cache_directory())
-}
-
 impl BrowseSession {
     pub(crate) fn stop_reads(&self) {
         self.readers.cancel();
@@ -97,12 +93,11 @@ impl BrowseSession {
         scope.check()?;
         let configuration = browse_auth::UserConfiguration::load()?;
         let cache = configuration.token_cache_directory();
-        let managed = crab_sdk::managed::Options::new(&cache)?;
         let content_root = crab_cache::default_cache_root();
         // Remote reconstruction uses the same product root inspected and cleaned
         // by Settings; each storage identity retains a separate SDK namespace.
         let content = ContentCache::new(&content_root, None)?;
-        let builder = Client::builder().managed(managed).content_cache(content);
+        let builder = Client::builder().content_cache(content);
         let (builder, locator) =
             configuration.select(url, cache, crate::storage_auth::current().as_ref(), builder)?;
         let client = builder.build()?;

@@ -124,10 +124,10 @@ hook content.
 ## Checking Mirror Status
 
 ```bash
-crab status
+crab storage status
 ```
 
-When mirror mode is active, `crab status` shows an additional section:
+When mirror mode is active, `crab storage status` shows an additional section:
 
 ```
 Mirror: origin ↔ crab (crab://my-bucket/my-repo) | healthy
@@ -203,4 +203,4 @@ crab hydrate .
 
 - [Project Configuration](project-config.md) — `crab.toml` reference
 - [Getting Started](getting-started.md) — basic setup without mirror mode
-- [`crab status`](status.md) — includes mirror health reporting
+- [`crab storage status`](status.md) — includes mirror health reporting

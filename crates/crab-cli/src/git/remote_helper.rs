@@ -719,21 +719,12 @@ pub async fn run_remote_helper(
             jsonl_stderr_stream.as_ref(),
             Some(invocation_url.as_str()),
             None,
-            None,
             &cancel,
         ))
         .await?;
     };
 
-    // Classify before constructing any store. A corrupt configured profile is
-    // an error, never a reason to reinterpret a logical authority as a bucket.
-    let cache_dir = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    let resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir);
-    let locator = resolver.classify(&url.to_bstring().to_string())?;
-    let managed_repository = match &locator {
-        crab_git::RepositoryLocator::Managed(repository) => Some(repository.clone()),
-        crab_git::RepositoryLocator::Direct(_) => None,
-    };
+    let locator = crate::auth::direct_repository(&config, &url.to_bstring().to_string())?;
     let resolved = crate::auth::build_repository_store(
         &config,
         locator,
@@ -745,7 +736,7 @@ pub async fn run_remote_helper(
 
     // Protocol parsing and option handling do not depend on storage. Defer the
     // optional discovery read until Git requests repository data.
-    let replica_discovery_pending = managed_repository.is_none() && config.replication.is_none();
+    let replica_discovery_pending = config.replication.is_none();
 
     // Wrap with CachingStore when a cache service is configured.
     // The caching store routes immutable reads (packs, shards) through
@@ -768,7 +759,7 @@ pub async fn run_remote_helper(
         progress_mode,
         jsonl_stderr_stream,
         invocation_url,
-        managed_repository,
+
         caching_store,
         replica_discovery_pending,
     };
@@ -793,7 +784,7 @@ struct RemoteHelperContext {
     progress_mode: OutputMode,
     jsonl_stderr_stream: Option<Arc<Mutex<JsonlStream<Stderr>>>>,
     invocation_url: String,
-    managed_repository: Option<crab_git::ManagedRepository>,
+
     caching_store: Option<crab_cache_store::CachingStore>,
     replica_discovery_pending: bool,
 }
@@ -842,7 +833,7 @@ where
             progress_mode,
             jsonl_stderr_stream,
             invocation_url,
-            managed_repository,
+
             caching_store,
             mut replica_discovery_pending,
         } = context;
@@ -951,7 +942,6 @@ where
                 progress_mode,
                 jsonl_stderr_stream.as_ref(),
                 Some(invocation_url.as_str()),
-                managed_repository.as_ref(),
                 caching_store.as_ref(),
                 &cancel,
             ))
@@ -1458,7 +1448,7 @@ async fn dispatch_batch<W: tokio::io::AsyncWrite + Unpin>(
     progress_mode: OutputMode,
     jsonl_stderr_stream: Option<&Arc<Mutex<JsonlStream<Stderr>>>>,
     remote_url: Option<&str>,
-    managed_repository: Option<&crab_git::ManagedRepository>,
+
     caching_store: Option<&crab_cache_store::CachingStore>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
@@ -1664,10 +1654,7 @@ async fn dispatch_batch<W: tokio::io::AsyncWrite + Unpin>(
                         .replication
                         .as_ref()
                         .is_some_and(|replication| replication.is_active_active());
-                if requires_repository
-                    && (delegated_writer || managed_repository.is_some())
-                    && qualification_target()?.is_some()
-                {
+                if requires_repository && delegated_writer && qualification_target()?.is_some() {
                     return Err(CrabError::AuthFailed {
                         path: "the CDN qualification workload requires a single native writer"
                             .into(),
@@ -1688,60 +1675,30 @@ async fn dispatch_batch<W: tokio::io::AsyncWrite + Unpin>(
                 };
                 let mut push_config = push_config_for_helper(push_config, options);
                 let mut push_store = store.cloned();
-                if requires_repository && push_setup_error.is_none() {
-                    if let Some(repository) = managed_repository {
-                        match store {
-                            Some(read_store) => {
-                                match crate::git::protected_push::prepare_managed_push(
-                                    &config,
-                                    repository,
-                                    read_store,
-                                    prefix,
-                                    &specs,
-                                    staging.reader(),
-                                    cancel,
-                                )
-                                .await
-                                {
-                                    Ok(protected) => {
-                                        push_config.atomic = true;
-                                        push_config.protected_push = Some(protected.session);
-                                        push_store = Some(protected.store);
-                                    }
-                                    Err(error) => push_setup_error = Some(error),
-                                }
-                            }
-                            None => {
-                                push_setup_error = Some(CrabError::Configuration {
-                                    key: "managed push store".to_owned(),
-                                    origin:
-                                        "managed protected push requires its resolved read store"
-                                            .to_owned(),
-                                });
-                            }
-                        }
-                    } else if matches!(
+                if requires_repository
+                    && push_setup_error.is_none()
+                    && matches!(
                         config.auth.provider,
                         crate::core::config::AuthProvider::CrabAuth
-                    ) {
-                        match remote_url
-                            .ok_or_else(|| CrabError::Protocol("missing remote URL".into()))
-                            .and_then(crate::git::url::CrabUrl::parse)
+                    )
+                {
+                    match remote_url
+                        .ok_or_else(|| CrabError::Protocol("missing remote URL".into()))
+                        .and_then(crate::git::url::CrabUrl::parse)
+                    {
+                        Ok(parsed) => match crate::git::protected_push::prepare_crab_auth_push(
+                            &config, &parsed, &specs, cancel,
+                        )
+                        .await
                         {
-                            Ok(parsed) => match crate::git::protected_push::prepare_crab_auth_push(
-                                &config, &parsed, &specs, cancel,
-                            )
-                            .await
-                            {
-                                Ok(protected) => {
-                                    push_config.atomic = true;
-                                    push_config.protected_push = Some(protected.session);
-                                    push_store = Some(protected.store);
-                                }
-                                Err(e) => push_setup_error = Some(e),
-                            },
+                            Ok(protected) => {
+                                push_config.atomic = true;
+                                push_config.protected_push = Some(protected.session);
+                                push_store = Some(protected.store);
+                            }
                             Err(e) => push_setup_error = Some(e),
-                        }
+                        },
+                        Err(e) => push_setup_error = Some(e),
                     }
                 }
 

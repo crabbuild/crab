@@ -65,7 +65,7 @@ surrounding tooling/documentation users expect from polished experiment sweeps.
 
 ## 2. DAG Execution
 
-| Aspect | DVC (`dvc repro`) | Crab (`crab repro` / `crab run`) | Verdict |
+| Aspect | DVC (`dvc repro`) | Crab (`crab repro` / `crab data run`) | Verdict |
 |--------|-------------------|------------------------|---------|
 | Execution model | **Sequential** — stages run one at a time in topo order | **Parallel** — independent stages run concurrently (semaphore-bounded) | **Crab far ahead** |
 | Parallelism config | None (single-threaded) | `--parallelism N` or `[workflow] parallelism` | **Crab ahead** |
@@ -76,10 +76,10 @@ surrounding tooling/documentation users expect from polished experiment sweeps.
 | Retry on failure | Not supported | `retry: {max_attempts, on_exit_codes, on_signals, backoff}` | **Crab ahead** |
 | Crash recovery | None — re-run from scratch | Journal-based resume (committed stages skipped) | **Crab far ahead** |
 | Scheduler lock | `.dvc/tmp/lock` (whole project) | Per-ref scheduler lock with configurable timeout | **Crab ahead** |
-| Target selection | `dvc repro <stage>` runs one stage + upstream; `path/to/dvc.yaml:stage`, `--single-item`, `--downstream`, `--pipeline`, `--all-pipelines`, and `--glob` tune the target set | `crab repro <stage>`, `crab run <stage>`, and `crab exp run <stage>` use the same target modes; DVC-style `path/to/dvc.yaml:stage` aliases resolve to Crab's canonical dotted nested names; queued experiments persist the selector | Parity |
-| Single-item mode | `--single-item` (one stage only) | `crab repro --single-item <stage>`, `crab run --single-item <stage>`, or `crab exp run --single-item <stage>` | Parity |
-| Force downstream | `--force-downstream` executes descendants of a changed stage even if their own inputs would hit run cache | `crab repro --force-downstream <stage>`, `crab run --force-downstream <stage>`, and `crab exp run --force-downstream <stage>` do the same; queued experiments persist the flag | Parity |
-| Interactive confirmation | `dvc repro -i/--interactive` asks before reproducing each stage | `crab repro -i/--interactive` and `crab run -i/--interactive` ask before executing each selected stage that would otherwise run; declined stages are recorded as intentional skips for that run | Parity |
+| Target selection | `dvc repro <stage>` runs one stage + upstream; `path/to/dvc.yaml:stage`, `--single-item`, `--downstream`, `--pipeline`, `--all-pipelines`, and `--glob` tune the target set | `crab repro <stage>`, `crab data run <stage>`, and `crab exp run <stage>` use the same target modes; DVC-style `path/to/dvc.yaml:stage` aliases resolve to Crab's canonical dotted nested names; queued experiments persist the selector | Parity |
+| Single-item mode | `--single-item` (one stage only) | `crab repro --single-item <stage>`, `crab data run --single-item <stage>`, or `crab exp run --single-item <stage>` | Parity |
+| Force downstream | `--force-downstream` executes descendants of a changed stage even if their own inputs would hit run cache | `crab repro --force-downstream <stage>`, `crab data run --force-downstream <stage>`, and `crab exp run --force-downstream <stage>` do the same; queued experiments persist the flag | Parity |
+| Interactive confirmation | `dvc repro -i/--interactive` asks before reproducing each stage | `crab repro -i/--interactive` and `crab data run -i/--interactive` ask before executing each selected stage that would otherwise run; declined stages are recorded as intentional skips for that run | Parity |
 
 **Key insight**: DVC runs stages **strictly sequentially**. There is no
 intra-pipeline parallelism in `dvc repro`. DVC's parallelism only exists at
@@ -95,10 +95,10 @@ pipeline run.
 |--------|-----|--------|---------|
 | Cache key | MD5 of (cmd + dep hashes + param values) | Blake3 of (cmd + dep hashes + param values + env + flags) | **Crab ahead** (stronger hash, more inputs) |
 | Hash algorithm | MD5 (legacy), SHA-256 (DVC 3.0+) | Blake3 (faster, collision-resistant) | **Crab ahead** |
-| Run cache | `.dvc/cache/runs/` — stores `dvc.lock` backup; `--no-run-cache` forces command execution | `.crab/cache/stages/{shard}/{hash}.json` stores full entries; `crab run --no-run-cache` and forced execution bypass local/remote lookup while still recording fresh outputs | Parity |
-| No-commit execution | `--no-commit` updates `dvc.lock`/`.dvc` metadata but skips storing execution outputs in the cache | `crab run --no-commit` executes stages and updates `crab.lock` while skipping fresh local/remote run-cache writes and output xorbs | Parity |
+| Run cache | `.dvc/cache/runs/` — stores `dvc.lock` backup; `--no-run-cache` forces command execution | `.crab/cache/stages/{shard}/{hash}.json` stores full entries; `crab data run --no-run-cache` and forced execution bypass local/remote lookup while still recording fresh outputs | Parity |
+| No-commit execution | `--no-commit` updates `dvc.lock`/`.dvc` metadata but skips storing execution outputs in the cache | `crab data run --no-commit` executes stages and updates `crab.lock` while skipping fresh local/remote run-cache writes and output xorbs | Parity |
 | Cache hit behavior | Restores outputs, metrics, and plots from cache, skips execution | Restores outputs, metrics, and plots from cache, skips execution | Parity |
-| Remote cache | `dvc push/pull --run-cache` | `crab run --cache-push` / `--pull-cache` | Parity |
+| Remote cache | `dvc push/pull --run-cache` | `crab data run --cache-push` / `--pull-cache` | Parity |
 | Cache integrity | MD5 verification | Blake3 verification + schema version check | **Crab ahead** |
 | Explain miss | Not supported | `--explain-miss` (field-by-field diff) | **Crab ahead** |
 | Cache-only mode | Not supported | `--cache-only` (exit 3 on miss) | **Crab ahead** |
@@ -127,7 +127,7 @@ from `params.yaml` when no top-level file list is declared. File-scoped refs
 such as `custom.yaml: [model.lr]` resolve only against that file, and a null
 file-scoped ref such as `sweep.json:` tracks every scalar value in that file.
 The resolved scalar values are written to `crab.lock`, included in the stage
-hash, and surfaced by `crab workflow status --json --why` when a param-only
+hash, and surfaced by `crab data workflow status --json --why` when a param-only
 change makes a stage stale.
 
 ---
@@ -148,7 +148,7 @@ change makes a stage stale.
 
 | Aspect | DVC | Crab | Verdict |
 |--------|-----|--------|---------|
-| Experiment tracking | `dvc exp run` creates hidden Git refs | `crab run` with experiment worktrees | Parity |
+| Experiment tracking | `dvc exp run` creates hidden Git refs | `crab data run` with experiment worktrees | Parity |
 | Param override CLI | `--set-param key=value`, `+key=value`, `++key=value`, `~key`, Hydra config-group overrides, and `file:key=value` for custom params files | `crab exp run --set-param ...` (`--set` alias) and `crab exp queue --set-param ...` support overwrite/add/upsert/remove forms for YAML/JSON/TOML/Python literal params files; when `[hydra] enabled = true`, Crab composes Hydra defaults-list config groups into `params.yaml`, honors package directives such as `# @package _global_`, then applies scalar overrides and consumes group overrides such as `train/model=efficientnet` | Parity for core override and Hydra composition operations |
 | Interactive confirmation | `dvc exp run -i/--interactive` asks before reproducing each stage | `crab exp run -i/--interactive` forwards the same confirmation mode into the isolated experiment worktree | Parity |
 | Copy ignored/untracked paths | `dvc exp run -C/--copy-paths <path>` overlays ignored or untracked paths into temp/queued experiment workspaces | `crab exp run -C/--copy-paths <path>` copies repo-relative files, directories, or symlinks into the isolated experiment worktree before DAG execution; queued entries persist the path list and replay it when workers start | Parity |
@@ -173,8 +173,8 @@ experiment parallelism, workspace save/apply, local and remote experiment
 cleanup workflows, and experiment apply from pulled snapshots. DVC remains
 ahead for custom Hydra plugins/resolvers and the polished dense-table display
 ecosystem around queued runs. Crab keeps stage-cache reuse on
-`crab workflow push-cache` /
-`crab run --pull-cache` rather than coupling it to experiment transport.
+`crab data workflow push-cache` /
+`crab data run --pull-cache` rather than coupling it to experiment transport.
 
 ---
 
@@ -185,9 +185,9 @@ ecosystem around queued runs. Crab keeps stage-cache reuse on
 | Structured output | Limited (some JSON in newer versions) | `--json` (envelope) and `--jsonl` (streaming events) | **Crab far ahead** |
 | Progress events | Text-based ("Running stage 'X'") | Typed JSONL events (started, cache_checked, produced, committed) | **Crab far ahead** |
 | OTLP tracing | Not supported | OpenTelemetry spans per stage | **Crab ahead** |
-| Dry-run | `dvc repro --dry`, `dvc exp run --dry` | DVC-style `crab repro --dry`, `crab run --dry-run`, `crab run --dry`, and `crab exp run --dry`; YAML DAG dry-runs emit `workflow.dag_plan` without writing `crab.lock` | Parity |
-| Pipeline status | `dvc status [-d] [-R] [--json] [targets...]` reports changed deps/outs or an up-to-date pipeline | `crab status --workflow [-d] [-R] [--json] [targets...]` and `crab workflow status [--with-deps] [--recursive] [--json] [targets...]` report up-to-date, stale, never-run, frozen, and in-flight stages; `--why <stage>` adds field-level diff proof for deps, params, env, and cmd inputs | Core parity; Crab adds targeted explain output |
-| DAG visualization | `dvc dag [-o] [--full] [--md] [--mermaid] [--dot] [--collapse-foreach-matrix] [target]` renders stage or output DAGs as ASCII, Mermaid, Markdown-wrapped Mermaid, or Graphviz DOT | `crab workflow dag [-o] [--full] [--md] [--mermaid] [--dot] [--collapse-foreach-matrix] [--format ascii\|mermaid\|dot] [--json] [target]` renders the same target/output views and adds structured JSON | Parity; Crab adds JSON |
+| Dry-run | `dvc repro --dry`, `dvc exp run --dry` | DVC-style `crab repro --dry`, `crab data run --dry-run`, `crab data run --dry`, and `crab exp run --dry`; YAML DAG dry-runs emit `workflow.dag_plan` without writing `crab.lock` | Parity |
+| Pipeline status | `dvc status [-d] [-R] [--json] [targets...]` reports changed deps/outs or an up-to-date pipeline | `crab data workflow status [-d] [-R] [--json] [targets...]` and `crab data workflow status [--with-deps] [--recursive] [--json] [targets...]` report up-to-date, stale, never-run, frozen, and in-flight stages; `--why <stage>` adds field-level diff proof for deps, params, env, and cmd inputs | Core parity; Crab adds targeted explain output |
+| DAG visualization | `dvc dag [-o] [--full] [--md] [--mermaid] [--dot] [--collapse-foreach-matrix] [target]` renders stage or output DAGs as ASCII, Mermaid, Markdown-wrapped Mermaid, or Graphviz DOT | `crab data workflow dag [-o] [--full] [--md] [--mermaid] [--dot] [--collapse-foreach-matrix] [--format ascii\|mermaid\|dot] [--json] [target]` renders the same target/output views and adds structured JSON | Parity; Crab adds JSON |
 | Verbose/debug | `-v` / `-vv` flags | `RUST_LOG=debug` / tracing levels | Parity |
 
 ---
@@ -208,7 +208,7 @@ ecosystem around queued runs. Crab keeps stage-cache reuse on
 
 | Aspect | DVC | Crab | Verdict |
 |--------|-----|--------|---------|
-| Multiple `dvc.yaml` files | Scans project trees with `-R/--recursive` or all pipelines with `-P`; targets can name `path/to/dvc.yaml:stage` | `crab run -R`, `crab exp run -R`, `--all-pipelines`, or `[workflow] discover` config; `path/to/dvc.yaml:stage` is accepted as an alias for the corresponding nested Crab stage | Parity |
+| Multiple `dvc.yaml` files | Scans project trees with `-R/--recursive` or all pipelines with `-P`; targets can name `path/to/dvc.yaml:stage` | `crab data run --recursive`, `crab exp run -R`, `--all-pipelines`, or `[workflow] discover` config; `path/to/dvc.yaml:stage` is accepted as an alias for the corresponding nested Crab stage | Parity |
 | Stage name scoping | Flat namespace (must be unique across all files) | Dotted prefix from directory path (`data.clean`) | **Crab ahead** |
 | Cross-file deps | Implicit via file path overlap | Implicit via file path overlap + `stage_out:` explicit | **Crab ahead** |
 

@@ -1,6 +1,6 @@
-//! `crab workflow status` — per-stage state report.
+//! `crab data workflow status` — per-stage state report.
 //!
-//! Extends the hydration-oriented `crab status` with a workflow-
+//! Extends the hydration-oriented `crab storage status` with a workflow-
 //! layer view: for every stage declared in `crab.yaml` report
 //! whether it is
 //!
@@ -13,7 +13,7 @@
 //!
 //! `--why <stage>` goes deeper, emitting a field-by-field input-hash
 //! breakdown for a single stage. That's the same information
-//! `crab run --explain-miss` surfaces, produced here without
+//! `crab data run --explain-miss` surfaces, produced here without
 //! executing anything.
 //!
 //! Structured output routes through `core/output::emit_json` with
@@ -40,14 +40,14 @@ use crate::workflow::stage::{Cmd, Dep, DepUrlHashExt, OutKind, Stage, StageName}
 use crab_types::workflow::StageHash;
 use crab_workflow::{Graph, LockedStage, Lockfile, Workflow};
 
-/// Structured-output schema label for `crab workflow status`.
+/// Structured-output schema label for `crab data workflow status`.
 pub const WORKFLOW_STATUS_SCHEMA: &str = "workflow.status";
 
-/// Clap args for `crab workflow status`.
+/// Clap args for `crab data workflow status`.
 #[derive(Debug, Clone, Parser, Default)]
 pub struct StatusArgs {
     /// Drill into one stage and emit a field-by-field input-hash
-    /// diff. Same payload `crab run --explain-miss` produces; this
+    /// diff. Same payload `crab data run --explain-miss` produces; this
     /// form is read-only and safe on any repo with a `crab.yaml`.
     #[arg(long, value_name = "STAGE")]
     pub why: Option<String>,
@@ -136,7 +136,7 @@ pub struct StageStatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lockfile_stage_hash: Option<String>,
     /// In-flight stages carry the owning run_id so the operator can
-    /// call `crab workflow journal show <run_id>`.
+    /// call `crab data workflow journal show <run_id>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// Human-readable description from the `desc:` field.
@@ -277,7 +277,7 @@ fn status_entries(
 
     // Discover and merge the workflow yaml(s). Errors propagate —
     // the user's intent is to see status for a declared workflow;
-    // an unparseable yaml is a hard fail, same as `crab run`.
+    // an unparseable yaml is a hard fail, same as `crab data run`.
     let discover_mode = effective_discover_mode(args, &config);
     let discovered = discover::discover(repo_root, discover_mode)?;
     if discovered.is_empty() {
@@ -378,7 +378,7 @@ fn effective_discover_mode(args: &StatusArgs, config: &Config) -> DiscoverMode {
 /// run has started it but hasn't yet reached `Committed` / `Failed`
 /// / `Aborted`. Best-effort: a journal we can't open is silently
 /// skipped — the user isn't blocked on status for journals that
-/// would also be unreadable by `crab run`.
+/// would also be unreadable by `crab data run`.
 fn scan_in_flight(workflow_root: &Path) -> BTreeMap<String, String> {
     let runs_dir = workflow_root.join("runs");
     let mut out: BTreeMap<String, String> = BTreeMap::new();

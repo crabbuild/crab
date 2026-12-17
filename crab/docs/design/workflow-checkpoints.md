@@ -6,12 +6,12 @@ checkpoint additionally identifies an immutable output snapshot with a parent,
 sequence, metrics, and resume state.
 
 checkpoint: true is valid only on cached local file or directory outputs. The
-field is part of the stage hash (schema crab.stage.v3). crab run and crab
+field is part of the stage hash (schema crab.stage.v3). crab data run and crab
 repro fail closed with workflow_checkpoint_requires_exp_run; ordinary
 execution never turns the field into persist: true. crab exp run is the owner
 of checkpoint lineage.
 
-The stage-facing control entry point is the hidden crab workflow checkpoint
+The stage-facing control entry point is the hidden crab data workflow checkpoint
 command. An experiment supervisor supplies a private control directory, run
 and stage identities, and a one-shot token through inherited environment
 variables. The command writes an atomically renamed, canonical JSON request

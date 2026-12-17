@@ -1,4 +1,4 @@
-//! Integration tests for `crab run --explain-miss` — field-by-field
+//! Integration tests for `crab data run --explain-miss` — field-by-field
 //! diff between current resolved stage inputs and the lockfile's
 //! recorded values.
 //!
@@ -30,19 +30,19 @@ fn run_stage(repo: &Path, args: &[&str]) -> std::process::ExitStatus {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args(args)
         .status()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 /// Run with --explain-miss and --json, returning the parsed envelope.
 fn run_explain_miss_json(repo: &Path, extra_args: &[&str]) -> serde_json::Value {
-    let mut args = vec!["run", "--explain-miss", "--json"];
+    let mut args = vec!["data", "run", "--explain-miss", "--json"];
     args.extend_from_slice(extra_args);
     let output = Command::new(bin())
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args(&args)
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     // --explain-miss emits the explain envelope first, then the
     // stage result envelope. We want the first one.
@@ -104,6 +104,7 @@ fn explain_miss_changed_dep_shows_diff() {
     let status = run_stage(
         tmp.path(),
         &[
+            "data",
             "run",
             "--name",
             "train",
@@ -193,6 +194,7 @@ fn explain_miss_changed_env_shows_diff() {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CUDA_VISIBLE_DEVICES", "0")
         .args([
+            "data",
             "run",
             "--name",
             "train",
@@ -208,7 +210,7 @@ fn explain_miss_changed_env_shows_diff() {
             "output.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         output.status.success(),
         "first run should succeed: {}",
@@ -232,6 +234,7 @@ fn explain_miss_changed_env_shows_diff() {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CUDA_VISIBLE_DEVICES", "1")
         .args([
+            "data",
             "run",
             "--explain-miss",
             "--json",
@@ -249,7 +252,7 @@ fn explain_miss_changed_env_shows_diff() {
             "output.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let lines: Vec<&str> = stdout.trim().lines().collect();
@@ -286,6 +289,7 @@ fn explain_miss_changed_cmd_shows_diff() {
     let status = run_stage(
         tmp.path(),
         &[
+            "data",
             "run",
             "--name",
             "process",
@@ -343,7 +347,7 @@ fn explain_miss_json_conforms_to_schema() {
     let status = run_stage(
         tmp.path(),
         &[
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ],
     );

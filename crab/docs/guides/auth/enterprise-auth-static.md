@@ -168,7 +168,7 @@ git commit -m "add models"
 git push
 ```
 
-No `crab login` needed — credentials come from the environment.
+No `crab storage auth login` needed — credentials come from the environment.
 
 ## Local testing with MinIO
 
@@ -200,7 +200,7 @@ When your organization adopts federated auth, update the config:
 crab config set auth.provider aws-oidc
 crab config set auth.issuer_url https://login.corp.example.com
 crab config set auth.client_id crab-cli-prod
-crab login
+crab storage auth login
 ```
 
 See the [AWS OIDC guide](enterprise-auth-aws.md) for full setup.

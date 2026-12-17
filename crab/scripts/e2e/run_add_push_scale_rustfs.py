@@ -127,7 +127,7 @@ def measured_hydrate(
     if cache_bytes and cache_dir and Path(cache_dir).is_dir():
         cache_stats = runner.run_crab(
             repo,
-            ["cache", "stats", "--json"],
+            ["storage", "cache", "stats", "--json"],
             name=f"{name} cache capacity inventory",
         )
         data = json.loads(runner.read_stdout(cache_stats))["data"]

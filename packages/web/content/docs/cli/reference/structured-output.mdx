@@ -27,7 +27,7 @@ Default (text) output is unchanged. Structured output is opt-in.
 | `--jsonl` | Streaming progress | One JSON object per line on stdout |
 
 `--json` and `--jsonl` are mutually exclusive. Where `--porcelain` exists
-(e.g. `crab status`), it also conflicts with `--json`.
+(e.g. `crab storage status`), it also conflicts with `--json`.
 
 For streaming commands (`add`, `hydrate`, `push`, etc.), `--json` suppresses
 all intermediate events and emits only the final result.
@@ -201,7 +201,11 @@ Every command's structured output support at a glance.
 
 | Command | Schema Name | Notes |
 |---------|-------------|-------|
-| `crab status` | `status` | Conflicts with `--porcelain` |
+| `crab storage status` | `status` | Conflicts with `--porcelain` |
+| `crab storage auth status` | `auth.status` | Local provider state |
+| `crab storage cache stats` | `cache.stats` | Local cache usage |
+| `crab data workflow status` | `workflow.status` | Stage freshness |
+| `crab data release list` | `release.list` | Dataset release manifests |
 | `crab env` | `env` | |
 | `crab doctor` | `doctor` | |
 | `crab doctor --support-bundle` | `cache-service.support-bundle` | Redacted cache-service incident artifact |
@@ -228,16 +232,6 @@ Every command's structured output support at a glance.
 | `crab mount reset` | `mount.reset` | Overlay discard summary |
 | `crab staging stats` | `staging.stats` | |
 | `crab track` | `track` | List mode only |
-| `crab organization create/info/rename` | `managed.organization` | Managed service administration |
-| `crab organization list` | `managed.organization.list` | Cursor page |
-| `crab repo create/info/rename/archive/delete/restore` | `managed.repository` | Logical repository only; no placement secret |
-| `crab repo list` | `managed.repository.list` | Cursor page |
-| `crab member add/update` | `managed.member` | Membership with revision |
-| `crab member list` | `managed.member.list` | Cursor page |
-| `crab service-account list` | `managed.service_account.list` | Never contains an opaque token |
-| `crab service-account create-workload` | `managed.service_account` | Workload identity metadata |
-| `crab service-account create-token/rotate` | `managed.service_account.credential` | Contains the one-time token; protect stdout |
-| `crab organization delete`, `crab member remove`, `crab service-account revoke` | `managed.mutation` | Idempotent mutation result |
 
 ### Streaming Commands (`--json` and `--jsonl`)
 
@@ -293,10 +287,6 @@ The following are excluded from structured output:
 - **Daemon control**: `mount` start, `unmount`, `daemon` (foreground), `daemon
   enable/disable/fetch/remount`
 - **One-shot actions**: `install`, `uninstall`, `logs clear`
-
-Managed administration commands support `--json` but not `--jsonl`; they are
-bounded control-plane operations rather than streaming data transfers.
-
 
 ## Schema Versioning
 

@@ -59,7 +59,7 @@ Authentication identifies the user. Authorization decides what that user can do.
 
 ```mermaid
 flowchart LR
-    Login[crab login] --> IdP[Corporate IdP]
+    Login[crab storage auth login] --> IdP[Corporate IdP]
     IdP --> Token[OIDC ID token]
     Token --> Auth[crab-auth /v1/credentials]
     Auth --> Policy[Policy decision]
@@ -77,32 +77,32 @@ short-lived credentials.
 ### Check current auth status
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ### Log in with your corporate IdP
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 In an interactive terminal, this opens your browser. Over SSH, use `--headless` for device code
 flow:
 
 ```bash
-crab login --headless
+crab storage auth login --headless
 ```
 
 ### Log out
 
 ```bash
-crab logout
+crab storage auth logout
 ```
 
 ### Force a token refresh
 
 ```bash
-crab auth refresh
+crab storage auth refresh
 ```
 
 ## Configuration
@@ -190,8 +190,8 @@ once after stale authentication failures.
 
 ### Concurrent access
 
-File-level locking (`flock` on Unix) prevents concurrent `crab login` /
-`crab logout` from corrupting the token cache.
+File-level locking (`flock` on Unix) prevents concurrent `crab storage auth login` /
+`crab storage auth logout` from corrupting the token cache.
 
 ## Diagnostics
 
@@ -212,12 +212,12 @@ crab doctor
   ✓ credentials              bucket 'ml-models' reachable
 ```
 
-### crab auth status
+### crab storage auth status
 
 Detailed auth state with `--json` for scripting:
 
 ```bash
-crab auth status --json
+crab storage auth status --json
 ```
 
 ```json
@@ -248,12 +248,12 @@ crab config set auth.provider aws-oidc
 If you want to keep using environment variables, cloud SDK profiles, or
 S3-compatible credentials, see [Static Credentials](static-credentials).
 
-### "no cached tokens — run `crab login`"
+### "no cached tokens — run `crab storage auth login`"
 
 Your tokens have been cleared or you haven't logged in yet:
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ### "token refresh returned HTTP 400"
@@ -261,7 +261,7 @@ crab login
 Your refresh token has expired. Re-authenticate:
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ### "STS AccessDenied: Not authorized to perform sts:AssumeRoleWithWebIdentity"
@@ -275,7 +275,7 @@ includes your IdP's issuer URL.
 When working over SSH, crab can't open a browser. Use `--headless`:
 
 ```bash
-crab login --headless
+crab storage auth login --headless
 ```
 
 This displays a URL and code. Open the URL on any device, enter the code, and

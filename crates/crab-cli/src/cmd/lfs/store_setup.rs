@@ -85,61 +85,34 @@ pub(crate) async fn resolve_lfs_remote_context(
             ));
         }
         let url = resolve_lfs_remote_url(remote, repo_root, cancel)?;
-        let cache_dir =
-            crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-        let managed_resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir)
-            .with_cdn_consumer(crab_storage::cdn::CdnConsumer::Cli);
-        let locator = managed_resolver.classify(&url)?;
-        Ok(match locator {
-            crab_git::RepositoryLocator::Managed(repository) => {
-                reject_managed_qualification()?;
-                if !is_lfs_read_operation(operation) {
-                    return Err(CrabError::LfsUnsupported {
-                        command: operation.to_owned(),
-                        reason: "managed LFS writes require the protected-push protocol".to_owned(),
-                    });
-                }
-                let managed = managed_resolver
-                    .resolve(&repository, crab_auth::TransferOperation::Hydrate, cancel)
-                    .await?;
-                let prefix = managed.repository_prefix;
+        let parsed = crate::git::url::CrabUrl::from(crate::auth::direct_repository(&config, &url)?);
+        Ok::<_, CrabError>({
+            let resolver = crate::replication::StoreResolver::new(&config, &parsed, cancel);
+            if is_lfs_read_operation(operation) {
+                let (selection, primary_fallback) =
+                    resolver.read_store_with_primary_fallback(operation).await?;
+                verify_qualification_read(selection.store.as_storage())?;
+                let prefix = selection.router.repo_prefix().to_owned();
+                let store = if let Some(primary) = primary_fallback {
+                    let primary_prefix = primary.router.repo_prefix().to_owned();
+                    verify_qualification_target(primary.store.as_storage(), &primary_prefix)?;
+                    LfsObjectStore::new_with_primary_fallback(
+                        selection.store.into_storage(),
+                        &prefix,
+                        primary.store.into_storage().without_cdn_route(),
+                        &primary_prefix,
+                    )
+                } else {
+                    LfsObjectStore::new(selection.store.into_storage(), &prefix)
+                };
+                (Arc::new(store), prefix)
+            } else {
+                let selection = resolver.write_store(operation).await?;
+                let prefix = selection.router.repo_prefix().to_owned();
                 (
-                    Arc::new(LfsObjectStore::new(managed.store, &prefix)),
+                    Arc::new(LfsObjectStore::new(selection.store.into_storage(), &prefix)),
                     prefix,
                 )
-            }
-            crab_git::RepositoryLocator::Direct(repository) => {
-                let parsed = crate::git::url::CrabUrl {
-                    bucket: repository.bucket,
-                    repo_path: repository.repo_prefix,
-                };
-                let resolver = crate::replication::StoreResolver::new(&config, &parsed, cancel);
-                if is_lfs_read_operation(operation) {
-                    let (selection, primary_fallback) =
-                        resolver.read_store_with_primary_fallback(operation).await?;
-                    verify_qualification_read(selection.store.as_storage())?;
-                    let prefix = selection.router.repo_prefix().to_owned();
-                    let store = if let Some(primary) = primary_fallback {
-                        let primary_prefix = primary.router.repo_prefix().to_owned();
-                        verify_qualification_target(primary.store.as_storage(), &primary_prefix)?;
-                        LfsObjectStore::new_with_primary_fallback(
-                            selection.store.into_storage(),
-                            &prefix,
-                            primary.store.into_storage().without_cdn_route(),
-                            &primary_prefix,
-                        )
-                    } else {
-                        LfsObjectStore::new(selection.store.into_storage(), &prefix)
-                    };
-                    (Arc::new(store), prefix)
-                } else {
-                    let selection = resolver.write_store(operation).await?;
-                    let prefix = selection.router.repo_prefix().to_owned();
-                    (
-                        Arc::new(LfsObjectStore::new(selection.store.into_storage(), &prefix)),
-                        prefix,
-                    )
-                }
             }
         })
     };
@@ -171,29 +144,10 @@ pub(crate) async fn resolve_crab_read_layout(
     config: &crate::core::config::Config,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<crate::storage::StoreLayout> {
-    let cache_dir = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    let managed_resolver = crab_auth_store::ManagedRepositoryResolver::new(cache_dir)
-        .with_cdn_consumer(crab_storage::cdn::CdnConsumer::Cli);
-    match managed_resolver.classify(url)? {
-        crab_git::RepositoryLocator::Managed(repository) => {
-            let managed = managed_resolver
-                .resolve(&repository, crab_auth::TransferOperation::Hydrate, cancel)
-                .await?;
-            Ok(crate::storage::StoreLayout::new(
-                crate::storage::Store::from_storage(managed.store),
-                managed.repository_prefix,
-            ))
-        }
-        crab_git::RepositoryLocator::Direct(repository) => {
-            let parsed = crate::git::url::CrabUrl {
-                bucket: repository.bucket,
-                repo_path: repository.repo_prefix,
-            };
-            crate::replication::select_read_store(config, parsed, operation, cancel)
-                .await
-                .map(|selection| selection.router)
-        }
-    }
+    let parsed = crate::git::url::CrabUrl::from(crate::auth::direct_repository(config, url)?);
+    crate::replication::select_read_store(config, parsed, operation, cancel)
+        .await
+        .map(|selection| selection.router)
 }
 
 /// Synchronous wrapper for [`resolve_lfs_remote`] for callers that are

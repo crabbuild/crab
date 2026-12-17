@@ -19,13 +19,13 @@ them without re-running expensive commands.
 Publish as each stage completes:
 
 ```bash
-crab run --cache-push
+crab data run --cache-push
 ```
 
 Backfill all local cache entries:
 
 ```bash
-crab workflow push-cache --all
+crab data workflow push-cache --all
 ```
 
 Use `--cache-push` for normal production runs. Use `push-cache --all` after
@@ -36,19 +36,19 @@ offline work or after enabling remote cache for an existing repo.
 Require every needed stage to exist in cache:
 
 ```bash
-crab run --cache-only
+crab data run --cache-only
 ```
 
 Pull missing deps only for stages that must execute:
 
 ```bash
-crab run --pull --allow-missing
+crab data run --pull --allow-missing
 ```
 
 Run and publish fresh misses:
 
 ```bash
-crab run --pull --allow-missing --cache-push
+crab data run --pull --allow-missing --cache-push
 ```
 
 ## CI Pattern: Verify Lockfile and Cache
@@ -59,8 +59,8 @@ reproducible from remote cache:
 ```bash
 crab init
 crab config set workflow.enabled true
-crab run --validate
-crab run --cache-only --json
+crab data run --validate
+crab data run --cache-only --json
 crab metrics show --json
 ```
 
@@ -73,9 +73,9 @@ Use this job on trusted branches:
 ```bash
 crab init
 crab config set workflow.enabled true
-crab run --validate
-crab run --pull --allow-missing --cache-push --jsonl
-crab workflow push-cache --all --json
+crab data run --validate
+crab data run --pull --allow-missing --cache-push --jsonl
+crab data workflow push-cache --all --json
 ```
 
 This lets CI hydrate only required inputs, run stale stages, and publish new
@@ -105,7 +105,7 @@ jobs can leave it false and publish cache.
 
 Upload these as CI artifacts when available:
 
-- `workflow-events.jsonl` from `crab run --jsonl`.
+- `workflow-events.jsonl` from `crab data run --jsonl`.
 - `params.diff.json` from `crab params diff --json`.
 - `metrics.diff.json` from `crab metrics diff --json`.
 - HTML plot output from `crab plots diff --format html`.
@@ -119,4 +119,4 @@ object-store credentials.
 - Scheduler lock errors usually mean another workflow run is active.
 - Missing deps mean the workspace is incomplete or `--pull` was not used.
 - Cache misses with unchanged inputs should be investigated with
-  `crab run --dry --explain-miss`.
+  `crab data run --dry --explain-miss`.

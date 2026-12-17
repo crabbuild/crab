@@ -1,0 +1,213 @@
+"""Run a real serverless Git round trip using a private local RustFS instance.
+
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only]]
+With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
+Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+
+
+def round_trip(root, env):
+    def run(*args, cwd=root):
+        print(cwd.name, *args, flush=True)
+        result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=180)
+        if result.returncode:
+            message = result.stderr.decode(errors="replace")
+            for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+                message = message.replace(env[key], "[redacted]")
+            raise RuntimeError(message)
+        return result.stdout
+
+    def home(name):
+        path = root / name
+        path.mkdir()
+        env["HOME"] = str(path)
+
+    home("writer-home")
+    run("aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api", "create-bucket",
+        "--bucket", "crab-test")
+    remote = "crab://crab-test/models"
+    writer = root / "writer"
+    reader = root / "reader"
+    run("git", "init", "-b", "main", "writer")
+    run("crab", "configure", remote, "--provider", "s3", "--track", "*.bin", cwd=writer)
+    assert run("git", "remote", "get-url", "origin", cwd=writer).decode().strip() == remote
+    run("git", "add", "crab.toml", ".gitattributes", cwd=writer)
+
+    def commit():
+        payload = os.urandom(4 * 1024 * 1024)
+        (writer / "model.bin").write_bytes(payload)
+        run("crab", "add", "model.bin", cwd=writer)
+        run("git", "commit", "-m", "Update model", cwd=writer)
+        return payload, run("git", "rev-parse", "HEAD", cwd=writer)
+
+    for command in (["repo", "list", "--service", "old"], ["login", "--provider", "aws-oidc"],
+                    ["status", "--workflow"], ["storage", "auth", "login", "https://crab.build"],
+                    ["data", "workflow", "status", "-R"]):
+        result = subprocess.run(["crab", *command], cwd=writer, env=env,
+                                capture_output=True, timeout=10)
+        assert result.returncode == 2, command
+    tokens = Path(env["HOME"]) / ".config/crab/tokens"
+    tokens.mkdir(parents=True, exist_ok=True)
+    providers = ("aws-oidc", "gcp-workload-identity", "azure-entra", "crab-auth")
+    for name in (*providers, "unrelated"):
+        (tokens / f"{name}.json.enc").write_bytes(b"fixture")
+    run("crab", "storage", "auth", "logout", "--all", cwd=writer)
+    assert (tokens / "unrelated.json.enc").read_bytes() == b"fixture"
+    assert all(not (tokens / f"{name}.json.enc").exists() for name in providers)
+    auth = run("crab", "storage", "auth", "status", "--json", cwd=writer)
+    assert json.loads(auth)["schema"] == "auth.status"
+    releases = run("crab", "data", "release", "list", "--json", cwd=writer)
+    assert json.loads(releases)["schema"] == "release.list"
+    first, first_oid = commit()
+    run("crab", "push", "origin", "HEAD:refs/heads/main", cwd=writer)
+    home("reader-home")
+    run("crab", "clone", "--branch", "main", "--lazy", remote, "reader")
+    assert run("git", "rev-parse", "HEAD", cwd=reader) == first_oid
+    model = reader / "model.bin"
+    pointer = run("git", "show", "HEAD:model.bin", cwd=reader)
+    assert model.read_bytes() == pointer != first
+
+    def status():
+        result = json.loads(run("crab", "storage", "status", "--json", cwd=reader))
+        assert result["schema"] == "status"
+        return result["data"]
+
+    assert status()["pointer"] == 1
+    run("crab", "hydrate", "model.bin", cwd=reader)
+    assert model.read_bytes() == first
+    assert status()["hydrated"] == 1
+    run("crab", "dehydrate", "model.bin", cwd=reader)
+    assert model.read_bytes() == pointer
+    run("crab", "hydrate", "model.bin", cwd=reader)
+    assert model.read_bytes() == first
+    stats = run("crab", "storage", "cache", "stats", "--json", cwd=reader)
+    assert json.loads(stats)["schema"] == "cache.stats"
+    env["HOME"] = str(root / "writer-home")
+    second, second_oid = commit()
+    assert second_oid != first_oid
+    run("git", "push", "origin", "main", cwd=writer)
+    env["HOME"] = str(root / "reader-home")
+    run("git", "fetch", "origin", cwd=reader)
+    assert run("git", "rev-parse", "origin/main", cwd=reader) == second_oid
+    run("crab", "pull", "--remote", "origin", "--branch", "main", cwd=reader)
+    run("crab", "hydrate", "model.bin", cwd=reader)
+    assert model.read_bytes() == second
+    run("crab", "pull", "--remote", "origin", "--branch", "main", cwd=reader)
+    assert run("git", "rev-parse", "HEAD", cwd=reader) == second_oid
+    home("fresh-home")
+    run("crab", "clone", "--branch", "main", "--no-lazy", remote, "fresh")
+    assert run("git", "rev-parse", "HEAD", cwd=root / "fresh") == second_oid
+    assert (root / "fresh/model.bin").read_bytes() == second
+
+    env["HOME"] = str(root / "writer-home")
+    third = os.urandom(4 * 1024 * 1024)
+    (writer / "model.bin").write_bytes(third)
+    run("crab", "ship", "model.bin", "-m", "Ship model", cwd=writer)
+    third_oid = run("git", "rev-parse", "HEAD", cwd=writer)
+    assert third_oid != second_oid
+    home("git-home")
+    run("git", "config", "--global", "alias.crab-status", "!crab status")
+    run("git", "config", "--global", "alias.ship", "!echo custom")
+    for _ in range(2):
+        run("crab", "install", "--global", "--aliases", "--no-completions")
+    assert run("git", "config", "--global", "alias.ship").strip() == b"!echo custom"
+    assert run("git", "config", "--global", "alias.crab-status").strip() == b"!crab storage status"
+    run("git", "clone", "--branch", "main", remote, "plain")
+    plain = root / "plain"
+    assert run("git", "rev-parse", "HEAD", cwd=plain) == third_oid
+    run("git", "crab-status", "--porcelain", cwd=plain)
+    run("crab", "hydrate", "model.bin", cwd=plain)
+    assert (plain / "model.bin").read_bytes() == third
+
+    (plain / "model.bin").write_bytes(b"uncommitted")
+    rejected = subprocess.run(["crab", "dehydrate", "model.bin"], cwd=plain, env=env,
+                              capture_output=True, timeout=20)
+    assert (plain / "model.bin").read_bytes() == b"uncommitted"
+    assert rejected.returncode != 0 or b"skip" in (rejected.stdout + rejected.stderr).lower()
+
+    # A corrupt profile must block even a reachable bucket with the same name.
+    profiles = Path(env["HOME"]) / ".config/crab/service-profiles"
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / "crab-test.json").write_text("{", encoding="utf-8")
+    for target, error in [(remote, b"profile for crab-test is invalid"),
+                          ("crab://crab.build/org/models", b"managed repository support is not enabled")]:
+        result = subprocess.run(["git", "ls-remote", target], cwd=plain, env=env,
+                                capture_output=True, timeout=20)
+        assert result.returncode != 0 and error in result.stderr, target
+
+
+def main(root, binary, hosted_server=None, moto=False, auth_only=False):
+    (root / "crab").symlink_to(binary)
+    (root / "git-remote-crab").symlink_to(binary)
+    data = root / "store"
+    data.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{listener.getsockname()[1]}"
+    env = dict(PATH=f"{root}{os.pathsep}{os.environ['PATH']}", HOME=str(root),
+               TMPDIR=str(root), CRAB_NO_KEYCHAIN="1", NO_PROXY="127.0.0.1,localhost", HTTPS_PROXY="http://127.0.0.1:1",
+               HTTP_PROXY="http://127.0.0.1:1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+               GIT_AUTHOR_NAME="Writer", GIT_COMMITTER_NAME="Writer",
+               GIT_AUTHOR_EMAIL="writer@example.test", GIT_COMMITTER_EMAIL="writer@example.test",
+               AWS_REGION="us-east-1", AWS_DEFAULT_REGION="us-east-1",
+               AWS_SECRET_ACCESS_KEY=secrets.token_hex(16), AWS_ACCESS_KEY_ID=secrets.token_hex(8),
+               AWS_ENDPOINT_URL=f"http://{address}", AWS_ENDPOINT_URL_S3=f"http://{address}",
+               AWS_ALLOW_HTTP="true", AWS_EC2_METADATA_DISABLED="true", AWS_MAX_ATTEMPTS="1")
+    server_env = dict(env, RUSTFS_ACCESS_KEY=env["AWS_ACCESS_KEY_ID"],
+                      RUSTFS_SECRET_KEY=env["AWS_SECRET_ACCESS_KEY"], RUSTFS_CONSOLE_ENABLE="false")
+    storage = (["moto_server", "-H", "127.0.0.1", "-p", address.split(":")[1]] if moto else
+               ["rustfs", "server", "--address", address, str(data)])
+    with subprocess.Popen(storage,
+                          cwd=root, env=server_env, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as server:
+        try:
+            deadline = time.monotonic() + 60
+            while subprocess.run(["aws", "--endpoint-url", env["AWS_ENDPOINT_URL"],
+                                  "s3api", "list-buckets"], env=env, cwd=root,
+                                 capture_output=True, timeout=10).returncode:
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"{storage[0]} failed to start")
+                time.sleep(0.5)
+            if hosted_server:
+                subprocess.run(["aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api",
+                                "create-bucket", "--bucket", "crab-test"], cwd=root, env=env,
+                               check=True, timeout=30, stdout=subprocess.DEVNULL)
+                from hosted_git import hosted_round_trip
+                hosted_round_trip(root, env, hosted_server, auth_only=auth_only)
+            else:
+                round_trip(root, env)
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("This test requires Python assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("crab", type=Path)
+    parser.add_argument("server", nargs="?", type=Path)
+    parser.add_argument("--moto", action="store_true")
+    parser.add_argument("--auth-only", action="store_true", help="Exercise server authentication without creating repositories")
+    args = parser.parse_args()
+    if (args.auth_only or args.moto) and not args.server:
+        parser.error("Hosted options require the crab-server binary")
+    server = args.server.resolve(strict=True) if args.server else None
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.auth_only)
+    if args.auth_only:
+        print("Crab Server authentication passed")
+    else:
+        print("Hosted Git round trip passed" if server else "Serverless Git round trip passed")

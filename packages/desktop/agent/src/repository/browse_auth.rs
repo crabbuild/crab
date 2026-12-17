@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crab_auth::managed::{ServiceProfileStore, service_profile_directory};
 use crab_auth::{AuthProviderKind, crab_auth_client::CdnViewerDeployment};
-use crab_auth_store::ManagedRepositoryResolver;
 use crab_sdk::storage::{
     CdnIssuerOptions, CdnPublicationFile, DirectCdnOptions, DirectStoreOptions,
 };
@@ -66,26 +66,13 @@ impl UserConfiguration {
         let builder = builder.for_desktop_browsing();
         let mut crab_remote = None;
         if url.starts_with("crab://") {
-            let resolver = ManagedRepositoryResolver::new(cache);
-            match resolver
-                .classify(url)
-                .map_err(crate::managed_service::managed_repository_error)?
-            {
-                crab_git::RepositoryLocator::Managed(repo) => {
-                    if connection.is_some() {
-                        return Err(AgentError::Other("Managed repositories require their managed login. Select Use default credentials.".into()));
-                    }
-                    return Ok((
-                        builder,
-                        RepositoryLocator::managed(
-                            &repo.authority,
-                            &repo.organization,
-                            &repo.repository,
-                        )?,
-                    ));
-                }
-                crab_git::RepositoryLocator::Direct(repo) => crab_remote = Some(repo),
-            }
+            let profiles = ServiceProfileStore::new(service_profile_directory(&cache));
+            let locator = profiles.classify_repository_url(url).map_err(|_| {
+                AgentError::Other("Invalid repository URL or storage profile".into())
+            })?;
+            crab_remote = Some(locator.require_direct().map_err(|_| {
+                AgentError::Other("Service URLs are unsupported. Use a direct storage URL.".into())
+            })?);
         }
         let (store, origin, prefix) = if let Some(connection) = connection {
             let prefix = connection.repository_prefix(url)?;

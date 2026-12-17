@@ -1,13 +1,13 @@
 ---
-title: "crab run"
+title: "crab data run"
 description: "Execute workflow stages with content-addressed caching and reproducible inputs."
 meta:
   contentType: Reference
-  goal: "Find the supported syntax and behavior for crab run."
+  goal: "Find the supported syntax and behavior for crab data run."
   audience: "Crab users who need exact command or configuration behavior."
 ---
 
-# crab run
+# crab data run
 
 Execute an inline stage or one or more stages declared in `crab.yaml` with
 content-addressed caching.
@@ -15,7 +15,7 @@ content-addressed caching.
 ## Synopsis
 
 ```bash
-crab run [OPTIONS] [CMD]...
+crab data run [OPTIONS] [CMD]...
 ```
 
 ## Description
@@ -84,24 +84,24 @@ For conceptual background, see [Running Commands](/docs/cli/automation/running-c
 ### Cache a training run
 
 ```bash
-crab run --name train --deps 'data/**' --outs 'models/output.pkl' -- python train.py
+crab data run --name train --deps 'data/**' --outs 'models/output.pkl' -- python train.py
 ```
 
 ### Force re-execution
 
 ```bash
-crab run --name train --force --deps 'data/**' --outs 'models/output.pkl' -- python train.py
+crab data run --name train --force --deps 'data/**' --outs 'models/output.pkl' -- python train.py
 ```
 
 ### Run a declared workflow
 
 ```bash
-crab run
-crab run train --downstream
-crab run --validate
+crab data run
+crab data run train --downstream
+crab data run --validate
 ```
 
 ## Related Commands
 
-- [`crab workflow`](/docs/cli/reference/crab-workflow) — multi-step pipelines.
+- [`crab data workflow`](/docs/cli/reference/crab-workflow) — multi-step pipelines.
 - [`crab exp`](/docs/cli/reference/crab-exp) — experiment tracking.

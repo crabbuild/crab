@@ -193,17 +193,13 @@ fn browse_builder_keeps_managed_authority_out_of_direct_bindings() {
     profiles
         .store(&ServiceProfile::new("desktop-models", ServiceTrust::default()).unwrap())
         .unwrap();
-    // Direct CDN settings are irrelevant once the managed authority is selected.
-    let config = configuration(r#"cdn = "invalid direct config""#);
+    let config = configuration("");
     let url = "crab://desktop-models/org/repo";
-    assert!(
-        config
-            .select(url, cache.clone(), None, Client::builder())
-            .is_ok()
-    );
-    assert!(
-        config
-            .select(url, cache, Some(&saved_s3("")), Client::builder())
-            .is_err()
-    );
+    let saved = saved_s3("");
+    for connection in [None, Some(&saved)] {
+        let result = config.select(url, cache.clone(), connection, Client::builder());
+        assert!(
+            matches!(result, Err(crate::AgentError::Other(message)) if message.contains("Service URLs are unsupported"))
+        );
+    }
 }

@@ -192,7 +192,6 @@ fn test_context(store: crate::storage::store::Store, prefix: &str) -> RemoteHelp
         progress_mode: OutputMode::Text,
         jsonl_stderr_stream: None,
         invocation_url: format!("crab://bucket/{prefix}"),
-        managed_repository: None,
         caching_store: None,
         replica_discovery_pending: false,
     }
@@ -412,7 +411,6 @@ async fn actual_push_requires_a_captured_repository_owner() {
         "origin",
         None,
         OutputMode::Text,
-        None,
         None,
         None,
         None,
@@ -783,7 +781,7 @@ async fn list_for_push_batch_skips_replica_selector() {
 }
 
 #[tokio::test]
-async fn scoped_managed_list_skips_direct_replica_selection() {
+async fn scoped_list_skips_direct_replica_selection() {
     let (primary_store, _primary_router) = memory_store_with_manifest(
         "refs/heads/main",
         "5555555555555555555555555555555555555555",
@@ -808,7 +806,7 @@ async fn scoped_managed_list_skips_direct_replica_selection() {
         &cancel,
         |_, _, _| async {
             Err(CrabError::Internal(
-                "managed store must not enter direct replica selection".into(),
+                "scoped store must not enter direct replica selection".into(),
             ))
         },
     )
@@ -3133,7 +3131,6 @@ async fn push_batch_honors_dispatch_cancellation_token() {
         None,
         Some("crab://bucket/remote-helper-cancel"),
         None,
-        None,
         &cancel,
     )
     .await
@@ -3289,7 +3286,6 @@ async fn push_dispatch_publishes_and_hydrates_staged_pointer_through_v2() {
         None,
         Some("crab://bucket/remote-helper-dispatch"),
         None,
-        None,
         &cancel,
     ))
     .await
@@ -3375,7 +3371,6 @@ async fn push_dispatch_publishes_and_hydrates_staged_pointer_through_v2() {
         OutputMode::Text,
         None,
         Some("crab://bucket/remote-helper-dispatch"),
-        None,
         None,
         &cancel,
     ))
@@ -3610,7 +3605,6 @@ async fn push_dispatch_publishes_and_hydrates_staged_pointer_through_v2() {
         OutputMode::Text,
         None,
         Some("crab://bucket/remote-helper-cold-consumer"),
-        None,
         None,
         &cancel,
     ))

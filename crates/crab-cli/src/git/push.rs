@@ -554,23 +554,10 @@ pub struct ProtectedPushSession {
     pub push_id: String,
     pub upload_prefix: String,
     pub active_active_writer: Option<String>,
-    pub backend: ProtectedPushBackend,
-}
-
-#[derive(Debug, Clone)]
-pub enum ProtectedPushBackend {
-    CrabAuth {
-        auth: Arc<CrabAuthProvider>,
-        bucket: String,
-        prefix: String,
-        active_active_replication: Option<ActiveActiveReplicationConfig>,
-    },
-    Managed {
-        token_cache_directory: PathBuf,
-        repository: crab_git::ManagedRepository,
-        push_id: uuid::Uuid,
-        request: crab_auth::managed::PushFinalizeRequest,
-    },
+    pub auth: Arc<CrabAuthProvider>,
+    pub bucket: String,
+    pub prefix: String,
+    pub active_active_replication: Option<ActiveActiveReplicationConfig>,
 }
 
 /// Default push lock TTL: 5 minutes.

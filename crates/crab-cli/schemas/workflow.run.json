@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "WorkflowRunSummary",
-  "description": "Terminal summary payload for a DAG run.\n\nEmitted once per `crab run` invocation in multi-stage mode under `--json` (as an `Envelope<WorkflowRunSummary>`) or as the final `result` event on the `--jsonl` stream. Enumerates every stage the scheduler touched, split into `succeeded`, `failed`, and `not_started` bins, plus the per-stage cache/duration records that consumers need to reconstruct the run without replaying the event stream.",
+  "description": "Terminal summary payload for a DAG run.\n\nEmitted once per `crab data run` invocation in multi-stage mode under `--json` (as an `Envelope<WorkflowRunSummary>`) or as the final `result` event on the `--jsonl` stream. Enumerates every stage the scheduler touched, split into `succeeded`, `failed`, and `not_started` bins, plus the per-stage cache/duration records that consumers need to reconstruct the run without replaying the event stream.",
   "type": "object",
   "required": [
     "duration_ms",
@@ -73,7 +73,7 @@
       }
     },
     "WorkflowStageResult": {
-      "description": "Single-envelope terminal payload for `crab run` (single-stage mode). Emitted under `--json` as `Envelope<WorkflowStageResult>` and under `--jsonl` as the final `result` event.",
+      "description": "Single-envelope terminal payload for `crab data run` (single-stage mode). Emitted under `--json` as `Envelope<WorkflowStageResult>` and under `--jsonl` as the final `result` event.",
       "type": "object",
       "required": [
         "attempts",

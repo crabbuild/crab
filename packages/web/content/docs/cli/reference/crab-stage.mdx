@@ -27,7 +27,7 @@ crab stage list
 crab stage add --help
 ```
 
-Run [`crab run`](/docs/cli/reference/crab-run) after changing a stage.
+Run [`crab data run`](/docs/cli/reference/crab-run) after changing a stage.
 
 ## Author and verify a stage
 
@@ -40,12 +40,12 @@ the resulting YAML before running it.
 crab stage add --help
 crab stage list
 git diff -- crab.yaml
-crab run <stage-name>
+crab data run <stage-name>
 ```
 
 `crab stage list` is read-only and includes stages discovered from workflow
 files. The Git diff is the boundary check: it shows the command and tracked
-inputs that will contribute to future runs. After `crab run`, inspect the
+inputs that will contribute to future runs. After `crab data run`, inspect the
 workflow lockfile and declared outputs before committing them.
 
 For complex definitions, editing `crab.yaml` directly may be clearer than a

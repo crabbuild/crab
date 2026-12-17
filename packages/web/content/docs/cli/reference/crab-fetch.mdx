@@ -19,10 +19,7 @@ materializing files.
 crab fetch [OPTIONS]
 ```
 
-The command reads the canonical repository URL from `crab.toml`. For a
-managed URL it resolves the active exact-authority profile, refreshes
-authentication when needed, obtains a bounded read grant, and uses the same
-verified cache/reconstruction path as other reads.
+The command reads the canonical repository URL from `crab.toml`.
 
 `crab fetch` does not negotiate Git refs. Run `git fetch origin` first when you
 also need remote Git ref and pack updates.
@@ -41,7 +38,7 @@ also need remote Git ref and pack updates.
 
 ## Examples
 
-### Fetch current managed repository data
+### Fetch current repository data
 
 ```bash
 cd models
@@ -80,7 +77,6 @@ exists; corrupt v2 authority is an error rather than a fallback signal.
 
 ## Related
 
-- [Managed Service Quickstart](/docs/cli/managed-service)
 - [`crab clone`](/docs/cli/reference/crab-clone)
 - [`crab hydrate`](/docs/cli/reference/crab-hydrate)
 - [Local Cache](/docs/cli/storage/local-cache)

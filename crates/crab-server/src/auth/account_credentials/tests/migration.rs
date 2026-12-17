@@ -261,3 +261,14 @@ async fn interrupted_migration_retains_selected_work_and_background_does_not_col
     );
     h.close().await;
 }
+
+impl Harness {
+    /// Seed an expired PAT through credential preparation without advancing the host clock.
+    pub(crate) async fn expired_personal_token(&self) -> String {
+        let auth = self.server.auth.as_ref().unwrap();
+        reset_preparation(auth).await;
+        let (_, token) = legacy(auth, Family::PersonalToken, true, true).await;
+        prepare(self).await;
+        token
+    }
+}
