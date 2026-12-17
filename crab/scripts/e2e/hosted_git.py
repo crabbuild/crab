@@ -1,0 +1,378 @@
+"""Isolated Crab Server scenario for run_serverless_git_rustfs.py.
+
+Serve a local test identity provider. Use the real browser APIs, Git, CLI,
+server and native Cells with either RustFS or Moto backing object storage.
+"""
+
+import base64
+import contextlib
+import http.client
+import http.server
+import json
+import os
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+
+
+def port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def encode(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def certificates(run, root, prefix, algorithm):
+    def openssl(*args):
+        run("openssl", *args)
+
+    ca, leaf = f"{prefix}-ca", prefix
+    openssl("req", "-x509", "-newkey", algorithm, "-nodes", "-days", "1",
+            "-keyout", f"{ca}.key", "-out", f"{ca}.crt", "-subj", f"/CN={ca}",
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "subjectKeyIdentifier=hash",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    openssl("req", "-new", "-newkey", algorithm, "-nodes", "-subj", "/CN=localhost",
+            "-keyout", f"{leaf}.key", "-out", f"{leaf}.csr")
+    (root / "extensions.cnf").write_text(
+        "authorityKeyIdentifier=keyid,issuer\nsubjectKeyIdentifier=hash\n"
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n"
+    )
+    openssl("x509", "-req", "-in", f"{leaf}.csr", "-CA", f"{ca}.crt",
+            "-CAkey", f"{ca}.key", "-CAcreateserial", "-out", f"{leaf}.crt",
+            "-days", "1", "-extfile", "extensions.cnf")
+
+
+@contextlib.contextmanager
+def identity_provider(run, root, origin):
+    run("openssl", "genrsa", "-out", "issuer.key", "2048")
+    modulus = run("openssl", "rsa", "-in", "issuer.key", "-modulus", "-noout")
+    public = encode(bytes.fromhex(modulus.decode().split("=")[1]))
+    pending = {}
+
+    class Provider(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass  # Authorization codes and state stay out of test output.
+
+        def reply(self, data):
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/.well-known/openid-configuration":
+                return self.reply(dict(
+                    issuer=issuer, authorization_endpoint=issuer + "/authorize",
+                    token_endpoint=issuer + "/token", jwks_uri=issuer + "/jwks",
+                    response_types_supported=["code"], subject_types_supported=["public"],
+                    id_token_signing_alg_values_supported=["RS256"],
+                ))
+            if self.path == "/jwks":
+                return self.reply(dict(keys=[dict(kty="RSA", alg="RS256", use="sig",
+                                                  kid="one", n=public, e="AQAB")]))
+            if not self.path.startswith("/authorize?"):
+                return self.send_error(404)
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            assert params["redirect_uri"] == [origin + "/auth/callback"]
+            code = secrets.token_hex(16)
+            pending[code] = params["nonce"][0]
+            query = urllib.parse.urlencode(dict(code=code, state=params["state"][0]))
+            self.send_response(303)
+            self.send_header("Location", origin + "/auth/callback?" + query)
+            self.end_headers()
+
+        def do_POST(self):
+            assert self.path == "/token"
+            params = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            now = int(time.time())
+            claims = dict(iss=issuer, aud="crab-browser", exp=now + 3600, iat=now, sub="alice-id",
+                          preferred_username="Alice", nonce=pending.pop(params["code"][0]))
+            header = dict(alg="RS256", kid="one", typ="JWT")
+            message = ".".join(encode(json.dumps(v).encode()) for v in (header, claims))
+            signature = run("openssl", "dgst", "-sha256", "-sign", "issuer.key", data=message.encode())
+            self.reply(dict(id_token=message + "." + encode(signature), token_type="Bearer",
+                            access_token=secrets.token_hex(32), expires_in=3600))
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(root / "public.crt", root / "public.key")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        issuer = f"https://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield issuer
+        finally:
+            server.shutdown()
+
+
+class Browser:
+    def __init__(self, root, host):
+        self.context = ssl.create_default_context(cafile=str(root / "public-ca.crt"))
+        self.host = host
+        self.cookies = {}
+
+    def request(self, path, body=None, method="GET"):
+        headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())}
+        if body is not None:
+            session = self.request("/api/session")
+            headers.update({"Origin": f"https://{self.host}", "x-csrf-token": session["csrf"],
+                            "Content-Type": "application/json"})
+        with contextlib.closing(http.client.HTTPSConnection(self.host, context=self.context, timeout=45)) as c:
+            c.request(method, path, None if body is None else json.dumps(body), headers)
+            response = c.getresponse()
+            data = response.read()
+            for key, value in response.getheaders():
+                if key.lower() == "set-cookie":
+                    name, value = value.split(";")[0].split("=", 1)
+                    self.cookies[name] = value
+            if response.status == 303:
+                return response.getheader("Location")
+            if not 200 <= response.status < 300:
+                raise ValueError(method, path.split("?")[0], response.status)
+            return json.loads(data) if data else None
+
+    def sign_in(self, issuer, origin):
+        target = self.request("/auth/login?return_to=%2F")
+        assert target.startswith(issuer + "/authorize?")
+        authority = urllib.parse.urlsplit(issuer).netloc
+        with contextlib.closing(http.client.HTTPSConnection(authority, context=self.context, timeout=10)) as c:
+            c.request("GET", target[len(issuer):])
+            callback = c.getresponse().getheader("Location")
+        assert callback.startswith(origin + "/auth/callback?")
+        self.request(callback[len(origin):])
+        self.request("/api/profile", dict(request_id=str(uuid.uuid4()), handle="alice", name="Alice"), "POST")
+        self.request("/api/organizations", dict(id=str(uuid.uuid4()), handle="engineering",
+                                               name="Engineering", description=""), "POST")
+        return self.issue_token("CLI test", ["repo", "read:org"])
+
+    def issue_token(self, name, scopes):
+        session = self.request("/api/session")
+        result = self.request("/api/personal-access-tokens", dict(
+            name=name, scopes=scopes, expires_in_days=7,
+            request_id=str(uuid.uuid4()), expected_sign_in_id=session["sign_in_id"],
+        ), "POST")
+        return result["credential"]
+
+
+def hosted_round_trip(root, env, binary, *, auth_only=False):
+    with contextlib.ExitStack() as stack:
+        def run(*args, data=None):
+            return subprocess.check_output(args, cwd=root, env=env, input=data,
+                                           stderr=subprocess.PIPE, timeout=120)
+
+        def start(*args):
+            child = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+
+            def stop():
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+
+            stack.callback(stop)
+            return child
+
+        # The private Cell peer requires Ed25519. Browser clients and Git use a separate CA.
+        certificates(run, root, "peer", "ed25519")
+        certificates(run, root, "public", "rsa:2048")
+        public, private = port(), port()
+        host = f"127.0.0.1:{port()}"
+        origin = f"https://{host}"
+        issuer = stack.enter_context(identity_provider(run, root, origin))
+        (root / "state").write_bytes(secrets.token_bytes(48))
+        (root / "server.toml").write_text(f'''listen = "127.0.0.1:{public}"
+management_listen = "127.0.0.1:{private}"
+[storage]
+url = "s3://crab-test/repositories"
+[cells]
+durability = "object"
+data_dir = "{root}/cells"
+local_disk_limit_bytes = 34359738368
+peer_advertise = "https://127.0.0.1:{private}"
+peer_certificate = "{root}/peer.crt"
+peer_private_key = "{root}/peer.key"
+peer_ca = "{root}/peer-ca.crt"
+[auth]
+provider = "oidc"
+issuer = "{issuer}"
+client_id = "crab-browser"
+public_url = "{origin}"
+state_key_file = "{root}/state"
+''')
+        (root / "Caddyfile").write_text(f'''{{
+ admin off
+ auto_https off
+}}
+{origin} {{
+ bind 127.0.0.1
+ tls "{root}/public.crt" "{root}/public.key"
+ reverse_proxy 127.0.0.1:{public}
+}}
+''')
+        env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
+        server = [binary, "--config", root / "server.toml"]
+        proxy = start("caddy", "run", "--config", root / "Caddyfile")
+        app = start(*server, "serve")
+        browser = Browser(root, host)
+        deadline = time.monotonic() + 60
+        while True:
+            if app.poll() is not None or proxy.poll() is not None:
+                raise RuntimeError("Crab Server or Caddy exited during startup")
+            try:
+                browser.request("/api/session")
+                break
+            except ssl.SSLError:
+                raise
+            except (OSError, ValueError):
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.3)
+        run(*server, "cells", "initialize-directory")
+        run(*server, "cells", "prepare-security-audit")
+        run(*server, "accounts", "prepare-security-audit")
+        run(*server, "accounts", "prepare-credentials")
+        credential = browser.sign_in(issuer, origin)
+        exercise(root, env, browser, credential, auth_only=auth_only)
+
+
+def exercise(root, env, browser, credential, *, auth_only):
+    token = credential["token"]
+    credentials = [token.encode()]
+    # The actual client gets no object-store credentials, session cookie or server configuration.
+    home = root / "client"
+    home.mkdir()
+    (home / ".env").write_text("HTTPS_PROXY=http://127.0.0.1:1\nCRAB_LOG=trace\n")
+    client = {k: v for k, v in env.items() if k.startswith("GIT_") or k in (
+        "PATH", "CRAB_NO_KEYCHAIN", "SSL_CERT_FILE", "NO_PROXY",
+    )}
+    client.update(HOME=str(home), TMPDIR=str(home), GIT_SSL_CAINFO=env["SSL_CERT_FILE"])
+
+    def run(*args, cwd=home, data=None, fail=False):
+        result = subprocess.run(args, input=data, cwd=cwd, env=client, capture_output=True, timeout=120)
+        if any(secret in result.stdout or secret in result.stderr for secret in credentials):
+            raise AssertionError("Credential disclosed by child process")
+        if bool(result.returncode) != fail:
+            raise AssertionError((args, result.returncode, result.stdout[:500], result.stderr[:500]))
+        return result.stdout
+
+    def cli(*args, fail=False, **kwargs):
+        print("crab", *args, "(expect failure)" if fail else "", flush=True)
+        output = run("crab", *args, "--json", fail=fail, **kwargs)
+        result = json.loads(output)
+        assert result["schema"] == "server." + ".".join(args[:2])
+        return result["error"] if fail else result["data"]
+
+    def login(value, fail=False):
+        return cli("auth", "login", "--hostname", browser.host, "--with-token",
+                   data=value.encode(), fail=fail)
+
+    assert login(token)["login"] == "alice"
+    login("invalid", fail=True)
+    assert cli("auth", "status")["login"] == "alice"
+    assert json.loads(run("crab", "api", "user"))["login"] == "alice"
+    viewer = run("crab", "api", "graphql", "--input", "-",
+                 data=b'{"query":"query { viewer { login } }"}')
+    assert json.loads(viewer)["data"]["viewer"]["login"] == "alice"
+
+    def revoke(record):
+        browser.request("/api/personal-access-tokens/" + record["id"], {}, "DELETE")
+
+    if auth_only:
+        replacement = browser.issue_token("CLI rotation", ["read:org"])
+        credentials.append(replacement["token"].encode())
+        login(replacement["token"])
+        revoke(credential)
+        assert cli("auth", "status")["scopes"] == ["read:org"]
+        cli("auth", "logout")
+        cli("auth", "status", fail=True)
+        login(replacement["token"])
+        revoke(replacement)
+        cli("auth", "status", fail=True)
+        run("crab", "api", "user", fail=True)
+        cli("auth", "logout")
+        cli("auth", "status", fail=True)
+        return
+
+    cli("repo", "create", "demo", fail=True)
+    cli("repo", "create", "missing/demo", "--private", fail=True)
+    assert not cli("repo", "list")["items"]
+    created = cli("repo", "create", "demo", "--private", "--clone")
+    assert created["nameWithOwner"] == "alice/demo" and created["visibility"] == "private"
+    cli("repo", "create", "demo", "--private", fail=True)
+    team = "engineering/tools"
+    assert cli("repo", "create", team, "--private")["nameWithOwner"] == team
+    assert [r["nameWithOwner"] for r in cli("repo", "list", "engineering")["items"]] == [team]
+    assert [r["nameWithOwner"] for r in cli("repo", "list")["items"]] == ["alice/demo"]
+    # An occupied local path must leave the confirmed server-side creation intact.
+    (home / "docs").write_text("keep")
+    partial = cli("repo", "create", "docs", "--public", "--clone", "--description",
+                  "Public guide", fail=True)
+    assert partial["details"]["outcome"] == "created"
+    assert partial["details"]["retry"] == ["crab", "repo", "clone", f"{browser.host}/alice/docs"]
+    assert (home / "docs").read_text() == "keep"
+    public = cli("repo", "view", "alice/docs")
+    assert public["visibility"] == "public" and public["description"] == "Public guide"
+    limited = cli("repo", "list", "--limit", "1")
+    assert len(limited["items"]) == 1 and limited["hasMore"]
+    clone_url = f"https://{browser.host}/alice/demo.git"
+    assert cli("repo", "view", "alice/demo")["cloneUrl"] == clone_url
+    for _ in range(2):
+        cli("auth", "setup-git")
+    mismatch = b"protocol=https\nhost=other.invalid\n\n"
+    assert not run("crab", "auth", "git-credential", "--hostname", browser.host,
+                   "get", data=mismatch)
+    writer = home / "demo"
+
+    def git(*args, fail=False):
+        return run("git", *args, cwd=writer, fail=fail)
+
+    assert git("remote", "get-url", "origin").decode().strip() == clone_url
+    lfs = shutil.which("git-lfs") is not None
+    if lfs:
+        print("Checking Git LFS transfer", flush=True)
+        git("lfs", "install")
+        git("lfs", "track", "*.bin")
+        (writer / "model.bin").write_bytes(os.urandom(1024 * 1024))
+        git("add", ".gitattributes", "model.bin")
+    (writer / "sample").write_bytes(os.urandom(25000))
+    git("add", "sample")
+    git("commit", "-m", "Sample")
+    git("branch", "-M", "main")
+    git("push", "-u", "origin", "main")
+    git("remote", "add", "crab", "crab://example/other")
+    assert cli("repo", "view", cwd=writer)["defaultBranch"] == "main"
+    cli("repo", "clone", "alice/demo", "reader")
+    reader = home / "reader"
+    assert (reader / "sample").read_bytes() == (writer / "sample").read_bytes()
+    if lfs:
+        assert git("show", "HEAD:model.bin").startswith(b"version https://git-lfs.github.com/spec/v1")
+        assert (reader / "model.bin").read_bytes() == (writer / "model.bin").read_bytes()
+    assert git("rev-parse", "HEAD") == run("git", "rev-parse", "HEAD", cwd=reader)
+    git("ls-remote", "origin")
+    cli("auth", "logout")
+    git("ls-remote", "origin", fail=True)
+    cli("repo", "list", fail=True)
+    login(token)
+    cli("auth", "setup-git")
+    git("ls-remote", "origin")
+    revoke(credential)
+    cli("auth", "status", fail=True)
+    git("ls-remote", "origin", fail=True)
+    cli("repo", "clone", "alice/demo", "denied", fail=True)
+    assert not (home / "denied").exists()
+    cli("auth", "logout")
