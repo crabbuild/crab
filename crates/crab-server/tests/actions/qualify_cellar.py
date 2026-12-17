@@ -70,9 +70,10 @@ def main():
             # Register one additional integration test in the temporary test
             # harness. Keep the adapter sources, dependencies and lock unchanged.
             shutil.copytree(Path(__file__).with_name("runsc"), source / "tests/runsc")
-            # Exercise the server's actual generation check and retirement call.
-            shutil.copyfile(root / "crates/crab-server/src/cells/executor.rs",
-                            source / "tests/runsc/executor.rs")
+            # Compile the server's real managed execution and observation code.
+            for name in ("executor.rs", "sandbox.rs", "shell.cjs"):
+                shutil.copyfile(root / "crates/crab-server/src/cells" / name,
+                                source / "tests/runsc" / name)
             with (source / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[[test]]\nname = "runsc"\npath = "tests/runsc/main.rs"\n')
             output = subprocess.check_output([

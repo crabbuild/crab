@@ -9,7 +9,7 @@ const LEASE_MS: i64 = 60_000;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Lease {
-    until: i64,
+    pub(super) until: i64,
     deadline: i64,
     sequence: u64,
 }
@@ -162,6 +162,15 @@ impl Mutation for Report {
         }
         let mut row = Lookup::execute(ctx, id)?.ok_or(Error::RequestConflict)?;
         let lease = row.leases.get(&job).ok_or(Error::RequestConflict)?;
+        if row.run.enrollment.is_some()
+            && ctx.executor.is_none_or(|e| {
+                !e.authorizes(&row.run, ctx.now_ms())
+                    || e.executor() != input.assignment.executor
+                    || input.valid_until_ms > e.expires_ms()
+            })
+        {
+            return Err(Error::RequestConflict);
+        }
         if row.finished
             || row.stop.is_some()
             || !row.executing.contains(&job)

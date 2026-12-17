@@ -82,7 +82,10 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         .map_err(Error::sdk)
 }
 
-pub(super) async fn run(context: &Context) -> Result<()> {
+pub(super) async fn run(
+    context: &Context,
+    executor: Option<&crate::cells::enrollment::Enrollment>,
+) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
     let work = storage
@@ -90,6 +93,15 @@ pub(super) async fn run(context: &Context) -> Result<()> {
         .map_err(Error::sdk)?;
     let Some(work) = work else { return Ok(()) };
     let (run, jobs) = match work {
+        actions::Work::Dispatch(run, job) => {
+            storage.sync().await.map_err(Error::sdk)?;
+            if let Some(executor) = executor
+                && let Err(error) = action_dispatch::drive(context, executor, &run, job).await
+            {
+                tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
+            }
+            return Ok(());
+        }
         actions::Work::Retire(run, jobs) => (run, Some(jobs)),
         actions::Work::Finish(run) => (run, None),
     };
@@ -101,13 +113,7 @@ pub(super) async fn run(context: &Context) -> Result<()> {
     }
     if let Some(jobs) = jobs {
         return storage
-            .transaction_sync(|s| {
-                Ok(actions::retired(
-                    &Transaction::alarm(s, now),
-                    &jobs,
-                    run.queue_deadline_ms,
-                )?)
-            })
+            .transaction_sync(|s| Ok(actions::retired(&Transaction::alarm(s, now), &jobs, &run)?))
             .map_err(Error::sdk);
     }
     let key = run.key;
@@ -146,9 +152,47 @@ async fn retire(
         if jobs.is_some_and(|jobs| !jobs.contains(&permit.assignment.job)) {
             continue;
         }
-        let Evidence::Catalog(original) = permit.evidence else {
-            pending = true;
-            continue;
+        let original = match permit.evidence {
+            Evidence::Catalog(child) => child,
+            Evidence::Open if run.enrollment.is_some() => {
+                let job = permit.assignment.job;
+                let now = unix_now_ms()?;
+                let opening = context
+                    .storage()
+                    .map_err(Error::sdk)?
+                    .transaction_sync(|s| Ok(actions::opening(&Transaction::alarm(s, now), job)?))
+                    .map_err(Error::sdk)?;
+                let Some(name) = opening else {
+                    let proof = ExecutorPermit {
+                        assignment: permit.assignment,
+                        evidence: Evidence::NotStarted,
+                    };
+                    command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+                    continue;
+                };
+                // A lost open reply can leave a reservation or even a ready
+                // command. Rebind only the original never-reused generation.
+                let catalog =
+                    cellar::sdk::containers::SandboxCatalog::open(context).map_err(Error::sdk)?;
+                let Some(child) = catalog.get(context, &name).map_err(Error::sdk)? else {
+                    pending = true;
+                    continue;
+                };
+                if child.generation != 1 || name != permit.assignment.name()? {
+                    pending = true;
+                    continue;
+                }
+                let proof = ExecutorPermit {
+                    assignment: permit.assignment.clone(),
+                    evidence: Evidence::Catalog(child.clone()),
+                };
+                command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+                child
+            }
+            _ => {
+                pending = true;
+                continue;
+            }
         };
         let Some(deleted) =
             crate::cells::executor::retire(context, original, &permit.assignment.manifest)

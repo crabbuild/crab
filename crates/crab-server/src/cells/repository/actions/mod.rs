@@ -482,7 +482,8 @@ impl Mutation for Admit {
         } = intent;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
-        let run = Run {
+        let mut run = Run {
+            enrollment: None,
             key: Key {
                 repository: binding.repository,
                 run: id,
@@ -501,6 +502,13 @@ impl Mutation for Admit {
             queue_deadline_ms: now + QUEUE_MS,
             deadline_ms: now + 21_600_000,
         };
+        if let Some(host) = ctx.executor
+            && let Some(enrollment) = host.approve(&run, now)
+            && plan.supports_shell_executor()
+        {
+            run.enrollment = Some(enrollment.to_owned());
+            run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
+        }
         let mut entry = Entry {
             run: run.clone(),
             pending: true,

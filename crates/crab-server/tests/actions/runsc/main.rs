@@ -14,6 +14,7 @@ mod executor;
 mod host;
 #[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
+mod sandbox;
 use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
@@ -241,6 +242,42 @@ impl Cell for Parent {
                 return Ok(Output::Http(
                     http::Response::from_json(&json!(ctx.var("DOMAIN_MARKER").unwrap()))?
                         .into_http(&ctx)?,
+                ));
+            }
+            if name == "workspace" {
+                let storage = ctx.storage()?;
+                let catalog = SandboxCatalog::open(&ctx)?;
+                let step = json!({"id":"record","env":{"TARGET":"bin"},"run":
+                    "printf locked > Cargo.lock\necho target=$TARGET >> \"$GITHUB_OUTPUT\"\necho VALUE=ok >> \"$GITHUB_ENV\""});
+                let runner = json!({"os":"Linux","arch":"ARM64","environment":"self-hosted"});
+                let template = executor::command(step.clone(), runner.clone(), 0);
+                let manifest = digest(&serde_json::to_vec(&template)?);
+                let result = match action {
+                    "open" => {
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        storage
+                            .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
+                        storage.sync().await?;
+                        let child = executor::open(&ctx, name).await?;
+                        assert_eq!(child.state, SandboxAllocationState::Ready);
+                        assert_eq!(executor::open(&ctx, name).await?, child);
+                        json!(true)
+                    }
+                    "advance" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
+                        let cmd = executor::command(step, runner, until);
+                        serde_json::to_value(executor::advance(&ctx, child, &manifest, cmd).await?)?
+                    }
+                    "retire" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        json!(executor::retire(&ctx, child, &manifest).await?.is_some())
+                    }
+                    _ => return Ok(Output::Done),
+                };
+                return Ok(Output::Http(
+                    http::Response::from_json(&result)?.into_http(&ctx)?,
                 ));
             }
             // Only fixed fixtures can run. The live test never accepts a caller's command.
@@ -1082,6 +1119,49 @@ fn jobs(image: &str) -> String {
         "--filter",
         "label=cellar.class=Sandbox",
     ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_workspace_observations() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "workspace", action).await;
+    assert_eq!(request("open").await, true);
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    let until = std::time::Instant::now() + Duration::from_secs(40);
+    let observation = loop {
+        let result = request("advance").await;
+        if !result.is_null() || std::time::Instant::now() >= until {
+            break result;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(request("advance").await, observation);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(observation["failed"], false);
+    assert_eq!(observation["env"]["VALUE"], "ok");
+    assert_eq!(observation["steps"]["record"]["outputs"]["target"], "bin");
+    assert_eq!(
+        observation["files"],
+        json!({"Cargo.lock":Sha256::digest(b"locked").to_vec()})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

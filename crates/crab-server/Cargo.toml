@@ -29,6 +29,7 @@ blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellar = { workspace = true }
+cellar-container = "=0.2.4"
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }
@@ -127,7 +128,6 @@ toml = { workspace = true }
 
 [dev-dependencies]
 github-actions-models = "=1.33.1"
-cellar-container = "=0.2.4"
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }
 async-trait = { workspace = true }

@@ -4,11 +4,13 @@ Status: Phases 0 and 1 in progress. A Linux Cellar child ran the unchanged Node
 workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
-exposes discovery, event previews and manual planning. Production execution remains disabled.
+exposes discovery, event previews and manual planning. An opt-in signed
+[executor profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+admits only reviewed short shell jobs. General workflow execution remains gated.
 
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
-Crab pins the published `cellar-main` SDK and the test-only `cellar-container`
+Crab pins the published `cellar-main` SDK and the `cellar-container`
 adapter at [0.2.4](https://crates.io/crates/cellar-main/0.2.4), built from
 `ad6ec5a6cdc722787bc792cfb21d255d854ac790`. Earlier results for 0.2.2
 refer to `f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
@@ -1919,14 +1921,21 @@ The signed heartbeat now caps renewal at its own absolute expiry. When
 the Repository revokes an assignment the original parent requests managed
 cancellation for the bound manifest before destroying the generation.
 
-Remaining gates include collecting those observations inside a live trusted
-runner, driving steps from its current Repository lease, enforcing a local
-monotonic stop during loss of connectivity, running-job concurrency and
-proving the full dispatch-to-retirement path across owner loss. The offline
-release verifier needs an independently provisioned
-release key, approved images, provenance and upgrade evidence. Production
-activation and executor enrollment are still disabled. Automatic event
-capture and check selection remain Phase 4 work.
+The operator can pin one repository, ownership epoch, commit, expanded
+plan and executor identity to two immutable image IDs using a signed policy.
+A grant wakes the parent. The Repository acknowledges the claim before the
+parent opens an isolated child. A fresh authority read gates submission.
+The managed command runs a single shell step and emits bounded observations
+from the live workspace. The alarm checkpoints frames before acknowledgement
+and signs the terminal report. Only a matching catalog deletion releases the
+claim. Discovery, preview and submissions without an approval stay inert.
+
+Remaining gates include multi-step jobs, local action execution and checkout,
+durable redacted logs, renewal during long commands, a host-side monotonic
+stop through partitions and end-to-end failover of enrolled jobs. The
+release verifier still needs an independently provisioned release key,
+approved media, provenance and upgrade evidence. Automatic event capture
+and check selection remain Phase 4 work.
 
 The full phase requires the following capabilities.
 

@@ -269,7 +269,7 @@ pub(crate) async fn start_with_buckets(
         stream_http,
         peer_auth.clone(),
     ));
-    let services = ExternalNodeServices {
+    let mut services = ExternalNodeServices {
         wall_clock: None,
         http_client: None,
         host_executor: tokio::runtime::Handle::current(),
@@ -303,19 +303,30 @@ pub(crate) async fn start_with_buckets(
         metrics: None,
     };
     let (sender, expirations) = tokio::sync::mpsc::channel(32);
-    let application = match application {
+    let executor = match &config.cells.actions_executor {
+        Some(options) => Some(Arc::new(
+            super::enrollment::Enrollment::load(options).await?,
+        )),
+        None => None,
+    };
+    let mut graph = graph();
+    let mut application = match application {
         Some(application) => application,
         None => application::compiled(Some(Arc::new(application::RepositoryHost {
             node: owner.clone(),
             expirations: sender,
+            executor: executor.clone(),
         })))?,
     };
+    if let Some(enrollment) = executor {
+        application = enrollment.install(&mut services, &mut graph, application)?;
+    }
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
             Ok(application.clone())
         })
         .map_err(Error::sdk)?;
-    let (node, ingress) = Node::start_external(node_config, services, graph(), applications)
+    let (node, ingress) = Node::start_external(node_config, services, graph, applications)
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
@@ -421,6 +432,7 @@ async fn start_test_node(
             region: None,
         },
         cells: crate::CellsConfig {
+            actions_executor: None,
             data_dir: directory.join("node"),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: url::Url::parse(&format!("https://{address}")).unwrap(),

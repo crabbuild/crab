@@ -12,6 +12,7 @@ use super::{
     package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
+mod action_dispatch;
 mod action_recovery;
 mod catalog_recovery;
 mod dataset_recovery;
@@ -49,6 +50,7 @@ pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
     owner_epoch: Option<u64>,
+    pub(super) executor: Option<&'a super::enrollment::Enrollment>,
 }
 
 impl<'a> Transaction<'a> {
@@ -57,6 +59,7 @@ impl<'a> Transaction<'a> {
             storage,
             now_ms,
             owner_epoch: None,
+            executor: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl<'a> Transaction<'a> {
                     storage,
                     now_ms: self.now_ms,
                     owner_epoch: self.owner_epoch,
+                    executor: self.executor,
                 };
                 let result = operation(&mut application)?;
                 if matches!(result, MutationResult::Rejected(_)) {
@@ -406,6 +410,7 @@ async fn request_bytes(
 }
 
 pub(crate) struct RepositoryHost {
+    pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
     pub node: OwnerNode,
     pub expirations: tokio::sync::mpsc::Sender<actions::Key>,
 }
@@ -447,7 +452,11 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {
-                    action_recovery::run(&context).await?;
+                    action_recovery::run(
+                        &context,
+                        self.owner.as_ref().and_then(|h| h.executor.as_deref()),
+                    )
+                    .await?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == catalog::CLASS => {
@@ -507,6 +516,7 @@ impl Cell for ApplicationCell {
                     storage,
                     now_ms,
                     owner_epoch: context.identity().map(|identity| identity.epoch),
+                    executor: self.owner.as_ref().and_then(|h| h.executor.as_deref()),
                 };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {
@@ -827,6 +837,7 @@ pub(crate) fn compiled_with_xet_limit(
     owner: Option<Arc<RepositoryHost>>,
     xet_limit: u64,
 ) -> Result<Arc<dyn Application>> {
+    let run_owner = owner.clone();
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(mut request) = event else {
@@ -904,10 +915,10 @@ pub(crate) fn compiled_with_xet_limit(
             }))
         })
         .map_err(Error::sdk)?
-        .cell(actions::CLASS, |_, _| {
+        .cell(actions::CLASS, move |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: actions::CLASS,
-                owner: None,
+                owner: run_owner.clone(),
                 database_budget: None,
             }))
         })

@@ -744,6 +744,9 @@ pub(in crate::cells) fn dispatch_read(
         actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),
+        actions::permits::Authority::ID => {
+            invoke_read::<actions::permits::Authority>(context, input)
+        }
         actions::permits::Active::ID => invoke_read::<actions::permits::Active>(context, input),
         file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
         file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),

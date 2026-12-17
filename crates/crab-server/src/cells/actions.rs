@@ -70,6 +70,7 @@ pub(crate) struct Run {
     pub commit: String,
     pub owner_epoch: u32,
     pub plan_digest: String,
+    pub enrollment: Option<String>,
     pub queued_ms: i64,
     pub source_expires_ms: i64,
     pub queue_deadline_ms: i64,
@@ -192,6 +193,25 @@ fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
     ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
 }
 
+// An alarm may lose the grant while awaiting the Repository. Persist
+// entry into the provider gate before opening. A revoked job without this
+// marker can release an unbound claim without inferring anything from RPCs.
+pub(super) fn begin_open(ctx: &Transaction<'_>, job: usize, name: &str) -> Result<()> {
+    if !permits(ctx)?.contains(&job) {
+        return Err(Error::RequestConflict);
+    }
+    let key = format!("actions/v1/open/{job:02}");
+    match ctx.document::<String>(&key)? {
+        Some(saved) if saved != name => Err(Error::RequestConflict),
+        Some(_) => Ok(()),
+        None => ctx.put_document(&key, &name),
+    }
+}
+
+pub(super) fn opening(ctx: &Transaction<'_>, job: usize) -> Result<Option<String>> {
+    ctx.document(&format!("actions/v1/open/{job:02}"))
+}
+
 impl Mutation for Grant {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 3;
@@ -222,6 +242,9 @@ impl Mutation for Grant {
         }
         if held != jobs {
             ctx.put_document(PERMITS, &jobs)?;
+            if run.enrollment.is_some() {
+                ctx.set_alarm(Some(ctx.now_ms()))?;
+            }
             advance_revision(ctx)?;
         }
         Ok(MutationResult::Success(run.key))
@@ -461,6 +484,7 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
 }
 
 pub(super) enum Work {
+    Dispatch(Run, usize),
     Retire(Run, BTreeSet<usize>),
     Finish(Run),
 }
@@ -479,6 +503,14 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
                 ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 30_000)))?;
                 return Ok(Some(Work::Retire(run, jobs)));
             }
+            if run.enrollment.is_some()
+                && let Some(job) = permits(ctx)?.first().copied()
+            {
+                // Keep one outstanding execution at a time per parent. The
+                // durable wake also covers a lost start, submit or result reply.
+                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 3000)))?;
+                return Ok(Some(Work::Dispatch(run, job)));
+            }
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
             return Ok(None);
         }
@@ -488,13 +520,18 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     Ok(Some(Work::Finish(run)))
 }
 
-pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, deadline: i64) -> Result<()> {
+pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, run: &Run) -> Result<()> {
     // A cancellation can add another target or finish the run during the RPC.
     if ctx.document::<Terminal>(RESULT)?.is_none()
         && ctx.document::<BTreeSet<usize>>(RETIRING)?.as_ref() == Some(jobs)
     {
         ctx.delete_document(RETIRING)?;
-        ctx.set_alarm(Some(deadline))?;
+        let wake = if run.enrollment.is_some() {
+            ctx.now_ms()
+        } else {
+            run.queue_deadline_ms
+        };
+        ctx.set_alarm(Some(wake))?;
     }
     Ok(())
 }

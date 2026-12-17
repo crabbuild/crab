@@ -1103,3 +1103,111 @@ jobs:
     assert!(lookup().await.executing.is_empty());
     stop(node.node).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
+    use super::repository::actions::permits::{Active, Authority, Evidence};
+    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+    use std::time::Duration;
+
+    let repository = Uuid::now_v7();
+    let source =
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let issuer = SigningKey::from_bytes(&[11; 32]);
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let public =
+        |key: &SigningKey| blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string();
+    let options = crate::ActionsExecutorConfig {
+        issuer: public(&issuer),
+        policy: local.path().join("policy.json"),
+        signature: local.path().join("policy.sig"),
+        signing_key: local.path().join("key.der"),
+    };
+    let expires = unix_now_ms().unwrap() + 120000;
+    let document = serde_json::to_vec(&serde_json::json!({
+        "profile":"crab-shell-v1", "repository":repository, "owner_epoch":1,
+        "commit":"a".repeat(40), "plan_digest":plan.digest().unwrap(),
+        "executor":public(&key), "image":format!("sha256:{}", "5".repeat(64)),
+        "fence_image":format!("sha256:{}", "6".repeat(64)), "expires_ms":expires,
+    }))
+    .unwrap();
+    std::fs::write(&options.policy, &document).unwrap();
+    std::fs::write(&options.signing_key, key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    std::fs::write(&options.signature, key.sign(&document).to_bytes()).unwrap();
+    assert!(enrollment::Enrollment::load(&options).await.is_err());
+    std::fs::write(&options.signature, issuer.sign(&document).to_bytes()).unwrap();
+    let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
+    let (expirations, _receiver) = tokio::sync::mpsc::channel(1);
+    let host = application::RepositoryHost {
+        executor: Some(executor.clone()),
+        node: application::OwnerNode {
+            name: "runner".into(),
+            advertise: "localhost".into(),
+            generation: "1".into(),
+        },
+        expirations,
+    };
+    let application = application::compiled(Some(Arc::new(host))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // The local node has no container service. Stop at the durable open
+    // intent. The Linux probe exercises the actual provider operations.
+    let node = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        application,
+    )
+    .await;
+    let client = &node.client;
+    client.initialize(repository).await.unwrap();
+    let other = submit(client, repository, &source.replace("hi", "different")).await;
+    assert!(other.run.enrollment.is_none());
+    let row = submit(client, repository, source).await;
+    assert!(executor.authorizes(&row.run, unix_now_ms().unwrap()));
+    assert!(!executor.authorizes(&row.run, expires));
+    let mut moved = row.run.clone();
+    moved.owner_epoch += 1;
+    assert!(!executor.authorizes(&moved, unix_now_ms().unwrap()));
+    let permit = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut active = client
+                .query::<Active>(repository, None, row.run.clone())
+                .await
+                .unwrap()
+                .output;
+            if let Some(permit) = active.pop() {
+                break permit;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(permit.evidence, Evidence::Open));
+    assert_eq!(permit.assignment.executor, public(&key));
+    let mut assignment = permit.assignment;
+    let (_, until) = client
+        .query::<Authority>(repository, None, assignment.clone())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(until <= expires && until > unix_now_ms().unwrap());
+    assignment.executor = public(&issuer);
+    assert!(matches!(
+        client
+            .query::<Authority>(repository, None, assignment)
+            .await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(
+        client
+            .query::<Active>(repository, None, other.run)
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
+    stop(node.node).await;
+}

@@ -223,6 +223,42 @@ async fn launch(host: native::Prepared) -> (Node, String) {
     (node, host.url)
 }
 
+pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
+    let profile = Profile::load();
+    let digest = digest(profile.image.as_bytes());
+    let registry = Registry::new(|ctx, event| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let parent = ctx.namespace("PARENTS")?.get_by_name("probe");
+            Ok(Output::Http(parent.fetch(&ctx, request).await?))
+        })
+    })
+    .cell("Parent", |_, _| {
+        Ok(Arc::new(Parent {
+            executor: "workspace".into(),
+        }))
+    })
+    .unwrap();
+    let app = sandbox::application(Arc::new(registry), digest).unwrap();
+    let mut host = native::prepare_named(
+        path,
+        app,
+        native::SCRIPT,
+        vec!["Parent".into()],
+        vec![("PARENTS".into(), "Parent".into())],
+    )
+    .await
+    .unwrap();
+    host.config.runtime.handler_budget = Duration::from_secs(10);
+    host.config.actor.core.operation_deadline_ms = Some(15_000);
+    host.services.containers =
+        Some(sandbox::engine(&mut host.graph, profile.image.clone(), profile.fence).unwrap());
+    let (node, address) = launch(host).await;
+    (node, address, profile.image)
+}
+
 pub(super) async fn start(path: &Path, stall_start: bool) -> (Node, String, String) {
     let profile = Profile::load();
     let mut host = profile.prepare(path, native::SCRIPT, stall_start).await;

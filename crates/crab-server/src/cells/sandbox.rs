@@ -1,0 +1,87 @@
+//! Cellar host wiring shared by serving and the disposable Linux qualification.
+use cellar::sdk::{
+    Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture, Invocation, Output,
+    containers::SandboxExecutor,
+};
+use std::{future::Future, sync::Arc};
+
+pub(super) const CLASS: &str = "ActionSandbox";
+pub(super) const BINDING: &str = "SANDBOXES";
+
+type SdkResult<T> = <HandlerFuture<T> as Future>::Output;
+
+pub(super) fn engine(
+    graph: &mut DeploymentGraph,
+    image: String,
+    fence: String,
+) -> SdkResult<cellar::container::EngineOptions> {
+    let deployment = &mut graph.primary;
+    deployment.options.do_classes.push(CLASS.into());
+    deployment
+        .options
+        .bindings
+        .push((BINDING.into(), CLASS.into()));
+    deployment
+        .containers
+        .push(cellar::container::ContainerSpec {
+            class_name: CLASS.into(),
+            image,
+            instance_type: Some("basic".into()),
+            max_instances: Some(2),
+            runtime: Some("runsc".into()),
+            exposed_ports: Vec::new(),
+        });
+    deployment.fence_image = Some(fence);
+    Ok(cellar::container::EngineOptions {
+        capacity: Some(cellar::container::CapacityLimits::new(2, 1 << 30)?),
+        socket: "/var/run/docker.sock".into(),
+        namespace: None,
+        runtime: None,
+        dns: Vec::new(),
+        network_helper: None,
+    })
+}
+
+pub(super) fn application(
+    application: Arc<dyn Application>,
+    digest: String,
+) -> SdkResult<Arc<dyn Application>> {
+    let executor = cellar_container::ChildExecutor::native_with_executions(digest)?;
+    Ok(Arc::new(Enrolled {
+        application,
+        executor: Arc::new(executor),
+    }))
+}
+
+// Cellar's Registry owns the existing business cells. The execution class
+// has only a host-authenticated sandbox executor and no fetch factory.
+struct Enrolled {
+    application: Arc<dyn Application>,
+    executor: Arc<dyn SandboxExecutor>,
+}
+
+impl Application for Enrolled {
+    fn sandbox_executor(&self, class: &str) -> Option<Arc<dyn SandboxExecutor>> {
+        (class == CLASS).then(|| self.executor.clone())
+    }
+
+    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> SdkResult<()> {
+        self.application.validate_deployment(deployment)
+    }
+
+    fn rpc_catalog(&self) -> Option<&cellar::sdk::rpc::Catalog> {
+        self.application.rpc_catalog()
+    }
+
+    fn supports_cell(&self, class: &str) -> bool {
+        self.application.supports_cell(class)
+    }
+
+    fn create_cell(&self, context: Context, identity: &CellIdentity) -> SdkResult<Arc<dyn Cell>> {
+        self.application.create_cell(context, identity)
+    }
+
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        self.application.clone().invoke(context, event)
+    }
+}
