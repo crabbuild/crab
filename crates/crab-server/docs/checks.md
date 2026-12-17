@@ -477,7 +477,7 @@ Runtime outputs remain unknown until their producer settles.
   dependency outputs and observations for preceding named steps. It
   resolves environment entries in workflow, job, prior environment file
   and step order. After failure, steps without an explicit status check
-  are skipped. This does not enable execution of submitted workflows.
+  are skipped. Preparing a step grants no launch authority.
 
 - All events expose the top-level `github.workflow` name or file path.
   Manual and push events provide `github.event_name`, `github.ref` and
@@ -574,8 +574,16 @@ Success and replay return 204. The run retains
 `{"expired":{"transaction":"…"}}` and its original submission receipt.
 Cleanup never scans idle repositories. Git GC still applies its normal grace period.
 
-**Execution remains disabled.** The queue deadline
-is one hour. No repository commands run and no merge check is issued.
+**Execution is off by default.** The queue deadline is one hour or the
+signed approval expiry, whichever comes first. No merge check is issued.
+[Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
+operator authorize a specific commit and expanded plan for short shell
+jobs. An authorized submission returns `execution_enabled: true`. Each
+job gets an empty workspace. No checkout, credentials or Internet access
+are provided. The profile permits one shell step per job. A different
+plan, commit or ownership epoch stays in the planning queue. Discovery
+and preview always return `execution_enabled: false`.
+
 Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
 at `v4` or the corresponding full commit SHA in the
 [qualification inventory](../tests/actions/inputs.sha256). A new reservation

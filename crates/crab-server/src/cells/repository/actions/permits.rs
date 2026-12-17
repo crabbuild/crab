@@ -11,7 +11,7 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
-    fn name(&self) -> Result<String> {
+    pub(in crate::cells) fn name(&self) -> Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
     }
 }
@@ -21,13 +21,14 @@ impl Assignment {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Evidence {
     Open,
+    NotStarted,
     OpenRefused(SandboxFailureKind),
     Catalog(SandboxAllocation),
 }
 
 impl Evidence {
     fn released(&self) -> bool {
-        matches!(self, Self::OpenRefused(_))
+        matches!(self, Self::NotStarted | Self::OpenRefused(_))
             || matches!(self, Self::Catalog(child) if child.state == SandboxAllocationState::Deleted)
     }
 }
@@ -85,6 +86,52 @@ impl Read for Active {
     }
 }
 
+// Unlike the cleanup read, this gate requires a current owner, an
+// acknowledged grant, and the enrolled host identity on every launch.
+pub(in crate::cells) struct Authority;
+
+impl Read for Authority {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6110;
+    type Input = Assignment;
+    type Output = Option<(Evidence, i64)>;
+
+    fn execute(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<Self::Output> {
+        let id = assignment.run.key.run;
+        let job = assignment.job;
+        let row = Lookup::execute(ctx, id)?.ok_or(Error::RequestConflict)?;
+        let executor = ctx.executor.ok_or(Error::AccessDenied)?;
+        if row.run != assignment.run
+            || row.pending
+            || row.grant_at.is_some()
+            || !row.permitted.contains(&job)
+            || !executor.authorizes(&row.run, ctx.now_ms())
+            || assignment.executor != executor.executor()
+            || !state(ctx)?.is_some_and(|state| state.eligible(&row, ctx.now_ms()))
+        {
+            return Err(Error::RequestConflict);
+        }
+        let Some(saved) = ctx.document::<ExecutorPermit>(&receipt_key(id, job))? else {
+            return Ok(None);
+        };
+        let lease = row
+            .leases
+            .get(&job)
+            .filter(|l| l.live(ctx.now_ms()))
+            .ok_or(Error::RequestConflict)?;
+        if saved.assignment != assignment
+            || !row.executing.contains(&job)
+            || saved.evidence.released()
+        {
+            return Err(Error::RequestConflict);
+        }
+        Ok(Some((
+            saved.evidence,
+            lease.until.min(executor.expires_ms()),
+        )))
+    }
+}
+
 impl Mutation for ExecutorPermit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6105;
@@ -120,6 +167,13 @@ impl Mutation for ExecutorPermit {
         }
         match (prior.map(|p| p.evidence), &input.evidence) {
             (None, Evidence::Open) => {
+                if run.enrollment.is_some()
+                    && ctx.executor.is_none_or(|e| {
+                        !e.authorizes(run, ctx.now_ms()) || e.executor() != assignment.executor
+                    })
+                {
+                    return Err(Error::RequestConflict);
+                }
                 let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
                 if row.pending
                     || row.grant_at.is_some()
@@ -131,13 +185,21 @@ impl Mutation for ExecutorPermit {
                 {
                     return Err(Error::RequestConflict);
                 }
-                row.renew(ctx, job, 0, run.deadline_ms)?;
+                let expiry = ctx
+                    .executor
+                    .map_or(run.deadline_ms, |host| host.expires_ms());
+                row.renew(ctx, job, 0, expiry)?;
                 schedule(ctx)?;
             }
             (
                 Some(Evidence::Open),
                 Evidence::OpenRefused(SandboxFailureKind::Capacity | SandboxFailureKind::Refused),
             ) => {}
+            (Some(Evidence::Open), Evidence::NotStarted)
+                if run.enrollment.is_some()
+                    && (row.stop.is_some()
+                        || !row.permitted.contains(&job)
+                        || !row.leases.contains_key(&job)) => {}
             (Some(Evidence::Open), Evidence::Catalog(child))
                 if child.name == name
                     && child.generation > 0

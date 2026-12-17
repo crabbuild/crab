@@ -295,6 +295,8 @@ pub struct StorageConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CellsConfig {
+    /// Optional signed approval for the dedicated Actions sandbox.
+    pub actions_executor: Option<ActionsExecutorConfig>,
     pub data_dir: PathBuf,
     pub local_disk_limit_bytes: u64,
     pub peer_advertise: Url,
@@ -307,6 +309,16 @@ pub struct CellsConfig {
     pub peer_ca: PathBuf,
     #[serde(default)]
     pub durability: CellDurabilityMode,
+}
+
+/// Local trust root and key material for one signed Actions deployment.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsExecutorConfig {
+    pub issuer: String,
+    pub policy: PathBuf,
+    pub signature: PathBuf,
+    pub signing_key: PathBuf,
 }
 
 /// Proof required before the Cell runtime acknowledges a mutation.

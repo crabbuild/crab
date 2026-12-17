@@ -107,6 +107,28 @@ impl Observation {
 }
 
 impl Plan {
+    // One managed execution runs one shell step in a fresh workspace.
+    // Never silently drop an action, a second step or a requested directory.
+    pub(crate) fn supports_shell_executor(&self) -> bool {
+        self.pins.is_empty()
+            && self.sources.values().all(|source| {
+                let Ok((doc, _)) = source::parse(source, &mut None) else {
+                    return false;
+                };
+                doc["defaults"]["run"]["working-directory"].is_null()
+                    && doc["jobs"].as_object().is_some_and(|jobs| {
+                        jobs.values().all(|job| {
+                            job.get("uses").is_some()
+                                || (job["defaults"]["run"]["working-directory"].is_null()
+                                    && job["steps"].as_array().is_some_and(|steps| {
+                                        matches!(steps.as_slice(),
+                        [step] if step["run"].is_string() && step["working-directory"].is_null())
+                                    }))
+                        })
+                    })
+            })
+    }
+
     pub(crate) fn prepare_step(
         &self,
         changes: &BTreeMap<usize, Change>,

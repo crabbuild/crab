@@ -107,8 +107,9 @@ until ActionRun confirms removal or delivers a terminal receipt. The ledger
 counts the union of queued reservations and executor claims. The private
 executor command binds an acknowledged job to the frozen run, executor and
 manifest before open. A second request reconciles the same name. Only a
-definite open refusal before allocation or a later Deleted record for the
-same catalog generation releases that claim. A terminal receipt retries
+proof of a revoked claim before opening, a definite open refusal before
+allocation or a later Deleted record for the same catalog generation
+releases that claim. A terminal receipt retries
 while any claim remains. On a partial cancellation ActionRun schedules
 retirement for the cancelled grants. On timeout or terminal delivery it
 checks every active claim for that attempt. Only the original parent can
@@ -118,8 +119,9 @@ of execution `job` with the assignment's manifest digest. This fences a
 late submit. Even a lost cancel reply proceeds to destroy. Only a matching
 Deleted checkpoint releases capacity. A missing record, changed generation,
 unbound open or unconfirmed destroy retains the charge and the alarm retry.
-The runner that opens children and supplies their first observations is
-still gated.
+The parent records entry into the open operation before calling Cellar.
+After a lost reply it can bind the named first generation during cleanup.
+An uncertain open without a catalog checkpoint stays charged.
 
 Opening a claim starts a 60-second lease capped by the job timeout and
 the run and queue deadlines. The trusted assignment contains a hex Ed25519
@@ -141,6 +143,62 @@ the frozen plan, prior job results and up to 2 KiB of caller observations.
 A skipped step returns null. This read changes no state and grants no
 execution authority. The executor must check the Repository lease before
 dispatch, including while revocation is in transit to ActionRun.
+
+### Actions executor enrollment
+
+Omit `cells.actions_executor` to disable execution. The first profile is
+for operator-reviewed, non-secret shell jobs on a dedicated Linux fleet.
+It requires a local Docker socket, runsc with the qualified 128 MiB root
+overlay, a pinned unprivileged runner image and the Cellar fence image.
+Preload both images. The runner image must provide `/usr/bin/env`,
+`/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
+and an idle entrypoint. Use identical policies, credentials, architecture
+and image IDs on every participating peer. Drain claims before rotating
+or removing the profile. Never give a job the Docker socket or host keys.
+
+1. With execution disabled, submit the intended workflow through the
+   [manual API](docs/checks.md#queue-a-manual-run-for-planning). Review the exact YAML,
+   commit, inputs and expanded jobs. Record `run.key.repository`,
+   `run.owner_epoch`, `run.commit` and `run.plan_digest`. Cancel this
+   planning run. A replay keeps its original approval decision.
+2. The deployment authority signs the exact bytes of a UTF-8 JSON object
+   with Ed25519. Use only these fields.
+
+   | Field | Required value |
+   | --- | --- |
+   | `profile` | `crab-shell-v1` |
+   | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
+   | `commit`, `plan_digest` | Reviewed 40-digit Git ID and 64-digit plan digest |
+   | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
+   | `image`, `fence_image` | Distinct immutable Docker image IDs, each `sha256:` plus 64 hex digits |
+   | `expires_ms` | Absolute expiry in Unix milliseconds |
+
+3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
+   64-digit hex public key, `policy` to the JSON file path, `signature`
+   to the detached 64-byte signature file path and `signing_key` to the
+   private executor key path (PKCS#8 DER). Keep the issuer's private key
+   offline. Startup checks the signature, key pair and profile. Expired
+   approvals cannot admit new work.
+4. Submit with a new submission ID. Check `run.enrollment` for the SHA-256
+   of the signed document and `executor_jobs` for active claims. Approval
+   applies to every matching submission until expiry. A branch move or
+   changed plan requires fresh review.
+
+The ActionRun alarm drives one granted job at a time. Each launch
+rechecks the Repository grant, owner, signed policy and lease after open.
+The profile supports a single `run` step per job, with no working directory
+override or action dependencies. The 60-second lease includes opening
+and collection. The sandbox limits the shell to 30 seconds or the remaining
+lease minus five seconds. Commands inherit a clean environment. Ordinary
+command logs are discarded. Use only non-secret single-line `NAME=value`
+entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector accepts up to
+64 entries, eight directory levels, 4 MiB of regular file content and
+2 KiB of serialized observations. It rejects symlinks and incomplete
+inventories. The server checkpoints each managed frame before acknowledgement
+and signs the result only after observing termination and a drained cursor.
+Invalid or missing evidence cannot report success. Lease loss triggers cleanup.
+
+### Actions source cleanup
 
 The private source cleanup command fences one finished manual run after
 its retention deadline. It keeps the original admission and a permanent

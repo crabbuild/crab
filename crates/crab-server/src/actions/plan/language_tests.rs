@@ -432,3 +432,22 @@ jobs:
         "echo previous-step-failure"
     );
 }
+
+#[test]
+fn shell_profile_never_discards_steps_actions_or_directories() {
+    for (steps, supported) in [
+        ("[{run: echo ok}]", true),
+        ("[{run: echo ok}, {run: echo next}]", false),
+        ("[{uses: actions/checkout@v4}]", false),
+        ("[{run: echo ok, working-directory: src}]", false),
+    ] {
+        let source = format!(
+            "on: workflow_dispatch\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: {steps}"
+        );
+        assert_eq!(
+            fixture(&source).unwrap().supports_shell_executor(),
+            supported,
+            "{steps}"
+        );
+    }
+}

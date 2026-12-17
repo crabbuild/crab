@@ -128,7 +128,7 @@ fn decision(result: Decision) -> Result<Response> {
     match result {
         Decision::Accepted(run) => Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"run":run,"execution_enabled":false})),
+            Json(json!({"run":run,"execution_enabled":run.enrollment.is_some()})),
         )
             .into_response()),
         Decision::Full => Ok((
@@ -492,7 +492,7 @@ pub(super) async fn run(
     }
     if entry.pending {
         return Ok(Json(
-            json!({"run":entry.run,"status":"pending","execution_enabled":false}),
+            json!({"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
         ));
     }
     let target = Address::ActionRun(entry.run.key);
@@ -516,7 +516,7 @@ pub(super) async fn run(
         "run":view.run, "status":view.status, "superseded_by":superseded_by,
         "jobs":view.jobs, "reserved_jobs":reserved_jobs, "permits_pending":pending,
         "executor_jobs":executor_jobs, "source":entry.source,
-        "execution_enabled":false
+        "execution_enabled":view.run.enrollment.is_some()
     })))
 }
 

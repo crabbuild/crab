@@ -373,6 +373,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
             region: None,
         },
         cells: crab_server::CellsConfig {
+            actions_executor: None,
             data_dir: "/var/lib/crab/cells".into(),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: "https://10.42.3.17:8789".parse().unwrap(),
