@@ -24,12 +24,14 @@ use crate::{
         package_registry::{
             RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
             artifacts::{
-                GetPackageDetail, GetPackageDetailInput, ListPackageSummaries, PackageAssetRecord,
-                PackageSummary, PackageTagHistoryEntry, PackageTagView, PackageVersionActionInput,
-                PackageVersionRecord, PublishPackageAsset, PublishPackageAssetInput,
-                PublishPackageOutcome, RestorePackageVersion, RestorePackageVersionOutcome,
-                SetPackageTag, SetPackageTagInput, SetPackageTagOutcome, SetPackageYank,
-                SetPackageYankInput, SoftDeletePackageVersion,
+                GetPackageDetail, GetPackageDetailInput, ListPackageSummaries, ListPackageTags,
+                ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
+                ListVersionSummariesInput, PackageAssetRecord, PackageDetail, PackageSummary,
+                PackageTagView, PackageVersionActionInput, PackageVersionRecord,
+                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
+                RestorePackageVersion, RestorePackageVersionOutcome, SetPackageTag,
+                SetPackageTagInput, SetPackageTagOutcome, SetPackageYank, SetPackageYankInput,
+                SoftDeletePackageVersion, VersionSummaryPage,
             },
             blobs::{BlobRecord, BlobStorageKind},
             manifests::{
@@ -49,8 +51,9 @@ use crate::{
         CreatedRegistryToken, ECOSYSTEM_OCI, MAX_YANK_REASON_BYTES, PackageError, cell_identity,
         cells, create_registry, create_registry_token, get_registry_by_id, list_owner_registries,
         list_registry_tokens, oci::auth::authorize_owner_management, package_storage, protocols,
-        retention, retire_registry, revoke_registry_token, update_registry_policy,
-        valid_image_name, valid_sha256_digest, valid_tag, xet::XetRecipeSummary,
+        resolve_registry, retention, retire_registry, revoke_registry_token,
+        update_registry_policy, valid_image_name, valid_sha256_digest, valid_tag,
+        xet::XetRecipeSummary,
     },
     server::Server,
 };
@@ -63,6 +66,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/api/owners/{owner}/package-registries",
             get(list_registries).post(create_registry_handler),
+        )
+        .route(
+            "/api/owners/{owner}/package-registries/{slug}",
+            get(get_owner_registry_handler),
         )
         .route(
             "/api/package-registries/{registry_id}",
@@ -112,7 +119,11 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         )
         .route(
             "/api/package-registries/{registry_id}/packages/versions",
-            delete(delete_package_version_handler),
+            get(list_package_versions_handler).delete(delete_package_version_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/packages/files",
+            get(list_package_files_handler),
         )
         .route(
             "/api/package-registries/{registry_id}/packages/versions/restore",
@@ -387,6 +398,23 @@ async fn create_registry_handler(
     )
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// One registry by its slug, so a link to any registry opens without paging
+/// through the owner's list.
+async fn get_owner_registry_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, slug)): Path<(String, String)>,
+) -> Result<Json<RegistryRecord>, ApiPkgError> {
+    let _actor = authorize_owner_management(&server, &principal, &owner, false).await?;
+    let route = resolve_registry(&server, &owner, &slug)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let record = get_registry_by_id(&server, route.registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    Ok(Json(record))
 }
 
 async fn get_registry_handler(
@@ -1302,7 +1330,7 @@ async fn list_packages_handler(
 struct PackageDetailQuery {
     package: String,
     #[serde(default)]
-    include_deleted: bool,
+    version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1315,20 +1343,23 @@ struct PackageAssetView {
 }
 
 #[derive(Serialize)]
-struct PackageVersionDetailView {
-    record: PackageVersionRecord,
-    assets: Vec<PackageAssetView>,
-    tags: Vec<PackageTagView>,
+struct PackageFilesResponse {
+    files: Vec<PackageAssetView>,
+    more: bool,
 }
 
+/// The package page: one version with the first page of its files, and
+/// counts over every version. The version list pages on its own route, so
+/// choosing a version keeps the list's place.
 #[derive(Serialize)]
 struct PackageDetailResponse {
     registry: RegistryRecord,
     package: String,
     display_name: String,
-    versions: Vec<PackageVersionDetailView>,
+    #[serde(flatten)]
+    detail: PackageDetail,
+    files: PackageFilesResponse,
     tags: Vec<PackageTagView>,
-    tag_history: Vec<PackageTagHistoryEntry>,
 }
 
 async fn package_detail_handler(
@@ -1344,70 +1375,166 @@ async fn package_detail_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let _actor = authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    let address = Address::PackageRegistry(registry_id);
     let detail = cells(&server)?
         .query::<GetPackageDetail>(
-            Address::PackageRegistry(registry_id),
+            address,
             None,
             GetPackageDetailInput {
-                package: query.package,
-                include_deleted: query.include_deleted,
+                package: query.package.clone(),
+                version: query.version,
             },
         )
         .await?
         .output
         .ok_or(PackageError::NotFound)?;
-
-    let blob_by_digest: HashMap<&str, &BlobRecord> = detail
-        .blobs
-        .iter()
-        .map(|blob| (blob.digest.as_str(), blob))
-        .collect();
-    let storage = package_storage(&server)?;
-
-    let mut versions = Vec::with_capacity(detail.versions.len());
-    for ver in detail.versions {
-        let mut assets = Vec::with_capacity(ver.assets.len());
-        for asset in ver.assets {
-            let blob = blob_by_digest.get(asset.digest.as_str());
-            let storage_kind = blob.map_or(BlobStorageKind::Whole, |b| b.storage_kind);
-            let xet_recipe = if let Some(b) = blob
-                && b.storage_kind == BlobStorageKind::Xet
-            {
-                storage
-                    .read_xet_recipe_summary(registry.id, b.storage_generation, b.locator_id)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            let download_path = build_asset_download_path(
-                &registry,
-                &detail.package,
-                &ver.record.version,
-                &asset.filename,
-            );
-            assets.push(PackageAssetView {
-                record: asset,
-                storage_kind,
-                xet_recipe,
-                download_path,
-            });
-        }
-        versions.push(PackageVersionDetailView {
-            record: ver.record,
-            assets,
-            tags: ver.tags,
-        });
-    }
-
+    let files = package_files(
+        &server,
+        &registry,
+        &query.package,
+        &detail.version.version,
+        None,
+    )
+    .await?;
+    let tags = cells(&server)?
+        .query::<ListPackageTags>(address, None, query.package.clone())
+        .await?
+        .output;
     Ok(Json(PackageDetailResponse {
         registry,
-        package: detail.package,
-        display_name: detail.display_name,
-        versions,
-        tags: detail.tags,
-        tag_history: detail.tag_history,
+        package: query.package,
+        display_name: detail.version.display_name.clone(),
+        detail,
+        files,
+        tags,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageVersionsQuery {
+    package: String,
+    /// The publication time and version of the previous page's last version.
+    #[serde(default)]
+    before_ms: Option<u64>,
+    #[serde(default)]
+    before_version: Option<String>,
+}
+
+async fn list_package_versions_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<PackageVersionsQuery>,
+) -> Result<Json<VersionSummaryPage>, ApiPkgError> {
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let _actor = authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    let before = match (query.before_ms, query.before_version) {
+        (Some(before_ms), Some(version)) => Some((before_ms, version)),
+        (None, None) => None,
+        _ => {
+            return Err(PackageError::Invalid(
+                "a version cursor needs both before_ms and before_version",
+            )
+            .into());
+        }
+    };
+    let page = cells(&server)?
+        .query::<ListVersionSummaries>(
+            Address::PackageRegistry(registry_id),
+            None,
+            ListVersionSummariesInput {
+                package: query.package,
+                before,
+            },
+        )
+        .await?
+        .output;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageFilesQuery {
+    package: String,
+    version: String,
+    /// The previous page's last file name.
+    #[serde(default)]
+    after: Option<String>,
+}
+
+async fn list_package_files_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<PackageFilesQuery>,
+) -> Result<Json<PackageFilesResponse>, ApiPkgError> {
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    let _actor = authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    let files = package_files(
+        &server,
+        &registry,
+        &query.package,
+        &query.version,
+        query.after,
+    )
+    .await?;
+    Ok(Json(files))
+}
+
+/// A page of one version's files. Each Xet file costs a storage read for its
+/// recipe summary, which the page's row limit bounds.
+async fn package_files(
+    server: &Server,
+    registry: &RegistryRecord,
+    package: &str,
+    version: &str,
+    after: Option<String>,
+) -> Result<PackageFilesResponse, ApiPkgError> {
+    let page = cells(server)?
+        .query::<ListVersionFiles>(
+            Address::PackageRegistry(registry.id),
+            None,
+            ListVersionFilesInput {
+                package: package.to_owned(),
+                version: version.to_owned(),
+                after,
+            },
+        )
+        .await?
+        .output;
+    let storage = package_storage(server)?;
+    let mut files = Vec::with_capacity(page.files.len());
+    for file in page.files {
+        let xet_recipe = match &file.blob {
+            Some(blob) if blob.storage_kind == BlobStorageKind::Xet => storage
+                .read_xet_recipe_summary(registry.id, blob.storage_generation, blob.locator_id)
+                .await
+                .ok(),
+            _ => None,
+        };
+        files.push(PackageAssetView {
+            storage_kind: file
+                .blob
+                .map_or(BlobStorageKind::Whole, |blob| blob.storage_kind),
+            xet_recipe,
+            download_path: build_asset_download_path(
+                registry,
+                package,
+                version,
+                &file.record.filename,
+            ),
+            record: file.record,
+        });
+    }
+    Ok(PackageFilesResponse {
+        files,
+        more: page.more,
+    })
 }
 
 fn build_asset_download_path(

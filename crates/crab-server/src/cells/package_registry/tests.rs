@@ -3,10 +3,12 @@ use uuid::Uuid;
 use super::{
     CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
     artifacts::{
-        ListPackageFiles, ListPackageFilesInput, ListPackageVersions, ListPackageVersionsInput,
-        ListRegistryVersions, ListRegistryVersionsInput, PublishPackageAsset,
+        GetPackageDetail, GetPackageDetailInput, ListPackageFiles, ListPackageFilesInput,
+        ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
+        ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
+        ListVersionSummariesInput, PackageVersionActionInput, PublishPackageAsset,
         PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
-        ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput,
+        ResolvePackageAssetInput, SetPackageYank, SetPackageYankInput, SoftDeletePackageVersion,
     },
     blobs::{
         BlobStorageKind, CommitDirectBlob, CommitDirectBlobInput, GetRepoBlob, GetRepoBlobInput,
@@ -1032,6 +1034,249 @@ async fn asset_lookups_match_any_combination_of_keys() {
             Some("1.0.0 b.crate".to_owned()),
             None,
         ]
+    );
+    shutdown(node).await;
+}
+
+async fn soft_delete(node: &runtime::RunningCells, addr: Address, version: &str) {
+    node.client
+        .command::<SoftDeletePackageVersion>(
+            addr,
+            id(),
+            PackageVersionActionInput {
+                package: "crab".into(),
+                version: version.into(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// The package page lists every version, newest first and deleted ones
+/// included, a page at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_summaries_list_every_version_newest_first() {
+    let assets = (0..205)
+        .map(|n| asset("crab", &format!("1.0.{n:03}")))
+        .collect();
+    let (_local, node, addr) = registry_with("npm", assets).await;
+    soft_delete(&node, addr, "1.0.150").await;
+
+    let mut pages = Vec::new();
+    let mut before = None;
+    loop {
+        let page = node
+            .client
+            .query::<ListVersionSummaries>(
+                addr,
+                None,
+                ListVersionSummariesInput {
+                    package: "crab".into(),
+                    before,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        before = page
+            .versions
+            .last()
+            .map(|version| (version.created_at_ms, version.version.clone()));
+        pages.push(page.versions);
+        if !page.more {
+            break;
+        }
+    }
+    let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+    let listed: Vec<String> = pages
+        .iter()
+        .flatten()
+        .map(|version| {
+            let deleted = if version.deleted_at_ms.is_some() {
+                " deleted"
+            } else {
+                ""
+            };
+            format!("{} {}{deleted}", version.version, version.asset_count)
+        })
+        .collect();
+    let expected: Vec<String> = (0..205)
+        .rev()
+        .map(|n| format!("1.0.{n:03} 1{}", if n == 150 { " deleted" } else { "" }))
+        .collect();
+    assert_eq!((sizes, listed), (vec![100, 100, 5], expected));
+    shutdown(node).await;
+}
+
+/// The package page describes the chosen version, deleted or not, and
+/// otherwise the newest version that is not deleted, with counts over every
+/// version.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_detail_describes_one_version_with_counts_over_all() {
+    let assets = vec![
+        asset("crab", "1.0.0"),
+        PublishPackageAssetInput {
+            filename: "a.tgz".into(),
+            allow_multi_asset: true,
+            ..asset("crab", "2.0.0")
+        },
+        PublishPackageAssetInput {
+            filename: "b.tgz".into(),
+            allow_multi_asset: true,
+            ..asset("crab", "2.0.0")
+        },
+        asset("crab", "3.0.0"),
+    ];
+    let (_local, node, addr) = registry_with("npm", assets).await;
+    node.client
+        .command::<SetPackageYank>(
+            addr,
+            id(),
+            SetPackageYankInput {
+                package: "crab".into(),
+                version: "1.0.0".into(),
+                yanked: true,
+                reason: None,
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    soft_delete(&node, addr, "3.0.0").await;
+
+    let mut described = Vec::new();
+    for version in [None, Some("3.0.0"), Some("9.9.9")] {
+        let detail = node
+            .client
+            .query::<GetPackageDetail>(
+                addr,
+                None,
+                GetPackageDetailInput {
+                    package: "crab".into(),
+                    version: version.map(str::to_owned),
+                },
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        described.push((
+            detail.version.version,
+            detail.asset_count,
+            detail.total_size_bytes,
+            (
+                detail.version_count,
+                detail.yanked_count,
+                detail.deleted_count,
+            ),
+        ));
+    }
+    assert_eq!(
+        described,
+        [
+            ("2.0.0".to_owned(), 2, 20, (3, 1, 1)),
+            ("3.0.0".to_owned(), 1, 10, (3, 1, 1)),
+            ("2.0.0".to_owned(), 2, 20, (3, 1, 1)),
+        ]
+    );
+    shutdown(node).await;
+}
+
+/// One version's files page through by name, each with the blob that stores
+/// it, after the version is deleted too.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_files_page_through_every_file_of_a_deleted_version() {
+    let assets = (0..150)
+        .map(|n| PublishPackageAssetInput {
+            filename: format!("file-{n:03}"),
+            allow_multi_asset: true,
+            ..asset("crab", "1.0.0")
+        })
+        .collect();
+    let (_local, node, addr) = registry_with("maven", assets).await;
+    soft_delete(&node, addr, "1.0.0").await;
+
+    let mut pages = Vec::new();
+    let mut after = None;
+    loop {
+        let page = node
+            .client
+            .query::<ListVersionFiles>(
+                addr,
+                None,
+                ListVersionFilesInput {
+                    package: "crab".into(),
+                    version: "1.0.0".into(),
+                    after,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        after = page.files.last().map(|file| file.record.filename.clone());
+        pages.push(
+            page.files
+                .iter()
+                .filter(|file| file.blob.is_some())
+                .map(|file| file.record.filename.clone())
+                .collect::<Vec<_>>(),
+        );
+        if !page.more {
+            break;
+        }
+    }
+    let expected: Vec<String> = (0..150).map(|n| format!("file-{n:03}")).collect();
+    assert_eq!(pages, [&expected[..100], &expected[100..]]);
+    shutdown(node).await;
+}
+
+/// The package page's reads fit a reply however large each version's record
+/// is, where one read of every version's record would not.
+#[tokio::test(flavor = "multi_thread")]
+async fn package_page_reads_fit_versions_at_the_record_limit() {
+    // A control character takes six bytes once escaped in a reply, so each
+    // version encodes to just under its limit.
+    let description = "\u{1}".repeat(170_000);
+    let assets = ["1.0.0", "2.0.0", "3.0.0"].map(|version| PublishPackageAssetInput {
+        description: description.clone(),
+        ..asset("crab", version)
+    });
+    let (_local, node, addr) = registry_with("npm", assets.into()).await;
+    let detail = node
+        .client
+        .query::<GetPackageDetail>(
+            addr,
+            None,
+            GetPackageDetailInput {
+                package: "crab".into(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let versions = node
+        .client
+        .query::<ListVersionSummaries>(
+            addr,
+            None,
+            ListVersionSummariesInput {
+                package: "crab".into(),
+                before: None,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        (
+            detail.version.version,
+            versions.versions.len(),
+            versions.more
+        ),
+        ("3.0.0".to_owned(), 3, false)
     );
     shutdown(node).await;
 }

@@ -10,8 +10,9 @@ use crate::cells::{
     package_registry::{
         CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
         artifacts::{
-            GetPackageDetail, GetPackageDetailInput, PublishPackageAsset, PublishPackageAssetInput,
-            SetPackageTag, SetPackageTagInput, SetPackageYank, SetPackageYankInput,
+            ListPackageVersions, ListPackageVersionsInput, PublishPackageAsset,
+            PublishPackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
+            SetPackageYankInput,
         },
         blobs::BlobStorageKind,
     },
@@ -403,21 +404,20 @@ async fn applying_saved_retention_rules_removes_due_versions() {
         .unwrap();
     let live: Vec<String> = node
         .client
-        .query::<GetPackageDetail>(
+        .query::<ListPackageVersions>(
             addr,
             None,
-            GetPackageDetailInput {
+            ListPackageVersionsInput {
                 package: "a".into(),
-                include_deleted: false,
+                after: None,
             },
         )
         .await
         .unwrap()
         .output
-        .unwrap()
         .versions
         .into_iter()
-        .map(|detail| detail.record.version)
+        .map(|record| record.version)
         .collect();
 
     assert_eq!(live, ["3.0.0"]);

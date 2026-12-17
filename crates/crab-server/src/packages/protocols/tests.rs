@@ -99,6 +99,19 @@ fn basic(secret: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("crab:{secret}")))
 }
 
+async fn get(app: &Router, uri: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 async fn send(
     app: &Router,
     method: &str,
@@ -276,7 +289,7 @@ async fn protocols_pypi_xet_simple_api_yank_and_management() {
             Request::builder()
                 .method("GET")
                 .uri(format!(
-                    "/api/package-registries/{}/packages/detail?package=acme-model-kit&include_deleted=true",
+                    "/api/package-registries/{}/packages/detail?package=acme-model-kit",
                     reg.id
                 ))
                 .header("host", "localhost:8788")
@@ -287,12 +300,35 @@ async fn protocols_pypi_xet_simple_api_yank_and_management() {
         .unwrap();
     assert_eq!(detail_resp.status(), StatusCode::OK);
     let detail = json_body(detail_resp).await;
-    assert_eq!(detail["versions"][0]["assets"][0]["storage_kind"], "xet");
+    assert_eq!(detail["files"]["files"][0]["storage_kind"], "xet");
     assert!(
-        detail["versions"][0]["assets"][0]["xet_recipe"]["chunk_count"]
+        detail["files"]["files"][0]["xet_recipe"]["chunk_count"]
             .as_u64()
             .unwrap()
             >= 1
+    );
+    // The package page pages versions and files on their own routes.
+    for (route, field) in [
+        ("versions?package=acme-model-kit", "versions"),
+        ("files?package=acme-model-kit&version=0.4.2", "files"),
+    ] {
+        let page = get(
+            &app,
+            &format!("/api/package-registries/{}/packages/{route}", reg.id),
+        )
+        .await;
+        assert_eq!(
+            json_body(page).await[field].as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+    let half_cursor = format!(
+        "/api/package-registries/{}/packages/versions?package=acme-model-kit&before_ms=1",
+        reg.id
+    );
+    assert_eq!(
+        get(&app, &half_cursor).await.status(),
+        StatusCode::BAD_REQUEST
     );
 
     let yank = app
@@ -637,6 +673,56 @@ async fn protocols_npm_cargo_maven_and_generic_roundtrip() {
         .unwrap();
     assert_eq!(rest_ver.status(), StatusCode::OK);
 
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_registry_list_pages_through_every_registry() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    for slug in ["alpha", "beta", "gamma"] {
+        create_registry(&app, "acme", slug, "generic", RegistryVisibility::Private).await;
+    }
+    let mut pages = Vec::new();
+    let mut after = String::new();
+    loop {
+        let uri = format!("/api/owners/acme/package-registries?limit=2{after}");
+        let page = json_body(get(&app, &uri).await).await;
+        pages.push(
+            page["registries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|registry| registry["slug"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+        );
+        let Some(next) = page["next_slug"].as_str() else {
+            break;
+        };
+        after = format!("&after={next}");
+    }
+    assert_eq!(pages, [vec!["alpha", "beta"], vec!["gamma"]]);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_opens_by_slug_and_unknown_slugs_are_not_found() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_registry(
+        &app,
+        "acme",
+        "tools",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let found = json_body(get(&app, "/api/owners/acme/package-registries/tools").await).await;
+    let missing = get(&app, "/api/owners/acme/package-registries/absent").await;
+    assert_eq!(
+        (found["id"].clone(), missing.status()),
+        (json!(reg.id), StatusCode::NOT_FOUND)
+    );
     close(&server).await;
 }
 

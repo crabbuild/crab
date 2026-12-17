@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildEcosystemSnippets,
   buildInstallCommand,
@@ -6,6 +6,7 @@ import {
   ecosystemEndpointDisplay,
   ecosystemInfo,
   isHelmChart,
+  loadRegistries,
   normalizeDockerInstruction,
   packagesHref,
   parsePackagesRouteState,
@@ -391,6 +392,39 @@ describe("packages helpers", () => {
       null,
       null,
       null,
+    ]);
+  });
+});
+
+describe("loadRegistries", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("follows next_slug until every registry page is read", async () => {
+    const pages = [
+      {
+        items: [],
+        next_slug: "beta",
+        registries: [{ slug: "alpha" }, { slug: "beta" }],
+      },
+      { items: [], next_slug: null, registries: [{ slug: "gamma" }] },
+    ];
+    const fetchMock = vi.fn(
+      async (_url: string) => new Response(JSON.stringify(pages.shift())),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { data } = await loadRegistries(
+      "/api/owners/acme/package-registries?limit=100",
+      new AbortController().signal,
+    );
+    expect([
+      data.registries.map((registry) => registry.slug),
+      fetchMock.mock.calls.map(([url]) => url),
+    ]).toEqual([
+      ["alpha", "beta", "gamma"],
+      [
+        "/api/owners/acme/package-registries?limit=100",
+        "/api/owners/acme/package-registries?limit=100&after=beta",
+      ],
     ]);
   });
 });

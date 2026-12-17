@@ -1,5 +1,3 @@
-use std::collections::{HashMap, HashSet};
-
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -159,23 +157,19 @@ pub(crate) struct PackageSummary {
     pub updated_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PackageVersionDetail {
-    pub record: PackageVersionRecord,
-    pub assets: Vec<PackageAssetRecord>,
-    pub tags: Vec<PackageTagView>,
-}
-
+/// One version of a package, with counts over every version, deleted ones
+/// included. Files and the version list page separately, so the reply holds
+/// one version's record whatever the package's size.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackageDetail {
-    pub package: String,
-    pub display_name: String,
-    pub versions: Vec<PackageVersionDetail>,
-    pub tags: Vec<PackageTagView>,
+    pub version: PackageVersionRecord,
+    pub asset_count: u64,
+    pub total_size_bytes: u64,
+    pub version_count: u64,
+    pub yanked_count: u64,
+    pub deleted_count: u64,
     pub tag_history: Vec<PackageTagHistoryEntry>,
-    pub blobs: Vec<BlobRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -973,8 +967,9 @@ impl Read for ListPackageSummaries {
 #[serde(deny_unknown_fields)]
 pub(crate) struct GetPackageDetailInput {
     pub package: String,
-    #[serde(default)]
-    pub include_deleted: bool,
+    /// The version to describe, deleted or not. When unset or missing, the
+    /// newest version, preferring one that is not deleted.
+    pub version: Option<String>,
 }
 
 pub(crate) struct GetPackageDetail;
@@ -992,70 +987,50 @@ impl Read for GetPackageDetail {
         if metadata.retired {
             return Ok(None);
         }
-        let ver_rows = if input.include_deleted {
-            context.query(
-                "SELECT package, version, display_name, publication_id, summary, description,
-                        license, author, homepage, metadata_json, yanked, yank_reason,
-                        deleted_at_ms, published_by, created_at_ms, updated_at_ms
-                 FROM pkg_versions
-                 WHERE package = ?
-                 ORDER BY created_at_ms DESC, version DESC
-                 LIMIT 500",
-                &[SqlValue::Text(input.package.clone())],
-            )?
-        } else {
-            context.query(
-                "SELECT package, version, display_name, publication_id, summary, description,
-                        license, author, homepage, metadata_json, yanked, yank_reason,
-                        deleted_at_ms, published_by, created_at_ms, updated_at_ms
-                 FROM pkg_versions
-                 WHERE package = ? AND deleted_at_ms IS NULL
-                 ORDER BY created_at_ms DESC, version DESC
-                 LIMIT 500",
-                &[SqlValue::Text(input.package.clone())],
-            )?
+        let package = SqlValue::Text(input.package.clone());
+        let requested = match &input.version {
+            Some(version) => load_version(context, &input.package, version)?,
+            None => None,
         };
-        if ver_rows.rows.is_empty() {
-            return Ok(None);
-        }
-        let tags = load_pkg_tags(context, &input.package)?;
-        let mut tags_by_ver: HashMap<String, Vec<PackageTagView>> = HashMap::new();
-        for tag in &tags {
-            tags_by_ver
-                .entry(tag.version.clone())
-                .or_default()
-                .push(tag.clone());
-        }
-
-        let mut versions = Vec::with_capacity(ver_rows.rows.len());
-        let mut blob_digests = HashSet::new();
-        let mut display_name = input.package.clone();
-        for (idx, row) in ver_rows.rows.iter().enumerate() {
-            let record = decode_version(row)?;
-            if idx == 0 {
-                display_name = record.display_name.clone();
+        let version = match requested {
+            Some(version) => version,
+            None => {
+                let newest = context.query(
+                    "SELECT version FROM pkg_versions
+                     WHERE package = ?
+                     ORDER BY deleted_at_ms IS NOT NULL, created_at_ms DESC, version DESC
+                     LIMIT 1",
+                    std::slice::from_ref(&package),
+                )?;
+                let Some(row) = newest.rows.first() else {
+                    return Ok(None);
+                };
+                load_version(context, &input.package, &req_text(&row[0])?)?
+                    .ok_or(Error::Invalid("package version missing"))?
             }
-            let assets = load_version_assets(context, &input.package, &record.version)?;
-            for asset in &assets {
-                blob_digests.insert(asset.digest.clone());
-            }
-            let ver_tags = tags_by_ver.remove(&record.version).unwrap_or_default();
-            versions.push(PackageVersionDetail {
-                record,
-                assets,
-                tags: ver_tags,
-            });
-        }
-
+        };
+        let files = context.query(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM pkg_assets
+             WHERE package = ? AND version = ?",
+            &[package.clone(), SqlValue::Text(version.version.clone())],
+        )?;
+        let counts = context.query(
+            "SELECT COUNT(*), COALESCE(SUM(yanked), 0), COUNT(deleted_at_ms) FROM pkg_versions
+             WHERE package = ?",
+            std::slice::from_ref(&package),
+        )?;
+        let (Some(files), Some(counts)) = (files.rows.first(), counts.rows.first()) else {
+            return Err(Error::Invalid("package counts are missing"));
+        };
         let history_rows = context.query(
             "SELECT id, tag, previous_version, new_version, actor, created_at_ms
              FROM pkg_tag_history
              WHERE package = ?
              ORDER BY id DESC
              LIMIT 50",
-            &[SqlValue::Text(input.package.clone())],
+            &[package],
         )?;
-        let tag_history: Vec<PackageTagHistoryEntry> = history_rows
+        let tag_history = history_rows
             .rows
             .iter()
             .map(|r| {
@@ -1069,23 +1044,14 @@ impl Read for GetPackageDetail {
                 })
             })
             .collect::<Result<_>>()?;
-
-        let mut sorted_digests: Vec<String> = blob_digests.into_iter().collect();
-        sorted_digests.sort();
-        let mut blobs = Vec::with_capacity(sorted_digests.len());
-        for digest in sorted_digests {
-            if let Some(blob) = load_blob(context, &digest)? {
-                blobs.push(blob);
-            }
-        }
-
         Ok(Some(PackageDetail {
-            package: input.package,
-            display_name,
-            versions,
-            tags,
+            version,
+            asset_count: req_u64(&files[0])?,
+            total_size_bytes: req_u64(&files[1])?,
+            version_count: req_u64(&counts[0])?,
+            yanked_count: req_u64(&counts[1])?,
+            deleted_count: req_u64(&counts[2])?,
             tag_history,
-            blobs,
         }))
     }
 }
@@ -1542,6 +1508,222 @@ impl Read for ListPackageTags {
             Some(metadata) if !metadata.retired => load_pkg_tags(context, &package),
             _ => Ok(Vec::new()),
         }
+    }
+}
+
+/// The most rows one page of the package page lists. Each file listed can
+/// cost a storage read for its Xet recipe, so pages stay short.
+const PAGE_ROWS: usize = 100;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListVersionSummariesInput {
+    pub package: String,
+    /// The publication time and version of the previous page's last version.
+    pub before: Option<(u64, String)>,
+}
+
+/// One version as the package page lists it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageVersionSummary {
+    pub version: String,
+    pub yanked: bool,
+    pub deleted_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub asset_count: u64,
+    /// The digest of the version's first file by name.
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VersionSummaryPage {
+    pub versions: Vec<PackageVersionSummary>,
+    pub more: bool,
+}
+
+/// Pages through every version of one package, deleted ones included, newest
+/// first, for the package page.
+pub(crate) struct ListVersionSummaries;
+
+impl Read for ListVersionSummaries {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 58;
+    type Input = ListVersionSummariesInput;
+    type Output = VersionSummaryPage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = VersionSummaryPage::default();
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(page);
+        };
+        if metadata.retired {
+            return Ok(page);
+        }
+        // Both predicates seek `pkg_versions_by_publication` to the page.
+        const BEFORE: &str = "v.package = ? AND (v.created_at_ms, v.version) < (?, ?)";
+        let predicate = match input.before {
+            Some(_) => BEFORE,
+            None => "v.package = ?",
+        };
+        let bind = |before: Option<(u64, String)>| {
+            let mut parameters = vec![SqlValue::Text(input.package.clone())];
+            if let Some((created_at_ms, version)) = before {
+                parameters.push(SqlValue::Integer(created_at_ms as i64));
+                parameters.push(SqlValue::Text(version));
+            }
+            parameters
+        };
+        let mut parameters = vec![SqlValue::Integer(FILE_ROW_BYTES as i64)];
+        parameters.extend(bind(input.before.clone()));
+        parameters.extend([
+            SqlValue::Integer(PAGE_ROWS as i64),
+            SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+        ]);
+        let rows = context.query(
+            &budgeted(
+                "version, yanked, deleted_at_ms, created_at_ms, asset_count, digest",
+                &format!(
+                    "SELECT v.version, v.yanked, v.deleted_at_ms, v.created_at_ms,
+                            (SELECT COUNT(*) FROM pkg_assets a
+                             WHERE a.package = v.package AND a.version = v.version)
+                              AS asset_count,
+                            (SELECT a.digest FROM pkg_assets a
+                             WHERE a.package = v.package AND a.version = v.version
+                             ORDER BY a.filename LIMIT 1) AS digest
+                     FROM pkg_versions v
+                     WHERE {predicate}
+                     ORDER BY v.created_at_ms DESC, v.version DESC
+                     LIMIT ?"
+                ),
+                "version || COALESCE(digest, '')",
+                "created_at_ms DESC, version DESC",
+            ),
+            &parameters,
+        )?;
+        page.versions = fill_page(rows.rows.iter().map(|row| {
+            let [
+                version,
+                yanked,
+                deleted_at_ms,
+                created_at_ms,
+                asset_count,
+                digest,
+            ] = row.as_slice()
+            else {
+                return Err(Error::Invalid("package version summary row is invalid"));
+            };
+            Ok(PackageVersionSummary {
+                version: req_text(version)?,
+                yanked: req_u64(yanked)? != 0,
+                deleted_at_ms: opt_u64(deleted_at_ms)?,
+                created_at_ms: req_u64(created_at_ms)?,
+                asset_count: req_u64(asset_count)?,
+                digest: opt_text(digest)?,
+            })
+        }))?;
+        let Some(last) = page.versions.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                &format!("SELECT 1 FROM pkg_versions v WHERE {BEFORE} LIMIT 1"),
+                &bind(Some((last.created_at_ms, last.version.clone()))),
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListVersionFilesInput {
+    pub package: String,
+    pub version: String,
+    /// The previous page's last file name.
+    pub after: Option<String>,
+}
+
+/// One file as the package page shows it, with the blob that stores it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageFileDetail {
+    pub record: PackageAssetRecord,
+    pub blob: Option<BlobRecord>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageFilePage {
+    pub files: Vec<PackageFileDetail>,
+    pub more: bool,
+}
+
+/// Pages through one version's files by name, whether or not the version is
+/// deleted, for the package page.
+pub(crate) struct ListVersionFiles;
+
+impl Read for ListVersionFiles {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 59;
+    type Input = ListVersionFilesInput;
+    type Output = PackageFilePage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        let mut page = PackageFilePage::default();
+        let Some(metadata) = super::load_metadata(context)? else {
+            return Ok(page);
+        };
+        if metadata.retired {
+            return Ok(page);
+        }
+        let after = |filename: String| {
+            vec![
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.version.clone()),
+                SqlValue::Text(filename),
+            ]
+        };
+        let mut parameters = vec![SqlValue::Integer(FILE_ROW_BYTES as i64)];
+        parameters.extend(after(input.after.clone().unwrap_or_default()));
+        parameters.extend([
+            SqlValue::Integer(PAGE_ROWS as i64),
+            SqlValue::Integer(VERSION_PAGE_BYTES as i64),
+        ]);
+        let rows = context.query(
+            &budgeted(
+                "package, version, filename, digest, sha1, sha512_sri, md5, media_type, size,
+                 asset_metadata_json, created_at_ms",
+                "SELECT * FROM pkg_assets
+                 WHERE package = ? AND version = ? AND filename > ?
+                 ORDER BY filename
+                 LIMIT ?",
+                "filename || digest || COALESCE(sha1, '') || COALESCE(sha512_sri, '')
+                 || COALESCE(md5, '') || media_type || COALESCE(asset_metadata_json, '')",
+                "filename",
+            ),
+            &parameters,
+        )?;
+        page.files = fill_page(rows.rows.iter().map(|row| {
+            let record = decode_asset(row)?;
+            let blob = load_blob(context, &record.digest)?;
+            Ok(PackageFileDetail { record, blob })
+        }))?;
+        let Some(last) = page.files.last() else {
+            return Ok(page);
+        };
+        page.more = !context
+            .query(
+                "SELECT 1 FROM pkg_assets
+                 WHERE package = ? AND version = ? AND filename > ?
+                 LIMIT 1",
+                &after(last.record.filename.clone()),
+            )?
+            .rows
+            .is_empty();
+        Ok(page)
     }
 }
 

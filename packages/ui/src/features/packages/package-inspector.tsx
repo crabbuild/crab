@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftIcon,
   DownloadIcon,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { RelativeTime } from "@/components/discussion/time";
 import { Result } from "@/components/request/result";
+import { isStaleRequest, useRequestLifetime } from "@/lib/request-lifetime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,7 +35,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useRequest } from "@/lib/api";
+import { request, useRequest } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
   buildInstallCommand,
@@ -45,7 +46,10 @@ import {
   visibilityLabel,
   type PackageAssetView,
   type PackageDetailResponse,
-  type PackageVersionDetailView,
+  type PackageFilePage,
+  type PackageTagView,
+  type PackageVersionPage,
+  type PackageVersionSummary,
   type RegistryRecord,
 } from "./api";
 import { CopyButton } from "./copy-button";
@@ -64,13 +68,11 @@ function parseMetadata(raw: string | null): Record<string, unknown> {
 }
 
 function summarizePackageXet(assets: PackageAssetView[]) {
-  let totalBytes = 0;
   let xetAssets = 0;
   let totalChunks = 0;
   let uniqueXorbs = 0;
   let packedBytes = 0;
   for (const a of assets) {
-    totalBytes += a.size;
     if (a.storage_kind === "xet") {
       xetAssets += 1;
       if (a.xet_recipe) {
@@ -80,7 +82,265 @@ function summarizePackageXet(assets: PackageAssetView[]) {
       }
     }
   }
-  return { totalBytes, xetAssets, totalChunks, uniqueXorbs, packedBytes };
+  return { xetAssets, totalChunks, uniqueXorbs, packedBytes };
+}
+
+/** Every version of the package, newest first, read a page at a time. A
+ * refresh reads back as many pages as were shown, so acting on an old
+ * version keeps the list in place. */
+function useVersionList(url: string, revision: number) {
+  const [list, setList] = useState<{
+    url: string;
+    versions: PackageVersionSummary[];
+    more: boolean;
+  }>();
+  const [pending, setPending] = useState(true);
+  const [error, setError] = useState<string>();
+  const shown = useRef({ url, pages: 1 });
+  const active = useRef<AbortController>(null);
+  // A new account or session starts a new lifetime, which reads the list again.
+  const capture = useRequestLifetime({ scope: url });
+
+  const read = useCallback(
+    async (from: PackageVersionSummary[], pages: number) => {
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
+      const operation = capture(() => !controller.signal.aborted);
+      setPending(true);
+      setError(undefined);
+      try {
+        let versions = from;
+        let more = true;
+        for (let page = 0; page < pages && more; page += 1) {
+          const last = versions.at(-1);
+          const after = last
+            ? `&before_ms=${last.created_at_ms}&before_version=${encodeURIComponent(last.version)}`
+            : "";
+          const { data } = await request<PackageVersionPage>(
+            url + after,
+            controller.signal,
+            undefined,
+            undefined,
+            undefined,
+            operation.current,
+          );
+          operation.check();
+          versions = [...versions, ...data.versions];
+          more = data.more;
+        }
+        setList({ url, versions, more });
+      } catch (failure) {
+        if (!isStaleRequest(failure) && operation.current())
+          setError(
+            failure instanceof Error
+              ? failure.message
+              : "Could not load versions",
+          );
+      } finally {
+        if (active.current === controller) {
+          active.current = null;
+          setPending(false);
+        }
+      }
+    },
+    [capture, url],
+  );
+
+  useEffect(() => {
+    if (shown.current.url !== url) shown.current = { url, pages: 1 };
+    void read([], shown.current.pages);
+    return () => active.current?.abort();
+  }, [read, revision, url]);
+
+  const current = list?.url === url ? list : undefined;
+  return {
+    versions: current?.versions ?? [],
+    more: current?.more ?? false,
+    pending,
+    error,
+    showMore() {
+      if (!current || active.current) return;
+      shown.current.pages += 1;
+      void read(current.versions, 1);
+    },
+  };
+}
+
+/** One version's files: the first page from the package page's reply, then
+ * the pages after it on request. */
+function VersionFiles({
+  first,
+  url,
+  version,
+}: {
+  first: PackageFilePage;
+  url: string;
+  version: string;
+}) {
+  const [later, setLater] = useState<{
+    first: PackageFilePage;
+    pages: PackageFilePage[];
+    error?: string;
+  }>({ first, pages: [] });
+  const [pending, setPending] = useState(false);
+  const active = useRef<AbortController>(null);
+  const capture = useRequestLifetime({ scope: url });
+  useEffect(() => () => active.current?.abort(), []);
+  // A refreshed reply starts the list again from its own first page.
+  const current = later.first === first ? later : { first, pages: [] };
+  const pages = [first, ...current.pages];
+  const files = pages.flatMap((page) => page.files);
+  const more = pages.at(-1)?.more ?? false;
+
+  async function showMore() {
+    const last = files.at(-1);
+    if (!last || active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const operation = capture(() => !controller.signal.aborted);
+    setPending(true);
+    try {
+      const { data } = await request<PackageFilePage>(
+        `${url}&after=${encodeURIComponent(last.filename)}`,
+        controller.signal,
+        undefined,
+        undefined,
+        undefined,
+        operation.current,
+      );
+      operation.check();
+      setLater({ first, pages: [...current.pages, data] });
+    } catch (failure) {
+      if (!isStaleRequest(failure) && operation.current())
+        setLater({
+          ...current,
+          error:
+            failure instanceof Error
+              ? failure.message
+              : "Could not load more files",
+        });
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        setPending(false);
+      }
+    }
+  }
+
+  if (files.length === 0)
+    return (
+      <Card>
+        <CardContent className="py-8 text-center text-sm text-muted-foreground">
+          No files attached to v{version}.
+        </CardContent>
+      </Card>
+    );
+  return (
+    <div className="grid gap-3">
+      {files.map((asset) => (
+        <FileCard key={asset.filename} asset={asset} />
+      ))}
+      {current.error && <ListError message={current.error} />}
+      {more && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="justify-self-start"
+          disabled={pending}
+          onClick={() => void showMore()}
+        >
+          {pending ? "Loading files…" : "Show more files"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function FileCard({ asset }: { asset: PackageAssetView }) {
+  return (
+    <Card size="sm">
+      <CardHeader className="border-b">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <PackageIcon className="size-4 text-muted-foreground" />
+            <CardTitle className="font-mono text-sm">
+              {asset.filename}
+            </CardTitle>
+            <Badge variant="outline" className="font-mono">
+              {formatBytes(asset.size)}
+            </Badge>
+            {asset.storage_kind === "xet" && (
+              <Badge variant="success">Xet CDC</Badge>
+            )}
+          </div>
+          <Button type="button" size="xs" variant="outline" asChild>
+            <a href={asset.download_path} download={asset.filename}>
+              <DownloadIcon />
+              Download
+            </a>
+          </Button>
+        </div>
+        <CardDescription className="font-mono text-xs">
+          {asset.media_type} · {asset.download_path}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-2 text-xs">
+        <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/25 px-2.5 py-1.5 font-mono">
+          <span className="truncate">
+            <strong className="text-muted-foreground">SHA-256: </strong>
+            {asset.digest}
+          </span>
+          <CopyButton
+            value={asset.digest}
+            size="icon-xs"
+            variant="ghost"
+            label="Copy SHA-256"
+          />
+        </div>
+        {asset.sha512_sri && (
+          <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/25 px-2.5 py-1.5 font-mono">
+            <span className="truncate">
+              <strong className="text-muted-foreground">
+                Integrity (SRI):{" "}
+              </strong>
+              {asset.sha512_sri}
+            </span>
+            <CopyButton
+              value={asset.sha512_sri}
+              size="icon-xs"
+              variant="ghost"
+              label="Copy SRI"
+            />
+          </div>
+        )}
+        <div className="flex flex-wrap gap-4 font-mono text-muted-foreground">
+          {asset.sha1 && <span>SHA-1: {asset.sha1}</span>}
+          {asset.md5 && <span>MD5: {asset.md5}</span>}
+        </div>
+        {asset.xet_recipe && (
+          <div className="rounded-md border border-success/40 bg-success/10 px-3 py-2 font-mono text-xs text-foreground">
+            Xet Recipe v{asset.xet_recipe.version}:{" "}
+            {asset.xet_recipe.chunk_count.toLocaleString()} CDC chunks ·{" "}
+            {asset.xet_recipe.unique_xorbs} unique XORBs ·{" "}
+            {formatBytes(asset.xet_recipe.packed_bytes)} packed
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ListError({ message }: { message: string }) {
+  return (
+    <p
+      role="alert"
+      className="m-0 rounded-lg border border-destructive-border bg-destructive-muted px-3 py-2 text-sm text-destructive-muted-foreground"
+    >
+      {message}
+    </p>
+  );
 }
 
 export function PackageInspector({
@@ -120,12 +380,17 @@ export function PackageInspector({
     ? initialSubtab
     : "assets";
 
-  const detailUrl = `/api/package-registries/${encodeURIComponent(registry.id)}/packages/detail?package=${encodeURIComponent(packageName)}&include_deleted=true`;
+  const packagesUrl = `/api/package-registries/${encodeURIComponent(registry.id)}/packages`;
+  const packageQuery = `package=${encodeURIComponent(packageName)}`;
   const detailState = useRequest<PackageDetailResponse>(
-    detailUrl,
+    `${packagesUrl}/detail?${packageQuery}${selectedVersion ? `&version=${encodeURIComponent(selectedVersion)}` : ""}`,
     undefined,
     undefined,
     { revision: rev },
+  );
+  const versionList = useVersionList(
+    `${packagesUrl}/versions?${packageQuery}`,
+    rev,
   );
 
   const host = registryHostFromLocation();
@@ -233,13 +498,18 @@ export function PackageInspector({
   return (
     <Result state={detailState} timingLabel="Package details">
       {(detail) => {
-        const currentVer: PackageVersionDetailView | null =
-          detail.versions.find((v) => v.record.version === selectedVersion) ??
-          detail.versions[0] ??
-          null;
-        const activeVersion = currentVer?.record.version ?? "1.0.0";
-        const xetStats = summarizePackageXet(currentVer?.assets ?? []);
-        const meta = parseMetadata(currentVer?.record.metadata_json ?? null);
+        const current = detail.version;
+        const activeVersion = current.version;
+        // Xet totals cover the first page of files; the card says so when
+        // more remain.
+        const xetStats = summarizePackageXet(detail.files.files);
+        const meta = parseMetadata(current.metadata_json);
+        const tagsByVersion = new Map<string, PackageTagView[]>();
+        for (const tag of detail.tags)
+          tagsByVersion.set(tag.version, [
+            ...(tagsByVersion.get(tag.version) ?? []),
+            tag,
+          ]);
         const installCmd = buildInstallCommand({
           ecosystem: registry.ecosystem,
           host,
@@ -248,7 +518,7 @@ export function PackageInspector({
           packageName: detail.package,
           displayName: detail.display_name,
           version: activeVersion,
-          filename: currentVer?.assets[0]?.filename,
+          filename: detail.files.files[0]?.filename,
         });
 
         const depsEntries: [string, string][] = (() => {
@@ -325,16 +595,14 @@ export function PackageInspector({
                   <Badge variant="secondary" className="font-mono">
                     v{activeVersion}
                   </Badge>
-                  {currentVer?.record.yanked && (
-                    <Badge variant="warning">Yanked</Badge>
-                  )}
-                  {currentVer?.record.deleted_at_ms !== null && (
+                  {current.yanked && <Badge variant="warning">Yanked</Badge>}
+                  {current.deleted_at_ms !== null && (
                     <Badge variant="destructive">Soft-Deleted</Badge>
                   )}
                 </div>
-                {currentVer?.record.summary && (
+                {current.summary && (
                   <p className="m-0 text-sm text-muted-foreground">
-                    {currentVer.record.summary}
+                    {current.summary}
                   </p>
                 )}
                 <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
@@ -348,23 +616,19 @@ export function PackageInspector({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {detail.versions.length > 1 && (
+                {detail.version_count > 1 && (
                   <div className="flex flex-wrap gap-1">
-                    {detail.versions.slice(0, 4).map((v) => (
+                    {versionList.versions.slice(0, 4).map((v) => (
                       <Button
-                        key={v.record.version}
+                        key={v.version}
                         type="button"
                         size="xs"
                         variant={
-                          v.record.version === activeVersion
-                            ? "secondary"
-                            : "outline"
+                          v.version === activeVersion ? "secondary" : "outline"
                         }
-                        onClick={() =>
-                          onSelectVersion(v.record.version, activeSubtab)
-                        }
+                        onClick={() => onSelectVersion(v.version, activeSubtab)}
                       >
-                        v{v.record.version}
+                        v{v.version}
                       </Button>
                     ))}
                   </div>
@@ -396,11 +660,11 @@ export function PackageInspector({
                 <CardHeader>
                   <CardDescription>Version Assets</CardDescription>
                   <CardTitle className="font-mono text-xl">
-                    {formatBytes(xetStats.totalBytes)}
+                    {formatBytes(detail.total_size_bytes)}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {currentVer?.assets.length ?? 0} files in v{activeVersion}
+                  {detail.asset_count} files in v{activeVersion}
                 </CardContent>
               </Card>
 
@@ -417,6 +681,8 @@ export function PackageInspector({
                   {xetStats.xetAssets > 0
                     ? `${xetStats.xetAssets} Xet assets · ${xetStats.uniqueXorbs} XORBs`
                     : "Files below 16 MiB Xet CDC threshold"}
+                  {detail.files.more &&
+                    ` (first ${detail.files.files.length} files)`}
                 </CardContent>
               </Card>
 
@@ -424,18 +690,11 @@ export function PackageInspector({
                 <CardHeader>
                   <CardDescription>Published Versions</CardDescription>
                   <CardTitle className="text-xl">
-                    {detail.versions.length}
+                    {detail.version_count}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="text-xs text-muted-foreground">
-                  {detail.versions.filter((v) => v.record.yanked).length} yanked
-                  ·{" "}
-                  {
-                    detail.versions.filter(
-                      (v) => v.record.deleted_at_ms !== null,
-                    ).length
-                  }{" "}
-                  deleted
+                  {detail.yanked_count} yanked · {detail.deleted_count} deleted
                 </CardContent>
               </Card>
 
@@ -486,7 +745,7 @@ export function PackageInspector({
               >
                 <TabsTrigger value="assets">
                   <HardDriveIcon />
-                  Files & Checksums ({currentVer?.assets.length ?? 0})
+                  Files & Checksums ({detail.asset_count})
                 </TabsTrigger>
                 <TabsTrigger value="metadata">
                   <FileCodeIcon />
@@ -494,7 +753,7 @@ export function PackageInspector({
                 </TabsTrigger>
                 <TabsTrigger value="versions">
                   <TagIcon />
-                  Versions & Tags ({detail.versions.length})
+                  Versions & Tags ({detail.version_count})
                 </TabsTrigger>
                 <TabsTrigger value="raw">
                   <FileJsonIcon />
@@ -503,99 +762,11 @@ export function PackageInspector({
               </TabsList>
 
               <TabsContent value="assets" className="mt-4 grid gap-4">
-                {!currentVer || currentVer.assets.length === 0 ? (
-                  <Card>
-                    <CardContent className="py-8 text-center text-sm text-muted-foreground">
-                      No files attached to v{activeVersion}.
-                    </CardContent>
-                  </Card>
-                ) : (
-                  <div className="grid gap-3">
-                    {currentVer.assets.map((asset) => (
-                      <Card key={asset.filename} size="sm">
-                        <CardHeader className="border-b">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <PackageIcon className="size-4 text-muted-foreground" />
-                              <CardTitle className="font-mono text-sm">
-                                {asset.filename}
-                              </CardTitle>
-                              <Badge variant="outline" className="font-mono">
-                                {formatBytes(asset.size)}
-                              </Badge>
-                              {asset.storage_kind === "xet" && (
-                                <Badge variant="success">Xet CDC</Badge>
-                              )}
-                            </div>
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant="outline"
-                              asChild
-                            >
-                              <a
-                                href={asset.download_path}
-                                download={asset.filename}
-                              >
-                                <DownloadIcon />
-                                Download
-                              </a>
-                            </Button>
-                          </div>
-                          <CardDescription className="font-mono text-xs">
-                            {asset.media_type} · {asset.download_path}
-                          </CardDescription>
-                        </CardHeader>
-                        <CardContent className="grid gap-2 text-xs">
-                          <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/25 px-2.5 py-1.5 font-mono">
-                            <span className="truncate">
-                              <strong className="text-muted-foreground">
-                                SHA-256:{" "}
-                              </strong>
-                              {asset.digest}
-                            </span>
-                            <CopyButton
-                              value={asset.digest}
-                              size="icon-xs"
-                              variant="ghost"
-                              label="Copy SHA-256"
-                            />
-                          </div>
-                          {asset.sha512_sri && (
-                            <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/25 px-2.5 py-1.5 font-mono">
-                              <span className="truncate">
-                                <strong className="text-muted-foreground">
-                                  Integrity (SRI):{" "}
-                                </strong>
-                                {asset.sha512_sri}
-                              </span>
-                              <CopyButton
-                                value={asset.sha512_sri}
-                                size="icon-xs"
-                                variant="ghost"
-                                label="Copy SRI"
-                              />
-                            </div>
-                          )}
-                          <div className="flex flex-wrap gap-4 font-mono text-muted-foreground">
-                            {asset.sha1 && <span>SHA-1: {asset.sha1}</span>}
-                            {asset.md5 && <span>MD5: {asset.md5}</span>}
-                          </div>
-                          {asset.xet_recipe && (
-                            <div className="rounded-md border border-success/40 bg-success/10 px-3 py-2 font-mono text-xs text-foreground">
-                              Xet Recipe v{asset.xet_recipe.version}:{" "}
-                              {asset.xet_recipe.chunk_count.toLocaleString()}{" "}
-                              CDC chunks · {asset.xet_recipe.unique_xorbs}{" "}
-                              unique XORBs ·{" "}
-                              {formatBytes(asset.xet_recipe.packed_bytes)}{" "}
-                              packed
-                            </div>
-                          )}
-                        </CardContent>
-                      </Card>
-                    ))}
-                  </div>
-                )}
+                <VersionFiles
+                  first={detail.files}
+                  url={`${packagesUrl}/files?${packageQuery}&version=${encodeURIComponent(activeVersion)}`}
+                  version={activeVersion}
+                />
               </TabsContent>
 
               <TabsContent value="metadata" className="mt-4 grid gap-4">
@@ -609,9 +780,7 @@ export function PackageInspector({
                         Author / Publisher
                       </div>
                       <div className="mt-1 font-mono text-xs">
-                        {currentVer?.record.author ||
-                          currentVer?.record.published_by ||
-                          "Unspecified"}
+                        {current.author || current.published_by}
                       </div>
                     </div>
                     <div>
@@ -619,7 +788,7 @@ export function PackageInspector({
                         License
                       </div>
                       <div className="mt-1 font-mono text-xs">
-                        {currentVer?.record.license ?? "Unspecified"}
+                        {current.license ?? "Unspecified"}
                       </div>
                     </div>
                     <div>
@@ -627,7 +796,7 @@ export function PackageInspector({
                         Homepage
                       </div>
                       <div className="mt-1 font-mono text-xs break-all">
-                        {currentVer?.record.homepage ?? "None"}
+                        {current.homepage ?? "None"}
                       </div>
                     </div>
                     <div>
@@ -635,7 +804,7 @@ export function PackageInspector({
                         Publication ID
                       </div>
                       <div className="mt-1 font-mono text-xs">
-                        {currentVer?.record.publication_id ?? "-"}
+                        {current.publication_id}
                       </div>
                     </div>
                     {typeof meta.requires_python === "string" && (
@@ -681,7 +850,7 @@ export function PackageInspector({
                   </CardContent>
                 </Card>
 
-                {currentVer?.record.description && (
+                {current.description && (
                   <Card>
                     <CardHeader className="border-b">
                       <CardTitle className="text-sm">
@@ -690,7 +859,7 @@ export function PackageInspector({
                     </CardHeader>
                     <CardContent>
                       <pre className="m-0 max-h-80 overflow-auto text-xs leading-relaxed whitespace-pre-wrap text-foreground">
-                        {currentVer.record.description}
+                        {current.description}
                       </pre>
                     </CardContent>
                   </Card>
@@ -743,35 +912,31 @@ export function PackageInspector({
                         </Button>
                       </form>
 
-                      {currentVer &&
-                        currentVer.record.deleted_at_ms === null && (
-                          <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-                            <Input
-                              value={yankReason}
-                              onChange={(e) => setYankReason(e.target.value)}
-                              placeholder="Optional yank / deprecation reason..."
-                              className="max-w-sm"
-                              disabled={actionBusy}
-                            />
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                toggleYank(
-                                  currentVer.record.version,
-                                  !currentVer.record.yanked,
-                                )
-                              }
-                            >
-                              <AlertTriangleIcon />
-                              {currentVer.record.yanked
-                                ? `Unyank v${currentVer.record.version}`
-                                : `Yank v${currentVer.record.version}`}
-                            </Button>
-                          </div>
-                        )}
+                      {current.deleted_at_ms === null && (
+                        <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+                          <Input
+                            value={yankReason}
+                            onChange={(e) => setYankReason(e.target.value)}
+                            placeholder="Optional yank / deprecation reason..."
+                            className="max-w-sm"
+                            disabled={actionBusy}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={actionBusy}
+                            onClick={() =>
+                              toggleYank(current.version, !current.yanked)
+                            }
+                          >
+                            <AlertTriangleIcon />
+                            {current.yanked
+                              ? `Unyank v${current.version}`
+                              : `Yank v${current.version}`}
+                          </Button>
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
                 )}
@@ -788,25 +953,22 @@ export function PackageInspector({
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {detail.versions.map((ver) => {
-                        const isDeleted = ver.record.deleted_at_ms !== null;
+                      {versionList.versions.map((ver) => {
+                        const isDeleted = ver.deleted_at_ms !== null;
                         return (
-                          <TableRow key={ver.record.version}>
+                          <TableRow key={ver.version}>
                             <TableCell className="font-mono text-xs">
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   className="font-semibold underline-offset-2 hover:underline"
                                   onClick={() =>
-                                    onSelectVersion(
-                                      ver.record.version,
-                                      "assets",
-                                    )
+                                    onSelectVersion(ver.version, "assets")
                                   }
                                 >
-                                  v{ver.record.version}
+                                  v{ver.version}
                                 </button>
-                                {ver.record.yanked && (
+                                {ver.yanked && (
                                   <Badge variant="warning">Yanked</Badge>
                                 )}
                                 {isDeleted && (
@@ -816,7 +978,7 @@ export function PackageInspector({
                             </TableCell>
                             <TableCell>
                               <div className="flex flex-wrap gap-1">
-                                {ver.tags.map((t) => (
+                                {tagsByVersion.get(ver.version)?.map((t) => (
                                   <Badge
                                     key={t.tag}
                                     variant="secondary"
@@ -828,15 +990,11 @@ export function PackageInspector({
                               </div>
                             </TableCell>
                             <TableCell className="font-mono text-xs text-muted-foreground">
-                              {ver.assets.length} files (
-                              {shortDigest(
-                                ver.assets[0]?.digest ?? "sha256:0",
-                                8,
-                              )}
-                              )
+                              {ver.asset_count} files (
+                              {shortDigest(ver.digest ?? "sha256:0", 8)})
                             </TableCell>
                             <TableCell className="text-xs text-muted-foreground">
-                              <RelativeTime value={ver.record.created_at_ms} />
+                              <RelativeTime value={ver.created_at_ms} />
                             </TableCell>
                             <TableCell className="text-right">
                               <div className="inline-flex items-center gap-1">
@@ -847,7 +1005,7 @@ export function PackageInspector({
                                       size="xs"
                                       variant="outline"
                                       onClick={() =>
-                                        setTagTargetVersion(ver.record.version)
+                                        setTagTargetVersion(ver.version)
                                       }
                                     >
                                       Tag
@@ -858,7 +1016,7 @@ export function PackageInspector({
                                       variant="ghost"
                                       disabled={actionBusy}
                                       onClick={() =>
-                                        softDeleteVersion(ver.record.version)
+                                        softDeleteVersion(ver.version)
                                       }
                                     >
                                       <Trash2Icon />
@@ -871,9 +1029,7 @@ export function PackageInspector({
                                     size="xs"
                                     variant="outline"
                                     disabled={actionBusy}
-                                    onClick={() =>
-                                      restoreVersion(ver.record.version)
-                                    }
+                                    onClick={() => restoreVersion(ver.version)}
                                   >
                                     <RotateCcwIcon />
                                     Restore
@@ -887,6 +1043,28 @@ export function PackageInspector({
                     </TableBody>
                   </Table>
                 </Card>
+
+                {versionList.error && <ListError message={versionList.error} />}
+                <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                  <span>
+                    {versionList.pending && versionList.versions.length === 0
+                      ? "Loading versions…"
+                      : `Showing ${versionList.versions.length} of ${detail.version_count} versions`}
+                  </span>
+                  {versionList.more && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={versionList.pending}
+                      onClick={versionList.showMore}
+                    >
+                      {versionList.pending
+                        ? "Loading versions…"
+                        : "Show older versions"}
+                    </Button>
+                  )}
+                </div>
 
                 {detail.tag_history.length > 0 && (
                   <Card>
