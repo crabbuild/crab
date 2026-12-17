@@ -372,6 +372,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         panic!("missing replay")
     };
     assert_eq!(replayed, run);
+    let run = *run;
     let mut altered = proof();
     altered.binding.actor.subject = "another".into();
     assert!(matches!(

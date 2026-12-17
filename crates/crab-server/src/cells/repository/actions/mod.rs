@@ -311,7 +311,7 @@ impl Entry {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Decision {
     Reserved(String),
-    Accepted(Run),
+    Accepted(Box<Run>),
     Conflict,
     Full,
     Unprepared,
@@ -339,7 +339,7 @@ impl Read for Submission {
         }
         Ok(ctx.document::<Saved>(&binding.key())?.map(|saved| {
             if saved.binding == binding {
-                Decision::Accepted(saved.run)
+                Decision::Accepted(Box::new(saved.run))
             } else {
                 Decision::Conflict
             }
@@ -564,7 +564,7 @@ impl Mutation for Admit {
         ctx.put_document(&wake(id, now), &(now, id))?;
         super::advance_revision(ctx)?;
         schedule(ctx)?;
-        Ok(MutationResult::Success(Decision::Accepted(run)))
+        Ok(MutationResult::Success(Decision::Accepted(Box::new(run))))
     }
 }
 
