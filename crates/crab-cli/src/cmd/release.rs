@@ -1,4 +1,4 @@
-//! `crab release` command namespace.
+//! `crab data release` command namespace.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

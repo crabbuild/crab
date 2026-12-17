@@ -157,7 +157,7 @@ import sys
 with open(os.environ["CRAB_TEST_LOG"], "ab") as log:
     for value in (b"one", b"two"):
         Path("model.bin").write_bytes(value)
-        subprocess.run([os.environ["CRAB_WORKFLOW_EXECUTABLE"], "workflow", "checkpoint"],
+        subprocess.run([os.environ["CRAB_WORKFLOW_EXECUTABLE"], "data", "workflow", "checkpoint"],
                        stdout=log, stderr=subprocess.STDOUT, check=True)
 if os.environ.get("CRAB_TEST_CHECKPOINT_CRASH") == "1":
     sys.exit(91)
@@ -231,7 +231,7 @@ fn run_push_false_output_still_reuses_local_cache() {
     )
     .unwrap();
 
-    run_crab_json(repo, &["run", "--json"]);
+    run_crab_json(repo, &["data", "run", "--json"]);
     assert_eq!(
         fs::read_to_string(repo.join("local-only.txt")).unwrap(),
         "x"
@@ -239,7 +239,7 @@ fn run_push_false_output_still_reuses_local_cache() {
     assert!(repo.join("marker").exists());
 
     fs::remove_file(repo.join("local-only.txt")).unwrap();
-    run_crab_json(repo, &["run", "--json"]);
+    run_crab_json(repo, &["data", "run", "--json"]);
     assert_eq!(
         fs::read_to_string(repo.join("local-only.txt")).unwrap(),
         "x"
@@ -263,7 +263,7 @@ fn run_directory_output_replays_from_local_cache_after_delete() {
     )
     .unwrap();
 
-    run_crab_json(repo, &["run", "--json"]);
+    run_crab_json(repo, &["data", "run", "--json"]);
     assert_eq!(
         fs::read_to_string(repo.join("artifacts/nested/a.txt")).unwrap(),
         "a"
@@ -275,7 +275,7 @@ fn run_directory_output_replays_from_local_cache_after_delete() {
     assert!(repo.join("artifacts/empty").is_dir());
 
     fs::remove_dir_all(repo.join("artifacts")).unwrap();
-    run_crab_json(repo, &["run", "--json"]);
+    run_crab_json(repo, &["data", "run", "--json"]);
     assert_eq!(
         fs::read_to_string(repo.join("artifacts/nested/a.txt")).unwrap(),
         "a"

@@ -469,34 +469,56 @@ fn verify_remote_helper_symlink() {
     }
 }
 
-/// Install git aliases for common crab commands.
+const GIT_ALIASES: &[(&str, &str)] = &[
+    ("alias.ship", "!crab ship"),
+    ("alias.crab-status", "!crab storage status"),
+    ("alias.crab-hydrate", "!crab hydrate"),
+];
+
+// The v1.2.4 and v2.0.0-alpha.1 installers wrote this exact global value.
+// A customized alias must survive both upgrade and uninstall.
+const OLD_STATUS_ALIAS: &[u8] = b"!crab status\n";
+
+pub(super) fn old_status_alias(root: &Path) -> Result<bool> {
+    Ok(global_alias(root, "alias.crab-status")?.as_deref() == Some(OLD_STATUS_ALIAS))
+}
+
+fn global_alias(root: &Path, key: &str) -> Result<Option<Vec<u8>>> {
+    let output = Command::new("git")
+        .args(["config", "--global", "--get-all", key])
+        .current_dir(root)
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(CrabError::Configuration {
+            key: key.to_owned(),
+            origin: "cannot read global Git aliases".to_owned(),
+        }),
+    }
+}
+
 fn install_git_aliases(root: &Path) -> Result<()> {
-    let aliases = [
-        ("alias.ship", "!crab ship"),
-        ("alias.crab-status", "!crab status"),
-        ("alias.crab-hydrate", "!crab hydrate"),
-    ];
-
-    for &(key, value) in &aliases {
-        let output = Command::new("git")
-            .args(["config", "--global", key, value])
-            .current_dir(root)
-            .output()?;
-
-        if !output.status.success() {
-            tracing::warn!(key, "failed to set git alias");
+    for &(key, value) in GIT_ALIASES {
+        if let Some(current) = global_alias(root, key)?
+            && (key != "alias.crab-status" || current != OLD_STATUS_ALIAS)
+        {
+            continue;
         }
+        set_git_config(root, "--global", key, value)?;
     }
 
-    eprintln!("Git aliases installed: git ship, git crab-status, git crab-hydrate");
+    eprintln!("Git aliases configured. Existing custom aliases preserved.");
     Ok(())
 }
 
 /// Remove git aliases if present (ignores errors if not set).
 fn uninstall_git_aliases(root: &Path) {
-    let aliases = ["alias.ship", "alias.crab-status", "alias.crab-hydrate"];
-
-    for key in &aliases {
+    for &(key, value) in GIT_ALIASES {
+        if !matches!(global_alias(root, key), Ok(Some(current)) if current == format!("{value}\n").as_bytes())
+        {
+            continue;
+        }
         let _ = Command::new("git")
             .args(["config", "--global", "--unset", key])
             .current_dir(root)

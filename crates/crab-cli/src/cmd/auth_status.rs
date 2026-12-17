@@ -1,4 +1,4 @@
-//! `crab auth status` — display authentication status and configuration.
+//! `crab storage auth status` — display authentication status and configuration.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,19 +29,22 @@ struct ProviderSetting {
     value: String,
 }
 
-/// Run the `crab auth status` command.
+/// Run the `crab storage auth status` command.
 ///
 /// Reads the auth config and token cache, then displays the current
 /// authentication state. With `--json`, outputs machine-readable JSON.
-/// Suggests `crab login` when tokens are missing or expired.
+/// Suggests `crab storage auth login` when tokens are missing or expired.
 pub fn run_auth_status(json: bool, config: &Config) -> Result<()> {
     let provider = config.auth.provider;
     let provider_name = provider.as_str();
 
     // Load cached tokens (if any).
-    let cache_dir = expand_token_cache_path(&config.auth.token_cache_path);
-    let cache = TokenCache::new(cache_dir)?;
-    let cached = cache.load_any(provider.token_cache_keys())?;
+    let cached = if provider.uses_token_cache() {
+        let cache_dir = expand_token_cache_path(&config.auth.token_cache_path);
+        TokenCache::new(cache_dir)?.load_any(provider.token_cache_keys())?
+    } else {
+        None
+    };
 
     let (identity, expiry_str, expired, has_refresh) = match &cached {
         Some(tokens) => {
@@ -75,6 +78,9 @@ pub fn run_auth_status(json: bool, config: &Config) -> Result<()> {
             provider_settings,
         };
         crate::core::output::emit_json("auth.status", "1.0", &status)?;
+    } else if !provider.uses_token_cache() {
+        eprintln!("Provider:     {provider_name}");
+        eprintln!("Status:       No storage login required");
     } else {
         print_text_status(
             provider_name,
@@ -104,7 +110,7 @@ fn print_text_status(
         eprintln!("Provider:     {provider}");
         eprintln!("Status:       Not authenticated");
         eprintln!();
-        eprintln!("Run `crab login` to authenticate.");
+        eprintln!("Run `crab storage auth login` to authenticate.");
         return;
     }
 
@@ -122,7 +128,7 @@ fn print_text_status(
         (Some(exp), true) => {
             eprintln!("Token expiry: {exp} (expired)");
             eprintln!();
-            eprintln!("Run `crab login` to re-authenticate.");
+            eprintln!("Run `crab storage auth login` to re-authenticate.");
         }
         (None, _) => {
             eprintln!("Token expiry: unknown");

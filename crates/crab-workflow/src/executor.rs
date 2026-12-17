@@ -101,7 +101,7 @@ pub struct ExecutorConfig {
     /// Working directory for spawned stage commands.
     ///
     /// `None` means "inherit the parent's cwd" — the historical
-    /// behavior, fine for `crab run` because the CLI runs from
+    /// behavior, fine for `crab data run` because the CLI runs from
     /// the repo root. Set to `Some(tmpdir)` by `crab exp run` so
     /// the child `cp`, `python`, etc. resolve relative paths
     /// against the experiment worktree rather than the user's
@@ -1097,7 +1097,7 @@ fn apply_command_context(command: &mut Command, env: &crate::stage::EnvSpec, cwd
 /// the hook is shell-form. Returns
 /// the process exit status. The hook inherits the stage's sanitized
 /// environment and runs in the executor's working directory (repo
-/// root for `crab run`, experiment tmpdir for `crab exp run`).
+/// root for `crab data run`, experiment tmpdir for `crab exp run`).
 pub async fn execute_hook(
     cmd: &Cmd,
     env: &crate::stage::EnvSpec,
@@ -2262,7 +2262,7 @@ fn record_failure(journal: &Journal, run_id: Uuid, stage: &str, attempt: u32, er
 //      downstream stage will actually consume.
 //   2. `Lockfile` — the previous run's record. Useful when the
 //      producer stage has not re-run (cache hit on a sibling
-//      branch, or a single-stage `crab run <downstream>` invocation
+//      branch, or a single-stage `crab data run <downstream>` invocation
 //      where the producer isn't part of the DAG selection).
 //   3. Working tree — the fallback: read the file at the producer's
 //      out path and blake3 it. Catches the edge case where the user

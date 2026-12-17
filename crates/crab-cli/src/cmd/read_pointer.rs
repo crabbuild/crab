@@ -727,30 +727,10 @@ async fn remote_capture(
         .ok_or_else(|| invalid("no content remote configured"))?;
     let object = ObjectUrl::parse(url)?;
     let layout = if object.form == UrlForm::Crab {
-        let cache = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-        let locator = crab_auth_store::ManagedRepositoryResolver::new(cache).classify(url)?;
-        match locator {
-            crab_git::RepositoryLocator::Direct(repository) => {
-                let parsed = crate::git::url::CrabUrl {
-                    bucket: repository.bucket,
-                    repo_path: repository.repo_prefix,
-                };
-                crate::replication::select_read_store(config, &parsed, "read-pointer", cancel)
-                    .await?
-                    .router
-            }
-            managed @ crab_git::RepositoryLocator::Managed(_) => {
-                let resolved = crate::auth::build_repository_store(
-                    config,
-                    managed,
-                    crab_auth::TransferOperation::Hydrate,
-                    crab_storage::cdn::CdnConsumer::Cli,
-                    cancel,
-                )
-                .await?;
-                crate::storage::StoreLayout::new(resolved.store, resolved.repository_prefix)
-            }
-        }
+        let parsed = crate::git::url::CrabUrl::from(crate::auth::direct_repository(config, url)?);
+        crate::replication::select_read_store(config, &parsed, "read-pointer", cancel)
+            .await?
+            .router
     } else {
         let resolved =
             crate::storage::resolve_object_url_store(&object, config, "read-pointer", cancel)

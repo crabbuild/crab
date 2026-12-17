@@ -28,6 +28,7 @@ fn command(cwd: Option<&Path>, operation: Operation) -> Result<Command> {
     let mut command = shellout::command()?;
     command
         .args([
+            "storage",
             "cache",
             match operation {
                 Operation::Stats => "stats",

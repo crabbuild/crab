@@ -1,8 +1,8 @@
-//! `crab workflow push-cache` — backfill remote cache from local entries.
+//! `crab data workflow push-cache` — backfill remote cache from local entries.
 //!
 //! Scans all local stage cache entries under `.crab/cache/stages/`
 //! and pushes any that lack a corresponding remote ref. This is the
-//! batch counterpart to `crab run --cache-push` which pushes
+//! batch counterpart to `crab data run --cache-push` which pushes
 //! incrementally after each stage commits.
 
 use std::path::Path;
@@ -20,16 +20,16 @@ use crate::git::url::CrabUrl;
 use crate::workflow::WorkflowStore;
 use crate::workflow::cache::{self, RemoteArtifactStores};
 
-/// Structured-output schema label for `crab workflow push-cache`.
+/// Structured-output schema label for `crab data workflow push-cache`.
 pub const WORKFLOW_PUSH_CACHE_SCHEMA: &str = "workflow.push_cache";
 
-/// Clap args for `crab workflow push-cache`.
+/// Clap args for `crab data workflow push-cache`.
 #[derive(Debug, Clone, Parser)]
 pub struct PushCacheArgs {
     /// Push all local stage cache entries that are missing from the
     /// remote. Without this flag, only entries from the current run
     /// would be pushed (but that's handled by `--cache-push` on
-    /// `crab run`).
+    /// `crab data run`).
     #[arg(long, default_value_t = false)]
     pub all: bool,
 
@@ -52,12 +52,12 @@ pub struct PushCacheResult {
     pub errors: u32,
 }
 
-/// Execute `crab workflow push-cache`.
+/// Execute `crab data workflow push-cache`.
 pub async fn exec_push_cache(args: PushCacheArgs) -> Result<()> {
     exec_push_cache_with_cancel(args, &CancellationToken::new()).await
 }
 
-/// Execute `crab workflow push-cache` while honoring the process shutdown token.
+/// Execute `crab data workflow push-cache` while honoring the process shutdown token.
 pub async fn exec_push_cache_with_cancel(
     args: PushCacheArgs,
     cancel: &CancellationToken,
@@ -86,7 +86,7 @@ async fn exec_push_cache_in_with_cancel(
 
     if !args.all {
         return Err(CrabError::Configuration {
-            key: "`crab workflow push-cache` requires --all".into(),
+            key: "`crab data workflow push-cache` requires --all".into(),
             origin: "cli".into(),
         });
     }

@@ -13,7 +13,7 @@
 //! to concurrent DAG execution: inject crashes at each of the 5
 //! injectable states (Running, Produced, Hashed, Staged, EntryWritten)
 //! across a diamond DAG with parallelism > 1, and verify that the
-//! next `crab run` resumes correctly — committed stages are not
+//! next `crab data run` resumes correctly — committed stages are not
 //! re-executed, interrupted stages restart cleanly.
 
 #![cfg(feature = "crash-injection")]
@@ -94,11 +94,11 @@ fn crash_at_entry_written_then_resume_succeeds() {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_CRASH_AT", "EntryWritten")
         .args([
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     // `abort()` raises SIGABRT; on most shells that surfaces as
     // either `signal() == Some(6)` or an exit code in the 134 range
@@ -123,11 +123,11 @@ fn crash_at_entry_written_then_resume_succeeds() {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env_remove("CRAB_CRASH_AT")
         .args([
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         status.success(),
         "second run must succeed after crash-injection resume; got {status:?}"
@@ -227,9 +227,9 @@ fn parallel_crash_and_resume(crash_state: &str) {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_CRASH_AT", crash_state)
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert_crashed(status, &format!("parallel crash at {crash_state}"));
 
@@ -240,9 +240,9 @@ fn parallel_crash_and_resume(crash_state: &str) {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env_remove("CRAB_CRASH_AT")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         status.success(),
@@ -399,9 +399,9 @@ fn parallel_crash_committed_stage_preserved(crash_state: &str) {
         .current_dir(root)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env_remove("CRAB_CRASH_AT")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         status.success(),
@@ -427,9 +427,9 @@ fn parallel_crash_committed_stage_preserved(crash_state: &str) {
         .current_dir(root)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_CRASH_AT", crash_state)
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert_crashed(
         status,
@@ -448,9 +448,9 @@ fn parallel_crash_committed_stage_preserved(crash_state: &str) {
         .current_dir(root)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env_remove("CRAB_CRASH_AT")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         status.success(),
@@ -513,9 +513,9 @@ fn journal_intact_after_parallel_crash_at_each_state() {
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
             .env("CRAB_CRASH_AT", crash_state)
-            .args(["run", "--parallelism", "2"])
+            .args(["data", "run", "--parallelism", "2"])
             .status()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
 
         assert_crashed(status, &format!("journal-integrity crash at {crash_state}"));
 
@@ -525,9 +525,9 @@ fn journal_intact_after_parallel_crash_at_each_state() {
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
             .env_remove("CRAB_CRASH_AT")
-            .args(["run", "--parallelism", "2"])
+            .args(["data", "run", "--parallelism", "2"])
             .status()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
 
         assert!(
             status.success(),
@@ -553,9 +553,9 @@ fn parallel_double_crash_then_resume() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_CRASH_AT", "Running")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert_crashed(status, "double-crash first (Running)");
 
     // Second crash: at EntryWritten (further along in the pipeline).
@@ -563,9 +563,9 @@ fn parallel_double_crash_then_resume() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_CRASH_AT", "EntryWritten")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert_crashed(status, "double-crash second (EntryWritten)");
 
     // Final resume: no crash. Must complete successfully.
@@ -573,9 +573,9 @@ fn parallel_double_crash_then_resume() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env_remove("CRAB_CRASH_AT")
-        .args(["run", "--parallelism", "2"])
+        .args(["data", "run", "--parallelism", "2"])
         .status()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         status.success(),
@@ -649,9 +649,9 @@ fn wide_parallel_crash_at_each_state_then_resume() {
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
             .env("CRAB_CRASH_AT", crash_state)
-            .args(["run", "--parallelism", "4"])
+            .args(["data", "run", "--parallelism", "4"])
             .status()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
 
         assert_crashed(status, &format!("wide-dag crash at {crash_state}"));
 
@@ -660,9 +660,9 @@ fn wide_parallel_crash_at_each_state_then_resume() {
             .current_dir(tmp.path())
             .env("CRAB_WORKFLOW_ENABLED", "1")
             .env_remove("CRAB_CRASH_AT")
-            .args(["run", "--parallelism", "4"])
+            .args(["data", "run", "--parallelism", "4"])
             .status()
-            .expect("crab run should spawn");
+            .expect("crab data run should spawn");
 
         assert!(
             status.success(),

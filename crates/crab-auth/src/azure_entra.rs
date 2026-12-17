@@ -160,7 +160,9 @@ impl AzureEntraProvider {
             .ok_or(AuthError::NoCredentials)?;
 
         let refresh_token = cached_tokens.refresh_token.as_deref().ok_or_else(|| {
-            AuthError::CredentialsExpired("no refresh token available; run `crab login`".into())
+            AuthError::CredentialsExpired(
+                "no refresh token available; run `crab storage auth login`".into(),
+            )
         })?;
 
         let discovery = crate::oidc::discover(&self.issuer_url).await?;

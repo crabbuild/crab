@@ -73,7 +73,7 @@ pub enum ManagedRepositoryError {
         source: ManagedApiError,
     },
     /// No managed service profile is selected for control-plane commands.
-    #[error("no active managed service profile; run `crab login https://crab.build`")]
+    #[error("no active managed service profile")]
     ActiveProfileMissing,
     /// The logical repository exists but cannot currently serve data.
     #[error("managed repository {canonical_url} is not active ({state:?})")]
@@ -93,13 +93,9 @@ pub enum ManagedRepositoryDiagnostic {
         "malformed managed repository locator; expected crab://authority/organization/repository"
     )]
     MalformedLocator,
-    #[error(
-        "managed service profile for {authority} is missing; run `crab login https://{authority}`"
-    )]
+    #[error("managed service profile for {authority} is missing")]
     MissingProfile { authority: String },
-    #[error(
-        "managed service profile for {authority} is invalid; run `crab logout {authority}` and log in again"
-    )]
+    #[error("managed service profile for {authority} is invalid")]
     InvalidProfile { authority: String },
     #[error(
         "managed service discovery failed for {authority}; verify https://{authority}/.well-known/crab and the profile trust settings"
@@ -109,11 +105,11 @@ pub enum ManagedRepositoryDiagnostic {
         "managed service API for {authority} is incompatible with this Crab client; upgrade Crab or the service"
     )]
     IncompatibleApi { authority: String },
-    #[error("managed login is required for {authority}; run `crab login https://{authority}`")]
+    #[error("managed login is required for {authority}")]
     LoginRequired { authority: String },
-    #[error("explicit managed API bearer is invalid; provide a valid bearer or use `crab login`")]
+    #[error("explicit managed API bearer is invalid; provide a valid bearer")]
     InvalidBearer,
-    #[error("no active managed service profile; run `crab login https://crab.build`")]
+    #[error("no active managed service profile")]
     ActiveProfileMissing,
     #[error("managed repository was not found: {canonical_url}")]
     NotFound { canonical_url: String },

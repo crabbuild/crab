@@ -186,51 +186,6 @@ export interface AuthStatus {
   provider_settings?: Array<{ key: string; value: string }>;
 }
 
-export interface ManagedServiceProfile {
-  authority: string;
-  discovery_origin: string;
-  active: boolean;
-  discovered: boolean;
-  service_version: string | null;
-  minimum_cli_version: string | null;
-}
-
-export interface ManagedProfilesResponse {
-  profiles: ManagedServiceProfile[];
-  active_authority: string | null;
-}
-
-export interface ManagedOrganization {
-  schema_version: number;
-  id: string;
-  slug: string;
-  state: "active" | "suspended" | "deleting" | "deleted";
-  revision: number;
-}
-
-export interface ManagedOrganizationPage {
-  authority: string;
-  organizations: ManagedOrganization[];
-  next_cursor: string | null;
-}
-
-export interface ManagedRepository {
-  schema_version: number;
-  repository_id: string;
-  organization_id: string;
-  canonical_url: string;
-  state: "provisioning" | "active" | "archived" | "soft_deleted" | "failed";
-  revision: number;
-  transfer_modes: string[];
-  protected_push: boolean;
-}
-
-export interface ManagedRepositoryPage {
-  authority: string;
-  repositories: ManagedRepository[];
-  next_cursor: string | null;
-}
-
 export interface ReadTextResult {
   truncated: boolean;
   size: number;
@@ -1740,35 +1695,6 @@ export const rpc = {
   fileTransferSources: (jobId: string, start: number, limit: number) => call<FileTransferSource[]>("activity_file_sources", { job_id: jobId, start, limit }),
   recoverFileTransferHistory: () => call<FileTransferActivity>("activity_file_transfers_recover", {}),
   ping: () => call<{ pong: string }>("ping"),
-
-  managedProfiles: () => call<ManagedProfilesResponse>("managed_profiles"),
-
-  managedSelectProfile: (authority: string) =>
-    call<ManagedProfilesResponse>("managed_select_profile", { authority }),
-
-  managedLogin: (service_origin: string, job_id = nextJobId("managed-login")) =>
-    call<ManagedProfilesResponse>("managed_login", { service_origin, job_id }),
-
-  managedOrganizations: (
-    service?: string,
-    cursor?: string,
-    limit = 50,
-  ) => call<ManagedOrganizationPage>("managed_organizations", { service, cursor, limit }),
-
-  managedRepositories: (
-    service: string,
-    organization: string,
-    cursor?: string,
-    limit = 50,
-  ) => call<ManagedRepositoryPage>("managed_repositories", {
-    service,
-    organization,
-    cursor,
-    limit,
-  }),
-
-  managedCreateRepository: (service: string, repository: string) =>
-    call<ManagedRepository>("managed_create_repository", { service, repository }),
 
   openLocal: (path: string, storage_connection_id?: string | null, repo_id = nextRepoId("local")) =>
     call<RepoHandle>("open_local", { repo_id, path, ...(storage_connection_id !== undefined ? { storage_connection_id } : {}) }),

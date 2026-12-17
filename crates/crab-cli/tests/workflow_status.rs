@@ -1,4 +1,4 @@
-//! Integration tests for `crab workflow status`.
+//! Integration tests for `crab data workflow status`.
 //!
 //! Exercises the CLI end-to-end with a minimal crab.yaml + dep on
 //! disk, an empty lockfile, and a modified-dep scenario. Verifies
@@ -59,91 +59,36 @@ fn scaffold_pipeline_repo(root: &Path) {
 }
 
 fn run_status(repo: &Path) -> Value {
-    let output = Command::new(bin())
-        .current_dir(repo)
-        .args(["workflow", "status", "--json"])
-        .output()
-        .expect("crab workflow status should spawn");
-    assert!(
-        output.status.success(),
-        "status exited {}: stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("status output must parse as JSON")
+    run_status_args(repo, &[])
 }
 
-fn run_top_level_workflow_status(repo: &Path) -> Value {
-    run_top_level_workflow_status_args(repo, &[])
-}
-
-fn run_top_level_workflow_status_args(repo: &Path, args: &[&str]) -> Value {
-    let mut command_args = vec!["status", "--workflow", "--json"];
+fn run_status_args(repo: &Path, args: &[&str]) -> Value {
+    let mut command_args = vec!["data", "workflow", "status", "--json"];
     command_args.extend(args);
     let output = Command::new(bin())
         .current_dir(repo)
         .args(command_args)
         .output()
-        .expect("crab status --workflow should spawn");
+        .expect("crab data workflow status should spawn");
     assert!(
         output.status.success(),
-        "status --workflow exited {}: stderr={}",
+        "workflow status exited {}: stderr={}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).expect("status --workflow output must parse as JSON")
-}
-
-fn run_top_level_workflow_why(repo: &Path, stage: &str) -> Value {
-    let output = Command::new(bin())
-        .current_dir(repo)
-        .args(["status", "--workflow", "--json", "--why", stage])
-        .output()
-        .expect("crab status --workflow --why should spawn");
-    assert!(
-        output.status.success(),
-        "status --workflow --why exited {}: stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout)
-        .expect("status --workflow --why output must parse as JSON")
+    serde_json::from_slice(&output.stdout).expect("workflow status output must parse as JSON")
 }
 
 fn run_why(repo: &Path, stage: &str) -> Value {
-    let output = Command::new(bin())
-        .current_dir(repo)
-        .args(["workflow", "status", "--json", "--why", stage])
-        .output()
-        .expect("crab workflow status --why should spawn");
-    assert!(
-        output.status.success(),
-        "status --why exited {}: stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("status --why output must parse as JSON")
+    run_status_args(repo, &["--why", stage])
 }
 
 #[test]
-fn top_level_status_workflow_reports_workflow_state() {
+fn workflow_status_why_uses_workflow_status_explainer() {
     let tmp = TempDir::new().unwrap();
     scaffold_repo(tmp.path());
 
-    let json = run_top_level_workflow_status(tmp.path());
-    assert_eq!(json["schema"], "workflow.status");
-    let stages = json["data"]["stages"].as_array().expect("stages array");
-    assert_eq!(stages.len(), 1);
-    assert_eq!(stages[0]["stage"], "build");
-    assert_eq!(stages[0]["state"], "never_run");
-}
-
-#[test]
-fn top_level_status_workflow_why_uses_workflow_status_explainer() {
-    let tmp = TempDir::new().unwrap();
-    scaffold_repo(tmp.path());
-
-    let json = run_top_level_workflow_why(tmp.path(), "build");
+    let json = run_why(tmp.path(), "build");
     assert_eq!(json["schema"], "workflow.status");
     assert_eq!(json["data"]["stage"], "build");
     assert_eq!(json["data"]["up_to_date"], false);
@@ -151,33 +96,33 @@ fn top_level_status_workflow_why_uses_workflow_status_explainer() {
 }
 
 #[test]
-fn top_level_status_workflow_accepts_stage_target() {
+fn workflow_status_accepts_stage_target() {
     let tmp = TempDir::new().unwrap();
     scaffold_pipeline_repo(tmp.path());
 
-    let json = run_top_level_workflow_status_args(tmp.path(), &["train"]);
+    let json = run_status_args(tmp.path(), &["train"]);
     let stages = json["data"]["stages"].as_array().expect("stages array");
     assert_eq!(stages.len(), 1);
     assert_eq!(stages[0]["stage"], "train");
 }
 
 #[test]
-fn top_level_status_workflow_accepts_output_path_target() {
+fn workflow_status_accepts_output_path_target() {
     let tmp = TempDir::new().unwrap();
     scaffold_pipeline_repo(tmp.path());
 
-    let json = run_top_level_workflow_status_args(tmp.path(), &["model.txt"]);
+    let json = run_status_args(tmp.path(), &["model.txt"]);
     let stages = json["data"]["stages"].as_array().expect("stages array");
     assert_eq!(stages.len(), 1);
     assert_eq!(stages[0]["stage"], "train");
 }
 
 #[test]
-fn top_level_status_workflow_with_deps_includes_upstream() {
+fn workflow_status_with_deps_includes_upstream() {
     let tmp = TempDir::new().unwrap();
     scaffold_pipeline_repo(tmp.path());
 
-    let json = run_top_level_workflow_status_args(tmp.path(), &["--with-deps", "model.txt"]);
+    let json = run_status_args(tmp.path(), &["--with-deps", "model.txt"]);
     let stages = json["data"]["stages"].as_array().expect("stages array");
     let names: Vec<&str> = stages
         .iter()
@@ -214,14 +159,14 @@ fn reports_stale_after_dep_modification() {
     let stages_before = status_before["data"]["stages"].as_array().unwrap();
     assert_eq!(stages_before[0]["state"], "never_run");
 
-    // Trigger a `crab run` to materialize `crab.lock`. Use the
+    // Trigger a `crab data run` to materialize `crab.lock`. Use the
     // single-stage-from-yaml mode so the test doesn't depend on
     // lockfile-writing internals.
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "build"])
+        .args(["data", "run", "build"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         run.status.success(),
         "run failed: {}",
@@ -250,9 +195,9 @@ fn why_payload_details_dep_diff() {
 
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "build"])
+        .args(["data", "run", "build"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(run.status.success());
 
     // Change the dep so `--why` has something to diff against.
@@ -293,9 +238,9 @@ fn reports_stale_after_param_modification() {
 
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         run.status.success(),
         "run failed: {}",
@@ -348,9 +293,9 @@ fn reports_stale_after_wdir_param_modification() {
 
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         run.status.success(),
         "run failed: {}",
@@ -400,9 +345,9 @@ fn reports_stale_after_python_param_modification() {
 
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         run.status.success(),
         "run failed: {}",
@@ -452,9 +397,9 @@ fn reports_stale_after_file_scoped_param_modification() {
 
     let run = Command::new(bin())
         .current_dir(root)
-        .args(["run", "train"])
+        .args(["data", "run", "train"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
     assert!(
         run.status.success(),
         "run failed: {}",

@@ -179,13 +179,6 @@ static SKILL_ASSETS: &[SkillAsset] = &[
         )),
     },
     SkillAsset {
-        name: "crab-managed-operations",
-        content: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/skills/crab-managed-operations/SKILL.md"
-        )),
-    },
-    SkillAsset {
         name: "crab-mount",
         content: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

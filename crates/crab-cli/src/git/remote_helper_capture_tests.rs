@@ -231,7 +231,6 @@ async fn request(
         None,
         None,
         None,
-        None,
         &tokio_util::sync::CancellationToken::new(),
     ))
     .await?;

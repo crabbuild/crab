@@ -1,7 +1,6 @@
 use std::{path::Path, time::SystemTime};
 
-use crab_auth::{TransferOperation, token_cache::expand_token_cache_path};
-use crab_auth_store::ManagedRepositoryResolver;
+use crab_auth::TransferOperation;
 use crab_metadata::capsule_protocol::{
     CheckpointPointer, PackSourceKind, RepositoryRoot, load_layered_checkpoint_control,
 };
@@ -24,9 +23,7 @@ pub(super) async fn check(root: &Path, cancel: &CancellationToken) -> Vec<CheckR
     let startup = || {
         let url = ProjectConfig::remote_url(root)?;
         let config = Config::resolve_for_repo(root)?;
-        let resolver =
-            ManagedRepositoryResolver::new(expand_token_cache_path(&config.auth.token_cache_path));
-        let locator = resolver.classify(&url)?;
+        let locator = crate::auth::direct_repository(&config, &url)?;
         Ok::<_, CrabError>((url, config, locator))
     };
     let (url, mut config, locator) = match startup() {
@@ -34,8 +31,6 @@ pub(super) async fn check(root: &Path, cancel: &CancellationToken) -> Vec<CheckR
         Err(error) => return vec![failed("CDN binding", error)],
     };
     let timeout = config.operation_timeout;
-    let read_url =
-        matches!(&locator, crab_git::RepositoryLocator::Direct(_)).then_some(url.as_str());
     let selecting = async {
         let resolved = build_repository_store(
             &config,
@@ -45,20 +40,18 @@ pub(super) async fn check(root: &Path, cancel: &CancellationToken) -> Vec<CheckR
             cancel,
         )
         .await?;
-        if let Some(url) = read_url {
-            load_if_unconfigured(
-                &resolved.store,
-                &resolved.repository_prefix,
-                url,
-                &mut config,
-            )
-            .await?;
-        }
+        load_if_unconfigured(
+            &resolved.store,
+            &resolved.repository_prefix,
+            &url,
+            &mut config,
+        )
+        .await?;
         read_store_for_batch_with_selector(
             &resolved.store,
             &resolved.repository_prefix,
             Some(&resolved.capsule_root),
-            read_url,
+            Some(&url),
             &config,
             cancel,
             select_fetch_replica,

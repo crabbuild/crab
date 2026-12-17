@@ -1,4 +1,4 @@
-//! Integration tests for `crab run` — cache-hit overwrite policy (R12).
+//! Integration tests for `crab data run` — cache-hit overwrite policy (R12).
 //!
 //! Three scenarios:
 //! - Cache hit with a matching file on disk → no-op (mtime unchanged).
@@ -31,11 +31,11 @@ fn bin() -> &'static str {
 /// conflict" bucket (5) per `CrabError::exit_code`.
 const EXIT_OVERWRITE_CONFLICT: i32 = 5;
 
-/// Run `crab run` in `repo` with the given extra flags appended
+/// Run `crab data run` in `repo` with the given extra flags appended
 /// before `--`. Returns the full output (status + stdout + stderr).
 fn run_copy_with_flags(repo: &Path, extra: &[&str]) -> std::process::Output {
     let mut args = vec![
-        "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt",
+        "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt",
     ];
     args.extend_from_slice(extra);
     args.extend_from_slice(&["--", "/bin/cp", "a.txt", "b.txt"]);
@@ -45,7 +45,7 @@ fn run_copy_with_flags(repo: &Path, extra: &[&str]) -> std::process::Output {
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args(&args)
         .output()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 /// Cache-hit no-op: the second run sees a file on disk whose hash
@@ -157,7 +157,7 @@ fn mismatch_without_flags_overwrites() {
     fs::write(tmp.path().join("b.txt"), b"tampered").unwrap();
 
     // Plain second run succeeds — the overwrite guard does not
-    // block, the cache-hit materialization runs, and `crab run`
+    // block, the cache-hit materialization runs, and `crab data run`
     // exits clean. Byte-level restoration against the cache entry
     // is a phase-3 item (xorb reconstruction).
     let out = run_copy_with_flags(tmp.path(), &[]);

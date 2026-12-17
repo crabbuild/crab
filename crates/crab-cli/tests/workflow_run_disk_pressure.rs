@@ -129,6 +129,7 @@ fn readonly_cache_dir_stages_execute_without_caching() {
         .current_dir(root)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
+            "data",
             "run",
             "--name",
             "nocache",
@@ -142,7 +143,7 @@ fn readonly_cache_dir_stages_execute_without_caching() {
             "output.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -231,9 +232,9 @@ exit 0
     let output = Command::new(bin())
         .current_dir(root)
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "oom_stage"])
+        .args(["data", "run", "oom_stage"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),

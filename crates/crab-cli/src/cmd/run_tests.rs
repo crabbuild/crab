@@ -1533,7 +1533,7 @@ async fn yaml_cache_push_requires_a_configured_remote() {
     );
 }
 
-/// Single-stage-from-yaml: `crab run <stage>` with a valid
+/// Single-stage-from-yaml: `crab data run <stage>` with a valid
 /// `crab.yaml`. Runs the one named stage, which cascades
 /// through the usual executor path and materializes its out.
 #[tokio::test(flavor = "multi_thread")]

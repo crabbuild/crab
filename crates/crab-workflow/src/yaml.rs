@@ -137,7 +137,7 @@ pub fn parse_with_context(text: &str, ctx: &TemplateContext) -> Result<Workflow>
 /// params files loaded relative to `base_dir`.
 ///
 /// This is the full-featured entry point used by callers that have
-/// filesystem access (e.g. `crab run`, `crab status`).
+/// filesystem access (e.g. `crab data run`, `crab data workflow status`).
 pub fn parse_with_base_dir(text: &str, base_dir: &Path) -> Result<Workflow> {
     // First pass: deserialize to get vars and params declarations.
     let raw: RawWorkflow =

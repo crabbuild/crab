@@ -192,7 +192,7 @@ from pathlib import Path
 value = int(Path('model.txt').read_text()) + 1
 Path('model.txt').write_text(str(value))
 Path('metrics.json').write_text(json.dumps({'count':value}))
-subprocess.run([os.environ['CRAB_WORKFLOW_EXECUTABLE'],'workflow','checkpoint'], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([os.environ['CRAB_WORKFLOW_EXECUTABLE'],'data','workflow','checkpoint'], check=True, stdout=subprocess.DEVNULL)
 "#).unwrap();
         fs::write(
             repo.join("crab.yaml"),

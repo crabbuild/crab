@@ -2141,33 +2141,16 @@ fn git_wrapper_codes_are_in_e06xx_range_and_unique() {
 }
 
 #[test]
-fn managed_repository_diagnostics_are_structured_and_redacted() {
-    let err = CrabError::ManagedRepository {
-        diagnostic: crab_auth_store::ManagedRepositoryDiagnostic::Forbidden {
-            canonical_url: "crab://crab.build/acme/models".to_owned(),
-        },
+fn invalid_profile_diagnostics_do_not_disclose_profile_contents() {
+    let err = CrabError::InvalidServiceProfile {
+        authority: "code.example".into(),
+        source: crab_auth::error::AuthError::InvalidManagedContract("private detail".into()),
     };
-
     assert_eq!(err.code(), "CRAB-E0140");
-    assert_eq!(err.category(), ErrorCategory::Permanent);
-    assert_eq!(err.exit_code(), 7);
+    assert_eq!(err.category(), ErrorCategory::Config);
+    assert_eq!(err.exit_code(), 6);
     assert!(!err.is_retryable());
-    assert_eq!(err.details_json()["kind"], "forbidden");
-    let rendered = format!("{err:?} {err}");
-    assert!(rendered.contains("crab://crab.build/acme/models"));
-    assert!(!rendered.contains("bucket"));
-    assert!(!rendered.contains("prefix"));
-    assert!(!rendered.contains("token"));
-}
-
-#[test]
-fn managed_service_unavailable_is_retryable_transient() {
-    let err = CrabError::ManagedRepository {
-        diagnostic: crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable {
-            authority: "crab.build".to_owned(),
-        },
-    };
-
-    assert_eq!(err.category(), ErrorCategory::Transient);
-    assert!(err.is_retryable());
+    assert_eq!(err.details_json()["kind"], "invalid_profile");
+    assert!(!err.details_json().to_string().contains("private detail"));
+    assert!(!err.to_string().contains("private detail"));
 }

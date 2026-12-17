@@ -9,12 +9,7 @@ pub(super) async fn configure(root: &Path, options: crab_sdk::operation::Options
     let crab = executable(root, &selected_crab)?;
     let tools = crab_sdk::local::Tools::new(git, crab)?;
     let local = crab_sdk::local::Options::new(tools);
-    let token_cache = crate::repository::token_cache_directory()?;
-    let managed = crab_sdk::managed::Options::new(token_cache)?;
-    let client = crab_sdk::Client::builder()
-        .managed(managed)
-        .local(local)
-        .build()?;
+    let client = crab_sdk::Client::builder().local(local).build()?;
     // Explicit working-tree writes need the paired clean filters, including in
     // plain Git clones. Otherwise verified hydration becomes raw binary Git
     // content when its stat cache is invalidated.

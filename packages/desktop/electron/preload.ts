@@ -8,12 +8,6 @@ import type { RpcReply } from "./rpc-transport";
 // before ever reaching the main process.
 const ALLOWED_METHODS = new Set([
   "ping",
-  "managed_profiles",
-  "managed_select_profile",
-  "managed_login",
-  "managed_organizations",
-  "managed_repositories",
-  "managed_create_repository",
   "open_local",
   "open_url",
   "close",

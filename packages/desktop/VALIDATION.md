@@ -227,7 +227,7 @@ configuration. Installation reports 63 dependency audit findings, including
 28 high and 3 critical findings; dependency remediation remains a launch gate.
 
 Cross-platform publication remains gated on the hosted builds and packaged smoke.
-Public-cloud AWS/GCS/Azure, managed-service credentials, SSH deployment, NFS
+Public-cloud AWS/GCS/Azure, SSH deployment, NFS
 mounting, and external agent integrations still need their platform/account
 qualification. Signing and notarization need release-environment credentials.
 CI uploads build artifacts and then runs the broad JavaScript regression gate.

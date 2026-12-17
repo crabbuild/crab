@@ -203,20 +203,6 @@ async fn handle_request(state: &State, req: Request, out: SharedStdout) -> Resul
         #[cfg(unix)]
         "native_process_release" => state.native_processes.release(decode(&method, params)?).await,
         "ping" => Ok(json!({ "pong": env!("CARGO_PKG_VERSION") })),
-        "managed_profiles" => crate::managed_service::profiles(),
-        "managed_select_profile" => {
-            crate::managed_service::select_profile(decode(&method, params)?)
-        },
-        "managed_login" => crate::managed_service::login(decode(&method, params)?, out).await,
-        "managed_organizations" => {
-            crate::managed_service::organizations(decode(&method, params)?).await
-        },
-        "managed_repositories" => {
-            crate::managed_service::repositories(decode(&method, params)?).await
-        },
-        "managed_create_repository" => {
-            crate::managed_service::create_repository(decode(&method, params)?).await
-        },
         "open_local" => lifecycle::open_local(state, decode(&method, params)?).await,
         "open_url" => lifecycle::open_url(state, decode(&method, params)?).await,
         "close" => lifecycle::close(state, decode(&method, params)?).await,
@@ -995,7 +981,12 @@ struct ListRefsParams {
 
 async fn auth_status(state: &State, p: RepoIdParams) -> Result<Value> {
     let repo = state.get(&p.repo_id).await?;
-    crate::shellout::run_json(repo.work_dir.as_deref(), &["auth", "status", "--json"], &[]).await
+    crate::shellout::run_json(
+        repo.work_dir.as_deref(),
+        &["storage", "auth", "status", "--json"],
+        &[],
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4023,8 +4014,14 @@ fn rewrite_url_with_token(url: &str, token: Option<&str>, provider: Option<&str>
 }
 
 async fn status(p: JobParams, out: SharedStdout) -> Result<Value> {
-    let status =
-        shellout::run_streaming("status", &p.job_id, Some(&p.cwd), &["status"], out).await?;
+    let status = shellout::run_streaming(
+        "status",
+        &p.job_id,
+        Some(&p.cwd),
+        &["storage", "status"],
+        out,
+    )
+    .await?;
     Ok(json!({ "status": status }))
 }
 

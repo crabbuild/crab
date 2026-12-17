@@ -11,7 +11,7 @@
 //!
 //! Stage hashing walks declared params files by path. If overrides
 //! lived in a side channel the participating inputs would diverge
-//! from what any `crab run` sees in the main worktree — cache
+//! from what any `crab data run` sees in the main worktree — cache
 //! hits would become spurious and `--explain-miss` unhelpful. By
 //! writing overrides onto disk the hasher needs no special case:
 //! the params file *is* the source of truth, matching the main

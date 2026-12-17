@@ -217,28 +217,20 @@ impl TokenCache {
         cached: &CachedTokens,
         previous: Option<&CachedTokens>,
     ) -> Result<()> {
-        let plaintext =
-            serde_json::to_vec(cached).map_err(|source| AuthError::SerializeTokens { source })?;
-
-        let ciphertext = self.encrypt(&plaintext)?;
+        let tmp = self.prepare(cached)?;
         let path = self.token_path(provider);
-
-        // Atomic write: tempfile in the same directory, then rename.
-        let dir = self.cache_dir.clone();
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(&ciphertext)?;
-        tmp.flush()?;
-
         // Serialize the comparison and replacement with login and sign-out.
-        let _lock = lock_dir(&dir)?;
+        let _lock = lock_dir(&self.cache_dir)?;
         if let Some(previous) = previous
-            && !self.load_locked(&path)?.is_some_and(|current| {
-                current.id_token == previous.id_token
-                    && current.access_token == previous.access_token
-                    && current.refresh_token == previous.refresh_token
-                    && current.issued_at == previous.issued_at
-                    && current.expires_at == previous.expires_at
-            })
+            && !self
+                .load_locked::<CachedTokens>(&path)?
+                .is_some_and(|current| {
+                    current.id_token == previous.id_token
+                        && current.access_token == previous.access_token
+                        && current.refresh_token == previous.refresh_token
+                        && current.issued_at == previous.issued_at
+                        && current.expires_at == previous.expires_at
+                })
         {
             return Err(AuthError::CredentialsExpired(
                 "cached OIDC login changed during refresh".into(),
@@ -258,7 +250,21 @@ impl TokenCache {
         self.load_locked(&path)
     }
 
-    fn load_locked(&self, path: &Path) -> Result<Option<CachedTokens>> {
+    fn prepare(&self, cached: &impl Serialize) -> Result<tempfile::NamedTempFile> {
+        let plaintext =
+            serde_json::to_vec(cached).map_err(|source| AuthError::SerializeTokens { source })?;
+
+        let ciphertext = self.encrypt(&plaintext)?;
+
+        // Atomic write: tempfile in the same directory, then rename.
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
+        tmp.write_all(&ciphertext)?;
+        tmp.as_file().sync_all()?;
+
+        Ok(tmp)
+    }
+
+    fn load_locked<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
         // Classify absence while holding the same lock as logout. An earlier
         // existence probe can race deletion and also conceal filesystem errors.
         let ciphertext = match fs::read(path) {
@@ -268,7 +274,7 @@ impl TokenCache {
         };
         let plaintext = self.decrypt(&ciphertext)?;
 
-        let cached: CachedTokens = serde_json::from_slice(&plaintext)
+        let cached: T = serde_json::from_slice(&plaintext)
             .map_err(|source| AuthError::ParseCachedTokens { source })?;
         Ok(Some(cached))
     }
@@ -439,6 +445,96 @@ impl TokenCache {
                 operation: "decryption",
                 reason: e.to_string(),
             })
+    }
+}
+
+/// A verified server identity and its opaque credential. Never log or render this record.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ServerLogin {
+    pub login: String,
+    pub node_id: String,
+    pub token: String,
+    pub generation: uuid::Uuid,
+}
+
+/// Active logins indexed by canonical HTTPS authority, isolated from provider logout.
+pub struct ServerLogins(TokenCache);
+
+impl ServerLogins {
+    /// Open private storage outside the project's configurable token cache.
+    pub fn open() -> Result<Self> {
+        let dir = dirs_key_dir()?.join("server");
+        if !dir.is_absolute() {
+            return Err(AuthError::KeyStore(
+                "server credentials require an absolute home directory".into(),
+            ));
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&dir)?;
+        let metadata = dir.symlink_metadata()?;
+        if !metadata.is_dir() {
+            return Err(AuthError::KeyStore(
+                "invalid server credential directory".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid takes no arguments and has no preconditions.
+            let user = unsafe { libc::geteuid() };
+            if metadata.uid() != user || metadata.mode() & 0o077 != 0 {
+                return Err(AuthError::KeyStore(
+                    "server credential directory must be private".into(),
+                ));
+            }
+        }
+        Ok(Self(TokenCache::new(dir)?))
+    }
+
+    // Provider logout sweeps *.json.enc even if a project points its provider
+    // cache at this directory. Use a separate suffix for the hosted account map.
+    const FILE: &'static str = "accounts-v1.enc";
+
+    /// Read a consistent snapshot without holding the lock during network requests.
+    pub fn snapshot(&self) -> Result<std::collections::BTreeMap<String, ServerLogin>> {
+        let _lock = lock_dir(&self.0.cache_dir)?;
+        Ok(self
+            .0
+            .load_locked(&self.0.cache_dir.join(Self::FILE))?
+            .unwrap_or_default())
+    }
+
+    /// Replace or remove only the login inspected before validation.
+    pub fn replace(
+        &self,
+        host: &str,
+        expected: Option<uuid::Uuid>,
+        login: Option<ServerLogin>,
+    ) -> Result<()> {
+        let _lock = lock_dir(&self.0.cache_dir)?;
+        let path = self.0.cache_dir.join(Self::FILE);
+        let mut accounts: std::collections::BTreeMap<String, ServerLogin> =
+            self.0.load_locked(&path)?.unwrap_or_default();
+        if accounts.get(host).map(|entry| entry.generation) != expected {
+            return Err(AuthError::CredentialsExpired(
+                "server account changed during operation".into(),
+            ));
+        }
+        if let Some(login) = login {
+            accounts.insert(host.to_owned(), login);
+        } else {
+            accounts.remove(host);
+        }
+        self.0
+            .prepare(&accounts)?
+            .persist(path)
+            .map_err(|e| AuthError::Io(e.error))?;
+        Ok(())
     }
 }
 

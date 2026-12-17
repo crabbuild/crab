@@ -3063,7 +3063,7 @@ const DEFAULT_WORKFLOW_MAX_OUTS_PER_STAGE: usize = 10_000;
 /// raise `StageOutTooLarge`.
 const DEFAULT_WORKFLOW_MAX_OUT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
-/// Default scheduler-lock timeout: 10 minutes. A second `crab run` on the
+/// Default scheduler-lock timeout: 10 minutes. A second `crab data run` on the
 /// same repo waits up to this long for the first to finish.
 const DEFAULT_WORKFLOW_LOCK_TIMEOUT_SECS: u64 = 600;
 
@@ -3126,7 +3126,7 @@ pub struct WorkflowConfig {
     /// Master switch for the workflow layer.
     #[serde(default = "default_workflow_enabled")]
     pub enabled: bool,
-    /// How `crab run` locates `crab.yaml` files.
+    /// How `crab data run` locates `crab.yaml` files.
     #[serde(default)]
     pub discover: WorkflowDiscover,
     /// Lockfile storage layout. `Single` keeps the monolithic
@@ -3145,7 +3145,7 @@ pub struct WorkflowConfig {
     /// Maximum bytes per declared out.
     #[serde(default = "default_workflow_max_out_bytes")]
     pub max_out_bytes: u64,
-    /// Seconds a second `crab run` will wait for the scheduler lock.
+    /// Seconds a second `crab data run` will wait for the scheduler lock.
     #[serde(default = "default_workflow_lock_timeout_secs")]
     pub lock_timeout_secs: u64,
     /// When true, `--cache-push` is rejected. Pull operations still

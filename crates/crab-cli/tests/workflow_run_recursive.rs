@@ -48,9 +48,9 @@ fn default_mode_rejects_nested_crab_yaml() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run"])
+        .args(["data", "run"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),
@@ -96,9 +96,9 @@ fn recursive_mode_merges_nested_yaml_and_runs_dag() {
     let output = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
-        .args(["run", "--recursive"])
+        .args(["data", "run", "--recursive"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),
@@ -160,9 +160,9 @@ fn env_var_discover_recursive_opts_in_without_flag() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .env("CRAB_WORKFLOW_DISCOVER", "recursive")
-        .args(["run"])
+        .args(["data", "run"])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     // With the env-var opt-in, recursive discovery is active and the
     // run succeeds even though both yamls exist. We only assert

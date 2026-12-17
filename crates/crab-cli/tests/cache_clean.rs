@@ -25,7 +25,10 @@ async fn structured_cleanup_previews_and_removes_only_eligible_payloads() {
     let cache = LocalCache::new(root.clone());
     let key = CacheKey::Chunk(compute_data_hash(b"data"));
     let sentinel = root.join("retained-workspace/user-file");
-    for prefix in [vec!["cache", "clean"], vec!["optimize", "cache", "clean"]] {
+    for prefix in [
+        vec!["storage", "cache", "clean"],
+        vec!["optimize", "cache", "clean"],
+    ] {
         cache.put(&key, b"data").await.unwrap();
         std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
         std::fs::write(&sentinel, b"keep").unwrap();
@@ -63,7 +66,10 @@ async fn cache_clean_commands_remove_payloads_without_erasing_retained_state() {
     isolate_range_cache(temp.path(), &root);
     let cache = LocalCache::new(root.clone());
     let key = CacheKey::Chunk(compute_data_hash(b"data"));
-    for args in [vec!["cache", "clean"], vec!["optimize", "cache", "clean"]] {
+    for args in [
+        vec!["storage", "cache", "clean"],
+        vec!["optimize", "cache", "clean"],
+    ] {
         cache.put(&key, b"data").await.unwrap();
         let sentinel = root.join("retained-workspace/user-file");
         std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
@@ -101,7 +107,7 @@ async fn cache_clean_commands_refuse_active_mirror_before_removing_payloads() {
     )
     .unwrap();
     for args in [
-        ["cache", "clean"].as_slice(),
+        ["storage", "cache", "clean"].as_slice(),
         &["optimize", "cache", "clean"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_crab"))

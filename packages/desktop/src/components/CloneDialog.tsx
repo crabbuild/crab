@@ -33,7 +33,6 @@ import { useJobLines } from "../lib/useJobLines";
 import { useSetting } from "../settings";
 import { useStore } from "../state";
 import { StorageConfigSection } from "../views/StorageConfigSection";
-import { ManagedRepositoryPicker } from "./ManagedRepositoryPicker";
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -41,7 +40,6 @@ type RepoProvider =
   | "github"
   | "gitlab"
   | "bitbucket"
-  | "managed"
   | "crab"
   | "url";
 
@@ -128,13 +126,6 @@ const PROVIDERS: ProviderDef[] = [
     description: "Clone from Bitbucket repositories",
   },
   {
-    id: "managed",
-    label: "Crab Cloud",
-    icon: <CrabIcon />,
-    placeholder: "crab://crab.build/acme/models",
-    description: "Clone from Crab Cloud or an enterprise managed service",
-  },
-  {
     id: "crab",
     label: "Crab Storage",
     icon: <CrabIcon />,
@@ -174,7 +165,7 @@ function useIntegrationStatus(provider: RepoProvider) {
   const [status, setStatus] = useState<IntegrationStatus>("unknown");
 
   useEffect(() => {
-    if (provider === "url" || provider === "crab" || provider === "managed") {
+    if (provider === "url" || provider === "crab") {
       setStatus("unknown");
       return;
     }
@@ -499,27 +490,16 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
             <IntegrationBanner provider={provider} status={integrationStatus} />
           )}
 
-          {provider === "managed" ? (
-            <div className="mb-4">
-              <ManagedRepositoryPicker
-                selectedUrl={url}
-                onSelectRepository={setUrl}
-              />
-            </div>
-          ) : (
-            <>
-              <label className="mb-1 block text-xs text-muted-foreground">
-                Remote URL
-              </label>
-              <Input
-                className="mb-3 w-full font-mono text-sm"
-                placeholder={currentProvider.placeholder}
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                autoFocus
-              />
-            </>
-          )}
+          <label className="mb-1 block text-xs text-muted-foreground">
+            Remote URL
+          </label>
+          <Input
+            className="mb-3 w-full font-mono text-sm"
+            placeholder={currentProvider.placeholder}
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            autoFocus
+          />
 
           {/* Integration status banner for forge providers */}
           <label className="mb-1 block text-xs text-muted-foreground">
@@ -575,7 +555,7 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
             setAdvanced={setAdvanced}
             showAdvanced={showAdvanced}
             setShowAdvanced={setShowAdvanced}
-            isCrab={provider === "crab" || provider === "managed"}
+            isCrab={provider === "crab"}
           />
 
           {/* Advanced options */}

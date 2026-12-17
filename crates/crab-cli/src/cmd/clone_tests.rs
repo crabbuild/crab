@@ -10,43 +10,6 @@ fn git_in(repo: &Path, args: &[&str]) {
 }
 
 #[test]
-fn managed_shorthand_expands_through_the_exact_active_profile() {
-    let directory = tempfile::tempdir().unwrap();
-    let profiles = crab_auth::ServiceProfileStore::new(directory.path().to_path_buf());
-    let profile =
-        crab_auth::ServiceProfile::new("code.corp.example", crab_auth::ServiceTrust::default())
-            .unwrap();
-    profiles.store(&profile).unwrap();
-    profiles.set_active("code.corp.example").unwrap();
-
-    let expanded = expand_managed_shorthand("acme/models", "acme", "models", &profiles).unwrap();
-
-    assert_eq!(expanded, "crab://code.corp.example/acme/models");
-}
-
-#[test]
-fn managed_shorthand_requires_an_active_profile_and_exact_slug_pair() {
-    let directory = tempfile::tempdir().unwrap();
-    let profiles = crab_auth::ServiceProfileStore::new(directory.path().to_path_buf());
-
-    assert_eq!(
-        expand_managed_shorthand("acme/models", "acme", "models", &profiles).unwrap(),
-        "acme/models"
-    );
-    assert!(managed_shorthand_parts("acme/models").is_some());
-    for direct_or_invalid in [
-        "./acme/models",
-        "../acme/models",
-        "/acme/models",
-        "acme/models/extra",
-        "Acme/models",
-        "https://example.com/acme/models",
-    ] {
-        assert!(managed_shorthand_parts(direct_or_invalid).is_none());
-    }
-}
-
-#[test]
 fn repo_name_simple_url() {
     let name = repo_name_from_url("crab://bucket/my-repo").unwrap();
     assert_eq!(name, "my-repo");

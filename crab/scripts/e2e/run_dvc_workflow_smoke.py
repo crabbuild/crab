@@ -279,7 +279,7 @@ class Smoke:
         resolved = self.json_stdout(
             self.crab(
                 "workflow lockfile resolve json",
-                ["workflow", "lockfile", "resolve", "--json"],
+                ["data", "workflow", "lockfile", "resolve", "--json"],
                 resolve_dir,
             )
         )
@@ -328,7 +328,7 @@ stages:
 """.lstrip(),
         )
 
-        self.crab("split workflow run recursive", ["run", "--recursive", "--json"], split)
+        self.crab("split workflow run recursive", ["data", "run", "--recursive", "--json"], split)
         self.check(
             "workflow-split-seeded-monolithic-lockfile",
             (split / "crab.lock").exists(),
@@ -337,7 +337,7 @@ stages:
         payload = self.json_stdout(
             self.crab(
                 "workflow lockfile split json",
-                ["workflow", "lockfile", "split", "--update-config", "--json"],
+                ["data", "workflow", "lockfile", "split", "--update-config", "--json"],
                 split,
             )
         )
@@ -359,7 +359,7 @@ stages:
         status = self.json_stdout(
             self.crab(
                 "workflow status split json",
-                ["workflow", "status", "--recursive", "--json"],
+                ["data", "workflow", "status", "--recursive", "--json"],
                 split,
             )
         )
@@ -372,7 +372,7 @@ stages:
 
     def run_journal_smoke(self) -> None:
         listing = self.json_stdout(
-            self.crab("workflow journal ls json", ["workflow", "journal", "ls", "--json"], self.source)
+            self.crab("workflow journal ls json", ["data", "workflow", "journal", "ls", "--json"], self.source)
         )
         journals = listing["data"].get("journals", [])
         self.check("workflow-journal-ls-json", len(journals) > 0, listing.get("data", {}))
@@ -380,7 +380,7 @@ stages:
         shown = self.json_stdout(
             self.crab(
                 "workflow journal show json",
-                ["workflow", "journal", "show", run_id, "--json"],
+                ["data", "workflow", "journal", "show", run_id, "--json"],
                 self.source,
             )
         )
@@ -394,7 +394,7 @@ stages:
         dry_gc = self.json_stdout(
             self.crab(
                 "workflow journal gc dry json",
-                ["workflow", "journal", "gc", "--keep", "1", "--dry-run", "--json"],
+                ["data", "workflow", "journal", "gc", "--keep", "1", "--dry-run", "--json"],
                 self.source,
             )
         )
@@ -408,7 +408,7 @@ stages:
         real_gc = self.json_stdout(
             self.crab(
                 "workflow journal gc json",
-                ["workflow", "journal", "gc", "--keep", "1", "--json"],
+                ["data", "workflow", "journal", "gc", "--keep", "1", "--json"],
                 self.source,
             )
         )
@@ -422,7 +422,7 @@ stages:
 
     def run_status_target_smoke(self) -> None:
         by_stage = self.json_stdout(
-            self.crab("workflow status train target json", ["workflow", "status", "train", "--json"], self.source)
+            self.crab("workflow status train target json", ["data", "workflow", "status", "train", "--json"], self.source)
         )
         by_stage_names = [row["stage"] for row in by_stage["data"]["stages"]]
         self.check("workflow-status-target-stage", by_stage_names == ["train"], {"stages": by_stage_names})
@@ -430,7 +430,7 @@ stages:
         by_out = self.json_stdout(
             self.crab(
                 "workflow status output target json",
-                ["workflow", "status", "models/model.json", "--json"],
+                ["data", "workflow", "status", "models/model.json", "--json"],
                 self.source,
             )
         )
@@ -444,7 +444,7 @@ stages:
             without_deps = self.json_stdout(
                 self.crab(
                     "workflow status train target after upstream change",
-                    ["workflow", "status", "train", "--json"],
+                    ["data", "workflow", "status", "train", "--json"],
                     self.source,
                 )
             )
@@ -452,7 +452,7 @@ stages:
             with_deps = self.json_stdout(
                 self.crab(
                     "workflow status train with deps after upstream change",
-                    ["workflow", "status", "--with-deps", "train", "--json"],
+                    ["data", "workflow", "status", "--with-deps", "train", "--json"],
                     self.source,
                 )
             )
@@ -470,18 +470,18 @@ stages:
 
     def run_dag_target_smoke(self) -> None:
         target = self.json_stdout(
-            self.crab("workflow dag train target json", ["workflow", "dag", "train", "--json"], self.source)
+            self.crab("workflow dag train target json", ["data", "workflow", "dag", "train", "--json"], self.source)
         )
         target_stages = {row["name"] for row in target["data"]["stages"]}
         full = self.json_stdout(
             self.crab(
                 "workflow dag train full json",
-                ["workflow", "dag", "train", "--full", "--json"],
+                ["data", "workflow", "dag", "train", "--full", "--json"],
                 self.source,
             )
         )
         full_stages = {row["name"] for row in full["data"]["stages"]}
-        md = self.text(self.crab("workflow dag md", ["workflow", "dag", "--md"], self.source))
+        md = self.text(self.crab("workflow dag md", ["data", "workflow", "dag", "--md"], self.source))
         self.check(
             "workflow-dag-target-full-md",
             target_stages == {"prepare", "train"}
@@ -492,7 +492,7 @@ stages:
         )
         self.crab(
             "workflow dag collapse foreach matrix",
-            ["workflow", "dag", "--collapse-foreach-matrix"],
+            ["data", "workflow", "dag", "--collapse-foreach-matrix"],
             self.source,
         )
 
@@ -500,7 +500,7 @@ stages:
         before = self.json_stdout(
             self.crab(
                 "workflow status cloud before push-cache json",
-                ["workflow", "status", "--cloud", "--json"],
+                ["data", "workflow", "status", "--cloud", "--json"],
                 self.source,
             )
         )
@@ -515,7 +515,7 @@ stages:
         pushed = self.json_stdout(
             self.crab(
                 "workflow push-cache all json",
-                ["workflow", "push-cache", "--all", "--json"],
+                ["data", "workflow", "push-cache", "--all", "--json"],
                 self.source,
             )
         )
@@ -562,7 +562,7 @@ stages:
         after = self.json_stdout(
             self.crab(
                 "workflow status cloud after push-cache json",
-                ["workflow", "status", "--cloud", "--json"],
+                ["data", "workflow", "status", "--cloud", "--json"],
                 self.source,
             )
         )
@@ -992,20 +992,20 @@ Path('hydra_metrics.json').write_text(json.dumps({
                 "data" in stage_list and len(stage_list["data"].get("stages", [])) >= 4,
                 stage_list.get("data", {}),
             )
-            dag = self.json_stdout(self.crab("workflow dag json", ["workflow", "dag", "--json"], self.source))
+            dag = self.json_stdout(self.crab("workflow dag json", ["data", "workflow", "dag", "--json"], self.source))
             self.check(
                 "workflow-dag-json",
                 "data" in dag and len(dag["data"].get("stages", [])) >= 4,
                 dag.get("data", {}),
             )
-            self.crab("workflow dag mermaid", ["workflow", "dag", "--mermaid"], self.source)
-            self.crab("workflow dag dot outs", ["workflow", "dag", "--dot", "--outs"], self.source)
-            self.crab("workflow validate dry", ["run", "--validate", "--json"], self.source)
-            self.crab("workflow dry run", ["run", "--dry", "--json"], self.source)
+            self.crab("workflow dag mermaid", ["data", "workflow", "dag", "--mermaid"], self.source)
+            self.crab("workflow dag dot outs", ["data", "workflow", "dag", "--dot", "--outs"], self.source)
+            self.crab("workflow validate dry", ["data", "run", "--validate", "--json"], self.source)
+            self.crab("workflow dry run", ["data", "run", "--dry", "--json"], self.source)
 
             run_record = self.crab(
                 "workflow run cache push jsonl",
-                ["run", "--cache-push", "--jsonl"],
+                ["data", "run", "--cache-push", "--jsonl"],
                 self.source,
             )
             events = self.jsonl_stdout(run_record)
@@ -1031,7 +1031,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
             self.run_status_target_smoke()
             self.run_dag_target_smoke()
 
-            status = self.json_stdout(self.crab("workflow status json", ["workflow", "status", "--json"], self.source))
+            status = self.json_stdout(self.crab("workflow status json", ["data", "workflow", "status", "--json"], self.source))
             states = {row["stage"]: row["state"] for row in status["data"]["stages"]}
             self.check(
                 "workflow-status-up-to-date",
@@ -1041,7 +1041,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
             why = self.json_stdout(
                 self.crab(
                     "workflow why train json",
-                    ["workflow", "status", "--why", "train", "--json"],
+                    ["data", "workflow", "status", "--why", "train", "--json"],
                     self.source,
                 )
             )
@@ -1070,7 +1070,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
                 self.source / "params.yaml",
                 params_yaml(3.0, 1.5),
             )
-            self.crab("workflow rerun changed params", ["run", "--json"], self.source)
+            self.crab("workflow rerun changed params", ["data", "run", "--json"], self.source)
             self.check(
                 "metrics-changed-after-param-update",
                 self.read_json(self.source / "metrics.json")["score"] == 16.5,
@@ -1087,7 +1087,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
             freeze = self.json_stdout(self.crab("freeze train json", ["freeze", "train", "--json"], self.source))
             self.check("freeze-json", "data" in freeze, freeze.get("data", {}))
             frozen_status = self.json_stdout(
-                self.crab("workflow status frozen json", ["workflow", "status", "--json"], self.source)
+                self.crab("workflow status frozen json", ["data", "workflow", "status", "--json"], self.source)
             )
             frozen_states = {row["stage"]: row["state"] for row in frozen_status["data"]["stages"]}
             self.check("train-frozen-state", frozen_states.get("train") == "frozen", frozen_states)
@@ -1176,7 +1176,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
             self.run_cmd("crab clone remote", ["crab", "clone", self.remote, str(self.clone)], self.run_root)
             self.enable_workflow_config(self.clone)
             clone_status = self.json_stdout(
-                self.crab("clone workflow status json", ["workflow", "status", "--json"], self.clone)
+                self.crab("clone workflow status json", ["data", "workflow", "status", "--json"], self.clone)
             )
             self.check("clone-workflow-status-json", "data" in clone_status, clone_status.get("data", {}))
             # The export stage has an uncached output, so cache-only replay must
@@ -1184,7 +1184,7 @@ Path('hydra_metrics.json').write_text(json.dumps({
             cache_only = self.json_stdout(
                 self.crab(
                     "clone run cache-only",
-                    ["run", "--cache-only", "--json"],
+                    ["data", "run", "--cache-only", "--json"],
                     self.clone,
                     expected_exit_code=3,
                 )

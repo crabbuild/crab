@@ -80,8 +80,8 @@ async fn managed_access_token(
     let cache_key = managed_token_cache_key(&profile.authority)?;
     let cached = cache.load(&cache_key)?.ok_or_else(|| {
         crab_auth::error::AuthError::CredentialsExpired(format!(
-            "no managed login is available for {}; run `crab login https://{}`",
-            profile.authority, profile.authority
+            "no managed login is available for {}",
+            profile.authority
         ))
     })?;
     let subject = TokenCache::oidc_identity(&cached.id_token, &discovery.oidc.issuer)?.subject;
@@ -120,8 +120,8 @@ async fn refresh_managed_access_token(
 ) -> Result<BearerToken, crab_auth::error::AuthError> {
     let refresh_token = cached.refresh_token.as_deref().ok_or_else(|| {
         crab_auth::error::AuthError::CredentialsExpired(format!(
-            "managed login for {} cannot be refreshed; run `crab login https://{}`",
-            profile.authority, profile.authority
+            "managed login for {} cannot be refreshed",
+            profile.authority
         ))
     })?;
     let http = managed_http_client(profile)?;

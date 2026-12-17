@@ -10,8 +10,8 @@ use crab::core::output::OutputMode;
 use super::{
     Cli, Cmd, OptimizeCacheCmd, OptimizeCmd, OptimizeIndexesCmd, OptimizeLfsCmd,
     OptimizeReplicasCmd, OptimizeWorkflowCacheCmd, REMOTE_HELPER_STEM,
-    coordinator_start_owns_logging, filter_process_should_wire_remote_smudge,
-    resolve_hydrate_remote_url, root_help_requested, symlink_subcommand_for_stem,
+    filter_process_should_wire_remote_smudge, resolve_hydrate_remote_url, root_help_requested,
+    symlink_subcommand_for_stem,
 };
 
 fn with_cli_command(test: impl FnOnce(clap::Command) + Send + 'static) {
@@ -316,30 +316,27 @@ fn nfs_mount_not_treated_as_symlink() {
 }
 
 #[test]
-fn coordinator_start_owns_logging_for_background_and_foreground() {
-    assert!(coordinator_start_owns_logging([
-        "crab",
-        "coordinator",
-        "start"
-    ]));
-    assert!(coordinator_start_owns_logging([
-        "crab",
-        "--log-level",
-        "debug",
-        "coordinator",
-        "start",
-        "--foreground"
-    ]));
-}
-
-#[test]
-fn coordinator_stop_and_other_commands_use_root_logging() {
-    assert!(!coordinator_start_owns_logging([
-        "crab",
-        "coordinator",
-        "stop"
-    ]));
-    assert!(!coordinator_start_owns_logging(["crab", "mount", "list"]));
+fn coordinator_start_is_identified_from_parsed_arguments() {
+    parse_cli_on_large_stack(|| {
+        for (args, standalone) in [
+            ("coordinator start", true),
+            ("--log-level debug coordinator start --foreground", true),
+            ("coordinator stop", false),
+            ("mount list", false),
+        ] {
+            let cli =
+                Cli::try_parse_from(["crab"].into_iter().chain(args.split_whitespace())).unwrap();
+            assert_eq!(
+                matches!(
+                    cli.cmd,
+                    Some(Cmd::Coordinator(
+                        crab::cmd::coordinator::CoordinatorCmd::Start { .. }
+                    ))
+                ),
+                standalone
+            );
+        }
+    });
 }
 
 #[test]
@@ -424,79 +421,91 @@ where
 }
 
 #[test]
-fn managed_administration_cli_parses_all_command_trees() {
+fn retired_commands_cannot_select_a_service_or_change_local_state() {
     parse_cli_on_large_stack(|| {
-        let organization = Cli::try_parse_from([
-            "crab",
+        for command in [
             "organization",
-            "--service",
-            "cloud.example.com",
-            "create",
-            "acme",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(
-            organization.cmd,
-            Some(Cmd::Organization(
-                crab::cmd::managed_admin::OrganizationArgs {
-                    service: Some(ref service),
-                    json: true,
-                    command:
-                        crab::cmd::managed_admin::OrganizationCommand::Create {
-                            ref organization
-                        },
-                }
-            )) if service == "cloud.example.com" && organization == "acme"
-        ));
-
-        let repository = Cli::try_parse_from([
-            "crab",
-            "repo",
-            "rename",
-            "acme/models",
-            "models-v2",
-            "--revision",
-            "4",
-        ])
-        .unwrap();
-        assert!(matches!(
-            repository.cmd,
-            Some(Cmd::Repo(crab::cmd::managed_admin::RepositoryArgs {
-                command: crab::cmd::managed_admin::RepositoryCommand::Rename { revision: 4, .. },
-                ..
-            }))
-        ));
-
-        let member = Cli::try_parse_from([
-            "crab",
             "member",
-            "add",
-            "acme",
-            "018f3f80-7b2d-7c3a-8b1f-a0b1c2d3e4f5",
-            "--role",
-            "writer",
-        ])
-        .unwrap();
-        assert!(matches!(member.cmd, Some(Cmd::Member(_))));
-
-        let service_account = Cli::try_parse_from([
-            "crab",
             "service-account",
-            "create-token",
-            "acme",
-            "ci",
-            "--role",
-            "writer",
-            "--json",
-        ])
-        .unwrap();
-        assert!(matches!(
-            service_account.cmd,
-            Some(Cmd::ServiceAccount(
-                crab::cmd::managed_admin::ServiceAccountArgs { json: true, .. }
-            ))
-        ));
+            "login",
+            "logout",
+            "managed",
+            "status",
+            "cache",
+            "workflow",
+            "release",
+            "run",
+        ] {
+            let error = Cli::try_parse_from(["crab", command]).err().unwrap();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{command}"
+            );
+        }
+    });
+}
+
+#[test]
+fn moved_commands_reject_retired_selectors() {
+    parse_cli_on_large_stack(|| {
+        for args in [
+            "repo create team/models --service old",
+            "repo list team --cursor old",
+            "auth login --provider aws-oidc",
+            "storage status --workflow",
+            "storage auth login https://crab.build",
+            "storage auth logout crab.build",
+            "storage auth status --service crab.build",
+            "data workflow status -R",
+        ] {
+            let error =
+                Cli::try_parse_from(["crab"].into_iter().chain(args.split_ascii_whitespace()))
+                    .err()
+                    .unwrap();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{args}"
+            );
+        }
+    });
+}
+
+#[test]
+fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
+    parse_cli_on_large_stack(|| {
+        for (path, schema) in [
+            (
+                "auth login --hostname example.org --with-token",
+                "server.auth.login",
+            ),
+            ("auth logout", "server.auth.logout"),
+            ("auth setup-git", "server.auth.setup-git"),
+            ("auth status", "server.auth.status"),
+            ("repo list", "server.repo.list"),
+            ("repo view", "server.repo.view"),
+            ("repo create demo --private", "server.repo.create"),
+            ("repo clone me/demo", "server.repo.clone"),
+            ("storage auth status", "auth.status"),
+            ("storage status", "status"),
+            ("storage cache stats", "cache.stats"),
+            ("data workflow status --recursive", "workflow.status"),
+            ("data run train", "workflow.stage_result"),
+            ("data release list", "release.list"),
+        ] {
+            let cmd = Cli::try_parse_from(
+                ["crab"]
+                    .into_iter()
+                    .chain(path.split_ascii_whitespace())
+                    .chain(["--json"]),
+            )
+            .unwrap()
+            .cmd
+            .unwrap();
+            assert_eq!(cmd.schema_name(), schema, "{path}");
+            assert_eq!(cmd.output_mode(), OutputMode::Json, "{path}");
+        }
     });
 }
 
@@ -614,7 +623,8 @@ fn workflow_data_and_artifact_commands_keep_dispatch_contracts() {
         assert_eq!(data_command.schema_name(), "data");
         assert_eq!(data_command.output_mode(), OutputMode::Jsonl);
 
-        let checkpoint = Cli::try_parse_from(["crab", "workflow", "checkpoint", "--json"]).unwrap();
+        let checkpoint =
+            Cli::try_parse_from(["crab", "data", "workflow", "checkpoint", "--json"]).unwrap();
         let checkpoint_command = checkpoint.cmd.as_ref().unwrap();
         assert_eq!(checkpoint_command.schema_name(), "workflow.checkpoint");
         assert_eq!(checkpoint_command.output_mode(), OutputMode::Json);

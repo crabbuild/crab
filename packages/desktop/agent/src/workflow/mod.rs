@@ -213,7 +213,12 @@ pub async fn workflow_run(
     }
     // Recursive discovery and path-qualified targets preserve the selected file's
     // ownership; dropping the path can execute unrelated root workflow stages.
-    let mut args = vec!["run".into(), "--jsonl".into(), "--recursive".into()];
+    let mut args = vec![
+        "data".into(),
+        "run".into(),
+        "--jsonl".into(),
+        "--recursive".into(),
+    ];
     args.extend(
         stage_names
             .iter()
@@ -326,6 +331,7 @@ pub async fn workflow_status(work_dir: &Path, p: WorkflowStatusParams) -> Result
     // file-qualified executions, including expanded templates. A bare YAML
     // target selects every discovered stage in the CLI status command.
     let mut args = vec![
+        "data".into(),
         "workflow".into(),
         "status".into(),
         "--json".into(),

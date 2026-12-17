@@ -99,7 +99,7 @@ const iteration = fs.existsSync('model.json') ? JSON.parse(fs.readFileSync('mode
 fs.writeFileSync('model.json', JSON.stringify({factor, iteration, data: fs.readFileSync('data.txt','utf8'), revision: 'recorded'}));
 fs.writeFileSync('metrics.json', JSON.stringify({score: factor / 10, nested: {zero: 0, missing: null}}));
 fs.rmSync('obsolete.txt', {force:true});
-execFileSync(process.env.CRAB_WORKFLOW_EXECUTABLE, ['workflow','checkpoint'], {stdio:'pipe'});
+execFileSync(process.env.CRAB_WORKFLOW_EXECUTABLE, ['data','workflow','checkpoint'], {stdio:'pipe'});
 console.log('acknowledged iteration', iteration);
 `;
   git(["init", "--initial-branch=main"]);

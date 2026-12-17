@@ -22,7 +22,7 @@
 //! diffs; small single-workflow repos should stay on `Single`.
 //!
 //! Users flip the mode via `[workflow] lockfile = "split"` in config,
-//! then run `crab workflow lockfile split` once to migrate an existing
+//! then run `crab data workflow lockfile split` once to migrate an existing
 //! monolithic `crab.lock` into per-workflow files.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,7 +166,7 @@ pub fn save_lockfiles(
 
 /// Partition a merged [`Lockfile`] into one per workflow file.
 ///
-/// Public so tooling (e.g., `crab workflow lockfile split`) can
+/// Public so tooling (e.g., `crab data workflow lockfile split`) can
 /// reuse the exact same bucketing logic the runtime saver uses.
 pub fn partition_stages(
     repo_root: &Path,
@@ -211,7 +211,7 @@ pub fn partition_stages(
 /// per-workflow lockfiles according to `provenance`, and optionally
 /// remove the original monolithic file.
 ///
-/// Used by the `crab workflow lockfile split` CLI and also by the
+/// Used by the `crab data workflow lockfile split` CLI and also by the
 /// runtime auto-migration path when it detects a legacy layout.
 ///
 /// Returns the per-file lockfiles that were (or would have been)
@@ -230,7 +230,7 @@ pub fn migrate_single_to_split(
     let mut summary = Vec::with_capacity(partitions.len());
     for (lock_path, partial) in &partitions {
         // Don't write an empty lockfile for a workflow file that
-        // has no stages yet — the next `crab run` will create it.
+        // has no stages yet — the next `crab data run` will create it.
         if partial.stages.is_empty() {
             continue;
         }

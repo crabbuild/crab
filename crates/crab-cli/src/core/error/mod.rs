@@ -10,11 +10,16 @@ use std::time::Duration;
 use crab_types::error::ErrorCategory;
 
 mod read_failure;
+mod server;
 pub use read_failure::ReadFailure;
+pub use server::ServerError;
 
 /// Crate-wide error type returned by every fallible public API.
 #[derive(thiserror::Error, Debug)]
 pub enum CrabError {
+    #[error("{0} [{code}]", code = .0.classification().1)]
+    Server(#[from] ServerError),
+
     #[error("{0}")]
     Read(#[source] ReadFailure),
 
@@ -332,9 +337,11 @@ pub enum CrabError {
     #[error("cache service error [CRAB-E0110]: {reason}")]
     CacheService { reason: String },
 
-    #[error("{diagnostic} [CRAB-E0140]")]
-    ManagedRepository {
-        diagnostic: crab_auth_store::ManagedRepositoryDiagnostic,
+    #[error("managed service profile for {authority} is invalid [CRAB-E0140]")]
+    InvalidServiceProfile {
+        authority: String,
+        #[source]
+        source: crab_auth::error::AuthError,
     },
 
     // Import: `--from` must be raw; `crab://` sources belong to
@@ -1610,35 +1617,6 @@ impl From<crab_auth::error::AuthError> for CrabError {
     }
 }
 
-impl From<crab_auth::ManagedApiError> for CrabError {
-    fn from(error: crab_auth::ManagedApiError) -> Self {
-        match error {
-            crab_auth::ManagedApiError::Service {
-                status: 401, error, ..
-            } => Self::AuthExpired {
-                path: error.to_string(),
-            },
-            crab_auth::ManagedApiError::Service {
-                status: 403, error, ..
-            } => Self::AuthFailed {
-                path: error.to_string(),
-            },
-            error @ (crab_auth::ManagedApiError::InvalidRequest { .. }
-            | crab_auth::ManagedApiError::InvalidResponse { .. }
-            | crab_auth::ManagedApiError::Contract(_)) => Self::Configuration {
-                key: error.to_string(),
-                origin: "managed service API".to_owned(),
-            },
-            crab_auth::ManagedApiError::ExpiredGrant => Self::AuthExpired {
-                path: "managed transfer grant; retry the operation".to_owned(),
-            },
-            error => Self::AuthFailed {
-                path: error.to_string(),
-            },
-        }
-    }
-}
-
 impl From<crab_git::url::UrlError> for CrabError {
     fn from(error: crab_git::url::UrlError) -> Self {
         match error {
@@ -2408,6 +2386,7 @@ impl CrabError {
     /// 9 internal, 10 cancelled.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::Server(error) => error.classification().0,
             Self::Read(error) => error.exit_code(),
             Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
                 source.exit_code()
@@ -2472,6 +2451,7 @@ impl CrabError {
             | Self::GixRevwalk(_) => 5,
 
             Self::Configuration { .. }
+            | Self::InvalidServiceProfile { .. }
             | Self::InvalidPattern(_)
             | Self::WorkflowParse { .. }
             | Self::WorkflowCycle { .. }
@@ -2507,24 +2487,6 @@ impl CrabError {
             Self::Internal(_) => 9,
 
             Self::Cancelled => 10,
-
-            Self::ManagedRepository { diagnostic } => match diagnostic {
-                crab_auth_store::ManagedRepositoryDiagnostic::MalformedLocator
-                | crab_auth_store::ManagedRepositoryDiagnostic::MissingProfile { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::ActiveProfileMissing
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidProfile { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::DiscoveryFailed { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidBearer
-                | crab_auth_store::ManagedRepositoryDiagnostic::Inactive { .. } => 6,
-                crab_auth_store::ManagedRepositoryDiagnostic::IncompatibleApi { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidServiceResponse { .. } => 8,
-                crab_auth_store::ManagedRepositoryDiagnostic::LoginRequired { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::Forbidden { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::ExpiredGrant { .. } => 7,
-                crab_auth_store::ManagedRepositoryDiagnostic::Cancelled => 10,
-                crab_auth_store::ManagedRepositoryDiagnostic::NotFound { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. } => 1,
-            },
 
             // General user/operational errors.
             Self::Protocol(_)
@@ -2616,6 +2578,7 @@ impl CrabError {
     /// is a compile error.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Server(error) => error.classification().1,
             Self::Read(error) => error.code(),
             Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
                 source.code()
@@ -2672,7 +2635,7 @@ impl CrabError {
             Self::LfsMigrationFailed { .. } => "CRAB-E0105",
             Self::LfsUnsupported { .. } => "CRAB-E0106",
             Self::CacheService { .. } => "CRAB-E0110",
-            Self::ManagedRepository { .. } => "CRAB-E0140",
+            Self::InvalidServiceProfile { .. } => "CRAB-E0140",
             Self::ImportPlanMismatch { .. } | Self::ImportLfsStoreNotFound { .. } => "CRAB-E0114",
             Self::ImportNoJournal { .. } => "CRAB-E0115",
             Self::ImportSourceMustBeRaw { .. } => "CRAB-E0118",
@@ -2799,33 +2762,11 @@ impl CrabError {
     )]
     pub fn category(&self) -> ErrorCategory {
         match self {
+            Self::Server(error) => error.classification().2,
             Self::Read(error) => error.category(),
             Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
                 source.category()
             }
-            Self::ManagedRepository { diagnostic } => match diagnostic {
-                crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. } => {
-                    ErrorCategory::Transient
-                }
-                crab_auth_store::ManagedRepositoryDiagnostic::MalformedLocator
-                | crab_auth_store::ManagedRepositoryDiagnostic::MissingProfile { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::ActiveProfileMissing
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidProfile { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::DiscoveryFailed { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::IncompatibleApi { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidBearer
-                | crab_auth_store::ManagedRepositoryDiagnostic::InvalidServiceResponse { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::Inactive { .. } => {
-                    ErrorCategory::Config
-                }
-                crab_auth_store::ManagedRepositoryDiagnostic::LoginRequired { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::NotFound { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::Forbidden { .. }
-                | crab_auth_store::ManagedRepositoryDiagnostic::ExpiredGrant { .. } => {
-                    ErrorCategory::Permanent
-                }
-                crab_auth_store::ManagedRepositoryDiagnostic::Cancelled => ErrorCategory::Cancelled,
-            },
             Self::NetworkTransient(_) | Self::Throttled { .. } => ErrorCategory::Transient,
 
             Self::CasConflict { .. }
@@ -2866,6 +2807,7 @@ impl CrabError {
             | Self::FetchTooLarge { .. } => ErrorCategory::Permanent,
 
             Self::Configuration { .. }
+            | Self::InvalidServiceProfile { .. }
             | Self::IncompatibleFormat { .. }
             | Self::InvalidPattern(_)
             | Self::UnsupportedShell { .. }
@@ -3031,10 +2973,6 @@ impl CrabError {
         match self {
             Self::Read(error) => error.is_retryable(),
             Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => source.is_retryable(),
-            Self::ManagedRepository { diagnostic } => matches!(
-                diagnostic,
-                crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. }
-            ),
             // Transient infrastructure issues and advisory conflicts that
             // a retry layer can wait out.
             Self::NetworkTransient(_)
@@ -3049,7 +2987,8 @@ impl CrabError {
             | Self::ArchiveRestoreTimeout { .. }
             | Self::PullRemoteUnreachable { .. } => true,
 
-            Self::NonFastForward { .. }
+            Self::Server(_)
+            | Self::NonFastForward { .. }
             | Self::RefAlreadyExists { .. }
             | Self::PushPartialOutcome { .. }
             | Self::PushIntegrationFailed { .. }
@@ -3067,6 +3006,7 @@ impl CrabError {
             | Self::AuthExpired { .. }
             | Self::InsufficientSpace { .. }
             | Self::Configuration { .. }
+            | Self::InvalidServiceProfile { .. }
             | Self::IncompatibleFormat { .. }
             | Self::InvalidPattern(_)
             | Self::Protocol(_)
@@ -3200,6 +3140,7 @@ impl CrabError {
     /// Returns `Value::Null` for variants with no meaningful structured data.
     pub fn details_json(&self) -> serde_json::Value {
         match self {
+            Self::Server(error) => error.details(),
             Self::Read(error) => error.details_json(),
             Self::PointerIntentUnknown { source } => source.details_json(),
             Self::HydrationFailed { failed, source } => serde_json::json!({
@@ -3278,9 +3219,9 @@ impl CrabError {
                 "remote_url": url,
                 "command": format!("crab init {url}"),
             }),
-            Self::ManagedRepository { diagnostic } => serde_json::json!({
-                "kind": diagnostic.kind(),
-                "message": diagnostic.to_string(),
+            Self::InvalidServiceProfile { .. } => serde_json::json!({
+                "kind": "invalid_profile",
+                "message": self.to_string(),
             }),
             Self::NoCredentials
             | Self::Cancelled
@@ -4006,6 +3947,9 @@ impl CrabError {
     /// Human-readable remediation hint for CLI display.
     pub fn hint(&self) -> Option<&'static str> {
         match self {
+            Self::Server(_) => {
+                Some("Use crab auth status to check the selected Crab Server account.")
+            }
             Self::Read(error) => error.hint(),
             Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
                 source.hint()

@@ -148,7 +148,7 @@ Save frequently-used commands as bookmarks:
 ### Terminal Presets
 
 Quick-launch terminals with pre-configured commands:
-- "Crab status" — opens terminal and runs `crab status`
+- "Crab status" — opens terminal and runs `crab storage status`
 - "Git log" — opens terminal with `git log --oneline`
 - Custom presets definable in settings
 
@@ -173,7 +173,7 @@ sessions, with the count in its tooltip.
 │  Breadcrumb: ~/project (main) $                                 │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                 │
-│  $ crab status                                                │
+│  $ crab storage status                                                │
 │  On branch main                                                 │
 │  Hydrated: 42/100 files (1.2 GB / 8.4 GB)                       │
 │                                                                 │

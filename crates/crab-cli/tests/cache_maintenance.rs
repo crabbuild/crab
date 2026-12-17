@@ -13,9 +13,9 @@ use crab_xet::xorb::parser::XorbParser;
 use xet_client::cas_types::{ChunkRange, Key};
 
 const MAINTENANCE_COMMANDS: &[&[&str]] = &[
-    &["cache", "clean"],
+    &["storage", "cache", "clean"],
     &["optimize", "cache", "clean"],
-    &["cache", "verify"],
+    &["storage", "cache", "verify"],
     &["optimize", "cache", "verify"],
     &["prune"],
     &["prune", "--dry-run"],
@@ -66,7 +66,10 @@ async fn clean_commands_honor_tagged_range_cache_directory() {
         .await
         .unwrap();
 
-    for args in [&["cache", "clean"][..], &["optimize", "cache", "clean"][..]] {
+    for args in [
+        &["storage", "cache", "clean"][..],
+        &["optimize", "cache", "clean"][..],
+    ] {
         if cache.cache.get(&key, &range).await.unwrap().is_none() {
             cache
                 .cache
@@ -102,7 +105,7 @@ fn unlimited_config_reports_no_cap_and_explicit_cap_can_be_restored() {
                 &["config", "set", "cache.max_bytes", value],
             );
         }
-        let output = command(temp.path(), &root, &["cache", "stats", "--json"]);
+        let output = command(temp.path(), &root, &["storage", "cache", "stats", "--json"]);
         let data = stats_data(&output);
         match setting {
             Some("1048576") => assert_eq!(data["budget_bytes"], 1_048_576),
@@ -205,7 +208,7 @@ fn filter_process_creates_a_private_cache_under_public_umask() {
         &root,
         &["optimize", "cache", "prune", "--json"],
     );
-    command(temp.path(), &root, &["cache", "clean"]);
+    command(temp.path(), &root, &["storage", "cache", "clean"]);
     assert!(!root.join("hints/clean-bloom.bin").exists());
 }
 
@@ -262,9 +265,9 @@ fn maintenance_commands_leave_missing_roots_missing() {
 }
 
 const STATS_COMMANDS: &[&[&str]] = &[
-    &["cache", "stats"],
+    &["storage", "cache", "stats"],
     &["optimize", "cache", "stats"],
-    &["cache", "stats", "--json"],
+    &["storage", "cache", "stats", "--json"],
     &["optimize", "cache", "stats", "--json"],
 ];
 
@@ -613,7 +616,7 @@ async fn object_maintenance_commands_preserve_unknown_state_and_remote_proofs() 
         std::fs::write(&sentinel, b"sentinel").unwrap();
         retained.push(sentinel);
     }
-    let output = command(temp.path(), &root, &["cache", "verify"]);
+    let output = command(temp.path(), &root, &["storage", "cache", "verify"]);
     assert_eq!(
         String::from_utf8(output).unwrap().trim(),
         "Checked 3 cache object(s): 0 valid, 3 corrupt evicted"
@@ -697,7 +700,7 @@ async fn verify_and_prune_commands_preserve_non_range_owners() {
         std::fs::write(path, b"sentinel").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let report = command(temp.path(), &root, &["cache", "verify"]);
+    let report = command(temp.path(), &root, &["storage", "cache", "verify"]);
     assert_eq!(
         String::from_utf8(report).unwrap().trim(),
         "Checked 1 cache object(s): 0 valid, 1 corrupt evicted"

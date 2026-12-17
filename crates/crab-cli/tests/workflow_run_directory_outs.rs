@@ -1,6 +1,6 @@
 //! Integration tests for directory output hashing and materialization.
 //!
-//! Validates that `crab run` with directory outs (`outs: [output_dir/]`)
+//! Validates that `crab data run` with directory outs (`outs: [output_dir/]`)
 //! correctly hashes the directory tree, caches it, and materializes it
 //! on cache hit with byte-identical content and preserved mode bits.
 
@@ -27,10 +27,11 @@ fn run_dir_stage(repo: &Path, stage_name: &str, cmd: &str, out_dir: &str) -> std
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", stage_name, "--json", "--outs", out_dir, "--", "/bin/sh", "-c", cmd,
+            "data", "run", "--name", stage_name, "--json", "--outs", out_dir, "--", "/bin/sh",
+            "-c", cmd,
         ])
         .output()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 /// Run a stage with deps and directory output.
@@ -45,11 +46,11 @@ fn run_dir_stage_with_deps(
         .current_dir(repo)
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", stage_name, "--json", "--deps", deps, "--outs", out_dir, "--",
+            "data", "run", "--name", stage_name, "--json", "--deps", deps, "--outs", out_dir, "--",
             "/bin/sh", "-c", cmd,
         ])
         .output()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
 /// Parse the JSON envelope from stdout.

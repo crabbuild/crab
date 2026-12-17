@@ -8,7 +8,6 @@ fn catalog_contains_all_crab_skill_domains() {
         "crab-git-sync",
         "crab-large-files",
         "crab-lfs",
-        "crab-managed-operations",
         "crab-mount",
         "crab-repository-lifecycle",
         "crab-storage-ops",

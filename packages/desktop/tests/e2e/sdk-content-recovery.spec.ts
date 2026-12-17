@@ -208,7 +208,7 @@ for (const kind of ["crab", "lfs"] as const) {
           await expect(section.getByLabel("Cache limit in MiB", { exact: true })).toHaveValue("64");
           const resources = await application!.evaluate(() => process.resourcesPath);
           const cli = path.join(resources, "agent", process.platform === "win32" ? "crab.exe" : "crab");
-          const external = JSON.parse(execFileSync(cli, ["cache", "budget", "--max-bytes", "0", "--json"], { cwd: root, env, encoding: "utf8" })) as { data: { usage: { budget_bytes: number } } };
+          const external = JSON.parse(execFileSync(cli, ["storage", "cache", "budget", "--max-bytes", "0", "--json"], { cwd: root, env, encoding: "utf8" })) as { data: { usage: { budget_bytes: number } } };
           expect(external.data.usage.budget_bytes).toBe(0);
           await section.getByRole("button", { name: "Refresh usage", exact: true }).click();
           await expect(section.getByLabel("Cache limit in MiB", { exact: true })).toHaveValue("0");

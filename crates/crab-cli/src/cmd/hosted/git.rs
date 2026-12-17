@@ -1,0 +1,208 @@
+use super::{Error, Result, authority, snapshot};
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+use std::process::{Output, Stdio};
+use tokio::process::Command;
+use uuid::Uuid;
+
+pub(super) fn credential(
+    host: Option<&str>,
+    generation: Option<Uuid>,
+    operation: &str,
+) -> Result<()> {
+    if operation != "get" {
+        return Ok(());
+    }
+    let Some(host) = host else {
+        return Ok(());
+    };
+    let mut protocol = None;
+    let mut requested = None;
+    let mut username = None;
+    let mut input = io::stdin().lock().take(65536);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = input.read_line(&mut line)?;
+        if input.limit() == 0 {
+            return Ok(());
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if read == 0 || line.is_empty() {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Ok(());
+        };
+        if value.contains(['\r', '\0']) {
+            return Ok(());
+        }
+        match key {
+            "protocol" if protocol.is_none() => protocol = Some(value.to_owned()),
+            "host" if requested.is_none() => requested = Some(value.to_owned()),
+            "username" if username.is_none() => username = Some(value.to_owned()),
+            "host" | "protocol" | "username" => return Ok(()),
+            _ => {}
+        }
+    }
+    if protocol.as_deref() != Some("https")
+        || requested
+            .as_deref()
+            .and_then(|h| authority(h).ok())
+            .as_deref()
+            != Some(host)
+    {
+        return Ok(());
+    }
+    let accounts = snapshot()?;
+    if let Some(account) = accounts.get(host)
+        && username.as_ref().is_none_or(|name| name == &account.login)
+        && generation.is_none_or(|id| id == account.generation)
+    {
+        writeln!(
+            io::stdout().lock(),
+            "username={}\npassword={}\n",
+            account.login,
+            account.token
+        )?;
+    }
+    Ok(())
+}
+
+fn helper(host: &str) -> Result<String> {
+    // Git appends the operation to this POSIX shell snippet, including on Git for Windows.
+    let path = std::env::current_exe()?;
+    let path = path
+        .to_str()
+        .filter(|p| !p.contains(['\n', '\r']))
+        .ok_or(Error::Input("Git requires a UTF-8 executable path"))?;
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    Ok(format!(
+        "!'{}' auth git-credential --hostname '{host}'",
+        path.replace('\'', "'\"'\"'")
+    ))
+}
+
+fn git() -> Command {
+    let mut command = Command::new("git");
+    command
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+async fn config(args: &[&str]) -> Result<Output> {
+    Ok(git()
+        .args(["config", "--global"])
+        .args(args)
+        .output()
+        .await?)
+}
+
+pub(super) async fn configure(host: &str, install: bool) -> Result<()> {
+    let key = format!("credential.https://{host}.helper");
+    let value = helper(host)?;
+    let previous = config(&["--null", "--get-all", &key]).await?;
+    if !matches!(previous.status.code(), Some(0 | 1)) {
+        return Err(Error::Git("Cannot read global Git configuration"));
+    }
+    let ours = previous.stdout == format!("\0{value}\0").as_bytes();
+    if !install {
+        if ours && !config(&["--unset-all", &key]).await?.status.success() {
+            return Err(Error::Git(
+                "Signed out, but could not remove the Git helper",
+            ));
+        }
+        return Ok(());
+    }
+    if ours {
+        return Ok(());
+    }
+    if !previous.stdout.is_empty() {
+        return Err(Error::Input(
+            "A Git helper already exists for this host. Review your global Git configuration first.",
+        ));
+    }
+    if !config(&["--add", &key, ""]).await?.status.success() {
+        return Err(Error::Git("Cannot update global Git configuration"));
+    }
+    if !config(&["--add", &key, &value]).await?.status.success() {
+        config(&["--unset-all", &key, "^$"]).await?;
+        return Err(Error::Git("Cannot install the Crab Git helper"));
+    }
+    Ok(())
+}
+
+pub(super) async fn clone_repo(
+    host: &str,
+    generation: Uuid,
+    url: &str,
+    directory: &Path,
+    json: bool,
+) -> Result<()> {
+    let effective = git()
+        .args(["ls-remote", "--get-url", "--", url])
+        .output()
+        .await?;
+    if !effective.status.success() || effective.stdout != format!("{url}\n").as_bytes() {
+        return Err(Error::Input(
+            "Git would rewrite the selected repository URL",
+        ));
+    }
+    if snapshot()?.get(host).map(|l| l.generation) != Some(generation) {
+        return Err(Error::Access("Login changed before cloning"));
+    }
+    let credential = format!(
+        "credential.helper={} --generation {generation}",
+        helper(host)?
+    );
+    let mut cmd = git();
+    cmd.args([
+        "-c",
+        "protocol.version=2",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        &credential,
+        "clone",
+        "--",
+        url,
+    ])
+    .arg(directory);
+    if json {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    if !cmd.status().await?.success() {
+        return Err(Error::Git(
+            "Git clone failed. Check repository access, certificate trust and the destination directory.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn remotes() -> Result<Vec<String>> {
+    let output = git()
+        .args([
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.url$",
+        ])
+        .output()
+        .await?;
+    if !output.status.success() {
+        if !matches!(output.status.code(), Some(1 | 128)) {
+            return Err(Error::Git("Cannot read local Git remotes"));
+        }
+        return Ok(Vec::new());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n').map(|(_, url)| url.to_owned()))
+        .collect())
+}

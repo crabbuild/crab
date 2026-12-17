@@ -1,4 +1,4 @@
-//! Integration tests for `crab run` — single-stage mode.
+//! Integration tests for `crab data run` — single-stage mode.
 //!
 //! Drives the real `crab` binary via `Command::new(env!("CARGO_BIN_EXE_crab"))`
 //! so this is an end-to-end happy-path smoke test of CLI parsing, the
@@ -21,7 +21,7 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_crab")
 }
 
-/// Happy path: copy a dep to an out via `crab run` and verify the out
+/// Happy path: copy a dep to an out via `crab data run` and verify the out
 /// file exists with the expected bytes.
 #[test]
 fn run_single_stage_copies_dep_to_out() {
@@ -30,17 +30,17 @@ fn run_single_stage_copies_dep_to_out() {
     // Seed a dep.
     fs::write(tmp.path().join("a.txt"), b"payload").unwrap();
 
-    // Run `crab run` with workflow enabled via env var.
+    // Run `crab data run` with workflow enabled via env var.
     let status = Command::new(bin())
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ])
         .status()
-        .expect("crab run should spawn");
-    assert!(status.success(), "crab run failed: {status:?}");
+        .expect("crab data run should spawn");
+    assert!(status.success(), "crab data run failed: {status:?}");
 
     // Verify the out file was produced.
     let out = fs::read(tmp.path().join("b.txt")).expect("b.txt must exist");
@@ -81,6 +81,7 @@ fn run_fails_with_workflow_disabled() {
         // The shipped default is enabled; exercise the explicit opt-out.
         .env("CRAB_WORKFLOW_ENABLED", "0")
         .args([
+            "data",
             "run",
             "--name",
             "copy",
@@ -92,7 +93,7 @@ fn run_fails_with_workflow_disabled() {
             "/bin/true",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         !output.status.success(),
@@ -115,6 +116,7 @@ fn run_dry_run_does_not_execute() {
         .current_dir(tmp.path())
         .env("CRAB_WORKFLOW_ENABLED", "1")
         .args([
+            "data",
             "run",
             "--name",
             "copy",
@@ -130,7 +132,7 @@ fn run_dry_run_does_not_execute() {
             "b.txt",
         ])
         .output()
-        .expect("crab run should spawn");
+        .expect("crab data run should spawn");
 
     assert!(
         output.status.success(),

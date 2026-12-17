@@ -120,7 +120,7 @@ pub struct WarningPayload {
 pub const WORKFLOW_SCHEMA_VERSION: &str = "1.0";
 
 /// Schema name for the single-envelope `workflow.stage_result`
-/// terminal payload emitted by `crab run` (single-stage mode).
+/// terminal payload emitted by `crab data run` (single-stage mode).
 pub const WORKFLOW_STAGE_RESULT_SCHEMA: &str = "workflow.stage_result";
 
 /// Schema name for the terminal `workflow.run` summary emitted at
@@ -185,7 +185,7 @@ pub struct WorkflowStageOut {
     pub size: u64,
 }
 
-/// Single-envelope terminal payload for `crab run` (single-stage
+/// Single-envelope terminal payload for `crab data run` (single-stage
 /// mode). Emitted under `--json` as `Envelope<WorkflowStageResult>`
 /// and under `--jsonl` as the final `result` event.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -402,7 +402,7 @@ pub struct RestoreCompletePayload {
 
 /// Terminal summary payload for a DAG run.
 ///
-/// Emitted once per `crab run` invocation in multi-stage mode under
+/// Emitted once per `crab data run` invocation in multi-stage mode under
 /// `--json` (as an `Envelope<WorkflowRunSummary>`) or as the final
 /// `result` event on the `--jsonl` stream. Enumerates every stage the
 /// scheduler touched, split into `succeeded`, `failed`, and

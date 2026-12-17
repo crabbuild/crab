@@ -4,12 +4,12 @@
 //! runs when they want to opt out of the workflow layer mid-project
 //! and later opt back in:
 //!
-//! 1. With workflow disabled, `crab run` refuses with the
+//! 1. With workflow disabled, `crab data run` refuses with the
 //!    `WorkflowDisabled` error and leaves no workflow state on disk.
-//! 2. Stock commands (`crab status`) keep working while the flag
+//! 2. Stock commands (`crab storage status`) keep working while the flag
 //!    is off — they never touch `.crab/workflow/` and never gate on
 //!    the flag.
-//! 3. Re-enabling the flag lets `crab run` proceed again, picks up
+//! 3. Re-enabling the flag lets `crab data run` proceed again, picks up
 //!    the existing stage cache, and replays from it.
 //!
 //! The tests drive the real `crab` binary (`CARGO_BIN_EXE_crab`)
@@ -44,7 +44,7 @@ fn write_workflow_config(repo: &Path, enabled: bool) {
     fs::write(cfg_dir.join("local.toml"), body).unwrap();
 }
 
-/// Invoke `crab run` for the canonical single-stage `cp a.txt b.txt`
+/// Invoke `crab data run` for the canonical single-stage `cp a.txt b.txt`
 /// fixture. The env override is explicitly cleared so the TOML config
 /// drives the feature-flag decision — the whole point of this suite.
 fn crab_run(repo: &Path) -> Output {
@@ -52,22 +52,22 @@ fn crab_run(repo: &Path) -> Output {
         .current_dir(repo)
         .env_remove("CRAB_WORKFLOW_ENABLED")
         .args([
-            "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
+            "data", "run", "--name", "copy", "--deps", "a.txt", "--outs", "b.txt", "--", "/bin/cp",
             "a.txt", "b.txt",
         ])
         .output()
-        .expect("crab run should spawn")
+        .expect("crab data run should spawn")
 }
 
-/// Invoke the stock hydration-oriented `crab status` with `--json`.
+/// Invoke the stock hydration-oriented `crab storage status` with `--json`.
 /// Same env-override rule as `crab_run`: TOML wins.
 fn crab_status(repo: &Path) -> Output {
     Command::new(bin())
         .current_dir(repo)
         .env_remove("CRAB_WORKFLOW_ENABLED")
-        .args(["status", "--json"])
+        .args(["storage", "status", "--json"])
         .output()
-        .expect("crab status should spawn")
+        .expect("crab storage status should spawn")
 }
 
 /// Seed a minimal fixture: a dep file plus workflow config at the
@@ -77,7 +77,7 @@ fn scaffold(repo: &Path, enabled: bool) {
     write_workflow_config(repo, enabled);
 }
 
-/// With workflow disabled via TOML, `crab run` fails cleanly with
+/// With workflow disabled via TOML, `crab data run` fails cleanly with
 /// the `WorkflowDisabled` error (CRAB-E0231) and produces no
 /// workflow state on disk.
 #[test]
@@ -112,7 +112,7 @@ fn workflow_disabled_run_errors_cleanly() {
 }
 
 /// Stock commands must keep working regardless of the workflow flag.
-/// We pick `crab status` because it's a stock command the user
+/// We pick `crab storage status` because it's a stock command the user
 /// typically runs while evaluating the workflow layer, and because
 /// it doesn't need a real git repo — which keeps the test focused on
 /// the feature-flag contract rather than git setup.
@@ -124,7 +124,7 @@ fn workflow_disabled_status_still_works() {
     let out = crab_status(tmp.path());
     assert!(
         out.status.success(),
-        "stock `crab status` must work with workflow disabled: \
+        "stock `crab storage status` must work with workflow disabled: \
          status={:?}, stderr={}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
@@ -172,7 +172,7 @@ fn reenabling_workflow_reads_existing_lockfile() {
     assert!(first_run_count >= 1, "one journal after first run");
 
     // Phase 2: disabled — the flag flips, stock commands keep
-    // working, `crab run` refuses, the workflow state on disk is
+    // working, `crab data run` refuses, the workflow state on disk is
     // preserved untouched.
     write_workflow_config(tmp.path(), false);
     let status = crab_status(tmp.path());

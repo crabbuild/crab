@@ -63,7 +63,7 @@ const CLI_STACK_SIZE: usize = 16 * 1024 * 1024;
 #[command(
     name = "crab",
     version,
-    about = "Serverless Git for large files, datasets, and reproducible workflows"
+    about = "Crab Server repositories and serverless Git for large files and workflows"
 )]
 struct Cli {
     /// Set the log verbosity level.
@@ -80,6 +80,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Hosted(crab::cmd::hosted::Command),
     /// Read verified pointer ranges for the matching desktop runtime.
     #[command(hide = true)]
     ReadPointer,
@@ -459,9 +461,9 @@ enum Cmd {
     /// and cache control.
     #[command(subcommand)]
     Metadb(crab::cmd::metadb::MetadbCommand),
-    /// Manage the local chunk cache.
+    /// Manage storage credentials, worktree hydration and local cache.
     #[command(subcommand)]
-    Cache(CacheCmd),
+    Storage(StorageCmd),
     /// Manage the staging area.
     #[command(subcommand)]
     Staging(StagingCmd),
@@ -508,45 +510,6 @@ enum Cmd {
         /// Write the completion script to the shell-specific directory.
         #[arg(long)]
         install: bool,
-    },
-    /// Report hydration state of the working tree.
-    Status {
-        /// Machine-readable output (one line per file).
-        #[arg(long)]
-        porcelain: bool,
-        /// Report workflow stage state instead of hydration state.
-        #[arg(long, conflicts_with = "porcelain")]
-        workflow: bool,
-        /// Drill into one workflow stage and explain why it is stale.
-        #[arg(long, value_name = "STAGE", requires = "workflow")]
-        why: Option<String>,
-        /// Discover nested workflow files when using `--workflow`.
-        #[arg(long, short = 'R', requires = "workflow")]
-        recursive: bool,
-        /// Workflow lockfile path when using `--workflow`.
-        #[arg(long, value_name = "PATH", requires = "workflow")]
-        lockfile: Option<std::path::PathBuf>,
-        /// Include upstream stages for any selected workflow targets.
-        #[arg(long, short = 'd', requires = "workflow", conflicts_with = "why")]
-        with_deps: bool,
-        /// Compare local stage-cache entries with the configured Crab remote.
-        #[arg(long, short = 'c', requires = "workflow", conflicts_with = "why")]
-        cloud: bool,
-        /// Crab git remote name to compare against. Implies `--cloud`.
-        #[arg(
-            long,
-            short = 'r',
-            value_name = "NAME",
-            requires = "workflow",
-            conflicts_with = "why"
-        )]
-        remote: Option<String>,
-        /// Structured JSON output (envelope format).
-        #[arg(long, conflicts_with = "porcelain")]
-        json: bool,
-        /// Workflow stage names or declared output paths to inspect.
-        #[arg(value_name = "TARGET", requires = "workflow", conflicts_with = "why")]
-        targets: Vec<String>,
     },
     /// Explain why a file is tracked and its current hydration state.
     Why {
@@ -950,29 +913,22 @@ enum Cmd {
     },
     /// Import a raw object-storage prefix into a fresh Crab-backed git repo.
     Import(crab::cmd::import::ImportArgs),
-    /// Manage versioned external data sources and source provenance.
+    /// Manage data sources, pipelines, workflows and dataset releases.
     #[command(subcommand)]
-    Data(crab::cmd::data::DataCommand),
+    Data(DataCmd),
     /// Export one Crab snapshot as materialized files into raw object storage.
     Export(crab::cmd::export::ExportArgs),
-    /// Execute a single workflow stage with content-addressed caching.
-    ///
-    /// Computes a deterministic hash over the command, deps, params and
-    /// env, looks it up in the local stage cache, and either replays the
-    /// cached outputs or runs the command. Workflows are enabled by default;
-    /// `[workflow] enabled = false` is an explicit opt-out.
-    Run(crab::cmd::run::RunArgs),
-    /// DVC-compatible spelling for `crab run`.
+    /// DVC-compatible spelling for `crab data run`.
     ///
     /// Reproduces complete or partial workflows using the same target
-    /// selection, cache, lockfile, and output behavior as `crab run`.
+    /// selection, cache, lockfile, and output behavior as `crab data run`.
     Repro(crab::cmd::run::RunArgs),
     /// DVC-style workflow stage helper commands.
     #[command(subcommand)]
     Stage(StageCmd),
-    /// Freeze workflow stages so `crab run` skips them until unfreezing.
+    /// Freeze workflow stages so `crab data run` skips them until unfreezing.
     Freeze(crab::cmd::freeze::FreezeArgs),
-    /// Unfreeze workflow stages so `crab run` can execute them again.
+    /// Unfreeze workflow stages so `crab data run` can execute them again.
     Unfreeze(crab::cmd::freeze::FreezeArgs),
     /// Experiment management: run, show, diff, promote, gc, ls.
     ///
@@ -986,9 +942,6 @@ enum Cmd {
     /// DVC-style experiment task queue management.
     #[command(subcommand)]
     Queue(QueueCmd),
-    /// Workflow-layer administrative commands (lockfile, journal, …).
-    #[command(subcommand)]
-    Workflow(WorkflowCmd),
     /// Read or diff parameter files across git refs.
     #[command(subcommand)]
     Params(ParamsCmd),
@@ -1080,54 +1033,9 @@ enum Cmd {
         #[arg(long, value_name = "N")]
         hydration_concurrency: Option<usize>,
     },
-    /// Authenticate with your identity provider.
-    Login {
-        /// Managed service origin. Defaults to https://crab.build.
-        #[arg(value_name = "SERVICE_ORIGIN")]
-        service: Option<String>,
-        /// Use device code flow (for headless/SSH sessions).
-        #[arg(long)]
-        headless: bool,
-        /// Override the configured auth provider for this login.
-        #[arg(
-            long,
-            value_name = "NAME",
-            conflicts_with_all = ["service", "enterprise_ca", "private_ca_only"]
-        )]
-        provider: Option<String>,
-        /// Trust an administrator-installed PEM CA bundle for this service.
-        #[arg(long, value_name = "PATH")]
-        enterprise_ca: Option<PathBuf>,
-        /// Trust only --enterprise-ca, excluding public system roots.
-        #[arg(long, requires = "enterprise_ca")]
-        private_ca_only: bool,
-    },
-    /// Clear cached credentials.
-    Logout {
-        /// Managed service authority or HTTPS origin. Defaults to the active profile.
-        #[arg(value_name = "SERVICE")]
-        service: Option<String>,
-        /// Delete tokens for all providers.
-        #[arg(long, conflicts_with = "service")]
-        all: bool,
-    },
-    /// Manage organizations on the selected Crab service.
-    Organization(crab::cmd::managed_admin::OrganizationArgs),
-    /// Manage logical repositories on the selected Crab service.
-    Repo(crab::cmd::managed_admin::RepositoryArgs),
-    /// Manage organization memberships on the selected Crab service.
-    Member(crab::cmd::managed_admin::MemberArgs),
-    /// Manage service accounts on the selected Crab service.
-    ServiceAccount(crab::cmd::managed_admin::ServiceAccountArgs),
-    /// Authentication management.
-    #[command(subcommand)]
-    Auth(AuthCmd),
     /// Inspect and verify Crab audit events.
     #[command(subcommand)]
     Audit(crab::cmd::audit::AuditCmd),
-    /// Create and verify dataset release manifests.
-    #[command(subcommand)]
-    Release(crab::cmd::release::ReleaseCmd),
     /// Plan and apply repository recovery.
     #[command(subcommand)]
     Recover(crab::cmd::recover::RecoverCmd),
@@ -1140,7 +1048,55 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum DataCmd {
+    #[command(flatten)]
+    Source(crab::cmd::data::DataCommand),
+    /// Execute workflow stages with content-addressed caching.
+    Run(crab::cmd::run::RunArgs),
+    /// Manage workflow state, lockfiles and journals.
+    #[command(subcommand)]
+    Workflow(WorkflowCmd),
+    /// Create and verify dataset release manifests.
+    #[command(subcommand)]
+    Release(crab::cmd::release::ReleaseCmd),
+}
+
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// Manage cloud provider credentials.
+    #[command(subcommand)]
+    Auth(AuthCmd),
+    /// Manage the local chunk cache.
+    #[command(subcommand)]
+    Cache(CacheCmd),
+    /// Report Git and hydration state of the working tree.
+    Status {
+        /// Print one line per file.
+        #[arg(long)]
+        porcelain: bool,
+        /// Emit a structured hydration report.
+        #[arg(long, conflicts_with = "porcelain")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AuthCmd {
+    /// Authenticate with a cloud identity provider.
+    Login {
+        /// Override the configured provider.
+        #[arg(long, value_name = "NAME")]
+        provider: Option<String>,
+        /// Use the device code flow.
+        #[arg(long)]
+        headless: bool,
+    },
+    /// Clear cached provider credentials.
+    Logout {
+        /// Clear tokens for every storage provider.
+        #[arg(long)]
+        all: bool,
+    },
     /// Display authentication status and configuration.
     Status {
         /// Machine-readable JSON output.
@@ -2125,13 +2081,14 @@ impl Cmd {
     /// flags return [`OutputMode::Text`].
     fn output_mode(&self) -> OutputMode {
         match self {
+            Self::Hosted(command) => command.output_mode(),
             Self::Du { json, .. }
             | Self::Diff { json, .. }
             | Self::LsFiles { json, .. }
             | Self::Lock { json, .. }
             | Self::Unlock { json, .. }
             | Self::Locks { json, .. }
-            | Self::Status { json, .. }
+            | Self::Storage(StorageCmd::Status { json, .. })
             | Self::Env { json, .. }
             | Self::Doctor { json, .. }
             | Self::Errors { json, .. }
@@ -2160,9 +2117,15 @@ impl Cmd {
             | Self::Repack { json, jsonl, .. }
             | Self::Prune { json, jsonl, .. } => OutputMode::from_flags(*json, *jsonl),
             Self::Optimize(command) => command.output_mode(),
-            Self::Cache(CacheCmd::Stats { json }) => OutputMode::from_flags(*json, false),
-            Self::Cache(CacheCmd::Clean(args)) => OutputMode::from_flags(args.json, false),
-            Self::Cache(CacheCmd::Budget(args)) => OutputMode::from_flags(args.json, false),
+            Self::Storage(StorageCmd::Cache(CacheCmd::Stats { json })) => {
+                OutputMode::from_flags(*json, false)
+            }
+            Self::Storage(StorageCmd::Cache(CacheCmd::Clean(args))) => {
+                OutputMode::from_flags(args.json, false)
+            }
+            Self::Storage(StorageCmd::Cache(CacheCmd::Budget(args))) => {
+                OutputMode::from_flags(args.json, false)
+            }
             Self::Mirror(args) => args.output_mode(),
             Self::Push(args) => OutputMode::from_flags(args.json, args.jsonl),
             Self::Ship { json, .. } => OutputMode::from_flags(*json, false),
@@ -2173,11 +2136,13 @@ impl Cmd {
             Self::Undo { json, .. } => OutputMode::from_flags(*json, false),
             Self::Why { json, .. } => OutputMode::from_flags(*json, false),
             Self::Import(args) => args.output_mode(),
-            Self::Data(command) => command.output_mode(),
+            Self::Data(DataCmd::Source(command)) => command.output_mode(),
             Self::Export(args) => args.output_mode(),
             Self::Migrate(command) => command.output_mode(),
             Self::Artifacts(command) => command.output_mode(),
-            Self::Run(args) | Self::Repro(args) => OutputMode::from_flags(args.json, args.jsonl),
+            Self::Data(DataCmd::Run(args)) | Self::Repro(args) => {
+                OutputMode::from_flags(args.json, args.jsonl)
+            }
             Self::Stage(StageCmd::Add(args)) => OutputMode::from_flags(args.json, false),
             Self::Stage(StageCmd::List(args)) => OutputMode::from_flags(args.json, false),
             Self::Freeze(args) => OutputMode::from_flags(args.json, false),
@@ -2216,32 +2181,30 @@ impl Cmd {
             Self::Plots(PlotsCmd::Show(args)) => OutputMode::from_flags(args.json, false),
             Self::Plots(PlotsCmd::Diff(args)) => OutputMode::from_flags(args.json, false),
             Self::Plots(PlotsCmd::Templates(args)) => OutputMode::from_flags(args.json, false),
-            Self::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Resolve(args))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Resolve(
+                args,
+            )))) => args.output_mode(),
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Split(
+                args,
+            )))) => args.output_mode(),
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Status(args))) => args.output_mode(),
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Dag(args))) => args.output_mode(),
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Show(args)))) => {
                 args.output_mode()
             }
-            Self::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Split(args))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Ls(args)))) => {
                 args.output_mode()
             }
-            Self::Workflow(WorkflowCmd::Status(args)) => args.output_mode(),
-            Self::Workflow(WorkflowCmd::Dag(args)) => args.output_mode(),
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Show(args))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Gc(args)))) => {
                 args.output_mode()
             }
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Ls(args))) => {
-                args.output_mode()
+            Self::Data(DataCmd::Workflow(WorkflowCmd::PushCache(args))) => args.output_mode(),
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Checkpoint(args))) => args.output_mode(),
+            Self::Storage(StorageCmd::Auth(AuthCmd::Status { json })) => {
+                OutputMode::from_flags(*json, false)
             }
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Gc(args))) => {
-                args.output_mode()
-            }
-            Self::Workflow(WorkflowCmd::PushCache(args)) => args.output_mode(),
-            Self::Workflow(WorkflowCmd::Checkpoint(args)) => args.output_mode(),
-            Self::Auth(AuthCmd::Status { json }) => OutputMode::from_flags(*json, false),
-            Self::Organization(args) => args.output_mode(),
-            Self::Repo(args) => args.output_mode(),
-            Self::Member(args) => args.output_mode(),
-            Self::ServiceAccount(args) => args.output_mode(),
             Self::Audit(command) => command.output_mode(),
-            Self::Release(command) => command.output_mode(),
+            Self::Data(DataCmd::Release(command)) => command.output_mode(),
             Self::Recover(command) => command.output_mode(),
             Self::Config(ConfigCmd::Get { json, .. }) => OutputMode::from_flags(*json, false),
             Self::SdkContentSource => OutputMode::Json,
@@ -2338,6 +2301,7 @@ impl Cmd {
     /// Matches the canonical names from the structured-output spec.
     fn schema_name(&self) -> &'static str {
         match self {
+            Self::Hosted(command) => command.schema(),
             Self::ReadPointer => "read-pointer",
             Self::Configure { .. } => "configure",
             Self::Init { .. } => "init",
@@ -2404,10 +2368,10 @@ impl Cmd {
             Self::Optimize(command) => command.schema_name(),
             Self::Tier(..) => "tier",
             Self::Metadb(..) => "metadb",
-            Self::Cache(CacheCmd::Stats { .. }) => "cache.stats",
-            Self::Cache(CacheCmd::Verify) => "cache.verify",
-            Self::Cache(CacheCmd::Clean(_)) => "cache.clean",
-            Self::Cache(CacheCmd::Budget(_)) => "cache.budget",
+            Self::Storage(StorageCmd::Cache(CacheCmd::Stats { .. })) => "cache.stats",
+            Self::Storage(StorageCmd::Cache(CacheCmd::Verify)) => "cache.verify",
+            Self::Storage(StorageCmd::Cache(CacheCmd::Clean(_))) => "cache.clean",
+            Self::Storage(StorageCmd::Cache(CacheCmd::Budget(_))) => "cache.budget",
             Self::Config(ConfigCmd::Get { .. }) => "config.get",
             Self::Config(ConfigCmd::Set { .. }) => "config.set",
             Self::Replica(_) => "replica",
@@ -2415,10 +2379,7 @@ impl Cmd {
             Self::Staging(StagingCmd::Verify) => "staging.verify",
             Self::Staging(StagingCmd::Clean { .. }) => "staging.clean",
             Self::Errors { .. } => "errors",
-            Self::Status { workflow: true, .. } => {
-                crab::cmd::status_workflow::WORKFLOW_STATUS_SCHEMA
-            }
-            Self::Status { .. } => "status",
+            Self::Storage(StorageCmd::Status { .. }) => "status",
             Self::Why { .. } => crab::cmd::why::WHY_SCHEMA,
             Self::Hydrate { .. } => "hydrate",
             Self::Diff { .. } => "diff",
@@ -2443,9 +2404,9 @@ impl Cmd {
             Self::Unadopt { .. } => crab::cmd::unadopt::UNADOPT_SCHEMA,
             Self::Undo { .. } => crab::cmd::undo::UNDO_SCHEMA,
             Self::Import(_) => "import",
-            Self::Data(_) => crab::cmd::data::DATA_SCHEMA,
+            Self::Data(DataCmd::Source(_)) => crab::cmd::data::DATA_SCHEMA,
             Self::Export(_) => "export.summary",
-            Self::Run(_) | Self::Repro(_) => "workflow.stage_result",
+            Self::Data(DataCmd::Run(_)) | Self::Repro(_) => "workflow.stage_result",
             Self::Stage(StageCmd::Add(_)) => crab::cmd::stage::STAGE_ADD_SCHEMA,
             Self::Stage(StageCmd::List(_)) => crab::cmd::stage::STAGE_LIST_SCHEMA,
             Self::Freeze(_) => crab::cmd::freeze::FREEZE_SCHEMA,
@@ -2484,29 +2445,31 @@ impl Cmd {
             Self::Plots(PlotsCmd::Show(_)) => "metrics.plot",
             Self::Plots(PlotsCmd::Diff(_)) => "metrics.plot",
             Self::Plots(PlotsCmd::Templates(_)) => crab::cmd::metrics::SCHEMA_PLOT_TEMPLATES,
-            Self::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Resolve(_))) => {
-                crab::cmd::workflow_lockfile::WORKFLOW_LOCKFILE_RESOLVE_SCHEMA
-            }
-            Self::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Split(_))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Resolve(
+                _,
+            )))) => crab::cmd::workflow_lockfile::WORKFLOW_LOCKFILE_RESOLVE_SCHEMA,
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Lockfile(WorkflowLockfileCmd::Split(_)))) => {
                 crab::cmd::workflow_lockfile::WORKFLOW_LOCKFILE_SPLIT_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::Status(_)) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Status(_))) => {
                 crab::cmd::status_workflow::WORKFLOW_STATUS_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::Dag(_)) => crab::cmd::dag::WORKFLOW_DAG_SCHEMA,
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Show(_))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Dag(_))) => {
+                crab::cmd::dag::WORKFLOW_DAG_SCHEMA
+            }
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Show(_)))) => {
                 crab::cmd::workflow_journal::WORKFLOW_JOURNAL_SHOW_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Ls(_))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Ls(_)))) => {
                 crab::cmd::workflow_journal::WORKFLOW_JOURNAL_LS_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Gc(_))) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Journal(WorkflowJournalCmd::Gc(_)))) => {
                 crab::cmd::workflow_journal::WORKFLOW_JOURNAL_GC_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::PushCache(_)) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::PushCache(_))) => {
                 crab::cmd::workflow::WORKFLOW_PUSH_CACHE_SCHEMA
             }
-            Self::Workflow(WorkflowCmd::Checkpoint(_)) => {
+            Self::Data(DataCmd::Workflow(WorkflowCmd::Checkpoint(_))) => {
                 crab::cmd::workflow_checkpoint::WORKFLOW_CHECKPOINT_SCHEMA
             }
             Self::Lfs(_) => "lfs",
@@ -2529,16 +2492,12 @@ impl Cmd {
             Self::Skills(crab::cmd::skills::SkillsCommand::List { .. }) => "skills.list",
             Self::Skills(crab::cmd::skills::SkillsCommand::Install(_)) => "skills.install",
             Self::Upgrade => "upgrade",
-            Self::Login { .. } => "login",
-            Self::Logout { .. } => "logout",
-            Self::Organization(_) => "managed.organization",
-            Self::Repo(_) => "managed.repository",
-            Self::Member(_) => "managed.member",
-            Self::ServiceAccount(_) => "managed.service_account",
-            Self::Auth(AuthCmd::Status { .. }) => "auth.status",
-            Self::Auth(AuthCmd::Refresh) => "auth.refresh",
+            Self::Storage(StorageCmd::Auth(AuthCmd::Login { .. })) => "login",
+            Self::Storage(StorageCmd::Auth(AuthCmd::Logout { .. })) => "logout",
+            Self::Storage(StorageCmd::Auth(AuthCmd::Status { .. })) => "auth.status",
+            Self::Storage(StorageCmd::Auth(AuthCmd::Refresh)) => "auth.refresh",
             Self::Audit(command) => command.schema_name(),
-            Self::Release(command) => command.schema_name(),
+            Self::Data(DataCmd::Release(command)) => command.schema_name(),
             Self::Recover(command) => command.schema_name(),
             Self::Coordinator(_) => "coordinator",
             Self::Completions { .. } => "completions",
@@ -2652,53 +2611,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    // Load .env files so credentials and config (AWS_ACCESS_KEY_ID,
-    // AWS_ENDPOINT_URL, CRAB_STORAGE_PROVIDER, etc.) are available
-    // without requiring the user to manually `source .env` in every
-    // shell session. dotenvy does NOT override variables already set in
-    // the environment, so explicit exports always win.
-    //
-    // Layered credential resolution (highest priority first):
-    //   Layer 1: Env vars already set in the process environment
-    //            (dotenvy never overrides existing vars)
-    //   Layer 2: .env in the git repo root (discovered via gix)
-    //   Layer 3: Walk up from CWD looking for a .env or .crab/.env
-    //            (covers monorepo / workspace roots above the git repo)
-    //   Layer 4: ~/.config/crab/.env (user-global XDG fallback)
-    //   Layer 5: AWS default credential chain (handled by object_store's
-    //            from_env() — no action needed here)
-    //
-    // Each layer only fills in values not already set by a higher layer.
-    // Silently ignored if no .env file exists at any layer.
-    // The internal source probe only reads explicit worktree configuration.
-    if std::env::args_os().nth(1).as_deref() != Some(OsStr::new("sdk-content-source")) {
-        load_env_layered();
-    }
-
-    // Pre-scan argv for `--log-level <value>` so we can configure
-    // tracing before clap (and the tokio runtime) are built. This
-    // keeps runtime-internal spans captured at the requested level.
-    let cli_level = pre_scan_log_level();
-
-    // Install tracing FIRST, before any async work, so that
-    // runtime-internal spans are captured. `coordinator start` owns its
-    // logger because the background coordinator initializes logging after fork.
-    let _guard = if coordinator_start_owns_logging(std::env::args()) {
-        None
-    } else {
-        Some(crab::core::tracing_init::install_tracing_subscriber(
-            cli_level.as_deref(),
-        ))
-    };
-
-    // Register gix-tempfile signal handlers for non-cooperative tempfile
-    // cleanup. If the process is killed between tempfile creation and
-    // atomic rename, gix-tempfile deletes orphan tempfiles automatically.
-    // Use `DeleteTempfilesOnTermination` (not the default which restores
-    // the default signal handler and aborts) so our cooperative shutdown
-    // via CancellationToken can run first.
-    gix_tempfile::signal::setup(gix_tempfile::signal::handler::Mode::DeleteTempfilesOnTermination);
-
     let stem = Path::new(&argv0)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2794,60 +2706,6 @@ fn symlink_subcommand_for_stem(stem: &str) -> Option<String> {
         return None;
     }
     stem.strip_prefix(SYMLINK_PREFIX).map(String::from)
-}
-
-/// Lightweight pre-scan of `std::env::args` for `--log-level <value>`.
-///
-/// We need the log level before clap parses (which happens inside the
-/// tokio runtime) so that tracing is configured at the right verbosity
-/// from the very start. This only looks for the long form; clap handles
-/// the full validation later.
-fn pre_scan_log_level() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--log-level" {
-            return iter.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--log-level=") {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-fn coordinator_start_owns_logging<I, S>(args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut saw_coordinator = false;
-    let mut iter = args.into_iter().skip(1);
-
-    while let Some(arg) = iter.next() {
-        let arg = arg.as_ref();
-        if arg == "--log-level" {
-            let _ = iter.next();
-            continue;
-        }
-        if arg.starts_with("--log-level=") {
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        if !saw_coordinator {
-            if arg == "coordinator" {
-                saw_coordinator = true;
-                continue;
-            }
-            return false;
-        }
-
-        return arg == "start";
-    }
-
-    false
 }
 
 /// Layered credential resolution: repo root → walk-up → XDG global.
@@ -2985,12 +2843,35 @@ fn run(
         }
     }
 
-    if !is_remote_helper
-        && symlink_subcmd.is_none()
-        && let Some(code) = maybe_run_coordinator_start_standalone()?
-    {
-        return Ok(code);
+    let cli = if is_remote_helper {
+        None
+    } else if let Some(subcmd) = symlink_subcmd {
+        let mut args = vec![OsString::from("crab"), OsString::from(subcmd)];
+        args.extend(std::env::args_os().skip(1));
+        Some(Cli::parse_from(args))
+    } else {
+        Some(Cli::parse())
+    };
+    // Checkout files must never choose the server, identity, trust roots or
+    // credential helper environment. Git owns the helper's protocol streams.
+    let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
+    let hosted = matches!(command, Some(Cmd::Hosted(_)));
+    if !hosted && !matches!(command, Some(Cmd::SdkContentSource)) {
+        load_env_layered();
     }
+    if let Some(Cmd::Coordinator(crab::cmd::coordinator::CoordinatorCmd::Start { foreground })) =
+        command
+    {
+        crab::core::first_run::maybe_show_welcome(OutputMode::Text);
+        return crab::cmd::coordinator::run_coordinator_start_standalone(*foreground)
+            .map_err(|e| (OutputMode::Text, "coordinator", e));
+    }
+    let _guard = (!hosted).then(|| {
+        crab::core::tracing_init::install_tracing_subscriber(
+            cli.as_ref().and_then(|c| c.log_level.as_deref()),
+        )
+    });
+    gix_tempfile::signal::setup(gix_tempfile::signal::handler::Mode::DeleteTempfilesOnTermination);
 
     let cancel = CancellationToken::new();
 
@@ -3011,57 +2892,25 @@ fn run(
     runtime.block_on(async move {
         spawn_signal_handler(cancel.clone());
 
-        if is_remote_helper {
-            // Remote helper never uses machine-mode error envelopes on
-            // stdout — git owns that fd.
-            run_remote_helper_dispatch(cancel)
-                .await
-                .map_err(|e| (OutputMode::Text, "error", e))
-        } else {
-            let cli = match symlink_subcmd {
-                Some(subcmd) => {
-                    let mut args = vec![OsString::from("crab"), OsString::from(subcmd)];
-                    args.extend(std::env::args_os().skip(1));
-                    Cli::parse_from(args)
-                }
-                None => Cli::parse(),
-            };
-
+        if let Some(cli) = cli {
             // Resolve the output mode and schema name before dispatching
             // so we can emit a structured error envelope when a
             // machine-mode command fails.
             let mode = cli.cmd.as_ref().map_or(OutputMode::Text, Cmd::output_mode);
             let schema = cli.cmd.as_ref().map_or("error", Cmd::schema_name);
 
-            crab::core::first_run::maybe_show_welcome(mode);
-
+            if !hosted {
+                crab::core::first_run::maybe_show_welcome(mode);
+            }
             run_cli_stub(cli, cancel)
                 .await
                 .map_err(|e| (mode, schema, e))
+        } else {
+            run_remote_helper_dispatch(cancel)
+                .await
+                .map_err(|e| (OutputMode::Text, "error", e))
         }
     })
-}
-
-fn maybe_run_coordinator_start_standalone()
--> std::result::Result<Option<ExitCode>, (OutputMode, &'static str, CrabError)> {
-    if !coordinator_start_owns_logging(std::env::args()) {
-        return Ok(None);
-    }
-
-    let cli = Cli::parse();
-    let mode = cli.cmd.as_ref().map_or(OutputMode::Text, Cmd::output_mode);
-    let schema = cli.cmd.as_ref().map_or("error", Cmd::schema_name);
-
-    crab::core::first_run::maybe_show_welcome(mode);
-
-    match cli.cmd {
-        Some(Cmd::Coordinator(crab::cmd::coordinator::CoordinatorCmd::Start { foreground })) => {
-            crab::cmd::coordinator::run_coordinator_start_standalone(foreground)
-                .map(Some)
-                .map_err(|e| (mode, schema, e))
-        }
-        _ => Ok(None),
-    }
 }
 
 /// Spawn a background task that listens for SIGINT (ctrl-c) and SIGTERM.
@@ -3205,6 +3054,10 @@ async fn run_mirror_command(
 #[allow(clippy::too_many_lines)]
 async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
     match cli.cmd {
+        Some(Cmd::Hosted(command)) => {
+            command.run(&cancel).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Cmd::Configure {
             remote,
             provider,
@@ -3310,62 +3163,16 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             crab::cmd::upgrade::run_upgrade().await?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Login {
-            service,
-            headless,
-            provider,
-            enterprise_ca,
-            private_ca_only,
-        }) => {
-            let _span = tracing::info_span!("login").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::login::run_login(
-                crab::cmd::login::LoginArgs {
-                    service,
-                    headless,
-                    provider,
-                    enterprise_ca,
-                    private_ca_only,
-                },
-                &config,
-            )
-            .await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::Logout { service, all }) => {
-            let _span = tracing::info_span!("logout").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::logout::run_logout(service, all, &config).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::Organization(args)) => {
-            let _span = tracing::info_span!("managed_organization").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::managed_admin::run_organization(args, &config, &cancel).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::Repo(args)) => {
-            let _span = tracing::info_span!("managed_repository_admin").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::managed_admin::run_repository(args, &config, &cancel).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::Member(args)) => {
-            let _span = tracing::info_span!("managed_member").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::managed_admin::run_member(args, &config, &cancel).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::ServiceAccount(args)) => {
-            let _span = tracing::info_span!("managed_service_account").entered();
-            let config = Config::resolve_local()?;
-            crab::cmd::managed_admin::run_service_account(args, &config, &cancel).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Some(Cmd::Auth(sub)) => {
+        Some(Cmd::Storage(StorageCmd::Auth(sub))) => {
             let _span = tracing::info_span!("auth").entered();
             let config = Config::resolve_local()?;
             match sub {
+                AuthCmd::Login { provider, headless } => {
+                    crab::cmd::login::run_login(provider, headless, &config).await?;
+                }
+                AuthCmd::Logout { all } => {
+                    crab::cmd::logout::run_logout(all, &config).await?;
+                }
                 AuthCmd::Status { json } => {
                     crab::cmd::auth_status::run_auth_status(json, &config)?;
                 }
@@ -3380,7 +3187,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             crab::cmd::audit::run(&sub)?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Release(sub)) => {
+        Some(Cmd::Data(DataCmd::Release(sub))) => {
             let _span = tracing::info_span!("release").entered();
             crab::cmd::release::run(&sub).await?;
             Ok(ExitCode::SUCCESS)
@@ -4305,7 +4112,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
         Some(Cmd::Optimize(sub)) => run_optimize_command(sub, &cancel).await,
         Some(Cmd::Tier(sub)) => run_tier_command(sub, &cancel).await,
         Some(Cmd::Metadb(sub)) => run_metadb_command(sub, &cancel).await,
-        Some(Cmd::Cache(sub)) => run_cache_command(sub, &cancel).await,
+        Some(Cmd::Storage(StorageCmd::Cache(sub))) => run_cache_command(sub, &cancel).await,
         Some(Cmd::Config(sub)) => {
             let _span = tracing::info_span!("config").entered();
             match sub {
@@ -4358,35 +4165,9 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         }
-        Some(Cmd::Status {
-            porcelain,
-            workflow,
-            why,
-            recursive,
-            lockfile,
-            with_deps,
-            cloud,
-            remote,
-            json,
-            targets,
-        }) => {
-            let _span = tracing::info_span!("status", porcelain, workflow, json).entered();
-            let mode = OutputMode::from_flags(json, false);
-            if workflow {
-                let args = crab::cmd::status_workflow::StatusArgs {
-                    why,
-                    recursive,
-                    lockfile,
-                    with_deps,
-                    cloud,
-                    remote,
-                    json,
-                    targets,
-                };
-                crab::cmd::status_workflow::exec_async(args).await?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            crab::cmd::status::run_unified_status(porcelain, mode)?;
+        Some(Cmd::Storage(StorageCmd::Status { porcelain, json })) => {
+            let _span = tracing::info_span!("status", porcelain, json).entered();
+            crab::cmd::status::run_unified_status(porcelain, OutputMode::from_flags(json, false))?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Why { file, json }) => {
@@ -4833,7 +4614,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             crab::cmd::import::run_import(args, &cancel).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Data(command)) => {
+        Some(Cmd::Data(DataCmd::Source(command))) => {
             let _span = tracing::info_span!("data").entered();
             command.run()?;
             Ok(ExitCode::SUCCESS)
@@ -4843,7 +4624,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             crab::cmd::export::run_export(args, &cancel).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Run(args)) => {
+        Some(Cmd::Data(DataCmd::Run(args))) => {
             let _span = tracing::info_span!("run").entered();
             crab::cmd::run::exec(args).await?;
             Ok(ExitCode::SUCCESS)
@@ -4912,7 +4693,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Workflow(sub)) => {
+        Some(Cmd::Data(DataCmd::Workflow(sub))) => {
             let _span = tracing::info_span!("workflow").entered();
             match sub {
                 WorkflowCmd::Lockfile(WorkflowLockfileCmd::Resolve(args)) => {
@@ -5990,7 +5771,7 @@ fn parse_duration_str(s: &str) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(value * multiplier))
 }
 
-/// Run `crab auth refresh` — force an immediate token refresh.
+/// Run `crab storage auth refresh` — force an immediate token refresh.
 ///
 /// Loads cached tokens, discovers the `IdP`, refreshes via the refresh
 /// token grant, and stores the new tokens.
@@ -6025,7 +5806,7 @@ async fn run_auth_refresh(config: &Config) -> Result<()> {
         .refresh_token
         .as_deref()
         .ok_or_else(|| CrabError::AuthExpired {
-            path: "no refresh token available — run `crab login`".into(),
+            path: "no refresh token available — run `crab storage auth login`".into(),
         })?;
 
     let discovery = crab::auth::oidc::discover(issuer_url).await?;

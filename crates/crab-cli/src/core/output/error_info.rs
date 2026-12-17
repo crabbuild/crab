@@ -35,7 +35,11 @@ const MAX_SOURCE_CHAIN_DEPTH: usize = 8;
 impl From<&CrabError> for ErrorInfo {
     fn from(err: &CrabError) -> Self {
         let mut source_chain = Vec::new();
-        let mut current: Option<&dyn std::error::Error> = std::error::Error::source(err);
+        // HTTP and decoding causes may contain untrusted response bytes.
+        // Keep typed sources for callers, but never serialize them for hosted commands.
+        let mut current = (!matches!(err, CrabError::Server(_)))
+            .then(|| std::error::Error::source(err))
+            .flatten();
         for _ in 0..MAX_SOURCE_CHAIN_DEPTH {
             match current {
                 Some(src) => {

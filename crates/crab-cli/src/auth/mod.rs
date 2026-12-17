@@ -6,8 +6,8 @@
 pub(crate) mod cdn_checkout;
 #[cfg(feature = "gix-credentials")]
 pub mod gix_credentials_adapter;
-mod managed;
 pub mod oidc;
+mod repository;
 
 use std::sync::Arc;
 
@@ -29,15 +29,15 @@ pub use ::crab_auth::{
     GcpWorkloadIdentityConfig, StaticAuthConfig,
 };
 use crab_auth::crab_auth_client::CdnViewerDeployment;
-use crab_auth_store::{
-    AuthStoreError, ManagedRepositoryError, ManagedRepositoryResolver, RefreshingObjectStore,
-    RefreshingStoreParts,
+use crab_auth::managed::{
+    ServiceProfileLocatorError, ServiceProfileStore, service_profile_directory,
 };
+use crab_auth_store::{AuthStoreError, RefreshingObjectStore, RefreshingStoreParts};
 use crab_storage::BuiltObjectStore;
 #[cfg(feature = "tier-s3")]
 use crab_types::storage::StorageProviderKind;
 pub use crab_types::storage::StorageScope;
-pub use managed::{RepositoryStore, build_repository_store};
+pub use repository::{RepositoryStore, build_repository_store};
 
 #[cfg(feature = "tier-s3")]
 #[derive(Debug)]
@@ -287,15 +287,12 @@ pub async fn build_store(
     operation: &str,
     cancel: &CancellationToken,
 ) -> Result<Store> {
-    build_store_for_consumer(
-        config,
-        url.into(),
-        operation,
-        cdn_consumer(operation),
-        cancel,
-    )
-    .await
-    .map(|resolved| resolved.store)
+    check_cancelled(cancel)?;
+    let url = url.into();
+    direct_repository(config, &format!("crab://{}/{}", url.bucket, url.repo_path))?;
+    build_store_for_consumer(config, url, operation, cdn_consumer(operation), cancel)
+        .await
+        .map(|resolved| resolved.store)
 }
 
 pub(crate) fn cdn_consumer(operation: &str) -> CdnConsumer {
@@ -304,6 +301,22 @@ pub(crate) fn cdn_consumer(operation: &str) -> CdnConsumer {
     } else {
         CdnConsumer::Cli
     }
+}
+
+// A retired profile can have the same name as a bucket. Classify locally
+// before opening a store so its URL can never authorize direct access.
+pub(crate) fn direct_repository(config: &Config, url: &str) -> Result<crab_git::DirectRepository> {
+    let directory = crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
+    let profiles = ServiceProfileStore::new(service_profile_directory(&directory));
+    let locator = profiles
+        .classify_repository_url(url)
+        .map_err(|error| match error {
+            ServiceProfileLocatorError::Url(error) => CrabError::from(error),
+            ServiceProfileLocatorError::Profile { authority, source } => {
+                CrabError::InvalidServiceProfile { authority, source }
+            }
+        })?;
+    Ok(locator.require_direct()?)
 }
 
 struct DirectStore {
@@ -322,19 +335,6 @@ async fn build_store_for_consumer(
         return Err(CrabError::Cancelled);
     }
 
-    if url.bucket.eq_ignore_ascii_case("crab.build") {
-        let (organization, repository) = url
-            .repo_path
-            .split_once('/')
-            .unwrap_or((url.repo_path.as_str(), ""));
-        return Err(CrabError::from(
-            crab_git::UrlError::ManagedServiceNotEnabled {
-                authority: "crab.build".to_owned(),
-                organization: organization.to_owned(),
-                repository: repository.to_owned(),
-            },
-        ));
-    }
     let read = matches!(
         operation,
         "clone" | "fetch" | "hydrate" | "pull" | "mount" | "smudge"
@@ -372,7 +372,7 @@ pub(crate) async fn authorize_replica_cdn(
     let authorized = build_store_for_url(
         config,
         url,
-        managed::transfer_operation_name(operation, consumer),
+        repository::transfer_operation_name(operation, consumer),
         true,
         Some((vec![deployment], issuer)),
         consumer,
@@ -681,14 +681,6 @@ pub async fn build_repository_url_store_with_root(
     check_cancelled(cancel)?;
     let url = url.into();
     let remote_url = format!("crab://{}/{}", url.bucket, url.repo_path);
-    let cache_directory =
-        crab_auth::token_cache::expand_token_cache_path(&config.auth.token_cache_path);
-    // Repository URLs honor installed managed authorities before any direct
-    // credentials are selected. Ignoring profiles can write to a same-named bucket.
-    let url: crab_git::CrabUrl = ManagedRepositoryResolver::new(cache_directory)
-        .classify(&remote_url)?
-        .require_direct()?
-        .into();
     let repository_prefix = url.repo_path.clone();
     let store = build_store(config, url, operation, cancel).await?;
     let root = open_repository_root(&store, &repository_prefix, &remote_url).await?;
@@ -758,16 +750,6 @@ impl From<AuthStoreError> for CrabError {
             },
             AuthStoreError::AuthFailed { path } => Self::AuthFailed { path },
         }
-    }
-}
-
-impl From<ManagedRepositoryError> for CrabError {
-    fn from(error: ManagedRepositoryError) -> Self {
-        let diagnostic = error.diagnostic();
-        if diagnostic == crab_auth_store::ManagedRepositoryDiagnostic::Cancelled {
-            return Self::Cancelled;
-        }
-        Self::ManagedRepository { diagnostic }
     }
 }
 

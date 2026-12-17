@@ -160,8 +160,8 @@ run display; unrelated repository output stays separate.
 **Run All** and stage runs execute locally and use local stage cache. Merely
 having a Crab/S3 remote configured does not connect to it. Workflows that
 explicitly download remote inputs still need those providers. Use the CLI for
-remote cache replay (`crab run --cache-only`) or publication
-(`crab run --cache-push`); failures of those requested remote operations remain
+remote cache replay (`crab data run --cache-only`) or publication
+(`crab data run --cache-push`); failures of those requested remote operations remain
 visible.
 
 The **Status** tab checks stage freshness; **Queue** schedules parameterized

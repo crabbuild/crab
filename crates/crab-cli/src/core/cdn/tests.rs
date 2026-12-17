@@ -12,7 +12,6 @@ fn cdn_qualification_requires_the_exact_native_origin_and_prefix() {
             origin: origin.into(),
             repository_prefix: prefix.into(),
             read: None,
-            managed_url: None,
         };
         assert!(expected.require_exact(Some(origin), prefix).is_ok());
         for (actual, path) in [
@@ -99,7 +98,6 @@ fn cdn_qualification_uses_the_effective_view_and_checks_for_routed_reads() {
         origin: origin.into(),
         repository_prefix: prefix.into(),
         read: None,
-        managed_url: None,
     };
     let base = Store::new(Arc::new(InMemory::new()))
         .with_target_identity([1; 32])
@@ -136,7 +134,6 @@ fn cdn_qualification_mount_requires_the_approved_projected_content_layout() {
     let expected = QualificationTarget {
         origin: origin.into(),
         repository_prefix: prefix.clone(),
-        managed_url: None,
         read: Some(QualificationRead {
             binding_sha256: String::new(),
             cache_root_sha256: qualification_digest("scratch-cache"),
@@ -399,4 +396,14 @@ async fn public_binding_loads_the_operator_receipt_before_routing() {
     );
     let fresh = Path::from(format!("{prefix}/v2/pack-layers/bb/{}", "b".repeat(64)));
     assert!(routed.cdn_attempt(&fresh).is_none());
+}
+
+#[test]
+fn direct_qualification_rejects_service_targets() {
+    let target = serde_json::json!({
+        "origin": "s3://qualification-bucket",
+        "repository_prefix": "crab-cdn-qualification/approved",
+        "managed_url": "crab://issuer.example/org/models"
+    });
+    assert!(serde_json::from_value::<super::QualificationTarget>(target).is_err());
 }

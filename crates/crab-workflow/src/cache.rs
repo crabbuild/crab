@@ -1321,7 +1321,7 @@ fn cleanup_partial(paths: &[PathBuf]) {
 }
 
 /// Scan all local stage cache entries and push any that lack a
-/// corresponding remote ref. Used by `crab workflow push-cache --all`.
+/// corresponding remote ref. Used by `crab data workflow push-cache --all`.
 pub async fn push_all_local(
     store: &Store,
     prefix: &str,

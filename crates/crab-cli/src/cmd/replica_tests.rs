@@ -2953,7 +2953,7 @@ fn evidence_verify_rejects_push_evidence_without_push_command_args() {
     set_smoke_args_for_label(
         tmp.path(),
         "push-origin-main",
-        &["crab", "status", "--json"],
+        &["crab", "storage", "status", "--json"],
     );
 
     let payload =
@@ -3346,7 +3346,11 @@ fn evidence_verify_rejects_clone_evidence_without_checkout_details() {
 fn evidence_verify_rejects_clone_evidence_without_clone_command_args() {
     let tmp = tempfile::tempdir().unwrap();
     write_smoke_evidence(tmp.path(), "clone-main");
-    set_smoke_args_for_label(tmp.path(), "clone-main", &["crab", "status", "--json"]);
+    set_smoke_args_for_label(
+        tmp.path(),
+        "clone-main",
+        &["crab", "storage", "status", "--json"],
+    );
 
     let payload =
         evidence_verify_payload(tmp.path(), false, EvidenceVerifyProfile::Artifacts).unwrap();
@@ -3401,7 +3405,11 @@ fn evidence_verify_rejects_hydrate_evidence_without_hydrated_file() {
 fn evidence_verify_rejects_hydrate_evidence_without_hydrate_command_args() {
     let tmp = tempfile::tempdir().unwrap();
     write_smoke_evidence(tmp.path(), "hydrate-main");
-    set_smoke_args_for_label(tmp.path(), "hydrate-main", &["crab", "status", "--json"]);
+    set_smoke_args_for_label(
+        tmp.path(),
+        "hydrate-main",
+        &["crab", "storage", "status", "--json"],
+    );
 
     let payload =
         evidence_verify_payload(tmp.path(), false, EvidenceVerifyProfile::Artifacts).unwrap();
@@ -3801,7 +3809,7 @@ fn evidence_verify_rejects_push_rejection_without_push_command_args() {
     set_smoke_args_for_label(
         tmp.path(),
         "push-rejected-fenced-west-main",
-        &["crab", "status", "--json"],
+        &["crab", "storage", "status", "--json"],
     );
 
     let payload =
