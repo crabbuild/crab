@@ -715,3 +715,131 @@ test("personal home page renders unclaimed GitHub handle and allows one-click pr
   ).toBeVisible();
   await expectNoAccessibilityViolations(page);
 });
+
+test("personal repository header links owner handle to personal home page", async ({
+  page,
+}) => {
+  const actorId = "01900000-0000-7000-8000-000000000088";
+  const repoId = "01900000-0000-7000-8000-000000000099";
+  const oid = "a".repeat(40);
+  const now = Date.now();
+  const profile: Profile = {
+    id: actorId,
+    handle: "forhappy",
+    name: "Haiping Fu",
+    version: 1,
+    created_at_ms: now,
+    updated_at_ms: now,
+  };
+  const repository = {
+    id: repoId,
+    owner: "forhappy",
+    name: "infino",
+    description: "",
+    access: "write",
+    can_admin: true,
+    archive_version: 0,
+    archived: false,
+    protection_version: 0,
+    protected_branches: [],
+  };
+
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/session")
+      return route.fulfill({
+        json: {
+          authenticated: true,
+          mode: "github",
+          csrf: "csrf",
+          user: {
+            issuer: "https://github.com",
+            subject: "42",
+            name: "forhappy",
+          },
+        },
+      });
+    if (path === "/api/notifications/unread")
+      return route.fulfill({ json: { unread: false } });
+    if (path === "/api/repos")
+      return route.fulfill({ json: { repositories: [repository] } });
+    if (path === "/api/organizations/by-handle/forhappy")
+      return route.fulfill({ status: 404 });
+    if (path === "/api/actors/by-handle/forhappy")
+      return route.fulfill({ json: profile });
+    if (path === "/api/profile") return route.fulfill({ json: { profile } });
+    if (path === `/api/actors/${actorId}/repositories`)
+      return route.fulfill({
+        json: { repositories: [], next: null },
+      });
+    if (path === "/api/repos/forhappy/infino/refs")
+      return route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid },
+          unborn_head: null,
+          refs: [{ name: "refs/heads/main", oid }],
+          generation: 1,
+        },
+      });
+    if (path === "/api/repos/forhappy/infino/tree")
+      return route.fulfill({
+        json: {
+          items: [],
+          next: null,
+          commit: oid,
+          directory_oid: oid,
+          generation: 1,
+        },
+      });
+    if (path === "/api/repos/forhappy/infino/tree-attribution")
+      return route.fulfill({
+        json: {
+          state: "ready",
+          items: [],
+          commit: oid,
+          directory_oid: oid,
+          generation: 1,
+        },
+      });
+    if (path === "/api/repos/forhappy/infino/commit")
+      return route.fulfill({
+        json: {
+          oid,
+          tree: oid,
+          parents: [],
+          author: "Haiping Fu",
+          author_seconds: 1_710_000_000,
+          message: "Initial commit",
+        },
+      });
+    if (path === "/api/repos/forhappy/infino/pulls/recent-pushes")
+      return route.fulfill({
+        json: { base_ref: "refs/heads/main", items: [] },
+      });
+    if (path === "/api/repos/forhappy/infino/releases")
+      return route.fulfill({ json: { items: [], next: null } });
+    if (path === "/api/profile/review-availability")
+      return route.fulfill({
+        json: { version: 0, busy: false, expires_at_ms: null },
+      });
+    if (path === "/api/organizations")
+      return route.fulfill({ json: { items: [], next: null } });
+    return route.fulfill({ json: { items: [], next: null } });
+  });
+
+  await page.goto("/forhappy/infino");
+  const header = page.getByRole("banner");
+  const ownerLink = header.getByRole("link", {
+    name: "forhappy",
+    exact: true,
+  });
+  const repoLink = header.getByRole("link", { name: "infino", exact: true });
+  await expect(ownerLink).toHaveAttribute("href", "/forhappy");
+  await expect(repoLink).toHaveAttribute("href", `/forhappy/infino`);
+
+  await ownerLink.click();
+  await expect(page).toHaveURL(/\/forhappy\/?$/);
+  await expect(
+    page.getByRole("heading", { name: "Haiping Fu", exact: true }),
+  ).toBeVisible();
+});

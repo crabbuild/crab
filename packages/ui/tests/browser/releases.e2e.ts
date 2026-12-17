@@ -220,6 +220,11 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   await expect(
     page.getByRole("navigation", { name: "Releases and tags" }),
   ).toContainText("ReleasesTags");
+  const releasesLink = page
+    .getByRole("navigation", { name: "Releases and tags" })
+    .getByRole("link", { name: "Releases", exact: true });
+  await expect(releasesLink).toHaveCSS("box-shadow", "none");
+  await expect(releasesLink).toHaveCSS("border-left-width", "0px");
   await expect(page.getByRole("heading", { name: "Crab 0.9" })).toBeVisible();
   await expect(
     page.getByRole("search", { name: "Search releases" }),
