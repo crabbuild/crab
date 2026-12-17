@@ -609,3 +609,30 @@ fn unreadable_server_credentials_are_never_treated_as_an_empty_store() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn switching_is_host_bound_and_rotation_discards_the_old_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ServerLogins(TokenCache {
+        cache_dir: dir.path().into(),
+        key: [52; 32],
+    });
+    let alice = server_login();
+    let old = alice.generation;
+    store.replace("one.test", None, Some(alice)).unwrap();
+    let rotated = server_login();
+    let fresh = rotated.generation;
+    store.replace("one.test", Some(old), Some(rotated)).unwrap();
+    let bob = ServerLogin {
+        login: "bob".into(),
+        node_id: "U_bob".into(),
+        ..server_login()
+    };
+    let bob_id = bob.generation;
+    store.replace("one.test", Some(fresh), Some(bob)).unwrap();
+    let (generation, candidate) = store.candidate("one.test", "Alice").unwrap().unwrap();
+    assert_eq!((generation, candidate.generation), (bob_id, fresh));
+    assert!(store.candidate("two.test", "alice").unwrap().is_none());
+    store.replace("one.test", Some(bob_id), None).unwrap();
+    assert!(store.candidate("one.test", "alice").unwrap().is_none());
+}

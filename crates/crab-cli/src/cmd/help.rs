@@ -7,7 +7,12 @@ use crate::core::style::CliStyle;
 
 /// User-facing top-level commands grouped by common task.
 pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
-    ("Crab Server", &["auth", "repo", "api"]),
+    (
+        "Crab Server",
+        &[
+            "auth", "repo", "org", "label", "issue", "pr", "search", "api",
+        ],
+    ),
     (
         "Get started",
         &["configure", "init", "setup", "clone", "mirror", "doctor"],

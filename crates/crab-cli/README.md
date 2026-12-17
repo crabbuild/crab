@@ -18,10 +18,13 @@ crab api user
 
 Login hides typed input. For automation, pipe the token to
 `crab auth login --hostname git.example.com --with-token`. Repeat login
-with a replacement token to rotate it. If you have multiple server logins,
-pass `--hostname HOST[:PORT]` to select one. Status contacts the server.
-`crab auth logout` removes the local login. Revoke the token in Settings
-to invalidate it everywhere. See the [authentication and API reference](https://crab.build/docs/cli/reference/crab-auth).
+with a replacement token to rotate it. Signing in as a different user keeps
+the previous account encrypted and selects the new one. Switch back with
+`crab auth switch --hostname git.example.com --user alice`. A switch checks
+the saved identity online before changing the active API and Git login.
+If you use several hosts, pass `--hostname HOST[:PORT]` to select one.
+`crab auth logout` removes **all local accounts on that host**. Revoke tokens in Settings
+to invalidate them everywhere. See the [authentication and API reference](https://crab.build/docs/cli/reference/crab-auth).
 
 ## Work with hosted repositories
 
@@ -54,6 +57,60 @@ git push -u origin HEAD
 - If creation succeeded but cloning failed, retry only `crab repo clone`.
   After an uncertain create result, inspect the name with `crab repo view`
   before attempting another write.
+
+## Collaborate on Crab Server
+
+Use a token with `repo` for private repositories and `read:org` for
+`crab org list`. The following commands run inside a hosted clone with
+an initial commit on `main`. Outside a clone, supply `-R [HOST/]OWNER/NAME`
+to select a repository.
+
+```sh
+crab label create triage --color 0052cc
+crab issue create --title "Add a guide" --body "Document setup" --label triage
+crab issue list --label triage
+crab search issues "guide"
+git switch -c guide
+printf 'Install Crab.\n' > GUIDE.md
+git add GUIDE.md
+git commit -m "Add guide"
+git push -u origin guide
+crab pr create --base main --head guide --title "Add guide" --draft
+crab pr ready
+```
+
+From a teammate's clean checkout, substitute the PR number for `1`. Checkout
+fetches the source branch and detaches at its verified commit. Keep the
+inspected commit ID for review and merge. A newer push invalidates it.
+
+```sh
+crab pr checkout 1
+head_oid=$(git rev-parse HEAD)
+crab pr diff 1
+crab pr checks 1 --watch
+crab pr review 1 --approve --match-head-commit "$head_oid" --body "Verified setup"
+crab pr merge 1 --merge --match-head-commit "$head_oid" --delete-branch
+```
+
+To propose a change from an existing fork, push the branch there, then use
+`crab pr create -R team/tools -B main -H alice/fork:guide -t "Add guide"`.
+You need upstream membership and write access to the fork. A reviewer in
+the upstream checkout can use `crab pr checkout 1` without a fork remote.
+With several remotes, select the upstream explicitly with `-R team/tools`.
+
+Checks need a configured publisher and a server that confirms complete
+check rollups. The watcher stops after five minutes.
+Missing, incomplete or unsuccessful checks return a nonzero exit code.
+Branch cleanup is optional and requires a same-repository PR and server
+support. If the merge succeeds but cleanup fails, inspect the returned
+merge ID. Rerunning the command with the original head on a merged PR
+attempts only cleanup. Handle stacked branches in the web application.
+
+Use `--json` for versioned output, except for `pr diff`, which writes
+unified diff bytes. List commands accept `--limit` and return
+`data.items` and `data.hasMore`. Label cloning refuses collisions unless
+you specify `--force`. It reads at most 100 source labels and 1,000
+destination labels before writing.
 
 ## Upgrade serverless commands
 

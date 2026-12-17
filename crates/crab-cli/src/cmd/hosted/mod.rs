@@ -1,7 +1,11 @@
 //! Crab Server commands. These run before any project or provider configuration.
 mod api;
 mod client;
+mod collaboration;
 mod git;
+mod issue;
+mod label;
+mod pr;
 mod repo;
 
 use clap::{Args, Subcommand};
@@ -19,6 +23,7 @@ use crate::core::{
     output::{OutputMode, emit_json},
 };
 use client::Client;
+use collaboration::{Org, Search, Target};
 
 type Result<T> = std::result::Result<T, Error>;
 type Accounts = BTreeMap<String, ServerLogin>;
@@ -38,6 +43,41 @@ pub enum Command {
         options: Options,
         #[command(subcommand)]
         action: repo::Repo,
+    },
+    /// List your organizations on Crab Server.
+    Org {
+        #[command(flatten)]
+        options: Options,
+        #[command(subcommand)]
+        action: Org,
+    },
+    /// Manage a repository's labels.
+    Label {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: label::Label,
+    },
+    /// Track and discuss repository issues.
+    Issue {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: issue::Issue,
+    },
+    /// Propose, review and merge changes.
+    Pr {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: pr::Pr,
+    },
+    /// Search a single repository for issues or pull requests.
+    Search {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: Search,
     },
     /// Send an authenticated REST or GraphQL request to Crab Server.
     Api(api::Api),
@@ -63,7 +103,12 @@ pub enum Auth {
     },
     /// Verify the signed-in account and granted permissions online.
     Status,
-    /// Remove the local login and Crab's Git helper for this host.
+    /// Activate a saved account after verifying its identity online.
+    Switch {
+        #[arg(long)]
+        user: String,
+    },
+    /// Remove all local accounts and Crab's Git helper for this host.
     Logout,
     /// Install a Git credential helper for the selected HTTPS host.
     SetupGit,
@@ -167,9 +212,13 @@ impl Options {
 impl Command {
     pub fn output_mode(&self) -> OutputMode {
         match self {
-            Self::Auth { options, .. } | Self::Repo { options, .. } => {
+            Self::Auth { options, .. } | Self::Repo { options, .. } | Self::Org { options, .. } => {
                 OutputMode::from_flags(options.json, false)
             }
+            Self::Label { target, .. }
+            | Self::Issue { target, .. }
+            | Self::Pr { target, .. }
+            | Self::Search { target, .. } => OutputMode::from_flags(target.options.json, false),
             Self::Api(_) => OutputMode::Text,
         }
     }
@@ -178,12 +227,18 @@ impl Command {
         match self {
             Self::Auth { action, .. } => match action {
                 Auth::Login { .. } => "server.auth.login",
+                Auth::Switch { .. } => "server.auth.switch",
                 Auth::Logout => "server.auth.logout",
                 Auth::Status => "server.auth.status",
                 Auth::SetupGit => "server.auth.setup-git",
                 Auth::GitCredential { .. } => "server.auth.git-credential",
             },
             Self::Repo { action, .. } => action.schema(),
+            Self::Org { .. } => "server.org.list",
+            Self::Label { action, .. } => action.schema(),
+            Self::Issue { action, .. } => action.schema(),
+            Self::Pr { action, .. } => action.schema(),
+            Self::Search { action, .. } => action.schema(),
             Self::Api(_) => "server.api",
         }
     }
@@ -201,6 +256,20 @@ impl Command {
         match self {
             Self::Auth { options, action } => action.run(&options, schema).await,
             Self::Repo { options, action } => action.run(&options, &snapshot()?).await,
+            Self::Org { options, action } => action.run(&options, schema).await,
+            Self::Label { target, action } => target.print(
+                schema,
+                action.run(&target.resolve(&snapshot()?).await?).await?,
+            ),
+            Self::Issue { target, action } => target.print(
+                schema,
+                action.run(&target.resolve(&snapshot()?).await?).await?,
+            ),
+            Self::Search { target, action } => target.print(
+                schema,
+                action.run(&target.resolve(&snapshot()?).await?).await?,
+            ),
+            Self::Pr { target, action } => action.run(&target, schema).await,
             Self::Api(api) => Ok(api.run().await?),
         }
     }
@@ -215,6 +284,27 @@ impl Auth {
         } = self
         {
             return Ok(git::credential(hostname, generation, &operation)?);
+        }
+        if let Self::Switch { user } = self {
+            let host = hostname.ok_or(Error::Input("Specify --hostname HOST"))?;
+            let (generation, mut login) =
+                tokio::task::block_in_place(|| ServerLogins::open()?.candidate(host, &user))
+                    .map_err(Error::from)?
+                    .ok_or(Error::Access(
+                        "No saved login for that account on this host",
+                    ))?;
+            let viewer = Client::new(host, &login.token)?.verify(&login).await?;
+            login.generation = Uuid::now_v7();
+            replace(host, Some(generation), Some(login))?;
+            return options.print(
+                schema,
+                Identity {
+                    host,
+                    login: &viewer.login,
+                    scopes: viewer.scopes,
+                },
+                || println!("Switched to {} on {host}", viewer.login),
+            );
         }
         if let Self::Login { with_token } = self {
             let host = hostname.ok_or(Error::Input(
