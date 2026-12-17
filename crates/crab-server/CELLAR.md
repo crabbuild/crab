@@ -105,13 +105,27 @@ executor command binds an acknowledged job to the frozen run, executor and
 manifest before open. A second request reconciles the same name. Only a
 definite open refusal before allocation or a later Deleted record for the
 same catalog generation releases that claim. A terminal receipt retries
-while any claim remains. The runner that supplies these observations is
-still gated.
+while any claim remains. On a partial cancellation ActionRun schedules
+retirement for the cancelled grants. On timeout or terminal delivery it
+checks every active claim for that attempt. Only the original parent can
+read its Cellar catalog, destroy the same generation or recover its exact
+tombstone. A missing record, changed generation, unbound open or failed
+RPC retains the charge and the alarm retry. The runner that opens children
+and supplies their first observations is still gated.
 
 The private source cleanup command fences one finished manual run after
 its retention deadline. It keeps the original admission and a permanent
 deletion receipt. Retry a deleting run by its original ID to reconcile
-the Capsule plan. No alarm enumerates runs for collection.
+the Capsule plan.
+
+Terminal delivery writes an ordered expiry key in the Repository. The
+shared alarm picks the earliest transfer, delivery or source deadline.
+It rearms one due cleanup for an hour later before sending its run key
+to the server's bounded channel. A single worker starts after repository
+verification, rechecks the current owner and runs the same publication
+as the private route. A full channel or lost delivery leaves the durable
+retry in place. Confirmation removes the current wake in the same
+transaction as the tombstone. There is no periodic repository scan.
 A fully skipped dispatch never takes a concurrency group and concludes as
 `invalid_workflow`. The first committed terminal state survives retries.
 The run retries its receipt until the Repository releases its queue charge.

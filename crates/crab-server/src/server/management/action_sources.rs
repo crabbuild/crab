@@ -19,15 +19,42 @@ pub(super) async fn expire(
     State(server): State<Arc<Server>>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<StatusCode> {
+    let repo = server
+        .repositories
+        .get(&(owner, name))
+        .ok_or(Error::NotFound)?;
+    cleanup(server, repo, id).await
+}
+
+pub(crate) async fn run(
+    server: Arc<Server>,
+    mut work: tokio::sync::mpsc::Receiver<crate::cells::actions::Key>,
+) -> crate::Result<()> {
+    loop {
+        let key = tokio::select! {
+            biased;
+            _ = server.cancellation.cancelled() => return Ok(()),
+            item = work.recv() => match item {
+                Some(key) => key,
+                None => return Ok(()),
+            }
+        };
+        // The alarm conveys a hint, never repository authority. Resolve the
+        // current catalog and accept only its original UUID and owner epoch.
+        if let Some(repo) = server.repositories.by_id(key.repository)
+            && let Err(error) = cleanup(server.clone(), repo, key.run).await
+        {
+            tracing::warn!(run=%key.run, %error, "Actions source expiration pending");
+        }
+    }
+}
+
+async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result<StatusCode> {
     let permit = server
         .maintenance_admission
         .clone()
         .try_acquire_owned()
         .map_err(|_| Error::CellUnavailable)?;
-    let repo = server
-        .repositories
-        .get(&(owner, name))
-        .ok_or(Error::NotFound)?;
     let cell = app::repository_cell(&server, &repo)?;
     let row = app::query_output(cell.client.query::<Lookup>(repo.id, None, id).await)?
         .filter(|row| {

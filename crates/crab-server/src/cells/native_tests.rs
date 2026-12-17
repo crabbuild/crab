@@ -545,7 +545,7 @@ jobs:
     let revision = received(&node.client, &matrix, 0).await;
     received(&node.client, &second, 0).await;
     use crate::cells::repository::actions::permits::{
-        Assignment, Evidence, ExecutorPermit, Receipt,
+        Active, Assignment, Evidence, ExecutorPermit, Receipt,
     };
     use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
     let assignment = Assignment {
@@ -670,6 +670,26 @@ jobs:
     .await
     .unwrap();
     assert_eq!(lookup(client).await.executing, [0].into());
+    let active = async || {
+        client
+            .query::<Active>(repository, None, matrix.run.clone())
+            .await
+            .unwrap()
+            .output
+    };
+    let targets = active().await;
+    let [target] = targets.as_slice() else {
+        panic!("expected one charged target");
+    };
+    assert!(
+        target.assignment == assignment && target.evidence == Evidence::Catalog(allocation.clone())
+    );
+    let mut stale = matrix.run.clone();
+    stale.key.attempt += 1;
+    assert!(matches!(
+        client.query::<Active>(repository, None, stale).await,
+        Err(Error::RequestConflict)
+    ));
     allocation.revision += 1;
     allocation.state = SandboxAllocationState::Deleted;
     let mut other = allocation.clone();
@@ -709,6 +729,7 @@ jobs:
         Err(Error::RequestConflict)
     ));
     assert!(lookup(client).await.executing.is_empty());
+    assert!(active().await.is_empty());
     let wait_permit = async |id| {
         tokio::time::timeout(Duration::from_secs(20), async {
             while permits(id).await.is_empty() {

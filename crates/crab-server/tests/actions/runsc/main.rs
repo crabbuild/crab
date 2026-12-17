@@ -10,6 +10,7 @@ use std::{
     sync::OnceLock,
 };
 
+mod executor;
 mod host;
 #[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
@@ -374,8 +375,8 @@ impl Cell for Parent {
                     storage.sync().await?;
                 }
             }
-            let child = if action == "retire" && child.state != SandboxAllocationState::Deleted {
-                let retired = catalog.destroy_child(&ctx, &child).await?;
+            let child = if action == "retire" {
+                let retired = executor::retire(&ctx, child).await?.unwrap();
                 if name == "retired" {
                     assert_eq!(retired.state, SandboxAllocationState::Deleted);
                     assert_eq!(fs::read_to_string("fault")?, name);
@@ -419,6 +420,12 @@ impl Cell for Parent {
                 } else {
                     Value::Null
                 }
+            } else if action == "stale" {
+                let mut wrong = child.clone();
+                wrong.generation += 1;
+                assert!(executor::retire(&ctx, wrong).await?.is_none());
+                assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
+                json!(true)
             } else if action == "allocation" {
                 serde_json::to_value(&child)?
             } else if action == "inspect" {

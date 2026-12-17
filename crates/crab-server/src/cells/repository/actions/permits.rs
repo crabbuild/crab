@@ -54,6 +54,37 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn receipt_key(id: Uuid, job: usize) -> String {
+    format!("actions/v1/executors/{id}/{job}")
+}
+
+pub(in crate::cells) struct Active;
+
+impl Read for Active {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6107;
+    type Input = Run;
+    type Output = Vec<ExecutorPermit>;
+
+    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<Self::Output> {
+        let id = run.key.run;
+        let entry = Lookup::execute(ctx, id)?
+            .filter(|e| e.run == run)
+            .ok_or(Error::RequestConflict)?;
+        entry
+            .executing
+            .into_iter()
+            .map(|job| {
+                ctx.document::<ExecutorPermit>(&receipt_key(id, job))?
+                    .filter(|p| {
+                        p.assignment.run == run && p.assignment.job == job && !p.evidence.released()
+                    })
+                    .ok_or(Error::Invalid("Missing active executor permit"))
+            })
+            .collect()
+    }
+}
+
 impl Mutation for ExecutorPermit {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6105;
@@ -68,7 +99,7 @@ impl Mutation for ExecutorPermit {
             .filter(|entry| entry.run == *run)
             .ok_or(Error::RequestConflict)?;
         let name = assignment.name()?;
-        let receipt = format!("actions/v1/executors/{}/{job}", run.key.run);
+        let receipt = receipt_key(run.key.run, job);
         let prior = ctx.document::<Self>(&receipt)?;
         if let Some(saved) = prior.as_ref() {
             if saved.assignment != *assignment {
@@ -118,16 +149,10 @@ impl Mutation for ExecutorPermit {
                     && child.execution_scope.contains(':')
                     && !child.binding.is_empty()
                     && child.state != SandboxAllocationState::Deleted => {}
-            (Some(Evidence::Catalog(mut original)), Evidence::Catalog(child)) => {
-                // Cellar advances only revision and state for this generation.
-                if child.revision <= original.revision
-                    || child.state != SandboxAllocationState::Deleted
+            (Some(Evidence::Catalog(original)), Evidence::Catalog(child)) => {
+                if child.state != SandboxAllocationState::Deleted
+                    || !crate::cells::executor::same_child(original, child)
                 {
-                    return Err(Error::RequestConflict);
-                }
-                original.revision = child.revision;
-                original.state = child.state;
-                if original != *child {
                     return Err(Error::RequestConflict);
                 }
             }

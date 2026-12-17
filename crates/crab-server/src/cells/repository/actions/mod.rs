@@ -196,6 +196,7 @@ pub(crate) struct Entry {
     pub pending: bool,
     pub finished: bool,
     pub source: retention::Source,
+    source_wake: Option<i64>,
     groups: BTreeMap<String, Option<usize>>,
     unclaimed: BTreeMap<usize, String>,
     waiting: BTreeSet<usize>,
@@ -495,6 +496,7 @@ impl Mutation for Admit {
             pending: true,
             finished: false,
             source: retention::Source::Retained,
+            source_wake: None,
             groups: BTreeMap::new(),
             unclaimed: BTreeMap::new(),
             waiting: BTreeSet::new(),
@@ -555,7 +557,11 @@ fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 }
 
 pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
-    Ok(next(ctx)?.map(|(at, _)| at))
+    Ok(next(ctx)?
+        .into_iter()
+        .chain(retention::next(ctx)?)
+        .map(|(at, _)| at)
+        .min())
 }
 
 pub(in crate::cells) enum Delivery {
@@ -833,6 +839,8 @@ impl Mutation for Finish {
             }
             entry.groups.clear();
             entry.finished = true;
+            let expires = entry.run.source_expires_ms;
+            entry.schedule_source(ctx, Some(expires))?;
             entry.clear_grant(ctx)?;
             ledger.reconcile(ctx, entry, BTreeSet::new())?;
             schedule(ctx)?;

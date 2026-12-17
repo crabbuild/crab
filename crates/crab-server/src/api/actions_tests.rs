@@ -103,7 +103,9 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
 async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
     use crate::tests::auth_state::{DelayedAuth, PausedPut};
     let origin = std::sync::Arc::new(DelayedAuth::default());
-    let h = Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let mut h =
+        Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let mut work = h.expirations.take().unwrap();
     let alice = h.login().await;
     h.write(
         Method::PUT,
@@ -505,6 +507,36 @@ jobs:
     let mut changed = body.clone();
     changed["expected_commit"] = json!(next);
     assert_eq!(dispatch(changed).await.status(), StatusCode::CONFLICT);
+    // Lose a scheduled delivery before starting the real worker. The next
+    // durable wake must complete it without another operator request.
+    let skipped_id = uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while work.recv().await.unwrap().run != skipped_id {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(observe(id).await["source"], "retained");
+    let worker = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        work,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !observe(id).await["source"]["expired"]["transaction"].is_string() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = repo.open_view().await.unwrap();
+    let roots = crate::git::receive::ActionSource::manual(
+        &repo,
+        serde_json::from_value(skipped["run"]["event"].clone()).unwrap(),
+        skipped["run"]["commit"].as_str().unwrap(),
+    )
+    .unwrap();
+    for name in roots.names() {
+        assert!(!view.refs().contains_key(&name));
+    }
     let mut members = h.server.repositories.values()[0].config.members.clone();
     members[0].access = crate::RepositoryAccess::Read;
     members[1].access = crate::RepositoryAccess::Admin;
@@ -517,6 +549,8 @@ jobs:
     assert_eq!(dispatch(body).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(cancel(&third).await, StatusCode::FORBIDDEN);
     assert_eq!(observe(&third).await["status"], "queued");
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
     h.close().await;
     for claim in repo
         .store

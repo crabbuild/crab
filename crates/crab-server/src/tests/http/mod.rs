@@ -76,6 +76,7 @@ type TestPipelines =
     Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
+    pub(crate) expirations: Option<tokio::sync::mpsc::Receiver<crate::cells::actions::Key>>,
     pub(crate) origin: String,
     pub(crate) http: reqwest::Client,
     pub(crate) provider: Arc<Provider>,
@@ -734,11 +735,14 @@ impl Harness {
             .unwrap();
         repository.id = record.id;
         let mut runtime = None;
+        let mut expirations = None;
         let external = query.as_ref().map(|(client, _)| client.clone());
         let client = match external {
             Some(client) => client,
             None => {
-                let cells = crate::cells::runtime::TestRuntime::start(address).await;
+                let (cells, work) =
+                    crate::cells::runtime::TestRuntime::start_with_expirations(address).await;
+                expirations = Some(work);
                 let client = cells.client.clone();
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
                 client
@@ -924,6 +928,7 @@ impl Harness {
             drop_next_branch_update_reply,
             drop_next_suggestion_reply,
             download_requests,
+            expirations,
             tasks: vec![task, provider_task],
         }
     }

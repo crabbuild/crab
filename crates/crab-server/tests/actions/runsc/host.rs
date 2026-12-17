@@ -516,6 +516,7 @@ fn handoff(cancel: bool) {
         let allocation = call(&client, &address, "lost", "allocation").await;
         let observed = call(&client, &address, "lost", "observe").await;
         let frame = call(&client, &address, "lost", "read/0").await;
+        assert_eq!(call(&client, &address, "lost", "stale").await, true);
         let live = jobs(&profile.image);
         if cancel {
             // Verify the remote effect before a retry or deletion can mask
@@ -531,6 +532,8 @@ fn handoff(cancel: bool) {
         }
         assert_eq!(call(&client, &address, "lost", "retire").await, true);
         let retired = call(&client, &address, "lost", "allocation").await;
+        assert_eq!(call(&client, &address, "lost", "retire").await, true);
+        assert_eq!(call(&client, &address, "lost", "allocation").await, retired);
         assert_absent(&id);
         assert!(!original.group.try_exists().unwrap());
         let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();

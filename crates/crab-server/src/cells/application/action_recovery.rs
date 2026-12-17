@@ -2,9 +2,21 @@ use super::*;
 use crate::cells::repository::actions as queue;
 use crate::cells::unix_now_ms;
 
-pub(super) async fn repository(context: &Context) -> Result<()> {
+pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now = unix_now_ms()?;
+    if let Some(host) = host
+        && let Some(key) = storage
+            .transaction_sync(|s| Ok(queue::retention::due(&mut Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)?
+    {
+        // Never wait for a worker that calls this same Repository. The worker
+        // rechecks eligibility in a fresh command before any Git side effect.
+        storage.sync().await.map_err(Error::sdk)?;
+        if host.expirations.try_send(key).is_err() {
+            tracing::warn!(run=%key.run,"Actions cleanup deferred");
+        }
+    }
     let work = storage
         .transaction_sync(|s| Ok(queue::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
@@ -76,7 +88,28 @@ pub(super) async fn run(context: &Context) -> Result<()> {
     let work = storage
         .transaction_sync(|s| Ok(actions::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
-    let Some(run) = work else { return Ok(()) };
+    let Some(work) = work else { return Ok(()) };
+    let (run, jobs) = match work {
+        actions::Work::Retire(run, jobs) => (run, Some(jobs)),
+        actions::Work::Finish(run) => (run, None),
+    };
+    // A local timeout must be durable before crossing the sandbox boundary.
+    storage.sync().await.map_err(Error::sdk)?;
+    if let Err(error) = retire(context, &run, jobs.as_ref()).await {
+        tracing::warn!(run=%run.key.run, %error, "Actions executor retirement pending");
+        return Ok(());
+    }
+    if let Some(jobs) = jobs {
+        return storage
+            .transaction_sync(|s| {
+                Ok(actions::retired(
+                    &Transaction::alarm(s, now),
+                    &jobs,
+                    run.queue_deadline_ms,
+                )?)
+            })
+            .map_err(Error::sdk);
+    }
     let key = run.key;
     let result =
         command_from_alarm::<queue::Finish>(context, Address::Repository(key.repository), run)
@@ -88,4 +121,50 @@ pub(super) async fn run(context: &Context) -> Result<()> {
     storage
         .transaction_sync(|s| Ok(actions::delivered(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)
+}
+
+// Only the original ActionRun has provider authority over its catalog.
+// Missing, ambiguous or superseded targets keep the Repository charge.
+async fn retire(
+    context: &Context,
+    run: &actions::Run,
+    jobs: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<()> {
+    use queue::permits::{Active, Evidence, ExecutorPermit};
+    let target = Address::Repository(run.key.repository);
+    let request = Request {
+        target,
+        operation: Active::ID,
+        mutation: None,
+        minimum: None,
+        input: serde_json::to_value(run)?,
+    };
+    let active: Vec<ExecutorPermit> =
+        serde_json::from_value(fetch_cell(context, request).await?.output)?;
+    let mut pending = false;
+    for permit in active {
+        if jobs.is_some_and(|jobs| !jobs.contains(&permit.assignment.job)) {
+            continue;
+        }
+        let Evidence::Catalog(original) = permit.evidence else {
+            pending = true;
+            continue;
+        };
+        let Some(deleted) = crate::cells::executor::retire(context, original)
+            .await
+            .map_err(Error::sdk)?
+        else {
+            pending = true;
+            continue;
+        };
+        let proof = ExecutorPermit {
+            assignment: permit.assignment,
+            evidence: Evidence::Catalog(deleted),
+        };
+        command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+    }
+    if pending {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
 }

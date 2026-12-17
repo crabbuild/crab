@@ -804,6 +804,7 @@ pub async fn serve(config: Config) -> Result<()> {
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut expirations = Some(started.expirations);
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
         // node too; readiness probes must not launch maintenance before verification.
@@ -864,6 +865,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   let refresh = server.clone();
                   let (updates, discovery) = tokio::sync::watch::channel(None);
                   background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
+                  if let Some(work) = expirations.take() {
+                      background.spawn(management::action_sources::run(server.clone(), work));
+                  }
                   background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
