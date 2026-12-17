@@ -405,9 +405,14 @@ async fn request_bytes(
     Ok(bytes)
 }
 
+pub(crate) struct RepositoryHost {
+    pub node: OwnerNode,
+    pub expirations: tokio::sync::mpsc::Sender<actions::Key>,
+}
+
 struct ApplicationCell {
     class: &'static str,
-    owner: Option<OwnerNode>,
+    owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
 }
 
@@ -437,7 +442,7 @@ impl Cell for ApplicationCell {
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {
                     let transfers = issue_transfer_recovery::alarm(&context).await;
-                    action_recovery::repository(&context).await?;
+                    action_recovery::repository(&context, self.owner.as_deref()).await?;
                     transfers?;
                     return Ok(Output::Done);
                 }
@@ -469,7 +474,7 @@ impl Cell for ApplicationCell {
                     revision: identity.epoch,
                     rejected: false,
                     output: serde_json::to_value(OwnerProof {
-                        node: owner.clone(),
+                        node: owner.node.clone(),
                         epoch: identity.epoch,
                     })?,
                 };
@@ -814,12 +819,12 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
     }
 }
 
-pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>> {
+pub(crate) fn compiled(owner: Option<Arc<RepositoryHost>>) -> Result<Arc<dyn Application>> {
     compiled_with_xet_limit(owner, xet_index::INDEX_BYTES)
 }
 
 pub(crate) fn compiled_with_xet_limit(
-    owner: Option<OwnerNode>,
+    owner: Option<Arc<RepositoryHost>>,
     xet_limit: u64,
 ) -> Result<Arc<dyn Application>> {
     let registry = Registry::new(|context, event| {

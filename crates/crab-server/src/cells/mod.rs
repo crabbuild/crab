@@ -7,6 +7,7 @@ pub(crate) mod application;
 pub(crate) mod catalog;
 mod client;
 pub(crate) mod directory;
+mod executor;
 mod initializer;
 pub(crate) mod organization;
 pub(crate) mod package_registry;

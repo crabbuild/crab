@@ -531,8 +531,10 @@ includes `run.event` and `run.source_transaction`. The refs outlive the
 temporary read claim, branch movement and cancellation. Retaining Git
 objects alone cannot guarantee a checkout of Xet or LFS data.
 
-At or after `run.source_expires_ms` (30 days after admission), an operator
-can POST to the private management route
+Crab automatically schedules cleanup at `run.source_expires_ms` (30 days
+after admission) or on terminal delivery if later. A failed or interrupted
+attempt is due again after an hour. An operator can also retry by sending
+a POST to the private management route
 `/internal/repositories/{owner}/{name}/actions/runs/{run}/expire-source`.
 It requires a terminal receipt and no outstanding reservations or executor
 claims. A premature request returns 409. Run detail shows `source` as
@@ -540,7 +542,7 @@ claims. A premature request returns 409. Run detail shows `source` as
 refs in one transaction. Retry the same route after an uncertain reply.
 Success and replay return 204. The run retains
 `{"expired":{"transaction":"…"}}` and its original submission receipt.
-There is no automatic sweep. Git GC still applies its normal grace period.
+Cleanup never scans idle repositories. Git GC still applies its normal grace period.
 
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.

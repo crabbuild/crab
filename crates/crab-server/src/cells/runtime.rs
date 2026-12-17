@@ -24,6 +24,7 @@ use crate::{CellDurabilityMode, Config};
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) struct RunningCells {
+    pub expirations: tokio::sync::mpsc::Receiver<super::actions::Key>,
     pub node: Node,
     pub client: Arc<CellClient>,
     pub owner: application::OwnerNode,
@@ -301,9 +302,13 @@ pub(crate) async fn start_with_buckets(
         containers: None,
         metrics: None,
     };
+    let (sender, expirations) = tokio::sync::mpsc::channel(32);
     let application = match application {
         Some(application) => application,
-        None => application::compiled(Some(owner.clone()))?,
+        None => application::compiled(Some(Arc::new(application::RepositoryHost {
+            node: owner.clone(),
+            expirations: sender,
+        })))?,
     };
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
@@ -314,6 +319,7 @@ pub(crate) async fn start_with_buckets(
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
+        expirations,
         fleet,
         node,
         client: Arc::new(CellClient::new(ingress)),
@@ -470,14 +476,23 @@ pub(crate) struct TestRuntime {
 #[cfg(test)]
 impl TestRuntime {
     pub(crate) async fn start(public_address: SocketAddr) -> Arc<Self> {
+        Self::start_with_expirations(public_address).await.0
+    }
+
+    pub(crate) async fn start_with_expirations(
+        public_address: SocketAddr,
+    ) -> (Arc<Self>, tokio::sync::mpsc::Receiver<super::actions::Key>) {
         let directory = tempfile::TempDir::new().unwrap();
         let started = test_node(directory.path(), public_address).await;
-        Arc::new(Self {
-            client: started.client,
-            node: tokio::sync::Mutex::new(Some(started.node)),
-            directory: Some(directory),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        })
+        (
+            Arc::new(Self {
+                client: started.client,
+                node: tokio::sync::Mutex::new(Some(started.node)),
+                directory: Some(directory),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            started.expirations,
+        )
     }
 
     pub(crate) async fn shutdown(&self) -> crate::Result<()> {

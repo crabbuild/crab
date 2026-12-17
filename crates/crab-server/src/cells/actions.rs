@@ -16,6 +16,7 @@ pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
 const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
+const RETIRING: &str = "actions/v1/retiring";
 const PERMITS: &str = "actions/v1/permits";
 pub(super) const JOB_LIMIT: usize = 2;
 
@@ -289,6 +290,9 @@ impl Mutation for Cancel {
                 return Err(Error::Invalid("Invalid cancellation target"));
             }
             let mut held = permits(ctx)?;
+            let mut retiring = ctx
+                .document::<BTreeSet<usize>>(RETIRING)?
+                .unwrap_or_default();
             let mut changed = false;
             for (i, by) in targets {
                 let (key, job) = jobs
@@ -298,7 +302,9 @@ impl Mutation for Cancel {
                     "queued" => {
                         job.state = "cancelled".into();
                         job.superseded_by = Some(by);
-                        held.remove(&i);
+                        if held.remove(&i) {
+                            retiring.insert(i);
+                        }
                         ctx.put_document(key, job)?;
                         changed = true;
                     }
@@ -334,6 +340,10 @@ impl Mutation for Cancel {
                 remaining |= matches!(job.state.as_str(), "queued" | "blocked");
             }
             if remaining {
+                if !retiring.is_empty() {
+                    ctx.put_document(RETIRING, &retiring)?;
+                    ctx.set_alarm(Some(ctx.now_ms()))?;
+                }
                 ctx.put_document(PERMITS, &held)?;
                 advance_revision(ctx)?;
                 return demand(ctx, run.key);
@@ -396,8 +406,13 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
     invoke_read::<Inspect>(ctx, input)
 }
 
+pub(super) enum Work {
+    Retire(Run, BTreeSet<usize>),
+    Finish(Run),
+}
+
 // All outcomes retain their retry until the Repository releases the slot.
-pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Run>> {
+pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
     match ctx.document::<Terminal>(RESULT)? {
         Some(result) if result.delivered => {
@@ -406,13 +421,28 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Run>> {
         }
         Some(_) => {}
         None if ctx.now_ms() < run.queue_deadline_ms => {
+            if let Some(jobs) = ctx.document(RETIRING)? {
+                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 30_000)))?;
+                return Ok(Some(Work::Retire(run, jobs)));
+            }
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
             return Ok(None);
         }
         None => finish(ctx, "timed_out")?,
     }
     ctx.set_alarm(Some(ctx.now_ms() + 30_000))?;
-    Ok(Some(run))
+    Ok(Some(Work::Finish(run)))
+}
+
+pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, deadline: i64) -> Result<()> {
+    // A cancellation can add another target or finish the run during the RPC.
+    if ctx.document::<Terminal>(RESULT)?.is_none()
+        && ctx.document::<BTreeSet<usize>>(RETIRING)?.as_ref() == Some(jobs)
+    {
+        ctx.delete_document(RETIRING)?;
+        ctx.set_alarm(Some(deadline))?;
+    }
+    Ok(())
 }
 
 pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
@@ -420,6 +450,7 @@ pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
         .document::<Terminal>(RESULT)?
         .ok_or(Error::NotInitialized)?;
     result.delivered = true;
+    ctx.delete_document(RETIRING)?;
     ctx.put_document(RESULT, &result)?;
     ctx.set_alarm(None)
 }

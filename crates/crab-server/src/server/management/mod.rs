@@ -20,7 +20,7 @@ use std::{
 use uuid::Uuid;
 
 mod accounts;
-mod action_sources;
+pub(crate) mod action_sources;
 mod assignments;
 mod directory;
 mod lifecycle;

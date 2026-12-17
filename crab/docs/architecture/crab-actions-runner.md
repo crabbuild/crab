@@ -576,7 +576,7 @@ Release those guards only after durable roots exist or a proven nonpublication.
 No later background task may try to pin a SHA already left unprotected.
 
 The target recovery protocol below still needs automatic reconciliation,
-reference accounting for shared roots and automatic cleanup. Manual dispatch currently requires
+reference accounting for shared roots and cleanup after ownership transfer. Manual dispatch currently requires
 the original request to retry an uncertain capture.
 
 Capture intent records the plan, exact before/after values and expected roots.
@@ -1864,7 +1864,9 @@ queue or the executor holds the job. An unknown outcome retains it.
 A typed open refusal before allocation or a newer Deleted record for
 the exact bound generation clears the executor claim. A terminal receipt
 waits for cleanup. These state transitions use the native Repository.
-The production runner still has to supply trusted catalog observations.
+ActionRun uses the executor ledger and the original parent catalog
+to retire cancelled and timed-out work. The production runner still has
+to supply the initial trusted allocation binding.
 
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
@@ -2008,8 +2010,22 @@ An ambiguous open keeps its charge. Only a proven open refusal before
 allocation or a matching deletion record releases it. A lost retirement
 reply can be reconciled from that record before returning the saved result.
 The two fixture slots remain local to the trusted parent. The Repository
-has a separate durable executor claim. Connecting it to this parent,
-a production log sink and the runner role remains open.
+has a separate durable executor claim. The
+[retirement driver](../../../crates/crab-server/src/cells/executor.rs)
+runs in the ActionRun alarm and in the live cross-host probe. Partial
+cancellation targets only revoked job indexes. Terminal processing checks
+all active assignments before releasing the attempt. A missing or newer
+generation cannot stand in for the original target. A failed cleanup
+retains a retry. Opening children from authorized production assignments,
+the log sink and the runner role remain open.
+
+With the shared driver, both planned handoff and abrupt API VM loss
+passed in 16.05 and 38.11 seconds on the surviving runner. Both rejected
+a stale generation and replayed retirement without changing the deletion
+record. An earlier repeat failed at the 10-second open deadline although
+the child reached Ready. The surviving host recovered that allocation
+and retired it without repeating open. Keep cold placement under pressure
+as an open gate.
 
 Keep this phase's source-free fixture isolated. Public project execution remains
 closed until Phase 3 installs its machine-grant and checkout boundaries.
@@ -2052,14 +2068,17 @@ the plan receipt and records its transaction ID with the run. A retry
 can finish confirmation without resolving a moved branch. A tracked task
 drains leases even if the client disconnects. An uncertain capture stays
 charged pending recovery. The Git refs survive cancellation and terminal
-delivery. After 30 days from admission, the private
+delivery. Terminal acceptance schedules one durable Repository alarm entry
+for 30 days after admission. A bounded worker and the private
 [cleanup route](../../../crates/crab-server/docs/checks.md#queue-a-manual-run-for-planning)
-can freeze a finished manual run with no outstanding charges, verify its
+freeze a finished manual run with no outstanding charges, verify its
 original publication, and remove both refs in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
 permanent. Cleanup targets one run because manual events have a single
-attempt and no checkout grants. Automatic reconciliation, scheduled
-collection and accounting for shared roots remain open.
+attempt and no checkout grants. The alarm schedules its next attempt before
+sending the work to the server. A dropped delivery can retry after one
+hour. Automatic recovery of unconfirmed captures, ownership transfers
+and accounting for shared roots remain open.
 
 A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
