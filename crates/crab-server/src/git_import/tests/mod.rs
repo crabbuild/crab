@@ -56,6 +56,7 @@ async fn published_snapshot_worker_loss(legacy: bool) {
     let repository_id = jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         source: "https://127.0.0.1:1/offline-source.git".into(),

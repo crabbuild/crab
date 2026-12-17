@@ -138,6 +138,7 @@ async fn pending_tagged_root_refuses_import_before_pack_lfs_or_mirror_credential
     let repository_id = jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: true,
         source: host.url("source"),

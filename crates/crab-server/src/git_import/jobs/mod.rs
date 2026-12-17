@@ -104,6 +104,8 @@ pub(super) struct Status {
     pub(super) properties: BTreeMap<Uuid, PropertyValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) fork_source: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_head: Option<super::ForkHead>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     default_branch_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -385,6 +387,7 @@ impl Jobs {
                 visibility: status.visibility,
                 properties: BTreeMap::new(),
                 fork_source: Some(fork_source),
+                fork_head: status.fork_head.clone(),
                 default_branch_only: status.default_branch_only,
                 mirror: false,
                 token: None,
@@ -468,6 +471,7 @@ impl Jobs {
             visibility: request.visibility,
             properties: request.properties.clone(),
             fork_source: request.fork_source,
+            fork_head: request.fork_head.clone(),
             default_branch_only: request.default_branch_only,
             mirror: request.mirror,
             state: State::Queued,
@@ -749,6 +753,10 @@ fn digest(request: &ValidatedImport) -> Result<String, ImportError> {
     // separately from replaceable source credentials.
     if request.visibility.is_public() {
         hash.update(b"\0public");
+    }
+    if let Some(head) = &request.fork_head {
+        hash.update(b"\0fork-head");
+        hash.update(&serde_json::to_vec(head)?);
     }
     if request.default_branch_only {
         hash.update(b"\0default-branch-only");

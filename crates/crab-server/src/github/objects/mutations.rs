@@ -874,6 +874,15 @@ async fn create_repository(
     context: &Context,
     input: &Map<String, Value>,
 ) -> Result<Arc<Repository>> {
+    if context
+        .principal()
+        .personal_token()
+        .is_some_and(|token| !token.has(crate::auth::personal_tokens::Scope::Repo))
+    {
+        return Err(FieldError::unprocessable(
+            "Repository creation requires repo scope",
+        ));
+    }
     let name = required(input, "name")?;
     let visibility = match required(input, "visibility")? {
         "PUBLIC" => "public",
@@ -913,6 +922,9 @@ async fn create_repository(
         "name": name,
         "description": string(input, "description").unwrap_or_default(),
         "visibility": visibility,
+        "add_readme": input.get("crabAddReadme").and_then(Value::as_bool).unwrap_or(false),
+        "gitignore_template": string(input, "crabGitignoreTemplate"),
+        "license_template": string(input, "crabLicenseTemplate"),
     });
     let created = context
         .native

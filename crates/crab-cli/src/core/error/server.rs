@@ -17,7 +17,7 @@ pub enum ServerError {
     Invalid(&'static str),
     #[error("{0}")]
     Git(&'static str),
-    #[error("Creation outcome unknown. {observation} Inspect {url} before retrying.")]
+    #[error("Repository operation outcome unknown. {observation} Inspect {url} before retrying.")]
     Unknown {
         url: String,
         observation: &'static str,
@@ -63,9 +63,10 @@ impl ServerError {
                 (5, "CRAB-E0001", ErrorCategory::Transport)
             }
             Self::Decode(_) | Self::Invalid(_) => (8, "CRAB-E0051", ErrorCategory::Config),
-            Self::Merged { .. } | Self::LabelBatch { .. } | Self::Partial { .. } => {
-                (3, "CRAB-E0088", ErrorCategory::Conflict)
-            }
+            Self::Rejected(409, _)
+            | Self::Merged { .. }
+            | Self::LabelBatch { .. }
+            | Self::Partial { .. } => (3, "CRAB-E0088", ErrorCategory::Conflict),
             Self::Rejected(404, _) => (1, "CRAB-E0030", ErrorCategory::Permanent),
             Self::Rejected(..) | Self::Git(_) => (1, "CRAB-E0140", ErrorCategory::Permanent),
             Self::Io(_) => (1, "CRAB-E0070", ErrorCategory::Permanent),
@@ -77,7 +78,9 @@ impl ServerError {
             Self::Rejected(status, _) => serde_json::json!({"status":status}),
             Self::Unknown {
                 url, observation, ..
-            } => serde_json::json!({"outcome":"unknown","url":url,"observation":observation}),
+            } => {
+                serde_json::json!({"outcome":"unknown","url":url,"observation":observation,"automaticRetry":false})
+            }
             Self::LabelBatch {
                 completed, failed, ..
             } => serde_json::json!({"completed":completed,"stoppedAt":failed}),

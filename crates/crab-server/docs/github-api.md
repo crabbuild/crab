@@ -87,6 +87,29 @@ to that path for a delete action. The native operation checks the current
 permissions, branch policy, saved head and version. The extension accepts
 no retargeting instructions. A cleanup failure leaves the merge in place.
 
+### Repository administration
+
+The [hosted commands](../../crab-cli/README.md#administer-hosted-repositories)
+use these Crab Server extensions. REST creation accepts `auto_init`,
+`gitignore_template` and `license_template`. GraphQL accepts `crabAddReadme`,
+`crabGitignoreTemplate` and `crabLicenseTemplate`. The native creation handler
+validates and publishes the initial files. List keys with
+`GET /api/v3/crab/templates/{gitignore|license}` and append a key to read
+a rendered example.
+
+Use a token with `repo` for `GET /api/v3/crab/repos/{owner}/{repo}/{operation}`.
+The result contains `repository_id`, canonical `name` and native `data`.
+POST to the same path with `repository_id` and an `input` object. The server
+checks the exact authorized address again and dispatches to a fixed native
+handler. A stale UUID fails with HTTP 409.
+
+| Operation | Preconditions and behavior |
+| --- | --- |
+| `description`, `attributes`, `topics`, `name`, `archive` | Submit the previewed field version with the desired value. Archive takes `expected_version` and the full repository name. Rename takes a request UUID. |
+| `fork` | Submit a request UUID, destination name, optional organization login and `fork_head` with the previewed branch and OID. The import checks the captured source before fetching. Poll `GET /api/v3/crab/forks/{job}?source={uuid}`, adding `organization={uuid}` for an organization destination. |
+| `sync` | Preview with `?branch=refs/heads/main`. Submit the branch, upstream UUID, both observed tips and a request UUID. Only fast-forward updates or creation of a missing fork branch are supported. |
+| `deletion` | Requires `delete_repo` as well. Submit the full name as `confirmation`, the name `version`, `catalog_version` and a request UUID. Private fork removal requires `include_private_forks`. The native handler rechecks organization rights and the catalog revision before publication. |
+
 ## Know what is covered
 
 These GitHub CLI workflows are exercised end to end by

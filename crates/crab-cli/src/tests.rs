@@ -485,7 +485,19 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
             ("auth status", "server.auth.status"),
             ("repo list", "server.repo.list"),
             ("repo view", "server.repo.view"),
-            ("repo create demo --private", "server.repo.create"),
+            (
+                "repo create demo --private --add-readme -g Rust -l MIT",
+                "server.repo.create",
+            ),
+            ("repo license list", "server.repo.license.list"),
+            ("repo gitignore view C++", "server.repo.gitignore.view"),
+            ("repo edit -R team/docs --template", "server.repo.edit"),
+            ("repo rename new -R team/old --yes", "server.repo.rename"),
+            ("repo archive team/demo --yes", "server.repo.archive"),
+            ("repo unarchive team/demo --yes", "server.repo.unarchive"),
+            ("repo delete team/demo --preview", "server.repo.delete"),
+            ("repo fork team/demo --org research", "server.repo.fork"),
+            ("repo sync team/demo -b main", "server.repo.sync"),
             ("repo clone me/demo", "server.repo.clone"),
             (
                 "auth switch --hostname test.example --user bob",
@@ -551,6 +563,11 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
 fn collaboration_commands_reject_unsupported_and_conflicting_writes() {
     parse_cli_on_large_stack(|| {
         for args in [
+            "repo delete",
+            "repo delete team/demo --yes",
+            "repo delete team/demo --preview --confirm expired",
+            "repo delete team/demo --include-private-forks",
+            "repo sync --force",
             "auth login --web --with-token",
             "auth login --headless --with-token",
             "pr review 1 --approve --request-changes",

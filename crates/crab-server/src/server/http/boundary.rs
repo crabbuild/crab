@@ -246,7 +246,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && !catalog_request;
     let public_read = (public_read_route(request.method(), request.uri())
         || (github_request
-            && request.uri().path().starts_with("/api/v3/repos/")
+            && (request.uri().path().starts_with("/api/v3/repos/")
+                || request.uri().path().starts_with("/api/v3/crab/repos/"))
             && matches!(
                 *request.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD

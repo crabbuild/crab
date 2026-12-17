@@ -316,6 +316,15 @@ pub(super) async fn import_repository(
                         )
                         .await
                         .map_err(ImportError::Setup)?;
+                    // Compare against the exact view served to Git. On resume the
+                    // immutable saved snapshot already owns the refs to fetch.
+                    if saved.is_none()
+                        && let Some(head) = &request.fork_head
+                        && (capture.0.head() != head.branch
+                            || capture.0.refs().get(&head.branch) != Some(&head.oid))
+                    {
+                        return Err(ImportError::SourceChanged);
+                    }
                     let source_view = (source.id, capture.0.clone());
                     let grant = context.register(InternalGit::Fetch(Arc::new(FetchGrant {
                         capture: Arc::new(capture),

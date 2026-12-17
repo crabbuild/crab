@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -145,7 +145,7 @@ def round_trip(root, env):
         assert result.returncode != 0 and error in result.stderr, target
 
 
-def main(root, binary, hosted_server=None, moto=False, auth_only=False, collaboration=False, web_login=False):
+def main(root, binary, hosted_server=None, moto=False, scenario=None):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -182,8 +182,7 @@ def main(root, binary, hosted_server=None, moto=False, auth_only=False, collabor
                                 "create-bucket", "--bucket", "crab-test"], cwd=root, env=env,
                                check=True, timeout=30, stdout=subprocess.DEVNULL)
                 from hosted_git import hosted_round_trip
-                hosted_round_trip(root, env, hosted_server, auth_only=auth_only, collaboration=collaboration,
-                                  web_login=web_login)
+                hosted_round_trip(root, env, hosted_server, scenario=scenario)
             else:
                 round_trip(root, env)
         finally:
@@ -202,20 +201,24 @@ if __name__ == "__main__":
     parser.add_argument("server", nargs="?", type=Path)
     parser.add_argument("--moto", action="store_true")
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--collaboration", action="store_true", help="Run the two-account issue, review and merge scenario")
-    scenario.add_argument("--auth-only", action="store_true", help="Exercise server authentication without creating repositories")
-    scenario.add_argument("--web-login", action="store_true", help="Approve CLI login through Chromium and exercise private Git")
+    scenario.add_argument("--collaboration", dest="scenario", action="store_const", const="collaboration", help="Run the two-account issue, review and merge scenario")
+    scenario.add_argument("--auth-only", dest="scenario", action="store_const", const="auth-only", help="Exercise server authentication without creating repositories")
+    scenario.add_argument("--web-login", dest="scenario", action="store_const", const="web-login", help="Approve CLI login through Chromium and exercise private Git")
+    scenario.add_argument("--repo-admin", dest="scenario", action="store_const", const="repo-admin",
+                          help="Exercise repository administration, Git and browser restoration")
     args = parser.parse_args()
-    if (args.auth_only or args.moto or args.collaboration or args.web_login) and not args.server:
+    if (args.moto or args.scenario) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
     with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.auth_only, args.collaboration, args.web_login)
-    if args.web_login:
+        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
+    if args.scenario == "repo-admin":
+        print("Repository administration and browser restoration passed")
+    elif args.scenario == "web-login":
         print("Browser login and private Git round trip passed")
-    elif args.collaboration:
+    elif args.scenario == "collaboration":
         print("Hosted collaboration passed")
-    elif args.auth_only:
+    elif args.scenario == "auth-only":
         print("Crab Server authentication passed")
     else:
         print("Hosted Git round trip passed" if server else "Serverless Git round trip passed")

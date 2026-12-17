@@ -1,4 +1,5 @@
-use clap::Subcommand;
+use super::repo_admin::Admin;
+use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +14,19 @@ use super::{
 
 #[derive(Subcommand)]
 pub enum Repo {
-    /// Create an empty personal or organization repository.
+    #[command(flatten)]
+    Admin(Admin),
+    /// List or view native .gitignore templates.
+    Gitignore {
+        #[command(subcommand)]
+        action: Template,
+    },
+    /// List or view native license templates.
+    License {
+        #[command(subcommand)]
+        action: Template,
+    },
+    /// Create a personal or organization repository.
     Create {
         #[arg(value_name = "[OWNER/]NAME")]
         name: String,
@@ -23,6 +36,8 @@ pub enum Repo {
         public: bool,
         #[arg(long, short = 'd')]
         description: Option<String>,
+        #[command(flatten)]
+        initial: Initial,
         /// Clone after creation.
         #[arg(long)]
         clone: bool,
@@ -46,6 +61,76 @@ pub enum Repo {
         name: String,
         directory: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+pub struct Initial {
+    /// Include an initial README.md.
+    #[arg(long)]
+    add_readme: bool,
+    /// Use a name from crab repo gitignore list.
+    #[arg(long, short = 'g')]
+    gitignore: Option<String>,
+    /// Use an identifier from crab repo license list.
+    #[arg(long, short = 'l')]
+    license: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Template {
+    /// List names in the server catalog.
+    List,
+    /// Print the template with example substitutions.
+    View { name: String },
+}
+
+fn template_name(name: &str) -> bool {
+    (1..=100).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+}
+
+impl Template {
+    async fn run(
+        &self,
+        kind: &str,
+        schema: &'static str,
+        options: &Options,
+        accounts: &Accounts,
+    ) -> crate::core::error::Result<()> {
+        let (host, login) = select(accounts, options.hostname.as_deref())?;
+        let client = Client::new(host, &login.token)?;
+        let path = format!("/api/v3/crab/templates/{kind}");
+        match self {
+            Self::List => {
+                let items: Vec<String> = client.get(&path).await?;
+                if !items.iter().all(|item| template_name(item)) {
+                    return Err(Error::Invalid("Invalid template name").into());
+                }
+                options.print(schema, json!({"items":items,"hasMore":false}), || {
+                    println!("{}", items.join("\n"));
+                })
+            }
+            Self::View { name } => {
+                if !template_name(name) {
+                    return Err(Error::Input("Invalid template name").into());
+                }
+                let result: Value = client.get(&format!("{path}/{name}")).await?;
+                let body = result["body"]
+                    .as_str()
+                    .filter(|body| {
+                        result["name"] == *name
+                            && !body
+                                .chars()
+                                .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+                    })
+                    .ok_or(Error::Invalid("Invalid template response"))?;
+                options.print(schema, &result, || print!("{body}"))
+            }
+        }
+    }
 }
 
 pub(super) fn component(value: &str) -> bool {
@@ -119,6 +204,13 @@ struct Repository {
     description: Option<String>,
     default_branch: Option<String>,
     permissions: Option<Value>,
+    #[serde(rename(deserialize = "archived"))]
+    is_archived: Option<bool>,
+    #[serde(rename(deserialize = "fork"))]
+    is_fork: Option<bool>,
+    homepage: Option<String>,
+    is_template: Option<bool>,
+    topics: Option<Vec<String>>,
 }
 
 impl Repository {
@@ -147,9 +239,42 @@ struct Detail<'a> {
     directory: Option<&'a Path>,
 }
 
+pub(super) async fn resolve(
+    accounts: &Accounts,
+    hostname: Option<&str>,
+    name: Option<&str>,
+    repo: Option<&str>,
+) -> Result<(String, String)> {
+    let (host, full) = if let Some(value) = name.or(repo) {
+        let (host, full) = target(value, hostname)?;
+        if let (Some(_), Some(other)) = (name, repo) {
+            let (second, other) = target(other, host.as_deref())?;
+            if other != full {
+                return Err(Error::Input("Conflicting repository arguments"));
+            }
+            (second, full)
+        } else {
+            (host, full)
+        }
+    } else {
+        let (host, full) = infer(accounts, hostname).await?;
+        (Some(host), full)
+    };
+    Ok((select(accounts, host.as_deref())?.0.to_owned(), full))
+}
+
 impl Repo {
     pub(super) fn schema(&self) -> &'static str {
         match self {
+            Self::Admin(action) => action.schema(),
+            Self::Gitignore {
+                action: Template::List,
+            } => "server.repo.gitignore.list",
+            Self::Gitignore { .. } => "server.repo.gitignore.view",
+            Self::License {
+                action: Template::List,
+            } => "server.repo.license.list",
+            Self::License { .. } => "server.repo.license.view",
             Self::Create { .. } => "server.repo.create",
             Self::List { .. } => "server.repo.list",
             Self::View { .. } => "server.repo.view",
@@ -165,6 +290,13 @@ impl Repo {
         let schema = self.schema();
         let hostname = options.hostname.as_deref();
         let (host, name, directory) = match &self {
+            Self::Admin(action) => return action.run(options, accounts).await,
+            Self::Gitignore { action } => {
+                return action.run("gitignore", schema, options, accounts).await;
+            }
+            Self::License { action } => {
+                return action.run("license", schema, options, accounts).await;
+            }
             Self::List { owner, limit } => {
                 let (host, login) = select(accounts, hostname)?;
                 let client = Client::new(host, &login.token)?;
@@ -201,22 +333,9 @@ impl Repo {
                 (host.to_owned(), full, path)
             }
             Self::View { name, repo } => {
-                let (host, full) = if let Some(value) = name.as_ref().or(repo.as_ref()) {
-                    let (host, full) = target(value, hostname)?;
-                    if let (Some(_), Some(other)) = (name, repo) {
-                        let (second, other) = target(other, host.as_deref())?;
-                        if other != full {
-                            return Err(Error::Input("Conflicting repository arguments").into());
-                        }
-                        (second, full)
-                    } else {
-                        (host, full)
-                    }
-                } else {
-                    let (host, full) = infer(accounts, hostname).await?;
-                    (Some(host), full)
-                };
-                (select(accounts, host.as_deref())?.0.to_owned(), full, None)
+                let (host, full) =
+                    resolve(accounts, hostname, name.as_deref(), repo.as_deref()).await?;
+                (host, full, None)
             }
             Self::Clone { name, directory } => {
                 let (host, full) = target(name, hostname)?;
@@ -237,11 +356,20 @@ impl Repo {
             private,
             public,
             description,
+            initial,
             ..
         } = self
         {
             let visibility = visibility(private, public, options.json)?;
-            create(&client, login, &name, visibility, description.as_deref()).await?
+            create(
+                &client,
+                login,
+                &name,
+                visibility,
+                description.as_deref(),
+                initial,
+            )
+            .await?
         } else {
             let repo: Repository = client.get(&format!("/api/v3/repos/{name}")).await?;
             repo.validate(&host, &name)?;
@@ -316,6 +444,7 @@ async fn create(
     full: &str,
     visibility: &str,
     description: Option<&str>,
+    initial: Initial,
 ) -> Result<Repository> {
     let (owner, name) = full
         .split_once('/')
@@ -323,6 +452,15 @@ async fn create(
     if description.is_some_and(|s| s.chars().count() > 350 || s.chars().any(char::is_control)) {
         return Err(Error::Input(
             "Use a single-line description of at most 350 characters",
+        ));
+    }
+    if [initial.gitignore.as_deref(), initial.license.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|name| !template_name(name))
+    {
+        return Err(Error::Input(
+            "Expected a template name from the server catalog",
         ));
     }
     let viewer = client.verify(login).await?;
@@ -345,7 +483,8 @@ async fn create(
     if snapshot()?.get(client.host).map(|l| l.generation) != Some(login.generation) {
         return Err(Error::Access("Login changed before creation"));
     }
-    let body = json!({"name":name,"description":description,"visibility":visibility});
+    let body = json!({"name":name,"description":description,"visibility":visibility,
+        "auto_init":initial.add_readme,"gitignore_template":initial.gitignore,"license_template":initial.license});
     let result: Result<Repository> = client.post(&path, &body).await;
     match result.and_then(|repo| {
         repo.validate(client.host, full)?;
@@ -476,6 +615,16 @@ async fn list(client: &Client<'_>, owner: &str, limit: usize) -> Result<Listing>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_template_keys_cannot_add_path_segments() {
+        for name in ["C++", "Apache-2.0", "Rust"] {
+            assert!(template_name(name));
+        }
+        for name in ["", "..", "a/b", "%2f", "abc?x=1", "a#b"] {
+            assert!(!template_name(name));
+        }
+    }
 
     #[test]
     fn only_crab_https_layouts_identify_repositories() {

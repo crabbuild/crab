@@ -763,9 +763,17 @@ async fn start(
     submit(&server, context, account, id, request).await
 }
 
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForkHead {
+    branch: String,
+    oid: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForkRequest {
+    fork_head: Option<ForkHead>,
     request_id: Uuid,
     name: String,
     #[serde(default)]
@@ -809,6 +817,14 @@ async fn start_fork(
     if source_organization.is_none() && !visibility.is_public() {
         return Err(ImportError::NotFound);
     }
+    if let Some(head) = &input.fork_head
+        && (!head.branch.starts_with("refs/heads/")
+            || head.branch.len() > 1024
+            || head.oid.len() != 40
+            || !head.oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(ImportError::Invalid("Invalid fork preview"));
+    }
     let personal = input.destination == ForkDestination::Personal;
     if personal && input.organization.is_some() {
         return Err(ImportError::Invalid("Choose one fork destination"));
@@ -839,6 +855,7 @@ async fn start_fork(
     let request = ValidatedImport {
         source: format!("{}/{}", source.config.owner, source.config.name),
         fork_source: Some(source.id),
+        fork_head: input.fork_head,
         default_branch_only: input.default_branch_only,
         mirror: false,
         owner: account

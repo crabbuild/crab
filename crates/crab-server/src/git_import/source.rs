@@ -34,6 +34,7 @@ pub(super) struct GitImportRequest {
 pub(super) struct ValidatedImport {
     pub(super) source: String,
     pub(super) fork_source: Option<uuid::Uuid>,
+    pub(super) fork_head: Option<super::ForkHead>,
     pub(super) default_branch_only: bool,
     pub(super) mirror: bool,
     pub(super) owner: String,
@@ -71,6 +72,7 @@ pub(super) fn validate_request(
     Ok(ValidatedImport {
         source,
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: request.mirror,
         owner,

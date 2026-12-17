@@ -6,12 +6,15 @@ import time
 import uuid
 
 
-def collaborate(root, env, alice, first, bob, second):
+def collaborate(root, env, alice, first, bob, second, *, admin=False):
     team = f"/api/organizations/{alice.team}"
     alice.request(f"{team}/invitations/{bob.actor}", dict(version=0, role="member"), "PUT")
     bob.request(f"{team}/invitation", dict(version=1, accept=True), "POST")
-    alice.request(f"{team}/repository-policy",
-                  dict(version=0, member_creation=True, baseline="write"), "PUT")
+    policy = dict(version=0, member_creation=True, baseline="write")
+    if admin:
+        policy.update(private_forks=True, baseline="read")
+    alice.request(f"{team}/repository-policy", policy, "PUT")
+    credentials = [first, second]
 
     class Client:
         def __init__(self, user):
@@ -28,7 +31,7 @@ def collaborate(root, env, alice, first, bob, second):
         def run(self, *args, fail=False, data=None):
             result = subprocess.run(args, input=data, cwd=self.cwd, env=self.env,
                                     capture_output=True, timeout=120)
-            for credential in (first, second):
+            for credential in credentials:
                 secret = credential["token"].encode()
                 if secret in result.stdout or secret in result.stderr:
                     raise AssertionError("Child output disclosed a credential")
@@ -39,10 +42,12 @@ def collaborate(root, env, alice, first, bob, second):
         def cli(self, *args, fail=False, data=None):
             print(self.home.name, "crab", *args, "(expect failure)" if fail else "", flush=True)
             result = json.loads(self.run("crab", *args, "--json", fail=fail, data=data))
-            assert result["schema"] == "server." + ".".join(args[:2])
+            depth = 3 if args[1] in ("license", "gitignore") else 2
+            assert result["schema"] == "server." + ".".join(args[:depth])
             return result["error" if fail else "data"]
 
         def login(self, credential):
+            credentials.append(credential)
             return self.cli("auth", "login", "--hostname", alice.host, "--with-token",
                             data=credential["token"].encode())["login"]
 
@@ -61,6 +66,10 @@ def collaborate(root, env, alice, first, bob, second):
     for account in (a, b):
         account.cli("auth", "setup-git")
         assert "engineering" in [row["login"] for row in account.cli("org", "list")["items"]]
+
+    if admin:
+        from hosted_admin import exercise
+        return exercise(a, b, alice, bob)
 
     repo = "engineering/tools"
     a.cli("repo", "create", repo, "--private", "--clone")

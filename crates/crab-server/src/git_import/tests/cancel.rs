@@ -135,6 +135,7 @@ async fn cancel_post_reservation_import_cleans_catalog_staging_snapshot_mirror_a
     let repository_id = api_jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: true,
         source: "https://127.0.0.1:1/mirror.git".into(),
@@ -317,6 +318,7 @@ async fn cancel_running_import_cancels_worker_and_fences_lease() {
     let id = Uuid::now_v7();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         source: "https://127.0.0.1:1/slow.git".into(),
@@ -388,6 +390,7 @@ async fn cancel_refuses_succeeded_import_with_conflict_and_preserves_repository(
     let repository_id = jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         source: "https://127.0.0.1:1/ready.git".into(),
@@ -472,6 +475,7 @@ async fn cancel_refuses_legacy_format_one_job_and_retains_evidence() {
     let id = Uuid::now_v7();
     let request = ValidatedImport {
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         source: "https://127.0.0.1:1/legacy.git".into(),

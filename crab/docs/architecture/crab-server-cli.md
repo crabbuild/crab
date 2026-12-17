@@ -219,11 +219,12 @@ the server binary.
 | `browse`, `api` | Open the verified web URL. Resolve `api user` under `/api/v3` and `api graphql` under `/api/graphql`. Restrict requests and pagination to the selected API origin and paths. Report GraphQL errors even on HTTP 200. |
 
 The [creation resolver](../../../crates/crab-server/src/github/objects/mutations.rs)
-creates an empty repository with a new server-side request ID. After a lost
+creates a repository with a new server-side request ID. It defaults to an
+empty repository. Use `--add-readme`, `--license` and `--gitignore` for
+initial files from the native catalog. After a lost
 reply, look up the expected name and report uncertainty about ownership of
 the write. Never retry creation blindly. Add `--clone`, then `--source`,
 `--remote` and `--push` as explicit Git steps with separate outcomes.
-Defer README, license and ignore templates until the API accepts them.
 Reject `--internal` because Crab supports private and public visibility.
 
 For lists, request only `nameWithOwner`, `description`, `visibility`,
@@ -339,9 +340,11 @@ explicit scopes. Do not enable PATs across all browser routes.
 `delete_repo`. The [native eligibility check](../../../crates/crab-server/src/api/repository_deletion.rs)
 limits it to organization repositories and applies administrator and
 organization policy. The REST path resolves the name at request time.
-Expose the [fork impact and restore eligibility](../../../crates/crab-server/docs/repository-apis.md#delete-and-restore-an-organization-repository)
-before confirmation and bind the write to the confirmed UUID and version.
-Require explicit consent for cascading private-fork deletion.
+The [CLI extension](../../../crates/crab-server/docs/github-api.md#repository-administration)
+previews the affected forks and binds deletion to the confirmed UUID, name
+version and catalog revision. Private fork removal requires explicit
+consent. [Restoration](../../../crates/crab-server/docs/repository-apis.md#delete-and-restore-an-organization-repository)
+remains in organization settings.
 
 | Priority | Native operations to expose | Boundary to preserve |
 | --- | --- | --- |

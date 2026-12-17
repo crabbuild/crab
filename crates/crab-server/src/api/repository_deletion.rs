@@ -48,6 +48,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
 
 #[derive(Serialize)]
 struct Status {
+    catalog_version: u64,
     version: u32,
     can_delete: bool,
     forks: usize,
@@ -57,6 +58,9 @@ struct Status {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteInput {
+    catalog_version: Option<u64>,
+    #[serde(default)]
+    include_private_forks: bool,
     request_id: Uuid,
     version: u32,
     confirmation: String,
@@ -186,6 +190,7 @@ async fn status(
         (forks, 0)
     };
     Ok(Json(Status {
+        catalog_version: document.version,
         version: record.name_version(),
         can_delete: access == SourceAccess::Allowed,
         forks,
@@ -230,6 +235,19 @@ async fn delete(
         return Err(Error::Invalid(
             "Enter the full repository name to confirm deletion",
         ));
+    }
+    // A token preview must cover the same catalog snapshot through the
+    // deletion CAS. Counting forks alone misses a replacement of equal size.
+    if principal.personal_token().is_some()
+        && (input.catalog_version != Some(document.version)
+            || (!input.include_private_forks
+                && !record.visibility.value.is_public()
+                && document
+                    .repositories
+                    .iter()
+                    .any(|fork| fork.forked_from == Some(repository))))
+    {
+        return Err(Error::Conflict);
     }
     if input.version != record.name_version() {
         return Err(Error::Conflict);

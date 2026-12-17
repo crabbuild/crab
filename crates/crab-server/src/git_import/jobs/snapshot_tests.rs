@@ -116,6 +116,7 @@ async fn snapshot_fixture_store(store: Store) -> (Jobs, Writer) {
         visibility: Visibility::Private,
         properties: Default::default(),
         fork_source: None,
+        fork_head: None,
         default_branch_only: false,
         mirror: false,
         token: Some("replaceable-secret".into()),
