@@ -7,9 +7,17 @@ import {
   InputGroupAddon,
 } from "@/components/ui/input-group";
 import { Button } from "@/components/ui/button";
+import { useBrowserPreference } from "@/lib/browser-preference";
+import { useMediaQuery } from "@/lib/media-query";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { repoHref, repositoryRoute } from "@/lib/repository-route";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import { PanelLeftCloseIcon, PanelLeftOpenIcon } from "lucide-react";
 import {
   ChevronLeftIcon,
   DownloadIcon,
@@ -17,8 +25,6 @@ import {
   ListUnorderedIcon,
   PencilIcon,
   SearchIcon,
-  SidebarCollapseIcon,
-  SidebarExpandIcon,
   TagIcon,
   TrashIcon,
 } from "@primer/octicons-react";
@@ -51,74 +57,6 @@ function authorInitial(name: string) {
 
 function latestPublishedNumber(items: Release[]) {
   return items.find((item) => !item.draft && !item.prerelease)?.number;
-}
-
-function ReleaseSidebar({
-  repo,
-  items,
-  selectedTag,
-  onCollapse,
-}: {
-  repo: Repository;
-  items?: Release[];
-  selectedTag?: string;
-  onCollapse: () => void;
-}) {
-  return (
-    <aside className="release-sidebar">
-      <nav className="release-sidebar-nav" aria-label="Releases and tags">
-        <Link
-          className="active"
-          aria-current="page"
-          href={repoHref(repo, { view: "releases" })}
-        >
-          <TagIcon aria-hidden="true" />
-          Releases
-        </Link>
-        <Link href={repoHref(repo, { view: "tags" })}>
-          <TagIcon aria-hidden="true" />
-          Tags
-        </Link>
-      </nav>
-      {items && items.length > 0 && (
-        <div className="release-index" aria-label="Release list">
-          <h3>
-            <ListUnorderedIcon aria-hidden="true" />
-            Release list
-          </h3>
-          {items.map((release, index) => {
-            const active = selectedTag
-              ? release.tag_name === selectedTag
-              : index === 0;
-            return (
-              <Link
-                key={release.number}
-                className={active ? "active" : undefined}
-                href={repoHref(repo, {
-                  view: "releases",
-                  release: release.tag_name,
-                })}
-              >
-                {release.tag_name}
-              </Link>
-            );
-          })}
-        </div>
-      )}
-      <div className="release-sidebar-footer">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={onCollapse}
-          className="w-full justify-start text-muted-foreground"
-        >
-          <SidebarCollapseIcon data-icon="inline-start" aria-hidden="true" />
-          Collapse sidebar
-        </Button>
-      </div>
-    </aside>
-  );
 }
 
 function ReleaseSearchForm({
@@ -416,38 +354,140 @@ function ReleaseShell({
   controls?: ReactNode;
   children: ReactNode;
 }) {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const sidebarElement = useRef<HTMLElement>(null);
+  const compact = useMediaQuery("(max-width: 640px)");
+  const [sidebar, setSidebar] = useBrowserPreference("crab-release-sidebar", [
+    "expanded",
+    "collapsed",
+  ] as const);
+  const collapsed = !compact && sidebar === "collapsed";
+  const toggle = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  const ToggleIcon = collapsed ? PanelLeftOpenIcon : PanelLeftCloseIcon;
+
+  useLayoutEffect(() => {
+    const element = sidebarElement.current;
+    if (!element || compact) return;
+    // Measure sticky position so the collapse button remains pinned in the viewport.
+    const update = () => {
+      const top = Math.max(0, element.getBoundingClientRect().top);
+      element.style.setProperty(
+        "--release-sidebar-height",
+        `${Math.max(200, innerHeight - top)}px`,
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(document.body);
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, { passive: true });
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update);
+    };
+  }, [compact]);
+
+  const navItems = [
+    {
+      label: "Releases",
+      href: repoHref(repo, { view: "releases" }),
+      active: true,
+    },
+    {
+      label: "Tags",
+      href: repoHref(repo, { view: "tags" }),
+      active: false,
+    },
+  ];
+
   return (
     <section className="releases-page">
       <div
-        className={`release-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}
+        className="release-shell"
+        data-sidebar={compact ? undefined : sidebar}
       >
-        {!sidebarCollapsed && (
-          <ReleaseSidebar
-            repo={repo}
-            items={items}
-            selectedTag={selectedTag}
-            onCollapse={() => setSidebarCollapsed(true)}
-          />
-        )}
-        <div className="release-main">
-          {(title || controls || sidebarCollapsed) && (
-            <div className="release-main-header">
-              <div className="release-main-title">
-                {sidebarCollapsed && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    aria-label="Expand sidebar"
-                    title="Expand sidebar"
-                    onClick={() => setSidebarCollapsed(false)}
+        <aside
+          ref={sidebarElement}
+          className="release-sidebar"
+          aria-label="Release navigation"
+        >
+          <nav className="release-sidebar-nav" aria-label="Releases and tags">
+            {navItems.map(({ label, href, active }) => (
+              <Tooltip key={label}>
+                <TooltipTrigger asChild>
+                  <Link
+                    className={active ? "active" : undefined}
+                    aria-label={label}
+                    aria-current={active ? "page" : undefined}
+                    href={href}
                   >
-                    <SidebarExpandIcon aria-hidden="true" />
-                  </Button>
+                    <TagIcon
+                      size={16}
+                      className="size-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="release-sidebar-label">{label}</span>
+                  </Link>
+                </TooltipTrigger>
+                {collapsed && (
+                  <TooltipContent side="right">{label}</TooltipContent>
                 )}
-                {title}
-              </div>
+              </Tooltip>
+            ))}
+          </nav>
+          {!collapsed && items && items.length > 0 && (
+            <div className="release-index" aria-label="Release list">
+              <h3>
+                <ListUnorderedIcon aria-hidden="true" />
+                Release list
+              </h3>
+              {items.map((release, index) => {
+                const active = selectedTag
+                  ? release.tag_name === selectedTag
+                  : index === 0;
+                return (
+                  <Link
+                    key={release.number}
+                    className={active ? "active" : undefined}
+                    href={repoHref(repo, {
+                      view: "releases",
+                      release: release.tag_name,
+                    })}
+                  >
+                    {release.tag_name}
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+          {!compact && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="lg"
+                  className="release-sidebar-toggle h-11"
+                  aria-label={toggle}
+                  aria-expanded={!collapsed}
+                  onClick={() =>
+                    setSidebar(collapsed ? "expanded" : "collapsed")
+                  }
+                >
+                  <ToggleIcon data-icon="inline-start" aria-hidden="true" />
+                  <span className="release-sidebar-label">{toggle}</span>
+                </Button>
+              </TooltipTrigger>
+              {collapsed && (
+                <TooltipContent side="right">{toggle}</TooltipContent>
+              )}
+            </Tooltip>
+          )}
+        </aside>
+        <div className="release-main">
+          {(title || controls) && (
+            <div className="release-main-header">
+              <div className="release-main-title">{title}</div>
               {controls && (
                 <div className="release-main-controls">{controls}</div>
               )}
