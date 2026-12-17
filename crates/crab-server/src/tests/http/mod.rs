@@ -60,6 +60,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    executor: Option<Box<dyn FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send>>,
     query: Option<(
         Arc<crate::cells::CellClient>,
         crate::iceberg::scheduler::Fleet,
@@ -373,6 +374,27 @@ impl Harness {
         Self::new_with_store(confidential, github, store).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn with_executor(
+        store: Store,
+        configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,
+    ) -> Self {
+        Self::configured(
+            false,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                executor: Some(Box::new(configure)),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn new_with_store(confidential: bool, github: bool, store: Store) -> Self {
         Self::new_with_store_and_prefix(confidential, github, store, "").await
     }
@@ -604,6 +626,7 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
+        let configure = auth_files.as_mut().and_then(|files| files.executor.take());
         let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
@@ -736,12 +759,17 @@ impl Harness {
         repository.id = record.id;
         let mut runtime = None;
         let mut expirations = None;
+        let mut executor = None;
         let external = query.as_ref().map(|(client, _)| client.clone());
         let client = match external {
             Some(client) => client,
             None => {
-                let (cells, work) =
-                    crate::cells::runtime::TestRuntime::start_with_expirations(address).await;
+                let (cells, work) = crate::cells::runtime::TestRuntime::start_with_expirations(
+                    address,
+                    configure.map(|f| f(repository.id, repository.ownership_epoch)),
+                )
+                .await;
+                executor = cells.executor.clone();
                 expirations = Some(work);
                 let client = cells.client.clone();
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
@@ -841,6 +869,9 @@ impl Harness {
             server.git_import = Some(crate::git_import::ImportContext::for_test(address));
             server
         });
+        if let Some(executor) = executor {
+            assert!(executor.server.set(Arc::downgrade(&server)).is_ok());
+        }
         let drop_next_git_push_reply = Arc::new(AtomicBool::new(false));
         let drop_next_import_reply = Arc::new(AtomicBool::new(false));
         let drop_next_fork_sync_reply = Arc::new(AtomicBool::new(false));

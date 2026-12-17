@@ -21,7 +21,10 @@ struct Approval {
     expires_ms: i64,
 }
 
-pub(super) struct Enrollment {
+pub(crate) struct Enrollment {
+    // The server owns the Cell node. A strong reference here would keep
+    // both alive during shutdown. Until installation checkout fails closed.
+    pub server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
     approval: Approval,
     digest: String,
     pub key: SigningKey,
@@ -59,7 +62,7 @@ impl Enrollment {
             s.strip_prefix("sha256:")
                 .is_some_and(|v| blake3::Hash::from_hex(v).is_ok())
         };
-        if approval.profile != "crab-shell-v1"
+        if approval.profile != "crab-steps-v1"
             || approval.repository.is_nil()
             || approval.executor
                 != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
@@ -74,6 +77,7 @@ impl Enrollment {
             return Err(Error::Invalid("Invalid Actions executor approval"));
         }
         Ok(Self {
+            server: Default::default(),
             approval,
             digest: format!("{:x}", Sha256::digest(document)),
             key,

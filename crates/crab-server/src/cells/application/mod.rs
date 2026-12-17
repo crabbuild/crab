@@ -15,6 +15,7 @@ use super::{
 mod action_dispatch;
 mod action_recovery;
 mod catalog_recovery;
+mod checkout;
 mod dataset_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;

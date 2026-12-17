@@ -504,7 +504,7 @@ impl Mutation for Admit {
         };
         if let Some(host) = ctx.executor
             && let Some(enrollment) = host.approve(&run, now)
-            && plan.supports_shell_executor()
+            && plan.supports_executor()
         {
             run.enrollment = Some(enrollment.to_owned());
             run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());

@@ -7,7 +7,7 @@ mod language_tests;
 mod matrix;
 mod runtime;
 mod schedule;
-pub(crate) use runtime::Observation;
+pub(crate) use runtime::{Instruction, Observation};
 pub(crate) use schedule::Change;
 mod source;
 pub(crate) use event::Event;

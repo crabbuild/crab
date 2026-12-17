@@ -250,6 +250,7 @@ impl Cell for Parent {
                 let step = json!({"id":"record","env":{"TARGET":"bin"},"run":
                     "printf locked > Cargo.lock\necho target=$TARGET >> \"$GITHUB_OUTPUT\"\necho VALUE=ok >> \"$GITHUB_ENV\""});
                 let runner = json!({"os":"Linux","arch":"ARM64","environment":"self-hosted"});
+                let step = json!({"step":step,"id":"record","count":2});
                 let template = executor::command(step.clone(), runner.clone(), 0);
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
@@ -268,7 +269,17 @@ impl Cell for Parent {
                         let child = catalog.get(&ctx, name)?.unwrap();
                         let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
                         let cmd = executor::command(step, runner, until);
-                        serde_json::to_value(executor::advance(&ctx, child, &manifest, cmd).await?)?
+                        let submitted = executor::submitted(&ctx, &child)?;
+                        match executor::advance(&ctx, child.clone(), &manifest, cmd).await? {
+                            Some(progress) if progress.index == 0 => {
+                                assert!(submitted);
+                                assert_eq!(progress.observation["env"]["VALUE"], "ok");
+                                executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
+                                Value::Null
+                            }
+                            Some(progress) if progress.terminated => progress.observation,
+                            _ => Value::Null,
+                        }
                     }
                     "retire" => {
                         let child = catalog.get(&ctx, name)?.unwrap();
@@ -1160,7 +1171,7 @@ async fn managed_workspace_observations() {
     assert_eq!(observation["steps"]["record"]["outputs"]["target"], "bin");
     assert_eq!(
         observation["files"],
-        json!({"Cargo.lock":Sha256::digest(b"locked").to_vec()})
+        json!({"Cargo.lock":Sha256::digest(b"locked").to_vec(), "next":Sha256::digest(b"").to_vec()})
     );
 }
 

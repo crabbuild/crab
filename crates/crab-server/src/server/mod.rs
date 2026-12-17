@@ -742,6 +742,12 @@ pub async fn serve(config: Config) -> Result<()> {
         metrics,
         security_audit_scan: Default::default(),
     });
+    if let Some(executor) = started.executor {
+        executor
+            .server
+            .set(Arc::downgrade(&server))
+            .map_err(|_| crate::cells::Error::Invalid("Actions server already installed"))?;
+    }
     let public_app = http::router(server.clone());
     let s3_app = server
         .s3
