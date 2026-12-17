@@ -736,6 +736,7 @@ test("personal repository header links owner handle to personal home page", asyn
     owner: "forhappy",
     name: "infino",
     description: "",
+    visibility: "private",
     access: "write",
     can_admin: true,
     archive_version: 0,
@@ -827,6 +828,7 @@ test("personal repository header links owner handle to personal home page", asyn
     return route.fulfill({ json: { items: [], next: null } });
   });
 
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/forhappy/infino");
   const header = page.getByRole("banner");
   const ownerLink = header.getByRole("link", {
@@ -836,6 +838,12 @@ test("personal repository header links owner handle to personal home page", asyn
   const repoLink = header.getByRole("link", { name: "infino", exact: true });
   await expect(ownerLink).toHaveAttribute("href", "/forhappy");
   await expect(repoLink).toHaveAttribute("href", `/forhappy/infino`);
+  await expect(header.getByText("Private", { exact: true })).toBeVisible();
+  expect(
+    await ownerLink.evaluate(
+      (element) => element.scrollWidth <= element.clientWidth,
+    ),
+  ).toBe(true);
 
   await ownerLink.click();
   await expect(page).toHaveURL(/\/forhappy\/?$/);

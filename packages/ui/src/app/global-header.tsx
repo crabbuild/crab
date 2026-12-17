@@ -298,22 +298,30 @@ export function GlobalHeader({
               const ownerLabel = repositoryOrganization
                 ? repositoryOrganization.name
                 : repo.owner;
+              const RepoVisibilityIcon =
+                repo.visibility === "public" ? RepoIcon : LockIcon;
               return (
                 <div className="global-repository">
-                  <RepoIcon
+                  <RepoVisibilityIcon
                     size={16}
-                    className="hidden shrink-0 sm:inline-block"
+                    className="hidden shrink-0 text-muted-foreground sm:inline-block"
                     aria-hidden="true"
                   />
                   {ownerHref ? (
-                    <h1 className="flex min-w-0 items-center gap-1 overflow-hidden">
-                      <Link className="truncate" href={ownerHref}>
+                    <h1 className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                      <Link className="global-repository-link" href={ownerHref}>
                         <bdi>{ownerLabel}</bdi>
-                      </Link>{" "}
-                      <span className="shrink-0" aria-hidden="true">
+                      </Link>
+                      <span
+                        className="shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      >
                         /
-                      </span>{" "}
-                      <Link className="truncate" href={repoHref(repo)}>
+                      </span>
+                      <Link
+                        className="global-repository-link"
+                        href={repoHref(repo)}
+                      >
                         <strong>{repo.name}</strong>
                       </Link>
                     </h1>
@@ -325,19 +333,26 @@ export function GlobalHeader({
                       </Link>
                     </h1>
                   )}
+                  <Badge
+                    variant="outline"
+                    className="hidden shrink-0 sm:inline-flex"
+                  >
+                    {repo.visibility === "public" ? "Public" : "Private"}
+                  </Badge>
                   {repo.archived && (
-                    <Badge variant="outline" className="hidden sm:inline-flex">
+                    <Badge
+                      variant="outline"
+                      className="hidden shrink-0 sm:inline-flex"
+                    >
                       Archived
                     </Badge>
                   )}
                   {repo.is_template && (
-                    <Badge variant="outline" className="hidden sm:inline-flex">
+                    <Badge
+                      variant="outline"
+                      className="hidden shrink-0 sm:inline-flex"
+                    >
                       Template
-                    </Badge>
-                  )}
-                  {repo.visibility === "public" && (
-                    <Badge variant="outline" className="hidden sm:inline-flex">
-                      Public
                     </Badge>
                   )}
                 </div>

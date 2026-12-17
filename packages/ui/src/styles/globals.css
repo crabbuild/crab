@@ -6810,6 +6810,13 @@ body:has([data-discussion-filter]) {
   color: var(--info);
   text-decoration: none;
 }
+.global-repository-link {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .global-catalog-link {
   font-weight: 600;
 }
