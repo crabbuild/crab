@@ -17,9 +17,12 @@ qualification still needs packaged builds, tagged upgrades, failure injection
 and provider coverage.
 
 Phase B adds personal access token login, online status, local logout and
-authenticated REST and GraphQL requests. It stores one active identity per
-origin in a single encrypted account map. A successful login replaces the
-selected host's previous login. No old account credentials are retained.
+authenticated REST and GraphQL requests. The account-switching part of E
+keeps one active identity and saved identities per origin in the encrypted
+map. Signing in again replaces the token for that identity.
+`auth switch --hostname HOST --user LOGIN` validates the target before
+changing the generation shared by Git and the API. Logout forgets all local
+identities for the selected host. Browser device authorization is still planned.
 Personal token issuance and revocation remain browser operations in Settings.
 See the [CLI reference](https://crab.build/docs/cli/reference/crab-auth).
 
@@ -37,19 +40,46 @@ clone. With Git LFS on PATH it also verifies a pointer in Git and the full
 payload on disk. It checks duplicate names and unknown owners, a local checkout
 failure after confirmed creation, logout and server-side revocation.
 
+The [collaboration scenario](../../scripts/e2e/hosted_collaboration.py)
+uses two enrolled identities on a private organization repository, then a
+public organization repository and a contributor's personal fork. It covers
+`org list`, label definitions and copying, issue triage, repository-scoped
+search, a draft PR, checkout and diff, head-bound reviews, checks, merge,
+guarded cleanup and independent verification of the resulting Git history.
+See [the CLI guide](../../../crates/crab-cli/README.md#collaborate-on-crab-server).
+The check fixture publishes 100 runs and a status, crossing native and GraphQL page
+boundaries. `pr checks` requires `StatusCheckRollup.crabComplete`. Older
+servers could report a successful partial total after the first 30 runs.
+The resolver follows native `before` cursors in pages of 50 runs, rejecting
+an incomplete scan. Each GraphQL page recomputes the rollup, so a read at
+the native limit of 100 runs plus one status takes two queries, each with
+two native check-run page reads. There is no polling unless `--watch` is requested.
+
+For same-repository PRs, `--delete-branch` requires the Crab extension
+`GET /api/v3/repos/{owner}/{repo}/pulls/{number}/head-branch` before merge.
+After merge the CLI refreshes the preview and posts the source UUID, version,
+saved head and request ID to the same path. A cleanup retry cannot merge a
+second time. The CLI refuses fork deletion and stacked-branch retargeting.
+
+The wider qualification matrix below remains open, including browser
+approval, cross-peer recovery, stacked-branch retargeting, interrupted
+operations, packaged upgrades and the extended domains in I–N.
+
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
 on PATH. Set `TMPDIR` to the test volume. The launcher creates an isolated
 local bucket for each invocation. The first command below after the build
 tests direct storage. The second runs the hosted scenario on RustFS.
 The third runs that same scenario with an in-memory S3 emulator. It still
-executes the real CLI, Git and Crab Server binaries.
+executes the real CLI, Git and Crab Server binaries. The fourth runs the
+two-account collaboration test on RustFS.
 
 ```sh
 cargo build --locked -p crab-cli --bin crab -p crab-server --bin crab-server
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --moto
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --collaboration
 ```
 
 The sections below describe the complete target, including remaining work.

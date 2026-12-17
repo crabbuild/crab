@@ -90,6 +90,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             get(pull_files),
         )
         .route(
+            "/api/v3/repos/{owner}/{repo}/pulls/{number}/head-branch",
+            get(head_branch).post(delete_head_branch),
+        )
+        .route(
             "/api/v3/repos/{owner}/{repo}/pulls/{number}/merge",
             put(merge_pull).get(merged),
         )
@@ -1975,6 +1979,69 @@ async fn merge_pull(
         "message": "Pull Request successfully merged",
     }))
     .into_response())
+}
+
+// Crab extension for same-repository PRs. Never translate this into a generic
+// ref deletion: the native handler binds the saved head, version and policy.
+fn head_branch_route(
+    rest: &Rest,
+    owner: String,
+    name: String,
+    number: u64,
+) -> Outcome<(Uuid, String)> {
+    rest.require_account()?;
+    let entry = rest
+        .context
+        .server
+        .repositories
+        .get(&(owner, name))
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Not Found"))?;
+    let path = format!(
+        "/api/repos/{}/{}/pulls/{number}/head-branch",
+        entry.config.owner, entry.config.name
+    );
+    Ok((entry.id, path))
+}
+
+async fn head_branch(
+    rest: Rest,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+) -> Outcome<Response> {
+    let (repository, path) = head_branch_route(&rest, owner, name, number)?;
+    let mut preview = rest.context.native.get(&path).await?;
+    let fields = preview
+        .as_object_mut()
+        .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Missing head branch preview"))?;
+    fields.insert("repository_id".into(), json!(repository));
+    Ok(Json(preview).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteHeadBranch {
+    repository_id: Uuid,
+    version: u64,
+    head_oid: String,
+    request_id: Uuid,
+}
+
+async fn delete_head_branch(
+    rest: Rest,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    Json(input): Json<DeleteHeadBranch>,
+) -> Outcome<Response> {
+    let (repository, path) = head_branch_route(&rest, owner, name, number)?;
+    if input.repository_id != repository {
+        return Err(failure(StatusCode::CONFLICT, "Source repository changed"));
+    }
+    let body = json!({"action":"delete","request_id":input.request_id,"version":input.version,
+        "repository_id":input.repository_id,"head_oid":input.head_oid});
+    let result = rest
+        .context
+        .native
+        .send(Method::POST, &path, Some(repository), Some(&body))
+        .await?;
+    Ok(Json(result).into_response())
 }
 
 /// GitHub answers 204 for merged pull requests and 404 otherwise.

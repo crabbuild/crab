@@ -24,6 +24,21 @@ pub enum ServerError {
         #[source]
         source: Box<Self>,
     },
+    #[error("Label copy stopped after {} confirmed writes. Inspect the destination before retrying. {source}", completed.len())]
+    LabelBatch {
+        completed: Vec<String>,
+        failed: String,
+        #[source]
+        source: Box<Self>,
+    },
+    #[error(
+        "Merged at {oid}, but branch cleanup was not confirmed. Retry only cleanup with the same pull request and head. {source}"
+    )]
+    Merged {
+        oid: String,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("Created {url}, but cloning failed. Retry with crab repo clone {target}")]
     Partial {
         url: String,
@@ -48,7 +63,9 @@ impl ServerError {
                 (5, "CRAB-E0001", ErrorCategory::Transport)
             }
             Self::Decode(_) | Self::Invalid(_) => (8, "CRAB-E0051", ErrorCategory::Config),
-            Self::Partial { .. } => (3, "CRAB-E0088", ErrorCategory::Conflict),
+            Self::Merged { .. } | Self::LabelBatch { .. } | Self::Partial { .. } => {
+                (3, "CRAB-E0088", ErrorCategory::Conflict)
+            }
             Self::Rejected(404, _) => (1, "CRAB-E0030", ErrorCategory::Permanent),
             Self::Rejected(..) | Self::Git(_) => (1, "CRAB-E0140", ErrorCategory::Permanent),
             Self::Io(_) => (1, "CRAB-E0070", ErrorCategory::Permanent),
@@ -61,6 +78,12 @@ impl ServerError {
             Self::Unknown {
                 url, observation, ..
             } => serde_json::json!({"outcome":"unknown","url":url,"observation":observation}),
+            Self::LabelBatch {
+                completed, failed, ..
+            } => serde_json::json!({"completed":completed,"stoppedAt":failed}),
+            Self::Merged { oid, .. } => {
+                serde_json::json!({"outcome":"merged","mergeOid":oid,"cleanup":"unconfirmed"})
+            }
             Self::Partial { url, target, .. } => {
                 serde_json::json!({"outcome":"created","url":url,"retry":["crab","repo","clone",target]})
             }

@@ -487,6 +487,42 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
             ("repo view", "server.repo.view"),
             ("repo create demo --private", "server.repo.create"),
             ("repo clone me/demo", "server.repo.clone"),
+            (
+                "auth switch --hostname test.example --user bob",
+                "server.auth.switch",
+            ),
+            ("org list", "server.org.list"),
+            ("label list", "server.label.list"),
+            ("label create bug --color ff0000", "server.label.create"),
+            ("label edit bug --name new", "server.label.edit"),
+            ("label delete bug --yes", "server.label.delete"),
+            ("label clone source/repo -R dest/repo", "server.label.clone"),
+            (
+                "issue create --title demo --label bug",
+                "server.issue.create",
+            ),
+            ("issue list -R team/demo", "server.issue.list"),
+            ("issue status", "server.issue.status"),
+            ("issue view 1", "server.issue.view"),
+            ("issue edit 1 --title demo", "server.issue.edit"),
+            ("issue comment 1 --body test", "server.issue.comment"),
+            ("issue close 1 --reason not-planned", "server.issue.close"),
+            ("issue reopen 1", "server.issue.reopen"),
+            ("search issues label:bug", "server.search.issues"),
+            ("search prs author:alice", "server.search.prs"),
+            ("pr list --state merged", "server.pr.list"),
+            ("pr view 1", "server.pr.view"),
+            ("pr create -H work -B main -t demo", "server.pr.create"),
+            ("pr status", "server.pr.status"),
+            ("pr checkout 1", "server.pr.checkout"),
+            ("pr edit 1 -t demo", "server.pr.edit"),
+            ("pr comment 1 -b body", "server.pr.comment"),
+            ("pr ready 1", "server.pr.ready"),
+            ("pr close 1", "server.pr.close"),
+            ("pr reopen 1", "server.pr.reopen"),
+            ("pr review 1 --approve", "server.pr.review"),
+            ("pr checks 1", "server.pr.checks"),
+            ("pr merge 1 --merge --delete-branch", "server.pr.merge"),
             ("storage auth status", "auth.status"),
             ("storage status", "status"),
             ("storage cache stats", "cache.stats"),
@@ -506,6 +542,33 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
             assert_eq!(cmd.schema_name(), schema, "{path}");
             assert_eq!(cmd.output_mode(), OutputMode::Json, "{path}");
         }
+    });
+}
+
+#[test]
+fn collaboration_commands_reject_unsupported_and_conflicting_writes() {
+    parse_cli_on_large_stack(|| {
+        for args in [
+            "pr review 1 --approve --request-changes",
+            "pr merge 1 --rebase --squash",
+            "pr merge 1 --admin",
+            "pr edit 1 --base stable",
+            "issue close 1 --reason duplicate",
+            "issue list --limit 0",
+            "search prs --limit 10001 bug",
+        ] {
+            assert!(
+                Cli::try_parse_from(["crab"].into_iter().chain(args.split_ascii_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+        let cmd = Cli::try_parse_from(["crab", "pr", "diff", "12"])
+            .unwrap()
+            .cmd
+            .unwrap();
+        assert_eq!(cmd.schema_name(), "server.pr.diff");
+        assert_eq!(cmd.output_mode(), OutputMode::Text);
     });
 }
 

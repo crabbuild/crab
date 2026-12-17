@@ -7,6 +7,7 @@
 //! File-level locking prevents concurrent crab processes
 //! from corrupting the cache during login/logout/refresh.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -457,6 +458,16 @@ pub struct ServerLogin {
     pub generation: uuid::Uuid,
 }
 
+// Flattening keeps the original accounts-v1 identity readable. Rotation replaces
+// a credential by stable viewer ID and never archives an older token for that ID.
+#[derive(Serialize, Deserialize)]
+struct HostAccounts {
+    #[serde(flatten)]
+    active: ServerLogin,
+    #[serde(default)]
+    saved: Vec<ServerLogin>,
+}
+
 /// Active logins indexed by canonical HTTPS authority, isolated from provider logout.
 pub struct ServerLogins(TokenCache);
 
@@ -500,13 +511,34 @@ impl ServerLogins {
     // cache at this directory. Use a separate suffix for the hosted account map.
     const FILE: &'static str = "accounts-v1.enc";
 
-    /// Read a consistent snapshot without holding the lock during network requests.
-    pub fn snapshot(&self) -> Result<std::collections::BTreeMap<String, ServerLogin>> {
-        let _lock = lock_dir(&self.0.cache_dir)?;
+    fn read_locked(&self) -> Result<BTreeMap<String, HostAccounts>> {
         Ok(self
             .0
             .load_locked(&self.0.cache_dir.join(Self::FILE))?
             .unwrap_or_default())
+    }
+
+    /// Read active accounts without holding the lock during network requests.
+    pub fn snapshot(&self) -> Result<BTreeMap<String, ServerLogin>> {
+        let _lock = lock_dir(&self.0.cache_dir)?;
+        Ok(self
+            .read_locked()?
+            .into_iter()
+            .map(|(host, accounts)| (host, accounts.active))
+            .collect())
+    }
+
+    /// Read one saved credential and the active generation to compare after verification.
+    pub fn candidate(&self, host: &str, user: &str) -> Result<Option<(uuid::Uuid, ServerLogin)>> {
+        let _lock = lock_dir(&self.0.cache_dir)?;
+        let Some(accounts) = self.read_locked()?.remove(host) else {
+            return Ok(None);
+        };
+        let generation = accounts.active.generation;
+        Ok(std::iter::once(accounts.active)
+            .chain(accounts.saved)
+            .find(|a| a.login.eq_ignore_ascii_case(user))
+            .map(|a| (generation, a)))
     }
 
     /// Replace or remove only the login inspected before validation.
@@ -518,17 +550,28 @@ impl ServerLogins {
     ) -> Result<()> {
         let _lock = lock_dir(&self.0.cache_dir)?;
         let path = self.0.cache_dir.join(Self::FILE);
-        let mut accounts: std::collections::BTreeMap<String, ServerLogin> =
-            self.0.load_locked(&path)?.unwrap_or_default();
-        if accounts.get(host).map(|entry| entry.generation) != expected {
+        let mut accounts = self.read_locked()?;
+        let prior = accounts.remove(host);
+        if prior.as_ref().map(|entry| entry.active.generation) != expected {
             return Err(AuthError::CredentialsExpired(
                 "server account changed during operation".into(),
             ));
         }
         if let Some(login) = login {
-            accounts.insert(host.to_owned(), login);
-        } else {
-            accounts.remove(host);
+            let saved = prior
+                .into_iter()
+                .flat_map(|a| std::iter::once(a.active).chain(a.saved))
+                .filter(|a| {
+                    a.node_id != login.node_id && !a.login.eq_ignore_ascii_case(&login.login)
+                })
+                .collect();
+            accounts.insert(
+                host.to_owned(),
+                HostAccounts {
+                    active: login,
+                    saved,
+                },
+            );
         }
         self.0
             .prepare(&accounts)?

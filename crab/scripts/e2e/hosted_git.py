@@ -86,7 +86,9 @@ def identity_provider(run, root, origin):
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             assert params["redirect_uri"] == [origin + "/auth/callback"]
             code = secrets.token_hex(16)
-            pending[code] = params["nonce"][0]
+            actor = self.headers.get("X-Test-Actor", "alice")
+            assert actor in ("alice", "bob")
+            pending[code] = (params["nonce"][0], actor)
             query = urllib.parse.urlencode(dict(code=code, state=params["state"][0]))
             self.send_response(303)
             self.send_header("Location", origin + "/auth/callback?" + query)
@@ -96,8 +98,9 @@ def identity_provider(run, root, origin):
             assert self.path == "/token"
             params = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
             now = int(time.time())
-            claims = dict(iss=issuer, aud="crab-browser", exp=now + 3600, iat=now, sub="alice-id",
-                          preferred_username="Alice", nonce=pending.pop(params["code"][0]))
+            nonce, actor = pending.pop(params["code"][0])
+            claims = dict(iss=issuer, aud="crab-browser", exp=now + 3600, iat=now, sub=actor + "-id",
+                          preferred_username=actor.title(), nonce=nonce)
             header = dict(alg="RS256", kid="one", typ="JWT")
             message = ".".join(encode(json.dumps(v).encode()) for v in (header, claims))
             signature = run("openssl", "dgst", "-sha256", "-sign", "issuer.key", data=message.encode())
@@ -122,8 +125,10 @@ class Browser:
         self.host = host
         self.cookies = {}
 
-    def request(self, path, body=None, method="GET"):
+    def request(self, path, body=None, method="GET", *, repository=None):
         headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())}
+        if repository is not None:
+            headers["x-crab-repository-id"] = repository
         if body is not None:
             session = self.request("/api/session")
             headers.update({"Origin": f"https://{self.host}", "x-csrf-token": session["csrf"],
@@ -142,18 +147,21 @@ class Browser:
                 raise ValueError(method, path.split("?")[0], response.status)
             return json.loads(data) if data else None
 
-    def sign_in(self, issuer, origin):
+    def sign_in(self, issuer, origin, actor="alice"):
         target = self.request("/auth/login?return_to=%2F")
         assert target.startswith(issuer + "/authorize?")
         authority = urllib.parse.urlsplit(issuer).netloc
         with contextlib.closing(http.client.HTTPSConnection(authority, context=self.context, timeout=10)) as c:
-            c.request("GET", target[len(issuer):])
+            c.request("GET", target[len(issuer):], headers={"X-Test-Actor": actor})
             callback = c.getresponse().getheader("Location")
         assert callback.startswith(origin + "/auth/callback?")
         self.request(callback[len(origin):])
-        self.request("/api/profile", dict(request_id=str(uuid.uuid4()), handle="alice", name="Alice"), "POST")
-        self.request("/api/organizations", dict(id=str(uuid.uuid4()), handle="engineering",
-                                               name="Engineering", description=""), "POST")
+        self.actor = self.request("/api/profile", dict(
+            request_id=str(uuid.uuid4()), handle=actor, name=actor.title()), "POST")["id"]
+        if actor == "alice":
+            self.team = str(uuid.uuid4())
+            self.request("/api/organizations", dict(id=self.team, handle="engineering",
+                                                    name="Engineering", description=""), "POST")
         return self.issue_token("CLI test", ["repo", "read:org"])
 
     def issue_token(self, name, scopes):
@@ -165,7 +173,7 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, auth_only=False):
+def hosted_round_trip(root, env, binary, *, auth_only=False, collaboration=False):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
@@ -247,7 +255,13 @@ state_key_file = "{root}/state"
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
         credential = browser.sign_in(issuer, origin)
-        exercise(root, env, browser, credential, auth_only=auth_only)
+        if collaboration:
+            from hosted_collaboration import collaborate
+            bob = Browser(root, host)
+            second = bob.sign_in(issuer, origin, "bob")
+            collaborate(root, env, browser, credential, bob, second)
+        else:
+            exercise(root, env, browser, credential, auth_only=auth_only)
 
 
 def exercise(root, env, browser, credential, *, auth_only):

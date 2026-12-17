@@ -142,37 +142,8 @@ pub(super) async fn clone_repo(
     directory: &Path,
     json: bool,
 ) -> Result<()> {
-    let effective = git()
-        .args(["ls-remote", "--get-url", "--", url])
-        .output()
-        .await?;
-    if !effective.status.success() || effective.stdout != format!("{url}\n").as_bytes() {
-        return Err(Error::Input(
-            "Git would rewrite the selected repository URL",
-        ));
-    }
-    if snapshot()?.get(host).map(|l| l.generation) != Some(generation) {
-        return Err(Error::Access("Login changed before cloning"));
-    }
-    let credential = format!(
-        "credential.helper={} --generation {generation}",
-        helper(host)?
-    );
-    let mut cmd = git();
-    cmd.args([
-        "-c",
-        "protocol.version=2",
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "credential.helper=",
-        "-c",
-        &credential,
-        "clone",
-        "--",
-        url,
-    ])
-    .arg(directory);
+    let mut cmd = transport(host, generation, url).await?;
+    cmd.args(["clone", "--", url]).arg(directory);
     if json {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
@@ -205,4 +176,98 @@ pub(super) async fn remotes() -> Result<Vec<String>> {
         .split('\0')
         .filter_map(|entry| entry.split_once('\n').map(|(_, url)| url.to_owned()))
         .collect())
+}
+
+async fn transport(host: &str, generation: Uuid, url: &str) -> Result<Command> {
+    let effective = git()
+        .args(["ls-remote", "--get-url", "--", url])
+        .output()
+        .await?;
+    if !effective.status.success() || effective.stdout != format!("{url}\n").as_bytes() {
+        return Err(Error::Input(
+            "Git would rewrite the selected repository URL",
+        ));
+    }
+    if snapshot()?.get(host).map(|l| l.generation) != Some(generation) {
+        return Err(Error::Access("Login changed before Git operation"));
+    }
+    let credential = format!(
+        "credential.helper={} --generation {generation}",
+        helper(host)?
+    );
+    let mut cmd = git();
+    cmd.args([
+        "-c",
+        "protocol.version=2",
+        "-c",
+        "http.followRedirects=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        &credential,
+    ]);
+    Ok(cmd)
+}
+
+pub(super) async fn local(args: &[&str]) -> Result<String> {
+    let output = git().args(args).output().await?;
+    if !output.status.success() {
+        return Err(Error::Git(
+            "Cannot read local checkout. Check Git state or supply an explicit pull request.",
+        ));
+    }
+    Ok(String::from_utf8(output.stdout)
+        .map_err(|_| Error::Git("Git returned invalid text"))?
+        .trim_end()
+        .to_owned())
+}
+
+pub(super) async fn checkout(
+    host: &str,
+    generation: Uuid,
+    url: &str,
+    branch: &str,
+    oid: &str,
+) -> Result<()> {
+    if !local(&["status", "--porcelain", "--untracked-files=normal"])
+        .await?
+        .is_empty()
+    {
+        return Err(Error::Git("Commit or stash local changes before checkout"));
+    }
+    let reference = format!("refs/heads/{branch}");
+    local(&["check-ref-format", &reference]).await?;
+    let fetch = transport(host, generation, url)
+        .await?
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            url,
+            &reference,
+        ])
+        .output()
+        .await?;
+    if !fetch.status.success() {
+        return Err(Error::Git("Unable to fetch the pull request head"));
+    }
+    if local(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await? != oid {
+        return Err(Error::Git(
+            "Pull request changed while fetching. Inspect the current head.",
+        ));
+    }
+    // Detached checkout cannot reset an existing local branch with the same name.
+    if !git()
+        .args(["switch", "--detach", oid])
+        .output()
+        .await?
+        .status
+        .success()
+    {
+        return Err(Error::Git(
+            "Cannot switch to the verified pull request commit",
+        ));
+    }
+    Ok(())
 }

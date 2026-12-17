@@ -56,7 +56,7 @@ pub(super) fn component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn target(value: &str, hostname: Option<&str>) -> Result<(Option<String>, String)> {
+pub(super) fn target(value: &str, hostname: Option<&str>) -> Result<(Option<String>, String)> {
     let invalid = Error::Input("Expected [HOST/]OWNER/NAME");
     let mut parts = value.rsplit('/');
     let name = parts
@@ -78,7 +78,7 @@ fn target(value: &str, hostname: Option<&str>) -> Result<(Option<String>, String
     ))
 }
 
-fn remote(value: &str) -> Option<(String, String)> {
+pub(super) fn remote(value: &str) -> Option<(String, String)> {
     let (host, path) = value.strip_prefix("https://")?.split_once('/')?;
     let host = authority(host).ok()?;
     let path = path.strip_prefix("git/").unwrap_or(path);
@@ -87,7 +87,7 @@ fn remote(value: &str) -> Option<(String, String)> {
     (component(owner) && component(name)).then(|| (host, path.to_owned()))
 }
 
-async fn infer(accounts: &Accounts, hostname: Option<&str>) -> Result<(String, String)> {
+pub(super) async fn infer(accounts: &Accounts, hostname: Option<&str>) -> Result<(String, String)> {
     let mut choices = BTreeSet::new();
     for url in git::remotes().await? {
         if let Some((host, name)) = remote(&url)
