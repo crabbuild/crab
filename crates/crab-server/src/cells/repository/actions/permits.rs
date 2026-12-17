@@ -131,7 +131,7 @@ impl Mutation for ExecutorPermit {
                 {
                     return Err(Error::RequestConflict);
                 }
-                row.renew(ctx, job, 0)?;
+                row.renew(ctx, job, 0, run.deadline_ms)?;
                 schedule(ctx)?;
             }
             (

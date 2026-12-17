@@ -16,6 +16,7 @@ pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
 const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
+const OBSERVED: &str = "actions/v1/observed";
 const RETIRING: &str = "actions/v1/retiring";
 const PERMITS: &str = "actions/v1/permits";
 pub(super) const JOB_LIMIT: usize = 2;
@@ -292,7 +293,6 @@ impl Mutation for Apply {
             let mut retiring = ctx
                 .document::<BTreeSet<usize>>(RETIRING)?
                 .unwrap_or_default();
-            const OBSERVED: &str = "actions/v1/observed";
             let mut changes = ctx
                 .document::<BTreeMap<usize, Change>>(OBSERVED)?
                 .unwrap_or_default();
@@ -418,11 +418,46 @@ impl Read for Inspect {
     }
 }
 
-pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
-    if id != Inspect::ID || input["key"] != serde_json::to_value(key)? {
-        return Err(Error::Invalid("Invalid ActionRun read"));
+// This read resolves data only. Launch authority and the current lease
+// belong to the Repository and must be checked before dispatch.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareStep {
+    pub run: Run,
+    pub job: usize,
+    pub step: usize,
+    pub observation: crate::actions::plan::Observation,
+}
+
+impl Read for PrepareStep {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 2;
+    type Input = Self;
+    type Output = Option<serde_json::Map<String, Value>>;
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<Self::Output> {
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&input.run)
+            || ctx.now_ms() >= input.run.queue_deadline_ms
+            || !permits(ctx)?.contains(&input.job)
+            || serde_json::to_vec(&input.observation)?.len() > 2048
+        {
+            return Err(Error::RequestConflict);
+        }
+        let changes = ctx.document(OBSERVED)?.unwrap_or_default();
+        ctx.document::<Plan>(PLAN)?
+            .ok_or(Error::NotInitialized)?
+            .prepare_step(&changes, input.job, input.step, &input.observation)
+            .map_err(Error::Invalid)
     }
-    invoke_read::<Inspect>(ctx, input)
+}
+
+pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
+    let target = serde_json::to_value(key)?;
+    match id {
+        Inspect::ID if input["key"] == target => invoke_read::<Inspect>(ctx, input),
+        PrepareStep::ID if input["run"]["key"] == target => invoke_read::<PrepareStep>(ctx, input),
+        _ => Err(Error::Invalid("Invalid ActionRun read")),
+    }
 }
 
 pub(super) enum Work {

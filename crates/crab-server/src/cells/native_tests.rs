@@ -871,8 +871,17 @@ jobs:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_results_fence_replay_stop_siblings_and_promote_failure_cleanup() {
+    exercise_signed_executor(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_lease_revokes_steps_and_results_but_holds_capacity_until_deletion() {
+    exercise_signed_executor(true).await;
+}
+
+async fn exercise_signed_executor(expire: bool) {
     use crate::cells::{
-        actions::Inspect,
+        actions::{Inspect, PrepareStep},
         repository::actions::{
             Lookup,
             permits::{Assignment, Evidence, ExecutorPermit, Receipt},
@@ -897,7 +906,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy: {matrix: {index: [1, 2]}}
-    steps: [{run: echo test}]
+    steps:
+      - run: echo test
+      - if: failure()
+        run: echo ${{ matrix.index }}-${{ runner.os }}
   cleanup:
     needs: build
     if: failure() && needs.build.result == 'failure'
@@ -970,8 +982,36 @@ jobs:
         assignment: assignment.clone(),
         evidence,
     };
+    let prepare = async || {
+        client
+            .query::<PrepareStep>(
+                Address::ActionRun(row.run.key),
+                None,
+                PrepareStep {
+                    run: row.run.clone(),
+                    job: 0,
+                    step: 1,
+                    observation: crate::actions::plan::Observation {
+                        failed: true,
+                        runner: [("os".into(), "Linux".into())].into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+    };
+    assert_eq!(
+        prepare().await.unwrap().output.unwrap()["run"],
+        "echo 1-Linux"
+    );
     let signed = |sequence, result| {
         let mut report = Report {
+            valid_until_ms: unix_now_ms().unwrap()
+                + if expire && sequence == 1 {
+                    2000
+                } else {
+                    60_000
+                },
             assignment: assignment.clone(),
             sequence,
             result,
@@ -996,44 +1036,63 @@ jobs:
         send(signed(1, None)).await,
         Err(Error::RequestConflict)
     ));
-    let failure = crate::actions::plan::Observation {
-        failed: true,
-        ..Default::default()
-    };
-    assert!(
-        send(signed(2, Some(failure)))
-            .await
-            .unwrap()
-            .output
-            .is_none()
-    );
-    assert!(matches!(
-        send(signed(3, None)).await,
-        Err(Error::RequestConflict)
-    ));
-    let view = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let view = client
-                .query::<Inspect>(Address::ActionRun(row.run.key), None, row.run.clone())
+    if expire {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while lookup().await.permitted.contains(&0) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            send(signed(2, None)).await,
+            Err(Error::RequestConflict)
+        ));
+        assert!(matches!(
+            send(signed(2, Some(Default::default()))).await,
+            Err(Error::RequestConflict)
+        ));
+    } else {
+        let failure = crate::actions::plan::Observation {
+            failed: true,
+            ..Default::default()
+        };
+        assert!(
+            send(signed(2, Some(failure)))
                 .await
                 .unwrap()
-                .output;
-            if view.permits.contains(&2) {
-                break view;
+                .output
+                .is_none()
+        );
+        assert!(matches!(
+            send(signed(3, None)).await,
+            Err(Error::RequestConflict)
+        ));
+        let view = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let view = client
+                    .query::<Inspect>(Address::ActionRun(row.run.key), None, row.run.clone())
+                    .await
+                    .unwrap()
+                    .output;
+                if view.permits.contains(&2) {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        view.jobs
-            .iter()
-            .map(|j| j.state.as_str())
-            .collect::<Vec<_>>(),
-        ["failure", "cancelled", "queued"]
-    );
-    assert_eq!(view.permits, [2].into());
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            view.jobs
+                .iter()
+                .map(|j| j.state.as_str())
+                .collect::<Vec<_>>(),
+            ["failure", "cancelled", "queued"]
+        );
+        assert_eq!(view.permits, [2].into());
+    }
+    assert!(matches!(prepare().await, Err(Error::RequestConflict)));
     assert_eq!(lookup().await.executing, [0].into());
     allocation.revision += 1;
     allocation.state = SandboxAllocationState::Deleted;

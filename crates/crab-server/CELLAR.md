@@ -112,15 +112,21 @@ same catalog generation releases that claim. A terminal receipt retries
 while any claim remains. On a partial cancellation ActionRun schedules
 retirement for the cancelled grants. On timeout or terminal delivery it
 checks every active claim for that attempt. Only the original parent can
-read its Cellar catalog, destroy the same generation or recover its exact
-tombstone. A missing record, changed generation, unbound open or failed
-RPC retains the charge and the alarm retry. The runner that opens children
-and supplies their first observations is still gated.
+read its Cellar catalog, stop that generation or recover its exact
+tombstone. For a ready child the parent first requests managed cancellation
+of execution `job` with the assignment's manifest digest. This fences a
+late submit. Even a lost cancel reply proceeds to destroy. Only a matching
+Deleted checkpoint releases capacity. A missing record, changed generation,
+unbound open or unconfirmed destroy retains the charge and the alarm retry.
+The runner that opens children and supplies their first observations is
+still gated.
 
 Opening a claim starts a 60-second lease capped by the job timeout and
 the run and queue deadlines. The trusted assignment contains a hex Ed25519
 public key. Each heartbeat or completion signs the domain, bound permit
-including the exact ready allocation, sequence and optional result.
+including the exact ready allocation, sequence, absolute expiry in Unix
+milliseconds and optional result. A renewal cannot outlive the signed
+expiry, the 60-second window or the original deadlines.
 Sequence numbers start at one and advance by one. A stale sequence,
 changed assignment, expired lease or cancelled job cannot renew it.
 One ordered deadline key per leased job shares the Repository alarm.
@@ -128,6 +134,13 @@ Expiry queues cancellation and retirement while keeping the executor charge.
 Each result is limited to 2 KiB of serialized observations. Only a trusted
 executor may supply non-secret output data and workspace digests. They
 stay in private Cell storage. Run detail exposes job states only.
+
+The private ActionRun step read requires the exact attempt and a held
+grant before the queue deadline. It evaluates a zero-based step against
+the frozen plan, prior job results and up to 2 KiB of caller observations.
+A skipped step returns null. This read changes no state and grants no
+execution authority. The executor must check the Repository lease before
+dispatch, including while revocation is in transit to ActionRun.
 
 The private source cleanup command fences one finished manual run after
 its retention deadline. It keeps the original admission and a permanent

@@ -879,6 +879,7 @@ impl Builder<'_> {
                     });
                 }
                 self.plan.groups.push(schedule::Group {
+                    name: name.to_owned(),
                     call: job.contains_key("uses"),
                     exports: links
                         .iter()

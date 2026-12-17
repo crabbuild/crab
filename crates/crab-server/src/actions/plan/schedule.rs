@@ -18,6 +18,7 @@ pub(crate) enum Change {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Group {
+    pub name: String,
     pub legs: Vec<Range<usize>>,
     pub limit: usize,
     pub fail_fast: bool,
@@ -33,6 +34,16 @@ impl Plan {
     // Recompute from immutable observations on retry. A call exposes only
     // explicitly declared exports. A matrix merges in frozen leg order.
     pub(crate) fn schedule(&self, changes: &BTreeMap<usize, Change>) -> Check<Vec<&'static str>> {
+        self.walk(changes, |_, _, _| Ok(()))
+    }
+
+    // Use the same dependency outputs, call scope and matrix order at
+    // step time that the scheduler uses when evaluating job outputs.
+    pub(super) fn walk(
+        &self,
+        changes: &BTreeMap<usize, Change>,
+        mut visit: impl FnMut(usize, &str, &Context<'_>) -> Check<()>,
+    ) -> Check<Vec<&'static str>> {
         let mut states = vec!["queued"; self.jobs.len()];
         let mut outputs = vec![Fields::new(); self.jobs.len()];
         let mut exports = outputs.clone();
@@ -93,9 +104,7 @@ impl Plan {
                     .any(|r| states[r.clone()].contains(&"failure"));
             for (index, range) in group.legs.iter().enumerate() {
                 let leg = states.get_mut(range.clone()).ok_or("invalid matrix leg")?;
-                if !group.outputs.is_empty()
-                    && let Some(Change::Completed(runtime)) = changes.get(&range.start)
-                {
+                if !group.call {
                     let job = &self.jobs[range.start];
                     let strategy = Fields::from_iter([
                         ("job-index".into(), Value::from(index)),
@@ -103,23 +112,33 @@ impl Plan {
                         ("max-parallel".into(), Value::from(group.limit)),
                         ("fail-fast".into(), Value::from(group.fail_fast)),
                     ]);
-                    let ids = BTreeSet::new();
                     let context = Context {
-                        runtime: Some(runtime),
-                        step: Some(&ids),
                         matrix: Some(&job.matrix),
                         strategy: Some(&strategy),
                         ..scope
                     };
-                    let mut size = 0;
-                    for (name, template) in &group.outputs {
-                        let value = context.template(template)?.ok_or("unresolved job output")?;
-                        let text = condition::text(&value)?;
-                        size += name.len() + text.len();
-                        if size > 4096 {
-                            return Err("job outputs exceed 4 KiB");
+                    visit(range.start, &group.name, &context)?;
+                    if !group.outputs.is_empty()
+                        && let Some(Change::Completed(runtime)) = changes.get(&range.start)
+                    {
+                        let ids = BTreeSet::new();
+                        let context = Context {
+                            runtime: Some(runtime),
+                            step: Some(&ids),
+                            ..context
+                        };
+                        let mut size = 0;
+                        for (name, template) in &group.outputs {
+                            let value =
+                                context.template(template)?.ok_or("unresolved job output")?;
+                            let text = condition::text(&value)?;
+                            size += name.len() + text.len();
+                            if size > 4096 {
+                                return Err("job outputs exceed 4 KiB");
+                            }
+                            outputs[range.start]
+                                .insert(name.to_ascii_lowercase(), Value::from(text));
                         }
-                        outputs[range.start].insert(name.to_ascii_lowercase(), Value::from(text));
                     }
                 }
                 // Keep raw job outputs visible to siblings until all jobs in

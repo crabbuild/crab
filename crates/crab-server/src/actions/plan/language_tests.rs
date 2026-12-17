@@ -359,3 +359,76 @@ fn failure_only_stops_the_remaining_matrix_when_required() {
         );
     }
 }
+
+#[test]
+fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
+    let plan = fixture(MATRIX).unwrap();
+    let mut observation = Observation::default();
+    observation.runner.insert("os".into(), "Linux".into());
+    let prepare = |runtime: &Observation| plan.prepare_step(&BTreeMap::new(), 1, 1, runtime);
+    assert!(prepare(&observation).is_err());
+    observation.files = Some(BTreeMap::new());
+    assert!(prepare(&observation).unwrap().is_none());
+    observation.files = Some([("src/Cargo.lock".into(), [1; 32])].into());
+    let prepared = prepare(&observation).unwrap().unwrap();
+    assert_eq!(prepared["shell"], "bash");
+    assert_eq!(
+        prepared["run"],
+        "echo \"target=24.04\" >> \"$GITHUB_OUTPUT\"\n"
+    );
+    observation.steps.insert(
+        "record".into(),
+        runtime::Step {
+            outcome: "success".into(),
+            conclusion: "success".into(),
+            outputs: [("target".into(), "24.04".into())].into(),
+        },
+    );
+    assert!(prepare(&observation).is_err());
+    let changes = [
+        (0, Change::Completed(observation.clone())),
+        (1, Change::Completed(observation)),
+    ]
+    .into();
+    let report = plan
+        .prepare_step(&changes, 2, 0, &Observation::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["run"], "echo \"24.04\"");
+}
+
+#[test]
+fn step_failure_skips_implicit_success_and_resolves_cleanup_environment() {
+    let plan = fixture(
+        r#"on: workflow_dispatch
+env: {BASE: global}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env: {BASE: job}
+    steps:
+      - run: echo initial
+      - run: echo skip
+      - if: failure() && !cancelled()
+        env:
+          BASE: ${{ env.BASE }}-step
+        run: echo ${{ env.BASE }}-${{ job.status }}
+"#,
+    )
+    .unwrap();
+    let mut obs = Observation {
+        failed: true,
+        ..Default::default()
+    };
+    let prepare = |index, runtime: &Observation| {
+        plan.prepare_step(&BTreeMap::new(), 0, index, runtime)
+            .unwrap()
+    };
+    assert!(prepare(1, &obs).is_none());
+    assert_eq!(prepare(2, &obs).unwrap()["run"], "echo job-step-failure");
+    obs.env.insert("BASE".into(), "previous".into());
+    assert_eq!(
+        prepare(2, &obs).unwrap()["run"],
+        "echo previous-step-failure"
+    );
+}
