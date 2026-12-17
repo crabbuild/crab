@@ -37,7 +37,7 @@ const DEFAULT_AGENT_REBASE_RETRY_LIMIT: u32 = 256;
 /// Arguments for `crab push`.
 #[derive(Debug, Clone, Parser)]
 pub struct PushArgs {
-    /// Remote name or URL (default: upstream remote or "origin").
+    /// Git remote name or direct crab:// URL. Defaults to the Git push destination.
     pub remote: Option<String>,
 
     /// Refspecs to push (default: current branch).
@@ -97,7 +97,7 @@ pub struct PushArgs {
 }
 
 /// Summary payload for `--json` / `--jsonl` result events.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 pub struct PushSummaryPayload {
     /// Number of refs pushed.
     pub refs_pushed: u64,
@@ -1490,7 +1490,7 @@ fn validate_refspec_name(position: &str, name: &str) -> Result<()> {
 ///
 /// On `--features gix-facade`, resolves through `gix::Repository::head_ref()`.
 /// Default builds shell out to `git symbolic-ref HEAD`.
-fn current_branch() -> Option<String> {
+pub(super) fn current_branch() -> Option<String> {
     #[cfg(feature = "gix-facade")]
     {
         let repo = crate::git::facade::open().ok()?;

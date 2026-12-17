@@ -142,7 +142,7 @@ pub(super) async fn clone_repo(
     directory: &Path,
     json: bool,
 ) -> Result<()> {
-    let mut cmd = transport(host, generation, url).await?;
+    let mut cmd = transport(host, generation, url, Path::new(".")).await?;
     cmd.args(["clone", "--", url]).arg(directory);
     if json {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -178,8 +178,14 @@ pub(super) async fn remotes() -> Result<Vec<String>> {
         .collect())
 }
 
-async fn transport(host: &str, generation: Uuid, url: &str) -> Result<Command> {
+pub(super) async fn transport(
+    host: &str,
+    generation: Uuid,
+    url: &str,
+    root: &Path,
+) -> Result<Command> {
     let effective = git()
+        .current_dir(root)
         .args(["ls-remote", "--get-url", "--", url])
         .output()
         .await?;
@@ -196,7 +202,7 @@ async fn transport(host: &str, generation: Uuid, url: &str) -> Result<Command> {
         helper(host)?
     );
     let mut cmd = git();
-    cmd.args([
+    cmd.current_dir(root).args([
         "-c",
         "protocol.version=2",
         "-c",
@@ -237,7 +243,7 @@ pub(super) async fn checkout(
     }
     let reference = format!("refs/heads/{branch}");
     local(&["check-ref-format", &reference]).await?;
-    let fetch = transport(host, generation, url)
+    let fetch = transport(host, generation, url, Path::new("."))
         .await?
         .args([
             "fetch",

@@ -39,6 +39,14 @@ pub enum ServerError {
         #[source]
         source: Box<Self>,
     },
+    #[error(
+        "Created {url}. Check the source remote and branch before retrying publication. {source}"
+    )]
+    Publication {
+        url: String,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("Created {url}, but cloning failed. Retry with crab repo clone {target}")]
     Partial {
         url: String,
@@ -66,6 +74,7 @@ impl ServerError {
             Self::Rejected(409, _)
             | Self::Merged { .. }
             | Self::LabelBatch { .. }
+            | Self::Publication { .. }
             | Self::Partial { .. } => (3, "CRAB-E0088", ErrorCategory::Conflict),
             Self::Rejected(404, _) => (1, "CRAB-E0030", ErrorCategory::Permanent),
             Self::Rejected(..) | Self::Git(_) => (1, "CRAB-E0140", ErrorCategory::Permanent),
@@ -86,6 +95,9 @@ impl ServerError {
             } => serde_json::json!({"completed":completed,"stoppedAt":failed}),
             Self::Merged { oid, .. } => {
                 serde_json::json!({"outcome":"merged","mergeOid":oid,"cleanup":"unconfirmed"})
+            }
+            Self::Publication { url, .. } => {
+                serde_json::json!({"outcome":"created","url":url,"publication":"unconfirmed","automaticRetry":false})
             }
             Self::Partial { url, target, .. } => {
                 serde_json::json!({"outcome":"created","url":url,"retry":["crab","repo","clone",target]})

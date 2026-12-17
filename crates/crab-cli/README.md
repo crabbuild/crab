@@ -66,6 +66,51 @@ git push -u origin HEAD
   After an uncertain create result, inspect the name with `crab repo view`
   before attempting another write.
 
+## Publish through the selected Git remote
+
+`crab push` and `crab ship` use Git over HTTPS for a signed-in Crab Server
+remote and the native storage pipeline for `crab://`. The CLI checks an
+explicit target first, then `branch.<name>.pushRemote`, `remote.pushDefault`,
+`branch.<name>.remote` and `origin`. With none of these, the direct storage
+selector looks for a remote named `crab` or a single storage remote.
+
+**Mixed checkouts** previously preferred a storage remote over an HTTPS
+upstream. Choose the destination explicitly to publish to storage in such
+a checkout. A rejected hosted push never retries against the bucket.
+
+```sh
+crab push origin main
+crab push crab main
+```
+
+To publish the current committed branch of an existing Git worktree, run
+this from its root. Omit `--push` to attach the remote without uploading.
+The default remote name is `origin`. An existing name stops creation.
+
+```sh
+crab repo create team/models --private --source . --remote hosted --push
+crab push hosted
+```
+
+An initial push failure can leave the server repository and remote in
+place. Inspect both before retrying the push. Creation never replaces a
+remote or imports uncommitted files.
+
+For large hosted files, install Git LFS and set tracking before committing.
+Run these commands in a hosted clone with a file named `model.bin`.
+
+```sh
+git lfs install
+git lfs track "*.bin"
+crab ship .gitattributes model.bin -m "Publish model"
+```
+
+Hosted ship uses Git's index and commits staged changes. Review the index
+before shipping. A failed push leaves the local commit available for retry.
+Use `crab push` after resolving the failure. Use `crab auth setup-git` for
+ordinary Git outside the CLI. Direct Crab/Xet pointers depend on their own
+store. Copying a pointer alone cannot migrate a dataset to Crab Server.
+
 ## Administer hosted repositories
 
 Choose initial files from the server's template catalog. A license preview

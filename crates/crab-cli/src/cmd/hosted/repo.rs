@@ -41,6 +41,15 @@ pub enum Repo {
         /// Clone after creation.
         #[arg(long)]
         clone: bool,
+        /// Add the new repository as a remote in this existing worktree.
+        #[arg(long, value_name="DIR", conflicts_with_all=["clone", "add_readme", "gitignore", "license"])]
+        source: Option<PathBuf>,
+        /// Remote name to add in --source (default origin).
+        #[arg(long, requires = "source")]
+        remote: Option<String>,
+        /// Publish the current committed branch after creation.
+        #[arg(long, requires = "source")]
+        push: bool,
     },
     /// List repositories owned by an account or organization.
     List {
@@ -213,6 +222,17 @@ struct Repository {
     topics: Option<Vec<String>>,
 }
 
+pub(super) async fn require_push(client: &Client<'_>, full: &str) -> Result<()> {
+    let repo: Repository = client.get(&format!("/api/v3/repos/{full}")).await?;
+    repo.validate(client.host, full)?;
+    if repo.is_archived == Some(true) || !repo.permissions.is_some_and(|p| p["push"] == true) {
+        return Err(Error::Access(
+            "Repository is archived or the account lacks write access",
+        ));
+    }
+    Ok(())
+}
+
 impl Repository {
     fn validate(&self, host: &str, name: &str) -> Result<()> {
         let full = &self.name_with_owner;
@@ -357,11 +377,26 @@ impl Repo {
             public,
             description,
             initial,
+            source,
+            remote,
+            push,
             ..
         } = self
         {
+            let source = match source {
+                Some(path) => Some(
+                    super::source::Source::prepare(
+                        path,
+                        remote,
+                        push,
+                        &format!("https://{host}/{name}.git"),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
             let visibility = visibility(private, public, options.json)?;
-            create(
+            let repo = create(
                 &client,
                 login,
                 &name,
@@ -369,7 +404,17 @@ impl Repo {
                 description.as_deref(),
                 initial,
             )
-            .await?
+            .await?;
+            if let Some(source) = source {
+                source
+                    .attach(&host, login.generation, &repo.clone_url)
+                    .await
+                    .map_err(|source| Error::Publication {
+                        url: repo.url.clone(),
+                        source: Box::new(source),
+                    })?;
+            }
+            repo
         } else {
             let repo: Repository = client.get(&format!("/api/v3/repos/{name}")).await?;
             repo.validate(&host, &name)?;

@@ -287,7 +287,7 @@ state_key_file = "{root}/state"
             second = bob.sign_in(issuer, origin, "bob")
             collaborate(root, env, browser, credential, bob, second, admin=scenario == "repo-admin")
         else:
-            exercise(root, env, browser, credential, auth_only=scenario == "auth-only")
+            exercise(root, env, browser, credential, scenario=scenario)
 
 
 def isolated_client(root, env):
@@ -302,7 +302,7 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, auth_only):
+def exercise(root, env, browser, credential, *, scenario):
     token = credential["token"]
     credentials = [token.encode()]
     home, client = isolated_client(root, env)
@@ -337,7 +337,11 @@ def exercise(root, env, browser, credential, *, auth_only):
     def revoke(record):
         browser.request("/api/personal-access-tokens/" + record["id"], {}, "DELETE")
 
-    if auth_only:
+    if scenario == "publication":
+        from hosted_publication import publish
+        publish(home, run, cli, revoke, credential)
+        return
+    if scenario == "auth-only":
         replacement = browser.issue_token("CLI rotation", ["read:org"])
         credentials.append(replacement["token"].encode())
         login(replacement["token"])

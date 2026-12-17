@@ -498,6 +498,10 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
             ("repo delete team/demo --preview", "server.repo.delete"),
             ("repo fork team/demo --org research", "server.repo.fork"),
             ("repo sync team/demo -b main", "server.repo.sync"),
+            (
+                "repo create demo --source . --remote upstream --push --private",
+                "server.repo.create",
+            ),
             ("repo clone me/demo", "server.repo.clone"),
             (
                 "auth switch --hostname test.example --user bob",
@@ -563,6 +567,10 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
 fn collaboration_commands_reject_unsupported_and_conflicting_writes() {
     parse_cli_on_large_stack(|| {
         for args in [
+            "repo create demo --source . --clone",
+            "repo create demo --source . --license MIT",
+            "repo create demo --push",
+            "repo create demo --remote hosted",
             "repo delete",
             "repo delete team/demo --yes",
             "repo delete team/demo --preview --confirm expired",

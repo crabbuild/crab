@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -109,6 +109,10 @@ def round_trip(root, env):
     assert (root / "fresh/model.bin").read_bytes() == second
 
     env["HOME"] = str(root / "writer-home")
+    # In a mixed worktree the Git push default overrides the fetch upstream.
+    run("git", "remote", "add", "hosted", "https://host.invalid/alice/other.git", cwd=writer)
+    run("git", "config", "branch.main.remote", "hosted", cwd=writer)
+    run("git", "config", "remote.pushDefault", "origin", cwd=writer)
     third = os.urandom(4 * 1024 * 1024)
     (writer / "model.bin").write_bytes(third)
     run("crab", "ship", "model.bin", "-m", "Ship model", cwd=writer)
@@ -206,13 +210,17 @@ if __name__ == "__main__":
     scenario.add_argument("--web-login", dest="scenario", action="store_const", const="web-login", help="Approve CLI login through Chromium and exercise private Git")
     scenario.add_argument("--repo-admin", dest="scenario", action="store_const", const="repo-admin",
                           help="Exercise repository administration, Git and browser restoration")
+    scenario.add_argument("--publication", dest="scenario", action="store_const", const="publication",
+                          help="Publish code and a large Git LFS object through Crab Server")
     args = parser.parse_args()
     if (args.moto or args.scenario) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
-    if args.scenario == "repo-admin":
+    if args.scenario == "publication":
+        print("Hosted publication and large-file round trip passed")
+    elif args.scenario == "repo-admin":
         print("Repository administration and browser restoration passed")
     elif args.scenario == "web-login":
         print("Browser login and private Git round trip passed")

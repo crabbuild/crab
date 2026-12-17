@@ -799,7 +799,7 @@ enum Cmd {
     /// Manage immutable workflow artifacts and promotion labels.
     #[command(subcommand)]
     Artifacts(crab::cmd::artifacts::ArtifactsCommand),
-    /// Native concurrent push that bypasses git's serial remote helper protocol.
+    /// Publish through Crab Server HTTPS or directly to a crab:// storage remote.
     Push(crab::cmd::push::PushArgs),
     /// Git pull + automatic hydration of newly-fetched pointer blobs.
     ///
@@ -824,9 +824,7 @@ enum Cmd {
     },
     /// One-shot add + commit + push for quick file uploads.
     ///
-    /// Combines `crab add`, `git commit`, and `crab push` into a single
-    /// command. Ideal for ML/data workflows where you just want files
-    /// in the cloud without thinking in git primitives.
+    /// Stage with Git and Git LFS for Crab Server or native Crab for storage.
     Ship {
         /// Glob patterns to ship (e.g. `*.safetensors`, `.`).
         /// Defaults to `.` (all files) when omitted.
@@ -837,8 +835,7 @@ enum Cmd {
         /// Maximum number of concurrent file-processing tasks.
         #[arg(long, short = 'j', default_value_t = DEFAULT_FILE_PROCESSING_JOBS)]
         jobs: usize,
-        /// Push to this Git remote name or crab:// URL. Auto-detects a Crab
-        /// remote when omitted.
+        /// Push to this Git remote or crab:// URL. Defaults to the Git push destination.
         #[arg(long, value_name = "REMOTE")]
         remote: Option<String>,
         /// Push to this branch (default: current branch).
@@ -2843,7 +2840,7 @@ fn run(
         }
     }
 
-    let cli = if is_remote_helper {
+    let mut cli = if is_remote_helper {
         None
     } else if let Some(subcmd) = symlink_subcmd {
         let mut args = vec![OsString::from("crab"), OsString::from(subcmd)];
@@ -2855,7 +2852,18 @@ fn run(
     // Checkout files must never choose the server, identity, trust roots or
     // credential helper environment. Git owns the helper's protocol streams.
     let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
-    let hosted = matches!(command, Some(Cmd::Hosted(_)));
+    let mode = command.map_or(OutputMode::Text, Cmd::output_mode);
+    let schema = command.map_or("error", Cmd::schema_name);
+    let server_push = match cli.as_mut().and_then(|cli| cli.cmd.as_mut()) {
+        Some(Cmd::Push(args)) => crab::cmd::hosted::publication::route(&mut args.remote, false),
+        Some(Cmd::Ship {
+            remote, no_push, ..
+        }) => crab::cmd::hosted::publication::route(remote, *no_push),
+        _ => Ok(None),
+    }
+    .map_err(|e| (mode, schema, e))?;
+    let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
+    let hosted = matches!(command, Some(Cmd::Hosted(_))) || server_push.is_some();
     if !hosted && !matches!(command, Some(Cmd::SdkContentSource)) {
         load_env_layered();
     }
@@ -2893,16 +2901,10 @@ fn run(
         spawn_signal_handler(cancel.clone());
 
         if let Some(cli) = cli {
-            // Resolve the output mode and schema name before dispatching
-            // so we can emit a structured error envelope when a
-            // machine-mode command fails.
-            let mode = cli.cmd.as_ref().map_or(OutputMode::Text, Cmd::output_mode);
-            let schema = cli.cmd.as_ref().map_or("error", Cmd::schema_name);
-
             if !hosted {
                 crab::core::first_run::maybe_show_welcome(mode);
             }
-            run_cli_stub(cli, cancel)
+            run_cli_stub(cli, cancel, server_push)
                 .await
                 .map_err(|e| (mode, schema, e))
         } else {
@@ -3052,7 +3054,11 @@ async fn run_mirror_command(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
+async fn run_cli_stub(
+    cli: Cli,
+    cancel: CancellationToken,
+    server_push: Option<crab::cmd::hosted::publication::HostedPush>,
+) -> Result<ExitCode> {
     match cli.cmd {
         Some(Cmd::Hosted(command)) => {
             command.run(&cancel).await?;
@@ -4515,7 +4521,11 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
         }
         Some(Cmd::Push(ref args)) => {
             let _span = tracing::info_span!("push").entered();
-            crab::cmd::push::run_push(args, &cancel).await?;
+            if let Some(target) = server_push {
+                target.run(args, &cancel).await?;
+            } else {
+                crab::cmd::push::run_push(args, &cancel).await?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Pull {
@@ -4567,7 +4577,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
                 dry_run,
                 mode,
             };
-            crab::cmd::ship::run_ship(&args, &cancel).await?;
+            crab::cmd::ship::run_ship(&args, &cancel, server_push.as_ref()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Adopt {
