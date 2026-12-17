@@ -62,7 +62,7 @@ impl Enrollment {
             s.strip_prefix("sha256:")
                 .is_some_and(|v| blake3::Hash::from_hex(v).is_ok())
         };
-        if approval.profile != "crab-steps-v1"
+        if approval.profile != "crab-steps-v2"
             || approval.repository.is_nil()
             || approval.executor
                 != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()

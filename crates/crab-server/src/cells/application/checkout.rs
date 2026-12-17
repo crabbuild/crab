@@ -1,7 +1,6 @@
 //! Produce a one-commit Git pack for an authorized first checkout.
 use super::{Error, Result, actions::Run};
 use crate::server::Server;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use crab_remote_git::{
     DirectoryMetadata, EntryKind, GitPath, OperationContext, OperationKind, PageRequest,
     RemoteGitRepository, RepositoryOptions,
@@ -9,7 +8,9 @@ use crab_remote_git::{
 use gix_hash::ObjectId;
 use std::collections::BTreeSet;
 
-const PACK_LIMIT: u64 = 32 * 1024;
+const ENTRY_LIMIT: usize = 128;
+const BLOB_LIMIT: u64 = 2 * 1024 * 1024;
+const PACK_LIMIT: u64 = 512 * 1024;
 
 async fn select(
     git: &RemoteGitRepository,
@@ -27,13 +28,13 @@ async fn select(
         let page = snapshot
             .list_directory_with_metadata(
                 &path,
-                &PageRequest::new(12, None)?,
+                &PageRequest::new(ENTRY_LIMIT, None)?,
                 DirectoryMetadata::BlobSizes,
                 operation,
             )
             .await?;
         entries += page.items.len();
-        if page.next.is_some() || entries > 12 {
+        if page.next.is_some() || entries > ENTRY_LIMIT {
             return Ok(None);
         }
         for entry in page.items {
@@ -41,7 +42,7 @@ async fn select(
                 EntryKind::Tree => directories.push(entry.path),
                 EntryKind::Blob => {
                     bytes = bytes.saturating_add(entry.size.unwrap_or(u64::MAX));
-                    if bytes > PACK_LIMIT {
+                    if bytes > BLOB_LIMIT {
                         return Ok(None);
                     }
                 }
@@ -53,7 +54,7 @@ async fn select(
     Ok(Some(objects.into_iter().collect()))
 }
 
-pub(super) async fn pack(server: &Server, run: &Run) -> Result<String> {
+pub(super) async fn pack(server: &Server, run: &Run) -> Result<Vec<u8>> {
     let repo = server
         .repositories
         .by_id(run.key.repository)
@@ -85,8 +86,7 @@ pub(super) async fn pack(server: &Server, run: &Run) -> Result<String> {
         if pack.size() > PACK_LIMIT || pack.object_count() as usize != objects.len() {
             return Err(Error::Invalid("Unsupported Actions checkout pack"));
         }
-        let data = tokio::fs::read(pack.path()).await.map_err(Error::sdk)?;
-        Ok(STANDARD.encode(data))
+        tokio::fs::read(pack.path()).await.map_err(Error::sdk)
     }
     .await;
     permit.release().await;

@@ -472,7 +472,7 @@ impl PrepareStep {
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&input.run)
             || ctx.now_ms() >= input.run.queue_deadline_ms
             || !permits(ctx)?.contains(&input.job)
-            || serde_json::to_vec(&input.observation)?.len() > 2048
+            || serde_json::to_vec(&input.observation)?.len() > super::executor::OBSERVATION_BYTES
         {
             return Err(Error::RequestConflict);
         }

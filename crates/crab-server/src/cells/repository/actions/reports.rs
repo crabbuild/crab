@@ -5,13 +5,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use permits::{Assignment, Evidence, ExecutorPermit};
 
 const PREFIX: &str = "actions/v1/leases/";
-const LEASE_MS: i64 = 60_000;
+pub(in crate::cells) const LEASE_MS: i64 = 60_000;
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct Lease {
-    pub(super) until: i64,
-    deadline: i64,
-    sequence: u64,
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(in crate::cells) struct Lease {
+    pub(in crate::cells) until: i64,
+    pub(in crate::cells) deadline: i64,
+    pub(in crate::cells) sequence: u64,
 }
 
 impl Lease {

@@ -27,11 +27,7 @@ const SOURCE_RETENTION_MS: i64 = 1000;
 
 const STATE: &str = "actions/v1/state";
 const WAKE: &str = "actions/v1/wake/";
-#[cfg(not(test))]
 const QUEUE_MS: i64 = 3_600_000;
-// Exercise both native alarms and the terminal receipt without waiting an hour.
-#[cfg(test)]
-const QUEUE_MS: i64 = 45_000;
 
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -508,6 +504,12 @@ impl Mutation for Admit {
         {
             run.enrollment = Some(enrollment.to_owned());
             run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
+        }
+        // Only idle admission fixtures accelerate queue expiry. Enrolled
+        // tests exercise the real lease and must span multiple renewals.
+        #[cfg(test)]
+        if run.enrollment.is_none() {
+            run.queue_deadline_ms = now + 45_000;
         }
         let mut entry = Entry {
             run: run.clone(),

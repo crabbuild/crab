@@ -94,7 +94,7 @@ impl Read for Authority {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6110;
     type Input = Assignment;
-    type Output = Option<(Evidence, i64)>;
+    type Output = Option<(Evidence, reports::Lease)>;
 
     fn execute(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<Self::Output> {
         let id = assignment.run.key.run;
@@ -127,7 +127,11 @@ impl Read for Authority {
         }
         Ok(Some((
             saved.evidence,
-            lease.until.min(executor.expires_ms()),
+            reports::Lease {
+                until: lease.until.min(executor.expires_ms()),
+                deadline: lease.deadline.min(executor.expires_ms()),
+                ..*lease
+            },
         )))
     }
 }

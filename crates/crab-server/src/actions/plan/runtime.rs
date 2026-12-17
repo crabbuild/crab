@@ -111,6 +111,8 @@ pub(crate) struct Instruction {
     pub step: Option<Fields>,
     id: Option<String>,
     pub count: usize,
+    #[serde(skip)]
+    pub output_files: bool,
 }
 
 impl Plan {
@@ -174,6 +176,12 @@ impl Plan {
                 prepared = Some(Instruction {
                     step,
                     id: job["steps"][index]["id"].as_str().map(str::to_owned),
+                    output_files: job["outputs"].as_object().is_some_and(|outputs| {
+                        outputs
+                            .values()
+                            .filter_map(Value::as_str)
+                            .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
+                    }),
                     count: job["steps"].as_array().ok_or("missing steps")?.len(),
                 });
             }

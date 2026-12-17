@@ -8,6 +8,8 @@ use cellar::sdk::{
     containers::{SandboxAllocation, SandboxAllocationState, SandboxCatalog},
 };
 
+pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
+
 // Both the parent and the ledger compare all immutable Cellar fields.
 // A name can be reused after deletion and never identifies a generation alone.
 pub(super) fn same_child(mut original: SandboxAllocation, current: &SandboxAllocation) -> bool {
@@ -113,6 +115,35 @@ pub(super) struct Progress {
     pub terminated: bool,
 }
 
+pub(super) async fn publish(
+    ctx: &Context,
+    child: &SandboxAllocation,
+    path: &str,
+    bytes: &[u8],
+) -> <HandlerFuture<()> as std::future::Future>::Output {
+    // Docker archive writes land below runsc's private root overlay.
+    // Publish inside that overlay with fixed code. Workflow data is a
+    // separate argument, never executable text in the delivery helper.
+    let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.from(process.argv[2],"base64"),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
+    let cmd = json!([
+        "/usr/bin/env",
+        "-i",
+        "/probe/runtime/bin/node",
+        "-e",
+        writer,
+        path,
+        STANDARD.encode(bytes)
+    ]);
+    let request = json!({"options":{"cmd":cmd},"max_bytes":1024});
+    let delivery = SandboxCatalog::open(ctx)?
+        .execute_child(ctx, child, "container.exec_output", request)
+        .await?;
+    if delivery["exit_code"] != 0 {
+        return Err(std::io::Error::other("Actions sandbox delivery failed").into());
+    }
+    Ok(())
+}
+
 // A reply can be lost after the process consumes its input. Retry only
 // the same numbered file. The running command reads each slot just once.
 pub(super) fn resume(
@@ -135,26 +166,7 @@ pub(super) fn resume(
         }
         let next = index + 1;
         let path = format!("/tmp/job/step-{next}");
-        // Docker archive writes land below runsc's private root overlay.
-        // Publish inside that overlay with fixed code. Workflow data is a
-        // separate argument, never executable text in the delivery helper.
-        let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.from(process.argv[2],"base64"),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
-        let cmd = json!([
-            "/usr/bin/env",
-            "-i",
-            "/probe/runtime/bin/node",
-            "-e",
-            writer,
-            path,
-            STANDARD.encode(bytes)
-        ]);
-        let request = json!({"options":{"cmd":cmd},"max_bytes":1024});
-        let delivery = SandboxCatalog::open(&ctx)?
-            .execute_child(&ctx, &child, "container.exec_output", request)
-            .await?;
-        if delivery["exit_code"] != 0 {
-            return Err(std::io::Error::other("Actions step delivery failed").into());
-        }
+        publish(&ctx, &child, &path, &bytes).await?;
         saved["index"] = json!(next);
         saved["data"] = json!("");
         storage.put_json(&key, &saved)?;
@@ -236,7 +248,7 @@ pub(super) fn advance(
             if frame["channel"] != "stdout"
                 || frame["sequence"] != sequence
                 || frame["chunk_digest"] != digest
-                || data.len() + bytes.len() > 2049
+                || data.len() + bytes.len() > OBSERVATION_BYTES + 1
             {
                 return Err(invalid().into());
             }
