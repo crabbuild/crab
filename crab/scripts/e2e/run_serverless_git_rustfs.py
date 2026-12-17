@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -145,7 +145,7 @@ def round_trip(root, env):
         assert result.returncode != 0 and error in result.stderr, target
 
 
-def main(root, binary, hosted_server=None, moto=False, auth_only=False, collaboration=False):
+def main(root, binary, hosted_server=None, moto=False, auth_only=False, collaboration=False, web_login=False):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -182,7 +182,8 @@ def main(root, binary, hosted_server=None, moto=False, auth_only=False, collabor
                                 "create-bucket", "--bucket", "crab-test"], cwd=root, env=env,
                                check=True, timeout=30, stdout=subprocess.DEVNULL)
                 from hosted_git import hosted_round_trip
-                hosted_round_trip(root, env, hosted_server, auth_only=auth_only, collaboration=collaboration)
+                hosted_round_trip(root, env, hosted_server, auth_only=auth_only, collaboration=collaboration,
+                                  web_login=web_login)
             else:
                 round_trip(root, env)
         finally:
@@ -203,13 +204,16 @@ if __name__ == "__main__":
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--collaboration", action="store_true", help="Run the two-account issue, review and merge scenario")
     scenario.add_argument("--auth-only", action="store_true", help="Exercise server authentication without creating repositories")
+    scenario.add_argument("--web-login", action="store_true", help="Approve CLI login through Chromium and exercise private Git")
     args = parser.parse_args()
-    if (args.auth_only or args.moto or args.collaboration) and not args.server:
+    if (args.auth_only or args.moto or args.collaboration or args.web_login) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
     with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.auth_only, args.collaboration)
-    if args.collaboration:
+        main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.auth_only, args.collaboration, args.web_login)
+    if args.web_login:
+        print("Browser login and private Git round trip passed")
+    elif args.collaboration:
         print("Hosted collaboration passed")
     elif args.auth_only:
         print("Crab Server authentication passed")

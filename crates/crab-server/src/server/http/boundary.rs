@@ -179,7 +179,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let git_request = crate::git::transport_tail(request.uri().path()).is_some();
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
-            || crate::auth::scim::machine_path(request.uri().path());
+            || crate::auth::scim::machine_path(request.uri().path())
+            || crate::auth::device::machine_path(request.method(), request.uri().path());
     let dataset_request = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD

@@ -2,6 +2,7 @@
 mod api;
 mod client;
 mod collaboration;
+mod device;
 mod git;
 mod issue;
 mod label;
@@ -95,10 +96,16 @@ pub struct Options {
 
 #[derive(Subcommand)]
 pub enum Auth {
-    /// Sign in using a personal access token from Crab Server Settings.
+    /// Sign in through the browser or supply a personal access token.
     Login {
-        /// Read a token from standard input instead of a hidden prompt.
+        /// Request browser approval, including from scripts.
+        #[arg(short = 'w', long)]
+        web: bool,
+        /// Show the verification link and code without opening a browser.
         #[arg(long)]
+        headless: bool,
+        /// Read a token from stdin or a hidden terminal prompt.
+        #[arg(long, conflicts_with_all = ["web", "headless"])]
         with_token: bool,
     },
     /// Verify the signed-in account and granted permissions online.
@@ -164,15 +171,15 @@ fn replace(host: &str, expected: Option<Uuid>, login: Option<ServerLogin>) -> Re
     tokio::task::block_in_place(|| Ok(ServerLogins::open()?.replace(host, expected, login)?))
 }
 
-fn token_input(with_token: bool, json: bool) -> Result<String> {
-    let token = if with_token && !io::stdin().is_terminal() {
+fn token_input(json: bool) -> Result<String> {
+    let token = if !io::stdin().is_terminal() {
         let mut token = String::new();
         io::stdin().take(8193).read_to_string(&mut token)?;
         if token.len() > 8192 {
             return Err(Error::Input("Token input too large"));
         }
         token.trim_end_matches(['\r', '\n']).to_owned()
-    } else if !with_token && !json && io::stdin().is_terminal() && io::stderr().is_terminal() {
+    } else if !json && io::stderr().is_terminal() {
         eprint!("Personal access token: ");
         console::Term::stderr().read_secure_line()?
     } else {
@@ -306,13 +313,36 @@ impl Auth {
                 || println!("Switched to {} on {host}", viewer.login),
             );
         }
-        if let Self::Login { with_token } = self {
+        if let Self::Login {
+            web,
+            headless,
+            with_token,
+        } = self
+        {
             let host = hostname.ok_or(Error::Input(
                 "Specify the Crab Server host with --hostname HOST",
             ))?;
             let accounts = snapshot()?;
-            let token = tokio::task::block_in_place(|| token_input(with_token, options.json))?;
+            let token = if with_token {
+                tokio::task::block_in_place(|| token_input(options.json))?
+            } else if web
+                || headless
+                || (!options.json && io::stdin().is_terminal() && io::stderr().is_terminal())
+            {
+                device::login(host, headless).await?
+            } else {
+                return Err(Error::Input(
+                    "Specify --web, --headless or --with-token for non-interactive login",
+                )
+                .into());
+            };
             let viewer = Client::new(host, &token)?.viewer().await?;
+            if !with_token && viewer.scopes != ["repo", "read:org"] {
+                return Err(Error::Access(
+                    "Browser login scopes differ from the approved request. Revoke the token in Settings.",
+                )
+                .into());
+            }
             let login = ServerLogin {
                 login: viewer.login.clone(),
                 node_id: viewer.node_id,

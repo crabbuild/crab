@@ -491,6 +491,8 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
                 "auth switch --hostname test.example --user bob",
                 "server.auth.switch",
             ),
+            ("auth login --web", "server.auth.login"),
+            ("auth login --web --headless", "server.auth.login"),
             ("org list", "server.org.list"),
             ("label list", "server.label.list"),
             ("label create bug --color ff0000", "server.label.create"),
@@ -549,6 +551,8 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
 fn collaboration_commands_reject_unsupported_and_conflicting_writes() {
     parse_cli_on_large_stack(|| {
         for args in [
+            "auth login --web --with-token",
+            "auth login --headless --with-token",
             "pr review 1 --approve --request-changes",
             "pr merge 1 --rebase --squash",
             "pr merge 1 --admin",

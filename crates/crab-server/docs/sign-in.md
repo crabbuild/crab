@@ -497,6 +497,35 @@ revision stay invalid after reactivation. See [the operations runbook](../deploy
 to the authenticated browser itself. Anonymous, local and credential-only
 principals receive a null sign-in ID. Draft ownership remains account-bound. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
 
+## Crab CLI browser approval
+
+Configure browser sign-in, a canonical HTTPS public URL and a shared
+`auth.state_key_file`. Prepare the account audit and credential authorities
+as described below. All serving peers need the same keys and auth store.
+Local mode does not offer device approval.
+
+Run `crab auth login --hostname git.example.com --web` or use `--headless`
+to open the link on a different device. At `/-/login/device`, sign in,
+enter the code from your own terminal and check the account, server and
+permissions. Choose **Approve sign-in** or **Deny**. Opening the page
+or reviewing a code grants no access. Codes expire after ten minutes.
+
+The public client `crab-cli` starts with `POST /login/device/code` and
+polls `POST /login/oauth/access_token` every five seconds, increasing the
+delay on `slow_down`. Neither endpoint authenticates with browser cookies.
+Preview and decision require a browser session, matching Origin and CSRF
+proof. Each peer admits up to 60 starts, 120 combined browser attempts
+and 7,200 polls per minute. Expired records are reused on demand.
+
+Only the terminal holding the device secret can claim an approved request.
+The server rechecks the approving session and account revision before issuing
+a one-day personal access token with `repo` and `read:org`. Settings lists
+the token as **Crab CLI** followed by the request UUID. After issuance,
+browser logout and CLI logout leave the token valid until expiry or revocation.
+If the final response is lost, inspect Settings for an outstanding request or
+unused token and cancel or revoke it before restarting. Neither the browser
+nor another poll can recover the secret.
+
 ## Exact PAT/S3 request recovery
 
 `PersonalTokenCreateRequest` retains `name`, `scopes`, `expires_in_days` and adds

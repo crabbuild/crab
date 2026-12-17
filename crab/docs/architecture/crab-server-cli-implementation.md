@@ -22,8 +22,15 @@ keeps one active identity and saved identities per origin in the encrypted
 map. Signing in again replaces the token for that identity.
 `auth switch --hostname HOST --user LOGIN` validates the target before
 changing the generation shared by Git and the API. Logout forgets all local
-identities for the selected host. Browser device authorization is still planned.
-Personal token issuance and revocation remain browser operations in Settings.
+identities for the selected host.
+
+Phase E also adds [browser approval](../../../crates/crab-server/docs/sign-in.md#crab-cli-browser-approval).
+Interactive login defaults to `--web`. The [CLI](../../../crates/crab-cli/src/cmd/hosted/device.rs)
+prints a code and a same-origin URL on stderr. Use `--headless` to skip browser
+launch. The [consent page](../../../packages/ui/src/app/device-login.tsx) asks
+for explicit approval. The [server](../../../crates/crab-server/src/auth/device.rs)
+issues a one-day `repo read:org` token through the same authority as Settings.
+Manual login with `--with-token` remains available.
 See the [CLI reference](https://crab.build/docs/cli/reference/crab-auth).
 
 Phases C and D now include [Git credentials](../../../crates/crab-cli/src/cmd/hosted/git.rs)
@@ -61,8 +68,8 @@ After merge the CLI refreshes the preview and posts the source UUID, version,
 saved head and request ID to the same path. A cleanup retry cannot merge a
 second time. The CLI refuses fork deletion and stacked-branch retargeting.
 
-The wider qualification matrix below remains open, including browser
-approval, cross-peer recovery, stacked-branch retargeting, interrupted
+The wider qualification matrix below remains open, including live multi-peer
+failover, stacked-branch retargeting, interrupted
 operations, packaged upgrades and the extended domains in I–N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
@@ -74,12 +81,22 @@ The third runs that same scenario with an in-memory S3 emulator. It still
 executes the real CLI, Git and Crab Server binaries. The fourth runs the
 two-account collaboration test on RustFS.
 
+The final [browser scenario](../../scripts/e2e/hosted_device.mjs) needs Node.js,
+the UI dependencies and Playwright Chromium. It uses an isolated HOME,
+captures the OS browser launch and drives the embedded page. The test pauses
+the terminal after preview so Crab Server can restart between approval and
+redemption. It checks denial, a private push and fresh clone, switching between
+two accounts, and revocation for both Git and the API.
+
 ```sh
 cargo build --locked -p crab-cli --bin crab -p crab-server --bin crab-server
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --moto
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --collaboration
+export PLAYWRIGHT_BROWSERS_PATH="$TMPDIR/crab-browsers"
+packages/ui/node_modules/.bin/playwright install chromium --only-shell
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
 ```
 
 The sections below describe the complete target, including remaining work.
@@ -535,10 +552,10 @@ client. The following routes are new. Use the existing browser sign-in,
 [account issuance](../../../crates/crab-server/src/auth/account_credentials/authority.rs).
 Keep credential creation authorized by the approving browser session only.
 
-| Stage | Proposed contract |
+| Stage | Device login contract |
 | --- | --- |
 | Start | `POST /login/device/code` accepts client ID and bounded scopes. Return a one-time device code, user code, same-origin verification URI, 600-second expiry and 5-second interval. Use no-store responses. |
-| Verify | `GET /login/device` opens the embedded UI. After sign-in and code entry, a session-bound `POST /api/cli/device/preview` returns host, identity, scopes, lifetime and a confirmation reference bound to this attempt. Require explicit consent. Do not approve on page load. |
+| Verify | `GET /-/login/device` opens the embedded UI. The unprefixed `/login/device` remains available to a repository named `device` under `login`. After sign-in and code entry, a session-bound `POST /api/cli/device/preview` returns host, identity, scopes, lifetime and a confirmation reference bound to this attempt. Require explicit consent. Do not approve on page load. |
 | Decide | `POST /api/cli/device/decision` requires browser session, Origin and CSRF proof. Bind the approved request to the account, sign-in, account revision, credential request UUID, scope and expiry. A PAT cannot approve, list or mint credentials. |
 | Redeem | `POST /login/oauth/access_token` accepts the device grant type, client ID and device code. Only one claimant may redeem approval. Revalidate the original session and lifecycle at issuance. Return a short-lived scoped PAT once as the Bearer access token. Verify it with `/api/v3/user` before storing. |
 | Stop | Pending polls respect the interval, increasing by five seconds on `slow_down`. Back off on timeouts. Denial, expiry and interruption stop the client. When the flow is unavailable, the CLI reports the unsupported operation and instructions for explicit token login. |
@@ -551,6 +568,17 @@ request rules only to the start and redemption POST endpoints. Require
 Origin and CSRF checks on preview and decision. Consume the confirmation
 reference on decision. Limit outstanding flows and reclaim
 expired records with bounded work. No background client polling after exit.
+
+**Storage budget.** Each origin uses 4,096 fixed slots under its auth prefix,
+each capped at 2 KiB on read. No per-repository work, background cleanup or
+idle requests. At either repository size a typical approved flow adds four
+slot GETs and three conditional PUTs for start, preview, decision and claim.
+Allocation allows up to four attempts on collisions. Each additional pending
+poll adds one GET and zero writes, with at most 120 scheduled polls per flow.
+No slot HEAD, LIST or DELETE is required. These counts exclude transport
+retries, session and account checks, credential issuance and API verification.
+The [request-count test](../../../crates/crab-server/src/auth/device_tests.rs)
+checks the pending path at the storage boundary.
 
 At redemption load the approving session through its stored internal
 reference. Use the existing issuance authority with the frozen request.

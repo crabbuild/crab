@@ -34,6 +34,7 @@ pub(crate) async fn serve(request: Request) -> Response {
         ]
         | ["-", "notifications", "watched" | "subscriptions"]
         | ["-", "repositories", "personal" | "new" | "import"]
+        | ["-", "login", "device"]
         | ["-", "organizations", "new"]
         | [
             "-",

@@ -374,23 +374,8 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<PersonalTokenCreateRequest>,
 ) -> Result<(StatusCode, Json<PersonalTokenCreation>), AuthError> {
-    let (auth, identity, session) = manager(&server, &principal).await?;
-    match auth
-        .issue_credential(&identity, session, request.input()?, |id| {
-            let token = format!(
-                "{PREFIX}{}.{}",
-                id.simple(),
-                blake3::Hash::from_bytes(rand::random())
-            );
-            (
-                SecretMaterial::PersonalToken {
-                    digest: key(&token),
-                },
-                token,
-            )
-        })
-        .await?
-    {
+    let (auth, _, session) = manager(&server, &principal).await?;
+    match issue(auth, session, &request).await? {
         credentials::authority::Creation::Issued(value) => Ok((
             StatusCode::CREATED,
             Json(PersonalTokenCreation::Issued {
@@ -405,6 +390,27 @@ async fn create(
             Json(PersonalTokenCreation::Existing { request }),
         )),
     }
+}
+
+pub(super) async fn issue(
+    auth: &Authentication,
+    session: &super::Session,
+    request: &PersonalTokenCreateRequest,
+) -> Result<credentials::authority::Creation, AuthError> {
+    auth.issue_credential(&session.identity, session, request.input()?, |id| {
+        let token = format!(
+            "{PREFIX}{}.{}",
+            id.simple(),
+            blake3::Hash::from_bytes(rand::random())
+        );
+        (
+            SecretMaterial::PersonalToken {
+                digest: key(&token),
+            },
+            token,
+        )
+    })
+    .await
 }
 
 async fn status(

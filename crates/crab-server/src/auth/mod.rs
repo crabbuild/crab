@@ -6,6 +6,7 @@ mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
 pub(crate) mod deploy_tokens;
+pub(crate) mod device;
 mod flows;
 mod git_tokens;
 mod http;
@@ -347,6 +348,7 @@ pub(crate) struct Authentication {
     xet_key: Option<[u8; 32]>,
     credential_key: Option<[u8; 32]>,
     scim_key: Option<blake3::Hash>,
+    device_admission: Mutex<device::Admission>,
     scim_admission: Semaphore,
     admission: Semaphore,
     logout_admission: Semaphore,
@@ -451,6 +453,7 @@ impl Authentication {
             credential_key,
             xet_key,
             scim_key,
+            device_admission: Mutex::default(),
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
             logout_admission: Semaphore::new(4),
@@ -620,6 +623,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
                 .delete(revoke_git_tokens)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
+        .merge(device::routes())
         .merge(personal_tokens::routes())
         .merge(s3_keys::routes())
         .route("/api/session", get(session))

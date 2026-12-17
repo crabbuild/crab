@@ -11,25 +11,34 @@ meta:
 
 ## Sign in to Crab Server
 
-Create a personal access token in Crab Server Settings. Grant only the scopes
-you need. Private repositories and writes require `repo`. Organization
-membership queries use `read:org`. The server also checks account permissions.
-A repository Git token cannot sign in to the API.
+Interactive login opens Crab Server in your browser. Enter the code from
+your own terminal within ten minutes. Check the host, account and permissions
+before approving. Crab CLI receives a personal access token valid for one day.
+The `repo` scope allows private repository access and writes within your role.
+The `read:org` scope allows organization membership queries.
 
 ```bash
-crab auth login --hostname git.example.com
+crab auth login --hostname git.example.com --web
 crab auth status --json
 crab api user
 ```
 
-The interactive prompt hides your token. For scripts, pipe a single token
+Use `--headless` to print the verification link and code without opening a
+browser. If sign-in is interrupted after approval, check personal access
+tokens in Settings and revoke any unused **Crab CLI** token before retrying.
+
+For narrower access or servers without browser approval, create a personal
+access token in Settings. Use `--with-token` for a hidden prompt. A repository
+Git token cannot sign in to the API. For scripts, pipe a single token
 from your secret manager into `crab auth login --hostname git.example.com --with-token`.
 Keep it out of command arguments and URLs. The host must be an HTTPS hostname
 with an optional port, such as `git.example.com:8443`. Omit the scheme and path.
 With multiple signed-in hosts, pass `--hostname` to select one.
 
 Login checks the account and scopes online before replacing the encrypted
-local login for that host. To rotate a token, repeat login with a new token,
+local login for that account. Use
+`crab auth switch --hostname git.example.com --user alice` to select a saved
+identity for both Git and the API. To rotate a token, repeat login with a new token,
 check `crab auth status`, then revoke the old token in Settings. A failed login
 leaves the previous selection intact. Status always checks with the server.
 
@@ -37,7 +46,7 @@ leaves the previous selection intact. Status always checks with the server.
 crab auth logout --hostname git.example.com
 ```
 
-Logout clears the selected local credential. Revoke the token in Settings to
+Logout clears all saved accounts for that host. Revoke the token in Settings to
 invalidate it on every machine. Server logout leaves storage logins intact.
 
 ## Call the server API
