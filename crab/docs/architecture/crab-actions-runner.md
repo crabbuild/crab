@@ -1705,12 +1705,46 @@ streamed the next job, sealed both logs and verified the deleted generation
 after handoff. No containers or custom bridges remained. These were two
 nodes on one host using a local SQLite bucket.
 
+#### Recovery across two hosts
+
+The ignored `host::live_parent_handoff_between_hosts` case in the
+[host fixture](../../../crates/crab-server/tests/actions/runsc/host.rs)
+uses two isolated Linux hosts with independent disks. Only the runner
+has the test images, gVisor and Engine service. The API starts the parent,
+the runner executes the fixed `lost` job and the surviving parent observes
+the same target and unread frame without another submission.
+
+Use fresh working directories on both hosts. Connect each loopback peer
+to its opposite host with private port forwards. The runner listens on
+19881 and the API on 19882. Forward 19880 on both hosts to the same empty,
+disposable S3 emulator with a bucket named `actions-fleet` in `us-east-1`.
+Verify conditional creation and ETag replacement, including stale writes.
+The fixture uses test-only identities. Never expose these ports or reuse
+a backend between trials.
+
+1. Write `runner` or `api` to the local `role` file. On the API write
+   the runner's two image IDs (probe then fence, whitespace separated)
+   to `images`. Start the identical probe on both hosts with
+   `./cellar-runsc --ignored --exact host::live_parent_handoff_between_hosts --nocapture`.
+2. Wait for both `ready` files. Create `begin` on the API. Once the API
+   writes `witness`, create `running` on the runner. After `checked`,
+   copy the witness to the runner. It is used only for final assertions.
+3. For a handoff, create `release` on the API and require a clean exit.
+   For abrupt loss, power off the disposable API VM instead, verify it is
+   stopped and allow the 10-second serving lease to expire. Create `recover`
+   on the runner. Require the runner test to pass and the test containers
+   and bridges to be gone. Bound each process externally to 215 seconds.
+
+With Cellar 0.2.2, two ARM64 Linux VMs and Moto 5.2.7, the runner passed
+after planned handoff in 23.19 seconds and abrupt API VM loss in 53.42
+seconds. The serving peer changed from `api` to `runner`. The container ID,
+catalog allocation, execution target and unread frame matched. This covers
+loss of the orchestration host with a surviving executor and object store.
+
 #### Remaining Cellar gates
 
-These recovery cases cover process loss with local state and a surviving
-daemon. Burst PID pressure, sustained fleet handoff, unresolved daemon
-creates, machine loss, cross-host placement,
-production-profile pressure, broader traffic checks and credential tracing
+Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
+execution-host loss, production-profile pressure, broader traffic checks and credential tracing
 remain open. Two release constraints also block production readiness.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
