@@ -2088,9 +2088,28 @@ terminal run with the claim released. Check for leftover containers,
 cgroups and test bridges before discarding the guest. This environment
 uses in-memory Git storage and local Cell buckets.
 
-On 2026-12-17 the Linux ARM64 server test passed twice on Cellar 0.2.2
-in 40.32 and 49.95 seconds. Both runs selected Node 22 offline and
-completed on the original commit. The containers and their cgroups were
+The renewable profile adds 24 files under a directory and a 144 KiB
+random payload. It verifies the payload size and a nested file, then
+sleeps for 65 seconds within one step. The server must renew the
+60-second lease to complete. A first trial polling every 500 ms exceeded
+the budget with 857 GET and 228 HEAD requests. The fixture now polls
+at the normal three-second dispatcher interval with the same request caps.
+On 2026-12-17 both long trials passed in 115.54 and 105.71 seconds on
+the stack built against `4d6afabfa68`. The container and cgroup were
+absent before removing the empty host-labelled bridges after each trial.
+The shutdown alarm warning below remained present.
+
+The separate `disconnected_collector_stops_the_command_group_without_parent_calls`
+test withholds all parent operations for 12 seconds after managed submit.
+The group created a start marker and never wrote the delayed marker.
+The collector exited with code 1 and no output before any cancellation
+or cleanup. This case, workspace replay and expiry retirement passed
+together in 68.51 seconds on Linux ARM64 with Cellar 0.2.2. The fixture
+simulates loss of parent calls without partitioning the fleet network.
+
+The earlier short Linux ARM64 server test passed twice on Cellar 0.2.2
+on 2026-12-17 in 40.32 and 49.95 seconds. Both runs selected Node 22
+offline and completed on the original commit. The containers and their cgroups were
 absent after shutdown. The test operator removed the two empty,
 host-labelled bridges after each run. Cellar logged missing committed
 wake sources at shutdown. These trials do not qualify restart or failover.
@@ -2104,8 +2123,10 @@ provider. Range reads are a subset of GETs. Cell replication is separate.
 
 | Trial | GET | Range | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| First | 444 | 60 | 92 | 88 | 24 | 0 | 273,464 | 46,051 |
-| Repeat | 460 | 63 | 97 | 95 | 26 | 0 | 286,659 | 48,153 |
+| Renewable | 341 | 66 | 56 | 95 | 26 | 0 | 720,761 | 51,708 |
+| Renewable repeat | 345 | 65 | 58 | 95 | 26 | 0 | 723,169 | 51,719 |
+| Short | 444 | 60 | 92 | 88 | 24 | 0 | 273,464 | 46,051 |
+| Short repeat | 460 | 63 | 97 | 95 | 26 | 0 | 286,659 | 48,153 |
 
 The test caps combined GET and HEAD at 1,024, PUT at 256, LIST at 64,
 DELETE at 96, reads at 16 MiB and writes at 4 MiB for this sequence.
