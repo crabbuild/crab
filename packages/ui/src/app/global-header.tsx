@@ -75,7 +75,10 @@ import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
 import type { CodeThemes } from "@/lib/code-theme";
 import type { AvatarConfig, Organization, Session } from "@/lib/contracts";
-import { organizationHref } from "@/lib/organization-route";
+import {
+  organizationHref,
+  validOrganizationHandle,
+} from "@/lib/organization-route";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
 import crabMark from "../../../web/crab.optimized.svg";
@@ -286,54 +289,75 @@ export function GlobalHeader({
             <img className="brand-mark" src={crabMark} alt="" />
           </Link>
           {repo ? (
-            <div className="global-repository">
-              <RepoIcon
-                size={16}
-                className="hidden shrink-0 sm:inline-block"
-                aria-hidden="true"
-              />
-              {repositoryOrganization ? (
-                <h1 className="flex min-w-0 items-center gap-1 overflow-hidden">
-                  <Link
-                    className="truncate"
-                    href={organizationHref(
-                      repositoryOrganization,
-                      "?tab=repositories",
-                    )}
+            (() => {
+              const ownerHref = repositoryOrganization
+                ? organizationHref(repositoryOrganization, "?tab=repositories")
+                : validOrganizationHandle(repo.owner)
+                  ? `/${encodeURIComponent(repo.owner.toLowerCase())}`
+                  : undefined;
+              const ownerLabel = repositoryOrganization
+                ? repositoryOrganization.name
+                : repo.owner;
+              const RepoVisibilityIcon =
+                repo.visibility === "public" ? RepoIcon : LockIcon;
+              return (
+                <div className="global-repository">
+                  <RepoVisibilityIcon
+                    size={16}
+                    className="hidden shrink-0 text-muted-foreground sm:inline-block"
+                    aria-hidden="true"
+                  />
+                  {ownerHref ? (
+                    <h1 className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                      <Link className="global-repository-link" href={ownerHref}>
+                        <bdi>{ownerLabel}</bdi>
+                      </Link>
+                      <span
+                        className="shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      >
+                        /
+                      </span>
+                      <Link
+                        className="global-repository-link"
+                        href={repoHref(repo)}
+                      >
+                        <strong>{repo.name}</strong>
+                      </Link>
+                    </h1>
+                  ) : (
+                    <h1 className="min-w-0 flex-1">
+                      <Link className="block truncate" href={repoHref(repo)}>
+                        {repo.owner} <span aria-hidden="true">/</span>{" "}
+                        <strong>{repo.name}</strong>
+                      </Link>
+                    </h1>
+                  )}
+                  <Badge
+                    variant="outline"
+                    className="hidden shrink-0 sm:inline-flex"
                   >
-                    <bdi>{repositoryOrganization.name}</bdi>
-                  </Link>{" "}
-                  <span className="shrink-0" aria-hidden="true">
-                    /
-                  </span>{" "}
-                  <Link className="truncate" href={repoHref(repo)}>
-                    <strong>{repo.name}</strong>
-                  </Link>
-                </h1>
-              ) : (
-                <h1 className="min-w-0 flex-1">
-                  <Link className="block truncate" href={repoHref(repo)}>
-                    {repo.owner} <span aria-hidden="true">/</span>{" "}
-                    <strong>{repo.name}</strong>
-                  </Link>
-                </h1>
-              )}
-              {repo.archived && (
-                <Badge variant="outline" className="hidden sm:inline-flex">
-                  Archived
-                </Badge>
-              )}
-              {repo.is_template && (
-                <Badge variant="outline" className="hidden sm:inline-flex">
-                  Template
-                </Badge>
-              )}
-              {repo.visibility === "public" && (
-                <Badge variant="outline" className="hidden sm:inline-flex">
-                  Public
-                </Badge>
-              )}
-            </div>
+                    {repo.visibility === "public" ? "Public" : "Private"}
+                  </Badge>
+                  {repo.archived && (
+                    <Badge
+                      variant="outline"
+                      className="hidden shrink-0 sm:inline-flex"
+                    >
+                      Archived
+                    </Badge>
+                  )}
+                  {repo.is_template && (
+                    <Badge
+                      variant="outline"
+                      className="hidden shrink-0 sm:inline-flex"
+                    >
+                      Template
+                    </Badge>
+                  )}
+                </div>
+              );
+            })()
           ) : (
             <Link
               className="global-catalog-link truncate text-sm font-semibold text-foreground hover:no-underline"

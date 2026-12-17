@@ -1,24 +1,37 @@
 import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Badge } from "@/components/ui/badge";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   InputGroup,
   InputGroupInput,
   InputGroupAddon,
 } from "@/components/ui/input-group";
 import { Button } from "@/components/ui/button";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import {
   CopyIcon,
+  DownloadIcon,
+  FileZipIcon,
   GitBranchIcon,
+  GitCommitIcon,
   GitCompareIcon,
+  KebabHorizontalIcon,
+  NoteIcon,
   SearchIcon,
   TagIcon,
   TrashIcon,
 } from "@primer/octicons-react";
 import {
   endpoint,
+  navigate,
   useRequest,
   type Ref,
   type Refs,
@@ -26,6 +39,8 @@ import {
 } from "@/lib/api";
 import { Link } from "@/components/navigation/link";
 import { short } from "@/lib/format";
+import { ReleaseShell } from "@/features/releases/shell";
+import type { Release, ReleasePage } from "@/features/releases/api";
 import { UpstreamBranches } from "./upstream-branches";
 
 const names = new Intl.Collator("en", {
@@ -234,6 +249,195 @@ function RefRow({
   );
 }
 
+function TagsPage({
+  repo,
+  refs,
+  matching,
+  query,
+  setQuery,
+}: {
+  repo: Repository;
+  refs: Refs;
+  matching: Ref[];
+  query: string;
+  setQuery: (value: string) => void;
+}) {
+  const [copiedTag, setCopiedTag] = useState<string>();
+  const releases = useRequest<ReleasePage>(
+    endpoint(repo, "releases", { limit: "100" }),
+    repo.id,
+  );
+  const byTag = useMemo(() => {
+    const map = new Map<string, Release>();
+    for (const release of releases.data?.items ?? []) {
+      if (!release.draft && !map.has(release.tag_name)) {
+        map.set(release.tag_name, release);
+      }
+    }
+    return map;
+  }, [releases.data]);
+  const ordered = useMemo(
+    () =>
+      [...matching].sort((left, right) =>
+        names.compare(refName(right), refName(left)),
+      ),
+    [matching],
+  );
+  const canCreate = repo.access === "write" && !repo.archived;
+  const searchBox = (
+    <div className="release-search-form">
+      <InputGroup>
+        <InputGroupAddon>
+          <SearchIcon aria-hidden="true" />
+        </InputGroupAddon>
+        <InputGroupInput
+          aria-label="Search tags"
+          placeholder="Search tags…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </InputGroup>
+    </div>
+  );
+
+  return (
+    <ReleaseShell
+      repo={repo}
+      active="tags"
+      title={<h2>Tags</h2>}
+      controls={searchBox}
+    >
+      <section className="panel tags-panel" aria-label="Tags">
+        <header className="tags-panel-header">
+          <TagIcon aria-hidden="true" />
+          <span>Tags</span>
+          {ordered.length > 0 && (
+            <span className="repo-about-count">{ordered.length}</span>
+          )}
+        </header>
+        {ordered.length ? (
+          <ol className="tags-list">
+            {ordered.map((ref) => {
+              const name = refName(ref);
+              const revision = revisionAddress(refs, ref.name);
+              const targetOid = ref.peeled ?? ref.oid;
+              const release = byTag.get(name);
+              const browseHref = repoHref(repo, { rev: revision });
+              const zipHref = endpoint(repo, "archive", { rev: ref.name });
+              const releaseHref = repoHref(repo, {
+                view: "releases",
+                release: name,
+              });
+              const createHref = `${repoHref(repo, {
+                view: "releases",
+                action: "new",
+              })}?tag=${encodeURIComponent(name)}`;
+              return (
+                <li key={ref.name} className="tag-row">
+                  <div className="tag-row-main">
+                    <div className="tag-row-title">
+                      <Link href={release ? releaseHref : browseHref}>
+                        {name}
+                      </Link>
+                      {copiedTag === name && (
+                        <span className="text-xs text-muted-foreground">
+                          Copied
+                        </span>
+                      )}
+                    </div>
+                    <div className="tag-row-meta">
+                      <Link
+                        className="ref-commit"
+                        href={repoHref(repo, {
+                          view: "commit",
+                          rev: targetOid,
+                        })}
+                      >
+                        <GitCommitIcon aria-hidden="true" />
+                        {short(targetOid)}
+                      </Link>
+                      <a
+                        className="tag-meta-link"
+                        href={zipHref}
+                        download={`${repo.name}-${name}.zip`}
+                        aria-label="Download zip"
+                      >
+                        <FileZipIcon aria-hidden="true" />
+                        zip
+                      </a>
+                      {release && (
+                        <>
+                          <Link className="tag-meta-link" href={releaseHref}>
+                            <NoteIcon aria-hidden="true" />
+                            Notes
+                          </Link>
+                          <Link
+                            className="tag-meta-link"
+                            href={`${releaseHref}#assets`}
+                          >
+                            <DownloadIcon aria-hidden="true" />
+                            Downloads
+                          </Link>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <DropdownMenu modal={false}>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`More actions for tag ${name}`}
+                      >
+                        <KebabHorizontalIcon aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => navigate(browseHref)}>
+                        Browse files
+                      </DropdownMenuItem>
+                      {release ? (
+                        <DropdownMenuItem
+                          onSelect={() => navigate(releaseHref)}
+                        >
+                          View release
+                        </DropdownMenuItem>
+                      ) : canCreate ? (
+                        <DropdownMenuItem onSelect={() => navigate(createHref)}>
+                          Create release
+                        </DropdownMenuItem>
+                      ) : null}
+                      <DropdownMenuItem asChild>
+                        <a href={zipHref} download={`${repo.name}-${name}.zip`}>
+                          Download zip
+                        </a>
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        onSelect={async () => {
+                          await navigator.clipboard?.writeText(name);
+                          setCopiedTag(name);
+                        }}
+                      >
+                        Copy tag name
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <div className="notice ref-empty" role="status">
+            {query.trim() ? `No tags match “${query.trim()}”.` : "No tags yet."}
+          </div>
+        )}
+      </section>
+    </ReleaseShell>
+  );
+}
+
 export function RefsPage({
   repo,
   refs,
@@ -257,10 +461,20 @@ export function RefsPage({
         refName(ref).toLocaleLowerCase().includes(normalizedQuery),
     )
     .sort((left, right) => names.compare(refName(left), refName(right)));
-  const defaultRef =
-    type === "branches" && !normalizedQuery
-      ? matching.find((ref) => ref.name === refs.head?.name)
-      : undefined;
+  if (type === "tags") {
+    return (
+      <TagsPage
+        repo={repo}
+        refs={refs}
+        matching={matching}
+        query={query}
+        setQuery={setQuery}
+      />
+    );
+  }
+  const defaultRef = !normalizedQuery
+    ? matching.find((ref) => ref.name === refs.head?.name)
+    : undefined;
   const remaining = defaultRef
     ? matching.filter((ref) => ref.name !== defaultRef.name)
     : matching;
@@ -273,10 +487,8 @@ export function RefsPage({
   return (
     <section className="refs-page">
       <header className="mb-5 flex flex-wrap items-center justify-between gap-3 max-sm:mb-4">
-        <h2 className="text-2xl leading-[1.3]">
-          {type === "branches" ? "Branches" : "Tags"}
-        </h2>
-        {type === "branches" && repo.forked_from && onBranchCopied && (
+        <h2 className="text-2xl leading-[1.3]">Branches</h2>
+        {repo.forked_from && onBranchCopied && (
           <UpstreamBranches
             repo={repo}
             upstream={repo.forked_from}
@@ -285,35 +497,23 @@ export function RefsPage({
           />
         )}
       </header>
-      <nav
-        className="refs-tabs"
-        aria-label={type === "tags" ? "Releases and tags" : "Repository refs"}
-      >
-        {type === "tags" && (
-          <Link href={repoHref(repo, { view: "releases" })}>Releases</Link>
-        )}
-        {type === "branches" && (
-          <Link
-            className="active"
-            aria-current="page"
-            href={repoHref(repo, { view: "branches" })}
-          >
-            <GitBranchIcon /> Branches
-          </Link>
-        )}
+      <nav className="refs-tabs" aria-label="Repository refs">
         <Link
-          className={type === "tags" ? "active" : ""}
-          aria-current={type === "tags" ? "page" : undefined}
-          href={repoHref(repo, { view: "tags" })}
+          className="active"
+          aria-current="page"
+          href={repoHref(repo, { view: "branches" })}
         >
+          <GitBranchIcon /> Branches
+        </Link>
+        <Link href={repoHref(repo, { view: "tags" })}>
           <TagIcon /> Tags
         </Link>
         <Link href={repoHref(repo, { view: "rulesets" })}>Rulesets</Link>
       </nav>
       <InputGroup>
         <InputGroupInput
-          aria-label={`Search ${type}`}
-          placeholder={`Search ${type}…`}
+          aria-label="Search branches"
+          placeholder="Search branches…"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
@@ -335,19 +535,19 @@ export function RefsPage({
       )}
       <RefGroup
         knownRefs={refs}
-        title={type === "branches" ? "Branches" : "Tags"}
+        title="Branches"
         repo={repo}
         refs={remaining}
-        kind={type === "branches" ? "branch" : "tag"}
+        kind="branch"
         defaultName={refs.head?.name}
         protectedBranches={protectedBranches}
         onDeleteBranch={onDeleteBranch}
         empty={
           normalizedQuery
-            ? `No ${type} match “${query.trim()}”.`
+            ? `No branches match “${query.trim()}”.`
             : defaultRef
               ? "No other branches yet."
-              : `No ${type} yet.`
+              : "No branches yet."
         }
       />
     </section>

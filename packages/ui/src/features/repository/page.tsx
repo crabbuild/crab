@@ -652,7 +652,7 @@ export function RepositoryPage({
           />
         )}
       <div
-        className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
+        className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${(view === "releases" && route?.action !== "new" && route?.action !== "edit") || view === "tags" ? " repo-release-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
       >
         {overview && !(publicReader && !publicView) && (
           <header className="repo-overview-header">

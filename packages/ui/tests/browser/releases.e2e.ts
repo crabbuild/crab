@@ -213,20 +213,44 @@ test("publishes and browses GitHub-style releases and source tags", async ({
     });
   });
 
+  await page.setViewportSize({ width: 1600, height: 900 });
   await page.goto("/team/project/releases");
   await expect(
     page.getByRole("heading", { name: "Releases", level: 2 }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("navigation", { name: "Releases and tags" }),
-  ).toContainText("ReleasesTags");
+  expect(
+    Math.round((await page.locator(".discussion-sidebar").boundingBox())!.x),
+  ).toBe(0);
+  const releasesNav = page.getByRole("navigation", {
+    name: "Releases and tags",
+  });
+  await expect(releasesNav).toContainText("ReleasesTags");
+  const releasesLink = releasesNav.getByRole("link", {
+    name: "Releases",
+    exact: true,
+  });
+  const tagsLink = releasesNav.getByRole("link", { name: "Tags", exact: true });
+  expect(await releasesLink.locator("svg").innerHTML()).not.toBe(
+    await tagsLink.locator("svg").innerHTML(),
+  );
+  await expect(releasesLink).toHaveCSS("box-shadow", "none");
+  await expect(releasesLink).toHaveCSS("border-left-width", "0px");
   await expect(page.getByRole("heading", { name: "Crab 0.9" })).toBeVisible();
+  await expect(
+    page
+      .getByLabel("Release list")
+      .getByRole("link", { name: "Crab 0.9", exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("search", { name: "Search releases" }),
   ).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Release list" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Compare" }).first().click();
+  await expect(page.getByText("Choose a tag to compare")).toBeVisible();
+  await expect(page.getByRole("link", { name: "View all tags" })).toBeVisible();
+  await page.getByRole("button", { name: "Close tag compare" }).click();
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
   await expect(page.getByRole("heading", { name: "Release list" })).toHaveCount(
     0,
@@ -237,9 +261,22 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   ).toBeVisible();
   await expect(page.getByText("Browse code without cloning.")).toBeVisible();
   await expect(page.getByText("Pre-release")).toBeVisible();
-  await expect(
-    page.getByRole("link", { name: "Source code (zip)" }),
-  ).toHaveAttribute("href", /archive\?rev=refs%2Ftags%2Fv0\.9\.0/);
+  const sourceArchiveLink = page.getByRole("link", {
+    name: "Source code (zip)",
+  });
+  await expect(sourceArchiveLink).toHaveAttribute(
+    "href",
+    /archive\?rev=refs%2Ftags%2Fv0\.9\.0/,
+  );
+  await expect(sourceArchiveLink).toHaveCSS("display", "flex");
+  const iconBox = await sourceArchiveLink.locator("svg").boundingBox();
+  const nameBox = await sourceArchiveLink
+    .locator(".release-asset-name")
+    .boundingBox();
+  expect(iconBox).not.toBeNull();
+  expect(nameBox).not.toBeNull();
+  expect(nameBox!.x).toBeGreaterThan(iconBox!.x);
+  expect(Math.abs(nameBox!.y - iconBox!.y)).toBeLessThan(10);
   await page.getByLabel("Find a release").fill("browse code");
   await page.getByLabel("Find a release").press("Enter");
   await expect(page).toHaveURL(/query=browse\+code/);
@@ -256,9 +293,19 @@ test("publishes and browses GitHub-style releases and source tags", async ({
   await expect(
     page.getByRole("heading", { name: "Tags", level: 2 }),
   ).toBeVisible();
+  expect(
+    Math.round((await page.locator(".discussion-sidebar").boundingBox())!.x),
+  ).toBe(0);
+  await expect(
+    page
+      .getByRole("navigation", { name: "Releases and tags" })
+      .getByRole("link", { name: "Tags", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
   await expect(
     page.getByRole("link", { name: "Download zip" }),
   ).toHaveAttribute("href", /archive\?rev=refs%2Ftags%2Fv0\.9\.0/);
+  await expect(page.getByRole("link", { name: "Notes" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Downloads" })).toBeVisible();
   await page.getByRole("link", { name: "Releases", exact: true }).click();
 
   await page.getByRole("link", { name: "Draft a new release" }).click();
