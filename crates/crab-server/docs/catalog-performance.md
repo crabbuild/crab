@@ -160,4 +160,35 @@ passed in isolation, including on the build with the Git publication drain fix.
   It confirmed repository UUIDs, the membership audit head, an issue, a merged
   pull request, a Git ref, and exact LFS bytes after restore.
 
+## Hosted creation on RustFS
+
+The hosted [CLI round trip](../../../crab/scripts/e2e/run_serverless_git_rustfs.py)
+starts a standalone server with Cellar object durability and a fresh local
+RustFS bucket. The first private `crab repo create demo --private --clone`
+used to prepare all 17 row partitions during reservation, audit acknowledgement
+and publication. Each prepare also scheduled durable recovery. On a USB-backed
+APFS volume with RustFS 1.0.0-rc.1 defaults, that exceeded the 30-second request
+deadline twice.
+
+| First create and clone | Elapsed | Catalog partitions written | GET | HEAD | LIST | PUT | DELETE | Sent / received body bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before, timeout | 30 s | 23 | 605 | 7 | 31 | 557 | 93 | 348,348 / 110,599 |
+| Before, timeout | 30 s | 21 | 460 | 7 | 32 | 378 | 93 | 261,027 / 92,341 |
+| Scoped reservation, success | 7.68 s | 6 | 145 | 2 | 26 | 87 | 8 | 133,303 / 48,810 |
+
+A loopback S3 proxy counted requests started from CLI invocation to the next
+command or the deadline, including background work. The partition column
+counts distinct CatalogPartition key prefixes receiving PUTs, including
+indexes and decisions. Recovery wake keys accounted for 331, 218 and 35 PUTs
+respectively. Machine load varied, so measure latency separately on each
+deployment.
+
+For an empty repository without an alias collision, the reservation budget
+is two row prepares (header and repository) plus the name and prefix claims.
+The other 15 row generations are rechecked under the header regardless of
+catalog occupancy. A displaced alias also requires its owning row. The
+[regression tests](../src/catalog/cellar_tests.rs) check the row budget
+and rejection of stale captures. Existing catalog reads still load changed
+pages, so their byte cost depends on catalog size.
+
 [Architecture and ownership boundaries](cellar-architecture.md)

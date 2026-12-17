@@ -916,11 +916,15 @@ impl CatalogRecord {
         self.organization.as_ref().map(|access| access.id)
     }
 
-    pub(crate) fn is_fresh_browser_reservation(&self) -> bool {
+    fn is_empty_reservation(&self) -> bool {
         self.application == RepositoryApplicationState::EmptyCellPending
+            && self.forked_from.is_none()
+    }
+
+    pub(crate) fn is_fresh_browser_reservation(&self) -> bool {
+        self.is_empty_reservation()
             && self.ownership_epoch == 0
             && self.placement_generation == 1
-            && self.forked_from.is_none()
             && self.prefix == browser_repository_prefix(self.id)
     }
 
@@ -1065,6 +1069,13 @@ enum CatalogBackend {
     Cellar(Arc<crate::cells::CellClient>),
     #[cfg(test)]
     Fixture,
+}
+
+enum WriteScope {
+    Collection,
+    Reservation,
+    Repository(Uuid),
+    AuditAcknowledgement,
 }
 
 enum InsertMode {
@@ -1838,7 +1849,10 @@ impl CatalogStore {
         }
         document.pending_membership_audit = None;
         document.validate(&self.root)?;
-        let _ = self.write_document(&document, etag).await?;
+        // The immutable event already committed with its grants. Clearing it
+        // only advances the outbox and the affected organization audit heads.
+        self.commit_document(&document, etag, WriteScope::AuditAcknowledgement)
+            .await?;
         Ok(())
     }
 
@@ -1965,6 +1979,13 @@ impl CatalogStore {
                 }
                 record.import_published_at_ms = Some(catalog_time_ms()?);
             }
+            // Plain activation changes only the reserved record. Forks and
+            // imports also depend on membership or cutover state elsewhere.
+            let scope = if record.is_empty_reservation() {
+                WriteScope::Repository(repository)
+            } else {
+                WriteScope::Collection
+            };
             record.application = RepositoryApplicationState::CellReady;
             record.hub_reservation = None;
             if record.creation_visibility.is_public() {
@@ -1979,7 +2000,7 @@ impl CatalogStore {
                 .checked_add(1)
                 .ok_or(CatalogError::Invalid("catalog version overflowed"))?;
             document.validate(&self.root)?;
-            if self.write_document(&document, etag).await? {
+            if self.commit_document(&document, etag, scope).await? {
                 return Ok(updated);
             }
         }
@@ -2135,7 +2156,12 @@ impl CatalogStore {
                 });
             }
             document.validate(&self.root)?;
-            if self.write_document(&document, etag).await? {
+            let scope = if record.is_empty_reservation() {
+                WriteScope::Reservation
+            } else {
+                WriteScope::Collection
+            };
+            if self.commit_document(&document, etag, scope).await? {
                 let _ = self.flush_membership_audit().await;
                 return Ok(record);
             }
@@ -2148,18 +2174,19 @@ impl CatalogStore {
         document: &CatalogDocument,
         etag: Option<ETag>,
     ) -> Result<bool, CatalogError> {
-        self.commit_document(document, etag, None).await
+        self.commit_document(document, etag, WriteScope::Collection)
+            .await
     }
 
     async fn commit_document(
         &self,
         document: &CatalogDocument,
         etag: Option<ETag>,
-        repository: Option<Uuid>,
+        scope: WriteScope,
     ) -> Result<bool, CatalogError> {
         match &self.backend {
             CatalogBackend::Cellar(client) => {
-                self.write_cellar(client, document, etag, repository).await
+                self.write_cellar(client, document, etag, scope).await
             }
             #[cfg(test)]
             CatalogBackend::Fixture => self.write_fixture(document, etag).await,

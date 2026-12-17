@@ -87,7 +87,7 @@ impl CatalogStore {
             .ok_or(CatalogError::Conflict)?;
         document.validate(&self.root)?;
         if self
-            .commit_document(&document, etag, Some(repository))
+            .commit_document(&document, etag, super::WriteScope::Repository(repository))
             .await?
         {
             Ok(Some(self.load().await?.0))

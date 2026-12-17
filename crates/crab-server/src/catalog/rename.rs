@@ -226,7 +226,11 @@ impl CatalogStore {
         document.normalize();
         document.validate(&self.root)?;
         if self
-            .commit_document(&document, etag, Some(input.repository))
+            .commit_document(
+                &document,
+                etag,
+                super::WriteScope::Repository(input.repository),
+            )
             .await?
         {
             Ok(self.load().await?.0)
