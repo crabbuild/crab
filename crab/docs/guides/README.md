@@ -24,7 +24,7 @@ and its Git remote helper.
 | [`crab reset`](reset.md) | Unstage files and clean staging data |
 | [`crab hydrate`](hydrate.md) | Materialize pointer files into full content |
 | [`crab dehydrate`](dehydrate.md) | Replace files with pointers to free space |
-| [`crab status`](status.md) | Report hydration state of the working tree |
+| [`crab storage status`](status.md) | Report hydration state of the working tree |
 | [`crab diff`](diff.md) | Chunk-level diff between git refs |
 | [`crab fetch`](fetch.md) | Pre-fetch objects into the local cache |
 | [`crab worktree`](worktree.md) | Manage Git worktrees with Crab hydration state |
@@ -53,11 +53,11 @@ and its Git remote helper.
 | [`crab optimize xorbs`](optimize-xorbs.md) | Rewrite xorbs to a workload-specific size profile |
 | [`crab replica`](replica.md) | Configure primary-write read replicas |
 | [`crab audit`](audit.md) | Inspect and verify local audit events |
-| [`crab release`](release-manifests.md) | Dataset/model release manifest namespace |
+| [`crab data release`](release-manifests.md) | Dataset/model release manifest namespace |
 | [`crab recover`](repository-recovery.md) | Operator recovery plan/apply namespace |
 | [`crab prune`](prune.md) | Trim eligible cached payloads to a configured budget |
 | [`crab staging`](staging.md) | Manage the local staging area |
-| [`crab cache`](cache.md) | Manage the local chunk cache |
+| [`crab storage cache`](cache.md) | Manage the local chunk cache |
 | [`crab migrate`](migrate.md) | Rewrite history for Crab tracking |
 
 ## Virtual Filesystem
@@ -71,7 +71,7 @@ and its Git remote helper.
 
 | Guide | Description |
 |-------|-------------|
-| [Workflow](workflow.md) | Content-addressed caching and deterministic replay: `crab run`, `params`, `metrics`, `exp`, and the run journal |
+| [Workflow](workflow.md) | Content-addressed caching and deterministic replay: `crab data run`, `params`, `metrics`, `exp`, and the run journal |
 
 ## Guides
 

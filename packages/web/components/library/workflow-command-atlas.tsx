@@ -29,7 +29,7 @@ const COMMAND_FAMILIES: CommandFamily[] = [
     icon: Play,
     purpose: "Declare stages and control execution.",
     commands: [
-      { command: "crab run", detail: "Execute or replay declared stages" },
+      { command: "crab data run", detail: "Execute or replay declared stages" },
       {
         command: "crab repro",
         detail: "DVC-compatible workflow execution alias",
@@ -49,30 +49,30 @@ const COMMAND_FAMILIES: CommandFamily[] = [
     icon: Workflow,
     purpose: "Inspect DAG, locks, journals, and shared cache.",
     commands: [
-      { command: "crab workflow status", detail: "Report stage freshness" },
+      { command: "crab data workflow status", detail: "Report stage freshness" },
       {
-        command: "crab workflow dag",
+        command: "crab data workflow dag",
         detail: "Render the producer-consumer graph",
       },
       {
-        command: "crab workflow lockfile resolve",
+        command: "crab data workflow lockfile resolve",
         detail: "Resolve a conflicted lockfile",
       },
       {
-        command: "crab workflow lockfile split",
+        command: "crab data workflow lockfile split",
         detail: "Migrate to per-workflow locks",
       },
-      { command: "crab workflow journal ls", detail: "List run trajectories" },
+      { command: "crab data workflow journal ls", detail: "List run trajectories" },
       {
-        command: "crab workflow journal show",
+        command: "crab data workflow journal show",
         detail: "Inspect one run trajectory",
       },
       {
-        command: "crab workflow journal gc",
+        command: "crab data workflow journal gc",
         detail: "Prune old terminal journals",
       },
       {
-        command: "crab workflow push-cache",
+        command: "crab data workflow push-cache",
         detail: "Publish local stage entries",
       },
     ],

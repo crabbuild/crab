@@ -1,13 +1,13 @@
-# crab cache
+# crab storage cache
 
 Manage the local Crab cache.
 
 ## Synopsis
 
 ```
-crab cache stats [--json]
-crab cache verify
-crab cache clean
+crab storage cache stats [--json]
+crab storage cache verify
+crab storage cache clean
 ```
 
 ## Description
@@ -42,7 +42,7 @@ service cache data after a successful push cannot affect clone or hydrate.
 
 ## Subcommands
 
-### crab cache stats
+### crab storage cache stats
 
 Print the effective root and budget, observed logical and allocated bytes, and
 per-family counts and availability. The live inventory includes payloads,
@@ -62,17 +62,17 @@ linked entries, not unlinked open files, and may count shared extents more than
 once.
 
 ```bash
-crab cache stats
-crab cache stats --json
+crab storage cache stats
+crab storage cache stats --json
 ```
 
-### crab cache clean
+### crab storage cache clean
 
 Remove recognized private payloads: chunks, shards, xorbs, decoded ranges,
 stage entries, and flat manifest files. They can be fetched again as needed.
 
 ```bash
-crab cache clean
+crab storage cache clean
 ```
 
 Cleanup preserves unknown files/subtrees, maintenance workspaces, mirror Git
@@ -97,9 +97,9 @@ Clean, verify, and prune reject filesystem roots, the home directory, the curren
 directory, and its ancestors before payload maintenance. The shared private-I/O
 boundary separately rejects symlinked or non-private roots. The corresponding
 `crab optimize cache` commands use the same implementations. Use `crab prune --dry-run` to preview
-budget-based eviction. `crab cache clean` has no preview mode.
+budget-based eviction. `crab storage cache clean` has no preview mode.
 
-### crab cache verify
+### crab storage cache verify
 
 Hash-check chunks and shards, validate xorb metadata, payload digests, and compressed chunks, and
 validate Crab range filenames, lengths, offset headers, and CRCs while
@@ -135,13 +135,13 @@ export CRAB_CACHE_DIR=/fast-ssd/crab-cache
 ### Check cache size
 
 ```bash
-crab cache stats
+crab storage cache stats
 ```
 
 ### Clear the cache
 
 ```bash
-crab cache clean
+crab storage cache clean
 ```
 
 ### Move cache to a faster disk
@@ -156,7 +156,7 @@ crab fetch  # re-populate on the fast disk
 ### `cache stats`
 
 - To see how much disk space the cache is using.
-- Before deciding whether to run `crab prune` or `crab cache clean`.
+- Before deciding whether to run `crab prune` or `crab storage cache clean`.
 
 ### `cache clean`
 

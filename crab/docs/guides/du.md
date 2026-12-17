@@ -118,7 +118,7 @@ crab du --json --remote
 - [`crab dehydrate`](dehydrate.md) — free disk space by replacing files with pointers.
 - [`crab prune`](prune.md) — remove unreferenced objects from the local cache.
 - [`crab staging stats`](staging.md) — detailed staging area statistics.
-- [`crab cache stats`](cache.md) — local cache statistics.
+- [`crab storage cache stats`](cache.md) — local cache statistics.
 
 ## JSON Output
 

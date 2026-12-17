@@ -2,7 +2,7 @@
 
 Workflow sandbox enforcement for declared dependencies and outputs.
 
-Status: `hermetic: true` in `crab.yaml` and inline `crab run --hermetic` execute
+Status: `hermetic: true` in `crab.yaml` and inline `crab data run --hermetic` execute
 through the macOS `sandbox-exec` backend when available. Unsupported platforms
 fail before launching the stage command. Hermetic cache entries include the
 sandbox policy version so policy changes do not reuse stale results.
@@ -28,7 +28,7 @@ that includes the stage and offending path.
 Inline single-stage runs use the same enforcement:
 
 ```bash
-crab run --name prep --deps data/raw.csv --outs data/clean.csv --hermetic -- \
+crab data run --name prep --deps data/raw.csv --outs data/clean.csv --hermetic -- \
   python scripts/prep.py
 ```
 

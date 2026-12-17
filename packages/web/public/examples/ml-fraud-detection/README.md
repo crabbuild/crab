@@ -10,15 +10,15 @@ Run it from this directory in a Git repository with the `crab` CLI installed:
 
 ```bash
 git init
-crab run --validate
-crab workflow dag
-crab run --parallelism 2 --json
-crab workflow status --json
+crab data run --validate
+crab data workflow dag
+crab data run --parallelism 2 --json
+crab data workflow status --json
 crab metrics show
 crab plots show --json
 python3 src/smoke_model.py
 python3 src/check_quality_gate.py
-crab run --parallelism 2 --json
+crab data run --parallelism 2 --json
 ```
 
 The final run should report a cache hit for all four stages. No Python packages

@@ -23,7 +23,7 @@ and mutation must be visibly different.
   apply consumes the reviewed plan.
 - `metadb diagnose/rebuild/compact/cache-*` operates on metadata databases and
   their local chunk-index cache.
-- `staging stats/verify/clean`, `cache stats/verify/clean/prune`, `du`, and
+- `staging stats/verify/clean`, `storage cache stats/verify/clean/budget`, `du`, and
   `stat` report or maintain local storage. Do not conflate staging with cache.
 
 ## Safety invariants

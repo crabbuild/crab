@@ -156,7 +156,7 @@ crab config set auth.aws.region us-west-2
 On a desktop with a browser:
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 This opens your browser to the corporate IdP login page. After authenticating,
@@ -169,7 +169,7 @@ Authenticated as alice@corp.example.com (aws-oidc)
 Over SSH or in a headless environment:
 
 ```bash
-crab login --headless
+crab storage auth login --headless
 ```
 
 ```
@@ -184,7 +184,7 @@ Open the URL on any device, enter the code, and complete authentication.
 ### Step 3: Verify
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ```
@@ -263,8 +263,8 @@ The IAM role's trust policy doesn't accept tokens from your IdP. Verify:
 The ID token is malformed or the IdP's signing key has rotated. Try:
 
 ```bash
-crab logout
-crab login
+crab storage auth logout
+crab storage auth login
 ```
 
 ### "STS ExpiredTokenException"

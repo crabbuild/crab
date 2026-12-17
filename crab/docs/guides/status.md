@@ -1,16 +1,16 @@
-# crab status
+# crab storage status
 
 Report hydration state of the working tree.
 
 ## Synopsis
 
 ```
-crab status [OPTIONS]
+crab storage status [OPTIONS]
 ```
 
 ## Description
 
-`crab status` walks the working tree and reports the hydration state of every
+`crab storage status` walks the working tree and reports the hydration state of every
 crab-tracked file. For each file, it shows whether the file is hydrated (full
 content on disk), a pointer (lightweight stub), or modified relative to the
 committed version.
@@ -29,7 +29,7 @@ would need hydration before use.
 ### Human-Readable (default)
 
 ```
-crab status
+crab storage status
   Tracked files:  42
   Hydrated:       12 (3.2 GB)
   Pointers:       30 (4.5 KB)
@@ -77,25 +77,25 @@ p data/eval.safetensors
 ### Quick status check
 
 ```bash
-crab status
+crab storage status
 ```
 
 ### Machine-readable output for scripting
 
 ```bash
-crab status --porcelain
+crab storage status --porcelain
 ```
 
 ### Count hydrated files
 
 ```bash
-crab status --porcelain | grep '^h ' | wc -l
+crab storage status --porcelain | grep '^h ' | wc -l
 ```
 
 ### Find modified files
 
 ```bash
-crab status --porcelain | grep '^m '
+crab storage status --porcelain | grep '^m '
 ```
 
 ## Related Commands
@@ -110,7 +110,7 @@ crab status --porcelain | grep '^m '
 Supports `--json`. Conflicts with `--porcelain`.
 
 ```bash
-crab status --json
+crab storage status --json
 ```
 
 ```json

@@ -39,7 +39,7 @@ The workflow is:
 2. **Start** — `crab exp start` picks up pending experiments and runs them
    with bounded parallelism. Each experiment gets its own git worktree at the
    queued base commit, applies parameter overrides to `params.yaml`, then
-   executes `crab run` inside the worktree. Worktrees are cleaned up after
+   executes `crab data run` inside the worktree. Worktrees are cleaned up after
    each experiment completes.
 
 3. **Status** — `crab exp status` reports how many experiments are pending,
@@ -80,7 +80,7 @@ Process pending experiments from the queue with parallel workers.
 | `--json` | `false` | Emit structured JSON output. |
 
 If `--jobs` exceeds available CPU cores, a warning is emitted. Each worker
-creates a temporary git worktree, applies parameter overrides, runs `crab run`,
+creates a temporary git worktree, applies parameter overrides, runs `crab data run`,
 and cleans up the worktree on completion.
 
 ### crab exp status
@@ -129,7 +129,7 @@ crab exp start --jobs 4
 
 Launches up to 4 parallel workers to process pending experiments. Each worker
 creates an isolated worktree, applies its parameter overrides to `params.yaml`,
-and runs `crab run`.
+and runs `crab data run`.
 
 ### Check queue progress
 
@@ -228,13 +228,13 @@ All subcommands support `--json` for structured output.
   `workflow.enabled = false`).
 - A `params.yaml` or `crab.yaml` file at the repository root for parameter
   overrides to apply.
-- A valid `crab.yaml` workflow definition for `crab run` to execute inside
+- A valid `crab.yaml` workflow definition for `crab data run` to execute inside
   each experiment worktree.
 
 ## Related Commands
 
 - [`crab exp`](/docs/cli/automation/experiments) — create and inspect individual experiments.
-- [`crab run`](/docs/cli/automation/running-commands) — execute workflow stages (used internally by each experiment).
+- [`crab data run`](/docs/cli/automation/running-commands) — execute workflow stages (used internally by each experiment).
 - [`crab params`](/docs/cli/automation/parameters) — manage workflow parameters.
 - [`crab metrics`](/docs/cli/automation/metrics-tracking) — track and query experiment metrics.
-- [`crab workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions.
+- [`crab data workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions.

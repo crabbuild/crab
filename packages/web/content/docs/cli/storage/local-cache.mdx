@@ -49,7 +49,7 @@ export CRAB_CACHE_DIR=/mnt/nvme/crab-cache
 ## Cache Size Management
 
 Crab retains cached data **without a size limit by default**. Run
-`crab cache stats` to see current usage. On a shared build machine, set a
+`crab storage cache stats` to see current usage. On a shared build machine, set a
 budget before downloading large datasets.
 
 This example sets a 10 GiB budget in bytes.
@@ -86,27 +86,27 @@ bypasses that cache and reads from the remote.
 ## Inspecting the Cache
 
 ```bash
-crab cache stats
+crab storage cache stats
 ```
 
 The report shows the shared budget and each cache family's logical and
 allocated sizes. Add `--json` for machine-readable output. If one family
 cannot be inspected, Crab reports the others and exits with a nonzero status.
-Usage can change during inspection. See [`crab cache stats`](/docs/cli/reference/crab-cache#stats)
+Usage can change during inspection. See [`crab storage cache stats`](/docs/cli/reference/crab-cache#stats)
 for details.
 
 ## Cleaning the Cache
 
 ```bash
 # Remove eligible cached payloads (re-download on next hydrate)
-crab cache clean
+crab storage cache clean
 
 # Trim eligible payloads toward the configured budget
 crab prune
 ```
 
 With unlimited retention, `crab prune` removes nothing. With a cap, it trims
-eligible payloads toward the budget. `crab cache clean` removes eligible
+eligible payloads toward the budget. `crab storage cache clean` removes eligible
 payloads in either mode. Both commands skip busy files and preserve databases,
 mirror repositories, unpublished temporary files, and unknown directories.
 

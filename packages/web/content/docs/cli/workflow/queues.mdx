@@ -111,7 +111,7 @@ For a production sweep:
 
 ```bash
 git status --short
-crab run --validate
+crab data run --validate
 crab exp queue -S train.lr=0.001,0.003,0.01 -S train.seed=1,2,3 -m "lr sweep"
 crab queue start --jobs 2
 crab queue status

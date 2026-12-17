@@ -26,13 +26,13 @@ match the requested stage.
 
 ## Command scope
 
-- `run` is the canonical executor; `repro` is its compatible spelling.
+- `data run` is the canonical executor; `repro` is its compatible spelling.
 - `stage add/list` edits or inspects declarations.
 - `freeze/unfreeze` controls eligibility, not stage definition.
-- `status --workflow`, `workflow status`, `workflow dag`, and workflow journal
+- `data workflow status`, `data workflow dag`, and workflow journal
   commands explain graph state. Use dependency expansion and why-style output
   rather than guessing from timestamps.
-- `workflow lockfile resolve/split` manages lockfile structure and merge
+- `data workflow lockfile resolve/split` manages lockfile structure and merge
   conflicts.
 - `exp` creates and inspects isolated experiment runs; `queue` manages batch
   workers and cleanup. Each run uses a temporary worktree; inspect `show` or

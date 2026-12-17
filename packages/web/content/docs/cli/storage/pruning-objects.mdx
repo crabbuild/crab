@@ -18,7 +18,7 @@ crab config set cache.max_bytes 10737418240  # 10 GiB
 ```
 
 Use `crab config set cache.max_bytes unlimited` to remove the cap. Explicit
-`crab cache clean` can remove eligible payloads without a cap; it preserves
+`crab storage cache clean` can remove eligible payloads without a cap; it preserves
 unknown files, live owners, and retained metadata rather than wiping the root.
 
 ```mermaid
@@ -109,7 +109,7 @@ crab du
 The removed-object count can differ if cache access or another Crab process
 changes recency between plan and apply. After pruning, hydrate one representative
 file to confirm the configured remote can refill missing cache objects. Use
-`crab cache clean` only when you intend to remove the full local cache rather
+`crab storage cache clean` only when you intend to remove the full local cache rather
 than enforce its budgets.
 
 ## CLI Reference

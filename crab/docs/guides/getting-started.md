@@ -137,5 +137,5 @@ cat model.bin  # triggers automatic hydration
 - [Mirror Mode](mirror-mode.md) — use GitHub for code review + Crab for large files
 - [Adopting Existing Repos](adopting-existing-repos.md) — migrate repos with large files already committed
 - [`crab ship`](ship.md) — detailed ship command reference
-- [`crab status`](status.md) — check repo health
+- [`crab storage status`](status.md) — check repo health
 - [`crab doctor`](doctor.md) — diagnose configuration issues

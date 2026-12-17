@@ -112,8 +112,8 @@ Large monorepos can use split lockfiles. See [Split Workflows and Lockfiles](./s
 
 The stage cache stores successful stage manifests and output references. Local
 cache entries live under `.crab/cache/stages/`. Remote cache entries are pushed
-to the configured Crab remote with `crab run --cache-push` or
-`crab workflow push-cache --all`.
+to the configured Crab remote with `crab data run --cache-push` or
+`crab data workflow push-cache --all`.
 
 The cache is stage-complete: a cache hit restores the declared outputs for the
 whole stage. If only one output should be regenerated independently, split the
@@ -124,8 +124,8 @@ stage.
 Each run writes a journal under `.crab/workflow/runs/`. The journal records
 stage start, cache checks, produced outputs, commits, failures, and aborts.
 
-Journals make interrupted runs recoverable. Use `crab workflow journal` to
-inspect history and `crab run --abandon <run-id>` when a stuck run should be
+Journals make interrupted runs recoverable. Use `crab data workflow journal` to
+inspect history and `crab data run --abandon <run-id>` when a stuck run should be
 marked abandoned.
 
 ## Experiments

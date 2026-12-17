@@ -71,10 +71,10 @@ Clear only the local client cache, read the same managed file twice, then
 inspect shared-cache counters:
 
 ```bash
-crab cache clean
+crab storage cache clean
 crab hydrate models/checkpoint.safetensors
 crab dehydrate models/checkpoint.safetensors
-crab cache clean
+crab storage cache clean
 crab hydrate models/checkpoint.safetensors
 curl -fsS -H "X-Cache-PSK: $CRAB_CACHE_PSK" \
   https://crab-cache.example.com:8443/v1/admin/stats

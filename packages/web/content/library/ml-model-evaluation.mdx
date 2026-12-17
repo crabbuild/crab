@@ -122,7 +122,7 @@ A useful review packet contains:
 Crab proves workflow identity and recorded bytes. It does not decide that `0.841` recall is safe for production. Put domain checks in evaluation code or CI:
 
 ```bash
-crab run evaluate --json
+crab data run evaluate --json
 python3 src/check_quality_gate.py metrics/evaluation.json
 ```
 
@@ -141,8 +141,8 @@ Commit plot declarations and source data when they are small and useful for late
 ## Make CI emit structured evidence
 
 ```bash
-crab run --validate
-crab run evaluate --cache-only --jsonl | tee evaluate.events.jsonl
+crab data run --validate
+crab data run evaluate --cache-only --jsonl | tee evaluate.events.jsonl
 crab params diff origin/main HEAD --json > params.diff.json
 crab metrics diff origin/main HEAD --json > metrics.diff.json
 crab plots diff origin/main HEAD --format html --output plot-diff.html

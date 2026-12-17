@@ -13,7 +13,7 @@
   <g font-family="Inter, ui-sans-serif, system-ui, sans-serif">
     <rect x="55" y="145" width="205" height="105" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
     <text x="158" y="182" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">developer</text>
-    <text x="158" y="206" text-anchor="middle" font-size="12" fill="#64748B">crab run --cache-push</text>
+    <text x="158" y="206" text-anchor="middle" font-size="12" fill="#64748B">crab data run --cache-push</text>
 
     <rect x="390" y="105" width="210" height="190" rx="14" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1.5"/>
     <text x="495" y="140" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">Crab remote</text>
@@ -25,7 +25,7 @@
 
     <rect x="725" y="105" width="205" height="92" rx="14" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
     <text x="828" y="140" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">strict CI</text>
-    <text x="828" y="164" text-anchor="middle" font-size="12" fill="#10B981">crab run --cache-only</text>
+    <text x="828" y="164" text-anchor="middle" font-size="12" fill="#10B981">crab data run --cache-only</text>
 
     <rect x="725" y="285" width="205" height="105" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
     <text x="828" y="323" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">build CI</text>

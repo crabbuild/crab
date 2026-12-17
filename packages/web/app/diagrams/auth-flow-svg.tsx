@@ -61,7 +61,7 @@ export function AuthFlowSvg() {
       {/* Developer box */}
       <rect x={60} y={40} width={180} height={90} rx={12} fill={MUTED} stroke={BORDER} strokeWidth={1.5} />
       <text x={150} y={72} textAnchor="middle" fill={FG} fontSize="15" fontWeight="700">Developer</text>
-      <text x={150} y={94} textAnchor="middle" fill={MFG} fontSize="12" fontFamily={MONO}>crab login</text>
+      <text x={150} y={94} textAnchor="middle" fill={MFG} fontSize="12" fontFamily={MONO}>crab storage auth login</text>
       <text x={150} y={112} textAnchor="middle" fill={MFG} fontSize="10">browser-based OIDC</text>
 
       {/* Arrow: Developer → IdP */}

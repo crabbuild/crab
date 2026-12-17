@@ -17,7 +17,7 @@ knowledgeCheck:
   question: "What is the strongest proof that a remote cache entry was published correctly?"
   options:
     - "A second run in the producer workspace"
-    - "A clean clone restores outputs with `crab run --cache-only`"
+    - "A clean clone restores outputs with `crab data run --cache-only`"
     - "The model file still exists locally"
   answer: 1
   explanation: "A clean clone has neither the producer's outputs nor its local cache. Cache-only replay proves the remote entry is complete."
@@ -54,15 +54,15 @@ A matching lockfile does not replace payload bytes. A cache entry without a matc
 Run a dry plan whenever compute is expensive:
 
 ```bash
-crab run --dry
-crab workflow status
-crab status --workflow --why train
+crab data run --dry
+crab data workflow status
+crab data workflow status --why train
 ```
 
 If `train` is stale and the reason is surprising, request the hash breakdown:
 
 ```bash
-crab run train --dry --explain-miss
+crab data run train --dry --explain-miss
 ```
 
 Typical causes are changed dependency bytes, a changed command, a selected parameter value, or an allowed environment variable. Fix an undeclared dependency in `crab.yaml`; do not hide it by forcing a run.
@@ -71,16 +71,16 @@ Typical causes are changed dependency bytes, a changed command, a selected param
 
 | Intent                              | Command                             | Reads cache       | Writes cache          |
 | ----------------------------------- | ----------------------------------- | ----------------- | --------------------- |
-| Normal development                  | `crab run`                          | Yes               | Yes, locally          |
-| Recompute the selected path         | `crab run train --force-downstream` | Upstream may hit  | Yes                   |
-| Execute without reading old results | `crab run --no-run-cache`           | No run-cache hits | Yes                   |
-| Test without committing results     | `crab run --no-commit`              | May read          | No new cache entries  |
-| Prove publication in CI             | `crab run --cache-only`             | Required          | No fallback execution |
+| Normal development                  | `crab data run`                          | Yes               | Yes, locally          |
+| Recompute the selected path         | `crab data run train --force-downstream` | Upstream may hit  | Yes                   |
+| Execute without reading old results | `crab data run --no-run-cache`           | No run-cache hits | Yes                   |
+| Test without committing results     | `crab data run --no-commit`              | May read          | No new cache entries  |
+| Prove publication in CI             | `crab data run --cache-only`             | Required          | No fallback execution |
 
 Use `--no-overwrite` when restored outputs must not replace differing workspace files:
 
 ```bash
-crab run --cache-only --no-overwrite
+crab data run --cache-only --no-overwrite
 ```
 
 ## Understand downstream invalidation
@@ -88,7 +88,7 @@ crab run --cache-only --no-overwrite
 Suppose `src/train.py` changes. `ingest` and `features` retain their keys. `train` changes because its dependency changed. `evaluate` must then reconsider its key because it consumes `models/fraud-model.pkl`.
 
 ```bash
-crab run train --downstream
+crab data run train --downstream
 ```
 
 If only the target should run, without automatically adding upstream stages, use the DVC-compatible single-item mode:
@@ -104,20 +104,20 @@ That is an execution selection, not a promise that missing upstream data is safe
 Publish new entries as stages complete:
 
 ```bash
-crab run --cache-push
+crab data run --cache-push
 ```
 
 Backfill all local entries that are absent remotely:
 
 ```bash
-crab workflow push-cache --all --json
+crab data workflow push-cache --all --json
 ```
 
 In a clean CI clone, require replay:
 
 ```bash
 crab pull
-crab run --pull --cache-only --jsonl | tee workflow-events.jsonl
+crab data run --pull --cache-only --jsonl | tee workflow-events.jsonl
 ```
 
 `--pull` fetches missing dependencies or cache entries. `--cache-only` prevents a hidden recomputation and exits with code 3 on a miss.
@@ -127,8 +127,8 @@ crab run --pull --cache-only --jsonl | tee workflow-events.jsonl
 Crab records run trajectories under `.crab/workflow/runs/`. Inspect them with:
 
 ```bash
-crab workflow journal ls
-crab workflow journal show <run-id>
+crab data workflow journal ls
+crab data workflow journal show <run-id>
 ```
 
 Resume handling is conservative because a partly written model can look plausible while being invalid. Use normal resume verification first. `--resume-trust-outputs` is an explicit operator decision for a case where you have independently proved the output files.
@@ -136,7 +136,7 @@ Resume handling is conservative because a partly written model can look plausibl
 Prune old terminal journals without touching active runs:
 
 ```bash
-crab workflow journal gc --keep 50
+crab data workflow journal gc --keep 50
 ```
 
 <TakeawayBox title="A cache hit is a proof chain">

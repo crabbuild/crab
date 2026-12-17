@@ -24,10 +24,8 @@ contracts that serialize remote mutations.
   versioning, collision, journal, and dry-run boundaries.
 - `lock`, `unlock`, and `locks` are advisory file operations. `--force` is an
   explicit ownership override, not a generic retry.
-- Direct object-store remotes and managed logical repositories are distinct
-  publication paths. A managed push prepares a protected session and scoped
-  staging grant, uploads immutable data, then asks the service to verify and
-  finalize. Never fall back to direct bucket credentials when that path fails.
+- Use HTTPS and ordinary Git for Crab Server. Use `crab://` for direct
+  storage. Reject retired service locators before opening a bucket.
 
 ## Push reasoning
 

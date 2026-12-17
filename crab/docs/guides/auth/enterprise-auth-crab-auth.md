@@ -202,8 +202,7 @@ This endpoint is the shipped Crab Auth compatibility protocol. Its prepare
 shape predates byte/object admission plans, so the client cannot safely emulate
 team-wide slots with the returned session-private staging credentials. Keep it
 for existing self-hosted deployments and their protected-push authorization
-contract; choose the managed service protocol for authenticated organization
-identity and plan-based team quota admission.
+contract.
 
 ### Finalize
 
@@ -280,7 +279,7 @@ auth_endpoint = "https://crab-auth.corp.example.com/v1/credentials"
 ### Step 2: Log in
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ```
@@ -290,7 +289,7 @@ Authenticated as alice@corp.example.com (crab-auth)
 ### Step 3: Verify
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ```
@@ -411,8 +410,8 @@ The ID token is invalid or expired. Crab auto-retries once with a refreshed
 token. If it persists:
 
 ```bash
-crab logout
-crab login
+crab storage auth logout
+crab storage auth login
 ```
 
 ### "Crab Auth endpoint returned 403"

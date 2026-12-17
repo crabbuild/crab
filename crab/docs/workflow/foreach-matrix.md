@@ -335,7 +335,7 @@ Validation expands all `foreach` and `matrix` stages and reports them
 individually:
 
 ```bash
-$ crab run --validate
+$ crab data run --validate
 Pipeline validated successfully.
 
 Stages (5):
@@ -355,12 +355,12 @@ Validation catches:
 - Empty `foreach` lists or `matrix` variables
 - Invalid suffixes that violate the stage name grammar
 
-### crab status
+### crab storage status
 
 Status reports expanded stages individually:
 
 ```bash
-$ crab status
+$ crab storage status
   preprocess@raw_a:  up-to-date
   preprocess@raw_b:  outdated
     changed deps:
@@ -374,13 +374,13 @@ $ crab status
 Run a single expanded stage by its full name:
 
 ```bash
-crab run preprocess@raw_b
+crab data run preprocess@raw_b
 ```
 
 Or use glob patterns to target a subset:
 
 ```bash
-crab run --stages 'preprocess@*'
-crab run --stages 'train@resnet-*'
-crab run --glob 'train@resnet-*'
+crab data run --stages 'preprocess@*'
+crab data run --stages 'train@resnet-*'
+crab data run --glob 'train@resnet-*'
 ```

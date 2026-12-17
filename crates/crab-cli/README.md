@@ -1,13 +1,77 @@
 # Crab CLI
 
 The `crab-cli` package builds `crab` and its Git remote helper, `git-remote-crab`.
-Use it to work directly with repositories in object storage. Each developer uses
-their own storage credentials. Git stores small pointer files while Crab stores
-the original content as deduplicated chunks in your bucket.
+Use `crab auth`, `crab repo` and `crab api` to access [Crab Server](../crab-server/README.md)
+over HTTPS. Use `crab storage auth` for independent serverless Git remotes
+that read and write object storage directly.
 
-For repositories hosted on [Crab Server](../crab-server/README.md), use the
-server’s HTTP clone URL with Git. This guide covers the independent
-direct-storage workflow.
+## Sign in to Crab Server
+
+Create a personal access token in Settings. Use the `repo` scope for private
+repositories and writes. Run the following commands with your server host.
+
+```sh
+crab auth login --hostname git.example.com
+crab auth status --json
+crab api user
+```
+
+Login hides typed input. For automation, pipe the token to
+`crab auth login --hostname git.example.com --with-token`. Repeat login
+with a replacement token to rotate it. If you have multiple server logins,
+pass `--hostname HOST[:PORT]` to select one. Status contacts the server.
+`crab auth logout` removes the local login. Revoke the token in Settings
+to invalidate it everywhere. See the [authentication and API reference](https://crab.build/docs/cli/reference/crab-auth).
+
+## Work with hosted repositories
+
+After login, create a private repository in your personal namespace. Replace
+`models` with `TEAM/models` to create it in an organization where you have
+permission. Specify either `--private` or `--public` in automation.
+
+```sh
+crab auth setup-git
+crab repo create models --private --description "Model experiments" --clone
+crab repo list --limit 30 --json
+cd models || exit
+crab repo view
+printf 'Model experiments\n' > README.md
+git add README.md
+git commit -m "Initialize repository"
+git push -u origin HEAD
+```
+
+- `crab repo list [OWNER]` lists repositories owned by the selected account
+  or organization. The default limit is 30. JSON returns `data.items` and
+  `data.hasMore`.
+- `crab repo view [HOST/]OWNER/NAME` shows the web and HTTPS clone URLs,
+  visibility and default branch. Without a name it finds a unique HTTPS
+  remote on a signed-in server. Direct `crab://` remotes are ignored.
+- `crab repo clone [HOST/]OWNER/NAME [DIR]` supplies credentials for this
+  clone only. Run `crab auth setup-git` once for subsequent stock Git
+  operations. It installs a host-specific helper in your global Git config.
+  Logout removes the helper if the entries still match.
+- If creation succeeded but cloning failed, retry only `crab repo clone`.
+  After an uncertain create result, inspect the name with `crab repo view`
+  before attempting another write.
+
+## Upgrade serverless commands
+
+The command paths from `v1.2.4` and `v2.0.0-alpha.1` have changed. Update scripts and shell completions together with the binary. Existing `crab://bucket/prefix` remotes, Git filters and data formats stay in place.
+
+| Previous command | Current command |
+| --- | --- |
+| `crab status` | `crab storage status` |
+| `crab cache …` | `crab storage cache …` |
+| `crab login --provider NAME`, `crab logout` | `crab storage auth login --provider NAME`, `crab storage auth logout` |
+| `crab auth status`, `crab auth refresh` | `crab storage auth status`, `crab storage auth refresh` |
+| `crab run …`, `crab release …` | `crab data run …`, `crab data release …` |
+| `crab workflow …` | `crab data workflow …` |
+| `crab status --workflow` | `crab data workflow status` |
+
+Use `--recursive` for recursive workflow status. `crab data status` still inspects data sources. Reinstall the supplied Git aliases with `crab install --global --aliases` to update `git crab-status`. Custom aliases are preserved.
+
+The former service login and administration commands have been removed. The CLI rejects `crab.build` and authorities bound to saved service profiles as direct storage destinations. Use `crab repo clone OWNER/NAME` or a Crab Server HTTPS clone URL with Git for hosted repositories.
 
 ## Install the CLI
 
@@ -143,7 +207,7 @@ crab clone crab://my-bucket/my-project
 cd my-project
 
 # Inspect pointer/hydration state.
-crab status
+crab storage status
 
 # Materialize only what this workspace needs.
 crab hydrate '*.safetensors'
@@ -183,8 +247,8 @@ tree:
 
 ~~~bash
 crab fetch --include '*.safetensors'
-crab cache stats
-crab cache clean
+crab storage cache stats
+crab storage cache clean
 ~~~
 
 Lazy checkout is a Crab pointer-materialization feature, not Git partial
@@ -195,7 +259,7 @@ the proof-gated protocol-v2 profile described in Current limitations.
 
 | Task | Command |
 | --- | --- |
-| Check hydration and tracking state | `crab status` |
+| Check hydration and tracking state | `crab storage status` |
 | Explain one file's state | `crab why path/to/file` |
 | List tracked files and hashes | `crab ls-files` |
 | Add files through the parallel Crab path | `crab add <patterns>` |
@@ -303,7 +367,7 @@ also includes:
   `crab metadb` inspect and maintain remote data, indexes, caches, and
   lifecycle policies. Use destructive maintenance commands only with an
   explicitly scoped repository and a reviewed dry run where available.
-- **Workflow execution:** `crab run`, `crab repro`, `crab stage`,
+- **Workflow execution:** `crab data run`, `crab repro`, `crab stage`,
   `crab exp`, `crab queue`, `crab params`, `crab metrics`, and
   `crab plots` provide content-addressed stages, experiments, metrics,
   parameters, plots, and queues. Fresh configurations enable the workflow
@@ -314,7 +378,7 @@ also includes:
   repository through on-demand reads, using the available NFS or FUSE backend.
   Mount support is platform-dependent and requires its operating-system
   prerequisites.
-- **Recovery and release metadata:** `crab recover`, `crab release`, and
+- **Recovery and release metadata:** `crab recover`, `crab data release`, and
   `crab audit` support verified repair plans, dataset release manifests, and
   local audit records.
 
@@ -327,7 +391,7 @@ Detailed command documentation is available in the
 Human-readable output is the default. Automation can opt into:
 
 ~~~bash
-crab status --json
+crab storage status --json
 crab hydrate --jsonl
 crab push --json
 crab doctor --json
@@ -392,7 +456,7 @@ designing integrations:
 - FUSE and NFS mounting depend on the target operating system and build
   features. The regular CLI and direct object-storage workflow do not require a
   mount.
-- Advanced managed-service, replication, cache-service, and lifecycle commands
+- Advanced replication, cache-service, and lifecycle commands
   require additional service or cloud infrastructure beyond a direct bucket.
 
 The [Git integration architecture guide](../../crab/docs/architecture/git-integration.md)
@@ -475,7 +539,7 @@ Start with the environment and health checks:
 ~~~bash
 crab env
 crab doctor
-crab status
+crab storage status
 ~~~
 
 Common problems:
@@ -485,12 +549,12 @@ Common problems:
 - **Git invokes the wrong helper:** confirm the Crab installation directory is
   on `PATH`, then run `crab install --global` and check
   `git config --global filter.crab.process`.
-- **Files remain pointers:** run `crab status`, confirm the file pattern is
+- **Files remain pointers:** run `crab storage status`, confirm the file pattern is
   in `.gitattributes`, and use `crab hydrate <pattern>`.
 - **Push reports a conflict:** fetch or pull the remote branch, inspect
   `crab push --json`, and resolve the Git ref update before retrying.
-- **Local cache is too large:** inspect `crab cache stats`, then use
-  `crab prune` for selective eviction or `crab cache clean` to clear the
+- **Local cache is too large:** inspect `crab storage cache stats`, then use
+  `crab prune` for selective eviction or `crab storage cache clean` to clear the
   complete local cache.
 - **Storage corruption is suspected:** stop destructive maintenance, preserve
   logs, run `crab fsck`, and collect `crab env --json` without secrets.

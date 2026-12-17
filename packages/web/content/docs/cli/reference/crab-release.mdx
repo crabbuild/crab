@@ -1,13 +1,13 @@
 ---
-title: "crab release"
+title: "crab data release"
 description: "Create, verify, list, and export dataset release manifests."
 meta:
   contentType: Reference
-  goal: "Find the supported syntax and behavior for crab release."
+  goal: "Find the supported syntax and behavior for crab data release."
   audience: "Crab users who need exact command or configuration behavior."
 ---
 
-# crab release
+# crab data release
 
 Create and verify immutable dataset release manifests for a Git revision and its
 Crab pointer inventory.
@@ -15,7 +15,7 @@ Crab pointer inventory.
 ## Synopsis
 
 ```bash
-crab release <SUBCOMMAND> [OPTIONS]
+crab data release <SUBCOMMAND> [OPTIONS]
 ```
 
 ## Subcommands
@@ -32,22 +32,22 @@ crab release <SUBCOMMAND> [OPTIONS]
 Create a clean-worktree manifest and publish it:
 
 ```bash
-crab release create --name model-v1 --rev HEAD --output release.json
-crab release create --name model-v1 --rev refs/tags/v1 --publish --json
+crab data release create --name model-v1 --rev HEAD --output release.json
+crab data release create --name model-v1 --rev refs/tags/v1 --publish --json
 ```
 
 Verify locally or against the configured repository:
 
 ```bash
-crab release verify --manifest release.json
-crab release verify --name model-v1 --deep
+crab data release verify --manifest release.json
+crab data release verify --name model-v1 --deep
 ```
 
 List and export releases:
 
 ```bash
-crab release list --remote
-crab release export --name model-v1 --output portable-release.json
+crab data release list --remote
+crab data release export --name model-v1 --output portable-release.json
 ```
 
 `release create` refuses a dirty worktree unless `--allow-dirty` is supplied.

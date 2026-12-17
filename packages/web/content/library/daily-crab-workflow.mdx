@@ -48,11 +48,11 @@ Git and Crab answer different questions. Git reports branch and worktree changes
 
 ```bash
 git status --short
-crab status
+crab data workflow status
 crab doctor
 ```
 
-Begin with a clean Git worktree. Read `crab status` to see which managed paths contain pointers, full bytes, or local modifications. Run `crab doctor` when credentials, filters, or the remote may have changed.
+Begin with a clean Git worktree. Read `crab data workflow status` to see which managed paths contain pointers, full bytes, or local modifications. Run `crab doctor` when credentials, filters, or the remote may have changed.
 
 Use `crab why` when one path behaves differently from its neighbors:
 
@@ -70,7 +70,7 @@ Pull Git history before hydrating a working set. The current commit determines t
 ```bash
 crab pull
 git log -1 --oneline
-crab status
+crab data workflow status
 ```
 
 `crab pull` runs the Git pull first, then hydrates new pointers that match the repository's hydration policy. Use `crab pull --no-hydrate` when you want to choose every file explicitly.
@@ -89,7 +89,7 @@ Hydrate the files required by the current task. Crab resolves each pointer, read
 ```bash
 crab hydrate models/current/encoder.safetensors
 crab hydrate --manifest .crab/manifests/evaluation.txt
-crab status
+crab data workflow status
 ```
 
 Use a committed manifest for continuous integration or another repeatable job. Reviewers can then see which models, datasets, or fixtures the job expects.

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "StatusPayload",
-  "description": "JSON payload for `crab status --json`.",
+  "description": "JSON payload for `crab storage status --json`.",
   "type": "object",
   "required": [
     "files",

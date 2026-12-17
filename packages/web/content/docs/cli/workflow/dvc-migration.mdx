@@ -22,9 +22,9 @@ For the automated migration command, see the full
 | DVC command | Crab command |
 |-------------|--------------|
 | `dvc stage add` | `crab stage add` |
-| `dvc repro` | `crab repro` or `crab run` |
-| `dvc dag` | `crab workflow dag` |
-| `dvc status` | `crab workflow status` |
+| `dvc repro` | `crab repro` or `crab data run` |
+| `dvc dag` | `crab data workflow dag` |
+| `dvc status` | `crab data workflow status` |
 | `dvc params show` | `crab params show` |
 | `dvc params diff` | `crab params diff` |
 | `dvc metrics show` | `crab metrics show` |
@@ -71,8 +71,8 @@ For the automated migration command, see the full
 
    ```bash
    crab migrate from-dvc
-   crab run --validate
-   crab workflow dag
+   crab data run --validate
+   crab data workflow dag
    ```
 
    The command writes `.crab/workflow/migration/dvc.json`, transfers verified
@@ -96,7 +96,7 @@ For the automated migration command, see the full
    git add crab.yaml crab.lock params.yaml
    git commit -m "migrate workflow to crab"
    crab push
-   crab workflow push-cache --all
+   crab data workflow push-cache --all
    ```
 
 7. Do not remove DVC files unless the report explicitly says
@@ -129,8 +129,8 @@ Most DVC fields map directly:
 
 - Crab Workflow is enabled by default for fresh configs; set
   `workflow.enabled = false` for an explicit opt-out.
-- Stage cache is shared through the Crab remote with `crab run --cache-push` or
-  `crab workflow push-cache --all`.
+- Stage cache is shared through the Crab remote with `crab data run --cache-push` or
+  `crab data workflow push-cache --all`.
 - Large files should be tracked with Crab's file layer, not a DVC remote.
 - `checkpoint` outputs are rejected with `dvc_checkpoint_unsupported`; they
   are never silently rewritten to `persist`. Hand-authored Crab checkpoints
@@ -170,15 +170,15 @@ See [Hydra Workflows](./hydra) for the recommended layout and precedence model.
 Replace DVC cache commands with Crab cache commands:
 
 ```bash
-crab run --validate
-crab run --pull --allow-missing --cache-push --jsonl
-crab workflow push-cache --all --json
+crab data run --validate
+crab data run --pull --allow-missing --cache-push --jsonl
+crab data workflow push-cache --all --json
 ```
 
 For strict read-only verification:
 
 ```bash
-crab run --cache-only --json
+crab data run --cache-only --json
 ```
 
 ## Cutover status
@@ -191,10 +191,10 @@ DVC inputs until a dedicated importer has verified a fresh-clone restore.
 For now, use the following as validation only:
 
 ```bash
-crab run
+crab data run
 crab metrics show
 crab plots show
-crab workflow push-cache --all
+crab data workflow push-cache --all
 ```
 
 Do not remove DVC-specific files or uninstall DVC based on this workflow

@@ -18,7 +18,7 @@ Default (text) output is unchanged. Structured output is opt-in.
 | `--jsonl` | Streaming progress | One JSON object per line on stdout |
 
 `--json` and `--jsonl` are mutually exclusive. Where `--porcelain` exists
-(e.g. `crab status`), it also conflicts with `--json`.
+(e.g. `crab storage status`), it also conflicts with `--json`.
 
 For streaming commands (`add`, `hydrate`, `push`, etc.), `--json` suppresses
 all intermediate events and emits only the final result.
@@ -208,7 +208,11 @@ Every command's structured output support at a glance.
 
 | Command | Schema Name | Notes |
 |---------|-------------|-------|
-| `crab status` | `status` | Conflicts with `--porcelain` |
+| `crab storage status` | `status` | Conflicts with `--porcelain` |
+| `crab storage auth status` | `auth.status` | Local provider state |
+| `crab storage cache stats` | `cache.stats` | Local cache usage |
+| `crab data workflow status` | `workflow.status` | Stage freshness |
+| `crab data release list` | `release.list` | Dataset release manifests |
 | `crab env` | `env` | |
 | `crab doctor` | `doctor` | |
 | `crab stat` | `stat` | |
@@ -228,10 +232,10 @@ Every command's structured output support at a glance.
 | `crab audit log` | `audit.log` | Local audit events |
 | `crab audit verify` | `audit.verify` | Non-zero exit when invalid events are found |
 | `crab audit export` | `audit.export` | Portable JSON array export |
-| `crab release create` | `release.create` | Manifest plus optional publish location |
-| `crab release verify` | `release.verify` | Local manifest verification |
-| `crab release export` | `release.export` | Local manifest bundle export |
-| `crab release list` | `release.list` | Published manifests when `--remote` is provided |
+| `crab data release create` | `release.create` | Manifest plus optional publish location |
+| `crab data release verify` | `release.verify` | Local manifest verification |
+| `crab data release export` | `release.export` | Local manifest bundle export |
+| `crab data release list` | `release.list` | Published manifests when `--remote` is provided |
 | `crab recover plan` | `recover.plan` | Non-mutating repair plan |
 | `crab recover show` | `recover.plan` | Saved repair plan |
 | `crab recover apply` | `recover.apply` | Idempotent verified restore plus optional shard, xorb, pack, remote, and file-index repair result |

@@ -6,6 +6,16 @@ boundary: it resolves identity and returns provider-neutral credential
 contracts, while [`crab-storage`](../crab-storage/README.md) and
 [`crab-auth-store`](../crab-auth-store/README.md) build the actual stores.
 
+## Crab Server login storage
+
+`ServerLogins` stores an opaque personal access token, login, stable user ID
+and generation for each HTTPS host and port. The CLI verifies identity and
+scopes before calling `replace`. Writers compare the generation under the
+cache lock, then atomically replace the encrypted account map. A failed
+decryption or parse leaves the file untouched. The file lives under
+`~/.config/crab/server/` and uses a separate suffix from provider tokens,
+so provider logout cannot sweep server accounts.
+
 ## Why it exists
 
 Cloud credentials arrive through several incompatible mechanisms: static SDK

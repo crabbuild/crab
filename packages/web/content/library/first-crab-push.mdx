@@ -109,11 +109,11 @@ The hashes should match. That proves the remote branch names your commit—but n
 Run the repository checks:
 
 ```bash
-crab status
+crab storage status
 crab fsck
 ```
 
-`crab status` checks the tracked file's local state. `crab fsck` checks pointer, metadata, chunk, and remote-object relationships.
+`crab storage status` checks the tracked file's local state. `crab fsck` checks pointer, metadata, chunk, and remote-object relationships.
 
 ## 5. Prove it from a fresh clone
 
@@ -123,10 +123,10 @@ Leave the writer repository. Clone the test branch lazily so the new worktree st
 cd ..
 crab clone --branch verify-crab-push "$CRAB_VERIFY_REMOTE" vision-search-verify
 cd vision-search-verify
-crab status
+crab storage status
 ```
 
-`crab status` should mark `models/checkpoint.bin` as a pointer. Materialize only that file:
+`crab storage status` should mark `models/checkpoint.bin` as a pointer. Materialize only that file:
 
 ```bash
 crab hydrate models/checkpoint.bin

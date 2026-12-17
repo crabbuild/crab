@@ -9,12 +9,12 @@ meta:
 
 ## Checking Authentication State
 
-Before running operations that need valid credentials, inspect whether you are authenticated and when the token expires. `crab auth status` reads only local state. It never contacts the identity provider, so it is safe to run without triggering a refresh request.
+Before running operations that need valid credentials, inspect whether you are authenticated and when the token expires. `crab storage auth status` reads only local state. It never contacts the identity provider, so it is safe to run without triggering a refresh request.
 
 ## Usage
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 When authenticated with a valid token:
@@ -34,7 +34,7 @@ When not authenticated:
 Provider:     aws-oidc
 Status:       Not authenticated
 
-Run `crab login` to authenticate.
+Run `crab storage auth login` to authenticate.
 ```
 
 When the token has expired:
@@ -45,7 +45,7 @@ Identity:     bob@team.example.com
 Token expiry: 2025-01-14T09:00:00Z (expired)
 Refresh:      no
 
-Run `crab login` to re-authenticate.
+Run `crab storage auth login` to re-authenticate.
 ```
 
 ## What It Shows
@@ -69,10 +69,10 @@ The output includes:
 
 ## Machine-Readable Output
 
-For CI scripts and automation, use `--json`:
+For CI scripts and automation, read the `data` field of the `auth.status` response.
 
 ```bash
-crab auth status --json
+crab storage auth status --json | jq .data
 ```
 
 ```json
@@ -91,4 +91,4 @@ crab auth status --json
 
 ## CLI Reference
 
-For complete command syntax and all available flags, see the [crab auth status reference](/docs/cli/reference/crab-auth-status).
+For complete command syntax and all available flags, see the [crab storage auth status reference](/docs/cli/reference/crab-auth-status).

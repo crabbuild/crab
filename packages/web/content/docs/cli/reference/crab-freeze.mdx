@@ -9,7 +9,7 @@ meta:
 
 # crab freeze and unfreeze
 
-Freeze workflow stages so `crab run` skips them until they are explicitly
+Freeze workflow stages so `crab data run` skips them until they are explicitly
 unfrozen.
 
 Freezing changes the selected stage declaration in its workflow YAML. It does
@@ -44,7 +44,7 @@ Review the YAML change before committing it:
 
 ```bash
 git diff -- crab.yaml '*.workflow.yaml'
-crab run prepare-data train
+crab data run prepare-data train
 ```
 
 The diff should show `frozen: true` for frozen stages or remove the frozen state

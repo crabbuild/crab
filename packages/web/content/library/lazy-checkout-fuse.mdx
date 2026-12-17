@@ -60,7 +60,7 @@ A normal Crab clone is lazy by default:
 ```bash
 crab clone crab://team-data/vision-search
 cd vision-search
-crab status
+crab storage status
 ```
 
 Git history, source, and pointer blobs are local. The 820 GB of models and
@@ -122,7 +122,7 @@ Avoid a casual `**`. A broad glob can turn an 84 GB job into a 4 TB download.
 
 ```bash
 crab dehydrate 'models/archive/**'
-crab status
+crab storage status
 ```
 
 Modified files are skipped. Crab will not discard local edits to reclaim disk.

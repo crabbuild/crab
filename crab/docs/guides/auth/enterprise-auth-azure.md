@@ -104,7 +104,7 @@ auth_endpoint = "https://crab-auth.corp.example.com/v1/azure"
 ### Step 2: Log in
 
 ```bash
-crab login
+crab storage auth login
 ```
 
 ```
@@ -114,7 +114,7 @@ Authenticated as alice@corp.example.com (azure-entra)
 ### Step 3: Verify
 
 ```bash
-crab auth status
+crab storage auth status
 ```
 
 ```

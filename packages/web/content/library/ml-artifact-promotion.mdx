@@ -129,7 +129,7 @@ No model payload is rebuilt or copied. History records the prior mapping and tim
 
 ```bash
 # Producer
-crab run --cache-push
+crab data run --cache-push
 crab metrics show
 git commit -am "record approved fraud candidate"
 crab artifacts version create fraud-model --json
@@ -155,4 +155,4 @@ This series has now covered the main ML command families: stage authoring, DAG v
   immutable versions keep rollback cheap and exact.
 </TakeawayBox>
 
-Finish with the [complete Crab ML workflow CLI cookbook](/library/ml-workflow-cli-cookbook), then use [Workflow artifacts](/docs/cli/workflow/artifacts), [Artifact promotions](/docs/cli/workflow/artifact-promotions), and the [`crab workflow` reference](/docs/cli/reference/crab-workflow) for command-level details.
+Finish with the [complete Crab ML workflow CLI cookbook](/library/ml-workflow-cli-cookbook), then use [Workflow artifacts](/docs/cli/workflow/artifacts), [Artifact promotions](/docs/cli/workflow/artifact-promotions), and the [`crab data workflow` reference](/docs/cli/reference/crab-workflow) for command-level details.

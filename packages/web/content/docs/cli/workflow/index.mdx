@@ -40,7 +40,7 @@ and bytes in object storage. Workflow sits above that layer:
 |-------|--------------|------------------|
 | Git | Tracks source, workflow files, params, lockfiles, and pointer blobs | `git commit`, `git diff` |
 | Crab file storage | Chunks, deduplicates, hydrates, dehydrates, pushes, and pulls large files | `crab add`, `crab push`, `crab hydrate` |
-| Crab Workflow | Runs reproducible stages, caches outputs, compares params and metrics, and manages experiments | `crab run`, `crab exp`, `crab metrics`, `crab plots` |
+| Crab Workflow | Runs reproducible stages, caches outputs, compares params and metrics, and manages experiments | `crab data run`, `crab exp`, `crab metrics`, `crab plots` |
 
 The workflow layer is additive. A repo can use Crab for large files without
 Workflow, and a Workflow repo still uses normal git commits and branches.
@@ -69,11 +69,11 @@ Workflow is inspired by DVC's pipeline and experiment model, but it is designed
 to live inside Crab's serverless git remote:
 
 - Stages use familiar `deps`, `outs`, `params`, `metrics`, and `plots`.
-- `crab repro` is an alias for `crab run`.
+- `crab repro` is an alias for `crab data run`.
 - `crab stage add` authors DVC-style stage definitions.
 - `crab exp` runs experiments in temporary worktrees.
 - `crab queue` and `crab exp queue` run batches of experiment overrides.
-- `crab workflow push-cache --all` shares stage cache through the configured Crab
+- `crab data workflow push-cache --all` shares stage cache through the configured Crab
   remote.
 
 If you are moving from DVC, start with [Migrating from DVC](/docs/cli/workflow/migration-from-dvc).

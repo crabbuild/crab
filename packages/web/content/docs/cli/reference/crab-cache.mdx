@@ -1,28 +1,28 @@
 ---
-title: "crab cache"
+title: "crab storage cache"
 description: "Manage the local chunk cache for faster hydration."
 meta:
   contentType: Reference
-  goal: "Find the supported syntax and behavior for crab cache."
+  goal: "Find the supported syntax and behavior for crab storage cache."
   audience: "Crab users who need exact command or configuration behavior."
 ---
 
-# crab cache
+# crab storage cache
 
 Manage the local chunk cache.
 
 ## Synopsis
 
 ```bash
-crab cache stats [--json]
-crab cache verify
-crab cache clean [--dry-run] [--json]
-crab cache budget (--max-bytes <BYTES> | --unlimited) [--json]
+crab storage cache stats [--json]
+crab storage cache verify
+crab storage cache clean [--dry-run] [--json]
+crab storage cache budget (--max-bytes <BYTES> | --unlimited) [--json]
 ```
 
 ## Description
 
-`crab cache` manages the local chunk cache that stores previously downloaded
+`crab storage cache` manages the local chunk cache that stores previously downloaded
 xorb data. The cache speeds up repeated hydrations by avoiding redundant
 downloads from cloud storage.
 
@@ -80,8 +80,8 @@ budget enforcement. No persistent cache hit rate is recorded. Cancellation is
 checked during traversal; SQLite waits/aggregation still have separate bounds.
 
 ```bash
-crab cache stats
-crab cache stats --json
+crab storage cache stats
+crab storage cache stats --json
 crab optimize cache stats --json
 ```
 
@@ -91,9 +91,9 @@ Save a retention limit shared by CLI payloads and desktop storage snapshots in
 this physical cache root. Existing readers and new fills observe the same policy.
 
 ```bash
-crab cache budget --max-bytes 8589934592
-crab cache budget --max-bytes 0 --json
-crab cache budget --unlimited
+crab storage cache budget --max-bytes 8589934592
+crab storage cache budget --max-bytes 0 --json
+crab storage cache budget --unlimited
 ```
 
 Zero stops new cache retention. Unlimited removes the root cap; configured
@@ -104,7 +104,7 @@ After saving, maintenance reclaims eligible oldest payloads. Active reads,
 reservations, unknown data, catalogs and retained workspaces remain protected,
 so actual disk usage can stay above the limit. A busy policy writer leaves the
 previous limit unchanged. A failure after saving does not roll back the policy;
-inspect current state with `crab cache stats`. Deleting the cache catalog resets
+inspect current state with `crab storage cache stats`. Deleting the cache catalog resets
 its saved root policy. Offline retention and power-loss behavior require separate
 qualification.
 
@@ -118,7 +118,7 @@ exit. `crab optimize cache budget` has identical behavior.
 Remove recognized private cached payloads to free disk space.
 
 ```bash
-crab cache clean
+crab storage cache clean
 ```
 
 Unknown files/subtrees, live workspaces, mirror repositories, retained profiles,
@@ -154,7 +154,7 @@ external range directories retain their separate explicit owner.
 
 ## Remote Cache Service
 
-The `crab cache` command manages your **local** disk cache — a per-machine store of previously downloaded chunks. For teams, Crab also supports an optional **remote cache service** (`crab-cache-server`) that shares cached objects across all developers and CI runners.
+The `crab storage cache` command manages your **local** disk cache — a per-machine store of previously downloaded chunks. For teams, Crab also supports an optional **remote cache service** (`crab-cache-server`) that shares cached objects across all developers and CI runners.
 
 ### How They Relate
 

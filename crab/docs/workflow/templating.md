@@ -374,7 +374,7 @@ Error: WorkflowTemplateUndefined
 Use `--validate` to check all substitutions without executing:
 
 ```bash
-crab run --validate
+crab data run --validate
 ```
 
 Reports all undefined references at once (doesn't stop at the first

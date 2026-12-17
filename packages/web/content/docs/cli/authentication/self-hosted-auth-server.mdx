@@ -15,10 +15,7 @@ and crab-auth evaluates your RBAC policy to issue scoped cloud credentials.
 
 This Python FastAPI service remains the authoritative production path for
 existing direct repositories until the Rust compatibility routes pass the
-published parity gates. Replacing the endpoint does not move repository data
-or create a managed logical URL. Follow
-[Migrate to the Managed Service](/docs/cli/managed-service/migration) before
-changing production routing.
+published parity gates. Changing the authentication endpoint does not move repository data.
 
 ## Why Self-Host?
 
@@ -42,7 +39,7 @@ sequenceDiagram
     participant STS as AWS STS
     participant S3 as S3 Bucket
 
-    Dev->>CLI: crab login
+    Dev->>CLI: crab storage auth login
     CLI->>IdP: OIDC auth (browser/device code)
     IdP-->>CLI: ID token (JWT)
     CLI->>CLI: Encrypt & cache token
@@ -166,7 +163,7 @@ auth_endpoint = "https://crab-auth.internal.yourcompany.com/v1/credentials"
 ### 6. Developers log in and use crab
 
 ```bash
-crab login
+crab storage auth login
 # Authenticated as alice@yourcompany.com (crab-auth)
 
 crab clone crab://ml-bucket/models/gpt4
@@ -347,14 +344,14 @@ server-generated `push_id`.
 ### "Crab Auth endpoint returned 401"
 
 Your ID token failed verification. Common causes:
-- Token expired → `crab logout && crab login`
+- Token expired → `crab storage auth logout && crab storage auth login`
 - Wrong `CRAB_AUTH_ISSUER` (trailing slash mismatch)
 - Wrong `CRAB_AUTH_AUDIENCE` (must match your client_id exactly)
 
 ### "Crab Auth endpoint returned 403"
 
 Your RBAC policy denied the request. Check:
-- `crab auth status` to see your identity
+- `crab storage auth status` to see your identity
 - Your IdP's token debugger to verify group claims
 - `policy.yaml` for a matching rule
 
@@ -370,7 +367,7 @@ curl https://your-crab-auth-endpoint/ready
 
 ### "NoCredentials"
 
-No cached tokens found. Run `crab login`.
+No cached tokens found. Run `crab storage auth login`.
 
 ## Related
 

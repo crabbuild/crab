@@ -130,7 +130,7 @@ Planned apply retains the lock through the final destination ref check.
 A competing invocation fails promptly: `--check` reports `unverifiable`, and
 legacy mirror/apply refuse to proceed. Retry after the other invocation ends;
 do not delete sibling `.crab-cache-use.lock` or `.crab-cache-clean.lock`
-files to bypass an active owner. `crab cache clean` and
+files to bypass an active owner. `crab storage cache clean` and
 `crab optimize cache clean` refuse overlapping active mirror caches before
 deleting payload data. While cleanup holds ownership, new mirror operations
 refuse to start. Locks also cover nested paths and resolve directory symlinks to

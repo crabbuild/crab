@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-# crab run
+# crab data run
 
 Execute stages with content-addressed caching. Supports inline single-stage
 execution, named stages from `crab.yaml`, and full DAG scheduling.
@@ -15,14 +15,14 @@ execution, named stages from `crab.yaml`, and full DAG scheduling.
 ## Synopsis
 
 ```bash
-crab run [OPTIONS] [--name <NAME> --deps <PATH>... --outs <PATH>... -- <CMD>...]
-crab run [OPTIONS] [<STAGE>]
-crab run [OPTIONS]
+crab data run [OPTIONS] [--name <NAME> --deps <PATH>... --outs <PATH>... -- <CMD>...]
+crab data run [OPTIONS] [<STAGE>]
+crab data run [OPTIONS]
 ```
 
 ## Description
 
-`crab run` is the primary entry point for Crab's workflow execution engine. It
+`crab data run` is the primary entry point for Crab's workflow execution engine. It
 runs commands (stages) while tracking their inputs and outputs, caching results
 based on content hashes so unchanged stages are skipped on subsequent runs.
 
@@ -42,7 +42,7 @@ Three invocation modes are supported:
 
 Workflow is enabled by default for fresh configs; set
 `crab config set workflow.enabled false` only for an explicit opt-out.
-On first use, `crab run` ensures the workflow scratch directory is added to
+On first use, `crab data run` ensures the workflow scratch directory is added to
 `.gitignore`.
 
 ## Options
@@ -65,7 +65,7 @@ On first use, `crab run` ensures the workflow scratch directory is added to
 | `--abandon` | | | Mark a stuck journal as Aborted by run ID, then exit. |
 | `--explain-miss` | | `false` | Print an input-hash breakdown on cache miss. Implied by `--dry-run`. |
 | `--lock-timeout` | | `600` | Seconds to wait for the scheduler lock. Overridden by `--no-wait`. |
-| `--no-wait` | | `false` | Fail immediately if another `crab run` holds the scheduler lock. Equivalent to `--lock-timeout 0`. |
+| `--no-wait` | | `false` | Fail immediately if another `crab data run` holds the scheduler lock. Equivalent to `--lock-timeout 0`. |
 | `--recursive` | | `false` | Discover and merge all `crab.yaml` files under the repo root, prefixing nested stage names with directory paths. |
 | `--keep-going` | | `false` | On stage failure, skip downstream stages but continue unrelated branches. |
 | `--ignore-errors` | | `false` | Attempt all remaining stages even when producers failed. Implies `--keep-going`. |
@@ -84,7 +84,7 @@ On first use, `crab run` ensures the workflow scratch directory is added to
 ### Run an inline stage with deps and outs
 
 ```bash
-crab run --name train \
+crab data run --name train \
   --deps data/train.csv --deps src/model.py \
   --outs models/latest.pkl \
   -- python src/model.py --input data/train.csv --output models/latest.pkl
@@ -96,7 +96,7 @@ runs the Python command if inputs have changed since the last successful run.
 ### Run a named stage from crab.yaml
 
 ```bash
-crab run preprocess
+crab data run preprocess
 ```
 
 Executes the `preprocess` stage defined in `crab.yaml`, resolving its deps and
@@ -105,7 +105,7 @@ outs from the workflow definition.
 ### Run the full DAG
 
 ```bash
-crab run
+crab data run
 ```
 
 Parses `crab.yaml`, builds the dependency graph, and executes all stale stages
@@ -114,7 +114,7 @@ in topological order. Cached stages are skipped automatically.
 ### Dry run to preview the execution plan
 
 ```bash
-crab run --dry-run
+crab data run --dry-run
 ```
 
 Shows which stages would execute, their cache status, and dep hashes without
@@ -123,7 +123,7 @@ running anything.
 ### Force re-execution ignoring cache
 
 ```bash
-crab run --force --name build \
+crab data run --force --name build \
   --deps src/ --outs dist/ \
   -- npm run build
 ```
@@ -131,7 +131,7 @@ crab run --force --name build \
 ### Run with keep-going on failure
 
 ```bash
-crab run --keep-going
+crab data run --keep-going
 ```
 
 If a stage fails, its downstream dependents are marked `NotStarted` but
@@ -140,7 +140,7 @@ independent branches continue executing.
 ### Validate workflow definition
 
 ```bash
-crab run --validate
+crab data run --validate
 ```
 
 Parses `crab.yaml`, runs semantic checks (name grammar, self-loops, duplicate
@@ -158,7 +158,7 @@ outs), and reports errors as structured JSON. Exits 0 if valid, 2 on error.
 
 Supports `--json` and `--jsonl` (mutually exclusive).
 
-### crab run --json (single-stage result)
+### crab data run --json (single-stage result)
 
 ```json
 {
@@ -176,7 +176,7 @@ Supports `--json` and `--jsonl` (mutually exclusive).
 }
 ```
 
-### crab run --json --dry-run (plan)
+### crab data run --json --dry-run (plan)
 
 ```json
 {
@@ -199,7 +199,7 @@ Supports `--json` and `--jsonl` (mutually exclusive).
 }
 ```
 
-### crab run --jsonl (event stream)
+### crab data run --jsonl (event stream)
 
 Each line is a complete JSON object:
 
@@ -212,8 +212,8 @@ Each line is a complete JSON object:
 
 ## Related Commands
 
-- [`crab workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions and inspect the pipeline.
-- [`crab workflow journal`](/docs/cli/automation/workflow-journal) — inspect run journals and stage history.
-- [`crab workflow dag`](/docs/cli/automation/dag-visualization) — visualize the stage dependency graph.
+- [`crab data workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions and inspect the pipeline.
+- [`crab data workflow journal`](/docs/cli/automation/workflow-journal) — inspect run journals and stage history.
+- [`crab data workflow dag`](/docs/cli/automation/dag-visualization) — visualize the stage dependency graph.
 - [`crab params`](/docs/cli/automation/parameters) — manage workflow parameters.
 - [`crab metrics`](/docs/cli/automation/metrics-tracking) — track and query stage metrics.

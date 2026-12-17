@@ -39,19 +39,19 @@ server, this is the layer.
     - [Orphan entries](#orphan-entries)
     - [Merge conflicts](#merge-conflicts)
   - [Command reference](#command-reference)
-    - [`crab run` / `crab repro`](#crab-run--crab-repro)
+    - [`crab data run` / `crab repro`](#crab-data-run--crab-repro)
       - [Synopsis](#synopsis)
       - [Key options](#key-options)
       - [Examples](#examples)
-    - [`crab status --workflow`](#crab-status---workflow)
-    - [`crab workflow dag`](#crab-workflow-dag)
+    - [`crab data workflow status`](#crab-data-workflow-status)
+    - [`crab data workflow dag`](#crab-data-workflow-dag)
     - [`crab params`](#crab-params)
     - [`crab metrics`](#crab-metrics)
     - [`crab exp`](#crab-exp)
-    - [`crab workflow journal`](#crab-workflow-journal)
-    - [`crab workflow lockfile resolve`](#crab-workflow-lockfile-resolve)
-    - [`crab workflow lockfile split`](#crab-workflow-lockfile-split)
-    - [`crab workflow push-cache`](#crab-workflow-push-cache)
+    - [`crab data workflow journal`](#crab-data-workflow-journal)
+    - [`crab data workflow lockfile resolve`](#crab-data-workflow-lockfile-resolve)
+    - [`crab data workflow lockfile split`](#crab-data-workflow-lockfile-split)
+    - [`crab data workflow push-cache`](#crab-data-workflow-push-cache)
   - [Stage lifecycle and crash recovery](#stage-lifecycle-and-crash-recovery)
     - [The 13 states](#the-13-states)
     - [Resume](#resume)
@@ -84,11 +84,11 @@ server, this is the layer.
     - [Parallel CI jobs](#parallel-ci-jobs)
   - [Exit codes](#exit-codes)
   - [Structured output](#structured-output)
-    - [`crab run --json`](#crab-run---json)
-    - [`crab run --jsonl`](#crab-run---jsonl)
+    - [`crab data run --json`](#crab-data-run---json)
+    - [`crab data run --jsonl`](#crab-data-run---jsonl)
   - [Troubleshooting](#troubleshooting)
     - ["Stage keeps missing the cache on identical inputs"](#stage-keeps-missing-the-cache-on-identical-inputs)
-    - ["crab run exits with 5 (lock conflict)"](#crab-run-exits-with-5-lock-conflict)
+    - ["crab data run exits with 5 (lock conflict)"](#crab-data-run-exits-with-5-lock-conflict)
     - ["Journal says Running but no process is running"](#journal-says-running-but-no-process-is-running)
     - ["Merge conflict in crab.lock"](#merge-conflict-in-crablock)
     - ["Cache hit won't overwrite my file"](#cache-hit-wont-overwrite-my-file)
@@ -141,7 +141,7 @@ Four things flow through the system:
   point to. Managed entirely by Crab, **never tracked by git**.
   Locally they live under `.crab/cache/stages/` (gitignored).
   Uploaded to the configured object store only when you opt in via
-  `crab run --cache-push` or `crab workflow push-cache`.
+  `crab data run --cache-push` or `crab data workflow push-cache`.
   See [Where the stage cache lives](#where-the-stage-cache-lives).
 - Run journal — `.crab/workflow/runs/<run_id>/journal.db`, SQLite,
   not git-tracked, not uploaded. Drives crash recovery on the
@@ -154,7 +154,7 @@ Everything else is plumbing around those four artifacts.
 You do not need a `crab.yaml` to try it. Start with one command:
 
 ```bash
-crab run \
+crab data run \
     --name clean \
     --deps data/raw.csv \
     --deps src/clean.py \
@@ -166,7 +166,7 @@ First run: Crab hashes the deps, runs `python`, hashes the output,
 stores it as a xorb, writes `crab.lock`.
 
 ```bash
-crab run \
+crab data run \
     --name clean \
     --deps data/raw.csv \
     --deps src/clean.py \
@@ -208,9 +208,9 @@ external outputs that should be tracked in `crab.lock` but not cached.
 ### Plan-only
 
 ```bash
-crab run --name clean --deps data/raw.csv --outs data/clean.parquet \
+crab data run --name clean --deps data/raw.csv --outs data/clean.parquet \
     --dry-run -- python src/clean.py
-crab run --dry
+crab data run --dry
 crab exp run --dry -S model.lr=0.001
 ```
 
@@ -223,8 +223,8 @@ metadata.
 ### Bypass the cache
 
 ```bash
-crab run --force ...
-crab run --force-downstream train
+crab data run --force ...
+crab data run --force-downstream train
 ```
 
 `--force` bypasses run-cache lookup for stages selected by the invocation.
@@ -283,7 +283,7 @@ stages:
 Run it:
 
 ```bash
-crab run
+crab data run
 ```
 
 Crab parses `crab.yaml`, infers edges from matching paths
@@ -293,7 +293,7 @@ topologically orders the stages, and executes only the stale ones.
 Run a single stage by name:
 
 ```bash
-crab run train
+crab data run train
 ```
 
 Crab verifies upstream stages are up to date against `crab.lock` and
@@ -455,7 +455,7 @@ declared deps and no declared outs are also treated as always changed, matching
 DVC `repro`.
 
 `frozen: true` skips a stage even when its inputs change and even when
-`crab run --force` is used. Use `crab freeze <stage>` and
+`crab data run --force` is used. Use `crab freeze <stage>` and
 `crab unfreeze <stage>` to toggle the field from the command line; DVC-style
 path-qualified targets such as `models/dvc.yaml:train` are accepted.
 
@@ -626,7 +626,7 @@ Split layouts require recursive discovery so Crab walks the tree
 for yaml files. Either set it per invocation:
 
 ```bash
-crab run --recursive
+crab data run --recursive
 ```
 
 or flip it in config for all workflow commands:
@@ -677,7 +677,7 @@ lockfile = "split"
 or override per-invocation via env:
 
 ```bash
-CRAB_WORKFLOW_LOCKFILE=split crab run
+CRAB_WORKFLOW_LOCKFILE=split crab data run
 ```
 
 Split mode writes lockfiles atomically per workflow file, so two CI
@@ -719,14 +719,14 @@ command:
 
 ```bash
 # Preview what would happen:
-crab workflow lockfile split --dry-run
+crab data workflow lockfile split --dry-run
 
 # Commit to the migration and flip config:
-crab workflow lockfile split --update-config
+crab data workflow lockfile split --update-config
 ```
 
 `--update-config` appends (or edits) `[workflow] lockfile = "split"`
-in `.crab/local.toml` so the next `crab run` uses the new layout
+in `.crab/local.toml` so the next `crab data run` uses the new layout
 automatically. Without `--update-config`, the split files are written
 but subsequent runs stay on `single` mode and will recreate
 `crab.lock` alongside the new per-file lockfiles — the `--keep`
@@ -811,7 +811,7 @@ stages:
       - reports/summary.html
 ```
 
-A single `crab run --recursive` runs five stages across three files
+A single `crab data run --recursive` runs five stages across three files
 in dependency order: `bootstrap` → `train.preprocess` → `train.train`
 → `eval.evaluate` → `eval.report`. Each team sees PR diffs only in
 their own lockfile.
@@ -890,10 +890,10 @@ on the next atomic rewrite, with a warning. The run does not fail.
 When a `git merge` conflicts `crab.lock`, use:
 
 ```bash
-crab workflow lockfile resolve               # recompute (default)
-crab workflow lockfile resolve --ours
-crab workflow lockfile resolve --theirs
-crab workflow lockfile resolve --recompute
+crab data workflow lockfile resolve               # recompute (default)
+crab data workflow lockfile resolve --ours
+crab data workflow lockfile resolve --theirs
+crab data workflow lockfile resolve --recompute
 ```
 
 `--recompute` rehashes every conflicted stage from the working tree and
@@ -903,7 +903,7 @@ produce the same lock file.
 
 ## Command reference
 
-### `crab run` / `crab repro`
+### `crab data run` / `crab repro`
 
 Execute a single stage or the DAG. `crab repro` is the DVC-compatible alias
 for the same runner.
@@ -911,9 +911,9 @@ for the same runner.
 #### Synopsis
 
 ```
-crab run [OPTIONS] [STAGE]
-crab repro [OPTIONS] [STAGE]   # DVC-compatible alias for crab run
-crab run [OPTIONS] --cmd <CMD> --name <NAME> [--deps <PATH-OR-URL>]... [--outs <PATH>]...
+crab data run [OPTIONS] [STAGE]
+crab repro [OPTIONS] [STAGE]   # DVC-compatible alias for crab data run
+crab data run [OPTIONS] --cmd <CMD> --name <NAME> [--deps <PATH-OR-URL>]... [--outs <PATH>]...
 ```
 
 #### Key options
@@ -944,7 +944,7 @@ crab run [OPTIONS] --cmd <CMD> --name <NAME> [--deps <PATH-OR-URL>]... [--outs <
 | `--lock-timeout <sec>` | Wait up to N seconds for scheduler lock (default 600) |
 | `--json` / `--jsonl` | Structured output |
 | `--recursive` / `-R` | Discover nested `crab.yaml` files |
-| `[STAGE...]` | Run target stage(s) plus upstream deps, matching `dvc repro <stage>`; accepts canonical dotted names and DVC-style `path/to/dvc.yaml:stage` aliases. Use `crab repro` when you want the DVC spelling; it is the same executor as `crab run` |
+| `[STAGE...]` | Run target stage(s) plus upstream deps, matching `dvc repro <stage>`; accepts canonical dotted names and DVC-style `path/to/dvc.yaml:stage` aliases. Use `crab repro` when you want the DVC spelling; it is the same executor as `crab data run` |
 | `--single-item` / `-s` | Run only target stage(s) |
 | `--downstream` | Run target stage(s) and downstream consumers |
 | `--pipeline` / `-p` | Run the connected pipeline containing target stage(s) |
@@ -961,8 +961,8 @@ crab stage list -R pipelines/
 crab stage list --name-only models/dvc.yaml:train
 ```
 
-Freeze stages with the DVC-style commands when you want `crab run`,
-`crab status --workflow`, and `crab workflow status` to treat them as unchanged
+Freeze stages with the DVC-style commands when you want `crab data run`,
+and `crab data workflow status` to treat them as unchanged
 until further notice:
 
 ```bash
@@ -975,92 +975,92 @@ crab unfreeze train
 
 ```bash
 # Single stage, no yaml
-crab run --name clean --deps data/raw.csv --outs data/clean.parquet \
+crab data run --name clean --deps data/raw.csv --outs data/clean.parquet \
     -- python src/clean.py
 
-crab run --name fetch --deps s3://bucket/raw.csv --outs data/raw.csv \
+crab data run --name fetch --deps s3://bucket/raw.csv --outs data/raw.csv \
     -- aws s3 cp s3://bucket/raw.csv data/raw.csv
 
 # Full DAG
-crab run
+crab data run
 
 # Preview the DAG plan without executing or writing crab.lock
-crab run --dry
+crab data run --dry
 
 # Target stage plus upstream dependencies
-crab run train
+crab data run train
 crab repro train
 
 # Only one stage, using existing lockfile/worktree deps
 crab repro --single-item train
 
 # Target plus downstream consumers
-crab run --downstream preprocess
-crab run --force-downstream train
+crab data run --downstream preprocess
+crab data run --force-downstream train
 
 # Ask before executing each stale stage
-crab run -i train
+crab data run -i train
 
 # Entire connected pipeline containing a target
-crab run --pipeline evaluate
+crab data run --pipeline evaluate
 
 # DVC-style target glob
-crab run --glob 'train_*'
+crab data run --glob 'train_*'
 
 # Every nested crab.yaml under the repo root
-crab run --all-pipelines
-crab run -R pipelines.train
-crab run -R pipelines/dvc.yaml:train
+crab data run --all-pipelines
+crab data run --recursive pipelines.train
+crab data run --recursive pipelines/dvc.yaml:train
 
 # Reproduce a commit exactly, fail if any stage is missing from cache
-crab run --cache-only
+crab data run --cache-only
 
 # Ignore existing run-cache entries and execute commands
-crab run --no-run-cache train
+crab data run --no-run-cache train
 
 # Execute and update crab.lock without committing outputs to the cache
 crab repro --no-commit train
 
 # Run locally, then push the new cache entries
-crab run --cache-push
+crab data run --cache-push
 
 # Keep going after failures on unrelated branches
-crab run --keep-going
+crab data run --keep-going
 
 # Explain why a stage missed the cache
-crab run --explain-miss train
+crab data run --explain-miss train
 ```
 
-### `crab status --workflow`
+### `crab data workflow status`
 
 Per-stage state: up-to-date, stale, never-run, or in-flight.
 
 ```bash
-crab status --workflow
-crab status --workflow train
-crab status --workflow --with-deps model.pt
-crab status --workflow --why train       # field-by-field miss diff
-crab status --workflow --json
+crab data workflow status
+crab data workflow status train
+crab data workflow status --with-deps model.pt
+crab data workflow status --why train       # field-by-field miss diff
+crab data workflow status --json
 ```
 
 Stale stages are further attributed: stale due to dep change, param
 change, env change, cmd change, or missing outputs. `--why` produces the
 same field-by-field breakdown `--explain-miss` does.
 
-### `crab workflow dag`
+### `crab data workflow dag`
 
 Render the DAG.
 
 ```bash
-crab workflow dag                         # ASCII stage DAG
-crab workflow dag train                   # target plus upstream stages
-crab workflow dag --full train            # whole connected pipeline
-crab workflow dag -o                      # dependency/output DAG
-crab workflow dag --mermaid               # Mermaid graph TD
-crab workflow dag --md                    # fenced Markdown Mermaid block
-crab workflow dag --dot                   # Graphviz DOT
-crab workflow dag --collapse-foreach-matrix
-crab workflow dag --json                  # workflow.dag envelope
+crab data workflow dag                         # ASCII stage DAG
+crab data workflow dag train                   # target plus upstream stages
+crab data workflow dag --full train            # whole connected pipeline
+crab data workflow dag -o                      # dependency/output DAG
+crab data workflow dag --mermaid               # Mermaid graph TD
+crab data workflow dag --md                    # fenced Markdown Mermaid block
+crab data workflow dag --dot                   # Graphviz DOT
+crab data workflow dag --collapse-foreach-matrix
+crab data workflow dag --json                  # workflow.dag envelope
 ```
 
 ### `crab params`
@@ -1172,24 +1172,24 @@ crab exp gc --keep 50
 crab exp gc --keep 50 --dry-run
 ```
 
-### `crab workflow journal`
+### `crab data workflow journal`
 
 Inspect and manage the per-run journal under
 `.crab/workflow/runs/`.
 
 ```bash
-crab workflow journal ls
-crab workflow journal ls --outcome failed --json
-crab workflow journal show <run_id>          # full trajectory
-crab workflow journal gc --keep 50           # default
+crab data workflow journal ls
+crab data workflow journal ls --outcome failed --json
+crab data workflow journal show <run_id>          # full trajectory
+crab data workflow journal gc --keep 50           # default
 ```
 
-### `crab workflow lockfile resolve`
+### `crab data workflow lockfile resolve`
 
 Resolve a merge-conflicted `crab.lock`. See
 [Merge conflicts](#merge-conflicts).
 
-### `crab workflow lockfile split`
+### `crab data workflow lockfile split`
 
 One-shot migration from a monolithic `crab.lock` to per-workflow
 lockfiles (`<name>.workflow.lock`). See
@@ -1197,11 +1197,11 @@ lockfiles (`<name>.workflow.lock`). See
 the full context.
 
 ```bash
-crab workflow lockfile split --dry-run          # preview without writing
-crab workflow lockfile split                    # migrate, leave config alone
-crab workflow lockfile split --update-config    # migrate + flip config to split
-crab workflow lockfile split --keep             # keep the monolithic file after split
-crab workflow lockfile split --json             # structured output
+crab data workflow lockfile split --dry-run          # preview without writing
+crab data workflow lockfile split                    # migrate, leave config alone
+crab data workflow lockfile split --update-config    # migrate + flip config to split
+crab data workflow lockfile split --keep             # keep the monolithic file after split
+crab data workflow lockfile split --json             # structured output
 ```
 
 Options:
@@ -1217,19 +1217,19 @@ Runs succeed idempotently: if every partition is empty (no stages have
 ever been cached), the command leaves the monolithic file alone so
 no cache state is lost.
 
-### `crab workflow push-cache`
+### `crab data workflow push-cache`
 
 Bulk-push historical stage/experiment refs that were not pushed at run
 time.
 
 ```bash
-crab workflow push-cache --all
-crab workflow push-cache --since origin/main
+crab data workflow push-cache --all
+crab data workflow push-cache --since origin/main
 ```
 
 `crab push` does NOT automatically replicate all historical workflow
 refs — only refs created in the current push cycle (plus git heads and
-tags). Use `--cache-push` on `crab run` for new entries or
+tags). Use `--cache-push` on `crab data run` for new entries or
 `push-cache` for backfill.
 
 ## Stage lifecycle and crash recovery
@@ -1269,7 +1269,7 @@ signaled, or timed out. Both are terminal.
 
 ### Resume
 
-When `crab run` starts, it scans `.crab/workflow/runs/*` for
+When `crab data run` starts, it scans `.crab/workflow/runs/*` for
 non-terminal journals and decides per stage:
 
 | Journal state | Filesystem check | Action |
@@ -1288,7 +1288,7 @@ non-terminal journals and decides per stage:
 | `LockfileUpdated` | — | Mark `Committed`, orphan cleanup |
 | `Failed`, `Aborted` | — | Skip unless `--force` |
 
-A `SIGKILL` to `crab run` at any point leaves the repo in a state
+A `SIGKILL` to `crab data run` at any point leaves the repo in a state
 where the next invocation resumes without re-executing any stage whose
 journal reached `Hashed` or later. Stages that crashed mid-command
 restart cleanly from `Resolved`.
@@ -1296,9 +1296,9 @@ restart cleanly from `Resolved`.
 ### Manual recovery
 
 ```bash
-crab run --abandon <run_id>           # mark a stuck journal Aborted
-crab run --resume-trust-outputs       # trust outs when pid died mid-run
-crab workflow journal show <run_id>   # inspect trajectory before deciding
+crab data run --abandon <run_id>           # mark a stuck journal Aborted
+crab data run --resume-trust-outputs       # trust outs when pid died mid-run
+crab data workflow journal show <run_id>   # inspect trajectory before deciding
 ```
 
 ### The commit point
@@ -1325,7 +1325,7 @@ movement between them is always explicit.
 | Remote `workflow/xorbs/<hash>.xorb` | Output bytes, content-addressed | Shared across the team |
 | Remote `refs/crab/stages/<hex>` | Git-style refs pinning the manifest | Shared across the team |
 
-The first `crab run` in a repo adds `.crab/workflow/` to
+The first `crab data run` in a repo adds `.crab/workflow/` to
 `.gitignore` automatically so journals never accidentally land in a
 commit. The rest of the local cache is covered by the standard
 `.crab/` ignore rule that `crab init` writes.
@@ -1336,16 +1336,16 @@ Only when you ask. Crab gives you three modes:
 
 | Mode | Who runs it | What happens |
 |---|---|---|
-| `crab run` (default) | Local iteration | Cache is written to `.crab/cache/stages/` only. Nothing leaves the machine. |
-| `crab run --cache-push` | CI builders, shared workstations | After each stage commits, upload xorbs + manifest, then CAS a ref at `refs/crab/stages/<hex>`. Safe under concurrent pushes (conditional PUT). |
-| `crab workflow push-cache --all` | Backfill | Scan every local cache entry, upload whichever are not yet on the remote. Use after forgetting `--cache-push`, or when migrating from another tool. |
+| `crab data run` (default) | Local iteration | Cache is written to `.crab/cache/stages/` only. Nothing leaves the machine. |
+| `crab data run --cache-push` | CI builders, shared workstations | After each stage commits, upload xorbs + manifest, then CAS a ref at `refs/crab/stages/<hex>`. Safe under concurrent pushes (conditional PUT). |
+| `crab data workflow push-cache --all` | Backfill | Scan every local cache entry, upload whichever are not yet on the remote. Use after forgetting `--cache-push`, or when migrating from another tool. |
 
 Normal runs do not initialize repository object storage, even when a remote
 is configured. Explicit URL dependencies and `--pull` may still download
 required inputs. `--cache-push` initializes remote storage for publication;
 its credential and transport errors remain errors.
 
-On a fresh clone, `crab run --cache-only` consults the remote refs
+On a fresh clone, `crab data run --cache-only` consults the remote refs
 transparently: it reads the ref, fetches the manifest, and streams
 just the xorb ranges needed to materialize the declared outs. No
 separate hydrate step is required — the workflow layer is
@@ -1400,14 +1400,14 @@ Use this in CI to reproduce a commit's outputs exactly:
 
 ```bash
 git checkout <commit>
-crab run --cache-only
+crab data run --cache-only
 ```
 
 ### `--cache-push` and replication
 
 ```bash
-crab run --cache-push          # push new entries produced by this run
-crab workflow push-cache --all # backfill historical entries
+crab data run --cache-push          # push new entries produced by this run
+crab data workflow push-cache --all # backfill historical entries
 ```
 
 Entries live at `{repo_prefix}/workflow/stages/<2-char-shard>/<full-hex>.json`
@@ -1577,7 +1577,7 @@ Behavior:
    out-of-band channel.
 5. Execute the selected target set against the tmpdir. Positional targets and
    `--single-item`, `--downstream`, `--pipeline`, `--all-pipelines`, and
-   `--glob` use the same selection rules as `crab run`.
+   `--glob` use the same selection rules as `crab data run`.
    `-i`/`--interactive` prompts before each selected stage that would execute;
    declining skips that stage for the current run and leaves existing
    workspace/lockfile state in place.
@@ -1756,8 +1756,8 @@ alias) to push or pull every experiment visible in that scope.
 
 Pulled experiments can be inspected with `crab exp show`, compared with
 `crab exp diff`, and applied with `crab exp apply` without rerunning the
-workflow. Stage-cache reuse remains explicit: use `crab workflow push-cache`
-to publish local stage cache entries and `crab run --pull-cache` to hydrate
+workflow. Stage-cache reuse remains explicit: use `crab data workflow push-cache`
+to publish local stage cache entries and `crab data run --pull-cache` to hydrate
 them before reruns.
 
 ### Sort order
@@ -1792,7 +1792,7 @@ downstream stages re-execute.
   run: git clone crab://${{ secrets.BUCKET }}/${{ github.repository }} .
 
 - name: Reproduce outputs
-  run: crab run --cache-only
+  run: crab data run --cache-only
 ```
 
 Exit 3 on any cache miss, so CI fails loudly if the commit wasn't
@@ -1815,7 +1815,7 @@ properly pushed with `--cache-push`.
 ### Run with cache push
 
 ```yaml
-- run: crab run --cache-push --json > run.json
+- run: crab data run --cache-push --json > run.json
 ```
 
 Structured output lands in `run.json`; use it to drive downstream
@@ -1823,7 +1823,7 @@ reporting without scraping stdout.
 
 ### Parallel CI jobs
 
-The scheduler lock at `.crab/workflow/.lock` serializes `crab run`
+The scheduler lock at `.crab/workflow/.lock` serializes `crab data run`
 per repo. Launch one CI job per repo; if you need parallelism within a
 job, wait for Phase 5 (parallel DAG execution).
 
@@ -1848,7 +1848,7 @@ All workflow commands respect `--json` and `--jsonl` and emit through
 the same `core/output` envelope as the rest of Crab. See
 [Structured Output](structured-output.md) for the envelope contract.
 
-### `crab run --json`
+### `crab data run --json`
 
 ```json
 {
@@ -1886,7 +1886,7 @@ the same `core/output` envelope as the rest of Crab. See
 }
 ```
 
-### `crab run --jsonl`
+### `crab data run --jsonl`
 
 Streaming events, one per line:
 
@@ -1912,7 +1912,7 @@ Event schemas: `workflow.run.started`, `workflow.stage.started`,
 Almost always `env: inherit` leakage. Run:
 
 ```bash
-crab run --explain-miss <stage>
+crab data run --explain-miss <stage>
 ```
 
 You'll get a field-by-field diff of every input-hash component. The
@@ -1920,9 +1920,9 @@ culprit is usually an env var that changes between runs (`PWD`,
 `SSH_AUTH_SOCK`, `TERM`, a timestamp-derived var). Switch to an
 `allowlist` with only the vars that matter.
 
-### "crab run exits with 5 (lock conflict)"
+### "crab data run exits with 5 (lock conflict)"
 
-Another `crab run` is active in the same repo. The lock file at
+Another `crab data run` is active in the same repo. The lock file at
 `.crab/workflow/.lock` records the holder's pid. Options:
 
 - Wait (default 600s).
@@ -1934,21 +1934,21 @@ If the holder pid is dead, the lock is stale; delete the file manually.
 ### "Journal says Running but no process is running"
 
 ```bash
-crab workflow journal show <run_id>   # inspect
-crab run --abandon <run_id>           # mark Aborted
-crab run                              # resume others cleanly
+crab data workflow journal show <run_id>   # inspect
+crab data run --abandon <run_id>           # mark Aborted
+crab data run                              # resume others cleanly
 ```
 
 Or, if you trust the on-disk outputs:
 
 ```bash
-crab run --resume-trust-outputs
+crab data run --resume-trust-outputs
 ```
 
 ### "Merge conflict in crab.lock"
 
 ```bash
-crab workflow lockfile resolve        # default: recompute
+crab data workflow lockfile resolve        # default: recompute
 ```
 
 Two devs resolving independently produce byte-identical results.
@@ -1985,7 +1985,7 @@ It was a cache hit. Either:
   Files outside that opt-in surface as `WorkflowDiscoveryAmbiguous`.
 - **`--cache-only` vs drift**: does NOT re-hash the working tree.
   The intent is "reproduce the last recorded run fast," not "verify
-  current state matches the lock." Use `crab run` (no flag) for
+  current state matches the lock." Use `crab data run` (no flag) for
   verification.
 - **Remote execution**: not implemented. Use `--remote-url` and you
   get `StageRemoteExecutionUnsupported`, NOT silent local fallthrough.
@@ -2009,14 +2009,14 @@ It was a cache hit. Either:
 - **Experiment ref sprawl**: default `exp gc --keep 100`. Run it
   regularly if you sweep often.
 - **Journal disk use**: `.crab/workflow/runs/<run_id>/` grows with
-  unfinished runs. `crab workflow journal gc --keep 50` is the
+  unfinished runs. `crab data workflow journal gc --keep 50` is the
   pressure valve.
 
 ## Related commands
 
 - [`crab add`](add.md) — stage files before a run produces them.
 - [`crab hydrate`](hydrate.md) — materialize dep pointers before a stage runs.
-- [`crab status`](status.md) — working-tree state; pair with `--workflow` for stage state.
+- [`crab storage status`](status.md) — working-tree state; use `crab data workflow status` for stage state.
 - [`crab gc`](gc.md) — collect unreferenced xorbs, including stale stage entries.
 - [`crab push`](import.md) — replicates workflow refs created in the current push cycle.
 - [Structured Output](structured-output.md) — envelope contract for `--json` / `--jsonl`.

@@ -1,6 +1,6 @@
 ---
 title: "Crab CLI command index"
-description: "Current top-level Crab CLI commands, grouped by repository, file, storage, workflow, service, and operations use case."
+description: "Crab CLI commands grouped by repository, file, storage, workflow, and operations use case."
 meta:
   contentType: Reference
   goal: "Find the command that matches a Crab task and open its detailed reference."
@@ -13,12 +13,10 @@ Use this index to move from a task to the relevant Crab command. Reference
 pages explain the higher-use commands and workflows. The installed binary
 remains authoritative for its exact option set: run `crab <command> --help`.
 
-Running `crab --help` shows these same top-level commands in task-oriented
-sections. The sections are visual navigation only; commands remain directly
-available as `crab hydrate`, `crab exp`, `crab gc`, and so on.
+Use `crab storage` for provider login, local cache management and hydration status. Use `crab data` for source descriptors, workflow execution and dataset releases. For example, `crab storage status` reports file hydration, `crab data status` reports source freshness and `crab data workflow status` reports stage freshness.
 
 The CLI also exposes aliases such as `crab get` for `crab download` and
-`crab repro` for `crab run`. Internal Git filter and remote-helper entry points
+`crab repro` for `crab data run`. Internal Git filter and remote-helper entry points
 are intentionally omitted from this user-facing index.
 
 <DocsPathDiagram
@@ -68,7 +66,7 @@ are intentionally omitted from this user-facing index.
 
 | Command | Purpose |
 | --- | --- |
-| [`crab status`](/docs/cli/reference/crab-status) | Report working-tree hydration state |
+| [`crab storage status`](/docs/cli/reference/crab-status) | Report working-tree hydration state |
 | [`crab why`](/docs/cli/reference/crab-why) | Explain tracking and hydration for one file |
 | [`crab hydrate`](/docs/cli/reference/crab-hydrate) | Materialize pointer files |
 | [`crab dehydrate`](/docs/cli/reference/crab-dehydrate) | Replace materialized files with pointers |
@@ -85,7 +83,7 @@ are intentionally omitted from this user-facing index.
 | [`crab lock`](/docs/cli/reference/crab-lock) | Acquire advisory file locks |
 | `crab unlock` | Release advisory file locks |
 | `crab locks` | List active advisory file locks |
-| [`crab cache`](/docs/cli/reference/crab-cache) | Inspect and manage the local chunk cache |
+| [`crab storage cache`](/docs/cli/reference/crab-cache) | Inspect and manage the local chunk cache |
 | [`crab staging`](/docs/cli/reference/crab-staging) | Inspect and manage the staging area |
 | [`crab gc`](/docs/cli/reference/crab-gc) | Garbage-collect unreachable remote objects |
 | [`crab prune`](/docs/cli/reference/crab-prune) | Evict local cache objects within configured budgets |
@@ -100,12 +98,12 @@ are intentionally omitted from this user-facing index.
 
 | Command | Purpose |
 | --- | --- |
-| [`crab run`](/docs/cli/reference/crab-run) | Execute workflow stages with content-addressed caching |
-| `crab repro` | DVC-compatible spelling for `crab run` |
+| [`crab data run`](/docs/cli/reference/crab-run) | Execute workflow stages with content-addressed caching |
+| `crab repro` | DVC-compatible spelling for `crab data run` |
 | [`crab stage`](/docs/cli/reference/crab-stage) | Create or list workflow stages |
 | [`crab freeze`](/docs/cli/reference/crab-freeze) | Freeze workflow stages |
 | [`crab unfreeze`](/docs/cli/reference/crab-freeze) | Unfreeze workflow stages |
-| [`crab workflow`](/docs/cli/reference/crab-workflow) | Manage lockfiles, DAGs, journals, and stage caches |
+| [`crab data workflow`](/docs/cli/reference/crab-workflow) | Manage lockfiles, DAGs, journals, and stage caches |
 | [`crab exp`](/docs/cli/reference/crab-exp) | Run and manage experiments |
 | [`crab queue`](/docs/cli/reference/crab-queue) | Manage queued experiment tasks |
 | [`crab params`](/docs/cli/reference/crab-params) | Read or diff parameter files |
@@ -121,19 +119,24 @@ are intentionally omitted from this user-facing index.
 | [`crab daemon`](/docs/cli/reference/crab-daemon) | Run persistent named multi-repository mounts |
 | [`crab lfs`](/docs/cli/reference/crab-lfs) | Manage Git LFS compatibility commands |
 
-## Authentication and managed services
+## Crab Server authentication
 
 | Command | Purpose |
 | --- | --- |
-| [`crab login`](/docs/cli/reference/crab-login) | Authenticate with an identity provider |
-| [`crab logout`](/docs/cli/reference/crab-logout) | Clear cached credentials |
-| [`crab auth`](/docs/cli/reference/crab-auth) | Inspect or refresh authentication state |
+| [`crab auth login`](/docs/cli/reference/crab-auth) | Verify and save a personal access token |
+| [`crab auth status`](/docs/cli/reference/crab-auth) | Check the account and scopes online |
+| [`crab auth logout`](/docs/cli/reference/crab-auth) | Remove a local server login |
+| [`crab api`](/docs/cli/reference/crab-auth) | Call authenticated REST and GraphQL endpoints |
+
+## Storage authentication and configuration
+
+| Command | Purpose |
+| --- | --- |
+| [`crab storage auth login`](/docs/cli/reference/crab-login) | Authenticate with an identity provider |
+| [`crab storage auth logout`](/docs/cli/reference/crab-logout) | Clear cached credentials |
+| [`crab storage auth`](/docs/cli/reference/crab-auth) | Inspect or refresh authentication state |
 | [`crab config`](/docs/cli/reference/crab-config) | Read and write Crab configuration |
 | [`crab env`](/docs/cli/reference/crab-env) | Print diagnostic environment information |
-| [`crab organization`](/docs/cli/reference/crab-organization) | Manage organizations |
-| [`crab repo`](/docs/cli/reference/crab-repo) | Manage logical repositories |
-| [`crab member`](/docs/cli/reference/crab-member) | Manage organization memberships |
-| [`crab service-account`](/docs/cli/reference/crab-service-account) | Manage service accounts |
 
 ## Diagnostics, release, and administration
 
@@ -144,7 +147,7 @@ are intentionally omitted from this user-facing index.
 | [`crab errors`](/docs/cli/reference/crab-errors) | Look up Crab error codes |
 | [`crab logs`](/docs/cli/reference/crab-logs) | Manage diagnostic logs |
 | [`crab audit`](/docs/cli/reference/crab-audit) | Inspect and verify audit events |
-| [`crab release`](/docs/cli/reference/crab-release) | Create and verify release manifests |
+| [`crab data release`](/docs/cli/reference/crab-release) | Create and verify release manifests |
 | [`crab recover`](/docs/cli/reference/crab-recover) | Plan and apply repository recovery |
 | [`crab upgrade`](/docs/cli/reference/crab-upgrade) | Upgrade to the latest stable release |
 | [`crab completions`](/docs/cli/reference/crab-completions) | Generate shell completion scripts |

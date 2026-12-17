@@ -44,7 +44,7 @@ automatic hydration.
 
 The Git pull completes before Crab considers hydration. A merge or rebase
 failure therefore stops the workflow before new pointer materialization. After
-a successful pull, inspect `git status` and `crab status` to distinguish Git
+a successful pull, inspect `git status` and `crab storage status` to distinguish Git
 integration state from file hydration state. `--no-hydrate` keeps new files as
 pointers even if they match the configured hydration filter.
 

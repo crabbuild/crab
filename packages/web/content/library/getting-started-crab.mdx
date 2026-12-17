@@ -176,9 +176,9 @@ Clone with Crab so the repository can check out pointers without downloading eve
 cd ..
 crab clone crab://team-data/vision-search vision-search-check
 cd vision-search-check
-crab status
+crab storage status
 crab hydrate 'models/model-v1.safetensors'
-crab status
+crab storage status
 ```
 
 After hydration, the working-tree file contains its original bytes. Git history still contains the compact pointer used to locate and verify those bytes.

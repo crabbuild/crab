@@ -1,55 +1,106 @@
 ---
-title: "crab auth"
-description: "Inspect and refresh Crab authentication state."
+title: "crab auth and crab storage auth"
+description: "Sign in to Crab Server, call its API, or manage separate storage provider credentials."
 meta:
   contentType: Reference
-  goal: "Find the supported syntax and behavior for crab auth."
+  goal: "Find the supported syntax and behavior for server and storage authentication."
   audience: "Crab users who need exact command or configuration behavior."
 ---
 
-# crab auth
+# crab auth and crab storage auth
 
-Manage cached authentication state for a configured Crab service.
+## Sign in to Crab Server
+
+Create a personal access token in Crab Server Settings. Grant only the scopes
+you need. Private repositories and writes require `repo`. Organization
+membership queries use `read:org`. The server also checks account permissions.
+A repository Git token cannot sign in to the API.
+
+```bash
+crab auth login --hostname git.example.com
+crab auth status --json
+crab api user
+```
+
+The interactive prompt hides your token. For scripts, pipe a single token
+from your secret manager into `crab auth login --hostname git.example.com --with-token`.
+Keep it out of command arguments and URLs. The host must be an HTTPS hostname
+with an optional port, such as `git.example.com:8443`. Omit the scheme and path.
+With multiple signed-in hosts, pass `--hostname` to select one.
+
+Login checks the account and scopes online before replacing the encrypted
+local login for that host. To rotate a token, repeat login with a new token,
+check `crab auth status`, then revoke the old token in Settings. A failed login
+leaves the previous selection intact. Status always checks with the server.
+
+```bash
+crab auth logout --hostname git.example.com
+```
+
+Logout clears the selected local credential. Revoke the token in Settings to
+invalidate it on every machine. Server logout leaves storage logins intact.
+
+## Call the server API
+
+`crab api` writes the successful response body to standard output. Supply a
+relative REST resource under `/api/v3/`, or `graphql` for `/api/graphql`.
+REST defaults to GET. Use `-X` or `--method` for POST, PUT, PATCH or DELETE.
+Use `--input FILE` for a JSON body or `--input -` to read standard input.
+
+```bash
+crab api repos/alice/models
+printf '%s' '{"query":"query { viewer { login } }"}' | crab api graphql --input -
+```
+
+GraphQL uses POST and requires a JSON body up to 512 KiB. REST request bodies
+and responses are limited to 32 MiB. HTTP failures and GraphQL errors return
+a nonzero exit code. The client refuses redirects and absolute URLs.
+
+## Storage provider credentials
+
+Manage cached authentication state for a configured storage provider.
 
 ## Synopsis
 
 ```bash
-crab auth <SUBCOMMAND>
+crab storage auth <SUBCOMMAND>
 ```
 
 | Command | Purpose |
 | --- | --- |
-| `crab auth status` | Display authentication status and configuration |
-| `crab auth refresh` | Force an immediate token refresh |
+| [`crab storage auth login`](/docs/cli/reference/crab-login) | Sign in to a storage provider |
+| [`crab storage auth logout`](/docs/cli/reference/crab-logout) | Clear provider tokens |
+| `crab storage auth status` | Display authentication status and configuration |
+| `crab storage auth refresh` | Force an immediate token refresh |
 
 ```bash
-crab auth status
-crab auth refresh
+crab storage auth status
+crab storage auth refresh
 ```
 
-Use [`crab login`](/docs/cli/reference/crab-login) and
-[`crab logout`](/docs/cli/reference/crab-logout) to establish or clear the
+Use [`crab storage auth login`](/docs/cli/reference/crab-login) and
+[`crab storage auth logout`](/docs/cli/reference/crab-logout) to establish or clear the
 cached login session.
 
 ## Inspect before refreshing
 
-`crab auth status` reads the locally configured authentication state and shows
+`crab storage auth status` reads the locally configured authentication state and shows
 whether Crab has a usable cached session. It is the appropriate first command
-when a managed or authenticated storage operation fails. Status inspection does
+when an authenticated storage operation fails. Status inspection does
 not establish a new login.
 
 Use refresh when a cached refresh credential exists but the current access
 token needs replacement:
 
 ```bash
-crab auth status
-crab auth refresh
-crab auth status
+crab storage auth status
+crab storage auth refresh
+crab storage auth status
 ```
 
 The final status check verifies the new local state. Refresh can still fail if
 the identity-provider session was revoked, the configured service is
 unreachable, or the refresh credential expired. In those cases, use
-`crab login` to create a new session. Use `crab logout` when you intend to
+`crab storage auth login` to create a new session. Use `crab storage auth logout` when you intend to
 remove cached credentials rather than repair them. For scripts, inspect the
 subcommand help for structured-output support instead of parsing terminal text.

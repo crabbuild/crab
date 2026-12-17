@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-# crab workflow dag
+# crab data workflow dag
 
 Visualize the workflow dependency graph. Parses `crab.yaml` (and any
 `*.workflow.yaml` files), builds the stage dependency graph, and renders the
@@ -16,16 +16,16 @@ topological structure in ASCII, Mermaid, or structured JSON format.
 ## Synopsis
 
 ```bash
-crab workflow dag [OPTIONS]
+crab data workflow dag [OPTIONS]
 ```
 
 ## Description
 
-`crab workflow dag` is a read-only command that renders the workflow's directed
+`crab data workflow dag` is a read-only command that renders the workflow's directed
 acyclic graph (DAG) so you can inspect stage dependencies, verify pipeline
 structure, and export the graph for external tooling.
 
-The command discovers workflow definitions using the same logic as `crab run`:
+The command discovers workflow definitions using the same logic as `crab data run`:
 
 - **Root mode** (default) — parses only the repo-root `crab.yaml`. If nested
   `crab.yaml` files exist elsewhere in the tree, the command errors with
@@ -55,7 +55,7 @@ one of three formats:
   static-analysis bots, or custom visualization tools.
 
 The command is safe to run at any time — it doesn't open the journal, touch the
-cache, or acquire the scheduler lock. You can run it while another `crab run`
+cache, or acquire the scheduler lock. You can run it while another `crab data run`
 is executing.
 
 Expanded stages (from `foreach` or `matrix` expansion) appear as individual
@@ -99,7 +99,7 @@ a single DAG.
 
 ```bash
 # View the merged DAG from all workflow files in a monorepo
-crab workflow dag --recursive
+crab data workflow dag --recursive
 ```
 
 You can also set the default in `.crab/local.toml`:
@@ -110,7 +110,7 @@ enabled = true
 discover = "recursive"
 ```
 
-With this config, `crab workflow dag` automatically discovers all workflow files
+With this config, `crab data workflow dag` automatically discovers all workflow files
 without needing `--recursive` on every invocation.
 
 ## Examples
@@ -118,7 +118,7 @@ without needing `--recursive` on every invocation.
 ### View the DAG in ASCII format
 
 ```bash
-crab workflow dag
+crab data workflow dag
 ```
 
 Output for a three-stage linear pipeline:
@@ -135,7 +135,7 @@ train
 ### Render as a Mermaid diagram
 
 ```bash
-crab workflow dag --format mermaid
+crab data workflow dag --format mermaid
 ```
 
 Output:
@@ -154,7 +154,7 @@ Paste this into any Markdown file to get a rendered flowchart.
 ### Export as structured JSON
 
 ```bash
-crab workflow dag --json
+crab data workflow dag --json
 ```
 
 Produces a `workflow.dag` envelope with full stage metadata and edges (see
@@ -163,7 +163,7 @@ JSON Output section below).
 ### Visualize a multi-file recursive workflow
 
 ```bash
-crab workflow dag --recursive
+crab data workflow dag --recursive
 ```
 
 Discovers and merges all `crab.yaml` and `*.workflow.yaml` files under the repo
@@ -229,8 +229,8 @@ deterministic output across runs.
 
 ## Related Commands
 
-- [`crab run`](/docs/cli/automation/running-commands) — execute stages with content-addressed caching and DAG scheduling.
-- [`crab workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions and inspect the pipeline.
-- [`crab workflow journal`](/docs/cli/automation/workflow-journal) — inspect run journals and stage history.
+- [`crab data run`](/docs/cli/automation/running-commands) — execute stages with content-addressed caching and DAG scheduling.
+- [`crab data workflow`](/docs/cli/automation/workflow-pipelines) — manage workflow definitions and inspect the pipeline.
+- [`crab data workflow journal`](/docs/cli/automation/workflow-journal) — inspect run journals and stage history.
 - [`crab params`](/docs/cli/automation/parameters) — manage workflow parameters.
 - [`crab metrics`](/docs/cli/automation/metrics-tracking) — track and query stage metrics.

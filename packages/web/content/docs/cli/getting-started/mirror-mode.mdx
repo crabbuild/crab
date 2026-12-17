@@ -161,10 +161,10 @@ Post-checkout and post-merge installation preserves adjacent custom commands.
 ## Checking Status
 
 ```bash
-crab status
+crab storage status
 ```
 
-`crab status` reports local configuration, pending staging work, and the
+`crab storage status` reports local configuration, pending staging work, and the
 installed pre-push guard. It deliberately does not call either provider or
 claim that the remotes are healthy. Run the integrity check for authoritative
 remote state:
@@ -260,7 +260,7 @@ Verify hooks are installed:
 
 ```bash
 git rev-parse --git-path hooks/pre-push
-crab status
+crab storage status
 ```
 
 Re-run `crab init` to reinstall if missing.

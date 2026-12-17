@@ -592,7 +592,7 @@ const CAPABILITIES: Capability[] = [
     title: "Bind reusable output to declared inputs",
     answer:
       "Declare stages, dependencies, parameters, and outputs so a matching identity can replay verified results.",
-    command: "crab run train",
+    command: "crab data run train",
     boundary: "Pipeline identity, execution, and cache reuse",
     result: "The repository explains why a stage ran or reused prior output.",
     href: "/docs/cli/workflow/quickstart",

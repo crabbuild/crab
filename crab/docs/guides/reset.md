@@ -88,4 +88,4 @@ This scans the staging area and removes data for files no longer in the index.
 
 - [`crab add`](add.md) — stage files for crab.
 - [`crab staging clean`](staging.md) — purge stale staging data.
-- [`crab status`](status.md) — see hydration state of tracked files.
+- [`crab storage status`](status.md) — see hydration state of tracked files.

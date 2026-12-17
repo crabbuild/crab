@@ -83,7 +83,7 @@ available options.
 After cloning, check which files are pointers and which are hydrated:
 
 ```bash
-crab status
+crab storage status
 ```
 
 Hydrate specific file types you plan to work with:
@@ -169,7 +169,7 @@ crab hydrate '*.safetensors'
 Dehydrating before a pull reduces local file I/O and makes the pointer
 transition explicit. A correctly configured clean filter can keep unchanged
 hydrated files clean in Git status, so do not dehydrate a path that contains an
-uncommitted edit. Review `git status` and `crab status` first.
+uncommitted edit. Review `git status` and `crab storage status` first.
 
 See [`crab dehydrate`](/docs/cli/daily-workflow/dehydrating-files) for
 selective dehydration options.
@@ -198,7 +198,7 @@ For workflow lockfile conflicts (if using the pipeline layer), use the
 dedicated resolver:
 
 ```bash
-crab workflow lockfile resolve
+crab data workflow lockfile resolve
 ```
 
 ## Tips for teams
@@ -224,4 +224,4 @@ crab workflow lockfile resolve
 - [`crab add`](/docs/cli/daily-workflow/adding-files) — stage large files for crab tracking
 - [`crab push`](/docs/cli/daily-workflow/pushing-changes) — push content and refs to the remote
 - [`crab fetch`](/docs/cli/daily-workflow/fetching-updates) — pre-fetch objects into the local cache
-- [`crab status`](/docs/cli/file-inspection/file-status) — see hydration state of tracked files
+- [`crab storage status`](/docs/cli/file-inspection/file-status) — see hydration state of tracked files

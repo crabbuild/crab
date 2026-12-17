@@ -24,7 +24,7 @@ Every Crab-tracked file in your working tree is in one of three states: **hydrat
 ## Checking Status
 
 ```bash
-crab status
+crab storage status
 ```
 
 ```text
@@ -43,7 +43,7 @@ the Crab clean filter when it computes status. A correctly configured filter
 can map unchanged hydrated bytes back to their pointer, so hydration alone does
 not imply an uncommitted Git change.
 
-`crab status` reports a different question: whether the path is a pointer, has
+`crab storage status` reports a different question: whether the path is a pointer, has
 full content with the committed size, or has full content with a different
 size. Its `M` state is a size-based signal. A same-size content edit can still
 require `git status`, `git diff`, or application-specific validation to detect.
@@ -70,10 +70,10 @@ crab hydrate --all
 
 ```bash
 # Check only model files
-crab status '*.safetensors'
+crab storage status '*.safetensors'
 
 # Machine-readable output for scripting
-crab status --porcelain
+crab storage status --porcelain
 ```
 
 Porcelain output (one line per file):
@@ -89,19 +89,19 @@ m data/train.safetensors
 ### "Which files can I work with right now?"
 
 ```bash
-crab status | grep "hydrated"
+crab storage status | grep "hydrated"
 ```
 
 ### "What do I need to hydrate?"
 
 ```bash
-crab status | grep "pointer"
+crab storage status | grep "pointer"
 ```
 
 ### "Do I have uncommitted changes in tracked files?"
 
 ```bash
-crab status | grep "modified"
+crab storage status | grep "modified"
 ```
 
 Use `git status --short` as the final Git answer. Crab's state output explains
@@ -110,4 +110,4 @@ Git change detection.
 
 ## CLI Reference
 
-For complete command syntax, porcelain format, and JSON output, see the [crab status reference](/docs/cli/reference/crab-status).
+For complete command syntax, porcelain format, and JSON output, see the [crab storage status reference](/docs/cli/reference/crab-status).

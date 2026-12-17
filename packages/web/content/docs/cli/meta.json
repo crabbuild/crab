@@ -12,7 +12,6 @@
     "virtual-filesystem",
     "diagnostics",
     "guides",
-    "managed-service",
     "reference"
   ]
 }

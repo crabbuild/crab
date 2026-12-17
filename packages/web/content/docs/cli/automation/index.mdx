@@ -39,8 +39,8 @@ stages:
 ```
 
 ```bash
-crab run models/model.safetensors
-crab run models/model.safetensors
+crab data run models/model.safetensors
+crab data run models/model.safetensors
 ```
 
 The first run executes the command and records the successful output state. The second run can replay a matching cache entry when every declared input still identifies the same content.
@@ -50,7 +50,7 @@ longer matches its previous result:
 
 ```bash
 touch data/training.parquet
-crab run train --dry-run --explain-miss
+crab data run train --dry-run --explain-miss
 ```
 
 The plan should identify the changed dependency. This is the central workflow

@@ -207,7 +207,7 @@ semantics and unsupported v2 extensions.
 - [`crab init`](init.md) — initialize crab in an existing repository.
 - [`crab hydrate`](hydrate.md) — materialize pointer files into full content.
 - [`crab dehydrate`](dehydrate.md) — replace hydrated files with pointers.
-- [`crab status`](status.md) — see which files are hydrated vs. pointers.
+- [`crab storage status`](status.md) — see which files are hydrated vs. pointers.
 
 ## JSON Output
 

@@ -92,12 +92,6 @@ const cliCategories = [
     href: "/docs/cli/guides",
   },
   {
-    icon: CloudCog,
-    name: "Managed Service Preview",
-    description: "Preview the planned hosted repository workflow for Crab CLI.",
-    href: "/docs/cli/managed-service",
-  },
-  {
     icon: Workflow,
     name: "Automation",
     description: "Scripting, CI pipelines, and workflow automation with Crab.",

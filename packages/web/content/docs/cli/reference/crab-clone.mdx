@@ -1,6 +1,6 @@
 ---
 title: "crab clone"
-description: "Clone Git or crab:// repositories with managed profile resolution, filter setup, lazy checkout, and optional hydration."
+description: "Clone Git or crab:// repositories with filter setup, lazy checkout, and optional hydration."
 meta:
   contentType: Reference
   goal: "Find the supported syntax and behavior for crab clone."
@@ -22,11 +22,8 @@ crab clone [OPTIONS] <URL> [DIR]
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `URL` | Yes | Git URL/path, direct `crab://bucket/prefix`, canonical managed URL, or managed `organization/repository` shorthand |
+| `URL` | Yes | Git URL, local path or direct `crab://bucket/prefix` |
 | `DIR` | No | Target directory; defaults to the repository name derived from the URL |
-
-Managed shorthand is expanded only when an active service profile exists. It
-is a Crab CLI convenience and does not reinterpret arbitrary Git paths.
 
 ## Options
 
@@ -48,24 +45,6 @@ derived local caches. A warming failure produces a warning after the clone has
 succeeded. It does not admit a manifest-only repository or replace Capsule
 authority with legacy metadata.
 
-## Managed examples
-
-### Canonical hosted URL
-
-```bash
-crab login https://crab.build
-crab clone crab://crab.build/acme/models
-```
-
-### Active-profile shorthand
-
-```bash
-crab clone acme/models
-```
-
-Both forms persist `crab://crab.build/acme/models` in `.git/config` and
-`crab.toml`. Resolved placement and transfer credentials remain in memory.
-
 ## Progress output
 
 Interactive clones report repository discovery, Git pack download, local
@@ -81,13 +60,13 @@ repository-sized scan before the first pack byte.
 ### Hydrate selected content
 
 ```bash
-crab clone acme/models --include 'configs/**' --include '*.json'
+crab clone crab://team-bucket/ml/models --include 'configs/**' --include '*.json'
 ```
 
 ### Hydrate everything
 
 ```bash
-crab clone --no-lazy crab://crab.build/acme/models
+crab clone --no-lazy crab://team-bucket/ml/models
 ```
 
 ## Direct BYOC example
@@ -96,8 +75,7 @@ crab clone --no-lazy crab://crab.build/acme/models
 crab clone crab://team-bucket/ml/models
 ```
 
-An authority other than `crab.build` remains direct unless an exact managed
-service profile binds it.
+Crab rejects `crab.build` and authorities reserved by a saved service profile before opening storage.
 
 ## Checkout and failures
 
@@ -115,7 +93,5 @@ envelope, without a separate hydration summary mixed into stdout.
 
 ## Related
 
-- [Managed Service Quickstart](/docs/cli/managed-service)
-- [Managed and Direct Storage](/docs/cli/managed-service/direct-storage)
 - [`crab fetch`](/docs/cli/reference/crab-fetch)
 - [`crab hydrate`](/docs/cli/reference/crab-hydrate)

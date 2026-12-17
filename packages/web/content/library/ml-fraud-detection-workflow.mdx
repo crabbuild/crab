@@ -166,9 +166,9 @@ The `artifacts` declaration names the model the organization cares about. The `t
 Check the schema and graph without executing Python:
 
 ```bash
-crab run --validate
-crab workflow dag
-crab workflow dag --format mermaid
+crab data run --validate
+crab data workflow dag
+crab data workflow dag --format mermaid
 crab stage list
 ```
 
@@ -193,14 +193,14 @@ Editing YAML directly is clearer for this example because it also declares param
 Preview the execution decision first:
 
 ```bash
-crab run --dry --explain-miss
+crab data run --dry --explain-miss
 ```
 
 Then run the DAG locally:
 
 ```bash
-crab run --parallelism 2 --json
-crab workflow status --json
+crab data run --parallelism 2 --json
+crab data workflow status --json
 crab metrics show
 crab plots show --json
 python3 src/smoke_model.py
@@ -210,7 +210,7 @@ python3 src/check_quality_gate.py
 The first run writes `crab.lock`. That lockfile records the exact successful stage state. A second unchanged run should reuse matching results:
 
 ```bash
-crab run --parallelism 2 --json
+crab data run --parallelism 2 --json
 ```
 
 All four stage results should report `"cache_hit": true`.
@@ -243,7 +243,7 @@ crab track "models/**/*.pkl"
 git add .gitattributes crab.toml
 git commit -m "configure Crab storage policy"
 crab push
-crab workflow push-cache --all --json
+crab data workflow push-cache --all --json
 ```
 
 The decisive proof uses a clean clone, because the producer workspace already has local outputs and cache entries:
@@ -252,8 +252,8 @@ The decisive proof uses a clean clone, because the producer workspace already ha
 cd ..
 crab clone crab://ml-platform/fraud-detection fraud-review
 cd fraud-review
-crab run --cache-only
-crab workflow status
+crab data run --cache-only
+crab data workflow status
 crab metrics show
 ```
 

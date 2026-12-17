@@ -54,7 +54,7 @@ Each capability protects a distinct boundary. The table routes a repository need
 | Keep a forge as the code-review remote | Mirror mode | `crab init --mirror=origin crab://bucket/repository` |
 | Preserve standard Git Large File Storage pointers | Crab LFS direct-storage mode | `crab lfs install --local` |
 | Prevent conflicting binary edits | Advisory file locks | `crab lock`, `crab unlock`, `crab locks` |
-| Cache data or model pipelines | Workflow stages and remote stage cache | `crab stage`, `crab run`, `crab workflow` |
+| Cache data or model pipelines | Workflow stages and remote stage cache | `crab stage`, `crab data run`, `crab data workflow` |
 | Compare parameterized results | Experiments, queues, parameters, metrics, and plots | `crab exp`, `crab queue`, `crab metrics` |
 | Verify or recover repository state | Health, integrity, audit, and recovery tools | `crab doctor`, `crab fsck`, `crab audit`, `crab recover` |
 | Control storage and transfer cost | Cache budgets, compaction, garbage collection, tiers, and replicas | `crab prune`, `crab gc`, `crab tier`, `crab replica` |
@@ -153,9 +153,9 @@ stages:
 Run the stage, then inspect its recorded state:
 
 ```bash
-crab run train
-crab status --workflow train
-crab workflow dag
+crab data run train
+crab data workflow status train
+crab data workflow dag
 ```
 
 Commit `crab.yaml`, parameter files, and the workflow lockfile. Keep run journals, temporary worktrees, and local cache state under `.crab/`.
@@ -196,13 +196,13 @@ Crab does not add a central data server, so clients and object storage share ope
 | Boundary | Inspect | Repair or maintain |
 | --- | --- | --- |
 | Local installation and credentials | `crab doctor`, `crab env` | Fix installation, configuration, identity, or provider access |
-| File representation | `crab status`, `crab why`, `crab ls-files` | Track, hydrate, dehydrate, or restage the selected path |
+| File representation | `crab storage status`, `crab why`, `crab ls-files` | Track, hydrate, dehydrate, or restage the selected path |
 | Repository closure | `crab fsck`, fresh hydration | Recover missing content from history, cache, replica, or backup |
-| Local capacity | `crab du`, `crab cache stats` | Dehydrate files or run `crab prune` |
+| Local capacity | `crab du`, `crab storage cache stats` | Dehydrate files or run `crab prune` |
 | Remote reachability | `crab gc --scope repo --dry-run` | Apply retention policy before deleting proven unreachable objects |
 | Storage layout and lifecycle | `crab optimize`, `crab compact`, `crab tier` | Reduce metadata or request overhead with an explicit plan |
 | Geographic or failure-domain reads | `crab replica` | Create and verify repository replicas |
-| Publication evidence | `crab audit`, `crab release` | Inspect audit events or produce a verified release manifest |
+| Publication evidence | `crab audit`, `crab data release` | Inspect audit events or produce a verified release manifest |
 | Interrupted administrative work | `crab recover` | Plan and apply a supported recovery operation |
 
 Always preview destructive or storage-wide work. Repository garbage collection must prove reachability and respect the grace period before deletion. Local `crab prune` only evicts cache data that Crab can retrieve again.

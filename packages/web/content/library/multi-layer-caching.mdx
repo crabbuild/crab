@@ -59,13 +59,13 @@ A cache hit changes the trip, not the expected content identity.
 Use one real file so the comparison stays honest:
 
 ```bash
-crab cache stats
+crab storage cache stats
 time crab hydrate 'models/encoder.safetensors' --jsonl | tee cold.jsonl
 
 crab dehydrate 'models/encoder.safetensors'
 
 time crab hydrate 'models/encoder.safetensors' --jsonl | tee warm.jsonl
-crab cache stats
+crab storage cache stats
 ```
 
 The warm run can remove remote transfer. It cannot remove local work: Crab still assembles chunks in order, writes 12 GiB, and verifies the result.
@@ -132,7 +132,7 @@ These actions affect different state:
 
 ```text
 crab dehydrate   → replace working-tree content with a pointer
-crab cache clean → remove reusable local cache data
+crab storage cache clean → remove reusable local cache data
 ```
 
 Dehydrating a file frees working-tree space. It does not require Crab to forget separately cached xorb ranges.
@@ -140,9 +140,9 @@ Dehydrating a file frees working-tree space. It does not require Crab to forget 
 Use the cache commands deliberately:
 
 ```bash
-crab cache stats   # capacity, resident bytes, and entries
-crab cache verify  # verify entries; evict corrupt ones
-crab cache clean   # reclaim local disk; later reads become cold
+crab storage cache stats   # capacity, resident bytes, and entries
+crab storage cache verify  # verify entries; evict corrupt ones
+crab storage cache clean   # reclaim local disk; later reads become cold
 ```
 
 Cleaning does not delete repository data from object storage. It removes local copies that Crab can fetch again.
