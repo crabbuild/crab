@@ -1,4 +1,5 @@
 import type { Organization } from "@/lib/contracts";
+import { request } from "@/lib/api";
 import { organizationHref } from "@/lib/organization-route";
 
 export type RegistryVisibility = "private" | "internal" | "public";
@@ -93,6 +94,31 @@ export interface RegistriesResponse {
   next_slug: string | null;
   registries: RegistryRecord[];
   stats?: Record<string, RegistryUsageSummary>;
+}
+
+/** Reads every page of an owner's registries, so lists and totals cover all of them. */
+export async function loadRegistries(
+  ...[url, ...rest]: Parameters<typeof request<RegistriesResponse>>
+) {
+  const start = performance.now();
+  const items: RegistryRoute[] = [];
+  const registries: RegistryRecord[] = [];
+  const stats: Record<string, RegistryUsageSummary> = {};
+  for (let page = url; ; ) {
+    const { data } = await request<RegistriesResponse>(page, ...rest);
+    items.push(...data.items);
+    registries.push(...data.registries);
+    Object.assign(stats, data.stats);
+    if (!data.next_slug) break;
+    const [path, query] = url.split("?");
+    const params = new URLSearchParams(query);
+    params.set("after", data.next_slug);
+    page = `${path}?${params}`;
+  }
+  return {
+    data: { items, next_slug: null, registries, stats },
+    timing: { url, roundtrip: performance.now() - start, server: null },
+  };
 }
 
 export interface TagAliasView {
@@ -422,17 +448,40 @@ export interface PackageAssetView {
   download_path: string;
 }
 
-export interface PackageVersionDetailView {
-  record: PackageVersionRecord;
-  assets: PackageAssetView[];
-  tags: PackageTagView[];
+export interface PackageFilePage {
+  files: PackageAssetView[];
+  more: boolean;
 }
 
+export interface PackageVersionSummary {
+  version: string;
+  yanked: boolean;
+  deleted_at_ms: number | null;
+  created_at_ms: number;
+  asset_count: number;
+  /** The digest of the version's first file by name. */
+  digest: string | null;
+}
+
+/** Versions newest first; `more` is set while older ones remain. */
+export interface PackageVersionPage {
+  versions: PackageVersionSummary[];
+  more: boolean;
+}
+
+/** One version with the first page of its files, and counts over every
+ * version of the package, deleted ones included. */
 export interface PackageDetailResponse {
   registry: RegistryRecord;
   package: string;
   display_name: string;
-  versions: PackageVersionDetailView[];
+  version: PackageVersionRecord;
+  asset_count: number;
+  total_size_bytes: number;
+  files: PackageFilePage;
+  version_count: number;
+  yanked_count: number;
+  deleted_count: number;
   tags: PackageTagView[];
   tag_history: PackageTagHistoryEntry[];
 }

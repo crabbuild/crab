@@ -380,6 +380,12 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<artifacts::ListPackageFiles>(context, input)
         }
         artifacts::ListPackageTags::ID => invoke_read::<artifacts::ListPackageTags>(context, input),
+        artifacts::ListVersionSummaries::ID => {
+            invoke_read::<artifacts::ListVersionSummaries>(context, input)
+        }
+        artifacts::ListVersionFiles::ID => {
+            invoke_read::<artifacts::ListVersionFiles>(context, input)
+        }
         retention::PreviewRetention::ID => {
             invoke_read::<retention::PreviewRetention>(context, input)
         }
