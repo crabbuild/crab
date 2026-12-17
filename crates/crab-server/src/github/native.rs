@@ -73,6 +73,20 @@ impl Native {
         &self.principal
     }
 
+    pub(super) fn fork_reader(&self, base: Uuid, fork: Uuid) -> Option<Self> {
+        // REST arrives scoped to the base, GraphQL with a catalog identity.
+        // Both need an independent grant scoped to the fork for native reads.
+        let principal = if self.principal.can_read(base) {
+            self.principal.related_read(base, fork)?
+        } else {
+            self.principal.clone().scoped_to_repository(Some(fork))
+        };
+        Some(Self {
+            principal,
+            ..self.clone()
+        })
+    }
+
     pub(crate) async fn get(&self, path: &str) -> Outcome<Value> {
         self.send(Method::GET, path, None, None).await
     }

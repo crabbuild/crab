@@ -217,11 +217,18 @@ async fn feature_detection_matches_what_crab_implements() {
     let pull = data(
         &h,
         &token,
-        "query PullRequest_fields{PullRequest: __type(name: \"PullRequest\"){fields(includeDeprecated: true){name}} StatusCheckRollupContextConnection: __type(name: \"StatusCheckRollupContextConnection\"){fields(includeDeprecated: true){name}}}",
+        r#"query PullRequest_fields {
+            PullRequest: __type(name: "PullRequest") { fields(includeDeprecated: true) { name } }
+            StatusCheckRollup: __type(name: "StatusCheckRollup") { fields(includeDeprecated: true) { name } }
+            StatusCheckRollupContextConnection: __type(name: "StatusCheckRollupContextConnection") {
+                fields(includeDeprecated: true) { name }
+            }
+        }"#,
         json!({}),
     )
     .await;
     assert!(!fields(&pull, "PullRequest").contains(&"isInMergeQueue".to_owned()));
+    assert!(fields(&pull, "StatusCheckRollup").contains(&"crabComplete".to_owned()));
     assert!(
         fields(&pull, "StatusCheckRollupContextConnection").contains(&"checkRunCount".to_owned())
     );
@@ -620,6 +627,26 @@ async fn tokens_push_over_github_style_urls_and_drive_pull_requests() {
     assert_eq!(
         (merged["state"].as_str(), merged["merged"].as_bool()),
         (Some("closed"), Some(true))
+    );
+    let path = "/repos/alice/tools/pulls/1/head-branch";
+    let preview: Value = rest(&h, &token, Method::GET, path, None)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let branch = &preview["branch"];
+    assert_eq!(branch["action"], "delete");
+    assert_eq!(branch["head_oid"], detail["headRefOid"]);
+    assert_eq!(branch["repository_id"], preview["repository_id"]);
+    let stale = json!({"repository_id":branch["repository_id"],"request_id":uuid::Uuid::now_v7(),
+        "version":branch["version"],"head_oid":"0".repeat(40)});
+    assert!(
+        !rest(&h, &token, Method::POST, path, Some(stale))
+            .await
+            .status()
+            .is_success()
     );
     let deleted = rest(
         &h,

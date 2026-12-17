@@ -156,7 +156,7 @@ async fn label_connection(
     )?))
 }
 
-/// A discussion's native comment pages, newest first, gathered within bounds.
+/// Native newest-first pages with a numeric or opaque before cursor.
 async fn collect(context: &Context, path: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
     let mut items = Vec::new();
     let mut before: Option<String> = None;
@@ -170,7 +170,13 @@ async fn collect(context: &Context, path: &str, limit: usize) -> Result<(Vec<Val
             .native
             .get(&format!("{path}?{}", query(&pairs)))
             .await?;
-        items.extend(response["items"].as_array().cloned().unwrap_or_default());
+        let page = response["items"]
+            .as_array()
+            .ok_or_else(|| FieldError::new("Invalid native collection"))?;
+        if page.is_empty() && !response["next"].is_null() {
+            return Err(FieldError::new("Native collection made no progress"));
+        }
+        items.extend(page.iter().cloned());
         before = match &response["next"] {
             Value::Number(number) => Some(number.to_string()),
             Value::String(text) => Some(text.clone()),
@@ -556,7 +562,7 @@ pub(crate) struct PullRequest {
     pub(crate) number: u64,
     row: Value,
     detail: OnceCell<Value>,
-    head: OnceCell<Option<Arc<Repository>>>,
+    head: OnceCell<Option<(Arc<Repository>, Box<Context>)>>,
     files: OnceCell<Vec<FileDiff>>,
     milestone: OnceCell<Value>,
 }
@@ -614,26 +620,37 @@ impl PullRequest {
 
     /// The head repository: this one, a readable fork, or none when the
     /// fork is gone or hidden from the caller.
-    pub(crate) async fn head_repository(
-        &self,
-        context: &Context,
-    ) -> Result<Option<&Arc<Repository>>> {
+    async fn head_repository<'a>(
+        &'a self,
+        context: &'a Context,
+    ) -> Result<Option<(&'a Arc<Repository>, &'a Context)>> {
+        if !self.cross_repository() {
+            return Ok(Some((&self.repository, context)));
+        }
         Ok(self
             .head
             .get_or_try_init(|| async {
-                match self.row["head_repository"]["owner"].as_str() {
-                    Some(owner) => Repository::lookup(
-                        context,
-                        owner,
-                        text(&self.row["head_repository"], "name"),
-                    )
-                    .await
-                    .map_err(FieldError::from),
-                    None => Ok(Some(Arc::clone(&self.repository))),
-                }
+                // Native pull rows disclose only verified forks. Resolve the
+                // saved UUID so name reuse cannot redirect a comparison.
+                let fork = text(&self.row["head_repository"], "id")
+                    .parse()
+                    .map_err(|_| FieldError::new("Invalid pull request source"))?;
+                let Some(native) = context.native.fork_reader(self.repository.id, fork) else {
+                    return Ok::<_, FieldError>(None);
+                };
+                let reader = Box::new(Context {
+                    native,
+                    server: Arc::clone(&context.server),
+                    origin: context.origin.clone(),
+                    viewer: OnceCell::new(),
+                });
+                Ok(Repository::by_id(&reader, fork)
+                    .await?
+                    .map(|repo| (repo, reader)))
             })
             .await?
-            .as_ref())
+            .as_ref()
+            .map(|(repo, reader)| (repo, reader.as_ref())))
     }
 
     /// The pull request's armed auto-merge. Merge-queue entries are not
@@ -761,8 +778,8 @@ impl PullRequest {
                 if base.is_empty() || head.is_empty() {
                     return Ok(Vec::new());
                 }
-                let Some(repository) = self.head_repository(context).await? else {
-                    return Ok(Vec::new());
+                let Some((repository, context)) = self.head_repository(context).await? else {
+                    return Err(FieldError::not_found("Pull request source is unavailable"));
                 };
                 let mut pairs = vec![
                     ("base", base.as_str()),
@@ -785,25 +802,21 @@ impl PullRequest {
                     .flatten()
                     .take(MAX_STAT_FILES)
                 {
+                    // The comparison's merge base and head both exist in the
+                    // fork. Upstream may never have received the head object.
                     let diff = context
                         .native
                         .get(&format!(
                             "{}?{}",
-                            self.repository.api("diff"),
+                            repository.api("diff"),
                             query(&[
                                 ("base", merge_base.as_str()),
                                 ("rev", head.as_str()),
                                 ("path_hex", text(change, "path_hex")),
                             ])
                         ))
-                        .await;
-                    let (old, new) = match diff {
-                        Ok(diff) => (diff["old"].clone(), diff["new"].clone()),
-                        Err(failure) if failure.status.is_client_error() => {
-                            (Value::Null, Value::Null)
-                        }
-                        Err(failure) => return Err(failure.into()),
-                    };
+                        .await?;
+                    let (old, new) = (diff["old"].clone(), diff["new"].clone());
                     let (additions, deletions) = line_changes(
                         old["text"].as_str().unwrap_or_default(),
                         new["text"].as_str().unwrap_or_default(),
@@ -859,7 +872,7 @@ impl PullRequest {
                 false,
             )));
         }
-        let Some(repository) = self.head_repository(context).await? else {
+        let Some((repository, context)) = self.head_repository(context).await? else {
             return Ok(R::object(Connection::slice(
                 "PullRequestCommitConnection",
                 "PullRequestCommitEdge",
@@ -1219,15 +1232,19 @@ impl Object<Context> for PullRequest {
                 }
             }
             "headRef" => match self.head_repository(context).await? {
-                Some(repository) => {
-                    R::optional(repository.find_ref(context, text(row, "head_ref")).await?)
+                Some((repository, reader)) => {
+                    R::optional(repository.find_ref(reader, text(row, "head_ref")).await?)
                 }
                 None => R::null(),
             },
             "baseRepository" | "repository" => R::object(Arc::clone(&self.repository)),
-            "headRepository" => R::optional(self.head_repository(context).await?.map(Arc::clone)),
+            "headRepository" => R::optional(
+                self.head_repository(context)
+                    .await?
+                    .map(|(repo, _)| Arc::clone(repo)),
+            ),
             "headRepositoryOwner" => match self.head_repository(context).await? {
-                Some(repository) => super::actors::repository_owner(repository),
+                Some((repository, _)) => super::actors::repository_owner(repository),
                 None => R::null(),
             },
             "isCrossRepository" => R::leaf(self.cross_repository()),
@@ -1458,23 +1475,14 @@ pub(super) async fn status_check_rollup(
         .native
         .get(&repository.api(&format!("commits/{oid}/status")))
         .await?;
-    let mut runs = Vec::new();
-    let mut cursor: Option<String> = None;
-    for _ in 0..10 {
-        let path = match &cursor {
-            Some(after) => format!(
-                "{}?{}",
-                repository.api(&format!("commits/{oid}/check-runs")),
-                query(&[("after", after)])
-            ),
-            None => repository.api(&format!("commits/{oid}/check-runs")),
-        };
-        let response = context.native.get(&path).await?;
-        runs.extend(response["items"].as_array().cloned().unwrap_or_default());
-        cursor = response["next"].as_str().map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
+    // Native check runs return numeric next/before cursors. A partial rollup
+    // could hide an older failure, so reaching the scan bound fails closed.
+    let path = repository.api(&format!("commits/{oid}/check-runs"));
+    let (runs, truncated) = collect(context, &path, MAX_COLLECTED).await?;
+    if truncated {
+        return Err(FieldError::new(
+            "Too many check runs for a complete status rollup",
+        ));
     }
     let statuses = statuses["statuses"].as_array().cloned().unwrap_or_default();
     if statuses.is_empty() && runs.is_empty() {
@@ -1565,6 +1573,9 @@ impl Object<Context> for Rollup {
                 &blake3::hash(format!("{}\0{}", self.repository.id, self.oid).as_bytes()).to_hex()
                     [..24]
             )),
+            // Older peers could return a successful rollup after only the
+            // first page. Only a completed native scan can produce this object.
+            "crabComplete" => R::leaf(true),
             "state" => R::leaf(self.state()),
             "commit" => R::object(Commit::new(&self.repository, self.oid.clone(), None)),
             "contexts" => {

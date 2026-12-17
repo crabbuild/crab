@@ -653,6 +653,8 @@ type AutoMergeRequest {
 
 type StatusCheckRollup implements Node {
   commit: Commit
+  # True only after all native check-run pages have been read.
+  crabComplete: Boolean!
   contexts(first: Int, after: String, last: Int, before: String): StatusCheckRollupContextConnection!
   id: ID!
   state: StatusState!

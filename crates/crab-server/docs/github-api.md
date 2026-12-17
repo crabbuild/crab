@@ -73,6 +73,20 @@ match a branch exactly. A pull request opened from a fork, through
 at the request, as the browser's comparison step does. Review requests list
 people and teams; Crab teams have no slug, so a team's `slug` is its UUID.
 
+## Crab CLI extensions
+
+The [Crab CLI](../../crab-cli/README.md#collaborate-on-crab-server) selects
+`StatusCheckRollup.crabComplete` to verify that the server read every
+native check-run page. A commit supports up to 100 runs. Older peers that
+omit this field cannot confirm complete results.
+
+For a same-repository pull request, `GET /api/v3/repos/{owner}/{repo}/pulls/{number}/head-branch`
+returns the native preview and the repository UUID. After merge, a client
+can submit `request_id`, `repository_id`, `version` and `head_oid` by POST
+to that path for a delete action. The native operation checks the current
+permissions, branch policy, saved head and version. The extension accepts
+no retargeting instructions. A cleanup failure leaves the merge in place.
+
 ## Know what is covered
 
 These GitHub CLI workflows are exercised end to end by
