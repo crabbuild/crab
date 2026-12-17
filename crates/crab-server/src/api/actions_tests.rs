@@ -628,6 +628,9 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           test "$(cat message)" = captured
+          test "$(wc -c < payload)" -eq 147456
+          test "$(cat src/sample-24)" = 24
+          sleep 65
           node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1)'
           echo built > build.txt
           echo target=bin >> "$GITHUB_OUTPUT"
@@ -652,6 +655,14 @@ jobs:
     std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
     std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
     std::fs::write(path.join("message"), "captured").unwrap();
+    // Incompressible data crosses multiple bounded sandbox messages.
+    let mut payload = vec![0; 144 * 1024];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut payload);
+    std::fs::write(path.join("payload"), payload).unwrap();
+    std::fs::create_dir(path.join("src")).unwrap();
+    for i in 1..=24 {
+        std::fs::write(path.join(format!("src/sample-{i}")), i.to_string()).unwrap();
+    }
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "approved"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
@@ -674,7 +685,7 @@ jobs:
         let key = SigningKey::from_bytes(&rand::random());
         let public = |k:&SigningKey|blake3::Hash::from_bytes(k.verifying_key().to_bytes()).to_string();
         let policy = serde_json::to_vec(&json!({
-            "profile":"crab-steps-v1","repository":repo,"owner_epoch":epoch,
+            "profile":"crab-steps-v2","repository":repo,"owner_epoch":epoch,
             "commit": reviewed,"plan_digest":plan.digest().unwrap(),
             "executor":public(&key),"image":image("crab-runsc-probe"),
             "fence_image":image("crab-probe-fence"),"expires_ms":crate::cells::unix_now_ms().unwrap()+240_000,
@@ -748,7 +759,7 @@ jobs:
     let id = accepted["run"]["key"]["run"].as_str().unwrap();
     let detail = format!("/api/repos/team/private/actions/runs/{id}");
     let mut claimed = false;
-    let result = tokio::time::timeout(Duration::from_secs(110), async {
+    let result = tokio::time::timeout(Duration::from_secs(200), async {
         loop {
             let view = h.json(&detail, &alice).await;
             claimed |= view["executor_jobs"]
@@ -757,7 +768,9 @@ jobs:
             if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
                 break view;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // The dispatch alarm normally runs every three seconds. Avoid
+            // repeated repository reads between ticks during a long step.
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     })
     .await;
@@ -765,6 +778,10 @@ jobs:
     let costs = calls();
     eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
     let view = result.unwrap();
+    assert!(claimed);
+    assert_eq!(view["status"], "success");
+    assert_eq!(view["jobs"][0]["state"], "success");
+    assert_eq!(view["run"]["commit"], commit);
     assert!(
         costs.gets + costs.heads <= 1024
             && costs.lists <= 64
@@ -772,8 +789,4 @@ jobs:
             && costs.deletes <= 96
     );
     assert!(costs.read_bytes <= 16 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
-    assert!(claimed);
-    assert_eq!(view["status"], "success");
-    assert_eq!(view["jobs"][0]["state"], "success");
-    assert_eq!(view["run"]["commit"], commit);
 }

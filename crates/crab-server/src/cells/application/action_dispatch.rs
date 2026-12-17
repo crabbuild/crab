@@ -6,7 +6,7 @@ use crate::cells::{
     executor,
     repository::actions::{
         permits::{Assignment, Authority, Evidence, ExecutorPermit, Receipt},
-        reports::Report,
+        reports::{LEASE_MS, Lease, Report},
     },
     unix_now_ms,
 };
@@ -14,7 +14,10 @@ use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFai
 use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
 
-async fn authority(context: &Context, assignment: &Assignment) -> Result<Option<(Evidence, i64)>> {
+async fn authority(
+    context: &Context,
+    assignment: &Assignment,
+) -> Result<Option<(Evidence, Lease)>> {
     let request = Request {
         target: Address::Repository(assignment.run.key.repository),
         operation: Authority::ID,
@@ -25,6 +28,82 @@ async fn authority(context: &Context, assignment: &Assignment) -> Result<Option<
     Ok(serde_json::from_value(
         fetch_cell(context, request).await?.output,
     )?)
+}
+
+async fn report(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: Lease,
+    result: Option<Observation>,
+) -> Result<Option<i64>> {
+    let mut report = Report {
+        assignment: permit.assignment.clone(),
+        sequence: lease
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::RequestConflict)?,
+        valid_until_ms: if result.is_some() {
+            lease.until
+        } else {
+            lease.deadline.min(unix_now_ms()?.saturating_add(LEASE_MS))
+        },
+        result,
+        signature: Vec::new(),
+    };
+    report.signature = host.key.sign(&report.message(permit)?).to_bytes().to_vec();
+    let target = Address::Repository(permit.assignment.run.key.repository);
+    command_from_alarm::<Report>(context, target, report).await
+}
+
+// Recover the Repository sequence even if the heartbeat reply was lost.
+// Keep the delivery receipt separate from the immutable frame ack digest.
+async fn heartbeat(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    lease: Lease,
+) -> Result<bool> {
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let storage = context.storage().map_err(Error::sdk)?;
+    let key = format!("actions/v1/renewal/{}", child.execution_scope);
+    let delivered = storage.get_json(&key).map_err(Error::sdk)?;
+    let until = if lease.sequence > 0 && delivered != Some(Value::from(lease.until)) {
+        lease.until
+    } else {
+        if lease.until >= lease.deadline || lease.until > unix_now_ms()? + LEASE_MS / 2 {
+            return Ok(false);
+        }
+        // Submit intent alone is ambiguous. Never keep a missing, cancelled
+        // or terminated execution alive just because the alarm still runs.
+        let input = executor::execution(&permit.assignment.manifest);
+        let status = cellar::sdk::containers::SandboxCatalog::open(context)
+            .map_err(Error::sdk)?
+            .execute_child(context, child, "container.execution.observe", input)
+            .await
+            .map_err(Error::sdk)?;
+        if status["state"] != "running" || status["cancel_requested"] != false {
+            return Ok(false);
+        }
+        report(context, host, permit, lease, None)
+            .await?
+            .ok_or(Error::RequestConflict)?
+    };
+    // Only a committed expiry can cross the sandbox boundary. Bind the
+    // signature to this allocation so another job cannot extend the clock.
+    let message = format!("crab/actions/lease/v1/{}/{until}", child.execution_scope);
+    let signature = host.key.sign(message.as_bytes()).to_bytes().to_vec();
+    let ticket = serde_json::to_vec(&(until, signature))?;
+    executor::publish(context, child, "/tmp/job/lease", &ticket)
+        .await
+        .map_err(Error::sdk)?;
+    storage
+        .put_json(&key, &Value::from(until))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
+    Ok(true)
 }
 
 pub(super) async fn drive(
@@ -65,6 +144,7 @@ pub(super) async fn drive(
         },
     )?;
     let count = first.count;
+    let output_files = first.output_files;
     let mut step = serde_json::to_value(first)?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
@@ -88,7 +168,7 @@ pub(super) async fn drive(
         )
         .await
     };
-    let (evidence, until) = match authority(context, &assignment).await? {
+    let (evidence, lease) = match authority(context, &assignment).await? {
         None => {
             // Do not cross the create gate on a replayed or uncertain claim.
             if let Receipt::Reserve(_) = record(Evidence::Open).await? {
@@ -98,6 +178,7 @@ pub(super) async fn drive(
         }
         Some(claim) => claim,
     };
+    let until = lease.until;
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
@@ -140,10 +221,21 @@ pub(super) async fn drive(
     if until <= unix_now_ms()? {
         return Ok(());
     }
+    let permit = ExecutorPermit {
+        assignment: assignment.clone(),
+        evidence: Evidence::Catalog(child.clone()),
+    };
+    let submitted = executor::submitted(context, &child).map_err(Error::sdk)?;
+    if submitted && Box::pin(heartbeat(context, host, &permit, lease)).await? {
+        // Never report completion using the sequence from before renewal.
+        storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+        return Ok(());
+    }
+    step["guard"] = serde_json::json!({"scope":child.execution_scope,"key":host.executor()});
     if step["step"]["uses"]
         .as_str()
         .is_some_and(|s| s.starts_with("actions/checkout@"))
-        && !executor::submitted(context, &child).map_err(Error::sdk)?
+        && !submitted
     {
         let server = host
             .server
@@ -151,10 +243,27 @@ pub(super) async fn drive(
             .and_then(std::sync::Weak::upgrade)
             .ok_or(Error::Unavailable)?;
         let pack = Box::pin(checkout::pack(&server, run)).await?;
-        step["source"] = serde_json::json!({"commit":run.commit,"pack":pack});
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
+            || until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+        // Keep each base64 argument below Linux MAX_ARG_STRLEN. Numbered
+        // chunks are replaceable until the single managed command starts.
+        let chunks = pack.chunks(64 * 1024);
+        step["source"] = serde_json::json!({"commit":run.commit,"chunks":chunks.len(),"sha256":format!("{:x}",Sha256::digest(&pack))});
+        for (index, bytes) in chunks.enumerate() {
+            if until <= unix_now_ms()? {
+                return Ok(());
+            }
+            let path = format!("/tmp/job/pack-{index}");
+            executor::publish(context, &child, &path, bytes)
+                .await
+                .map_err(Error::sdk)?;
+        }
         // A transfer may outlive the grant or ownership epoch. The signed
         // attempt binds the Git commit, not a particular pack encoding.
-        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), until))
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
             || until <= unix_now_ms()?
         {
             return Ok(());
@@ -170,13 +279,13 @@ pub(super) async fn drive(
     if progress.observation["runner"] != runner || progress.index >= count {
         return Err(Error::Invalid("Invalid Actions step observation"));
     }
-    let result: Observation = serde_json::from_value(progress.observation)?;
+    let mut result: Observation = serde_json::from_value(progress.observation)?;
     let next = progress.index + 1;
     if next < count {
         let instruction = prepare(next, result)?;
         if progress.terminated
             || authority(context, &assignment).await?
-                != Some((Evidence::Catalog(child.clone()), until))
+                != Some((Evidence::Catalog(child.clone()), lease))
             || until <= unix_now_ms()?
         {
             return Ok(());
@@ -190,18 +299,11 @@ pub(super) async fn drive(
     if !progress.terminated {
         return Ok(());
     }
-    let mut report = Report {
-        assignment: assignment.clone(),
-        sequence: 1,
-        valid_until_ms: until,
-        result: Some(result),
-        signature: Vec::new(),
-    };
-    let permit = ExecutorPermit {
-        assignment,
-        evidence: Evidence::Catalog(child),
-    };
-    report.signature = host.key.sign(&report.message(&permit)?).to_bytes().to_vec();
-    command_from_alarm::<Report>(context, target, report).await?;
+    // Keep step inventories out of the bounded job result when no
+    // job output needs them for hashFiles.
+    if !output_files {
+        result.files = None;
+    }
+    report(context, host, &permit, lease, Some(result)).await?;
     Ok(())
 }

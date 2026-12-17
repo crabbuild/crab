@@ -244,13 +244,17 @@ impl Cell for Parent {
                         .into_http(&ctx)?,
                 ));
             }
-            if name == "workspace" {
+            if matches!(name, "workspace" | "partition") {
                 let storage = ctx.storage()?;
                 let catalog = SandboxCatalog::open(&ctx)?;
                 let step = json!({"id":"record","env":{"TARGET":"bin"},"run":
                     "printf locked > Cargo.lock\necho target=$TARGET >> \"$GITHUB_OUTPUT\"\necho VALUE=ok >> \"$GITHUB_ENV\""});
                 let runner = json!({"os":"Linux","arch":"ARM64","environment":"self-hosted"});
-                let step = json!({"step":step,"id":"record","count":2});
+                let step = if name == "partition" {
+                    json!({"step":{"run":"touch /tmp/job/started; (sleep 7; touch /tmp/job/escaped) & wait"},"count":1})
+                } else {
+                    json!({"step":step,"id":"record","count":2})
+                };
                 let template = executor::command(step.clone(), runner.clone(), 0);
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
@@ -265,7 +269,32 @@ impl Cell for Parent {
                         assert_eq!(executor::open(&ctx, name).await?, child);
                         json!(true)
                     }
-                    "advance" => {
+                    "submit" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        let cmd = executor::command(
+                            step,
+                            runner,
+                            i64::try_from(now.as_millis())? + 10_000,
+                        );
+                        assert!(executor::advance(&ctx, child, &manifest, cmd)
+                            .await?
+                            .is_none());
+                        json!(true)
+                    }
+                    "observe" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        catalog
+                            .execute_child(
+                                &ctx,
+                                &child,
+                                "container.execution.observe",
+                                executor::execution(&manifest),
+                            )
+                            .await?
+                    }
+                    "advance" if name == "workspace" => {
                         let child = catalog.get(&ctx, name)?.unwrap();
                         let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
                         let cmd = executor::command(step, runner, until);
@@ -1173,6 +1202,50 @@ async fn managed_workspace_observations() {
         observation["files"],
         json!({"Cargo.lock":Sha256::digest(b"locked").to_vec(), "next":Sha256::digest(b"").to_vec()})
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_collector_stops_the_command_group_without_parent_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "partition", action).await;
+    assert_eq!(request("open").await, true);
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    assert_eq!(request("submit").await, true);
+    // Withhold all parent operations until the background write would have
+    // completed. Inspect before cancellation or destruction can mask a leak.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let status = request("observe").await;
+    let marker = docker(&[
+        "exec",
+        &id,
+        "/bin/sh",
+        "-c",
+        "test -f /tmp/job/started && echo started; test ! -f /tmp/job/escaped || echo escaped",
+    ]);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(marker, "started");
+    assert_eq!(status["state"], "terminated");
+    assert_eq!(status["cancel_requested"], false);
+    assert_eq!(status["exit_code"], 1);
+    assert_eq!(status["position"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

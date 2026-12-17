@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+const { createHash, generateKeyPairSync, randomBytes, sign } = require("node:crypto");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -12,6 +14,14 @@ function collect(step, ttl = 60000, following = [], source) {
     try {
         for (const [i, instruction] of following.entries()) {
             fs.writeFileSync(join(dir, "step-" + (i + 1)), JSON.stringify(instruction) + "\n");
+        }
+        if (source) {
+            const { pack, commit } = source;
+            for (let i = 0; i < pack.length; i += 65536) {
+                fs.writeFileSync(join(dir, "pack-" + (i / 65536)), pack.subarray(i, i + 65536));
+            }
+            source = { commit, chunks: Math.ceil(pack.length / 65536),
+                sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
         const first = { step, id: step?.id, count: following.length + 1, source };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
@@ -49,7 +59,8 @@ for (const [reason, run, ttl] of [
     ["symlink", "ln -s source link"],
     ["incomplete output", 'echo malformed > "$GITHUB_OUTPUT"'],
     ["oversized file", "dd if=/dev/zero of=large bs=1048576 count=5"],
-    ["oversized observation", "for i in {1..30}; do echo data > file$i; done"],
+    ["oversized output", 'printf "key=%02000d\\n" 1 >> "$GITHUB_OUTPUT"'],
+    ["oversized inventory", 'for i in {1..161}; do touch "file$i"; done'],
 ]) {
     test("rejects " + reason + " without a partial report", () => {
         const result = collect({ id: "test", run }, ttl);
@@ -88,13 +99,15 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
             return result.stdout;
         }
         git("init", "--object-format=sha1", "--template=", ".");
+        fs.writeFileSync(join(cwd, "payload"), randomBytes(150000));
+        for (let i = 0; i < 90; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
         for (const value of ["before", "captured"]) {
             fs.writeFileSync(join(cwd, "message"), value);
-            git("add", "message");
+            git("add", ".");
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", value);
         }
         const commit = git("rev-parse", "HEAD").toString().trim();
-        const pack = git("pack-objects", "--stdout", "--all").toString("base64");
+        const pack = git("pack-objects", "--stdout", "--all");
         const checkout = { id: "source", uses: "actions/checkout@v4" };
         const verify = { id: "verify", step: { run: [
             'test "$(cat message)" = captured',
@@ -107,7 +120,11 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
         assert.equal(last.steps.source.outputs.commit, commit);
         assert.equal(last.steps.verify.conclusion, "success");
-        assert.deepEqual(Object.keys(last.files), ["message"]);
+        assert.equal(Object.keys(last.files).length, 92);
+        assert.deepEqual(last.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
+        const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
+        assert.equal(corrupt.status, 1);
+        assert.equal(corrupt.stdout, "");
         const wrong = collect(checkout, 60000, [], { commit: "a".repeat(40), pack });
         assert.equal(wrong.status, 1);
         assert.equal(wrong.stdout, "");
@@ -115,3 +132,45 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         fs.rmSync(cwd, { recursive: true, force: true });
     }
 });
+
+for (const mode of ["renewed", "disconnected", "other allocation", "late"]) {
+    test("running command with lease " + mode, async () => {
+        const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+        const key = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+        const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
+        const guard = { scope: "child:1", key };
+        const first = { step: { run: 'echo yes > "$HOME/started"; (sleep 2; touch "$HOME/done") & wait' },
+            id: "wait", count: 1, guard };
+        const until = Date.now() + (mode === "late" ? 4900 : 6100);
+        const expiry = until + 10000;
+        const scope = mode === "other allocation" ? "child:2" : guard.scope;
+        const message = Buffer.from("crab/actions/lease/v1/" + scope + "/" + expiry);
+        const ticket = JSON.stringify([expiry, [...sign(null, message, privateKey)]]);
+        try {
+            if (mode === "late") fs.writeFileSync(join(dir, "lease"), ticket);
+            const child = spawn(process.execPath, ["-e", collector, JSON.stringify({ first, until, runner: {} })], {
+                env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir }, timeout: 5500,
+            });
+            const exited = once(child, "close");
+            let output = "";
+            child.stdout.on("data", bytes => { output += bytes; });
+            if (mode !== "late") {
+                for (let i = 0; i < 100 && !fs.existsSync(join(dir, "started")); i++) {
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                }
+                assert.ok(fs.existsSync(join(dir, "started")));
+                if (mode !== "disconnected") fs.writeFileSync(join(dir, "lease"), ticket);
+            }
+            const [status] = await exited;
+            const success = mode === "renewed";
+            assert.equal(status, success ? 0 : 1);
+            if (!success) {
+                assert.equal(output, "");
+                if (mode !== "late") await new Promise(resolve => setTimeout(resolve, 2100));
+            }
+            assert.equal(fs.existsSync(join(dir, "done")), success);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
