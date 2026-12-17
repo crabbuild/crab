@@ -79,18 +79,22 @@ reply without replacing the original plan or resetting its deadlines.
 The receiving ActionRun initializes its own schema only on a start command.
 The Repository replaces pending workflow and queued job group owners
 atomically with admission. Each run tracks its remaining slots by digest.
-Job replacements share one pending cancellation per run. A writer
+Replacements and job results share one pending update per run. A writer
 cancellation or workflow replacement supersedes the whole batch. The
 first whole-run request owns the cause. Only a replacement sets the
 run's `superseded_by`. If a batch changes during delivery,
 the acknowledgement re-arms the merged scope. The Repository defers
 cancellation until the old start is acknowledged, so
 a lost start reply cannot send cancellation to an uninitialized ActionRun.
-The captured plan records which job ranges require successful prerequisites.
-ActionRun commits a job replacement, dependent skips and any refill of
-a ready matrix in one transaction. Its reply identifies the attempt and
-the queued job indexes. Only the current delivery can reconcile those
-indexes with Repository reservations. The ledger has two slots and
+The captured plan records the condition, inputs, dependency ranges and
+matrix legs for every job and nested call. Admission and ActionRun use the
+same scheduler. ActionRun commits a replacement, dependent skips, ready
+cleanup jobs and matrix refill in one transaction. A completed group of
+skipped and cancelled legs contributes one result. A partial group waits.
+Re-evaluation reads the saved plan and job rows without reopening Git.
+The reply identifies the attempt and the queued job indexes. Only the
+current delivery can reconcile those indexes with Repository reservations.
+The ledger has two slots and
 rotates waiting attempts after each grant. A reservation arms the same
 Repository alarm for delivery of the attempt's complete permit set.
 ActionRun checks the immutable run, queued job indexes and deadline before
@@ -112,6 +116,18 @@ read its Cellar catalog, destroy the same generation or recover its exact
 tombstone. A missing record, changed generation, unbound open or failed
 RPC retains the charge and the alarm retry. The runner that opens children
 and supplies their first observations is still gated.
+
+Opening a claim starts a 60-second lease capped by the job timeout and
+the run and queue deadlines. The trusted assignment contains a hex Ed25519
+public key. Each heartbeat or completion signs the domain, bound permit
+including the exact ready allocation, sequence and optional result.
+Sequence numbers start at one and advance by one. A stale sequence,
+changed assignment, expired lease or cancelled job cannot renew it.
+One ordered deadline key per leased job shares the Repository alarm.
+Expiry queues cancellation and retirement while keeping the executor charge.
+Each result is limited to 2 KiB of serialized observations. Only a trusted
+executor may supply non-secret output data and workspace digests. They
+stay in private Cell storage. Run detail exposes job states only.
 
 The private source cleanup command fences one finished manual run after
 its retention deadline. It keeps the original admission and a permanent

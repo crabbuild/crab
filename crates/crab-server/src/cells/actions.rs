@@ -5,7 +5,7 @@ use super::{
         Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
     },
 };
-use crate::actions::plan::{Job, Plan};
+use crate::actions::plan::{Change, Job, Plan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,8 +234,7 @@ fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
             ctx.put_document(&key, &job)?;
         }
     }
-    // All jobs are still pre-submission. A live sandbox will require a
-    // separate retirement receipt before its permit can be returned.
+    // The Repository holds active claims until the parent proves retirement.
     ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
     ctx.put_document(
         RESULT,
@@ -258,25 +257,25 @@ fn advance_revision(ctx: &Transaction<'_>) -> Result<()> {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum Scope {
     Workflow,
-    Jobs(BTreeMap<usize, Uuid>),
+    Jobs(BTreeMap<usize, Change>),
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Cancellation {
+pub(super) struct Update {
     pub run: Run,
     pub scope: Scope,
 }
 
-pub(super) struct Cancel;
+pub(super) struct Apply;
 
-impl Mutation for Cancel {
+impl Mutation for Apply {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 2;
-    type Input = Cancellation;
+    type Input = Update;
     type Output = Demand;
 
-    fn execute(ctx: &mut Transaction<'_>, cancel: Cancellation) -> Result<MutationResult<Demand>> {
-        let Cancellation { run, scope } = cancel;
+    fn execute(ctx: &mut Transaction<'_>, cancel: Update) -> Result<MutationResult<Demand>> {
+        let Update { run, scope } = cancel;
         if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
             return Err(Error::RequestConflict);
         }
@@ -293,48 +292,59 @@ impl Mutation for Cancel {
             let mut retiring = ctx
                 .document::<BTreeSet<usize>>(RETIRING)?
                 .unwrap_or_default();
+            const OBSERVED: &str = "actions/v1/observed";
+            let mut changes = ctx
+                .document::<BTreeMap<usize, Change>>(OBSERVED)?
+                .unwrap_or_default();
             let mut changed = false;
-            for (i, by) in targets {
-                let (key, job) = jobs
+            for (i, observation) in targets {
+                let (_, job) = jobs
                     .get_mut(i)
-                    .ok_or(Error::Invalid("Invalid cancellation target"))?;
-                match job.state.as_str() {
-                    "queued" => {
-                        job.state = "cancelled".into();
-                        job.superseded_by = Some(by);
-                        if held.remove(&i) {
-                            retiring.insert(i);
-                        }
-                        ctx.put_document(key, job)?;
-                        changed = true;
+                    .ok_or(Error::Invalid("Invalid job target"))?;
+                if let Some(prior) = changes.get(&i) {
+                    if prior != &observation {
+                        return Err(Error::RequestConflict);
                     }
-                    "cancelled" if job.superseded_by == Some(by) => {}
-                    _ => return Err(Error::RequestConflict),
+                    continue;
                 }
+                // A previous delivery can fail-fast a sibling before this
+                // merged batch arrives. Never reopen a cancelled sibling.
+                if job.state == "cancelled" {
+                    continue;
+                }
+                if job.state != "queued"
+                    || (matches!(observation, Change::Completed(_)) && !held.contains(&i))
+                {
+                    return Err(Error::RequestConflict);
+                }
+                if let Change::Replaced(by) = &observation {
+                    job.superseded_by = Some(*by);
+                }
+                changes.insert(i, observation);
+                changed = true;
             }
             if !changed {
                 return demand(ctx, run.key);
             }
-            // A replacement and the dependent skips it causes must commit
-            // together. Otherwise a lost reply can strand a blocked-only run.
-            let mut unsuccessful: BTreeSet<_> = jobs
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, job))| matches!(job.state.as_str(), "skipped" | "cancelled"))
-                .map(|(i, _)| i)
-                .collect();
+            ctx.put_document(OBSERVED, &changes)?;
             let plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
-            plan.propagate_skips(&mut unsuccessful);
-            let eligible = plan.refill(&unsuccessful);
+            let Ok(states) = plan.schedule(&changes) else {
+                // Deferred input can make an expression invalid only once a
+                // dependency settles. Do not retry a deterministic error forever.
+                finish(ctx, "invalid_workflow")?;
+                ctx.set_alarm(Some(ctx.now_ms()))?;
+                return demand(ctx, run.key);
+            };
+            if states.len() != jobs.len() {
+                return Err(Error::Invalid("Missing ActionRun jobs"));
+            }
             let mut remaining = false;
-            for (i, (key, job)) in jobs.iter_mut().enumerate() {
-                if job.state == "blocked" && (unsuccessful.contains(&i) || eligible.contains(&i)) {
-                    job.state = if eligible.contains(&i) {
-                        "queued"
-                    } else {
-                        "skipped"
+            for (i, ((key, job), state)) in jobs.iter_mut().zip(states).enumerate() {
+                if matches!(job.state.as_str(), "queued" | "blocked") && state != job.state {
+                    if held.remove(&i) {
+                        retiring.insert(i);
                     }
-                    .into();
+                    job.state = state.into();
                     ctx.put_document(key, job)?;
                 }
                 remaining |= matches!(job.state.as_str(), "queued" | "blocked");
@@ -348,8 +358,17 @@ impl Mutation for Cancel {
                 advance_revision(ctx)?;
                 return demand(ctx, run.key);
             }
+            let status = if jobs.iter().any(|(_, job)| job.state == "failure") {
+                "failure"
+            } else if jobs.iter().any(|(_, job)| job.state == "cancelled") {
+                "cancelled"
+            } else {
+                "success"
+            };
+            finish(ctx, status)?;
+        } else {
+            finish(ctx, "cancelled")?;
         }
-        finish(ctx, "cancelled")?;
         ctx.set_alarm(Some(ctx.now_ms()))?;
         demand(ctx, run.key)
     }
@@ -364,7 +383,7 @@ pub(super) fn write(
     let target = serde_json::to_value(key)?;
     match id {
         Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
-        Cancel::ID if input["run"]["key"] == target => invoke_mutation::<Cancel>(ctx, input),
+        Apply::ID if input["run"]["key"] == target => invoke_mutation::<Apply>(ctx, input),
         Grant::ID if input["run"]["key"] == target => invoke_mutation::<Grant>(ctx, input),
         _ => Err(Error::Invalid("Invalid ActionRun target")),
     }

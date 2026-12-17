@@ -464,6 +464,54 @@ async fn recover_head(
     .await
 }
 
+// The pending decision still excludes another visible publication. Check
+// just the old default ref before opening any Git packs or reading a tree.
+async fn workflow_snapshot(
+    server: &Server,
+    repo: &Repository,
+    previous: (String, String),
+) -> Result<Option<crate::cells::repository::actions::publication::Snapshot>> {
+    use crate::cells::repository::actions::publication::Snapshot;
+    use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
+    if !previous.0.is_empty() {
+        let refs = repo.ref_view_for_refs(&[previous.0.clone()].into()).await?;
+        if refs.head() == previous.0 && refs.refs().get(&previous.0) == Some(&previous.1) {
+            return Ok(None);
+        }
+    }
+    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let (_, git) = repo
+        .open_capsule_repository(server, options, &server.cancellation)
+        .await?;
+    let generation = git.generation();
+    let Some(head) = git.refs().head.as_ref() else {
+        return Ok(Some(Snapshot {
+            generation,
+            head: Default::default(),
+            paths: Default::default(),
+        }));
+    };
+    let operation = git
+        .operation(OperationKind::Tree, &server.cancellation)
+        .await?;
+    let outcome = async {
+        let snapshot = git
+            .snapshot(&Revision::Reference(head.name.clone()), &operation)
+            .await?;
+        crate::actions::published_paths(&snapshot, &operation).await
+    }
+    .await;
+    let paths = operation
+        .finish(outcome)
+        .await?
+        .ok_or(ReceiveError::Request("Incomplete workflow directory"))?;
+    Ok(Some(Snapshot {
+        generation,
+        head: (head.name.clone(), head.target.to_string()),
+        paths,
+    }))
+}
+
 async fn finish(
     server: &Server,
     repo: &Repository,
@@ -491,6 +539,36 @@ async fn finish(
             .record_git_publication(repo.id, &repo.layout, &committed)
             .await
             .map_err(authority)?;
+    }
+    use crate::cells::repository::actions::publication::{Published, Tracking};
+    if let Some(previous) = client
+        .query::<Tracking>(repo.id, None, pin.attempt)
+        .await
+        .map_err(authority)?
+        .output
+    {
+        let snapshot = match workflow_snapshot(server, repo, previous).await {
+            Ok(None) => None,
+            Ok(Some(value)) => Some(Some(value)),
+            Err(error) => {
+                tracing::warn!(repository=%repo.id,%error,"Workflow continuity could not be confirmed");
+                Some(None)
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            client
+                .command::<Published>(
+                    repo.id,
+                    crate::app::mutation_identity()?,
+                    Published {
+                        attempt: pin.attempt,
+                        epoch: repo.ownership_epoch,
+                        snapshot,
+                    },
+                )
+                .await
+                .map_err(authority)?;
+        }
     }
     retire_pin(repo, pin).await.map_err(authority)?;
     client

@@ -105,7 +105,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
-| `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `server/management/action_sources.rs` | Manual source reservations, receipt-confirmed admission, the Repository start and cancellation queue, pending workflow and job groups, job reservations, catalog-backed executor retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
+| `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `server/management/action_sources.rs` | Manual source reservations, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, concurrency groups, signed executor reports, leases, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
@@ -332,7 +332,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `api/actions.rs`, `actions/` | Workflow discovery, event previews and authorized manual planning at a captured commit. Execution and check publication stay disabled. |
+| `api/actions.rs`, `actions/` | Workflow discovery, source locations, bounded expression evaluation, frozen dependency scheduling, event previews and authorized manual planning at a captured commit. Execution and check publication stay disabled. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |

@@ -39,6 +39,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::Prepare::ID
         || id == actions::CancelRun::ID
         || id == actions::permits::ExecutorPermit::ID
+        || id == actions::publication::Published::ID
+        || id == actions::reports::Report::ID
         || id == actions::retention::Expire::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
@@ -353,6 +355,10 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_jobs::ExpireLease::ID => {
             invoke_mutation::<dataset_jobs::ExpireLease>(context, input)
         }
+        actions::publication::Published::ID => {
+            invoke_mutation::<actions::publication::Published>(context, input)
+        }
+        actions::reports::Report::ID => invoke_mutation::<actions::reports::Report>(context, input),
         actions::permits::ExecutorPermit::ID => {
             invoke_mutation::<actions::permits::ExecutorPermit>(context, input)
         }
@@ -732,6 +738,9 @@ pub(in crate::cells) fn dispatch_read(
         dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
         dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),
         dataset_jobs::GetJob::ID => invoke_read::<dataset_jobs::GetJob>(context, input),
+        actions::publication::Tracking::ID => {
+            invoke_read::<actions::publication::Tracking>(context, input)
+        }
         actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
         actions::Lookup::ID => invoke_read::<actions::Lookup>(context, input),

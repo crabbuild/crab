@@ -47,6 +47,39 @@ impl Discovery {
     }
 }
 
+// A publication needs names only. One directory page bounds the extra
+// work regardless of repository size. Never read workflow bodies here.
+pub(crate) async fn published_paths(
+    snapshot: &RemoteGitSnapshot,
+    operation: &OperationContext,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    let directory = GitPath::new(b".github/workflows".to_vec())?;
+    let mut paths = std::collections::BTreeSet::new();
+    let page = match snapshot
+        .list_directory(&directory, &PageRequest::new(128, None)?, operation)
+        .await
+    {
+        Err(Error::PathNotFound | Error::PathComponentNotTree { .. }) => return Ok(Some(paths)),
+        other => other?,
+    };
+    if page.next.is_some() {
+        return Ok(None);
+    }
+    for entry in page.items {
+        let path = entry.path.as_bytes();
+        if path.ends_with(b".yml") || path.ends_with(b".yaml") {
+            let Ok(path) = std::str::from_utf8(path) else {
+                return Ok(None);
+            };
+            if path.len() > 1024 || paths.len() == MAX_FILES {
+                return Ok(None);
+            }
+            paths.insert(path.to_owned());
+        }
+    }
+    Ok(Some(paths))
+}
+
 pub(crate) async fn discover(
     snapshot: &RemoteGitSnapshot,
     operation: &OperationContext,

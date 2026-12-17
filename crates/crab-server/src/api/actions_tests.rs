@@ -96,6 +96,40 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let changed = h.json(ROUTE, &alice).await;
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
+    let matrix = include_str!("../../tests/actions/language/matrix.yml");
+    for source in [
+        matrix.to_owned(),
+        matrix.replace("steps.record.", "steps.unknown."),
+    ] {
+        std::fs::write(workflows.join("matrix.yml"), &source).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "matrix"]).await;
+        assert!(push().await);
+        let response = h
+            .write(
+                Method::POST,
+                &format!("{ROUTE}/matrix.yml/plan"),
+                &alice,
+                json!({"event":"push","branch":"main"}),
+            )
+            .await;
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap();
+        if source == matrix {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["jobs"][0]["runner"], "ubuntu-latest");
+            assert_eq!(body["jobs"][1]["runner"], "ubuntu-24.04");
+            assert_eq!(body["jobs"][2]["state"], "blocked");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["path"], ".github/workflows/matrix.yml");
+            assert_eq!(
+                body["line"],
+                matrix.lines().position(|l| l.trim() == "outputs:").unwrap() + 1
+            );
+            assert!(body["remediation"].is_string());
+        }
+    }
     h.close().await;
 }
 

@@ -286,6 +286,7 @@ pub(super) async fn dispatch(
     let intent = queue::Intent {
         binding,
         generation: git.generation(),
+        head: (head.name.clone(), head.target.to_string()),
         paths,
         reference: selected.to_owned(),
         path,

@@ -1831,21 +1831,31 @@ the submission to the actor, repository, ownership epoch, filename, inputs,
 branch selection and expected commit. Each new admission reconciles the
 default branch's complete path set against the last reserved Git generation.
 Older generations cannot overwrite newer ones. A path absent from a capture
-loses its UUID, and a transfer resets all workflow identities. The Repository
+loses its UUID, and a transfer resets all workflow identities. After the
+first reservation, normal Git publication and recovery check the default
+branch before retiring the publication pin. A changed tip triggers a
+directory listing. A partial or failed listing breaks identity continuity
+for every path. The next complete capture assigns new UUIDs. This process
+never dispatches a workflow. The Repository
 reserves quota with the frozen intent. Only confirmation of the source
 transaction can convert that charge into a run and retryable start.
 The ActionRun owns the job
 rows, queue expiry and cancellation. Workflow and queued job concurrency
 replace pending group owners in the admission transaction. A job replacement
 cancels only the displaced matrix leg and records the replacing run.
-The planner freezes the expanded ranges guarded by implicit success checks.
-ActionRun walks them in dependency order in the same transaction as the
-cancellation. Once all prerequisites are cancelled or skipped, the entire
-guarded range is skipped. A partial matrix or an explicit status check
-keeps its pending dependents. A run with no remaining work concludes as
-`cancelled` and delivers the normal terminal receipt.
+The planner freezes the inputs, event fields, conditions and expanded
+ranges of each dependency and matrix leg. Admission and cancellation
+walk the same graph in dependency order. Each reusable workflow applies
+its inner rules first, then its caller's condition and parallelism limit.
+A partially settled group keeps its dependents blocked. Once the last leg
+settles, the group contributes one result. The order of precedence is
+failure, cancellation, success, then skipped. A tolerated failure counts
+as success. A matrix with `fail-fast` cancels unfinished siblings after
+an untolerated failure. Explicit status checks can queue cleanup in that
+transaction. Replacement of the last outstanding job delivers the normal
+terminal receipt.
 
-For an otherwise ready matrix of ordinary jobs, the next eligible leg
+For an otherwise ready matrix, the next eligible leg
 fills the vacated `max-parallel` slot. Start and cancellation replies carry
 the current set of queued job indexes. The Repository applies that demand
 only for the matching delivery, claims newly eligible groups once and
@@ -1880,18 +1890,32 @@ implicit success conditions. Explicit status checks can queue work when
 all prerequisites have settled. A skipped matrix or local call contributes
 one result. A dispatch with only skipped jobs records `invalid_workflow`
 and sends a terminal receipt without claiming concurrency groups. Plans
-retain exact source text and the qualification catalog pins. Until verified
-external plan storage is available, refuse encoded plans over 96 KiB to
+retain exact source text, the SHA-256 of the same inventory used by the
+offline bundle verifier, and the action revision and SHA-256 of each
+selected archive. A new reservation checks these against the compiled
+catalog before charging quota. Submission replay keeps its original plan.
+Until verified external plan storage is available, refuse encoded plans over 96 KiB to
 stay within the 128 KiB Cell document limit.
 This is more restrictive than the proposed 256 KiB product budget.
 
-Remaining work includes observing changes between manual captures, full
-expression support, promotion after runtime results, running-job cancellation,
-trusted catalog and image selection, execution leases and the handoff
-from the permit ledger to an authenticated runner. A deletion and re-add
-between captures is invisible to the registry. The unsigned planning catalog
-cannot authorize execution. Automatic capture and check selection remain
-Phase 4 work.
+The [private report command](../../../crates/crab-server/src/cells/repository/actions/reports.rs)
+accepts signed heartbeats and terminal observations for a matching ready
+allocation. The [scheduler](../../../crates/crab-server/src/actions/plan/schedule.rs)
+reads those observations to resolve job outputs, including step outputs,
+runner fields and `hashFiles`. An inventory contains only relative names
+and SHA-256 values from the executor. The server hashes the selected
+digests in lexical path order. No matches yield an empty string. Missing
+inventory fails evaluation. The supported patterns are the same bounded
+subset as path filters. Matrix outputs merge in frozen leg order. Local
+calls expose only their declared links.
+
+Remaining gates include supplying these observations from a live trusted
+runner, step-time evaluation inside its workspace, enforcing running-job
+concurrency policies, and proving cancellation and lease loss against real
+children. The offline release verifier needs an independently provisioned
+release key, approved images, provenance and upgrade evidence. Production
+activation and executor enrollment are still disabled. Automatic event
+capture and check selection remain Phase 4 work.
 
 The full phase requires the following capabilities.
 
@@ -1910,6 +1934,96 @@ lost response/restart, expose its queued jobs, and refuse altered duplicate
 payloads, unsupported YAML and stale authority. Existing issue-transfer recovery
 still completes while Actions work is due.
 
+#### Offline release catalog verification
+
+Run the [media verifier](../../scripts/release/verify_actions_catalog.py)
+from the trusted release checkout. Supply the PEM verification key,
+expected server commit and target platform independently of the media.
+The signature covers the exact JSON bytes with OpenSSL `dgst -sha256`.
+The catalog has these fields.
+
+| Field | Required value |
+| --- | --- |
+| `schema`, `source` | `crab.actions.v1` and the full server commit |
+| `expires`, `platform` | Future Unix time in seconds and `linux/arm64` or `linux/amd64` |
+| `inventory_sha256` | SHA-256 of the exact checked-in `inputs.sha256` bytes |
+| `image_sha256` | SHA-256 of the entire uncompressed OCI archive `runner.tar` |
+| `manifest` | Selected OCI manifest descriptor with `digest` including the `sha256:` prefix and byte `size` |
+| `labels` | `["ubuntu-24.04", "ubuntu-latest"]` |
+
+The media directory contains `catalog.json`, `catalog.sig`, `runner.tar`
+and the action and platform-specific Node archives named in the inventory.
+Keep it immutable during verification. The tool verifies the selected
+manifest, configuration, platform and layer digests. It prints the catalog,
+manifest and config identities without importing images or running installers.
+Only the selected manifest is verified. Other tags in the tar have no
+authority. An installer must bind those same immutable bytes and identities.
+
+```sh
+python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+  --key "$trusted_key" --source "$(git rev-parse HEAD)" --platform linux/arm64
+python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+```
+
+An isolated qualification key verified the cached ARM64 base manifest
+`sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
+and the matching action and Node archives. This checked media integrity
+only. The release owner must still certify image contents, tool versions,
+label compatibility and redistribution rights. The serving process does
+not load this receipt or enable execution.
+
+#### Workflow language qualification
+
+The server reads a single bounded YAML event stream with `yaml-rust2`.
+It retains mapping and sequence positions for diagnostics without guessing
+a job line from matching text. The expression grammar and comparison rules
+come from [github-actions-expressions](https://docs.rs/github-actions-expressions/1.33.1/github_actions_expressions/).
+Crab controls context availability, work limits and deferred values. It
+checks every operand, including the inactive side of a logical operation.
+A planner must never read the workspace to implement `hashFiles`.
+
+The [offline comparison](../../../crates/crab-server/src/actions/plan/language_tests.rs)
+runs [GitHub's language services](https://github.com/actions/languageservices)
+against the same fixture bytes and expressions. The Node dependencies
+`@actions/workflow-parser` and `@actions/expressions` are pinned to 0.3.62.
+Their JSON schema imports need explicit JSON attributes under Node. The
+test loader supplies them for just the two package schemas. The Rust
+workflow and action models (1.33.1) provide an independent test reader.
+Those models omit unknown fields during deserialization. Crab must reject
+unsupported keys before admission. Neither Node nor the model comparison
+runs in the server.
+
+Run from the repository root after building the UI, using Node 22.15+
+or 24. The dependency installation needs the npm registry or a populated
+cache. The comparison itself uses local inputs and no GitHub credentials.
+
+```sh
+npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
+cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+```
+
+Checks cover three positive workflows, an invalid job, a composite action
+and 15 expression results. The comparison checks declared dependencies,
+action refs, matrix axis values and job IDs. In a separate read-only scan
+at Crab `886b0437e14` and the three external revisions in the corpus table,
+all three readers agreed on job IDs for all 25 of 27 files within 64 KiB.
+Two Crab files exceeded the limit. This measured structure only. The
+catalog, filters and expression subset still limit admission.
+
+The scheduler reuses the existing plan and bounded job rows. Parsing,
+catalog checks and rescheduling add no direct object-store requests or
+idle polling. The 96 KiB serialized plan limit includes frozen conditions,
+output expressions and matrix ranges. Larger definitions can hit it earlier.
+
+Publication adds one native tracking query. Untracked repositories do no
+additional Git reads. For an enrolled repository, budget one selected-ref
+view for an unchanged tip. On a changed tip add one Git snapshot, one
+directory page of up to 128 entries and one native update. The directory
+reader requests no workflow blobs or per-file metadata. It adds no Git
+object writes, deletes or bucket listings. The selected-ref and snapshot
+paths can require multiple origin reads depending on the Capsule layout.
+Measure cold and warm provider request counts before rollout.
+
 #### Manual admission evidence
 
 The focused server suite uses the published Cellar 0.2.2 SDK. It covers
@@ -1917,8 +2031,11 @@ the manual admission exit scenario with a bounded planning subset and
 execution disabled.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
-  pushed real Git commits, previewed an unchanged Node workflow and
-  dispatched a workflow with two matrix legs and a local dependent job.
+  pushed real Git commits and previewed an unchanged Node workflow.
+  A matrix preview resolved two Ubuntu labels and blocked its dependent.
+  A second push changed the output to reference an unknown step. The
+  preview returned HTTP 422 with the path, output line and remediation.
+  The dispatch test submitted two matrix legs and a local dependent job.
   The job used `contains(fromJSON(...), github.event_name)` to check a
   list of events, `join` to match the runner input and `startsWith` in its
   concurrency policy. Its dependent workflow used
@@ -1957,6 +2074,20 @@ execution disabled.
   recovered both reservations and ActionRun grants. A duplicate grant
   preserved the revision. Replacing a matrix leg returned its slot to
   the next waiter, and a delayed grant could not restore the old leg.
+  In a second repository the report stayed blocked after the first
+  replacement. Replacing the last leg queued the report and delivered
+  its permit. The ActionRun refused a late grant for the cancelled leg.
+- A native test supplied a fixture allocation and an ephemeral Ed25519
+  signer. It advanced the reservation to ready, renewed the lease and
+  rejected a modified payload and a repeated sequence. A signed failure
+  cancelled the sibling and queued a `failure()` cleanup job. The failed
+  leg remained charged until the test supplied the matching tombstone.
+  This exercised the real Cell ledger with simulated child evidence.
+- The [publication test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
+  used a native catalog owner, Git pushes and HTTP dispatches. A removal
+  and re-addition between dispatches changed only the restored file's
+  workflow ID. The neighboring workflow retained its ID. The untracked
+  push still met both existing GC fence request budgets.
 - The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
   verified publication and Actions delivery during the same restart.
   Planner tests rejected duplicate YAML keys, aliases, dependency and call
@@ -1965,12 +2096,11 @@ execution disabled.
   Invalid action inputs in one matrix leg rejected the whole plan. Registry
   tests covered removal, re-addition, transfer and stale generations.
 
-Run the focused suite from a checkout with the UI built and the worktree's
-Cargo target directory set.
+Run the focused suite from a checkout with the UI built.
 
 ```sh
 cargo nextest run --locked -p crab-server --lib -j 2 -E \
-  'test(git::tests::) | test(candidate_refs_bind_the_comparison) | test(actions::plan::) | test(only_continuously_present_paths) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review)'
+  'test(git::tests::) | test(candidate_refs_bind_the_comparison) | test(actions::plan::) | test(cells::repository::actions::) | test(api::actions::tests::) | test(issue_transfer_alarm_publishes) | test(cells::native_tests::) | test(api::integrations::pipelines::github::tests::) | test(buildkite_runs_the_crab_head_and_reports_an_advisory_review) | test(peer_e2e_tests::git_publication::) | test(peer_e2e_tests::fence_requests::)'
 ```
 
 ### Phase 2 — one isolated job through the selected engine

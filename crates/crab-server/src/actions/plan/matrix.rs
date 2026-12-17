@@ -17,13 +17,14 @@ pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
     };
     let matrix = matrix.as_object().ok_or("expected a static matrix")?;
     let mut rows = vec![Fields::new()];
-    let mut axes = Vec::new();
+    let mut axes: Vec<&String> = Vec::new();
     for (name, values) in matrix {
         if matches!(name.as_str(), "include" | "exclude") {
             continue;
         }
         let values = values.as_array().ok_or("expected matrix values")?;
         if !super::identifier(name)
+            || axes.iter().any(|axis| axis.eq_ignore_ascii_case(name))
             || values.is_empty()
             || !values.iter().all(scalar)
             || rows.len() * values.len() > 32
@@ -57,7 +58,10 @@ pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
         }
         for item in list {
             let item = item.as_object().ok_or("invalid matrix adjustment")?;
-            if item.is_empty() || !item.values().all(scalar) {
+            if item.is_empty()
+                || !item.values().all(scalar)
+                || !item.keys().all(|key| super::identifier(key))
+            {
                 return Err("invalid matrix value");
             }
             if key == "exclude" {
@@ -83,6 +87,13 @@ pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
         }
     }
     rows.extend(extra);
+    // Separate include entries can still merge into a single ambiguous row.
+    for row in &rows {
+        let mut keys = std::collections::BTreeSet::new();
+        if row.keys().any(|key| !keys.insert(key.to_ascii_lowercase())) {
+            return Err("duplicate matrix property");
+        }
+    }
     if rows.is_empty() || rows.len() > 32 {
         return Err("empty or oversized matrix");
     }

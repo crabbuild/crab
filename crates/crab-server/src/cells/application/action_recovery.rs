@@ -55,12 +55,12 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
                     .await,
             )
         }
-        queue::Delivery::Cancel(cancel) => {
+        queue::Delivery::Apply(cancel) => {
             let key = cancel.run.key;
             (
                 key,
                 Some(cancel.scope.clone()),
-                command_from_alarm::<actions::Cancel>(context, Address::ActionRun(key), cancel)
+                command_from_alarm::<actions::Apply>(context, Address::ActionRun(key), cancel)
                     .await,
             )
         }
