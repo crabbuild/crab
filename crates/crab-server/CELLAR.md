@@ -133,9 +133,9 @@ Sequence numbers start at one and advance by one. A stale sequence,
 changed assignment, expired lease or cancelled job cannot renew it.
 One ordered deadline key per leased job shares the Repository alarm.
 Expiry queues cancellation and retirement while keeping the executor charge.
-Each result is limited to 2 KiB of serialized observations. Only a trusted
-executor may supply non-secret output data and workspace digests. They
-stay in private Cell storage. Run detail exposes job states only.
+Each step reports up to 2 KiB of cumulative serialized observations.
+Only a trusted executor may supply non-secret output data and workspace
+digests. They stay in private Cell storage. Run detail exposes job states only.
 
 The private ActionRun step read requires the exact attempt and a held
 grant before the queue deadline. It evaluates a zero-based step against
@@ -147,12 +147,15 @@ dispatch, including while revocation is in transit to ActionRun.
 ### Actions executor enrollment
 
 Omit `cells.actions_executor` to disable execution. The first profile is
-for operator-reviewed, non-secret shell jobs on a dedicated Linux fleet.
+for operator-reviewed, non-secret jobs on dedicated Linux hosts.
 It requires a local Docker socket, runsc with the qualified 128 MiB root
 overlay, a pinned unprivileged runner image and the Cellar fence image.
 Preload both images. The runner image must provide `/usr/bin/env`,
 `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
-and an idle entrypoint. Use identical policies, credentials, architecture
+and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
+the pinned setup-node distribution and Node 22.24.0 cache as in
+[`install_inputs.sh`](tests/actions/install_inputs.sh) under `/probe`.
+Use identical policies, credentials, architecture
 and image IDs on every participating peer. Drain claims before rotating
 or removing the profile. Never give a job the Docker socket or host keys.
 
@@ -166,7 +169,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-shell-v1` |
+   | `profile` | `crab-steps-v1` |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `commit`, `plan_digest` | Reviewed 40-digit Git ID and 64-digit plan digest |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
@@ -186,14 +189,37 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The profile supports a single `run` step per job, with no working directory
-override or action dependencies. The 60-second lease includes opening
-and collection. The sandbox limits the shell to 30 seconds or the remaining
-lease minus five seconds. Commands inherit a clean environment. Ordinary
+The `crab-steps-v1` profile runs up to eight steps in a shared workspace.
+It replaces the unreleased shell profile. Review and sign the new profile
+before enabling it. The parent evaluates each step with the latest
+observations and rechecks the grant before releasing the next instruction.
+The shell receives a clean environment plus evaluated workflow values.
+A skipped named step records a skipped outcome. A later successful cleanup
+cannot reverse an earlier failure. The collector and commands share
+the sandbox filesystem and user. Treat every step as trusted, including
+code it loads from the checkout. Observations are unsuitable as proof
+against an adversarial workflow.
+
+- A leading `actions/checkout@v4` with contents read permission installs
+  the approved commit as a detached, shallow Git checkout. The server
+  produces a pack from the retained commit and its tree. No remote,
+  credentials or other history are installed. The native checkout
+  supports at most 12 tree entries including directories, 32 KiB of
+  Git blob data and a 32 KiB pack. Only regular files and directories
+  qualify. It does not hydrate LFS or Xet pointers.
+- `actions/setup-node@v4` with `node-version: 22` runs the installed
+  JavaScript action offline. The next shell uses its selected Node binary.
+- Checkout path overrides, later checkouts and working directory overrides
+  are outside this profile. Other catalog revisions are subject to the
+  same planner checks as manual admission.
+
+The 60-second lease includes opening and collection. Each command gets
+at most 30 seconds and must leave five seconds on the lease. Ordinary
 command logs are discarded. Use only non-secret single-line `NAME=value`
 entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector accepts up to
 64 entries, eight directory levels, 4 MiB of regular file content and
-2 KiB of serialized observations. It rejects symlinks and incomplete
+2 KiB of cumulative serialized observations per step. The inventory
+excludes the checkout's Git metadata. It rejects symlinks and incomplete
 inventories. The server checkpoints each managed frame before acknowledgement
 and signs the result only after observing termination and a drained cursor.
 Invalid or missing evidence cannot report success. Lease loss triggers cleanup.

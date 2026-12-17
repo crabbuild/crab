@@ -1927,12 +1927,17 @@ The operator can pin one repository, ownership epoch, commit, expanded
 plan and executor identity to two immutable image IDs using a signed policy.
 A grant wakes the parent. The Repository acknowledges the claim before the
 parent opens an isolated child. A fresh authority read gates submission.
-The managed command runs a single shell step and emits bounded observations
-from the live workspace. The alarm checkpoints frames before acknowledgement
-and signs the terminal report. Only a matching catalog deletion releases the
-claim. Discovery, preview and submissions without an approval stay inert.
+One managed command runs up to eight steps in a shared workspace.
+The alarm checkpoints and acknowledges bounded observations, evaluates
+the next step and rechecks the Repository lease before sending it.
+A fixed in-sandbox helper publishes each numbered instruction by rename.
+Docker archive writes did not reach the private runsc root overlay in
+the disposable Linux probe. A retry can repeat a delivery to the same
+slot. Only the original command consumes that slot. Terminal reports
+require a drained stream and a successful collector exit. Discovery,
+preview and submissions without an approval stay inert.
 
-Remaining gates include multi-step jobs, local action execution and checkout,
+Remaining gates include arbitrary actions and checkout paths,
 durable redacted logs, renewal during long commands, a host-side monotonic
 stop through partitions and end-to-end failover of enrolled jobs. The
 release verifier still needs an independently provisioned release key,
@@ -2046,11 +2051,59 @@ object writes, deletes or bucket listings. The selected-ref and snapshot
 paths can require multiple origin reads depending on the Capsule layout.
 Measure cold and warm provider request counts before rollout.
 
+#### HTTP dispatch through a Linux sandbox
+
+Use the dedicated Linux host and the two preloaded images from the
+[managed qualification](#phase-0-results-and-remaining-gates). The test
+uses the local Docker socket and requires the runsc root overlay limit.
+Run it serially with no other test using this Docker daemon. Build the
+embedded UI first. For cross-compilation, copy the target test executable
+to the guest and pass the same arguments following `--`.
+
+```sh
+cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node \
+  --test-threads=1 --nocapture
+```
+
+The fixture signs an approval using disposable keys and the actual image
+IDs. It pushes a Git repository, submits its workflow over authenticated
+HTTP, advances the branch, replays the request and polls the public run.
+The job must read the original file, select Node 22, carry a file, output
+and environment update through a skipped step and pass the final shell
+checks. The test requires an observed executor claim and a successful
+terminal run with the claim released. Check for leftover containers,
+cgroups and test bridges before discarding the guest. This environment
+uses in-memory Git storage and local Cell buckets.
+
+On 2026-12-17 the Linux ARM64 server test passed twice on Cellar 0.2.2
+in 40.32 and 49.95 seconds. Both runs selected Node 22 offline and
+completed on the original commit. The containers and their cgroups were
+absent after shutdown. The test operator removed the two empty,
+host-labelled bridges after each run. Cellar logged missing committed
+wake sources at shutdown. These trials do not qualify restart or failover.
+The guest's root volume had insufficient space for the initial Git receive
+reservation. Both completed trials used `TMPDIR` on the guest data volume
+with 12 GiB available and unchanged admission settings.
+
+The measurement starts before dispatch and includes moving the branch,
+replay, polling, checkout and shutdown. Counts are for the in-memory Git
+provider. Range reads are a subset of GETs. Cell replication is separate.
+
+| Trial | GET | Range | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 444 | 60 | 92 | 88 | 24 | 0 | 273,464 | 46,051 |
+| Repeat | 460 | 63 | 97 | 95 | 26 | 0 | 286,659 | 48,153 |
+
+The test caps combined GET and HEAD at 1,024, PUT at 256, LIST at 64,
+DELETE at 96, reads at 16 MiB and writes at 4 MiB for this sequence.
+Collect cold and warm provider measurements on larger repositories before rollout.
+
 #### Manual admission evidence
 
 The focused server suite uses the published Cellar 0.2.2 SDK. It covers
 the manual admission exit scenario with a bounded planning subset.
-The HTTP fixtures use the default configuration with execution disabled.
+The admission fixtures below use the default configuration with execution disabled.
 
 - Run `node --test crates/crab-server/tests/actions/workspace.test.cjs` to
   check the collector without Cellar. It runs fixed shell commands in
@@ -2062,7 +2115,10 @@ The HTTP fixtures use the default configuration with execution disabled.
   cgroup. One repeat exceeded Cellar's ten-second handler budget during
   open and left a created container. After removing that test allocation
   and its bridges, the same test passed without a timeout change.
-  This checks the managed command path separately from server admission.
+  A subsequent two-step test verified workspace replay. That test and
+  `expired_lease_retires_running_child` passed together in 33.28 seconds.
+  These fixtures exercise the managed command path separately from HTTP
+  admission.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits and previewed an unchanged Node workflow.
@@ -2219,8 +2275,19 @@ survives an unread reply. No green check is published in this phase.
 The [offline checkout probe](#unchanged-node-workflow) exercises the
 pinned v4 action's workspace path and credential persistence options.
 The planner checks the path after input and matrix expansion and rejects
-source and token overrides. The native checkout still needs to enforce
-filesystem containment at execution time and revoke read grants.
+source and token overrides. The [enrolled profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+supports a root checkout before any workflow command. The Repository
+authorizes an exact commit in the current ownership epoch. The server
+holds transfer admission while producing one shallow pack, then rechecks
+authority before launch. Only the approved tree reaches the sandbox.
+No repository credential crosses that boundary. Larger trees, nested
+checkouts, machine grants and their revocation remain open.
+
+Bound the transfer to 12 entries and 32 KiB of blob content. A directory
+lookup batches sizes for a single page of at most 12 entries. A truncated
+page stops traversal. A successful capture generates a pack of at most 14
+unique objects and 32 KiB. After recording submit intent, later observations
+do no Git work. Measure provider requests and replay costs before rollout.
 
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree

@@ -577,12 +577,14 @@ Cleanup never scans idle repositories. Git GC still applies its normal grace per
 **Execution is off by default.** The queue deadline is one hour or the
 signed approval expiry, whichever comes first. No merge check is issued.
 [Executor enrollment](../CELLAR.md#actions-executor-enrollment) lets an
-operator authorize a specific commit and expanded plan for short shell
-jobs. An authorized submission returns `execution_enabled: true`. Each
-job gets an empty workspace. No checkout, credentials or Internet access
-are provided. The profile permits one shell step per job. A different
-plan, commit or ownership epoch stays in the planning queue. Discovery
-and preview always return `execution_enabled: false`.
+operator authorize a specific commit and expanded plan for up to eight
+steps per job. An authorized submission returns `execution_enabled: true`.
+Each job starts with an empty workspace. A first `actions/checkout@v4`
+step can populate it with a small, shallow checkout from Crab.
+`actions/setup-node@v4` can select Node 22 from the enrolled image.
+Steps share files, environment updates and outputs. Jobs receive no Git
+credentials or Internet access. A different plan, commit or ownership
+epoch stays in the planning queue. Discovery and preview always return `execution_enabled: false`.
 
 Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
 at `v4` or the corresponding full commit SHA in the
