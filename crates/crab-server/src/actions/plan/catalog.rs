@@ -1,0 +1,84 @@
+//! Bind planning to the same SHA-256 manifest as the offline bundle verifier.
+//! This checks the server's compiled inventory. It confers no execution trust.
+use super::{Check, Plan};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const MANIFEST: &str = include_str!("../../../tests/actions/inputs.sha256");
+
+#[derive(Deserialize, Serialize, PartialEq)]
+pub(super) struct Pin {
+    revision: String,
+    archive_sha256: String,
+}
+
+pub(super) fn digest() -> String {
+    format!("{:x}", Sha256::digest(MANIFEST.as_bytes()))
+}
+
+pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
+    let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
+    let name = name
+        .strip_prefix("actions/")
+        .filter(|n| matches!(*n, "checkout" | "setup-node"))
+        .ok_or("action absent from catalog")?;
+    let mut entries = MANIFEST.lines().filter_map(|line| {
+        let (checksum, file) = line.split_once("  ")?;
+        let sha = file
+            .strip_prefix(name)?
+            .strip_prefix('-')?
+            .strip_suffix(".tar.gz")?;
+        Some((sha, checksum))
+    });
+    let Some((revision, checksum)) = entries.next() else {
+        return Err("action absent from catalog");
+    };
+    // The qualification installer extracts exactly one revision per action.
+    // Never select the first archive if a second version makes a tag ambiguous.
+    let hex =
+        |s: &str, n| s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if entries.next().is_some() || !hex(revision, 40) || !hex(checksum, 64) {
+        return Err("invalid action catalog");
+    }
+    if reference != "v4" && reference != revision {
+        return Err("action revision absent from catalog");
+    }
+    Ok((
+        name,
+        Pin {
+            revision: revision.into(),
+            archive_sha256: checksum.into(),
+        },
+    ))
+}
+
+impl Plan {
+    // Check before charging a new reservation. Replaying a prior submission
+    // must preserve its frozen inputs even after the installed catalog changes.
+    pub(crate) fn matches_catalog(&self) -> bool {
+        self.catalog == digest()
+            && self
+                .pins
+                .iter()
+                .all(|(name, pin)| resolve(name).is_ok_and(|(_, expected)| expected == *pin))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn changing_an_archive_or_catalog_breaks_the_binding() {
+    let mut plan = super::fixture(
+        "on: workflow_dispatch\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4",
+    ).unwrap();
+    assert!(plan.matches_catalog());
+    let original = plan.catalog.clone();
+    plan.catalog.clear();
+    assert!(!plan.matches_catalog());
+    plan.catalog = original;
+    plan.pins
+        .get_mut("actions/checkout@v4")
+        .unwrap()
+        .archive_sha256
+        .clear();
+    assert!(!plan.matches_catalog());
+}

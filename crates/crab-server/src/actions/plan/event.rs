@@ -108,7 +108,7 @@ fn filter(options: &Value, include: &str, ignore: &str, values: Option<&[String]
     Ok(matches.contains(&true))
 }
 
-fn compile(pattern: &str) -> Check<Regex> {
+pub(super) fn compile(pattern: &str) -> Check<Regex> {
     if pattern.is_empty() || pattern.len() > 256 || pattern.contains(['[', ']', '?', '+', '\\']) {
         return Err("unsupported event glob");
     }

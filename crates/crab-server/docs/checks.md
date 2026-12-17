@@ -434,22 +434,45 @@ Unsupported patterns or a missing comparison return 422.
 
 ### Planning conditions
 
-The planner checks job and step `if` expressions before admitting any
+The Rust planner reads one YAML document from the captured commit. It
+rejects duplicate keys, tags, anchors, aliases, more than 16,384 YAML
+events and nesting beyond 32 levels. Text inside a shell script stays
+literal YAML. The planner validates expressions in that text without
+executing commands or reading a workspace.
+
+The planner checks every job and step `if` before admitting any
 matrix leg. Supported operations include `!`, `&&`, `||`, parentheses,
-`==` and `!=`. Numbers also support `<`, `<=`, `>` and `>=`. Compare like
-types, using single quotes for ASCII string literals. `contains`, `startsWith`
+`==` and `!=`. Numbers also support `<`, `<=`, `>` and `>=`. Use single quotes for
+strings. Equality ignores string case and applies Actions numeric
+coercion across primitive types, so `'22' == 22` is true. `contains`, `startsWith`
 and `endsWith` ignore ASCII case and accept strings, integers and booleans.
-Conditions are limited to 16 KiB, 256 operands and 24 levels of nesting.
+Expressions are limited to 16 KiB, 256 evaluation nodes per template and 24 levels of nesting.
 Unsupported functions and unknown names return 422.
 
-Use `fromJSON` to parse a boolean, number, string or an array of up to
+Use `fromJSON` to parse null, a boolean, number, string or an array of up to
 256 ASCII strings from at most 16 KiB. For example,
 `contains(fromJSON('["push","pull_request"]'), github.event_name)`
 checks membership by whole string, ignoring ASCII case. Arrays evaluate
 as true, including empty arrays. `join(fromJSON('["a","b"]'), '-')` yields
 `a-b`. The separator defaults to a comma. A single string passes through
 unchanged. Use ASCII strings and separators, with a 16 KiB result limit.
-Runtime outputs remain unknown during planning.
+A single expression preserves its type. Interpolation converts primitive
+values to text. Use `format('ubuntu-{0}', matrix.os)`, `toJSON(inputs.build)`,
+`case(inputs.test, 'ci', 'dev')` or a literal index such as
+`matrix['node-version']`. Validate every branch, including unused operands.
+Runtime outputs remain unknown until their producer settles.
+
+- The planner checks run names, environments, working directories, bash
+  and sh defaults, job outputs and direct reusable workflow output links.
+  A call cannot regain contents read access withheld by its caller.
+  The stored job records its effective `contents_read` and `continue_on_error`.
+- After expansion, use `strategy.job-index`, `job-total`, `max-parallel`
+  and `fail-fast` under the `strategy` context. Step expressions can refer
+  to `env` entries, runner properties, `job.status` and `hashFiles`.
+  Their runtime values remain deferred at preview. They cannot select a
+  runner. The internal results path evaluates job outputs using signed
+  observations. It accepts up to 32 `hashFiles` patterns against a complete
+  workspace digest inventory. The public API accepts no result submissions.
 
 - All events expose the top-level `github.workflow` name or file path.
   Manual and push events provide `github.event_name`, `github.ref` and
@@ -465,9 +488,11 @@ Runtime outputs remain unknown during planning.
   `if: true`. An explicit status call overrides the implicit `success()`.
   For example, `always() && needs.build.result == 'skipped'` queues a
   report when its only prerequisite was skipped. A pending dependency
-  still blocks the report.
+  still blocks the report. When a replacement cancels the last remaining
+  leg, its group contributes `cancelled`. The same rules apply again to
+  all downstream jobs, including cleanup with `always()`.
 - Step timeouts, `continue-on-error` and the qualified setup-node input
-  can reference a single input or matrix value. Every leg must resolve
+  can use expressions over known values. Every leg must resolve
   to a supported value. Node 22 is the only qualified tool version.
 - `actions/checkout@v4` accepts `persist-credentials` and `path`. For
   `persist-credentials` use a boolean or the string `true` or `false`.
@@ -505,8 +530,8 @@ submission with the original body to recover the captured attempt.
 If publication returns 503 with `actions_source_pending`, reuse that
 submission ID. Its reservation counts toward quota but cannot start jobs
 or displace another run before Git confirms the capture.
-A planning rejection returns 422 with the source path, reason and a line
-number when available. A full queue returns 429.
+A planning rejection returns 422 with `path`, `reason`, `remediation` and
+`line` when available. A full queue returns 429.
 
 HTTP 202 records the intent. Read `run.key.run` from the response and poll
 `GET /api/repos/{owner}/{name}/actions/runs/{run}`. During durable delivery
@@ -546,8 +571,12 @@ Cleanup never scans idle repositories. Git GC still applies its normal grace per
 
 **Execution remains disabled.** The queue deadline
 is one hour. No repository commands run and no merge check is issued.
-The preview only resolves the small offline qualification catalog. It has
-no production runner or trusted release catalog.
+Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
+at `v4` or the corresponding full commit SHA in the
+[qualification inventory](../tests/actions/inputs.sha256). A new reservation
+checks the inventory digest, revision and archive SHA-256 before charging
+quota. Replaying the same submission keeps its original pins. This inventory
+has no release signature and cannot authorize execution.
 
 Writers can cancel a pending or queued attempt with
 `POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel` (no body).
@@ -589,11 +618,16 @@ Only then does it claim its concurrency group. When all
 prerequisites have been cancelled or skipped, jobs that require implicit
 success are skipped, including dependent local workflow calls. If no work
 remains, the run concludes as `cancelled`. Explicit status checks such as
-`always()` still await runtime evaluation after a replacement. If multiple
+`always()` are evaluated again once prerequisites settle. If multiple
 queued legs claim the same group, the last one in expansion order stays queued.
 Use different groups for a workflow and its jobs. A collision within that
 run, concurrency on a reusable workflow call or called workflow root, and
 `queue: max` are rejected.
+
+After the first reservation the Git publication fence tracks default-branch
+workflow names. Removing and later restoring a file assigns a new workflow
+ID. A failed or incomplete publication listing also retires prior IDs.
+This tracking does not enqueue push events.
 
 New repositories start prepared. For an existing repository use the
 management listener's `GET /internal/repositories/{owner}/{name}/actions-state`.

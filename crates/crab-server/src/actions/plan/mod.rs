@@ -1,7 +1,15 @@
 //! Bound and freeze the manual workflow graph before submitting any Cell mutation.
+mod catalog;
 mod condition;
 mod event;
+#[cfg(test)]
+mod language_tests;
 mod matrix;
+mod runtime;
+mod schedule;
+pub(crate) use runtime::Observation;
+pub(crate) use schedule::Change;
+mod source;
 pub(crate) use event::Event;
 
 use super::Discovery;
@@ -14,25 +22,18 @@ use std::{
 
 type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
-const CATALOG: &str = include_str!("../../../tests/actions/inputs.sha256");
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Plan {
     sources: BTreeMap<String, String>,
-    pins: BTreeMap<String, String>,
+    pins: BTreeMap<String, catalog::Pin>,
     catalog: String,
     pub jobs: Vec<Job>,
     pub concurrency: Option<Concurrency>,
     pub job_groups: BTreeMap<usize, Concurrency>,
     contexts: BTreeMap<String, Fields>,
-    success_gates: Vec<SuccessGate>,
-    ready_matrices: Vec<Range<usize>>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct SuccessGate {
-    needs: Vec<usize>,
-    jobs: Range<usize>,
+    github: Fields,
+    groups: Vec<schedule::Group>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,28 +47,6 @@ impl Plan {
         !self.jobs.is_empty() && self.jobs.iter().all(|job| job.state == "skipped")
     }
 
-    // Gates follow dependency order. A failed caller condition skips the
-    // entire expanded call, including any inner cleanup jobs.
-    pub(crate) fn propagate_skips(&self, unsuccessful: &mut BTreeSet<usize>) {
-        for gate in &self.success_gates {
-            if gate.needs.iter().all(|i| unsuccessful.contains(i)) {
-                unsuccessful.extend(gate.jobs.clone());
-            }
-        }
-    }
-
-    pub(crate) fn refill(&self, unavailable: &BTreeSet<usize>) -> BTreeSet<usize> {
-        self.ready_matrices
-            .iter()
-            .flat_map(|group| {
-                group
-                    .clone()
-                    .filter(|i| !unavailable.contains(i))
-                    .take(self.jobs[group.start].max_parallel as usize)
-            })
-            .collect()
-    }
-
     pub(crate) fn digest(&self) -> crate::cells::Result<String> {
         Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
     }
@@ -78,9 +57,11 @@ pub(crate) struct Job {
     pub id: String,
     workflow: String,
     runner: String,
+    contents_read: bool,
+    continue_on_error: bool,
     needs: Vec<String>,
     matrix: Fields,
-    timeout_minutes: u64,
+    pub(crate) timeout_minutes: u64,
     max_parallel: u64,
     fail_fast: bool,
     pub state: String,
@@ -93,6 +74,7 @@ pub(crate) struct Diagnostic {
     path: String,
     line: Option<usize>,
     reason: &'static str,
+    remediation: &'static str,
 }
 
 fn identifier(s: &str) -> bool {
@@ -165,7 +147,10 @@ fn inputs(on: &Value, event: &str, mut supplied: Fields) -> Check<Fields> {
             .get("type")
             .and_then(Value::as_str)
             .ok_or("input type required")?;
-        if !identifier(&key) || spec.get("required").is_some_and(|v| !v.is_boolean()) {
+        if !identifier(&key)
+            || result.keys().any(|id| id.eq_ignore_ascii_case(&key))
+            || spec.get("required").is_some_and(|v| !v.is_boolean())
+        {
             return Err("invalid input declaration");
         }
         let value = match supplied
@@ -209,39 +194,95 @@ fn inputs(on: &Value, event: &str, mut supplied: Fields) -> Check<Fields> {
     Ok(result)
 }
 
-fn resolve(v: &Value, matrix: &Fields, inputs: &Fields) -> Check<Value> {
-    if scalar(v) {
-        return Ok(v.clone());
+// A called workflow exposes only the declared output of an inner job.
+// Keep the original expression in the frozen source until the job finishes.
+fn call_outputs(on: &Value, jobs: &Fields) -> Check<BTreeMap<String, (String, String)>> {
+    let mut links = BTreeMap::new();
+    use github_actions_expressions::Expr;
+    for (name, raw) in values(on.get("workflow_call").and_then(|call| call.get("outputs")))? {
+        let spec = fields(&raw, &["description", "value"])?;
+        if !identifier(&name) || spec.get("description").is_some_and(|d| !d.is_string()) {
+            return Err("invalid workflow output declaration");
+        }
+        let expr = spec
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .and_then(|s| s.strip_prefix("${{"))
+            .and_then(|s| s.strip_suffix("}}"))
+            .filter(|s| s.len() <= 512)
+            .ok_or("expected a job output expression")?;
+        let Ok(context) = Expr::parse(expr) else {
+            return Err("invalid workflow output expression");
+        };
+        let Expr::Context(path) = context.inner else {
+            return Err("expected a job output reference");
+        };
+        let [owner, job, outputs, key] = path.parts.as_slice() else {
+            return Err("invalid job output reference");
+        };
+        if owner.origin.raw != "jobs"
+            || outputs.origin.raw != "outputs"
+            || !jobs
+                .get(job.origin.raw)
+                .and_then(|j| j.get("outputs"))
+                .is_some_and(|o| o.get(key.origin.raw).is_some())
+        {
+            return Err("unknown job output");
+        }
+        links.insert(
+            name.to_ascii_lowercase(),
+            (
+                job.origin.raw.to_owned(),
+                key.origin.raw.to_ascii_lowercase(),
+            ),
+        );
     }
-    let expr = v
-        .as_str()
-        .and_then(|s| s.strip_prefix("${{"))
-        .and_then(|s| s.strip_suffix("}}"))
-        .ok_or("expected scalar or expression")?;
-    let (context, name) = expr
-        .trim()
-        .split_once('.')
-        .ok_or("invalid planning expression")?;
-    let map = match context {
-        "matrix" => matrix,
-        "inputs" => inputs,
-        _ => return Err("unsupported planning context"),
-    };
-    map.get(name).cloned().ok_or("unknown planning variable")
+    Ok(links)
 }
 
-fn permissions(v: Option<&Value>) -> Check<()> {
-    if let Some(v) = v
-        && !fields(v, &["contents"])?
-            .values()
-            .all(|v| v == "read" || v == "none")
+fn permissions(v: Option<&Value>, inherited: bool) -> Check<bool> {
+    let Some(v) = v else {
+        return Ok(inherited);
+    };
+    let policy = fields(v, &["contents"])?;
+    match policy.get("contents").and_then(Value::as_str) {
+        Some("read") if inherited => Ok(true),
+        Some("none") => Ok(false),
+        None if policy.is_empty() => Ok(false),
+        _ => Err("unsupported or elevated workflow permissions"),
+    }
+}
+
+fn run_options(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
+    if let Some(v) = options.get("shell")
+        && !matches!(scope.resolve(v)?.as_str(), Some("bash" | "sh"))
     {
-        return Err("unsupported workflow permissions");
+        return Err("unsupported shell");
+    }
+    if let Some(v) = options.get("working-directory")
+        && !scope.resolve(v)?.as_str().is_some_and(checkout_path)
+    {
+        return Err("invalid working directory");
     }
     Ok(())
 }
 
-fn environment(fields: &Fields) -> Check<usize> {
+fn defaults(options: &Fields, scope: &condition::Context<'_>) -> Check<()> {
+    if let Some(raw) = options.get("defaults") {
+        let run = fields(raw, &["run"])?
+            .get("run")
+            .ok_or("expected defaults.run")?;
+        let settings = fields(run, &["shell", "working-directory"])?;
+        if scope.matrix.is_none() && settings.values().any(|v| !scalar(v)) {
+            return Err("workflow defaults must be literal");
+        }
+        run_options(settings, scope)?;
+    }
+    Ok(())
+}
+
+fn environment(fields: &Fields, scope: &condition::Context<'_>) -> Check<usize> {
     let Some(value) = fields.get("env") else {
         return Ok(0);
     };
@@ -254,7 +295,8 @@ fn environment(fields: &Fields) -> Check<usize> {
         {
             return Err("invalid environment entry");
         }
-        total += k.len() + v.to_string().len() + 2;
+        let evaluated = scope.template(v)?;
+        total += k.len() + evaluated.as_ref().unwrap_or(v).to_string().len() + 2;
     }
     if total > 32768 {
         return Err("environment exceeds 32 KiB");
@@ -279,10 +321,11 @@ fn checkout_path(path: &str) -> bool {
 // evidence of a required artifact, never authority to run an unsigned bundle.
 fn steps(
     job: &Fields,
-    pins: &mut BTreeMap<String, String>,
+    pins: &mut BTreeMap<String, catalog::Pin>,
     inherited: usize,
     context: &condition::Context<'_>,
-    matrix: &Fields,
+    location: &source::Location,
+    line: &mut Option<usize>,
 ) -> Check<()> {
     let steps = job
         .get("steps")
@@ -292,7 +335,9 @@ fn steps(
         return Err("invalid step count");
     }
     let mut ids = BTreeSet::new();
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
+        let loc = location.at("steps").at(&i.to_string());
+        *line = Some(loc.line);
         let step = fields(
             step,
             &[
@@ -309,58 +354,49 @@ fn steps(
                 "timeout-minutes",
             ],
         )?;
-        if inherited + environment(step)? > 32768 {
-            return Err("environment exceeds 32 KiB");
-        }
         // Only earlier step IDs exist at this boundary. Validate the expression
         // now and leave its final outcome to the step runner.
         let scope = condition::Context {
-            step: Some((matrix, &ids)),
+            step: Some(&ids),
             ..*context
         };
+        if inherited + environment(step, &scope)? > 32768 {
+            return Err("environment exceeds 32 KiB");
+        }
+        if let Some(name) = step.get("name") {
+            scope.template(name)?;
+        }
+        *line = Some(loc.at("if").line);
         scope.condition(step.get("if"))?;
+        *line = Some(loc.line);
         if let Some(v) = step.get("timeout-minutes")
-            && !matches!(resolve(v, matrix, context.inputs)?.as_u64(), Some(1..=60))
+            && !matches!(scope.resolve(v)?.as_u64(), Some(1..=60))
         {
             return Err("invalid step timeout");
         }
         if let Some(v) = step.get("continue-on-error")
-            && !resolve(v, matrix, context.inputs)?.is_boolean()
+            && !scope.resolve(v)?.is_boolean()
         {
             return Err("invalid step continue-on-error");
-        }
-        if let Some(id) = step.get("id")
-            && !id.as_str().is_some_and(|s| identifier(s) && ids.insert(s))
-        {
-            return Err("invalid or duplicate step ID");
         }
         match (step.get("uses"), step.get("run")) {
             (None, Some(Value::String(cmd)))
                 if !cmd.trim().is_empty()
                     && cmd.len() <= 16 * 1024
-                    && !step.contains_key("with") => {}
+                    && !step.contains_key("with") =>
+            {
+                run_options(step, &scope)?;
+                *line = Some(loc.at("run").line);
+                scope.template(&step["run"])?;
+            }
             (Some(Value::String(action)), None)
                 if !step.contains_key("shell") && !step.contains_key("working-directory") =>
             {
-                let (name, reference) = action.split_once('@').ok_or("expected a pinned action")?;
-                let name = name
-                    .strip_prefix("actions/")
-                    .ok_or("action absent from catalog")?;
-                let archive = CATALOG
-                    .lines()
-                    .find_map(|line| {
-                        let (checksum, file) = line.split_once("  ")?;
-                        let sha = file
-                            .strip_prefix(name)?
-                            .strip_prefix('-')?
-                            .strip_suffix(".tar.gz")?;
-                        (sha.len() == 40 && (reference == "v4" || reference == sha))
-                            .then(|| format!("{sha}:{checksum}"))
-                    })
-                    .ok_or("action revision absent from catalog")?;
+                *line = Some(loc.at("uses").line);
+                let (name, archive) = catalog::resolve(action)?;
                 let mut args = values(step.get("with"))?;
                 for value in args.values_mut() {
-                    *value = resolve(value, matrix, context.inputs)?;
+                    *value = scope.resolve(value)?;
                 }
                 if !match name {
                     "checkout" => args.iter().all(|(key, value)| match key.as_str() {
@@ -384,6 +420,24 @@ fn steps(
             }
             _ => return Err("invalid run or uses step"),
         }
+        if let Some(id) = step.get("id")
+            && !id
+                .as_str()
+                .is_some_and(|s| identifier(s) && ids.insert(s.to_ascii_lowercase()))
+        {
+            return Err("invalid or duplicate step ID");
+        }
+    }
+    *line = Some(location.at("outputs").line);
+    let output_scope = condition::Context {
+        step: Some(&ids),
+        ..*context
+    };
+    for (name, value) in values(job.get("outputs"))? {
+        if !identifier(&name) || !value.is_string() {
+            return Err("invalid job output");
+        }
+        output_scope.template(&value)?;
     }
     Ok(())
 }
@@ -391,7 +445,6 @@ fn steps(
 struct Builder<'a> {
     discovery: &'a Discovery,
     preview: Option<&'a Event>,
-    github: Fields,
     plan: Plan,
     stack: Vec<String>,
     edges: usize,
@@ -451,29 +504,49 @@ fn build(
     let plan = Plan {
         sources: BTreeMap::new(),
         pins: BTreeMap::new(),
-        catalog: blake3::hash(CATALOG.as_bytes()).to_string(),
+        catalog: catalog::digest(),
         jobs: vec![],
         concurrency: None,
         job_groups: BTreeMap::new(),
         contexts: BTreeMap::new(),
-        success_gates: Vec::new(),
-        ready_matrices: Vec::new(),
+        github,
+        groups: Vec::new(),
     };
     let mut builder = Builder {
         discovery,
         preview,
-        github,
         plan,
         stack: Vec::new(),
         edges: 0,
         calls: 0,
         line: None,
     };
-    if let Err(reason) = builder.visit(path, "", arguments, &[], true) {
+    if let Err(reason) = builder
+        .visit(path, "", arguments, &[], true)
+        .and_then(|()| {
+            let states = builder.plan.schedule(&BTreeMap::new())?;
+            for (job, state) in builder.plan.jobs.iter_mut().zip(states) {
+                job.state = state.into();
+            }
+            Ok(())
+        })
+    {
         return Err(Diagnostic {
             path: builder.stack.pop().unwrap_or_else(|| path.into()),
             line: builder.line,
             reason,
+            remediation: match reason {
+                "unsupported runner label" => {
+                    "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."
+                }
+                "action absent from catalog" | "action revision absent from catalog" => {
+                    "Select a revision in the installed action catalog."
+                }
+                "duplicate YAML key" => "Remove the repeated key in this mapping.",
+                _ => {
+                    "Check the indicated workflow section against the supported Actions syntax and limits."
+                }
+            },
         });
     }
     if builder.plan.jobs.iter().any(|job| job.state == "blocked")
@@ -481,15 +554,17 @@ fn build(
     {
         return Err(Diagnostic {
             path: path.into(),
-            line: None,
+            line: Some(1),
             reason: "workflow has no runnable jobs",
+            remediation: "Check dependencies and conditions for the first job.",
         });
     }
     if !matches!(serde_json::to_vec(&builder.plan),Ok(bytes) if bytes.len() <= 96*1024) {
         return Err(Diagnostic {
             path: path.into(),
-            line: None,
+            line: Some(1),
             reason: "captured plan exceeds 96 KiB",
+            remediation: "Reduce the matrix or split the workflow.",
         });
     }
     Ok(builder.plan)
@@ -502,7 +577,7 @@ impl Builder<'_> {
         prefix: &str,
         args: Fields,
         parents: &[String],
-        caller_ready: bool,
+        caller_read: bool,
     ) -> Check<()> {
         self.calls += 1;
         if self.calls > 33 || self.stack.len() > 4 || self.stack.iter().any(|p| p == path) {
@@ -517,23 +592,7 @@ impl Builder<'_> {
             .find(|w| w.path == path)
             .and_then(|w| w.source.as_deref())
             .ok_or("unavailable workflow file")?;
-        for (i, line) in source.lines().enumerate() {
-            if line.split([' ', '\t', '[', ',', '{']).any(|token| {
-                token.starts_with(['&', '*'])
-                    && token
-                        .as_bytes()
-                        .get(1)
-                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            }) {
-                self.line = Some(i + 1);
-                return Err("YAML anchors and aliases are unsupported");
-            }
-        }
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(source).map_err(|e| {
-            self.line = e.location().map(|mark| mark.line());
-            "invalid, duplicate or multi-document YAML"
-        })?;
-        let doc = serde_json::to_value(yaml).map_err(|_| "invalid YAML fields")?;
+        let (doc, loc) = source::parse(source, &mut self.line)?;
         let doc = fields(
             &doc,
             &[
@@ -547,6 +606,7 @@ impl Builder<'_> {
                 "concurrency",
             ],
         )?;
+        self.line = Some(loc.at("on").line);
         let on = doc.get("on").ok_or("missing on")?;
         let args = if !prefix.is_empty() {
             inputs(on, "workflow_call", args)?
@@ -563,36 +623,61 @@ impl Builder<'_> {
             let name = doc
                 .get("name")
                 .map_or(Ok(path), |v| v.as_str().ok_or("invalid workflow name"))?;
-            self.github.insert("workflow".into(), Value::from(name));
+            self.plan
+                .github
+                .insert("workflow".into(), Value::from(name));
         }
-        let github = self.github.clone();
+        let github = self.plan.github.clone();
+        let workflow_scope = condition::Context {
+            inputs: &args,
+            github: &github,
+            needs: &[],
+            settled: &[],
+            runtime: None,
+            matrix: None,
+            strategy: None,
+            step: None,
+        };
         if let Some(value) = doc.get("concurrency") {
+            self.line = Some(loc.at("concurrency").line);
             if !prefix.is_empty() {
                 return Err("called workflow concurrency is unsupported");
             }
-            self.plan.concurrency = Some(
-                condition::Context {
-                    inputs: &args,
-                    github: &github,
-                    needs: &[],
-                    skipped: &[],
-                    step: None,
-                }
-                .concurrency(value)?,
-            );
+            self.plan.concurrency = Some(workflow_scope.concurrency(value)?);
         }
-        permissions(doc.get("permissions"))?;
-        let globals = environment(doc)?;
+        if let Some(value) = doc.get("run-name") {
+            self.line = Some(loc.at("run-name").line);
+            if !workflow_scope.resolve(value)?.is_string() {
+                return Err("invalid run name");
+            }
+        }
+        self.line = Some(loc.at("defaults").line);
+        defaults(doc, &workflow_scope)?;
+        self.line = Some(loc.at("permissions").line);
+        let workflow_read = permissions(doc.get("permissions"), caller_read)?;
+        self.line = Some(loc.at("env").line);
+        let globals = environment(doc, &workflow_scope)?;
+        self.line = Some(loc.at("jobs").line);
         self.plan.sources.insert(path.into(), source.into());
         self.plan.contexts.insert(prefix.into(), args.clone());
         let jobs = doc
             .get("jobs")
             .and_then(Value::as_object)
             .ok_or("missing jobs")?;
-        if !(1..=32).contains(&jobs.len()) || !jobs.keys().all(|s| identifier(s)) {
+        let mut ids = BTreeSet::new();
+        if !(1..=32).contains(&jobs.len())
+            || !jobs
+                .keys()
+                .all(|s| identifier(s) && ids.insert(s.to_ascii_lowercase()))
+        {
             return Err("invalid workflow jobs");
         }
-        let mut settled_skips = BTreeSet::new();
+        let links = if !prefix.is_empty() {
+            self.line = Some(loc.at("on").at("workflow_call").at("outputs").line);
+            call_outputs(on, jobs)?
+        } else {
+            BTreeMap::new()
+        };
         let mut completed = BTreeMap::<String, Range<usize>>::new();
         while completed.len() < jobs.len() {
             let before = completed.len();
@@ -600,10 +685,8 @@ impl Builder<'_> {
                 if completed.contains_key(name) {
                     continue;
                 }
-                self.line = source
-                    .lines()
-                    .position(|line| line.trim_start().starts_with(&format!("{name}:")))
-                    .map(|i| i + 1);
+                let location = loc.at("jobs").at(name);
+                self.line = Some(location.line);
                 let job = fields(
                     raw,
                     &[
@@ -648,24 +731,22 @@ impl Builder<'_> {
                         .collect()
                 };
                 dependencies.sort();
-                permissions(job.get("permissions"))?;
-                let skipped: Vec<_> = needs
-                    .iter()
-                    .copied()
-                    .filter(|n| settled_skips.contains(n))
-                    .collect();
-                let dependencies_ready = skipped.len() == needs.len();
+                self.line = Some(location.at("permissions").line);
+                let contents_read = permissions(job.get("permissions"), workflow_read)?;
                 let context = condition::Context {
                     inputs: &args,
                     github: &github,
                     needs: &needs,
-                    skipped: &skipped,
+                    settled: &[],
+                    runtime: None,
                     step: None,
+                    matrix: None,
+                    strategy: None,
                 };
-                let condition = context.condition(job.get("if"))?;
-                let enabled = condition.enabled;
-                let ready = caller_ready && dependencies_ready && enabled == Some(true);
+                self.line = Some(location.at("if").line);
+                context.condition(job.get("if"))?;
                 let strategy = job.get("strategy");
+                self.line = Some(location.at("strategy").line);
                 let legs = matrix::expand(strategy)?;
                 let max_parallel = strategy
                     .and_then(|s| s.get("max-parallel"))
@@ -676,8 +757,25 @@ impl Builder<'_> {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 let group_start = self.plan.jobs.len();
+                let mut ranges = Vec::new();
+                let total = legs.len();
                 for (index, matrix) in legs.into_iter().enumerate() {
-                    let leg_ready = ready && (index as u64) < max_parallel;
+                    let start = self.plan.jobs.len();
+                    self.line = Some(location.line);
+                    let strategy_values = Fields::from_iter([
+                        ("job-index".into(), Value::from(index)),
+                        ("job-total".into(), Value::from(total)),
+                        ("fail-fast".into(), Value::from(fail_fast)),
+                        ("max-parallel".into(), Value::from(max_parallel)),
+                    ]);
+                    let scope = condition::Context {
+                        strategy: Some(&strategy_values),
+                        matrix: Some(&matrix),
+                        ..context
+                    };
+                    if let Some(name) = job.get("name") {
+                        scope.template(name)?;
+                    }
                     let id = format!("{prefix}{name}[{index}]");
                     if let Some(call) = job.get("uses") {
                         fields(
@@ -698,34 +796,31 @@ impl Builder<'_> {
                             .ok_or("only local reusable workflows are supported")?;
                         let mut parameters = values(job.get("with"))?;
                         for value in parameters.values_mut() {
-                            *value = resolve(value, &matrix, &args)?
+                            *value = scope.resolve(value)?
                         }
-                        let start = self.plan.jobs.len();
                         self.visit(
                             target,
                             &format!("{id}/"),
                             parameters,
                             &dependencies,
-                            leg_ready,
+                            contents_read,
                         )?;
-                        if enabled == Some(false) {
-                            for job in &mut self.plan.jobs[start..] {
-                                job.state = "skipped".into()
-                            }
-                        }
+                        ranges.push(start..self.plan.jobs.len());
                         continue;
                     }
                     if job.contains_key("with") {
                         return Err("unexpected job inputs");
                     }
-                    let label =
-                        resolve(job.get("runs-on").ok_or("missing runs-on")?, &matrix, &args)?;
+                    self.line = Some(location.at("runs-on").line);
+                    let label = scope.resolve(job.get("runs-on").ok_or("missing runs-on")?)?;
                     let runner = label
                         .as_str()
                         .filter(|s| matches!(*s, "ubuntu-latest" | "ubuntu-24.04"))
                         .ok_or("unsupported runner label")?;
+                    self.line = Some(location.at("timeout-minutes").line);
                     let timeout_minutes = match job.get("timeout-minutes") {
-                        Some(v) => resolve(v, &matrix, &args)?
+                        Some(v) => scope
+                            .resolve(v)?
                             .as_u64()
                             .filter(|n| (1..=60).contains(n))
                             .ok_or("invalid job timeout")?,
@@ -735,32 +830,29 @@ impl Builder<'_> {
                     if self.plan.jobs.len() >= 32 || self.edges > 256 {
                         return Err("expanded plan exceeds job or dependency limit");
                     }
-                    if let Some(v) = job.get("continue-on-error")
-                        && !resolve(v, &matrix, &args)?.is_boolean()
-                    {
-                        return Err("invalid job continue-on-error");
-                    }
+                    self.line = Some(location.at("continue-on-error").line);
+                    let continue_on_error = match job.get("continue-on-error") {
+                        Some(v) => scope
+                            .resolve(v)?
+                            .as_bool()
+                            .ok_or("invalid job continue-on-error")?,
+                        None => false,
+                    };
+                    self.line = Some(location.at("defaults").line);
+                    defaults(job, &scope)?;
+                    self.line = Some(location.at("env").line);
                     steps(
                         job,
                         &mut self.plan.pins,
-                        globals + environment(job)?,
-                        &context,
-                        &matrix,
+                        globals + environment(job, &scope)?,
+                        &scope,
+                        location,
+                        &mut self.line,
                     )?;
-                    let state = if enabled == Some(false) {
-                        "skipped"
-                    } else if leg_ready {
-                        "queued"
-                    } else {
-                        "blocked"
-                    };
+                    ranges.push(start..start + 1);
                     if let Some(raw) = job.get("concurrency") {
-                        let ids = BTreeSet::new();
-                        let policy = condition::Context {
-                            step: Some((&matrix, &ids)),
-                            ..context
-                        }
-                        .concurrency(raw)?;
+                        self.line = Some(location.at("concurrency").line);
+                        let policy = scope.concurrency(raw)?;
                         if self
                             .plan
                             .concurrency
@@ -775,37 +867,41 @@ impl Builder<'_> {
                         id,
                         workflow: path.into(),
                         runner: runner.into(),
+                        contents_read,
+                        continue_on_error,
                         needs: dependencies.clone(),
                         matrix,
                         timeout_minutes,
                         max_parallel,
                         fail_fast,
-                        state: state.into(),
+                        state: "blocked".into(),
                         superseded_by: None,
                     });
                 }
-                // A nested workflow or matrix has one result in the caller.
-                // Defer status checks while any ancestor can still fail.
-                if dependencies_ready
-                    && self.plan.jobs[group_start..]
+                self.plan.groups.push(schedule::Group {
+                    call: job.contains_key("uses"),
+                    exports: links
                         .iter()
-                        .all(|j| j.state == "skipped")
-                {
-                    settled_skips.insert(name.as_str());
-                }
-                let group = group_start..self.plan.jobs.len();
-                // Only a ready, direct matrix can refill from a cancelled leg.
-                // Nested calls have their own dependency and matrix windows.
-                if ready && job.get("uses").is_none() && max_parallel < group.len() as u64 {
-                    self.plan.ready_matrices.push(group.clone());
-                }
-                if !dependencies_ready && condition.requires_success {
-                    self.plan.success_gates.push(SuccessGate {
-                        needs: prerequisites,
-                        jobs: group.clone(),
-                    });
-                }
-                completed.insert(name.clone(), group);
+                        .filter(|(_, (job, _))| job == name)
+                        .map(|(key, (_, output))| (key.clone(), output.clone()))
+                        .collect(),
+                    outputs: values(job.get("outputs"))?,
+                    fail_fast,
+                    legs: ranges,
+                    limit: max_parallel as usize,
+                    scope: prefix.into(),
+                    condition: job.get("if").cloned(),
+                    needs: needs
+                        .into_iter()
+                        .filter_map(|name| {
+                            completed
+                                .get(name)
+                                .cloned()
+                                .map(|range| (name.to_owned(), range))
+                        })
+                        .collect(),
+                });
+                completed.insert(name.clone(), group_start..self.plan.jobs.len());
             }
             if completed.len() == before {
                 return Err("cyclic job dependencies");
@@ -938,15 +1034,23 @@ jobs:
 "#,
         )
         .unwrap();
-        let mut unavailable = BTreeSet::from([0]);
-        plan.propagate_skips(&mut unavailable);
-        assert_eq!(unavailable, BTreeSet::from([0]));
-        unavailable.insert(1);
-        plan.propagate_skips(&mut unavailable);
-        let names: Vec<_> = unavailable
+        let unavailable = |cancelled: BTreeSet<usize>| {
+            plan.schedule(
+                &cancelled
+                    .into_iter()
+                    .map(|i| (i, Change::Expired))
+                    .collect(),
+            )
+            .unwrap()
             .into_iter()
-            .map(|i| plan.jobs[i].id.as_str())
-            .collect();
+            .enumerate()
+            .filter_map(|(i, state)| {
+                matches!(state, "cancelled" | "skipped").then_some(plan.jobs[i].id.as_str())
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(unavailable([0].into()), ["build[0]"]);
+        let names = unavailable([0, 1].into());
         assert_eq!(names, ["build[0]", "build[1]", "publish[0]"]);
     }
 

@@ -1,6 +1,10 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
 pub(crate) mod permits;
+pub(crate) mod publication;
+pub(crate) mod reports;
 pub(crate) mod retention;
+
+use crate::actions::plan::Change;
 
 use super::collaboration::lifecycle::{
     LifecycleStatus, PrepareLifecycleInput, PrepareLifecycleOutcome,
@@ -8,7 +12,7 @@ use super::collaboration::lifecycle::{
 use super::{CLASS, Mutation, MutationResult, Read, SqlValue, Transaction, schedule};
 use crate::cells::{
     Error, Result,
-    actions::{Cancellation, Capture, Demand, Grant, JOB_LIMIT, Key, Run, Scope},
+    actions::{Capture, Demand, Grant, JOB_LIMIT, Key, Run, Scope, Update},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +46,7 @@ struct State {
 struct Registry {
     epoch: u32,
     generation: u64,
+    head: Option<(String, String)>,
     workflows: BTreeMap<String, Uuid>,
 }
 
@@ -64,7 +69,9 @@ impl Registry {
             }
             if epoch == prior.epoch {
                 if generation < prior.generation
-                    || (generation == prior.generation && !prior.workflows.keys().eq(paths.iter()))
+                    || (generation == prior.generation
+                        && (prior.head.is_some() || !prior.workflows.is_empty())
+                        && !prior.workflows.keys().eq(paths.iter()))
                 {
                     return None;
                 }
@@ -78,6 +85,7 @@ impl Registry {
         Some(Self {
             epoch,
             generation,
+            head: None,
             workflows,
         })
     }
@@ -202,8 +210,10 @@ pub(crate) struct Entry {
     waiting: BTreeSet<usize>,
     pub permitted: BTreeSet<usize>,
     pub executing: BTreeSet<usize>,
+    leases: BTreeMap<usize, reports::Lease>,
+    timeouts: Vec<u64>,
     pub(in crate::cells) grant_at: Option<i64>,
-    cancellation: Option<Scope>,
+    update: Option<Scope>,
     stop: Option<Stop>,
 }
 
@@ -235,7 +245,7 @@ impl Entry {
     }
 
     // One wake per attempt. A larger grant replaces the old delivery, and
-    // cancellation takes priority even if a grant RPC is awaiting a reply.
+    // update takes priority even if a grant RPC is awaiting a reply.
     fn arm_grant(&mut self, ctx: &Transaction<'_>, at: i64) -> Result<()> {
         self.clear_grant(ctx)?;
         let id = self.run.key.run;
@@ -243,10 +253,10 @@ impl Entry {
         ctx.put_document(&wake(id, at), &(at, id))
     }
 
-    fn arm_cancel(&mut self, ctx: &Transaction<'_>) -> Result<()> {
-        // The start wake must create ActionRun before cancellation. Replacements
+    fn arm_update(&mut self, ctx: &Transaction<'_>) -> Result<()> {
+        // The start wake must create ActionRun before update. Replacements
         // during delivery share its retry and are merged on acknowledgement.
-        if !self.pending && self.cancellation.is_none() {
+        if !self.pending && self.update.is_none() {
             self.clear_grant(ctx)?;
             let now = ctx.now_ms();
             let id = self.run.key.run;
@@ -256,9 +266,9 @@ impl Entry {
     }
 
     fn stop(&mut self, ctx: &Transaction<'_>, cause: Stop) -> Result<()> {
-        self.arm_cancel(ctx)?;
+        self.arm_update(ctx)?;
         self.stop = Some(cause);
-        self.cancellation = Some(Scope::Workflow);
+        self.update = Some(Scope::Workflow);
         Ok(())
     }
 
@@ -290,14 +300,7 @@ impl Entry {
             return Ok(());
         }
         if let Some(index) = job {
-            self.arm_cancel(ctx)?;
-            let Scope::Jobs(jobs) = self
-                .cancellation
-                .get_or_insert_with(|| Scope::Jobs(BTreeMap::new()))
-            else {
-                return Err(Error::Invalid("Invalid cancellation scope"));
-            };
-            jobs.insert(index, by);
+            self.observe(ctx, index, Change::Replaced(by))?;
         } else {
             self.stop(ctx, Stop::Replacement(by))?;
         }
@@ -373,6 +376,7 @@ impl Read for Lookup {
 pub(crate) struct Intent {
     pub binding: Binding,
     pub generation: u64,
+    pub head: (String, String),
     pub paths: BTreeSet<String>,
     pub reference: String,
     pub path: String,
@@ -400,6 +404,9 @@ impl Mutation for Reserve {
             return Ok(MutationResult::Success(decision));
         }
         let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+        if !intent.plan.matches_catalog() {
+            return Err(Error::Invalid("Actions planning catalog mismatch"));
+        }
         if ledger.queued >= 100 {
             return Ok(MutationResult::Rejected(Decision::Full));
         }
@@ -409,6 +416,9 @@ impl Mutation for Reserve {
             intent.generation,
             intent.paths.clone(),
         );
+        if let Some(registry) = ledger.registry.as_mut() {
+            registry.head = Some(intent.head.clone());
+        }
         let Some(&workflow) = ledger
             .registry
             .as_ref()
@@ -502,9 +512,11 @@ impl Mutation for Admit {
             waiting: BTreeSet::new(),
             permitted: BTreeSet::new(),
             executing: BTreeSet::new(),
+            leases: BTreeMap::new(),
+            timeouts: plan.jobs.iter().map(|j| j.timeout_minutes).collect(),
             grant_at: None,
             stop: None,
-            cancellation: None,
+            update: None,
         };
         // A terminal capture has no pending work to replace a group owner.
         if let Some(policy) = &plan.concurrency
@@ -560,17 +572,19 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
     Ok(next(ctx)?
         .into_iter()
         .chain(retention::next(ctx)?)
+        .chain(reports::next(ctx)?)
         .map(|(at, _)| at)
         .min())
 }
 
 pub(in crate::cells) enum Delivery {
     Start(Capture),
-    Cancel(Cancellation),
+    Apply(Update),
     Grant(Grant),
 }
 
 pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i64)>> {
+    reports::expire(ctx)?;
     let Some((at, id)) = next(ctx)? else {
         return Ok(None);
     };
@@ -605,11 +619,9 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(Delivery, i
                     retry,
                 )));
             }
-            Delivery::Cancel(Cancellation {
+            Delivery::Apply(Update {
                 run: row.run,
-                scope: row
-                    .cancellation
-                    .ok_or(Error::Invalid("Missing cancellation"))?,
+                scope: row.update.ok_or(Error::Invalid("Missing update"))?,
             })
         }
     };
@@ -640,7 +652,7 @@ impl State {
     fn eligible(&self, row: &Entry, now: i64) -> bool {
         !row.finished
             && row.stop.is_none()
-            && row.cancellation.is_none()
+            && row.update.is_none()
             && row.run.queue_deadline_ms > now
             && self
                 .registry
@@ -672,12 +684,29 @@ impl State {
                 }
             }
         }
+        // Terminal jobs release their group and lease even when a sibling
+        // remains queued. Capacity still counts a child awaiting retirement.
+        for job in row.leases.keys().copied().collect::<Vec<_>>() {
+            if !ready.contains(&job) {
+                row.clear_lease(ctx, job)?;
+            }
+        }
+        for (slot, job) in &row.groups {
+            if job.is_some_and(|i| !ready.contains(&i)) {
+                if ctx.document::<Uuid>(slot)? != Some(key.run) {
+                    return Err(Error::RequestConflict);
+                }
+                ctx.delete_document(slot)?;
+            }
+        }
+        row.groups
+            .retain(|_, job| job.is_none_or(|i| ready.contains(&i)));
         let previous = row.permitted.union(&row.executing).count();
         row.permitted.retain(|job| ready.remove(job));
         self.release(previous - row.permitted.union(&row.executing).count())?;
         row.waiting = ready;
         let eligible = self.eligible(&row, ctx.now_ms());
-        // A cancellation may have preempted delivery of surviving reservations.
+        // An update may have preempted delivery of surviving reservations.
         if eligible && !row.permitted.is_empty() {
             row.arm_grant(ctx, ctx.now_ms())?;
         }
@@ -743,18 +772,18 @@ pub(in crate::cells) fn acknowledged(
         if row.pending {
             ctx.delete_document(&outbox(id))?;
             row.pending = false;
-        } else if row.cancellation == delivered {
-            row.cancellation = None;
+        } else if row.update == delivered {
+            row.update = None;
         }
         // A newer replacement may have joined the batch during the RPC.
         // Replay the merged scope, which is idempotent at the receiver.
         if row.finished {
-            row.cancellation = None;
-        } else if row.cancellation.is_some() {
+            row.update = None;
+        } else if row.update.is_some() {
             let now = ctx.now_ms();
             ctx.put_document(&wake(id, now), &(now, id))?;
         }
-        if row.finished || row.cancellation.is_some() {
+        if row.finished || row.update.is_some() {
             ctx.put_document(&index(id), &row)?;
         } else {
             state(ctx)?

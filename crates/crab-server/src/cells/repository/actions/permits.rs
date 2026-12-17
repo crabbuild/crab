@@ -54,7 +54,7 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn receipt_key(id: Uuid, job: usize) -> String {
+pub(super) fn receipt_key(id: Uuid, job: usize) -> String {
     format!("actions/v1/executors/{id}/{job}")
 }
 
@@ -131,6 +131,8 @@ impl Mutation for ExecutorPermit {
                 {
                     return Err(Error::RequestConflict);
                 }
+                row.renew(ctx, job, 0)?;
+                schedule(ctx)?;
             }
             (
                 Some(Evidence::Open),
@@ -150,7 +152,16 @@ impl Mutation for ExecutorPermit {
                     && !child.binding.is_empty()
                     && child.state != SandboxAllocationState::Deleted => {}
             (Some(Evidence::Catalog(original)), Evidence::Catalog(child)) => {
-                if child.state != SandboxAllocationState::Deleted
+                // An open can persist its reservation before the provider
+                // acknowledges readiness. Never accept a different generation.
+                let ready = original.state == SandboxAllocationState::Reserved
+                    && child.state == SandboxAllocationState::Ready
+                    && row
+                        .leases
+                        .get(&job)
+                        .is_some_and(|lease| lease.live(ctx.now_ms()))
+                    && row.stop.is_none();
+                if (!ready && child.state != SandboxAllocationState::Deleted)
                     || !crate::cells::executor::same_child(original, child)
                 {
                     return Err(Error::RequestConflict);
@@ -159,6 +170,12 @@ impl Mutation for ExecutorPermit {
             _ => return Err(Error::RequestConflict),
         }
         let released = input.evidence.released() && row.executing.remove(&job);
+        if released && row.leases.contains_key(&job) {
+            // An open refusal or lost result cannot leave a granted job
+            // permanently waiting for an executor that no longer exists.
+            row.observe(ctx, job, Change::Expired)?;
+            schedule(ctx)?;
+        }
         ctx.put_document(&receipt, &input)?;
         ctx.put_document(&index(run.key.run), &row)?;
         // The queue and executor can release in either order. Persist the row

@@ -1,0 +1,12 @@
+{
+  "name": "crab-actions-language",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@actions/expressions": "0.3.62",
+    "@actions/workflow-parser": "0.3.62"
+  },
+  "engines": {
+    "node": ">=22.15"
+  }
+}

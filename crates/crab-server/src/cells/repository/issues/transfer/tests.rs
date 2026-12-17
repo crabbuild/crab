@@ -761,6 +761,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
             fingerprint: "a".repeat(64),
         },
         generation: 1,
+        head: ("refs/heads/main".into(), "a".repeat(40)),
         paths: [".github/workflows/ci.yml".into()].into(),
         reference: "refs/heads/main".into(),
         path: ".github/workflows/ci.yml".into(),

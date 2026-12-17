@@ -1,37 +1,34 @@
 //! Bounded conditions for planning. Runtime values stay unknown until their owner
 //! completes. Parsing both sides prevents a short-circuit from hiding a bad name.
 use super::{Check, Fields, Value, identifier};
+use github_actions_expressions::{Expr, SpannedExpr, call::Function, literal::Literal, op::BinOp};
 use std::collections::BTreeSet;
+
+const LIMIT: usize = 16 * 1024;
 
 pub(super) struct Context<'a> {
     pub inputs: &'a Fields,
     pub github: &'a Fields,
     pub needs: &'a [&'a str],
-    pub skipped: &'a [&'a str],
-    pub step: Option<(&'a Fields, &'a BTreeSet<&'a str>)>,
+    pub settled: &'a [(&'a str, &'a str, Fields)],
+    pub runtime: Option<&'a super::Observation>,
+    pub matrix: Option<&'a Fields>,
+    pub strategy: Option<&'a Fields>,
+    pub step: Option<&'a BTreeSet<String>>,
 }
 
 type Operand = Option<Value>;
 
-pub(super) struct Condition {
-    pub enabled: Option<bool>,
-    pub requires_success: bool,
-}
-
 impl Context<'_> {
-    pub fn condition(&self, condition: Option<&Value>) -> Check<Condition> {
+    pub fn condition(&self, condition: Option<&Value>) -> Check<Option<bool>> {
         // Job conditions imply success() unless the expression contains a
         // status call. A quoted function name must not change that default.
         let evaluate = |value, saw_status: bool| {
             let requires_success = self.step.is_none() && !saw_status;
-            let enabled = if requires_success && !self.skipped.is_empty() {
+            if requires_success && self.settled.iter().any(|(_, state, _)| *state != "success") {
                 Some(false)
             } else {
                 value
-            };
-            Condition {
-                enabled,
-                requires_success,
             }
         };
         let Some(condition) = condition else {
@@ -48,18 +45,60 @@ impl Context<'_> {
             Some(inner) => inner.strip_suffix("}}").ok_or("unterminated condition")?,
             None => text,
         };
-        let mut parser = Parser {
-            rest,
-            context: self,
-            remaining: 256,
-            allow_status: true,
-            saw_status: false,
-        };
-        let result = parser.or(0)?;
-        if !parser.rest.trim().is_empty() {
-            return Err("unsupported condition syntax");
+        let mut eval = Evaluation::new(self, true);
+        let result = eval.expression(rest)?;
+        Ok(evaluate(result.as_ref().map(truth), eval.saw_status))
+    }
+
+    // A lone expression preserves its type. Interpolation coerces primitives
+    // to text. Validate every segment even if a prior one needs runtime data.
+    pub(super) fn template(&self, value: &Value) -> Check<Operand> {
+        if super::scalar(value) {
+            return Ok(Some(value.clone()));
         }
-        Ok(evaluate(result.as_ref().map(truth), parser.saw_status))
+        let mut rest = value
+            .as_str()
+            .filter(|v| v.len() <= LIMIT && !v.contains('\0'))
+            .ok_or("expected a bounded template")?;
+        let mut eval = Evaluation::new(self, false);
+        let mut out = String::new();
+        let mut deferred = false;
+        while let Some((literal, body)) = rest.split_once("${{") {
+            let mut quoted = false;
+            let end = body
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    if ch == '\'' {
+                        quoted = !quoted;
+                    }
+                    (!quoted && ch == '}' && body[i..].starts_with("}}")).then_some(i)
+                })
+                .ok_or("unterminated expression")?;
+            let result = eval.expression(&body[..end])?;
+            rest = &body[end + 2..];
+            if literal.is_empty() && eval.expressions == 1 && rest.is_empty() {
+                return Ok(result);
+            }
+            out.push_str(literal);
+            match result {
+                Some(value) => out.push_str(&text(&value)?),
+                None => deferred = true,
+            }
+            if out.len() > LIMIT {
+                return Err("interpolation exceeds 16 KiB");
+            }
+        }
+        out.push_str(rest);
+        if out.len() > LIMIT {
+            return Err("interpolation exceeds 16 KiB");
+        }
+        Ok((!deferred).then_some(Value::String(out)))
+    }
+
+    pub(super) fn resolve(&self, value: &Value) -> Check<Value> {
+        self.template(value)?
+            .filter(super::scalar)
+            .ok_or("expected a known planning value")
     }
 
     pub(super) fn concurrency(&self, value: &Value) -> Check<super::Concurrency> {
@@ -72,34 +111,10 @@ impl Context<'_> {
         } else {
             (value, None)
         };
-        let mut rest = group
+        let resolved = self.resolve(group)?;
+        let name = resolved
             .as_str()
             .ok_or("expected a workflow concurrency group")?;
-        if rest.len() > 16 * 1024 {
-            return Err("concurrency group exceeds 16 KiB");
-        }
-        let mut name = String::new();
-        let mut parser = Parser {
-            rest: "",
-            context: self,
-            remaining: 256,
-            allow_status: false,
-            saw_status: false,
-        };
-        while let Some((literal, expression)) = rest.split_once("${{") {
-            name.push_str(literal);
-            parser.rest = expression;
-            match parser.or(0)? {
-                Some(Value::String(s)) => name.push_str(&s),
-                Some(v @ (Value::Bool(_) | Value::Number(_))) => name.push_str(&v.to_string()),
-                _ => return Err("unknown concurrency group value"),
-            }
-            if name.len() > 256 || !parser.take("}}") {
-                return Err("invalid concurrency group expression or length");
-            }
-            rest = parser.rest;
-        }
-        name.push_str(rest);
         if name.trim().is_empty()
             || name.len() > 256
             || !name.bytes().all(|c| matches!(c, b' '..=b'~'))
@@ -108,18 +123,10 @@ impl Context<'_> {
         }
         let cancel_in_progress = match cancel {
             None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(Value::String(s)) if s.trim().starts_with("${{") => {
-                parser.rest = &s.trim()[3..];
-                let result = parser.or(0)?;
-                if !parser.take("}}") || !parser.rest.trim().is_empty() {
-                    return Err("invalid cancel-in-progress expression");
-                }
-                result
-                    .and_then(|v| v.as_bool())
-                    .ok_or("expected boolean cancel-in-progress")?
-            }
-            _ => return Err("expected boolean cancel-in-progress"),
+            Some(v) => self
+                .resolve(v)?
+                .as_bool()
+                .ok_or("expected boolean cancel-in-progress")?,
         };
         Ok(super::Concurrency {
             group: name.to_ascii_lowercase(),
@@ -129,8 +136,14 @@ impl Context<'_> {
 
     fn lookup(&self, token: &str) -> Check<Operand> {
         if token == "needs.*.result" {
-            return Ok((self.needs.len() == self.skipped.len())
-                .then(|| Value::Array(vec![Value::from("skipped"); self.needs.len()])));
+            return Ok((self.needs.len() == self.settled.len()).then(|| {
+                Value::Array(
+                    self.settled
+                        .iter()
+                        .map(|(_, state, _)| Value::from(*state))
+                        .collect(),
+                )
+            }));
         }
         let mut parts = token.split('.');
         let scope = parts.next();
@@ -139,40 +152,77 @@ impl Context<'_> {
             .filter(|key| identifier(key))
             .ok_or("invalid condition variable")?;
         let field = parts.next();
+        if let (Some(runtime), Some(scope @ ("steps" | "runner" | "job" | "env"))) =
+            (self.runtime, scope)
+        {
+            return Ok(Some(runtime.property(scope, key, field, parts.next())));
+        }
         let map = match (scope, field) {
             (Some("inputs"), None) => self.inputs,
             (Some("github"), None) => self.github,
-            (Some("matrix"), None) => {
-                self.step
-                    .ok_or("job conditions run before matrix expansion")?
-                    .0
-            }
-            (Some("needs"), Some("result"))
-                if self.needs.contains(&key) && parts.next().is_none() =>
+            (Some("matrix"), None) => self
+                .matrix
+                .ok_or("matrix is unavailable before expansion")?,
+            (Some("strategy"), None) => self
+                .strategy
+                .ok_or("strategy unavailable before expansion")?,
+            (Some("env"), None) if self.step.is_some() => return Ok(None),
+            (Some("runner"), None)
+                if self.step.is_some()
+                    && matches!(
+                        key,
+                        "os" | "arch" | "name" | "temp" | "tool_cache" | "debug" | "environment"
+                    ) =>
             {
-                return Ok(self.skipped.contains(&key).then(|| Value::from("skipped")));
+                return Ok(None);
+            }
+            (Some("job"), None) if self.step.is_some() && key == "status" => return Ok(None),
+            (Some("needs"), Some("result"))
+                if self.needs.iter().any(|v| v.eq_ignore_ascii_case(key))
+                    && parts.next().is_none() =>
+            {
+                return Ok(self
+                    .settled
+                    .iter()
+                    .find(|(v, _, _)| v.eq_ignore_ascii_case(key))
+                    .map(|(_, status, _)| Value::from(*status)));
             }
             (Some("steps"), Some("outcome" | "conclusion"))
-                if self.step.is_some_and(|(_, ids)| ids.contains(key))
-                    && parts.next().is_none() =>
+                if self.step.is_some_and(|ids| ids.contains(key)) && parts.next().is_none() =>
             {
                 return Ok(None);
             }
             (Some("needs" | "steps"), Some("outputs")) => {
                 let known = if scope == Some("needs") {
-                    self.needs.contains(&key)
+                    self.needs.iter().any(|v| v.eq_ignore_ascii_case(key))
                 } else {
-                    self.step.is_some_and(|(_, ids)| ids.contains(key))
+                    self.step.is_some_and(|ids| ids.contains(key))
                 };
-                if known && parts.next().is_some_and(identifier) && parts.next().is_none() {
-                    return Ok(None);
+                if known
+                    && let Some(output) = parts.next().filter(|k| identifier(k))
+                    && parts.next().is_none()
+                {
+                    if scope == Some("steps") {
+                        return Ok(None);
+                    }
+                    return Ok(self
+                        .settled
+                        .iter()
+                        .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
+                        .map(|(_, _, values)| {
+                            values
+                                .get(output)
+                                .cloned()
+                                .unwrap_or_else(|| Value::from(""))
+                        }));
                 }
                 return Err("invalid output reference");
             }
             _ => return Err("unsupported condition or undeclared dependency"),
         };
-        map.get(key)
-            .cloned()
+        map.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
             .map(Some)
             .ok_or("unknown condition variable")
     }
@@ -188,254 +238,331 @@ fn truth(v: &Value) -> bool {
     }
 }
 
-struct Parser<'a> {
-    rest: &'a str,
+pub(super) fn text(value: &Value) -> Check<String> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Ok(value.to_string()),
+        Value::Null => Ok(String::new()),
+        _ => Err("expected a primitive expression value"),
+    }
+}
+
+struct Evaluation<'a> {
     context: &'a Context<'a>,
     remaining: usize,
+    expressions: usize,
     allow_status: bool,
     saw_status: bool,
 }
 
-impl Parser<'_> {
-    fn take(&mut self, token: &str) -> bool {
-        if let Some(after) = self.rest.trim_start().strip_prefix(token) {
-            self.rest = after;
-            return true;
+impl<'a> Evaluation<'a> {
+    fn new(context: &'a Context<'a>, allow_status: bool) -> Self {
+        Self {
+            context,
+            remaining: 256,
+            expressions: 0,
+            allow_status,
+            saw_status: false,
         }
-        false
     }
 
-    fn or(&mut self, depth: usize) -> Check<Operand> {
-        let mut left = self.and(depth)?;
-        while self.take("||") {
-            let right = self.and(depth)?;
-            left = left.and_then(|v| if truth(&v) { Some(v) } else { right });
-        }
-        Ok(left)
-    }
-
-    fn and(&mut self, depth: usize) -> Check<Operand> {
-        let mut left = self.comparison(depth)?;
-        while self.take("&&") {
-            let right = self.comparison(depth)?;
-            left = left.and_then(|v| if truth(&v) { right } else { Some(v) });
-        }
-        Ok(left)
-    }
-
-    fn comparison(&mut self, depth: usize) -> Check<Operand> {
-        let left = self.atom(depth)?;
-        let Some(op) = ["!=", "==", "<=", ">=", "<", ">"]
-            .into_iter()
-            .find(|op| self.take(op))
-        else {
-            return Ok(left);
-        };
-        let right = self.atom(depth)?;
-        let (Some(left), Some(right)) = (left, right) else {
-            return Ok(None);
-        };
-        let numeric = matches!((&left, &right), (Value::Number(_), Value::Number(_)));
-        let order = match (left, right) {
-            (Value::String(a), Value::String(b)) if a.is_ascii() && b.is_ascii() => {
-                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+    fn expression(&mut self, source: &str) -> Check<Operand> {
+        // The AST elides parentheses and can contain arbitrarily long
+        // left-associative chains. Bound both before allocating the tree.
+        let mut depth = 0usize;
+        let mut operators = 0;
+        let mut quoted = false;
+        for ch in source.chars() {
+            match ch {
+                '\'' => quoted = !quoted,
+                _ if quoted => continue,
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                '&' | '|' | '=' | '!' | '<' | '>' => operators += 1,
+                _ => {}
             }
-            (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
-            (Value::Number(a), Value::Number(b)) => a
-                .as_f64()
-                .and_then(|a| a.partial_cmp(&b.as_f64()?))
-                .ok_or("invalid number")?,
-            _ => return Err("unsupported comparison types or non-ASCII strings"),
-        };
-        let value = match op {
-            "==" => order.is_eq(),
-            "!=" => !order.is_eq(),
-            "<" if numeric => order.is_lt(),
-            ">" if numeric => order.is_gt(),
-            "<=" if numeric => !order.is_gt(),
-            ">=" if numeric => !order.is_lt(),
-            _ => return Err("ordered comparisons require numbers"),
-        };
-        Ok(Some(Value::Bool(value)))
-    }
-
-    fn join(&mut self, depth: usize) -> Check<Operand> {
-        let items = self.or(depth + 1)?;
-        let separator = if self.take(",") {
-            self.or(depth + 1)?
-        } else {
-            Some(Value::from(","))
-        };
-        if !self.take(")") {
-            return Err("expected one or two join arguments");
-        }
-        let items = match &items {
-            Some(Value::Array(values)) => Some(values.as_slice()),
-            Some(value @ Value::String(_)) => Some(std::slice::from_ref(value)),
-            None => None,
-            _ => return Err("join requires a string or array of strings"),
-        };
-        let separator = match &separator {
-            Some(Value::String(s)) if s.is_ascii() => s.as_str(),
-            None => return Ok(None),
-            _ => return Err("expected an ASCII separator"),
-        };
-        let Some(items) = items else { return Ok(None) };
-        let mut result = String::new();
-        // Check before appending. Repeated separators can amplify a short
-        // expression, especially when one join feeds another.
-        for (index, value) in items.iter().enumerate() {
-            let text = value
-                .as_str()
-                .filter(|s| s.is_ascii())
-                .ok_or("expected an ASCII string")?;
-            let between = if index == 0 { "" } else { separator };
-            if result.len() + between.len() + text.len() > 16 * 1024 {
-                return Err("join result exceeds 16 KiB");
+            if depth > 24 || operators > 512 {
+                return Err("expression too complex");
             }
-            result.push_str(between);
-            result.push_str(text);
         }
-        Ok(Some(Value::String(result)))
+        self.expressions += 1;
+        let expr =
+            Expr::parse(source).map_err(|_| "invalid Actions expression or function arguments")?;
+        self.eval(&expr, 0)
     }
 
-    fn predicate(&mut self, name: &str, depth: usize) -> Check<Operand> {
-        if !self.take("(") {
-            return Err("expected function arguments");
-        }
-        let left = self.or(depth + 1)?;
-        if !self.take(",") {
-            return Err("expected two arguments");
-        }
-        let right = self.or(depth + 1)?;
-        if !self.take(")") {
-            return Err("invalid function arguments");
-        }
-        if let Some(Value::Array(items)) = &left {
-            if !name.eq_ignore_ascii_case("contains") {
-                return Err("only contains accepts an array");
-            }
-            return match right {
-                Some(Value::String(item)) if item.is_ascii() => {
-                    Ok(Some(Value::Bool(items.iter().any(|v| {
-                        v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&item))
-                    }))))
-                }
-                None => Ok(None),
-                _ => Err("expected an ASCII string for array membership"),
-            };
-        }
-        let text = |v: Value| match v {
-            Value::String(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
-            Value::Bool(b) => Ok(b.to_string()),
-            Value::Number(n) if n.is_i64() => Ok(n.to_string()),
-            _ => Err("expected an ASCII string, boolean or integer"),
-        };
-        let left = left.map(text).transpose()?;
-        let right = right.map(text).transpose()?;
-        let (Some(left), Some(right)) = (left, right) else {
-            return Ok(None);
-        };
-        let result = if name.eq_ignore_ascii_case("contains") {
-            left.contains(&right)
-        } else if name.eq_ignore_ascii_case("startsWith") {
-            left.starts_with(&right)
-        } else {
-            left.ends_with(&right)
-        };
-        Ok(Some(Value::Bool(result)))
-    }
-
-    fn atom(&mut self, depth: usize) -> Check<Operand> {
+    fn eval(&mut self, node: &SpannedExpr<'_>, depth: usize) -> Check<Operand> {
         if depth > 24 || self.remaining == 0 {
-            return Err("condition too complex");
+            return Err("expression too complex");
         }
         self.remaining -= 1;
-        if self.take("!") {
-            return Ok(self.atom(depth + 1)?.map(|v| Value::Bool(!truth(&v))));
-        }
-        if self.take("(") {
-            let value = self.or(depth + 1)?;
-            if !self.take(")") {
-                return Err("missing condition parenthesis");
-            }
-            return Ok(value);
-        }
-        if self.take("'") {
-            let mut text = String::new();
-            loop {
-                let (part, after) = self.rest.split_once('\'').ok_or("unterminated string")?;
-                text.push_str(part);
-                self.rest = after;
-                let Some(after) = after.strip_prefix('\'') else {
-                    break;
-                };
-                self.rest = after;
-                text.push('\'');
-            }
-            return Ok(Some(Value::String(text)));
-        }
-        self.rest = self.rest.trim_start();
-        let end = self
-            .rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*')))
-            .unwrap_or(self.rest.len());
-        let (token, rest) = self.rest.split_at(end);
-        self.rest = rest;
-        match token {
-            "true" | "false" => Ok(Some(Value::Bool(token == "true"))),
-            "success" | "failure" | "always" | "cancelled"
-                if self.allow_status && self.take("(") && self.take(")") =>
-            {
-                self.saw_status = true;
-                if token == "always" {
-                    return Ok(Some(Value::Bool(true)));
+        match &node.inner {
+            Expr::Literal(literal) => Ok(Some(match literal {
+                Literal::String(s) => Value::from(s.as_ref()),
+                Literal::Boolean(b) => Value::Bool(*b),
+                Literal::Number(n) if n.is_finite() => {
+                    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+                        Value::from(*n as i64)
+                    } else {
+                        Value::from(*n)
+                    }
                 }
-                if self.context.step.is_some()
-                    || self.context.needs.len() != self.context.skipped.len()
-                {
-                    return Ok(None);
+                Literal::Null => Value::Null,
+                _ => return Err("invalid condition number"),
+            })),
+            Expr::Context(ctx) => {
+                let mut path = Vec::new();
+                for part in &ctx.parts {
+                    match &part.inner {
+                        Expr::Identifier(id) => path.push(id.as_str()),
+                        Expr::Star => path.push("*"),
+                        Expr::Index(key) => match &key.inner {
+                            Expr::Literal(Literal::String(key)) if identifier(key) => {
+                                path.push(key.as_ref())
+                            }
+                            Expr::Star => path.push("*"),
+                            _ => return Err("expected a literal property name"),
+                        },
+                        _ => return Err("unsupported context expression"),
+                    }
                 }
-                Ok(Some(Value::Bool(
-                    token == "success" && self.context.needs.is_empty(),
-                )))
+                self.context.lookup(&path.join(".").to_ascii_lowercase())
             }
-            name if name.eq_ignore_ascii_case("join") && self.take("(") => self.join(depth),
-            name if name.eq_ignore_ascii_case("fromJSON") && self.take("(") => {
-                let arg = self.or(depth + 1)?;
-                if !self.take(")") {
-                    return Err("expected one fromJSON argument");
+            Expr::UnExpr { expr, .. } => {
+                Ok(self.eval(expr, depth + 1)?.map(|v| Value::Bool(!truth(&v))))
+            }
+            Expr::BinExpr(binary) => {
+                let left = self.eval(&binary.lhs, depth + 1)?;
+                let right = self.eval(&binary.rhs, depth + 1)?;
+                match binary.op {
+                    BinOp::Or => Ok(left.and_then(|v| if truth(&v) { Some(v) } else { right })),
+                    BinOp::And => Ok(left.and_then(|v| if truth(&v) { right } else { Some(v) })),
+                    _ => compare(&binary.op, left, right),
                 }
-                let Some(arg) = arg else { return Ok(None) };
-                let json = arg
-                    .as_str()
-                    .filter(|s| s.len() <= 16 * 1024)
-                    .ok_or("fromJSON requires a string up to 16 KiB")?;
-                let value: Value =
-                    serde_json::from_str(json).map_err(|_| "invalid fromJSON value")?;
-                match &value {
-                    Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
-                    Value::Array(items)
-                        if items.len() <= 256
-                            && items.iter().all(|v| v.as_str().is_some_and(str::is_ascii)) => {}
-                    _ => return Err("expected a scalar or up to 256 ASCII strings"),
+            }
+            Expr::Call(call) => {
+                use Function::*;
+                if matches!(call.func, Always | Success | Failure | Cancelled) {
+                    if !self.allow_status {
+                        return Err("status functions require a condition");
+                    }
+                    self.saw_status = true;
+                    if call.func == Always {
+                        return Ok(Some(Value::Bool(true)));
+                    }
+                    if self.context.step.is_some()
+                        || self.context.needs.len() != self.context.settled.len()
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Value::Bool(match call.func {
+                        Success => self.context.settled.iter().all(|(_, s, _)| *s == "success"),
+                        Failure => self.context.settled.iter().any(|(_, s, _)| *s == "failure"),
+                        // A replaced leg does not cancel its entire workflow.
+                        _ => false,
+                    })));
                 }
-                Ok(Some(value))
+                let count = call.args.len();
+                let mut args = call
+                    .args
+                    .iter()
+                    .map(|arg| self.eval(arg, depth + 1))
+                    .collect::<Check<Vec<_>>>()?;
+                match (call.func, args.as_mut_slice()) {
+                    (Join, [items]) => join(items.take(), Some(Value::from(","))),
+                    (Join, [items, separator]) => join(items.take(), separator.take()),
+                    (Contains | StartsWith | EndsWith, [a, b]) => {
+                        predicate(call.func, a.take(), b.take())
+                    }
+                    (FromJSON, [arg]) => from_json(arg.take()),
+                    (ToJSON, [arg]) => arg
+                        .as_ref()
+                        .map(|v| {
+                            serde_json::to_string_pretty(v)
+                                .ok()
+                                .filter(|s| s.len() <= LIMIT)
+                                .map(Value::String)
+                                .ok_or("toJSON result exceeds 16 KiB")
+                        })
+                        .transpose(),
+                    (Case, [pairs @ .., default]) => {
+                        for [predicate, value] in pairs.as_chunks_mut::<2>().0 {
+                            match predicate {
+                                Some(Value::Bool(true)) => return Ok(value.take()),
+                                Some(Value::Bool(false)) => {}
+                                None => return Ok(None),
+                                _ => return Err("expected boolean case predicate"),
+                            }
+                        }
+                        Ok(default.take())
+                    }
+                    (Format, [pattern, values @ ..]) => format_values(pattern.as_ref(), values),
+                    (HashFiles, [_, ..]) if self.context.step.is_some() && count <= 32 => {
+                        if args.iter().flatten().any(|a| !a.is_string()) {
+                            return Err("expected hashFiles patterns");
+                        }
+                        self.context
+                            .runtime
+                            .map(|r| r.hash_files(&args))
+                            .transpose()
+                    }
+                    _ => Err("unsupported function at this expression scope"),
+                }
             }
-            name if ["contains", "startsWith", "endsWith"]
-                .iter()
-                .any(|f| name.eq_ignore_ascii_case(f)) =>
-            {
-                self.predicate(name, depth)
-            }
-            "" => Err("expected condition operand"),
-            _ if token.starts_with(|c: char| c.is_ascii_digit() || c == '-') => token
-                .parse()
-                .map(|number| Some(Value::Number(number)))
-                .map_err(|_| "invalid condition number"),
-            _ => self.context.lookup(token),
+            _ => Err("unsupported expression"),
         }
     }
+}
+
+fn compare(op: &BinOp, left: Operand, right: Operand) -> Check<Operand> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(None);
+    };
+    // Use the Actions numeric coercions and ordinal string comparison.
+    // Preserve the planner's numeric-only restriction on ordering.
+    use github_actions_expressions::Evaluation as Data;
+    let numeric = left.is_number() && right.is_number();
+    let left = Data::try_from(left).map_err(|_| "unsupported comparison operand")?;
+    let right = Data::try_from(right).map_err(|_| "unsupported comparison operand")?;
+    let value = match op {
+        BinOp::Eq => left.sema() == right.sema(),
+        BinOp::Neq => left.sema() != right.sema(),
+        BinOp::Lt if numeric => left.sema() < right.sema(),
+        BinOp::Gt if numeric => left.sema() > right.sema(),
+        BinOp::Le if numeric => left.sema() <= right.sema(),
+        BinOp::Ge if numeric => left.sema() >= right.sema(),
+        _ => return Err("ordered comparisons require numbers"),
+    };
+    Ok(Some(Value::Bool(value)))
+}
+
+fn join(items: Operand, separator: Operand) -> Check<Operand> {
+    let items = match &items {
+        Some(Value::Array(values)) => Some(values.as_slice()),
+        Some(value @ Value::String(_)) => Some(std::slice::from_ref(value)),
+        None => None,
+        _ => return Err("join requires a string or array of strings"),
+    };
+    let separator = match &separator {
+        Some(Value::String(s)) if s.is_ascii() => s.as_str(),
+        None => return Ok(None),
+        _ => return Err("expected an ASCII separator"),
+    };
+    let Some(items) = items else { return Ok(None) };
+    let mut result = String::new();
+    // Check before appending. Repeated separators can amplify a short
+    // expression, especially when one join feeds another.
+    for (index, value) in items.iter().enumerate() {
+        let text = value
+            .as_str()
+            .filter(|s| s.is_ascii())
+            .ok_or("expected an ASCII string")?;
+        let between = if index == 0 { "" } else { separator };
+        if result.len() + between.len() + text.len() > 16 * 1024 {
+            return Err("join result exceeds 16 KiB");
+        }
+        result.push_str(between);
+        result.push_str(text);
+    }
+    Ok(Some(Value::String(result)))
+}
+
+fn predicate(name: Function, left: Operand, right: Operand) -> Check<Operand> {
+    if let Some(Value::Array(items)) = &left {
+        if name != Function::Contains {
+            return Err("only contains accepts an array");
+        }
+        return match right {
+            Some(Value::String(item)) if item.is_ascii() => {
+                Ok(Some(Value::Bool(items.iter().any(|v| {
+                    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&item))
+                }))))
+            }
+            None => Ok(None),
+            _ => Err("expected an ASCII string for array membership"),
+        };
+    }
+    let text = |v: Value| match v {
+        Value::String(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) if n.is_i64() => Ok(n.to_string()),
+        _ => Err("expected an ASCII string, boolean or integer"),
+    };
+    let left = left.map(text).transpose()?;
+    let right = right.map(text).transpose()?;
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(None);
+    };
+    let result = if name == Function::Contains {
+        left.contains(&right)
+    } else if name == Function::StartsWith {
+        left.starts_with(&right)
+    } else {
+        left.ends_with(&right)
+    };
+    Ok(Some(Value::Bool(result)))
+}
+
+fn from_json(arg: Operand) -> Check<Operand> {
+    let Some(arg) = arg else { return Ok(None) };
+    let json = arg
+        .as_str()
+        .filter(|s| s.len() <= 16 * 1024)
+        .ok_or("fromJSON requires a string up to 16 KiB")?;
+    let value: Value = serde_json::from_str(json).map_err(|_| "invalid fromJSON value")?;
+    match &value {
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
+        Value::Array(items)
+            if items.len() <= 256
+                && items.iter().all(|v| v.as_str().is_some_and(str::is_ascii)) => {}
+        _ => return Err("expected a scalar or up to 256 ASCII strings"),
+    }
+    Ok(Some(value))
+}
+
+fn format_values(pattern: Option<&Value>, values: &[Operand]) -> Check<Operand> {
+    if values.len() > 254 {
+        return Err("too many format arguments");
+    }
+    let Some(pattern) = pattern else {
+        return Ok(None);
+    };
+    let pattern = text(pattern)?;
+    let mut rest = pattern.as_str();
+    let mut result = String::new();
+    let mut deferred = false;
+    while let Some(i) = rest.find(['{', '}']) {
+        result.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            result.push_str(&rest[..1]);
+            rest = &rest[2..];
+        } else {
+            let (index, tail) = rest
+                .strip_prefix('{')
+                .and_then(|s| s.split_once('}'))
+                .ok_or("invalid format string")?;
+            let arg = index
+                .parse::<usize>()
+                .ok()
+                .filter(|_| index.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|i| values.get(i))
+                .ok_or("invalid format argument index")?;
+            match arg {
+                Some(value) => result.push_str(&text(value)?),
+                None => deferred = true,
+            }
+            rest = tail;
+        }
+        if result.len() > LIMIT {
+            return Err("format exceeds 16 KiB");
+        }
+    }
+    result.push_str(rest);
+    if result.len() > LIMIT {
+        return Err("format exceeds 16 KiB");
+    }
+    Ok((!deferred).then_some(Value::String(result)))
 }
 
 #[cfg(test)]
@@ -471,10 +598,13 @@ fn string_predicates_and_numeric_comparisons_are_bounded() {
         inputs: &fields,
         github: &fields,
         needs: &["build"],
-        skipped: &[],
+        settled: &[],
+        runtime: None,
+        matrix: None,
+        strategy: None,
         step: None,
     };
-    let evaluate = |s: &str| context.condition(Some(&Value::from(s))).map(|c| c.enabled);
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s)));
     for (expression, expected) in [
         (
             "contains('Release-22', 'EASE') && endsWith('v22', 22)",
@@ -512,10 +642,13 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
         inputs: &fields,
         github: &fields,
         needs: &["build"],
-        skipped: &[],
+        settled: &[],
+        runtime: None,
+        matrix: None,
+        strategy: None,
         step: None,
     };
-    let evaluate = |s: &str| context.condition(Some(&Value::from(s))).map(|c| c.enabled);
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s)));
     for (expression, expected) in [
         (
             r#"contains(fromJSON('["push","pull_request"]'), 'PUSH')"#,
@@ -542,8 +675,7 @@ fn json_membership_matches_whole_strings_and_defers_job_outputs() {
     };
     assert_eq!(
         root.condition(Some(&Value::from("contains(needs.*.result, 'failure')")))
-            .unwrap()
-            .enabled,
+            .unwrap(),
         Some(false)
     );
     for invalid in [
