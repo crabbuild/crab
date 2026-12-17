@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crab_storage::ETag;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -19,7 +22,7 @@ use crate::cells::{
 
 use super::{
     CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipSnapshot, SCHEMA_VERSION,
-    audit, deletion, import_recovery, membership_changes,
+    WriteScope, audit, deletion, import_recovery, membership_changes,
 };
 
 type Images = BTreeMap<Partition, Arc<str>>;
@@ -638,7 +641,7 @@ impl CatalogStore {
         client: &CellClient,
         document: &CatalogDocument,
         tag: Option<ETag>,
-        repository: Option<Uuid>,
+        scope: WriteScope,
     ) -> Result<bool, CatalogError> {
         let cached = self.cellar_latest.read().await.clone();
         let base = match cached.filter(|cached| cached.token == tag) {
@@ -669,7 +672,7 @@ impl CatalogStore {
             .chain(desired.keys())
             .copied()
             .filter(|partition| before.get(partition) != desired.get(partition))
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
         if changes.is_empty() {
             return Ok(!count);
         }
@@ -696,10 +699,12 @@ impl CatalogStore {
                 return Ok(false);
             }
         }
-        match repository {
+        let mut recheck = BTreeMap::new();
+        match scope {
+            WriteScope::AuditAcknowledgement => {}
             // Narrow callers preserve placement, namespace ownership and the
             // access graph. Lock the exact source whose grants authorized them.
-            Some(id) => {
+            WriteScope::Repository(id) => {
                 changes.insert(Partition::rows(id));
                 if let Some(source) = base
                     .document
@@ -709,9 +714,8 @@ impl CatalogStore {
                     changes.insert(Partition::rows(source));
                 }
             }
-            // Lifecycle and grant operations inspect whole collections (fork
-            // graphs, namespace ownership and the audit chain).
-            None => changes.extend((0..=ROW_SHARDS).map(Partition::Rows)),
+            WriteScope::Reservation => recheck = fence_reservation(&base.heads, &mut changes),
+            WriteScope::Collection => changes.extend((0..=ROW_SHARDS).map(Partition::Rows)),
         }
         let mut staged = Vec::with_capacity(changes.len());
         for partition in changes {
@@ -757,8 +761,20 @@ impl CatalogStore {
         .buffer_unordered(READ_CONCURRENCY)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
-        publish(client, writes).await
+        publish(client, writes, recheck).await
     }
+}
+
+// Every writer that can change namespace ownership or repository count takes
+// Rows(0). Concurrent metadata edits preserve both, and any conflicting rename
+// must prepare the same name claim. Revalidate other rows under the header.
+fn fence_reservation(heads: &Heads, changes: &mut BTreeSet<Partition>) -> BTreeMap<Partition, u64> {
+    changes.insert(Partition::Rows(0));
+    heads
+        .iter()
+        .filter(|(partition, _)| !changes.contains(*partition))
+        .map(|(&partition, head)| (partition, head.generation))
+        .collect()
 }
 
 fn require_unretired_id(
@@ -833,9 +849,10 @@ async fn decide(
 async fn publish(
     client: &CellClient,
     writes: BTreeMap<Partition, transaction::Write>,
+    recheck: BTreeMap<Partition, u64>,
 ) -> Result<bool, CatalogError> {
     use transaction::{Commit, DecideInput, Outcome};
-    if writes.len() == 1 {
+    if writes.len() == 1 && recheck.is_empty() {
         let Some((partition, write)) = writes.into_iter().next() else {
             return Ok(false);
         };
@@ -854,7 +871,7 @@ async fn publish(
         .await?;
     decide(client, commit, DecideInput::Begin(commit)).await?;
     let touched = writes.keys().copied().collect::<Vec<_>>();
-    let votes = stream::iter(writes.into_iter().map(|(partition, write)| async move {
+    let mut votes = stream::iter(writes.into_iter().map(|(partition, write)| async move {
         settle_previous(client, partition).await?;
         Ok::<_, CatalogError>(
             client
@@ -870,6 +887,20 @@ async fn publish(
     .buffer_unordered(READ_CONCURRENCY)
     .collect::<Vec<_>>()
     .await;
+    // A lifecycle write can commit after the snapshot without changing
+    // Rows(0)'s generation. Check the logical heads (including committed but
+    // unsettled writes) after prepare. Read failures must also abort and settle.
+    if !recheck.is_empty() && votes.iter().all(|vote| matches!(vote, Ok(true))) {
+        votes.push(
+            read_heads(client, recheck.keys().copied())
+                .await
+                .map(|heads| {
+                    heads
+                        .iter()
+                        .all(|(key, head)| recheck.get(key) == Some(&head.generation))
+                }),
+        );
+    }
     // A busy participant rejects immediately. Only unanimous durable votes
     // can commit. An ambiguous vote is recovered through the abort decision.
     let action = if votes.iter().all(|vote| matches!(vote, Ok(true))) {
@@ -913,3 +944,7 @@ pub(super) fn bound_record<'a>(
         .find(|record| record.id == repository && record.owner == owner && record.name == name)
         .ok_or(CatalogError::NotFound)
 }
+
+#[cfg(test)]
+#[path = "cellar_tests.rs"]
+mod tests;

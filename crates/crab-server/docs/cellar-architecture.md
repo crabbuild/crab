@@ -93,10 +93,20 @@ serializes expiry against commit. The alarm then releases that exact
 preparation. An alias and a canonical row cut over at the same durable
 decision.
 
-Lifecycle and grant mutations that inspect a wider collection fence the row
-partitions they read. This keeps changes such as revoking a grant across
-repositories atomic with the audit outbox. The audit chain still orders grant
-events across the storage root.
+An empty repository reservation prepares the catalog header, the new UUID
+row, the name and prefix claims, and any row losing an alias. All changes to
+namespace ownership or repository count require the header. While holding it,
+the reservation rechecks the generations of the remaining UUID partitions.
+This catches a concurrent insert even if it left the header unchanged and
+its row is still awaiting settlement. A mismatch aborts the reservation.
+Concurrent metadata edits preserve namespace ownership and count. A rename
+competing for the same name must acquire the same claim.
+
+The reservation commits any initial grants and the audit outbox together.
+Once the event is durable, acknowledgement updates the header and affected
+organization audit heads. Publishing the initialized empty repository checks
+its reserved UUID row. Forks, imports and changes such as revoking a grant
+across repositories still prepare the full set of row partitions.
 [Catalog validation](../src/catalog/mod.rs),
 [Transaction protocol](../src/cells/catalog/transaction.rs),
 [Alarm recovery](../src/cells/application/catalog_recovery.rs)
