@@ -1424,6 +1424,10 @@ test("open items restore dataset and table scroll offsets after refresh", async 
           table: {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
+            format_version: 2,
+            schema_id: 0,
+            current_snapshot: null,
+            snapshot_context: [],
             schema: {
               fields: [
                 {

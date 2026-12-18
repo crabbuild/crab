@@ -15,14 +15,20 @@ export function TableMaintenance({
   csrf: string;
   refs: Refs;
 }) {
+  const [open, setOpen] = useState(false);
   const path = endpoint(repo, "tables/maintenance");
-  const state = useRequest<IcebergMaintenanceView>(path, repo.id, undefined, {
-    interval: (status) => {
-      if (status.running_since_ms !== null) return 10_000;
-      if (status.due_ms === null) return null;
-      return Math.max(10_000, status.due_ms - Date.now());
+  const state = useRequest<IcebergMaintenanceView>(
+    open ? path : null,
+    repo.id,
+    undefined,
+    {
+      interval: (status) => {
+        if (status.running_since_ms !== null) return 10_000;
+        if (status.due_ms === null) return null;
+        return Math.max(10_000, status.due_ms - Date.now());
+      },
     },
-  });
+  );
   const mutation = useMutation(csrf, repo);
   const [minimum, setMinimum] = useState<string>();
   const [hours, setHours] = useState<string>();
@@ -54,9 +60,16 @@ export function TableMaintenance({
   }
 
   return (
-    <section className="space-y-3 rounded-md border px-4 py-3">
+    <details
+      className="space-y-3 rounded-md border p-3 text-sm"
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium">
+        Table maintenance
+      </summary>
+
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="font-medium">Table maintenance</h2>
+        <h2 className="font-medium">Schedule</h2>
         <Button variant="outline" size="sm" onClick={state.retry}>
           Refresh
         </Button>
@@ -256,6 +269,6 @@ export function TableMaintenance({
           </div>
         )}
       </Result>
-    </section>
+    </details>
   );
 }

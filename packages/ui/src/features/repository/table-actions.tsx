@@ -1,3 +1,10 @@
+import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useRef, useState, type FormEvent } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
@@ -53,24 +60,50 @@ type Props = {
 export function TableActions(props: Props) {
   const { namespace, table } = props;
   const [action, setAction] = useState<Action>();
-  const available: Action[] = table
-    ? ["rename_table", "drop_table"]
-    : namespace
-      ? ["create_table", "create_namespace"]
-      : ["create_namespace"];
-  if (table && props.snapshots?.length) available.unshift("restore_snapshot");
   return (
     <div className="flex flex-wrap gap-2">
-      {available.map((item) => (
-        <Button
-          key={item}
-          size="sm"
-          variant={item === "create_table" ? "default" : "outline"}
-          onClick={() => setAction(item)}
-        >
-          {actions[item]}
-        </Button>
-      ))}
+      {table ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="outline">
+              Table actions <ChevronDownIcon />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-44">
+            <DropdownMenuItem onSelect={() => setAction("rename_table")}>
+              Rename table
+            </DropdownMenuItem>
+            {!!props.snapshots?.length && (
+              <DropdownMenuItem onSelect={() => setAction("restore_snapshot")}>
+                Restore snapshot
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => setAction("drop_table")}
+            >
+              Drop table
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        <>
+          <Button
+            size="sm"
+            variant={namespace ? "outline" : "default"}
+            onClick={() => setAction("create_namespace")}
+          >
+            <PlusIcon />
+            Create namespace
+          </Button>
+          {namespace && (
+            <Button size="sm" onClick={() => setAction("create_table")}>
+              <PlusIcon />
+              Create table
+            </Button>
+          )}
+        </>
+      )}
       {action && (
         <TableCommand
           {...props}
@@ -223,12 +256,18 @@ function TableCommand({
               <Input
                 required
                 autoComplete="off"
-                pattern={confirmName ? table : "[a-z0-9_]+"}
-                maxLength={128}
+                pattern={confirmName ? table : "[a-z0-9]([a-z0-9_]*[a-z0-9])?"}
+                maxLength={250}
                 value={name}
                 onChange={(event) => setName(event.currentTarget.value)}
               />
             </label>
+            {!confirmName && (
+              <p className="text-xs text-muted-foreground">
+                Use lowercase letters, numbers and underscores. Start and end
+                with a letter or number.
+              </p>
+            )}
             {action === "create_table" && (
               <div className="space-y-2">
                 <h3 className="font-medium">Columns</h3>

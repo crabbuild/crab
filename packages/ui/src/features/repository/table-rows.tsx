@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
-
-const ServerSQL = lazy(() => import("./table-workbench"));
+import { useRequestLifetime } from "@/lib/request-lifetime";
+import { DataTable } from "./files/previews/data/explorer";
+import type { Execution } from "./table-query";
 
 const Workbench = lazy(() =>
   import("./files/previews/data/workbench").then(({ DataWorkbench }) => ({
@@ -20,30 +21,115 @@ type Props = {
 
 type State = { bytes: Uint8Array } | { error: string };
 
-export function TableRows(
-  props: Props & {
-    canCompute: boolean;
-    reference: string;
-    current: string | null;
-    schema: ReturnType<typeof topLevelColumns>;
-    csrf: string;
-    other?: string;
-  },
-) {
+export type TableSource = Props & {
+  current: string | null;
+  csrf: string;
+};
+
+export function dataInput({
+  namespace,
+  table,
+  snapshot,
+  current,
+}: TableSource) {
+  return {
+    alias: "data",
+    namespace: namespace.split("."),
+    table,
+    snapshot: snapshot ?? null,
+    current,
+  };
+}
+
+export function TableRows(props: TableSource & { canCompute: boolean }) {
   return (
-    <div className="space-y-3">
-      {props.canCompute ? (
-        <Suspense fallback={<p role="status">Loading SQL workbench…</p>}>
-          <ServerSQL {...props} />
-        </Suspense>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          Server SQL requires a signed-in account with compute access. Contact a
-          repository administrator.
-        </p>
-      )}
+    <div className="space-y-4">
+      {props.canCompute && <ServerPreview {...props} />}
       <LocalRows {...props} />
     </div>
+  );
+}
+
+function ServerPreview(props: TableSource) {
+  const [result, setResult] = useState<Execution>();
+  const [error, setError] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+  const capture = useRequestLifetime();
+  useEffect(() => () => controller.current?.abort(), []);
+  function cancel() {
+    controller.current?.abort();
+    controller.current = null;
+    setLoading(false);
+  }
+  async function preview() {
+    if (controller.current) return;
+    const abort = new AbortController();
+    controller.current = abort;
+    const lifetime = capture(() => !abort.signal.aborted);
+    setLoading(true);
+    setResult(undefined);
+    setError(undefined);
+    try {
+      const { runQuery } = await import("./table-query");
+      const reply = await runQuery(
+        props.repo,
+        props.csrf,
+        props.commit,
+        [dataInput(props)],
+        "SELECT * FROM data LIMIT 100",
+        abort.signal,
+        lifetime,
+        false,
+      );
+      if (lifetime.current() && reply.sql !== undefined) setResult(reply);
+    } catch (reason) {
+      if (lifetime.current())
+        setError(
+          reason instanceof Error ? reason.message : "Unable to preview rows.",
+        );
+    } finally {
+      if (controller.current === abort) {
+        controller.current = null;
+        setLoading(false);
+      }
+    }
+  }
+  return (
+    <section
+      className="min-w-0 overflow-hidden rounded-lg border"
+      aria-label="Server preview"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+        <div>
+          <h3 className="font-semibold">Sample data</h3>
+          <p className="text-muted-foreground">
+            Run a read-only query for up to 100 rows. The scan can read more
+            rows.
+          </p>
+        </div>
+        {loading ? (
+          <Button size="sm" variant="outline" onClick={cancel}>
+            Cancel preview
+          </Button>
+        ) : (
+          <Button size="sm" onClick={() => void preview()}>
+            {result ? "Refresh preview" : "Preview on server"}
+          </Button>
+        )}
+      </div>
+      {loading && (
+        <p role="status" className="px-4 pb-4">
+          Loading sample…
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="px-4 pb-4 text-destructive">
+          {error}
+        </p>
+      )}
+      {result && <DataTable data={result.data} name="Sample rows" />}
+    </section>
   );
 }
 
@@ -97,13 +183,11 @@ function LocalRows({ repo, commit, namespace, table, snapshot }: Props) {
   return (
     <section
       className="min-w-0 space-y-3 rounded-md border p-4"
-      aria-labelledby="iceberg-rows"
+      aria-label="Rows and SQL"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 id="iceberg-rows" className="text-sm font-semibold">
-            Rows and SQL
-          </h2>
+          <h2 className="text-sm font-semibold">Local preview and SQL</h2>
           <p className="text-sm text-muted-foreground">
             Local preview downloads the complete snapshot, including physically
             stored deleted rows, to run DuckDB in this browser.
@@ -184,6 +268,12 @@ export function topLevelColumns(schema: unknown) {
           : "—";
     return [
       {
+        id:
+          "id" in field && typeof field.id === "number" ? field.id : undefined,
+        doc:
+          "doc" in field && typeof field.doc === "string"
+            ? field.doc
+            : undefined,
         name: field.name,
         type,
         required: "required" in field && field.required === true,

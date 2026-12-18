@@ -18,7 +18,7 @@ use super::{
     Catalog, CatalogError,
     commit::Change,
     handlers::parse,
-    metadata::{CreateTable, TableMetadata},
+    metadata::{CreateTable, Snapshot, TableMetadata},
     names::{Namespace, TableName},
     pagination::{Item, List},
     replay::Key,
@@ -222,6 +222,8 @@ struct Selection {
     namespace: Option<String>,
     table: Option<String>,
     snapshot: Option<i64>,
+    #[serde(default)]
+    snapshot_offset: usize,
     cursor: Option<String>,
     limit: Option<usize>,
 }
@@ -252,11 +254,14 @@ pub(crate) struct IcebergConnection {
 pub(crate) struct IcebergTableView {
     name: String,
     location: String,
+    format_version: u8,
+    schema_id: i32,
     #[cfg_attr(test, ts(type = "unknown"))]
     schema: Option<Value>,
     current_snapshot: Option<String>,
     snapshot_count: usize,
     snapshots: Vec<IcebergSnapshot>,
+    snapshot_context: Vec<IcebergSnapshot>,
 }
 
 #[derive(Serialize)]
@@ -268,58 +273,95 @@ pub(crate) struct IcebergSnapshot {
     timestamp_ms: i64,
 }
 
+impl From<&Snapshot> for IcebergSnapshot {
+    fn from(snapshot: &Snapshot) -> Self {
+        IcebergSnapshot {
+            id: snapshot.snapshot_id.to_string(),
+            operation: snapshot.operation().to_owned(),
+            totals: [
+                "total-data-files",
+                "total-delete-files",
+                "total-records",
+                "total-files-size",
+                "total-position-deletes",
+                "total-equality-deletes",
+            ]
+            .into_iter()
+            .filter_map(|key| {
+                Some((
+                    key.to_owned(),
+                    snapshot.summary.get(key)?.parse::<u64>().ok()?.to_string(),
+                ))
+            })
+            .collect(),
+            timestamp_ms: snapshot.timestamp_ms,
+        }
+    }
+}
+
 impl IcebergTableView {
     fn new(
         table: TableName,
         metadata: TableMetadata,
         requested: Option<i64>,
+        offset: usize,
     ) -> Result<Self, CatalogError> {
         let (_, schema_id) = metadata.select_snapshot(requested)?;
-        let schema = metadata
-            .schemas
-            .into_iter()
-            .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
-            .ok_or_else(|| {
-                CatalogError::BadRequest("The selected Iceberg schema is missing".into())
-            })?;
-        let schema = serde_json::to_vec(&schema)
-            .is_ok_and(|encoded| encoded.len() <= MAX_SCHEMA_BYTES)
-            .then_some(schema);
-        let mut snapshots = metadata.snapshots;
-        snapshots.sort_unstable_by_key(|snapshot| {
-            std::cmp::Reverse((snapshot.timestamp_ms, snapshot.sequence_number))
+        let mut snapshots: Vec<_> = metadata.snapshots.iter().collect();
+        // A restored main ref can be older than the first page. Keep comparison
+        // totals separate so the page length and continuation offset stay exact.
+        snapshots.sort_unstable_by_key(|s| {
+            std::cmp::Reverse((s.timestamp_ms, s.sequence_number, s.snapshot_id))
         });
+        if offset > 0 && offset >= snapshots.len() {
+            return Err(CatalogError::BadRequest(
+                "Snapshot page is out of range".into(),
+            ));
+        }
+        let snapshot_context = if offset == 0 {
+            snapshots
+                .iter()
+                .skip(SNAPSHOT_LIMIT)
+                .copied()
+                .filter(|s| {
+                    let id = Some(s.snapshot_id);
+                    id == metadata.current_snapshot_id || id == requested
+                })
+                .map(IcebergSnapshot::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // History continuations only need snapshot metadata.
+        let schema = if offset == 0 {
+            let schema = metadata
+                .schemas
+                .into_iter()
+                .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(schema_id)))
+                .ok_or_else(|| {
+                    CatalogError::BadRequest("The selected Iceberg schema is missing".into())
+                })?;
+            serde_json::to_vec(&schema)
+                .is_ok_and(|encoded| encoded.len() <= MAX_SCHEMA_BYTES)
+                .then_some(schema)
+        } else {
+            None
+        };
         Ok(Self {
             name: table.to_string(),
             location: metadata.location,
+            format_version: metadata.format_version,
+            schema_id,
             schema,
             current_snapshot: metadata.current_snapshot_id.map(|id| id.to_string()),
             snapshot_count: snapshots.len(),
             snapshots: snapshots
                 .into_iter()
+                .skip(offset)
                 .take(SNAPSHOT_LIMIT)
-                .map(|snapshot| IcebergSnapshot {
-                    id: snapshot.snapshot_id.to_string(),
-                    operation: snapshot.operation().to_owned(),
-                    totals: [
-                        "total-data-files",
-                        "total-delete-files",
-                        "total-records",
-                        "total-files-size",
-                        "total-position-deletes",
-                        "total-equality-deletes",
-                    ]
-                    .into_iter()
-                    .filter_map(|key| {
-                        Some((
-                            key.to_owned(),
-                            snapshot.summary.get(key)?.parse::<u64>().ok()?.to_string(),
-                        ))
-                    })
-                    .collect(),
-                    timestamp_ms: snapshot.timestamp_ms,
-                })
+                .map(IcebergSnapshot::from)
                 .collect(),
+            snapshot_context,
         })
     }
 }
@@ -369,6 +411,14 @@ async fn browse_view(
             .await
             .map_err(super::service_failure)?,
     };
+    if selection.snapshot_offset > 0
+        && (selection.table.is_none() || connection_ref.starts_with("refs/"))
+    {
+        return Err(CatalogError::BadRequest(
+            "Choose a table at a full commit ID for snapshot history".into(),
+        )
+        .into());
+    }
     let mut view = IcebergBrowserView {
         connection: Some(IcebergConnection {
             warehouse: format!(
@@ -415,7 +465,12 @@ async fn browse_view(
             reader.namespace(&table.namespace).await?;
             let pointer = reader.table(&table).await?;
             let metadata = catalog.metadata(&pointer).await?;
-            Ok(IcebergTableView::new(table, metadata, selection.snapshot)?)
+            Ok(IcebergTableView::new(
+                table,
+                metadata,
+                selection.snapshot,
+                selection.snapshot_offset,
+            )?)
         }
         .await;
         view.table = Some(reader.finish(result).await?);
@@ -452,4 +507,47 @@ async fn browse_view(
         view.can_compute = super::query::access::allowed(&server, &repository, &current).await?;
     }
     Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn history_pages_keep_restored_and_selected_totals_without_skipping_ties() {
+        let table = TableName::new(namespace("analytics").unwrap(), "events").unwrap();
+        let request = serde_json::from_value(json!({
+            "name":"events", "schema":{"type":"struct","fields":[
+                {"id":1,"name":"id","type":"long","required":true}
+            ]}
+        }))
+        .unwrap();
+        let mut metadata =
+            TableMetadata::create(Uuid::now_v7(), Uuid::now_v7(), &request, 1).unwrap();
+        metadata.current_snapshot_id = Some(1);
+        metadata.snapshots = (1..=52)
+            .map(|id| {
+                serde_json::from_value(json!({
+                    "snapshot-id":id, "timestamp-ms":1, "manifest-list":"manifest",
+                    "summary":{"operation":"append","total-records":"9007199254740993"}
+                }))
+                .unwrap()
+            })
+            .collect();
+        let first = IcebergTableView::new(table.clone(), metadata.clone(), Some(2), 0).unwrap();
+        assert_eq!(first.snapshots.len(), 50);
+        assert_eq!(first.snapshots.last().unwrap().id, "3");
+        assert_eq!(first.snapshot_context.len(), 2);
+        assert_eq!(
+            first.snapshot_context[0].totals["total-records"],
+            "9007199254740993"
+        );
+        let last = IcebergTableView::new(table, metadata, None, 50).unwrap();
+        assert_eq!(last.snapshots.len(), 2);
+        assert_eq!(last.snapshots[0].id, "2");
+        assert_eq!(last.snapshots[1].id, "1");
+        assert!(last.schema.is_none());
+    }
 }

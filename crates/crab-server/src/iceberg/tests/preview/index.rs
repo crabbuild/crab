@@ -204,6 +204,13 @@ async fn verify_reuse(prefix: &str, provider: Provider, target: [u8; 32]) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(provider.take_requests(), (0, 3));
     let before = h.json(browse, &alice).await;
+    let commit = before["commit"].as_str().unwrap();
+    let page = format!(
+        "/api/repos/team/private/tables?rev={commit}&namespace=analytics&table=events&snapshot_offset=1"
+    );
+    let older = h.json(&page, &alice).await;
+    assert_eq!(older["table"]["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(provider.take_requests(), (0, 0), "history read data files");
     let mut changed = sorted.clone();
     changed.swap(1023, 1024);
     let corrupt = rewrite(&changed);

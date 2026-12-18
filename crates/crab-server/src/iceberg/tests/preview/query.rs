@@ -1048,6 +1048,33 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
     );
     browser.run(&["open", &url]).await;
     browser.sign_in().await;
+    browser.run(&["wait", "--text", "Current schema"]).await;
+    browser
+        .run(&[
+            "find", "role", "tab", "click", "--name", "Preview", "--exact",
+        ])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Preview on server",
+            "--exact",
+        ])
+        .await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"Array.from(document.querySelectorAll('[aria-label="Server preview"] .data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#,
+        ])
+        .await;
+    browser
+        .run(&["find", "role", "tab", "click", "--name", "SQL", "--exact"])
+        .await;
     browser.run(&["wait", "--text", "Run on server"]).await;
     browser
         .run(&[
@@ -1065,7 +1092,7 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
         .run(&[
             "wait",
             "--fn",
-            r#"Array.from(document.querySelectorAll('.data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#,
+            r#"Array.from(document.querySelectorAll('[aria-label="SQL workbench"] .data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#,
         ])
         .await;
     browser

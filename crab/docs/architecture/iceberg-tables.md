@@ -75,12 +75,21 @@ What runs:
   to move the Iceberg main ref in a new Git commit. The schema, named refs,
   retention policy and next row ID survive. The displayed branch head is
   required and a retry with the same request ID recovers the original result.
-  **SQL workbench** runs server queries against the displayed Git commit and
-  returns bounded Arrow results and per-input scan metrics. **Rows and SQL**
-  opens a separate local preview. Both use the current schema by default.
-  Select one of the 50 recent snapshot IDs to pin the Git commit and query
-  that snapshot with its recorded schema. Both the table detail and rows
-  endpoints accept an optional decimal `snapshot` ID. IDs stay strings in the
+  **SQL** runs server queries against the displayed Git commit and returns
+  bounded Arrow results and per-input scan metrics. **Preview** offers a
+  compute-authorized server sample of up to 100 rows and a separate local
+  preview under **Open rows and SQL**. Both use the current schema by default.
+  **History** orders retained snapshots by descending timestamp, sequence and
+  ID. Select an ID to pin the Git commit and query its recorded schema.
+  Table detail returns up to 50 snapshots. The first response also includes
+  `snapshot_context` for the selected and current snapshots when outside that
+  page, including after restore. A positive `snapshot_offset` requires a full
+  Git commit and a table. Continuations omit schema contents and comparison
+  context. An out-of-range offset returns 400. Each additional page costs one
+  pinned detail read, including one table metadata GET (up to 50 MiB before
+  retries), with no sibling listing, manifest or data file reads.
+  The table detail and rows endpoints accept an optional decimal `snapshot`
+  ID. IDs stay strings in the
   browser to preserve all 64 bits. A missing snapshot returns 404. Only a
   snapshot without a recorded schema ID uses the current schema during time
   travel, following [Iceberg Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java#L336-L351).
