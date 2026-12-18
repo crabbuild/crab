@@ -1,7 +1,9 @@
 use super::{
     Error, Result,
     collaboration::{Kind, List, PULL_FIELDS, Repository, Target, field},
-    git, repo, snapshot,
+    git,
+    pr_workflow::{self, Workflow},
+    repo, snapshot,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -15,6 +17,8 @@ pub struct Selector {
 
 #[derive(Subcommand)]
 pub enum Pr {
+    #[command(flatten)]
+    Workflow(Workflow),
     /// Open a pull request between pushed branches.
     Create {
         #[arg(short = 'B', long)]
@@ -39,7 +43,7 @@ pub enum Pr {
     Checkout(Selector),
     /// Write the unified diff to stdout.
     Diff(Selector),
-    /// Update the title or body.
+    /// Edit text, change base or change one reviewer request.
     Edit {
         #[command(flatten)]
         selector: Selector,
@@ -47,6 +51,14 @@ pub enum Pr {
         title: Option<String>,
         #[arg(short = 'b', long)]
         body: Option<String>,
+        #[arg(short='B',long,group="change", conflicts_with_all=["title","body"])]
+        base: Option<String>,
+        /// Use a current account handle or team:NAME.
+        #[arg(long,group="change",conflicts_with_all=["title","body"])]
+        add_reviewer: Option<String>,
+        /// Cancel by handle, request ID or team:NAME.
+        #[arg(long,group="change",conflicts_with_all=["title","body"])]
+        remove_reviewer: Option<String>,
     },
     /// Add a discussion comment.
     Comment {
@@ -96,6 +108,18 @@ pub enum Pr {
         /// Delete the saved source ref after merge, only if the server confirms it is safe.
         #[arg(short = 'd', long)]
         delete_branch: bool,
+        /// Schedule a merge once the server's requirements are satisfied.
+        #[arg(long, conflicts_with = "delete_branch")]
+        auto: bool,
+        /// Use the repository merge queue.
+        #[arg(long, requires = "auto")]
+        queue: bool,
+        /// Wait for requirements before entering the queue.
+        #[arg(long, requires = "queue")]
+        when_ready: bool,
+        /// Cancel the observed auto-merge request.
+        #[arg(long,conflicts_with_all=["auto","method","delete_branch","match_head_commit"])]
+        disable_auto: bool,
         #[arg(long, group = "method")]
         merge: bool,
         #[arg(long, group = "method")]
@@ -110,6 +134,7 @@ pub enum Pr {
 impl Pr {
     pub(super) fn schema(&self) -> &'static str {
         match self {
+            Self::Workflow(action) => action.schema(),
             Self::Create { .. } => "server.pr.create",
             Self::List(_) => "server.pr.list",
             Self::View(_) => "server.pr.view",
@@ -135,6 +160,7 @@ impl Pr {
         let accounts = snapshot()?;
         let repo = target.resolve(&accounts).await?;
         let selector = match &self {
+            Self::Workflow(action) => return target.print(schema, action.run(&repo).await?),
             Self::Create {
                 base,
                 head,
@@ -216,6 +242,17 @@ impl Pr {
                 return Ok(pr);
             }
             Self::Checks { watch, .. } => return checks(repo, number, oid, watch).await,
+            Self::Edit {
+                base: Some(branch), ..
+            } => return pr_workflow::change_base(repo, number, oid, &branch).await,
+            Self::Edit {
+                add_reviewer: Some(reviewer),
+                ..
+            } => return pr_workflow::reviewer(repo, number, &reviewer, true).await,
+            Self::Edit {
+                remove_reviewer: Some(reviewer),
+                ..
+            } => return pr_workflow::reviewer(repo, number, &reviewer, false).await,
             Self::Edit { title, body, .. } => {
                 if title.is_none() && body.is_none() {
                     return Err(Error::Input("Specify --title or --body"));
@@ -286,12 +323,30 @@ impl Pr {
             Self::Merge {
                 match_head_commit,
                 delete_branch,
+                auto,
+                disable_auto,
+                queue,
+                when_ready,
                 squash,
                 rebase,
                 ..
             } => {
                 if let Some(expected) = match_head_commit {
                     require_head(oid, &expected)?;
+                }
+                if disable_auto {
+                    return pr_workflow::cancel(repo, number).await;
+                }
+                if auto {
+                    let method = if squash {
+                        "squash"
+                    } else if rebase {
+                        "rebase"
+                    } else {
+                        "merge_commit"
+                    };
+                    return pr_workflow::schedule(repo, number, oid, method, queue, when_ready)
+                        .await;
                 }
                 let method = if squash {
                     "SQUASH"
@@ -383,14 +438,14 @@ fn parse_number(reference: &str, host: &str, full: &str) -> Result<u32> {
         ))
 }
 
-fn validate_oid(oid: &str) -> Result<()> {
+pub(super) fn validate_oid(oid: &str) -> Result<()> {
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Invalid("Expected a full Git commit ID"));
     }
     Ok(())
 }
 
-fn require_head(head: &str, expected: &str) -> Result<()> {
+pub(super) fn require_head(head: &str, expected: &str) -> Result<()> {
     if expected != head {
         return Err(Error::Input(
             "The reviewed commit differs from the current head. Inspect the new head before continuing.",

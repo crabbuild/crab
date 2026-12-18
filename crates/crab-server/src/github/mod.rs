@@ -6,6 +6,7 @@
 //! policy stays with its native owners. Personal access tokens authenticate
 //! this surface; cookies never do, so it needs no CSRF proof.
 
+mod collaboration;
 mod graphql;
 mod ids;
 mod native;
@@ -94,6 +95,7 @@ pub(crate) fn error(status: StatusCode, message: &str) -> Response {
 pub(crate) fn routes(dispatch: Dispatch) -> Router<Arc<Server>> {
     rest::routes()
         .merge(repository_admin::routes())
+        .merge(collaboration::routes())
         .route(
             "/api/graphql",
             post(graphql).layer(DefaultBodyLimit::max(MAX_GRAPHQL_BODY_BYTES)),

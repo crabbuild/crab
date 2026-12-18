@@ -37,7 +37,7 @@ fn missing() -> Failure {
     }
 }
 
-fn changed() -> Failure {
+pub(super) fn changed() -> Failure {
     Failure {
         status: StatusCode::CONFLICT,
         message: "Repository changed. Review the current state.".into(),
@@ -99,18 +99,22 @@ enum Operation {
     Sync,
 }
 
-struct Target {
-    id: Uuid,
-    name: String,
+pub(super) struct Target {
+    pub(super) id: Uuid,
+    pub(super) name: String,
     row: Value,
 }
 
 impl Target {
     async fn resolve(rest: &Rest, owner: &str, name: &str, operation: Operation) -> Outcome<Self> {
-        require(rest, Scope::Repo)?;
         if matches!(operation, Operation::Deletion) {
             require(rest, Scope::DeleteRepo)?;
         }
+        Self::lookup(rest, owner, name).await
+    }
+
+    pub(super) async fn lookup(rest: &Rest, owner: &str, name: &str) -> Outcome<Self> {
+        require(rest, Scope::Repo)?;
         // Resolve an exact, authorized catalog row. Unlike browsing, a write
         // must never follow a moved address or accept an alias.
         let filter = query(&[("owner", owner), ("name", name)]);
@@ -152,7 +156,7 @@ impl Target {
         format!("/api/repositories/{}/{field}", self.id)
     }
 
-    fn response(&self, data: Value) -> Json<Value> {
+    pub(super) fn response(&self, data: Value) -> Json<Value> {
         Json(json!({"repository_id": self.id, "name":self.name, "data":data}))
     }
 }
@@ -205,9 +209,9 @@ async fn preview(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
-    repository_id: Uuid,
-    input: Value,
+pub(super) struct Change {
+    pub(super) repository_id: Uuid,
+    pub(super) input: Value,
 }
 
 async fn submit(

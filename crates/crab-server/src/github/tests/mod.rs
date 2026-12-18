@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::tests::{git, http::Harness};
 
+mod collaboration;
 #[cfg(unix)]
 mod gh;
 mod https;

@@ -110,6 +110,31 @@ handler. A stale UUID fails with HTTP 409.
 | `sync` | Preview with `?branch=refs/heads/main`. Submit the branch, upstream UUID, both observed tips and a request UUID. Only fast-forward updates or creation of a missing fork branch are supported. |
 | `deletion` | Requires `delete_repo` as well. Submit the full name as `confirmation`, the name `version`, `catalog_version` and a request UUID. Private fork removal requires `include_private_forks`. The native handler rechecks organization rights and the catalog revision before publication. |
 
+### Issue and pull request operations
+
+Use a `repo` token with
+`/api/v3/crab/repos/{owner}/{repo}/{kind}/{number}/{operation}`.
+GET returns the same guarded envelope as repository administration.
+POST the observed `repository_id` and the native operation's `input`.
+The server resolves the exact address again and checks the caller's
+current permissions. Each path selects a fixed native operation.
+
+| Kind | Operation | Guard or result |
+| --- | --- | --- |
+| `issues`, `pulls` | `lock` | Supply the lock version and a lock or unlock change. |
+| `issues` | `pins` | Replace the ordered repository pin list at its observed version. |
+| `issues` | `develop` | Preview links and source commit with optional `?branch=NAME`. Create with a request UUID and captured source OID. |
+| `issues` | `transfer` | Preview with `?destination=NAME` under the same owner. Submit the destination UUID and issue version with a request UUID. Read the source again to follow an accepted transfer. |
+| `pulls` | `base` | Preview `?branch=NAME`. Bind the new base ref, both tips and PR version. |
+| `pulls`, `upstream-pulls` | `update-branch` | Use the captured update proposal and select merge or rebase. The upstream route runs in the head fork. |
+| `pulls` | `reviewers` | Read pages with `?after=CURSOR`. Request by current actor or team ID. Cancel by stored request or team ID. Changes require the PR version. |
+| `pulls` | `inline`, `pending-review`, `submit-review` | Anchor to the diff merge base and head. Edits and publication check the authenticated author's draft version. Submission rechecks the live comparison. |
+| `pulls` | `auto-merge`, `disable-auto-merge` | Schedule against both tips and PR version. Cancel by request UUID. The server tracks the scheduling account and checks current permissions before publication. |
+
+Inspect state after a lost response before issuing another write. A queued
+request or accepted transfer can outlive the client. See the
+[CLI examples](../../crab-cli/README.md#manage-issue-discussions).
+
 ## Know what is covered
 
 These GitHub CLI workflows are exercised end to end by

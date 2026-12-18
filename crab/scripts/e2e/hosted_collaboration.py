@@ -6,13 +6,15 @@ import time
 import uuid
 
 
-def collaborate(root, env, alice, first, bob, second, *, admin=False):
+def collaborate(root, env, alice, first, bob, second, *, scenario):
     team = f"/api/organizations/{alice.team}"
     alice.request(f"{team}/invitations/{bob.actor}", dict(version=0, role="member"), "PUT")
     bob.request(f"{team}/invitation", dict(version=1, accept=True), "POST")
     policy = dict(version=0, member_creation=True, baseline="write")
-    if admin:
+    if scenario == "repo-admin":
         policy.update(private_forks=True, baseline="read")
+    if scenario == "discussions":
+        policy["baseline"] = "read"
     alice.request(f"{team}/repository-policy", policy, "PUT")
     credentials = [first, second]
 
@@ -67,9 +69,13 @@ def collaborate(root, env, alice, first, bob, second, *, admin=False):
         account.cli("auth", "setup-git")
         assert "engineering" in [row["login"] for row in account.cli("org", "list")["items"]]
 
-    if admin:
+    if scenario == "repo-admin":
         from hosted_admin import exercise
         return exercise(a, b, alice, bob)
+
+    if scenario == "discussions":
+        from hosted_discussions import exercise
+        return exercise(a, b, alice)
 
     repo = "engineering/tools"
     a.cli("repo", "create", repo, "--private", "--clone")

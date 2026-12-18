@@ -265,6 +265,90 @@ unified diff bytes. List commands accept `--limit` and return
 you specify `--force`. It reads at most 100 source labels and 1,000
 destination labels before writing.
 
+### Manage issue discussions
+
+Use a hosted checkout or add `-R OWNER/REPO`. For issue 12, create a linked
+branch on the server, check its link and fetch it locally.
+
+```sh
+crab issue develop 12 --name guide --base main
+crab issue develop 12 --list
+git fetch origin
+git switch --track origin/guide
+crab issue pin 12
+crab issue unpin 12
+crab issue lock 12 --reason off-topic --duration day
+crab issue unlock 12
+```
+
+Pin changes preserve the other issues in their current order. Both
+`issue lock` and `pr lock` support `hour`, `day` and `week`. Omit
+`--duration` for an indefinite lock. Use `pr unlock` to reopen replies.
+
+Preview a move with `crab issue transfer 12 team/docs`. The destination
+must be eligible and belong to the same owner. Repeat with `--yes` to
+request the move. Acceptance starts a server job. Run
+`crab issue transfer 12` in the original repository to check progress
+and find the new issue number.
+
+### Update and review pull requests
+
+Change one base or reviewer request per edit. Use an account handle or
+`team:NAME`. The JSON reviewer list includes candidate IDs and assigned
+request IDs. Use a request ID to cancel after an account loses access.
+
+```sh
+crab pr edit 7 --base main
+crab pr edit 7 --add-reviewer bob
+crab pr reviewers 7 --json
+crab pr edit 7 --remove-reviewer bob
+crab pr update-branch 7 --preview
+crab pr update-branch 7 --match-head-commit "$head_oid"
+```
+
+An update merges the base into the head branch. Add `--rebase` to replay
+commits, or use `--upstream` from a fork for its upstream PR. Fetch the
+updated branch before continuing locally.
+
+After checkout, inspect the diff at the current head. Omit `--pending`
+to publish a comment immediately. Use `--side old` for removed lines and
+`--start-line` for a range on the same side.
+
+```sh
+crab pr checkout 7
+head_oid=$(git rev-parse HEAD)
+crab pr diff 7
+crab pr inline 7 --path GUIDE.md --line 2 --match-head-commit "$head_oid" \
+  --pending -b "Please show the install command."
+crab pr pending-review 7
+crab pr pending-review 7 --submit comment --version "$draft_version" \
+  --match-head-commit "$head_oid" -b "One setup question"
+```
+
+Set `draft_version` to the UUID you inspected in `pending-review`. Only
+the author sees pending comments. Each edit advances the draft version.
+Use that version with `--remove COMMENT_ID`, `--discard` or `--submit`
+(`comment`, `approve` or `request-changes`). To revise one comment,
+repeat `pr inline --pending` with `--replace COMMENT_ID --version UUID`.
+If the comparison changes, inspect the new diff before drafting again.
+
+### Schedule a merge
+
+```sh
+crab pr merge 7 --auto --merge --match-head-commit "$head_oid"
+crab pr auto-merge 7
+crab pr merge 7 --disable-auto
+```
+
+Add `--queue` where required and choose the repository's queue method.
+Add `--when-ready` to wait for eligibility before entering the queue.
+`--match-head-commit` checks the head **when scheduling**. The server
+can track later pushes and rechecks permissions and policy before merging.
+The request persists after logout. Inspect or cancel it explicitly.
+If the worker is busy, cancellation retries HTTP 429 up to four times for
+the same request ID. A replacement request needs a separate cancellation.
+Automatic branch deletion is available only with an immediate merge.
+
 ## Upgrade serverless commands
 
 The command paths from `v1.2.4` and `v2.0.0-alpha.1` have changed. Update scripts and shell completions together with the binary. Existing `crab://bucket/prefix` remotes, Git filters and data formats stay in place.

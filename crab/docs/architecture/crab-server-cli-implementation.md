@@ -109,9 +109,23 @@ a 4 KiB edit, rejection of invalid batches and session recovery. Recovery
 covers object data within a live server process. Ref and expected-tip
 receipts and reconciliation of uncertain Git publication remain open.
 
+Phase J adds [issue and PR operations](../../../crates/crab-cli/README.md#manage-issue-discussions)
+through [guarded discussion endpoints](../../../crates/crab-server/docs/github-api.md#issue-and-pull-request-operations).
+The [two-account scenario](../../scripts/e2e/hosted_discussions.py) checks
+lock enforcement, pin order, transfers, linked branches, retargeting,
+reviewer races, inline anchors, author-private drafts and publication.
+It changes permissions while a merge waits for the queue and uses Git to
+verify the commit merged after checks pass on a newer head.
+
+Each preview and submission adds one exact catalog lookup. Previews read
+one or two native resources per operation or reviewer page. The adapter
+adds no per-file storage operations. Diff evaluation, ref writes and
+background jobs use native paths. Checking transfer or merge progress
+requires an explicit read from the CLI.
+
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
-operations, packaged upgrades and the extended domains in J–N.
+operations, packaged upgrades and the extended domains in K–N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
@@ -141,6 +155,7 @@ export PLAYWRIGHT_BROWSERS_PATH="$TMPDIR/crab-browsers"
 packages/ui/node_modules/.bin/playwright install chromium --only-shell
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
 ```
 
 The sections below describe the complete target, including remaining work.
@@ -675,8 +690,8 @@ checkout or a Crab-specific `pr review --match-head-commit OID`. Require
 the flag when the checkout cannot establish the reviewed commit. Compare
 it to live PR detail and send that exact `commitOID` in the [review mutation](../../../crates/crab-server/src/github/objects/mutations.rs).
 Omitting it would let the server select a newer head. Support immediate
-comments. Disallow base changes, pending review and reviewer selection
-until their own contracts ship. Read back state after a multi-field edit
+comments. Use the separate Phase J operations for base changes, pending
+review and reviewer selection. Read back state after a multi-field edit
 and report partial changes.
 
 **Exit gate.** Alice opens a draft, edits it and marks it ready. Bob checks

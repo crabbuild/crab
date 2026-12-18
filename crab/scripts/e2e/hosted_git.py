@@ -281,11 +281,11 @@ state_key_file = "{root}/state"
                         scenario.kill()
             return
         credential = browser.sign_in(issuer, origin)
-        if scenario in ("collaboration", "repo-admin"):
+        if scenario in ("collaboration", "repo-admin", "discussions"):
             from hosted_collaboration import collaborate
             bob = Browser(root, host)
             second = bob.sign_in(issuer, origin, "bob")
-            collaborate(root, env, browser, credential, bob, second, admin=scenario == "repo-admin")
+            collaborate(root, env, browser, credential, bob, second, scenario=scenario)
         else:
             exercise(root, env, browser, credential, scenario=scenario)
 
