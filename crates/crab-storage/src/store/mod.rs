@@ -17,6 +17,7 @@
 
 mod cdn_read;
 mod parallel_read;
+mod s3_checksum;
 mod verified_cache;
 pub use cdn_read::{
     CDN_PROBE_MAX_BYTES, CdnBindingInfo, CdnProbeResult, CdnReadAttempt, cdn_read_rejection,
@@ -158,6 +159,7 @@ pub struct Store {
     /// `inner` because `ObjectStore` does not expose `as_any`, so we
     /// cannot downcast after the fact.
     signer: Option<Arc<dyn object_store::signer::Signer>>,
+    pub(crate) checksum_client: Option<reqwest::Client>,
     read_wrapped: bool,
     /// Low-level provider handle with stable explicit upload IDs.
     ///
@@ -233,6 +235,7 @@ impl Store {
             native_cdn_origin: None,
             immutable_write_verification: ImmutableWriteVerification::ReadbackRequired,
             signer: None,
+            checksum_client: None,
             read_wrapped: false,
             multipart: None,
             multipart_identity: None,
@@ -286,6 +289,7 @@ impl Store {
             native_cdn_origin: None,
             immutable_write_verification: ImmutableWriteVerification::ReadbackRequired,
             signer: None,
+            checksum_client: None,
             read_wrapped: false,
             multipart: None,
             multipart_identity: None,
@@ -1847,17 +1851,18 @@ impl Store {
 
     /// Copy `from` to `to` only when `to` does not already exist.
     pub async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
-        retry(&self.retry, || {
-            let from = from.clone();
-            let to = to.clone();
-            async move {
-                self.inner
-                    .copy_if_not_exists(&from, &to)
-                    .await
-                    .map_err(|e| map_object_store_error(e, to.as_ref()))
+        retry(&self.retry, || async {
+            // A completed create precondition check is definitive. Only the
+            // caller can verify the winner. Retrying repeats the entire copy.
+            match self.inner.copy_if_not_exists(from, to).await {
+                Ok(()) => Ok(Ok(())),
+                Err(error @ object_store::Error::AlreadyExists { .. }) => {
+                    Ok(Err(map_object_store_error(error, to.as_ref())))
+                }
+                Err(error) => Err(map_object_store_error(error, to.as_ref())),
             }
         })
-        .await
+        .await?
     }
 
     /// Promotes an unreferenced staged object to a canonical content-addressed key.

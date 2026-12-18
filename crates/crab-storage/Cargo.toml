@@ -19,6 +19,7 @@ provider-cdn-qualification = []
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = "0.22"
 blake3 = { workspace = true }
 bytes = { workspace = true }
 crab-types = { workspace = true }

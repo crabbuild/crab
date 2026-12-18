@@ -67,6 +67,7 @@ pub struct CountingObjectStore {
     metered_prefix: std::sync::Mutex<Option<Path>>,
     metered_response_bytes: AtomicU64,
     puts: AtomicUsize,
+    copies: AtomicUsize,
     multipart_starts: AtomicUsize,
     body_reads_enabled: AtomicBool,
     blocked_body_paths: std::sync::Mutex<HashSet<String>>,
@@ -87,6 +88,7 @@ impl CountingObjectStore {
             metered_prefix: std::sync::Mutex::new(None),
             metered_response_bytes: AtomicU64::new(0),
             puts: AtomicUsize::new(0),
+            copies: AtomicUsize::new(0),
             multipart_starts: AtomicUsize::new(0),
             body_reads_enabled: AtomicBool::new(true),
             blocked_body_paths: std::sync::Mutex::new(HashSet::new()),
@@ -179,6 +181,12 @@ impl CountingObjectStore {
         self.puts.load(Ordering::Acquire)
     }
 
+    /// Return the number of attempted copies, including rejected creates.
+    #[must_use]
+    pub fn copy_requests(&self) -> usize {
+        self.copies.load(Ordering::Acquire)
+    }
+
     /// Return the number of multipart sessions started through this store.
     #[must_use]
     pub fn multipart_starts(&self) -> usize {
@@ -193,6 +201,7 @@ impl CountingObjectStore {
         self.response_bytes.store(0, Ordering::Release);
         self.metered_response_bytes.store(0, Ordering::Release);
         self.puts.store(0, Ordering::Release);
+        self.copies.store(0, Ordering::Release);
         self.multipart_starts.store(0, Ordering::Release);
         self.requests.lock().map_or_else(
             |poisoned| poisoned.into_inner().clear(),
@@ -324,6 +333,7 @@ impl ObjectStore for CountingObjectStore {
         to: &Path,
         options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
+        self.copies.fetch_add(1, Ordering::AcqRel);
         self.inner.copy_opts(from, to, options).await
     }
 }

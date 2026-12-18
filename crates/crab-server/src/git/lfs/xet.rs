@@ -263,9 +263,10 @@ pub(crate) async fn begin(
         && recipe.base.is_none()
         && recipe.size >= direct::MIN_SIZE
         && plan.missing.len() == plan.chunks.len()
-        && direct::enabled(&server, &entry, &principal)
+        && let Some(transfers) = super::Transfers::for_repository(&server, &entry, &principal)
     {
-        let (incoming, action) = direct::Incoming::begin(&server, &entry, &pointer, id).await?;
+        let (incoming, action) =
+            direct::Incoming::begin(transfers, &server, &entry, &pointer, id).await?;
         let result = (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"session":id,"upload":action})),

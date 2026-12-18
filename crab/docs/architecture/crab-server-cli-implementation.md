@@ -291,8 +291,8 @@ With `--direct-lfs`, the client sent the initial 129 MiB in one signed PUT.
 Four signed GETs returned the full 129 MiB across clone, pull and cache
 warming. The 4 KiB edit still took one incremental Xet batch.
 
-Two local RustFS runs used identical 129 MiB inputs, debug builds and a
-counting proxy in front of storage. The second run reversed the route
+Before checksum verification, two local RustFS runs used identical 129 MiB
+inputs, debug builds and a counting proxy. The second run reversed the route
 order. The table counts requests under LFS payload, receipt and staging
 paths per push. Counts were identical across runs for each route.
 It excludes Git, catalog, background work outside those paths and the
@@ -304,10 +304,47 @@ asynchronous staging cleanup (one DELETE). Neither route listed LFS keys.
 | Signed | 4 | 2 | 3 | 2 | 387 MiB | 20.24 s, 28.36 s | 9.25 s, 8.99 s |
 
 Times are in run order. The three storage PUTs on the signed route
-include the staging write, copy part and receipt write. Verification of staging and destination added two
-full reads. Clones used two GETs and one HEAD on either route. The host
-was compiling other work during both runs. Measure on the target deployment
-before enabling delegation, especially when storage reads incur egress fees.
+include the staging write, copy part and receipt write. Verification of
+staging and destination added two full reads. Clones used two GETs and
+one HEAD on either route. The host was compiling during both runs.
+
+### Signed LFS verification and clone latency
+
+Crab Server checks the provider's SHA-256 and length independently at
+staging and at the canonical destination. Only the destination can supply
+the validator for a verification receipt. Git receive still hashes the
+canonical bytes before publishing the ref. The RustFS `--direct-lfs`
+scenario counts internal LFS GETs through the first signed download and
+checks the commit and SHA-256 in the checkout.
+
+For eligible download batches, the server checks up to four objects
+concurrently. A matching checksum HEAD avoids a receipt GET. Older objects
+without a supported checksum require an extra HEAD before ordinary
+verification. The [transfer contract](../../../crates/crab-server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+describes the supported checksums and the scope of signed actions.
+
+On RustFS 1.0.0-rc.1 the 129 MiB signed push went from four GETs
+(including a receipt miss) and two HEADs to one GET and three HEADs.
+This removed 258 MiB of response data per initial push. Both versions
+used three PUTs, two POSTs, one asynchronous staging DELETE and no LIST
+under the measured LFS paths. Temporary staging still holds one extra
+copy until cleanup. These counts exclude retries and background work.
+
+A separate test published 24 distinct 1 MiB objects and added 25 ms to
+LFS HEAD and GET requests. Both server versions used the same RustFS
+bucket. After a warm-up, each ran three fresh clones. The test verified
+the SHA-256 of every file and checked for a clean Git worktree.
+
+| Server | HEADs | Receipt GETs | Payload GETs | Median LFS batch | Median clone |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 24 | 24 | 24 | 1.436 s | 3.249 s |
+| With checksum HEADs | 24 | 0 | 24 | 0.176 s | 1.839 s |
+
+These are local debug builds. A single large file offers no batch
+parallelism. In the earlier traces the signed GET could finish faster
+while checkout still took longer. Git LFS writes the local object and
+Git populates the worktree on the same contended disk. Measure the entire
+clone on the target deployment before projecting a wall-clock improvement.
 
 Disk contention changes these timings substantially. In an earlier run
 on the same shared volume, median create time was 21,854 ms and a release
