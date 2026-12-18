@@ -344,6 +344,16 @@ struct Response {
     data: Value,
 }
 
+impl Client<'_> {
+    pub async fn verify_write(&self, login: &ServerLogin) -> Result<()> {
+        self.verify(login).await?;
+        if snapshot()?.get(self.host).map(|l| l.generation) != Some(login.generation) {
+            return Err(Error::Access("Server login changed during operation"));
+        }
+        Ok(())
+    }
+}
+
 impl Repository<'_> {
     pub(super) async fn guarded_preview(&self, url: &str) -> Result<(Uuid, Value)> {
         let current: Response = self.client.get(url).await?;
@@ -427,11 +437,7 @@ impl Repository<'_> {
     }
 
     pub async fn before_write(&self) -> Result<()> {
-        self.client.verify(self.login).await?;
-        if snapshot()?.get(self.client.host).map(|l| l.generation) != Some(self.login.generation) {
-            return Err(Error::Access("Server login changed during operation"));
-        }
-        Ok(())
+        self.client.verify_write(self.login).await
     }
 
     pub async fn mutate(&self, operation: &str, input: Value, selection: &str) -> Result<Value> {

@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::get,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -20,7 +21,54 @@ use crate::{
 };
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    Router::new().route("/api/repos/{owner}/{name}/rulesets", get(read).put(replace))
+    Router::new()
+        .route("/api/repos/{owner}/{name}/rulesets", get(read).put(replace))
+        .route("/api/repos/{owner}/{name}/rulesets/check", get(check))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    reference: String,
+}
+
+async fn check(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(key): Path<(String, String)>,
+    Query(Check { reference }): Query<Check>,
+) -> Result<Json<Value>> {
+    if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+        || crab_git::refname::validate_push_refname(&reference).is_err()
+    {
+        return Err(Error::Invalid("Choose a full branch or tag reference"));
+    }
+    let repo = app::repository(&server, &principal, &key)?;
+    let policy = crate::repository::settings::load_ref_policy(&server, &repo).await?;
+    let default_ref = policy.default_ref(&repo).await?;
+    let grant = app::membership(&server, &principal, &repo).await?;
+    let teams = policy.organization_teams(&server, &grant).await?;
+    let actor = grant
+        .bypass_context(repo.id)
+        .organization_teams(teams.as_deref());
+    let mut matches = Vec::new();
+    for (id, rule) in policy.active()?.matches(&reference, &default_ref) {
+        // Use receive's actor and inherited identity before removing private grants.
+        let bypass = rule.allows_bypass(actor.for_rule(id), false);
+        let mut visible = rule.clone();
+        visible.bypass_actors.clear();
+        if let Some(actors) = &mut visible.review_dismissal {
+            actors.clear();
+        }
+        matches.push(json!({
+            "source": id, "ruleset": visible, "can_bypass": bypass,
+            "blocks_direct_update": !bypass && (rule.restrict_updates || rule.requires_pull())
+        }));
+    }
+    Ok(Json(json!({
+        "reference":reference, "matches":matches,
+        "classic_protection":policy.protections.protection(&reference).is_some()
+    })))
 }
 
 #[derive(Serialize)]

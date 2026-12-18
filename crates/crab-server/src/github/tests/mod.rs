@@ -12,6 +12,7 @@ mod discovery;
 #[cfg(unix)]
 mod gh;
 mod https;
+mod planning;
 mod repository_admin;
 mod server_auth;
 

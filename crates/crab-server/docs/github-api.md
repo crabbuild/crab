@@ -155,6 +155,34 @@ Inspect state after a lost response before issuing another write. A queued
 request or accepted transfer can outlive the client. See the
 [CLI examples](../../crab-cli/README.md#manage-issue-discussions).
 
+### Projects and effective rulesets
+
+The [planning commands](../../crab-cli/README.md#plan-work-with-projects) use
+`/api/v3/crab/repos/{owner}/{repo}` with `repo` scope or
+`/api/v3/crab/orgs/{organization_uuid}` with both `repo` and `read:org`.
+The native [project APIs](projects.md) enforce current board permissions,
+linked-source access, archive state and revision checks.
+
+| Suffix | Contract |
+| --- | --- |
+| `GET /projects` | Optional `archived` and `after`. Use `revision` on an organization continuation. Repository lists support `templates=true`. |
+| `GET /projects/{uuid}` | Definition, board version and current access. |
+| `GET /projects/{uuid}/items` | Native `page`, including item versions and redacted rows. Filter by `item` or continue with `after` and the page revision as `revision` for a repository or `version` for an organization. |
+| `GET /projects/templates` | Built-in template catalog, repository scope only. |
+| `POST /projects/commands` | Supply `request_id`, the observed `repository_id` in repository scope and a native `command`. Both scopes support `create`, `edit`, `item`, `remove`. Only repositories support `copy`. Only organizations support `repository` link changes. |
+| `GET /rulesets` | Repository scope. Visible local and inherited rules, with native grant redaction. |
+| `GET /rulesets/check?reference=refs/heads/main` | Repository scope. Active rules matching a full branch or tag ref under current repository, organization and default-branch policy. |
+
+Only an applied project receipt means success. Item conflicts, stale repository
+identity and conflicting request IDs return HTTP 409. Rejected commands return
+HTTP 422. Keep the exact command and request ID together for recovery.
+Project definition edits use the board version. Item creation uses zero and
+subsequent edits or removals use the individual item version.
+
+The policy check evaluates direct updates to existing refs and reports
+`can_bypass` per rule without exposing actor lists. It also indicates classic
+protection. A check never grants permission or reserves a ref.
+
 ## Know what is covered
 
 These GitHub CLI workflows are exercised end to end by

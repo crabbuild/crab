@@ -404,6 +404,73 @@ If the worker is busy, cancellation retries HTTP 429 up to four times for
 the same request ID. A replacement request needs a separate cancellation.
 Automatic branch deletion is available only with an immediate merge.
 
+## Plan work with projects
+
+Use a login with `repo` scope and select the signed-in Git remote or
+`-R [HOST/]OWNER/NAME`. Project, item and custom field IDs are UUIDs. The
+`project` in a write receipt identifies the board. The receipt's `version`
+is the board version. Read the individual item's version before editing it.
+
+```sh
+crab project template-list
+crab project create --title "Release planning" --template board --json
+crab project list
+crab project view "$PROJECT"
+crab project edit "$PROJECT" --version "$VERSION" --description "Next milestone"
+crab project field-list "$PROJECT"
+crab project field-create "$PROJECT" --version "$VERSION" --name Risk \
+  --data-type single-select --single-select-options Low,High
+crab project item-create "$PROJECT" --title "Publish release notes"
+crab project item-add "$PROJECT" --issue 42
+crab project item-list "$PROJECT" --json
+crab project item-edit "$PROJECT" --id "$ITEM" --version "$ITEM_VERSION" \
+  --status "In progress" --field-id "$FIELD" --value High
+```
+
+Refresh `VERSION` from `project view` before each definition change.
+Use `item-list PROJECT --id ITEM` for the current row. A stale edit fails
+without replacing someone else's work. Inspect the board before retrying
+an interrupted write. `item-add` accepts either `--issue NUMBER` or
+`--pr NUMBER`. Edit linked titles and descriptions at their source.
+`item-delete PROJECT --id ITEM --version ITEM_VERSION` removes the placement
+and keeps the source. Use `--clear` instead of `--value` to clear a field.
+Custom field types are `text`, `date`, `number` and `single-select`.
+
+| Project command | Effect and scope |
+| --- | --- |
+| `close PROJECT --version N [--undo]` | Archive or reopen. Use `list --closed` to see archived boards. |
+| `field-delete PROJECT --id FIELD --version N` | Remove a custom field subject to native constraints. Repository boards must have no items. |
+| `copy PROJECT --title NAME --version N` | Copy a repository definition without the items. |
+| `mark-template PROJECT --version N [--undo]` | Add or remove a reusable repository template. Use `list --templates` and `copy` to reuse it. |
+| `link PROJECT --repository UUID --version N`, `unlink` | Manage repository links on an organization board. Remove placements before unlinking. |
+
+For shared projects, supply `--org ORGANIZATION_UUID` instead of `-R`.
+The organization Projects URL contains the UUID. The token also needs
+`read:org`. Obtain the repository UUID from `project list -R OWNER/NAME --json`
+under `data.repository_id`. Include `--repository UUID` when attaching an
+issue or pull request to a shared project. Each reader needs separate
+access to linked work. A restricted row cannot be edited as a draft.
+
+Lists return one server page. Continue with `--cursor NEXT` and the same
+filters. For organization projects and either scope's item list, pass
+`--revision REVISION` from the same response. Restart if the collection changes.
+
+## Inspect rulesets
+
+```sh
+crab ruleset list -R team/models
+crab ruleset view "$RULE" --inherited
+crab ruleset check main
+crab ruleset check v1.0 --tag --json
+```
+
+Use `--inherited` for an organization rule, even if a repository rule has
+the same UUID. `check` accepts a short branch name, a tag with `--tag`, or
+a full branch or tag ref. The server returns active matches, each rule's
+direct-update restriction for this account, and a classic protection indicator.
+A successful check means the policy was read. Git still evaluates the actual
+change, including force pushes, commit ancestry and current permissions.
+
 ## Upgrade serverless commands
 
 The command paths from `v1.2.4` and `v2.0.0-alpha.1` have changed. Update scripts and shell completions together with the binary. Existing `crab://bucket/prefix` remotes, Git filters and data formats stay in place.

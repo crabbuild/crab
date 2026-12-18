@@ -88,8 +88,11 @@ During one run on a busy shared volume, invitation acceptance took 29.9 s.
 A loopback proxy observed 587 GETs, 10 HEADs, 25 LISTs, 543 PUTs and 87
 DELETEs in that window, including background work. This setup step uses
 the [full catalog transaction](../../../crates/crab-server/docs/cellar-architecture.md)
-for membership changes. Other runs hit HTTP 504 during setup or timed out
-during initial publication. Run the two scenarios sequentially in fresh
+for membership changes. After HTTP 504 during invitation acceptance, the
+two-account fixture resubmits the exact decision with bounded backoff for
+HTTP 429 while the original operation holds the policy lease. It verifies
+the accepted state, recipient and successor version before continuing.
+Other runs timed out during initial publication. Run scenarios sequentially in fresh
 buckets. A lost creation response can follow publication, so inspect the
 expected name before submitting another create.
 
@@ -140,9 +143,22 @@ visible repositories on the server. Workspace code search scans at most
 four repositories and 32 paths per repository on the unindexed path.
 There is no idle polling or client-side repository traversal.
 
+Phase L adds [project operations](../../../crates/crab-cli/README.md#plan-work-with-projects)
+and [effective rulesets](../../../crates/crab-server/docs/github-api.md#projects-and-effective-rulesets).
+The [planning scenario](../../scripts/e2e/hosted_planning.py) reads a CLI-created
+board in Chromium, races item updates, revokes access to linked work and compares
+an inherited rule with protected and unrestricted Git pushes.
+
+Each read uses one native resource. Repository reads add two exact catalog
+lookups for identity and access. Definition changes use one preview and one
+submission. Existing item changes also fetch the selected row. Linked work
+is resolved by the native service for the current page. Rule evaluation uses
+the receive policy and reads the default ref when a selector depends on it.
+The adapter adds no object-store scans, per-file requests or idle polling.
+
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
-operations, packaged upgrades and the extended domains in L–N.
+operations, packaged upgrades and the extended domains in M–N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
@@ -174,6 +190,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
 ```
 
 The sections below describe the complete target, including remaining work.
