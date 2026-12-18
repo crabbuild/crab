@@ -140,7 +140,7 @@ async fn projections_share_fixed_deployment_capacity_across_replica_limits() {
     }
     assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
     ordinary.try_acquire(&cancel).await.unwrap().release().await;
-    let pool = small.handoff.as_ref().unwrap();
+    let pool = &small.handoff;
     let ready = pool.ready.notified();
     drop(first);
     ready.await;
@@ -153,6 +153,33 @@ async fn projections_share_fixed_deployment_capacity_across_replica_limits() {
     for permit in remaining {
         permit.release().await;
     }
+}
+
+#[tokio::test]
+async fn git_negotiation_reuses_the_slot_without_lending_it_to_another_replica() {
+    use crab_storage::test_support::CountingObjectStore;
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+    let replica = || TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 1);
+    let first = replica();
+    let second = replica();
+    let cancel = CancellationToken::new();
+    let discovery = first.wait_for_capacity(&cancel).await.unwrap();
+    let ready = first.handoff.ready.notified();
+    drop(discovery);
+    ready.await;
+    let writes = counter.put_requests();
+    let pack = first.wait_for_capacity(&cancel).await.unwrap();
+    assert_eq!(counter.put_requests(), writes);
+    assert!(matches!(
+        second.try_acquire(&cancel).await,
+        Err(Error::Busy)
+    ));
+    pack.release().await;
+    second.try_acquire(&cancel).await.unwrap().release().await;
+    first.close();
+    second.close();
+    first.wait().await;
+    second.wait().await;
 }
 
 #[tokio::test]
@@ -174,7 +201,7 @@ async fn projection_handoff_reuses_one_acknowledged_ticket() {
     let waiting = admission.wait_for_capacity(&second);
     tokio::pin!(waiting);
     assert!(futures_util::poll!(&mut waiting).is_pending());
-    let ready = admission.handoff.as_ref().unwrap().ready.notified();
+    let ready = admission.handoff.ready.notified();
     first.cancel();
     drop(permit);
     ready.await;
