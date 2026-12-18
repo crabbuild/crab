@@ -302,12 +302,19 @@ export function RepositoryTree({
       if (!item) return;
       frame = requestAnimationFrame(() => {
         if (!operation.current()) return;
-        // Clicking a row already selected it. Only reveal paths reached by
-        // navigation, and leave the scroll position alone for visible rows.
-        if (model.getSelectedPaths()[0] === activePath) return;
+        const selected = model.getSelectedPaths();
+        if (selected.length === 1 && item.isSelected()) return;
+        // Pierre's select() is additive. Replace the previous tab's highlight
+        // without treating the selection changes as clicks on the tree.
         syncingSelection.current = true;
-        item.select();
-        syncingSelection.current = false;
+        try {
+          for (const path of selected) {
+            if (path !== item.getPath()) model.getItem(path)?.deselect();
+          }
+          item.select();
+        } finally {
+          syncingSelection.current = false;
+        }
         model.scrollToPath(activePath, { offset: "nearest" });
       });
     })();

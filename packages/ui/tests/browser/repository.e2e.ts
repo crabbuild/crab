@@ -6007,8 +6007,12 @@ test("file tree opens new and existing files after tab switches without reloadin
   await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
   await file("file2.txt").click();
   await expect(tab("file2.txt")).toHaveAttribute("aria-current", "page");
-  await tab("index.ts").click();
-  await expect(file("index.ts")).toHaveAttribute("aria-selected", "true");
+  const selected = page.getByRole("treeitem", { selected: true });
+  for (const name of ["index.ts", "README.md", "file2.txt", "index.ts"]) {
+    await tab(name).click();
+    await expect(selected).toHaveCount(1);
+    await expect(selected).toHaveAccessibleName(name);
+  }
   await file("README.md").click();
   await expect(page).toHaveURL("/team/project/blob/main/README.md");
   await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
@@ -6079,6 +6083,7 @@ test("file tree retains its scroll position across file and section switches", a
 }) => {
   await longFileTree(page);
   await page.goto("/team/project/blob/main/file-0.txt");
+  await expect(page.locator(".file-source-code")).toBeVisible();
   const scroll = page.locator(
     ".tree-sidebar [data-file-tree-virtualized-scroll]",
   );
@@ -6104,6 +6109,16 @@ test("file tree retains its scroll position across file and section switches", a
   await link.click();
   await expect(row).toHaveAttribute("aria-selected", "true");
   expect(await scroll.evaluate((el) => el.scrollTop)).toBe(top);
+
+  for (const name of ["file-0.txt", "file-50.txt", "file-0.txt"]) {
+    await page.getByRole("link", { name: `Switch to ${name}` }).click();
+    const active = page.getByRole("treeitem", {
+      name,
+      selected: true,
+      exact: true,
+    });
+    await expect(active).toBeInViewport();
+  }
 });
 
 test("one directory click selects, expands, and loads its children", async ({

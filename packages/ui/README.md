@@ -45,9 +45,10 @@ With focus on a repository link, use Left and Right to move between links,
 Home or End to jump to an edge, and Enter to open the destination. On phones
 the icons sit above the labels and **Pull requests** reads **Pulls**.
 
-Files on the same commit share a file tree. Switching between open tabs
-keeps loaded folders, expansion and scroll position. Selecting a file in
-the tree opens its tab or returns to the existing one. A different commit
+Files on the same commit share a file tree. Switching file tabs highlights
+only the active file and scrolls just enough to reveal it. Other folders
+keep their expansion state. Selecting a file in the tree opens its tab
+or returns to the existing one. A different commit
 has its own tree, so changing revisions cannot mix directory listings.
 
 On phones, file pages show the selected branch and a parent-folder link above
