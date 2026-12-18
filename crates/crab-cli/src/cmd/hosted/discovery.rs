@@ -107,7 +107,7 @@ pub struct DiscussionQuery {
     #[command(flatten)]
     size: Limit,
     /// Search across accessible repositories instead of the inferred remote.
-    #[arg(long, conflicts_with = "repo")]
+    #[arg(long, conflicts_with_all = ["repo","after"])]
     workspace: bool,
     /// Restrict workspace results to this owner.
     #[arg(long, requires = "workspace")]
@@ -185,7 +185,14 @@ impl Search {
                 if !terms.workspace {
                     let kind = if issues { Kind::Issue } else { Kind::Pull };
                     let repo = target.resolve(&accounts).await?;
-                    let data = scoped_search(&repo, kind, &words, terms.size.limit).await?;
+                    let data = scoped_search(
+                        &repo,
+                        kind,
+                        &words,
+                        terms.size.limit,
+                        terms.size.after.as_deref(),
+                    )
+                    .await?;
                     return target.print(schema, data);
                 }
                 let limit = u8::try_from(terms.size.limit)

@@ -53,8 +53,13 @@ git push -u origin HEAD
 ```
 
 - `crab repo list [OWNER]` lists repositories owned by the selected account
-  or organization. The default limit is 30. JSON returns `data.items` and
-  `data.hasMore`.
+  or organization. The default limit is 30. Filter by `--visibility public`
+  or `--visibility private`, `--fork` or `--source`, and `--archived` or
+  `--no-archived`. For example, `crab repo list team --source --no-archived`
+  lists active repositories owned by the team, excluding forks.
+  While `data.hasMore` is true, repeat the same query with `--after` and
+  the opaque `data.next` value from `--json`. A bounded scan can return
+  an empty page with a continuation.
 - `crab repo view [HOST/]OWNER/NAME` shows the web and HTTPS clone URLs,
   visibility and default branch. Without a name it finds a unique HTTPS
   remote on a signed-in server. Direct `crab://` remotes are ignored.
@@ -63,7 +68,10 @@ git push -u origin HEAD
   operations. It installs a host-specific helper in your global Git config.
   Logout removes the helper if the entries still match.
 - If creation succeeded but cloning failed, retry only `crab repo clone`.
-  After an uncertain create result, inspect the name with `crab repo view`
+  After a lost response the CLI checks the creation request ID with read-only
+  requests for up to 30 seconds. If you requested a README, license or
+  gitignore, recovery also verifies the exact initial commit. If the
+  outcome is uncertain, inspect the repository with `crab repo view`
   before attempting another write.
 
 ## Clone and pull through the selected Git remote
@@ -309,14 +317,22 @@ With several remotes, select the upstream explicitly with `-R team/tools`.
 Checks need a configured publisher and a server that confirms complete
 check rollups. The watcher stops after five minutes.
 Missing, incomplete or unsuccessful checks return a nonzero exit code.
+A direct merge submits the reviewed head and a unique request ID. If the
+response is lost, the CLI checks the receipt on that PR for up to 30 seconds.
+It never automatically resubmits the merge. For an unknown outcome, compare
+the reported request ID with `data.crabMergeRequestId` in
+`crab pr view NUMBER --json` and verify the merged state and commit before
+taking further action. Only the submitting writer can read the receipt.
+
 Branch cleanup is optional and requires a same-repository PR and server
 support. If the merge succeeds but cleanup fails, inspect the returned
 merge ID. Rerunning the command with the original head on a merged PR
 attempts only cleanup. Handle stacked branches in the web application.
 
 Use `--json` for versioned output, except for `pr diff`, which writes
-unified diff bytes. List commands accept `--limit` and return
-`data.items` and `data.hasMore`. Label cloning refuses collisions unless
+unified diff bytes. Organization, issue, PR and label lists and repository-scoped
+issue and PR searches support `--limit` and `--after`. Read `data.items` and
+resume with `data.next` while `data.hasMore` is true. Label cloning refuses collisions unless
 you specify `--force`. It reads at most 100 source labels and 1,000
 destination labels before writing.
 
