@@ -43,7 +43,11 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
         .unwrap();
     let discovery = git(path, &["ls-remote", &url]).await;
     assert!(String::from_utf8_lossy(&discovery.stderr).contains("429"));
+    let queued = super::acquire_discovery(&server);
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
     drop(permits);
+    drop(queued.await.unwrap());
     for permit in held {
         permit.release().await;
     }

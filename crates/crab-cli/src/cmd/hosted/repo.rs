@@ -255,9 +255,55 @@ pub(super) async fn lookup(client: &Client<'_>, full: &str) -> Result<Repository
     Ok(repo)
 }
 
-pub(super) async fn require_push(client: &Client<'_>, full: &str) -> Result<()> {
-    let repo = lookup(client, full).await?;
-    if repo.is_archived == Some(true) || !repo.permissions.is_some_and(|p| p["push"] == true) {
+pub(super) async fn verify_transport(
+    host: &str,
+    full: &str,
+    login: &ServerLogin,
+    push: bool,
+) -> Result<()> {
+    let (owner, name) = full
+        .split_once('/')
+        .ok_or(Error::Input("Expected OWNER/NAME"))?;
+    // Git uses the checked local URL. Request only the account and catalog
+    // fields needed to bind it, avoiding a second ref discovery via REST.
+    let (data, scopes) = Client::new(host, &login.token)?
+        .graphql_page(
+            "query($owner:String!, $name:String!) {
+                viewer { id login }
+                repository(owner:$owner, name:$name) {
+                    nameWithOwner url visibility isArchived viewerPermission
+                }
+            }",
+            json!({"owner":owner, "name":name}),
+        )
+        .await?;
+    if collaboration::field(&data["viewer"], "id")? != login.node_id
+        || collaboration::field(&data["viewer"], "login")? != login.login
+    {
+        return Err(Error::Access("Account changed. Sign in again."));
+    }
+    let repo = &data["repository"];
+    let canonical = collaboration::field(repo, "nameWithOwner")?;
+    if !canonical.eq_ignore_ascii_case(full)
+        || repo["url"] != format!("https://{host}/{canonical}")
+        || !matches!(repo["visibility"].as_str(), Some("PRIVATE" | "PUBLIC"))
+    {
+        return Err(Error::Invalid(
+            "Server returned an unexpected repository or URL",
+        ));
+    }
+    if !push {
+        return Ok(());
+    }
+    if !scopes.iter().any(|scope| scope == "repo") {
+        return Err(Error::Access("Publishing requires the repo scope"));
+    }
+    if repo["isArchived"] != false
+        || !matches!(
+            repo["viewerPermission"].as_str(),
+            Some("WRITE" | "MAINTAIN" | "ADMIN")
+        )
+    {
         return Err(Error::Access(
             "Repository is archived or the account lacks write access",
         ));

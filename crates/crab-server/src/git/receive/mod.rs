@@ -668,10 +668,7 @@ pub(crate) async fn advertise(
     if entry.mirror.is_some() {
         return Err(ReceiveError::RefRule(READ_ONLY_MIRROR));
     }
-    let _permit = server
-        .git_discovery
-        .try_acquire()
-        .map_err(|_| ReceiveError::Busy)?;
+    let _permit = super::acquire_discovery(server).await?;
     if let Some(grant) = principal.import_grant()
         && !grant.active(server).await
     {

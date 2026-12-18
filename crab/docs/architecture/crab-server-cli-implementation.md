@@ -214,7 +214,25 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --team
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --failover
 ```
+
+The [team workload](../../scripts/e2e/hosted_team.py) creates two repositories,
+edits one and pushes a tree with 500 independent 8 KiB blobs. Eight separate
+checkouts using one identity run unchanged and incremental Git fetches,
+then Git and Crab pulls after single-file pushes. The checks cover remote
+tracking refs, unchanged worktree heads after fetch, fast-forwarded heads
+after pull, clean checkouts and Git object integrity. Hosted ref fetches use
+`git fetch`. The separate `crab fetch` command prewarms direct-storage file
+content.
+
+The `--failover` scenario starts a second server on the same bucket with
+its own Cellar data directory. After the initial push and four clones, it
+kills the original owner. Only the read probe retries while leases expire.
+The test requires the exact published tip and repository description,
+then continues the incremental push, fetch and pull sequence against the
+surviving peer. This uses object durability and a single HTTPS entry point.
 
 For a complete local pass, use the same prerequisites and run
 
@@ -229,14 +247,15 @@ maximum elapsed times for successful measured CLI processes. Timings include
 startup and Git subprocesses. Browser-driven invocations and separate race
 probes are checked by their scenarios and excluded from those samples.
 A failed scenario or a command with no successful invocation fails the suite.
-This checks public verbs. Flag combinations, provider deployments and
-multi-peer failover still need separate qualification.
+This checks public verbs. Provider deployments, network partitions and
+exhaustive flag combinations still need separate qualification.
 
 ### Local integration measurements
 
-One run of the debug binaries against a single local Crab Server and RustFS
-passed all ten scenarios, with 346 measured successful invocations across
-102 commands. The results below use the nearest-rank median. Each command
+Before the team and failover scenarios were added, a run of the debug
+binaries against a single local Crab Server and RustFS passed ten scenarios,
+with 346 measured successful invocations across 102 commands. The results
+below use the nearest-rank median. Each command
 can include several modes, such as creating a repository with or without
 a clone, and direct and scheduled PR merges.
 
@@ -264,6 +283,71 @@ on the same shared volume, median create time was 21,854 ms and a release
 target read returned HTTP 502. Profile catalog reservation and activation
 separately from initial Git publication and clone before setting latency
 targets. The sparse catalog test bounds native reads independently of wall time.
+
+### Team transfer and recovery measurements
+
+Two paired four-reader RustFS runs compared the same debug CLI against server
+revision `62985f8c8cb` and the catalog, pack and transfer changes. These
+runs preceded the discovery queue and CLI changes. A loopback proxy added
+100 ms to each successful PUT and DELETE response. The order reversed on
+the second pair. The first pair shared the disk with builds. Counts cover
+all requests starting within the measured command windows, including
+background work, retries and multipart traffic. Bytes sum known request
+and response body sizes. Timings are medians. Counts and bytes are totals.
+
+| Operation | Samples per server | Seconds before → after | GET | HEAD | LIST | PUT | DELETE | POST | Bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Private create | 4 | 11.93 → 8.17 | 725 → 636 | 33 → 28 | 99 → 79 | 580 → 472 | 64 → 54 | 0 → 0 | 915354 → 768969 |
+| Description edit | 2 | 1.55 → 1.09 | 69 → 56 | 5 → 1 | 8 → 7 | 27 → 24 | 2 → 1 | 0 → 0 | 47205 → 38387 |
+| Incremental push | 6 | 8.18 → 8.17 | 3967 → 947 | 89 → 88 | 184 → 200 | 465 → 466 | 0 → 0 | 12 → 12 | 44562269 → 3223484 |
+| Four concurrent readers per fetch or pull | 6 | 1.29 → 1.58 | 723 → 707 | 14 → 16 | 128 → 125 | 140 → 158 | 0 → 0 | 0 → 0 | 1297059 → 830361 |
+
+The six pushes eliminated 2,988 individual 12 KiB capsule range reads.
+The second pair, after builds finished, had median incremental push times
+of 8.27 and 7.16 seconds. A separate pair without injected delay after
+builds finished measured 4.24 and 3.04 seconds. Transfer admission and
+durable writes remain material costs. Four-reader results varied and
+showed no consistent wall-time improvement. These samples establish
+request costs for this workload only.
+
+Hosted `crab clone`, `crab pull` and publication check the saved account and
+the remote in one GraphQL query. The selected Git URL stays local. The
+query binds the viewer ID and login, canonical repository name, HTTPS URL
+and visibility. Publication also requires the repo scope, an unarchived
+repository and write permission. Git and LFS still authorize each request.
+This avoids loading stars, merge settings and default branch refs before
+Git discovery. In two local bursts of eight simultaneous requests with
+the same injected delay, the full REST repository view returned 16 HTTP
+502 responses. All 16 transport queries succeeded. The full repository
+view remains sensitive to overload.
+
+The final debug binaries completed three eight-reader runs with no client
+retries. Times below cover each wave until the last checkout finished.
+Each pull used a different commit. Host load varied between runs.
+
+| Eight checkouts | Unchanged Git fetch | Incremental Git fetch | Git pull | Crab pull |
+| --- | ---: | ---: | ---: | ---: |
+| RustFS through the loopback proxy | 2.03 s | 2.80 s | 5.59 s | 1.79 s |
+| RustFS with the 100 ms delay | 0.34 s | 0.76 s | 0.96 s | 3.01 s |
+| Local RustFS without the proxy | 0.20 s | 0.81 s | 0.59 s | 1.24 s |
+
+Without the proxy the three incremental pushes took 3.36, 3.24 and
+3.28 seconds. A separate publication run verified the 129 MiB file by
+SHA-256 after clone and pull. The 4 KiB edit required one 78,682-byte
+payload PUT.
+
+Severe disk contention can still exceed the request deadline. During one
+injected-delay run the 95th percentile RustFS PUT took 3.36 seconds across
+the scenario. The second create exceeded 30 seconds and the CLI could
+not verify the outcome. It reported the uncertainty without issuing a
+second write. In the completed eight-reader run with the same injected
+delay, the two creates took 7.62 and 7.61 seconds.
+
+In two local abrupt-loss runs the surviving server returned the original
+tip after 9.43 and 9.00 seconds. All four checkouts subsequently converged and
+passed `git fsck --strict`. Separately, the three-peer RustFS fleet test
+verified mutual TLS routing, graceful handoff and replay of original
+receipts. Neither result bounds recovery time on a deployed fleet.
 
 The sections below describe the complete target, including remaining work.
 

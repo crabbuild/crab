@@ -243,6 +243,21 @@ pub(crate) async fn upload_pack(
     upload_pack_read(server, entry, headers, request, None).await
 }
 
+async fn acquire_discovery(
+    server: &Server,
+) -> Result<tokio::sync::SemaphorePermit<'_>, crate::transfer_admission::Error> {
+    use crate::transfer_admission::{Error, INTERACTIVE_WAIT};
+    // A burst of clones can fill discovery before any pack is requested.
+    // Queue before buffering the body, keeping the same bound on active parsers.
+    tokio::select! {
+        biased;
+        () = server.cancellation.cancelled() => Err(Error::Cancelled),
+        permit = tokio::time::timeout(INTERACTIVE_WAIT, server.git_discovery.acquire()) => {
+            permit.map_err(|_| Error::Busy)?.map_err(|_| Error::Cancelled)
+        }
+    }
+}
+
 pub(crate) async fn upload_pack_read(
     server: Arc<Server>,
     entry: Arc<crate::repository::Repository>,
@@ -263,10 +278,7 @@ pub(crate) async fn upload_pack_read(
     let guard = cancel.clone().drop_guard();
     // Bound body buffering and decompression even before the command is known.
     // Only fetch needs a deployment-wide transfer lease.
-    let discovery = server
-        .git_discovery
-        .try_acquire()
-        .map_err(|_| GitError::Busy)?;
+    let discovery = acquire_discovery(&server).await?;
     let pinned_import = server
         .git_import
         .as_ref()
@@ -345,7 +357,7 @@ pub(crate) async fn upload_pack_read(
         "fetch" => {
             let request = wire::parse_fetch(&request.args)?;
             drop(discovery);
-            let permit = server.acquire_transfer(&cancel).await?;
+            let permit = server.acquire_upload_pack(&cancel).await?;
             let (view, repository) = match pinned_import {
                 Some(capture) => capture,
                 None => {

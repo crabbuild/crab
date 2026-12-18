@@ -17,9 +17,9 @@ pub(crate) const DATASET_PROJECTION_CAPACITY: usize = 8;
 const PROBE_RESOURCE_PREFIX: &str = "http-transfer-admission-probe";
 const PROBE_CAPACITY: usize = 16;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
-const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
-const PROJECTION_HANDOFF_WINDOW: Duration = Duration::from_secs(2);
-const PROJECTION_IDLE_GRACE: Duration = Duration::from_millis(150);
+pub(crate) const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
+const HANDOFF_WINDOW: Duration = Duration::from_secs(2);
+const HANDOFF_IDLE_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -39,7 +39,7 @@ pub(crate) struct TransferAdmission {
     local_capacity: usize,
     lease_ttl: Duration,
     pub(crate) local: Arc<Semaphore>,
-    handoff: Option<Arc<TicketHandoff>>,
+    handoff: Arc<TicketHandoff>,
     workers: TaskTracker,
 }
 
@@ -67,7 +67,7 @@ impl TransferAdmission {
             local_capacity: capacity,
             lease_ttl,
             local: Arc::new(Semaphore::new(capacity)),
-            handoff: None,
+            handoff: Arc::new(TicketHandoff::default()),
             workers: TaskTracker::new(),
         }
     }
@@ -84,7 +84,7 @@ impl TransferAdmission {
             local_capacity,
             lease_ttl: self.lease_ttl,
             local: Arc::new(Semaphore::new(local_capacity)),
-            handoff: Some(Arc::new(TicketHandoff::default())),
+            handoff: Arc::new(TicketHandoff::default()),
             workers: TaskTracker::new(),
         }
     }
@@ -112,19 +112,18 @@ impl TransferAdmission {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<TransferPermit, Error> {
-        let turn = self
-            .handoff
-            .as_ref()
-            .map(|pool| pool.turn.try_lock().map_err(|_| Error::Busy))
-            .transpose()?;
-        if let Some(permit) = self.take_handoff(cancellation)? {
+        let turn = self.handoff.turn.try_lock().map_err(|_| Error::Busy)?;
+        // A non-queued transfer can consume a parked Git slot but keeps its
+        // original synchronous local release on drop.
+        let recycle = self.resource_prefix == DATASET_PROJECTION_RESOURCE_PREFIX;
+        if let Some(permit) = self.take_handoff(cancellation, recycle)? {
             return Ok(permit);
         }
         let local = Arc::clone(&self.local)
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
         drop(turn);
-        self.claim(local, cancellation).await
+        self.claim(local, cancellation, recycle).await
     }
 
     pub(crate) async fn wait_for_capacity(
@@ -145,7 +144,7 @@ impl TransferAdmission {
                 AvailableTransfer::Local(local) => local,
                 AvailableTransfer::HandedOff(permit) => return Ok(permit),
             };
-            match self.claim(local, cancellation).await {
+            match self.claim(local, cancellation, true).await {
                 Err(Error::Busy) => {}
                 result => return result,
             }
@@ -175,9 +174,7 @@ impl TransferAdmission {
                 .map(AvailableTransfer::Local)
                 .map_err(|_| Error::Cancelled)
         };
-        let Some(pool) = &self.handoff else {
-            return acquire().await;
-        };
+        let pool = &self.handoff;
         // A single replica-local queue selects either source of capacity.
         // Returning a local permit releases the turn before the provider CAS.
         let _turn = pool.turn.lock().await;
@@ -185,7 +182,7 @@ impl TransferAdmission {
             // Register first so a ticket parked before the first poll can
             // still wake this reader after it has looked at the pool.
             let ready = pool.ready.notified();
-            if let Some(permit) = self.take_handoff(cancellation)? {
+            if let Some(permit) = self.take_handoff(cancellation, true)? {
                 return Ok(AvailableTransfer::HandedOff(permit));
             }
             tokio::select! {
@@ -199,22 +196,22 @@ impl TransferAdmission {
     fn take_handoff(
         &self,
         cancellation: &CancellationToken,
+        recycle: bool,
     ) -> Result<Option<TransferPermit>, Error> {
-        let Some(handoff) = &self.handoff else {
-            return Ok(None);
-        };
         if cancellation.is_cancelled() || self.local.is_closed() {
             return Err(Error::Cancelled);
         }
-        Ok(handoff
+        Ok(self
+            .handoff
             .take()
-            .map(|(lease, local)| TransferPermit::start(local, lease, cancellation, self)))
+            .map(|(lease, local)| TransferPermit::start(local, lease, cancellation, self, recycle)))
     }
 
     async fn claim(
         &self,
         local: OwnedSemaphorePermit,
         cancellation: &CancellationToken,
+        recycle: bool,
     ) -> Result<TransferPermit, Error> {
         if cancellation.is_cancelled() || self.local.is_closed() {
             return Err(Error::Cancelled);
@@ -235,14 +232,20 @@ impl TransferAdmission {
             };
             if admitted {
                 let lease = Lease { ticket, issued };
-                return Ok(TransferPermit::start(local, lease, cancellation, self));
+                return Ok(TransferPermit::start(
+                    local,
+                    lease,
+                    cancellation,
+                    self,
+                    recycle,
+                ));
             }
         }
         Err(Error::Busy)
     }
 
     pub(crate) fn available_permits(&self) -> usize {
-        self.local.available_permits() + self.handoff.as_ref().map_or(0, |pool| pool.available())
+        self.local.available_permits() + self.handoff.available()
     }
 
     pub(crate) fn local_capacity(&self) -> usize {
@@ -251,9 +254,7 @@ impl TransferAdmission {
 
     pub(crate) fn close(&self) {
         self.local.close();
-        if let Some(handoff) = &self.handoff {
-            handoff.closed.cancel();
-        }
+        self.handoff.closed.cancel();
         self.workers.close();
     }
 
@@ -317,8 +318,8 @@ impl TicketHandoff {
         local: OwnedSemaphorePermit,
     ) -> Option<(Lease, OwnedSemaphorePermit)> {
         let now = Instant::now();
-        let window = PROJECTION_HANDOFF_WINDOW.min(lease.ticket.ttl() / 3);
-        let until = (now + PROJECTION_IDLE_GRACE).min(lease.issued + window);
+        let window = HANDOFF_WINDOW.min(lease.ticket.ttl() / 3);
+        let until = (now + HANDOFF_IDLE_GRACE).min(lease.issued + window);
         if until <= now || self.closed.is_cancelled() {
             return Some((lease, local));
         }
@@ -364,12 +365,14 @@ impl TransferPermit {
         mut lease: Lease,
         cancellation: &CancellationToken,
         admission: &TransferAdmission,
+        recycle: bool,
     ) -> Self {
         let (finished, mut stopped) = oneshot::channel();
         let operation = cancellation.clone();
-        let (local, handoff) = match &admission.handoff {
-            Some(handoff) => (None, Some((Arc::clone(handoff), local))),
-            None => (Some(local), None),
+        let (local, handoff) = if recycle {
+            (None, Some((Arc::clone(&admission.handoff), local)))
+        } else {
+            (Some(local), None)
         };
         let worker = admission.workers.spawn(async move {
             let interval = (lease.ticket.ttl() / 3).max(Duration::from_secs(1));
@@ -383,7 +386,7 @@ impl TransferPermit {
                         if let Err(error) = lease.ticket.renew().await {
                             operation.cancel();
                             tracing::warn!(error = %error, "deployment-wide transfer admission lease was lost");
-                            // A projection still owns its node slot until cancelled
+                            // A queued transfer still owns its node slot until cancelled
                             // workers have drained, even after the global lease is lost.
                             if handoff.is_some() {
                                 let _ = stopped.await;
@@ -417,7 +420,7 @@ impl TransferPermit {
             let _ = finished.send(());
         }
         // Ordinary transfers release their local slot independently. A
-        // projection's worker owns its local slot through lease retirement.
+        // queued transfer's worker owns its local slot through lease retirement.
         self.local.take();
         if let Some(worker) = self._worker.take() {
             let _ = worker.await;

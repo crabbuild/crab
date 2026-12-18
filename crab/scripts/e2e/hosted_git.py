@@ -206,15 +206,17 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
         origin = f"https://{host}"
         issuer = stack.enter_context(identity_provider(run, root, origin))
         (root / "state").write_bytes(secrets.token_bytes(48))
-        (root / "server.toml").write_text(f'''listen = "127.0.0.1:{public}"
-management_listen = "127.0.0.1:{private}"
+
+        def configure(path, api, management, data):
+            path.write_text(f'''listen = "127.0.0.1:{api}"
+management_listen = "127.0.0.1:{management}"
 [storage]
 url = "s3://crab-test/repositories"
 [cells]
 durability = "object"
-data_dir = "{root}/cells"
+data_dir = "{data}"
 local_disk_limit_bytes = 34359738368
-peer_advertise = "https://127.0.0.1:{private}"
+peer_advertise = "https://127.0.0.1:{management}"
 peer_certificate = "{root}/peer.crt"
 peer_private_key = "{root}/peer.key"
 peer_ca = "{root}/peer-ca.crt"
@@ -225,6 +227,8 @@ client_id = "crab-browser"
 public_url = "{origin}"
 state_key_file = "{root}/state"
 ''')
+
+        configure(root / "server.toml", public, private, root / "cells")
         # Lose the success response after the real server publishes each
         # organization repository. The CLI must verify its receipt before cloning.
         drop_created = ""
@@ -236,6 +240,14 @@ state_key_file = "{root}/state"
   }}
  }}
 """
+        upstream = f"127.0.0.1:{public}"
+        if scenario == "failover":
+            secondary = port()
+            upstream += f""" 127.0.0.1:{secondary} {{
+  lb_policy first
+  fail_duration 3s
+  lb_try_duration 2s
+ }}"""
         access_log = "log {\n  output stdout\n  format json\n }" if observe else ""
         (root / "Caddyfile").write_text(f'''{{
  admin off
@@ -245,7 +257,7 @@ state_key_file = "{root}/state"
  bind 127.0.0.1
  tls "{root}/public.crt" "{root}/public.key"
  {access_log}
-{drop_created} reverse_proxy 127.0.0.1:{public}
+{drop_created} reverse_proxy {upstream}
 }}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
@@ -277,6 +289,29 @@ state_key_file = "{root}/state"
         run(*server, "cells", "prepare-security-audit")
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
+
+        def failover():
+            # Start a distinct Cellar node only after the first node owns the
+            # repository. Both serve the same public URL and isolated bucket.
+            peer = root / "secondary.toml"
+            configure(peer, secondary, port(), root / "secondary")
+            standby = start(binary, "--config", peer, "serve")
+            deadline = time.monotonic() + 60
+            while standby.poll() is None and time.monotonic() < deadline:
+                try:
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", secondary, timeout=5)) as c:
+                        c.request("GET", "/api/session", headers={"Host": host})
+                        if c.getresponse().status == 200:
+                            if app.poll() is not None:
+                                raise RuntimeError("Repository owner exited before the failover probe")
+                            app.kill()
+                            app.wait(timeout=10)
+                            return
+                except OSError:
+                    pass
+                time.sleep(0.3)
+            raise RuntimeError("Second Crab Server did not become ready")
+
         if scenario == "web-login":
             home, client = isolated_client(root, env)
             client["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
@@ -317,7 +352,8 @@ state_key_file = "{root}/state"
             second = bob.sign_in(issuer, origin, "bob")
             collaborate(root, env, browser, credential, bob, second, scenario=scenario, run_client=run_client)
         else:
-            exercise(root, env, browser, credential, scenario=scenario, run_client=run_client)
+            exercise(root, env, browser, credential, scenario=scenario, run_client=run_client,
+                     failover=failover if scenario == "failover" else None)
 
 
 def isolated_client(root, env):
@@ -332,7 +368,7 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario, run_client):
+def exercise(root, env, browser, credential, *, scenario, run_client, failover=None):
     token = credential["token"]
     credentials = [token.encode()]
     home, client = isolated_client(root, env)
@@ -370,6 +406,27 @@ def exercise(root, env, browser, credential, *, scenario, run_client):
     def revoke(record):
         browser.request("/api/personal-access-tokens/" + record["id"], {}, "DELETE")
 
+    if scenario in ("team", "failover"):
+        from hosted_team import exercise_team
+
+        def recover(writer, expected):
+            failover()
+            started = time.monotonic()
+            # Retry only the read probe while the failed owner's leases expire.
+            while time.monotonic() - started < 90:
+                result = subprocess.run(["git", "ls-remote", "origin", "refs/heads/main"],
+                                        cwd=writer, env=client, capture_output=True, timeout=30)
+                if any(secret in result.stdout or secret in result.stderr for secret in credentials):
+                    raise AssertionError("Credential disclosed by recovery probe")
+                if result.returncode == 0:
+                    assert result.stdout.strip() == expected + b"\trefs/heads/main"
+                    print(f"Git read recovered in {time.monotonic() - started:.2f}s", flush=True)
+                    return
+                time.sleep(1)
+            raise RuntimeError("Git access did not recover after owner loss")
+
+        exercise_team(home, run, cli, recover if failover else None)
+        return
     if scenario == "publication":
         from hosted_publication import publish
         publish(home, run, cli, revoke, credential)

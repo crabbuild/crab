@@ -8,7 +8,7 @@ fn reservation_prepares_only_header_and_changed_rows_even_with_populated_shards(
         .collect();
     heads.get_mut(&Partition::Rows(2)).unwrap().generation = 3;
     let mut changes = BTreeSet::from([Partition::Rows(1)]);
-    let recheck = fence_reservation(&heads, &mut changes);
+    let recheck = fence_rows(&heads, &mut changes, WriteScope::Reservation);
     assert_eq!(
         changes,
         BTreeSet::from([Partition::Rows(0), Partition::Rows(1)])
@@ -16,6 +16,27 @@ fn reservation_prepares_only_header_and_changed_rows_even_with_populated_shards(
     assert_eq!(recheck.len(), usize::from(ROW_SHARDS - 1));
     assert_eq!(recheck[&Partition::Rows(2)], 3);
     assert_eq!(recheck[&Partition::Rows(3)], 0);
+}
+
+#[test]
+fn collection_guards_existing_and_changed_rows_and_rechecks_empty_rows() {
+    let mut heads: Heads = (0..=ROW_SHARDS)
+        .map(|i| (Partition::Rows(i), Head::default()))
+        .collect();
+    heads
+        .get_mut(&Partition::Rows(2))
+        .unwrap()
+        .pages
+        .push("record".into());
+    heads.get_mut(&Partition::Rows(3)).unwrap().generation = 4;
+    let mut changes = BTreeSet::from([Partition::Rows(1)]);
+    let recheck = fence_rows(&heads, &mut changes, WriteScope::Collection);
+    assert_eq!(
+        changes,
+        BTreeSet::from([Partition::Rows(0), Partition::Rows(1), Partition::Rows(2)])
+    );
+    assert_eq!(recheck.len(), usize::from(ROW_SHARDS - 2));
+    assert_eq!(recheck[&Partition::Rows(3)], 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -33,6 +54,7 @@ async fn first_insert_since_capture_aborts_reservation_and_releases_header() {
     }
     let first_write = transaction::Write {
         expected: 0,
+        inline: Vec::new(),
         next: Some(Head {
             generation: 1,
             changes: 1,
@@ -41,6 +63,7 @@ async fn first_insert_since_capture_aborts_reservation_and_releases_header() {
     };
     let guard = transaction::Write {
         expected: 0,
+        inline: Vec::new(),
         next: None,
     };
     // A competing writer used the header as a guard, leaving its generation unchanged.

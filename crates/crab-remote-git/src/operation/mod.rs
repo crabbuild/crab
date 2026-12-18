@@ -1399,6 +1399,21 @@ impl OperationContext {
             .await
     }
 
+    /// Resolve a visible object's type from the pinned locator or its authenticated pack sidecar.
+    pub async fn pinned_object_kind(
+        &self,
+        oid: gix_hash::ObjectId,
+    ) -> Result<Option<gix_object::Kind>> {
+        let locators = self.lookup_packed_entry_locators(&[oid]).await?;
+        let locator = locators.first().ok_or(Error::Corrupt {
+            stage: CorruptionStage::Locator,
+        })?;
+        let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
+        reader
+            .object_kind(locator, oid, &self.budget, &self.cancellation)
+            .await
+    }
+
     /// Return metadata authenticated by this snapshot's exact object locators.
     ///
     /// Missing kind or size fields remain `None`; callers must fall back to

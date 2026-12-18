@@ -109,9 +109,23 @@ browse indexes. An import fetch uses its pinned capture. Discovery never
 authorizes an object request. Fetch still opens the verified repository and
 checks visibility.
 
-Upload command parsing and receive advertisements share a short per-process
-limit. Fetch releases that slot after parsing and must acquire a deployment
-transfer ticket before planning or streaming. A full pool returns HTTP 429.
+Upload command parsing and receive advertisements share a per-process
+limit. Requests can wait up to two seconds for a slot before the server
+buffers the upload body or advertises refs. Fetch releases that slot after
+parsing and must acquire a deployment transfer ticket before planning or
+streaming. It has a separate two-second capacity wait. Exhausting either
+wait returns HTTP 429.
+
+For successive fetch requests on the same replica, a released ticket can
+remain available locally for 150 ms, within two seconds of acquisition.
+It still counts against the deployment limit. Each request checks the
+caller's access independently. Discovery uses no transfer tickets.
+
+When validating a push, Crab checks that existing objects are visible
+before looking up their Git types. For a pack with an authenticated kind
+sidecar, the first lookup reads the sidecar once per capture. Later lookups
+use its pack-offset order and the verified pack index. If type metadata is
+unavailable, the server verifies the object body.
 
 Fetch request rules:
 

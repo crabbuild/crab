@@ -65,6 +65,9 @@ pub(crate) struct Head {
 pub(crate) struct Write {
     pub(crate) expected: u64,
     pub(crate) next: Option<Head>,
+    // Transport only. Prepared records retain digests, never a duplicate page body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) inline: Vec<snapshot::Page>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -137,9 +140,17 @@ fn view(context: &Transaction<'_>) -> Result<View> {
     })
 }
 
-fn validate_write(context: &Transaction<'_>, head: &Head, input: &Write) -> Result<bool> {
+fn stage_write(
+    context: &mut Transaction<'_>,
+    head: &Head,
+    input: &Write,
+    inline: Vec<snapshot::Page>,
+) -> Result<bool> {
     if head.generation != input.expected {
         return Ok(false);
+    }
+    if !inline.is_empty() && input.next.is_none() {
+        return Err(Error::Invalid("catalog guard cannot stage pages"));
     }
     if let Some(next) = &input.next {
         if next.generation != advance(head.generation)?
@@ -147,6 +158,19 @@ fn validate_write(context: &Transaction<'_>, head: &Head, input: &Write) -> Resu
             || next.pages.len() > snapshot::MAX_PAGES
         {
             return Err(Error::Invalid("catalog partition generation is invalid"));
+        }
+        if !inline.is_empty() {
+            if inline.iter().any(|page| !next.pages.contains(&page.digest)) {
+                return Err(Error::Invalid("unreferenced inline catalog page"));
+            }
+            let staged = snapshot::StagedPages {
+                shard: 0,
+                staged_from: Some(input.expected),
+                pages: inline,
+            };
+            if let MutationResult::Rejected(()) = snapshot::PutPages::execute(context, staged)? {
+                return Ok(false);
+            }
         }
         for digest in &next.pages {
             if context
@@ -239,9 +263,10 @@ impl Mutation for Save {
     type Input = Write;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, input: Write) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Transaction<'_>, mut input: Write) -> Result<MutationResult<bool>> {
         let state = view(context)?;
-        if state.prepared.is_some() || !validate_write(context, &state.head, &input)? {
+        let inline = std::mem::take(&mut input.inline);
+        if state.prepared.is_some() || !stage_write(context, &state.head, &input, inline)? {
             return Ok(MutationResult::Rejected(false));
         }
         if let Some(head) = &input.next {
@@ -260,8 +285,9 @@ impl Mutation for Prepare {
     type Input = Prepared;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, input: Prepared) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Transaction<'_>, mut input: Prepared) -> Result<MutationResult<bool>> {
         let state = view(context)?;
+        let inline = std::mem::take(&mut input.write.inline);
         if let Some(pending) = state.prepared {
             return Ok(if pending == input {
                 MutationResult::Success(true)
@@ -271,7 +297,7 @@ impl Mutation for Prepare {
         }
         if input.commit.id.is_nil()
             || context.now_ms() >= input.commit.expires_at_ms
-            || !validate_write(context, &state.head, &input.write)?
+            || !stage_write(context, &state.head, &input.write, inline)?
         {
             return Ok(MutationResult::Rejected(false));
         }

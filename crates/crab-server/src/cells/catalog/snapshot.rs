@@ -24,7 +24,7 @@ pub(crate) struct PageSelection {
     pub(crate) digests: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Page {
     pub(crate) digest: String,
     pub(crate) text: String,

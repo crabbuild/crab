@@ -742,6 +742,27 @@ fn decode_pack_kind_metadata_payload(
     Ok(metadata)
 }
 
+/// Verified object kinds in increasing pack-offset order.
+#[derive(Debug)]
+pub struct PackKinds(Bytes);
+
+impl PackKinds {
+    /// Bind the compact codes to the exact index checksum and object count.
+    pub fn decode(
+        bytes: Bytes,
+        pack_checksum: gix_hash::ObjectId,
+        object_count: u64,
+    ) -> Result<Self, PackLocatorError> {
+        let view = parse_pack_kind_metadata(&bytes, pack_checksum, object_count)?;
+        Ok(Self(bytes.slice_ref(view.kinds)))
+    }
+
+    /// Resolve a pack position, independent of OID sort order.
+    pub fn at(&self, position: usize) -> Option<gix_object::Kind> {
+        decode_kind_code(*self.0.get(position)?).ok()
+    }
+}
+
 /// A checksummed kind sidecar whose kind codes and external bases are valid.
 struct PackKindMetadataView<'a> {
     kinds: &'a [u8],

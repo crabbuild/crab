@@ -1,4 +1,4 @@
-use super::{Client, Error, Result, authority, repo, snapshot};
+use super::{Error, Result, authority, repo, snapshot};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -191,9 +191,7 @@ pub(crate) async fn read_transport(
     let Some(login) = accounts.get(&host) else {
         return Ok(None);
     };
-    let client = Client::new(&host, &login.token)?;
-    client.verify(login).await?;
-    repo::lookup(&client, &full).await?;
+    repo::verify_transport(&host, &full, login, false).await?;
     let mut cmd = transport(&host, login.generation, url, root).await?;
     // Keep the checkout's LFS downloads on the same repository even when
     // another remote or .lfsconfig supplies a different endpoint.

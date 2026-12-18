@@ -1,5 +1,5 @@
 //! Select the publication transport before loading any project environment.
-use super::{Client, Error, Result, git, repo, select, snapshot};
+use super::{Error, Result, git, repo, select, snapshot};
 use crate::cmd::add::{AddArgs, AddSummary};
 use crate::cmd::push::{self, PushArgs, PushRefOutcome, PushSummaryPayload};
 use crate::core::error::CrabError;
@@ -188,12 +188,7 @@ impl HostedPush {
     pub(crate) async fn authorize(&self) -> Result<Uuid> {
         let accounts = snapshot()?;
         let (_, login) = select(&accounts, Some(&self.host))?;
-        let client = Client::new(&self.host, &login.token)?;
-        let viewer = client.verify(login).await?;
-        if !viewer.scopes.iter().any(|scope| scope == "repo") {
-            return Err(Error::Access("Publishing requires the repo scope"));
-        }
-        repo::require_push(&client, &self.full).await?;
+        repo::verify_transport(&self.host, &self.full, login, true).await?;
         Ok(login.generation)
     }
 

@@ -106,7 +106,9 @@ The reservation commits any initial grants and the audit outbox together.
 Once the event is durable, acknowledgement updates the header and affected
 organization audit heads. Publishing the initialized empty repository checks
 its reserved UUID row. Forks, imports and changes such as revoking a grant
-across repositories still prepare the full set of row partitions.
+across repositories prepare every populated row partition, every changed
+row and the header. Empty, unchanged rows need only a generation recheck
+while the header is held. Inserting the first record requires that header.
 [Catalog validation](../src/catalog/mod.rs),
 [Transaction protocol](../src/cells/catalog/transaction.rs),
 [Alarm recovery](../src/cells/application/catalog_recovery.rs)
@@ -122,7 +124,14 @@ A warm reader can reuse a previously verified view when its generations
 match. Startup verifies ready Repository Cells, and refresh reuses unchanged
 repository runtimes.
 
-Each participant stores bounded page batches. Its alarm keeps committed
+Each participant carries up to 16 final changed pages of 16 KiB each in
+the save or prepare command. That transaction checks the generation,
+validates page content, pins the bytes and records the digests together.
+Earlier full batches and immutable audit pages use separate staging commands.
+Replays compare the commit and digests. A prepared record stores no second
+copy of the page bodies.
+
+The participant alarm keeps committed
 and in-flight pages, then clears obsolete pages in batches after the
 generation advances. A reader that loses an old page recaptures the current
 view. Audit pages live in separate partitions and are retained before the

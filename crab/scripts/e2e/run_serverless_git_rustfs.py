@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --discussions | --discovery | --planning | --releases]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --discussions | --discovery | --planning | --releases | --team | --failover]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -82,6 +82,10 @@ def round_trip(root, env):
         return result["data"]
 
     assert status()["pointer"] == 1
+    fetched = json.loads(run("crab", "fetch", "--include", "model.bin", "--json", cwd=reader))
+    assert fetched["schema"] == "fetch" and fetched["data"]["objects_fetched"] == 1
+    assert fetched["data"]["bytes_downloaded"] == len(first)
+    assert model.read_bytes() == pointer
     run("crab", "hydrate", "model.bin", cwd=reader)
     assert model.read_bytes() == first
     assert status()["hydrated"] == 1
@@ -248,6 +252,10 @@ if __name__ == "__main__":
                           help="Exercise projects, linked issue privacy and inherited push rules")
     scenario.add_argument("--releases", dest="scenario", action="store_const", const="releases",
                           help="Check Git release publication and streamed asset recovery")
+    scenario.add_argument("--team", dest="scenario", action="store_const", const="team",
+                          help="Measure catalog writes and concurrent fetches and pulls after narrow pushes")
+    scenario.add_argument("--failover", dest="scenario", action="store_const", const="failover",
+                          help="Kill the repository owner and verify Git transfers on a surviving server")
     scenario.add_argument("--all-hosted", dest="scenario", action="store_const", const="all",
                           help="Run every hosted scenario and require every public command to succeed")
     args = parser.parse_args()
@@ -257,12 +265,16 @@ if __name__ == "__main__":
     if args.scenario == "all":
         from hosted_suite import suite
         scenarios = ("collaboration", None, "auth-only", "web-login", "repo-admin", "publication",
-                     "discussions", "discovery", "planning", "releases")
+                     "discussions", "discovery", "planning", "releases", "team", "failover")
         suite(main, args.crab.resolve(strict=True), server, args.moto, scenarios)
         raise SystemExit(0)
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
-    if args.scenario == "releases":
+    if args.scenario == "failover":
+        print("Hosted Git owner loss and recovery passed")
+    elif args.scenario == "team":
+        print("Hosted team Git transfers passed")
+    elif args.scenario == "releases":
         print("Hosted releases, protected drafts and verified transfers passed")
     elif args.scenario == "planning":
         print("Hosted project planning and protected pushes passed")
