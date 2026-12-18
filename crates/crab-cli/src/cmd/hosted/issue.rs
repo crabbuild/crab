@@ -1,9 +1,12 @@
 use super::{
     Error, Result,
     collaboration::{DETAILS, Kind, List, Repository, SUMMARY, Search, field},
+    discussion::{LockOptions, set_lock},
+    repo,
 };
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 #[derive(ValueEnum, Clone, Copy)]
 pub enum Reason {
@@ -13,6 +16,43 @@ pub enum Reason {
 
 #[derive(Subcommand)]
 pub enum Issue {
+    /// Create a linked branch from a server branch, or list existing links.
+    Develop {
+        number: u32,
+        #[arg(short = 'n', long, conflicts_with = "list")]
+        name: Option<String>,
+        #[arg(short = 'b', long, conflicts_with = "list")]
+        base: Option<String>,
+        #[arg(short = 'l', long)]
+        list: bool,
+    },
+    /// Restrict replies to moderators.
+    Lock {
+        number: u32,
+        #[command(flatten)]
+        options: LockOptions,
+    },
+    /// Reopen the conversation to participants.
+    Unlock { number: u32 },
+    /// Pin this issue without replacing other pins.
+    Pin { number: u32 },
+    /// Remove an issue from the pinned list.
+    Unpin { number: u32 },
+    /// Preview a transfer, confirm with --yes or omit the destination to follow a move.
+    Transfer {
+        number: u32,
+        #[arg(value_name = "OWNER/REPO")]
+        destination: Option<String>,
+        #[arg(
+            short = 'y',
+            long,
+            requires = "destination",
+            conflicts_with = "preview"
+        )]
+        yes: bool,
+        #[arg(long, requires = "destination")]
+        preview: bool,
+    },
     /// Open an issue, resolving labels and assignees in this repository.
     Create {
         #[arg(long, short = 't')]
@@ -65,6 +105,12 @@ pub enum Issue {
 impl Issue {
     pub(super) fn schema(&self) -> &'static str {
         match self {
+            Self::Develop { .. } => "server.issue.develop",
+            Self::Lock { .. } => "server.issue.lock",
+            Self::Unlock { .. } => "server.issue.unlock",
+            Self::Pin { .. } => "server.issue.pin",
+            Self::Unpin { .. } => "server.issue.unpin",
+            Self::Transfer { .. } => "server.issue.transfer",
             Self::List(_) => "server.issue.list",
             Self::Status => "server.issue.status",
             Self::Create { .. } => "server.issue.create",
@@ -78,6 +124,25 @@ impl Issue {
 
     pub(super) async fn run(self, repo: &Repository<'_>) -> Result<Value> {
         let number = match &self {
+            Self::Lock { number, options } => {
+                return set_lock(repo, "issues", *number, Some(options)).await;
+            }
+            Self::Unlock { number } => return set_lock(repo, "issues", *number, None).await,
+            Self::Develop {
+                number,
+                name,
+                base,
+                list,
+            } => return develop(repo, *number, name.as_deref(), base.as_deref(), *list).await,
+            Self::Pin { number } | Self::Unpin { number } => {
+                return pin(repo, *number, matches!(self, Self::Pin { .. })).await;
+            }
+            Self::Transfer {
+                number,
+                destination,
+                yes,
+                ..
+            } => return transfer(repo, *number, destination.as_deref(), *yes).await,
             Self::Status => return Search::issue_status(repo).await,
             Self::List(list) => return list.run(repo, Kind::Issue).await,
             Self::Create {
@@ -237,4 +302,146 @@ async fn metadata(
         input[out] = json!(selected.into_values().collect::<Vec<_>>());
     }
     Ok(())
+}
+
+async fn develop(
+    repo: &Repository<'_>,
+    number: u32,
+    name: Option<&str>,
+    base: Option<&str>,
+    list: bool,
+) -> Result<Value> {
+    let preview = repo
+        .preview("issues", number, "develop", base.map(|s| ("branch", s)))
+        .await?;
+    if list {
+        let links = &preview.data["branches"];
+        let mut items = links["items"]
+            .as_array()
+            .ok_or(Error::Invalid("Missing development branches"))?
+            .clone();
+        for item in &mut items {
+            item["name"] = json!(field(item, "reference")?);
+            item["state"] = json!(if item["exists"] == true {
+                "linked"
+            } else {
+                "missing"
+            });
+        }
+        return Ok(json!({"items":items,"pending":links["pending"]}));
+    }
+    let default_name = format!("issue-{number}");
+    let name = name.unwrap_or(&default_name);
+    let source = field(&preview.data["source"], "oid")?;
+    let input = json!({
+        "name": name, "source_oid":source, "repository":preview.id, "request_id":Uuid::now_v7()
+    });
+    let result = preview.submit(repo, input).await?;
+    if result["commit"] != source || result["branch"] != format!("refs/heads/{name}") {
+        return Err(Error::Invalid("Unconfirmed development branch"));
+    }
+    Ok(json!({"number":number,"name":name,"headOid":source,"branch":result["branch"]}))
+}
+
+async fn pin(repo: &Repository<'_>, number: u32, active: bool) -> Result<Value> {
+    let preview = repo.preview("issues", number, "pins", None).await?;
+    let mut numbers = preview.data["items"]
+        .as_array()
+        .ok_or(Error::Invalid("Missing issue pins"))?
+        .iter()
+        .map(|row| {
+            row["number"]
+                .as_u64()
+                .ok_or(Error::Invalid("Missing pin number"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let id = u64::from(number);
+    if numbers.contains(&id) == active {
+        return Err(Error::Input(if active {
+            "Issue is already pinned"
+        } else {
+            "Issue is not pinned"
+        }));
+    }
+    if active {
+        numbers.push(id);
+    } else {
+        numbers.retain(|&n| n != id);
+    }
+    let result = preview
+        .submit(
+            repo,
+            json!({"version":preview.version()?,"request_id":Uuid::now_v7(),"numbers":numbers}),
+        )
+        .await?;
+    if !result["version"].is_u64() {
+        return Err(Error::Invalid("Unconfirmed pin change"));
+    }
+    Ok(
+        json!({"number":number, "state":if active {"pinned"}else{"unpinned"},"pins":numbers,"version":result["version"]}),
+    )
+}
+
+async fn transfer(
+    repo: &Repository<'_>,
+    number: u32,
+    destination: Option<&str>,
+    yes: bool,
+) -> Result<Value> {
+    let Some(full) = destination else {
+        let preview = repo.preview("issues", number, "transfer", None).await?;
+        let Some(moved) = preview.data.get("transfer") else {
+            return Ok(json!({"number":number,"state":"not_transferred","name":repo.full}));
+        };
+        let state = field(moved, "state")?;
+        let name = if state == "ready" {
+            let target = &moved["repository"];
+            Some(format!(
+                "{}/{}#{}",
+                field(target, "owner")?,
+                field(target, "name")?,
+                moved["number"]
+            ))
+        } else {
+            None
+        };
+        return Ok(json!({"number":number,"state":state,"name":name,"transfer":moved}));
+    };
+    let (_, canonical) = repo::target(full, Some(repo.client.host))?;
+    let (owner, name) = canonical
+        .split_once('/')
+        .ok_or(Error::Input("Use OWNER/REPO"))?;
+    if !repo.full.starts_with(&format!("{owner}/")) || repo.full == canonical {
+        return Err(Error::Input(
+            "Choose another repository under the same owner",
+        ));
+    }
+    let preview = repo
+        .preview("issues", number, "transfer", Some(("destination", name)))
+        .await?;
+    let target = &preview.data["destination"];
+    if target["owner"] != owner || target["name"] != name {
+        return Err(Error::Input(
+            "No eligible destination. Omit the destination to inspect a previous transfer.",
+        ));
+    }
+    let id: Uuid = serde_json::from_value(target["id"].clone())?;
+    let version = preview.version()?;
+    let state = if yes {
+        let result = preview
+            .submit(
+                repo,
+                json!({"request_id":Uuid::now_v7(),"version":version,"destination":id}),
+            )
+            .await?;
+        if result["accepted"] != true {
+            return Err(Error::Invalid("Unconfirmed issue transfer"));
+        }
+        "accepted"
+    } else {
+        "preview"
+    };
+    Ok(
+        json!({"number":number,"state":state,"name":canonical,"destinationId":id,"repositoryId":preview.id,"version":version}),
+    )
 }

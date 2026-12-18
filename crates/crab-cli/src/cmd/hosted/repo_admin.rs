@@ -6,7 +6,6 @@ use super::{
     select,
 };
 use clap::{Args, Subcommand};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::IsTerminal, time::Duration};
 use uuid::Uuid;
@@ -102,13 +101,6 @@ pub enum Admin {
         #[arg(long)]
         preview: bool,
     },
-}
-
-#[derive(Deserialize)]
-struct Response {
-    repository_id: Uuid,
-    name: String,
-    data: Value,
 }
 
 impl Edit {
@@ -247,9 +239,7 @@ impl Admin {
             Self::Sync { .. } => ("sync", None),
         };
         let path = format!("/api/v3/crab/repos/{}/{op}", repo.full);
-        let (current, branch) = self.preview(&repo, &path).await?;
-        let id = current.repository_id;
-        let data = current.data;
+        let (id, data, branch) = self.preview(&repo, &path).await?;
         if let Some(version) = expected
             && number(&data, "version")? != version
         {
@@ -385,7 +375,7 @@ impl Admin {
         self.publish(options, &repo, &path, id, &input).await
     }
 
-    async fn preview(&self, repo: &Repository<'_>, path: &str) -> Result<(Response, String)> {
+    async fn preview(&self, repo: &Repository<'_>, path: &str) -> Result<(Uuid, Value, String)> {
         let (url, branch) = if let Self::Sync { branch, .. } = self {
             let short = if let Some(name) = branch {
                 name.clone()
@@ -407,12 +397,8 @@ impl Admin {
         } else {
             (path.to_owned(), String::new())
         };
-        let current: Response = repo.client.get(&url).await?;
-        if current.name != repo.full || current.repository_id.is_nil() || !current.data.is_object()
-        {
-            return Err(Error::Invalid("Invalid repository preview"));
-        }
-        Ok((current, branch))
+        let (id, data) = repo.guarded_preview(&url).await?;
+        Ok((id, data, branch))
     }
 
     async fn publish(
@@ -423,36 +409,7 @@ impl Admin {
         id: Uuid,
         input: &Value,
     ) -> crate::core::error::Result<()> {
-        repo.before_write().await?;
-        let outcome: Result<Response> = repo
-            .client
-            .post(path, &json!({"repository_id":id,"input":input}))
-            .await;
-        let data = match outcome {
-            Ok(reply)
-                if reply.repository_id == id
-                    && reply.name == repo.full
-                    && reply.data.is_object() =>
-            {
-                reply.data
-            }
-            Err(error @ (Error::Access(_) | Error::Rejected(400..=499, _))) => {
-                return Err(error.into());
-            }
-            other => {
-                // A lost response can follow a committed change. Never resubmit
-                // it with a fresh version or switch to another protocol.
-                let source = other
-                    .err()
-                    .unwrap_or(Error::Invalid("Unconfirmed repository write"));
-                return Err(Error::Unknown {
-                    url: format!("https://{}/{}", repo.client.host, repo.full),
-                    observation: "Check the repository and any pending imports in Crab Server.",
-                    source: Box::new(source),
-                }
-                .into());
-            }
-        };
+        let data = repo.guarded_post(path, id, input).await?;
         let mut full = repo.full.clone();
         match self {
             Self::Fork { org, .. } => {

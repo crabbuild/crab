@@ -1,8 +1,10 @@
 //! Repository-bound requests shared by issues, pull requests and labels.
 use super::{Accounts, Client, Error, Options, Result, ServerLogin, repo, select, snapshot};
 use clap::{Args, Subcommand, ValueEnum};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 #[derive(Args)]
 pub struct Target {
@@ -60,8 +62,23 @@ impl Target {
                     }
                 }
             } else if let Some(items) = data["items"].as_array() {
+                if schema == "server.pr.pending-review" {
+                    if let Some(version) = data["version"].as_str().filter(|_| !items.is_empty()) {
+                        println!("Draft {}", safe(version));
+                    } else {
+                        println!("No pending comments");
+                    }
+                }
+                if schema == "server.pr.reviewers" && items.is_empty() {
+                    println!("No reviews or requests");
+                }
                 for row in items {
                     print_row(row);
+                    if schema == "server.pr.pending-review"
+                        && let Some(body) = row["body"].as_str()
+                    {
+                        println!("{}", safe(body));
+                    }
                 }
                 if data["hasMore"] == true {
                     eprintln!("More results available. Increase --limit to see them.");
@@ -345,7 +362,53 @@ impl Search {
     }
 }
 
+#[derive(Deserialize)]
+struct Response {
+    repository_id: Uuid,
+    name: String,
+    data: Value,
+}
+
 impl Repository<'_> {
+    pub(super) async fn guarded_preview(&self, url: &str) -> Result<(Uuid, Value)> {
+        let current: Response = self.client.get(url).await?;
+        if current.name != self.full || current.repository_id.is_nil() || !current.data.is_object()
+        {
+            return Err(Error::Invalid("Invalid repository preview"));
+        }
+        Ok((current.repository_id, current.data))
+    }
+
+    pub(super) async fn guarded_post(&self, path: &str, id: Uuid, input: &Value) -> Result<Value> {
+        self.before_write().await?;
+        let outcome: Result<Response> = self
+            .client
+            .post(path, &json!({"repository_id":id,"input":input}))
+            .await;
+        match outcome {
+            Ok(reply)
+                if reply.repository_id == id
+                    && reply.name == self.full
+                    && reply.data.is_object() =>
+            {
+                Ok(reply.data)
+            }
+            Err(error @ (Error::Access(_) | Error::Rejected(400..=499, _))) => Err(error),
+            other => {
+                // A lost response can follow a committed change. Never resubmit
+                // it with a fresh version or switch to another protocol.
+                let source = other
+                    .err()
+                    .unwrap_or(Error::Invalid("Unconfirmed repository write"));
+                Err(Error::Unknown {
+                    url: format!("https://{}/{}", self.client.host, self.full),
+                    observation: "Check the repository and pending actions in Crab Server.",
+                    source: Box::new(source),
+                })
+            }
+        }
+    }
+
     fn variables(&self, mut vars: Value) -> Result<Value> {
         let (owner, name) = self
             .full
