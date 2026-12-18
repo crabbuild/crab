@@ -2370,7 +2370,7 @@ async fn configured_hydrator(
 /// Hydrate an already selected inventory without interpreting paths as patterns.
 ///
 /// Paths are absolute members of `root`; pointers carry the selected identity.
-/// Uses the hydrate reporting contract and returns verified batch counts.
+/// Return verified batch counts to pull, which owns the terminal machine result.
 pub(crate) async fn hydrate_selected(
     root: &Path,
     selected: Vec<PointerCandidate>,
@@ -2389,7 +2389,7 @@ pub(crate) async fn hydrate_selected(
         selected,
         &hydrator,
         HydrateReporting {
-            mode: Some(mode),
+            mode: (!mode.is_machine()).then_some(mode),
             manifest: false,
             recover_from: None,
             pending_hydration: None,

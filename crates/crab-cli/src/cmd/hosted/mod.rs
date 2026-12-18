@@ -3,7 +3,7 @@ mod api;
 mod client;
 mod collaboration;
 mod device;
-mod git;
+pub(crate) mod git;
 mod issue;
 mod label;
 mod pr;
@@ -11,6 +11,7 @@ pub mod publication;
 mod repo;
 mod repo_admin;
 mod source;
+mod xet;
 
 use clap::{Args, Subcommand};
 use crab_auth::token_cache::{ServerLogin, ServerLogins};
@@ -122,6 +123,13 @@ pub enum Auth {
     Logout,
     /// Install a Git credential helper for the selected HTTPS host.
     SetupGit,
+    #[command(hide = true)]
+    XetTransfer {
+        #[arg(long)]
+        generation: Uuid,
+        #[arg(long)]
+        repo: String,
+    },
     #[command(hide = true)]
     GitCredential {
         #[arg(long)]
@@ -241,6 +249,7 @@ impl Command {
                 Auth::Logout => "server.auth.logout",
                 Auth::Status => "server.auth.status",
                 Auth::SetupGit => "server.auth.setup-git",
+                Auth::XetTransfer { .. } => "server.auth.xet-transfer",
                 Auth::GitCredential { .. } => "server.auth.git-credential",
             },
             Self::Repo { action, .. } => action.schema(),
@@ -288,6 +297,14 @@ impl Command {
 impl Auth {
     async fn run(self, options: &Options, schema: &'static str) -> crate::core::error::Result<()> {
         let hostname = options.hostname.as_deref();
+        if let Self::XetTransfer { generation, repo } = self {
+            let accounts = snapshot()?;
+            let (host, login) = select(&accounts, hostname)?;
+            if generation != login.generation {
+                return Err(Error::Access("Login changed before Xet upload").into());
+            }
+            return Ok(xet::run(host, &repo, login).await?);
+        }
         if let Self::GitCredential {
             operation,
             generation,

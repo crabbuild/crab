@@ -197,6 +197,32 @@ Uploads stream to a private temporary file, then use `crab-lfs` for verified bou
 
 Already verified objects omit upload actions. Missing or corrupt downloads return per-object errors. A successful upload needs no separate verify request. Git receive proves referenced LFS content again before publishing a commit.
 
+### Upload changed chunks with Crab
+
+Crab CLI offers the `crab-xet` transfer adapter for personal token uploads.
+The server selects it for a batch with at least one object of 1 MiB or
+more when every object is nonempty and at most 4 GiB. Other batches and
+downloads use Git LFS `basic`. Xet supplies content-defined chunk boundaries
+and hashes. The server stores an ordinary SHA-256 Git LFS object.
+
+Under the repository's `info/lfs` URL, the adapter uses three operations.
+
+- `POST crab-xet` supplies the repository UUID, LFS OID and size, ordered
+  pairs of chunk hash and length, and optional prior object or resume ID.
+  The server returns a session ID and ordered indices of missing chunks.
+  Recipes are limited to 12 MiB and 131,072 chunks of at most 1 MiB each.
+- `PUT crab-xet/{session}?first={index}` supplies complete missing chunks
+  in order, up to 8 MiB. The server verifies the hashes before advancing
+  the batch cursor. Repeated chunks need one copy.
+- `POST crab-xet/{session}` requires complete coverage, rechecks the grant
+  and publishes through the same LFS verification and GC guards as basic.
+
+Each call requires write access and the same personal token. A session
+reserves the object size on the serving process for up to 30 minutes.
+Each process admits up to 16 staged sessions and four per grant. A restart,
+expiry or ownership move can require sending the object again. No session
+can publish a Git ref. The optional base is read from this repository alone.
+
 ### Apply LFS limits
 
 | Resource | Limit |

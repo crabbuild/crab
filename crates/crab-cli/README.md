@@ -66,6 +66,41 @@ git push -u origin HEAD
   After an uncertain create result, inspect the name with `crab repo view`
   before attempting another write.
 
+## Clone and pull through the selected Git remote
+
+After `crab auth login`, copy the HTTPS clone URL from Crab Server. Both
+`https://HOST/OWNER/NAME.git` and `https://HOST/git/OWNER/NAME.git` use
+the login for that host. Git and Git LFS receive a temporary credential
+helper for the operation. You do not need `crab auth setup-git` or bucket
+credentials for these commands.
+
+```sh
+crab clone https://git.example.com/git/team/models.git --branch main
+cd models || exit
+crab pull
+crab pull --remote upstream --branch main
+```
+
+With no `--remote`, pull follows the current branch's fetch upstream, then
+`origin`. The last example assumes a configured remote named `upstream`.
+Push defaults and separate push URLs do not change the fetch destination.
+Use `--branch` to override the tracked branch. The JSON and JSONL results
+report the selected remote, changed path count and native hydration count.
+
+- For HTTPS, install Git LFS for large files. Use `crab clone --lazy` or
+  `crab pull --no-hydrate` to leave newly checked-out LFS files as pointers
+  for that operation. `--eager` requests LFS downloads during clone.
+  These flags do not change future checkout settings.
+- For `crab://`, the native filter setup, lazy checkout and automatic
+  hydration policy apply. Pull hydrates changed pointers from the selected
+  fetch remote even if `crab.toml` lists a different bucket. Use
+  `--no-hydrate` to skip that step. Selective hydration and chunk-index
+  sync are direct storage features.
+- Use `crab repo clone team/models` for server shorthand. A relative path
+  in `crab clone team/models` remains local. URLs without a matching
+  Crab Server login use ordinary Git authentication. A rejected saved
+  login stops the command without trying a different remote.
+
 ## Publish through the selected Git remote
 
 `crab push` and `crab ship` use Git over HTTPS for a signed-in Crab Server
@@ -104,6 +139,13 @@ git lfs install
 git lfs track "*.bin"
 crab ship .gitattributes model.bin -m "Publish model"
 ```
+
+On a supporting server, Crab negotiates Xet chunk transfers for eligible
+LFS uploads. An edit can reuse matching chunks from the last uploaded
+object. Git LFS still handles checkout. During a retry, Crab can reuse
+verified batches while the server session is live. Local transfer receipts
+in `.git/crab/xet` are scoped to the hosted repository and login.
+A completed transfer does not confirm that the branch was updated.
 
 Hosted ship uses Git's index and commits staged changes. Review the index
 before shipping. A failed push leaves the local commit available for retry.
@@ -239,7 +281,7 @@ The command paths from `v1.2.4` and `v2.0.0-alpha.1` have changed. Update script
 
 Use `--recursive` for recursive workflow status. `crab data status` still inspects data sources. Reinstall the supplied Git aliases with `crab install --global --aliases` to update `git crab-status`. Custom aliases are preserved.
 
-The former service login and administration commands have been removed. The CLI rejects `crab.build` and authorities bound to saved service profiles as direct storage destinations. Use `crab repo clone OWNER/NAME` or a Crab Server HTTPS clone URL with Git for hosted repositories.
+The former service login and administration commands have been removed. The CLI rejects `crab.build` and authorities bound to saved service profiles as direct storage destinations. Use `crab repo clone OWNER/NAME` or `crab clone` with the Crab Server HTTPS URL for hosted repositories.
 
 ## Install the CLI
 
@@ -433,7 +475,7 @@ the proof-gated protocol-v2 profile described in Current limitations.
 | Add files through the parallel Crab path | `crab add <patterns>` |
 | Commit and push in one step | `crab ship -m "message"` |
 | Push an existing commit | `crab push` |
-| Pull and hydrate newly fetched pointers | `crab pull` |
+| Pull from the fetch remote and apply its checkout policy | `crab pull` |
 | Pre-fetch data without checkout changes | `crab fetch` |
 | Materialize content | `crab hydrate <patterns>` |
 | Free local disk | `crab dehydrate --all` |

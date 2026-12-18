@@ -99,9 +99,15 @@ Phase I-B begins with remote selection, hosted Git push and ship,
 `--publication` with Git LFS installed. The client receives no bucket
 credentials. The test compares a 129 MiB file and Git commit in a new
 clone. It also verifies remote collisions, recovery from a rejected initial
-push, and refusal to stage oversized files without LFS tracking. Use
-`crab repo clone` and `git pull` for hosted reads in this increment.
-Unified clone and pull, native hosted Xet and resumable sessions remain open.
+push, and refusal to stage oversized files without LFS tracking. Hosted
+reads accept the server HTTPS URL in `crab clone` and the fetch remote in
+`crab pull`. The read scenario checks
+a shallow clone, a mixed checkout whose push target is storage, ordinary
+and lazy Git LFS checkout, and revoked access. The hosted test also checks
+[negotiated Xet uploads](../../../crates/crab-server/docs/git.md#upload-changed-chunks-with-crab),
+a 4 KiB edit, rejection of invalid batches and session recovery. Recovery
+covers object data within a live server process. Ref and expected-tip
+receipts and reconciliation of uncertain Git publication remain open.
 
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
@@ -210,11 +216,11 @@ mode, network probe to select a protocol or retry via a different service.
 | Invocation | Resolution and owner |
 | --- | --- |
 | `crab repo clone team/models` | Resolve a hosted origin and account, validate the server's HTTPS clone URL, then run Git. Do not pass the shorthand through the direct clone wrapper. |
-| `crab clone team/models` | Remove [profile-based expansion](../../../crates/crab-cli/src/cmd/clone.rs). Pass ordinary paths and Git URLs to Git as supplied. A relative path stays local. Use `crab repo clone` for hosted shorthand. Only `crab://` invokes Crab storage setup. |
+| `crab clone team/models` | A relative path stays local. Use `crab repo clone` for hosted shorthand. [Clone](../../../crates/crab-cli/src/cmd/clone.rs) uses a scoped helper for HTTPS clone URLs on signed-in hosts. Other Git sources keep ordinary Git credentials. Only `crab://` invokes storage setup. |
 | `crab configure s3://bucket/models` | [Configure](../../../crates/crab-cli/src/cmd/configure.rs) initializes Git and the remote repository, installs drivers and sets tracking. [Init](../../../crates/crab-cli/src/cmd/init.rs) selects `origin` if absent, otherwise `crab`. Hosted setup must never call this path or repoint an existing storage remote. |
 | Git clone, fetch or push | Git uses its selected transport. HTTPS uses Git credentials. For `crab://`, Git invokes [the remote helper](../../../crates/crab-cli/src/main.rs). Keep protocol streams free of prompts and banners. Preserve configured hooks and Git LFS. |
 | `crab push [REMOTE]`, `crab ship --remote NAME` | [Resolve the Git destination](../../../crates/crab-cli/src/cmd/hosted/publication.rs) before reading project configuration. Use scoped HTTPS credentials for Crab Server or the [native pipeline](../../../crates/crab-cli/src/cmd/push.rs) for `crab://`. [Ship](../../../crates/crab-cli/src/cmd/ship.rs) checks the destination before staging. Preserve `--no-push`. |
-| `crab pull --remote NAME` | [Pull](../../../crates/crab-cli/src/cmd/pull/mod.rs) invokes Git, defaulting to `origin`, then applies worktree hydration policy to changed files unless skipped. It does not use native push selection. For hosted-only checkouts document `git pull`. |
+| `crab pull --remote NAME` | [Pull](../../../crates/crab-cli/src/cmd/pull/mod.rs) selects an explicit fetch remote, the current branch remote or `origin`. Ignore push-only settings. Check the effective fetch URL and use the selected host login or the direct storage URL. Apply native hydration only to changed storage pointers. |
 
 Preserve the [locator](../../../crates/crab-git/src/url.rs) distinction
 between direct buckets and retired service URLs. Reject the reserved
@@ -708,18 +714,33 @@ This phase builds on C and D and uses the repository policies from I.
 A developer can use the same `crab push` and `crab ship` commands in a
 Crab Server clone and a serverless checkout. The selected remote determines
 the transport. Only the server receives hosted credentials and only the
-direct storage client opens a bucket. Large hosted files use Git LFS in the
-first increment. Native Xet transfer to a server requires its own protocol.
+direct storage client opens a bucket. Crab negotiates Xet chunk uploads
+through Git LFS and stores the reconstructed file as a standard LFS object.
 
 | Increment | Contract | Independent verification |
 | --- | --- | --- |
 | I-B.1 Remote selection | Resolve the explicit remote, branch push remote, Git push default, branch remote, then `origin`. Check the configured and effective push URLs before loading any project environment. Reject ambiguous or rewritten destinations. Keep the direct storage selector for checkouts without a Git default. | Use a checkout with HTTPS and `crab://` remotes. Switch the push destination. Test invalid overrides, multiple URLs, a missing login and revocation. No implicit mirroring or cross-transport retry. |
 | I-B.2 Existing local repositories | Add `repo create --source DIR [--remote NAME] [--push]` with the Phase D preflight. Bind publication to the confirmed clone URL and the selected local branch. | Reject a remote collision before creating. Verify that a rejected first push preserves the local history and reports the already-created repository. |
-| I-B.3 Git operations | Keep the native concurrent push and staging pipeline for storage. For HTTPS, pin the login generation, use Git receive and respect branch rules. Hosted ship uses Git filters before committing. Complete pull and clone routing without requiring direct storage configuration. | Verify the commit in a fresh clone. Reject unsupported storage flags before local mutations. Check dry-run, local-only ship, JSON output, protected branches and a failed push after commit. |
+| I-B.3 Git operations | Keep the native concurrent push and staging pipeline for storage. For HTTPS, pin the login generation, use Git receive and respect branch rules. Hosted ship uses Git filters before committing. Use the signed-in HTTPS transport for clone and pull without reading direct storage configuration. Keep Git branch tracking, cancellation and conflict detection. | Verify the commit in a fresh clone. Reject unsupported storage flags before local mutations. Check dry-run, local-only ship, JSON output, protected branches and a failed push after commit. |
 | I-B.4 Large files | Use installed Git LFS filters and pre-push hooks for tracked files. Require the server to verify content before publishing refs. Detect oversized untracked blobs early and explain tracking without rewriting history. | Push a file larger than the [128 MiB Git object limit](../../../crates/crab-server/docs/git.md#apply-receive-limits). Check the pointer in Git and SHA-256 of the reconstructed file. |
 | I-B.5 Native Xet | Add a server-authorized, repository-bound upload session for batched missing-chunk queries, bounded payloads and integrity-checked recipes. Bind content to the repository before publishing refs. Do not expose storage credentials or deduplication results for inaccessible data. | Repeat a large upload, change a small region and measure bytes and requests. Reject corrupt or absent content and verify access revocation before commit. |
 | I-B.6 Recovery | Persist resumable transfer receipts bound to host, repository UUID, account, ref and expected tip. Report transfer progress and reconcile uncertain publication before retry. | Interrupt upload and publication separately. Resume verified bytes only and reject stale refs or changed accounts. |
 | I-B.7 Qualification | Exercise Git history and multi-GB content on RustFS and supported providers. Track per-operation requests, bytes, staging disk, memory and latency under contention. | Run clean and incremental pushes, failed transfers, mixed remotes and cold clones. Verify object IDs, file digests and untouched alternate remotes. |
+
+Hosted clone and pull verify the account and canonical repository before
+Git. Check the selected fetch URL independently of push rewrites. Reject
+a rewritten or multiple fetch URL before handing credentials to Git.
+Use Git LFS checkout filters for content. `clone --lazy` and
+`pull --no-hydrate` set `GIT_LFS_SKIP_SMUDGE` for one child process.
+For storage pulls, keep the native clean filter active and defer smudge
+downloads during the Git subprocess. Otherwise an automatic checkout
+filter can open the project bucket before pull has applied the selected
+fetch URL. After Git completes, hydrate only changed paths matching the
+checkout policy from the selected bucket. Skip this phase for
+`--no-hydrate`. The direct RustFS test changes the project URL to an
+uninitialized repository and verifies the selected remote's bytes.
+Report a single terminal `pull` or `pull.event` result. Its `hydrated`
+field counts native hydration only.
 
 For both a code commit and a large model update, budget one account check
 and one repository detail read per hosted push or ship. The CLI makes zero
@@ -729,9 +750,22 @@ Compare server-side GET, HEAD, LIST, PUT and DELETE counts to ordinary
 Git and Git LFS on the same history. A new 129 MiB LFS object adds 129 MiB
 of client upload and 129 MiB on a full fresh checkout, excluding protocol
 overhead and retries. An unchanged object should add no payload upload.
-Measure server storage overhead separately in I-B.7. For native Xet, bound
-lookup requests by chunk batches and transfer only missing bytes. Keep
-storage and hosted tests in isolated buckets with separate client homes.
+Measure server storage overhead separately in I-B.7. A negotiated upload adds
+one recipe request, one PUT per packed batch of missing chunks and one
+completion request. The local receipt samples the last completed object
+to skip unrelated bases. A matching edit costs at most one additional
+full base read (at most twice the new size) and a full new multipart
+write, with one full object of temporary disk. Count provider range GETs,
+metadata operations and retries separately. No bucket scan or per-chunk
+storage lookup is required. Keep storage and hosted tests in isolated
+buckets with separate client homes.
+
+The 2026-12-17 local Crab Server and RustFS run with Git LFS 3.8.1 sent
+135,266,304 payload bytes in 17 PUTs for a random 129 MiB file and
+52,762 bytes in one PUT after replacing 4 KiB at offset 64 MiB. Pull
+reproduced the new SHA-256. Chunk boundaries vary with content. The test
+checks for one incremental PUT below 2 MiB. These figures exclude recipe
+requests, Git traffic and server-to-storage transfers.
 
 ## Extended server operations
 

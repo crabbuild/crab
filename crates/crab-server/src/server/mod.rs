@@ -98,6 +98,7 @@ pub(crate) struct Server {
     pub(crate) app_admission: Semaphore,
     pub(crate) maintenance_admission: Arc<Semaphore>,
     pub(crate) cancellation: CancellationToken,
+    pub(crate) xet_uploads: crate::git::lfs::xet::Sessions,
     pub(crate) receives: tokio_util::task::TaskTracker,
     pub(crate) auth: Option<Authentication>,
     /// The S3 listener's settings, when this server serves S3.
@@ -172,6 +173,7 @@ impl Server {
             app_admission: Semaphore::new(APP_ADMISSION_CAPACITY),
             maintenance_admission: Arc::new(Semaphore::new(MAINTENANCE_ADMISSION_CAPACITY)),
             cancellation: CancellationToken::new(),
+            xet_uploads: Default::default(),
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
             s3: None,
@@ -685,6 +687,7 @@ pub async fn serve(config: Config) -> Result<()> {
         app_admission: Semaphore::new(APP_ADMISSION_CAPACITY),
         maintenance_admission: Arc::new(Semaphore::new(MAINTENANCE_ADMISSION_CAPACITY)),
         cancellation: cancellation.clone(),
+        xet_uploads: Default::default(),
         receives: tokio_util::task::TaskTracker::new(),
         auth,
         s3: config.s3.clone(),
