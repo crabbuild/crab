@@ -149,7 +149,7 @@ fn ship_json_emits_one_terminal_envelope() {
 }
 
 #[test]
-fn ship_dry_run_auto_detects_crab_remote_when_origin_is_git_remote() {
+fn ship_uses_the_git_push_destination_in_a_mixed_checkout() {
     let dir = repository();
     write_large_model(dir.path());
     let crab_url = origin_url(dir.path());
@@ -160,7 +160,7 @@ fn ship_dry_run_auto_detects_crab_remote_when_origin_is_git_remote() {
                 "remote",
                 "set-url",
                 "origin",
-                "https://github.com/example/repo.git",
+                "https://host.invalid/example/repo.git",
             ],
         ),
         "set Git origin",
@@ -168,6 +168,36 @@ fn ship_dry_run_auto_detects_crab_remote_when_origin_is_git_remote() {
     assert_success(
         &git(dir.path(), &["remote", "add", "crab", &crab_url]),
         "add Crab remote",
+    );
+
+    // A logged-out HTTPS origin must not cause publication to a bucket.
+    let home = tempfile::tempdir().expect("isolated user home");
+    let attempt = || {
+        Command::new(env!("CARGO_BIN_EXE_crab"))
+            .args(["ship", "model.bin", "-m", "stop", "--json"])
+            .current_dir(dir.path())
+            .env("HOME", home.path())
+            .env("CRAB_NO_KEYCHAIN", "1")
+            .output()
+            .expect("ship")
+    };
+    let before = git(dir.path(), &["status", "--porcelain"]).stdout;
+    let denied = attempt();
+    assert_eq!(denied.status.code(), Some(7));
+    assert_eq!(git(dir.path(), &["status", "--porcelain"]).stdout, before);
+
+    assert_success(
+        &git(dir.path(), &["config", "remote.pushDefault", "crab"]),
+        "set push default",
+    );
+    assert_success(
+        &git(dir.path(), &["config", "branch.main.pushRemote", "origin"]),
+        "override push default",
+    );
+    assert_eq!(attempt().status.code(), Some(7));
+    assert_success(
+        &git(dir.path(), &["config", "--unset", "branch.main.pushRemote"]),
+        "remove override",
     );
 
     let output = crab(

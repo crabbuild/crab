@@ -4,8 +4,8 @@
 //! for users who want a simple "stage, commit, and upload" workflow without
 //! thinking in separate git primitives.
 //!
-//! Uses the native `crab push` pipeline for concurrent uploads rather than
-//! shelling out to `git push`.
+//! Hosted repositories use Git filters and hooks. Only direct storage
+//! repositories use Crab's native chunk staging and concurrent upload.
 
 use std::process::Command;
 use std::time::Instant;
@@ -15,6 +15,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::cmd::add::{AddArgs, AddSummary, run_add_without_terminal_output};
+use crate::cmd::hosted::publication::HostedPush;
 use crate::cmd::push::{
     PushArgs, PushSummaryPayload, resolve_push_remote, run_push_without_terminal_output,
 };
@@ -103,8 +104,7 @@ pub struct ShipArgs {
     pub message: String,
     /// Maximum number of concurrent file-processing tasks.
     pub jobs: usize,
-    /// Push to this Git remote name or crab:// URL; auto-detects a Crab remote
-    /// when omitted.
+    /// Git remote or direct crab:// URL selected before staging.
     pub remote: Option<String>,
     /// Push to this branch (default: current branch).
     pub branch: Option<String>,
@@ -121,10 +121,30 @@ pub struct ShipArgs {
 }
 
 /// Run the `crab ship` command: add + commit + push in one shot.
-pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()> {
+pub async fn run_ship(
+    args: &ShipArgs,
+    cancel: &CancellationToken,
+    hosted: Option<&HostedPush>,
+) -> Result<()> {
     let start = Instant::now();
     let style = CliStyle::resolve(args.mode);
-    let resolved_remote = if args.no_push {
+    let publication = if let Some(target) = hosted
+        && !args.no_push
+    {
+        if args.rebase_on_non_fast_forward {
+            return Err(crate::core::error::ServerError::Input(
+                "Automatic rebase requires a storage remote",
+            )
+            .into());
+        }
+        let branch = target.branch(args.branch.as_deref()).await?;
+        Some((target, target.authorize().await?, branch))
+    } else {
+        None
+    };
+    let resolved_remote = if hosted.is_some() {
+        args.remote.clone()
+    } else if args.no_push {
         None
     } else {
         Some(resolve_push_remote(args.remote.as_deref())?)
@@ -132,7 +152,7 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
 
     // Dry-run mode: show what would happen without making changes.
     if args.dry_run {
-        return run_ship_dry_run(args, resolved_remote.as_deref(), cancel).await;
+        return run_ship_dry_run(args, resolved_remote.as_deref(), hosted, cancel).await;
     }
 
     // --- Phase 1: Staging (crab add) ---
@@ -149,7 +169,11 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
     if !args.mode.is_machine() {
         eprintln!("Staging files...");
     }
-    let add_summary = run_add_without_terminal_output(&add_args, cancel).await?;
+    let add_summary = if let Some(target) = hosted {
+        target.stage(&add_args, cancel).await?
+    } else {
+        run_add_without_terminal_output(&add_args, cancel).await?
+    };
 
     let staging_ms = staging_start.elapsed().as_millis() as u64;
 
@@ -160,19 +184,19 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
         eprintln!("Committing...");
     }
 
-    let git_dir = crate::git::discover::discover_git_dir()?;
-    let repo_root = git_dir
-        .parent()
-        .ok_or_else(|| CrabError::Internal("git dir has no parent".into()))?;
+    let context = crate::git::worktree::WorktreeContext::resolve()?;
+    let repo_root = &context.current_worktree_root;
 
-    let mut metadata_paths = Vec::with_capacity(2);
-    if repo_root.join(".gitattributes").exists() {
-        metadata_paths.push(".gitattributes");
+    if hosted.is_none() {
+        let mut metadata_paths = Vec::with_capacity(2);
+        if repo_root.join(".gitattributes").exists() {
+            metadata_paths.push(".gitattributes");
+        }
+        if repo_root.join("crab.toml").exists() {
+            metadata_paths.push("crab.toml");
+        }
+        crate::git::index::stage_paths(repo_root, &metadata_paths)?;
     }
-    if repo_root.join("crab.toml").exists() {
-        metadata_paths.push("crab.toml");
-    }
-    crate::git::index::stage_paths(repo_root, &metadata_paths)?;
 
     let commit_output = Command::new("git")
         .args(["commit", "-m", &args.message])
@@ -206,7 +230,7 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
     let commit_ms = commit_start.elapsed().as_millis() as u64;
     let commit_oid = resolve_head_oid(repo_root)?;
 
-    // --- Phase 3: Push (native concurrent push pipeline) ---
+    // Publish only after the commit is durable.
     let (push_summary, push_ms) = if args.no_push {
         (None, None)
     } else {
@@ -216,9 +240,9 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
             eprintln!("Pushing...");
         }
 
-        let refspec = match &args.branch {
-            Some(b) => vec![b.clone()],
-            None => Vec::new(), // crab push defaults to current branch
+        let refspec = match &publication {
+            Some((_, _, branch)) => vec![format!("{commit_oid}:refs/heads/{branch}")],
+            None => args.branch.iter().cloned().collect(),
         };
 
         let push_args = PushArgs {
@@ -239,7 +263,10 @@ pub async fn run_ship(args: &ShipArgs, cancel: &CancellationToken) -> Result<()>
             jsonl: args.mode == OutputMode::Jsonl,
         };
 
-        let summary = run_push_without_terminal_output(&push_args, cancel).await?;
+        let summary = match publication {
+            Some((target, generation, _)) => target.publish(&push_args, generation, cancel).await?,
+            None => run_push_without_terminal_output(&push_args, cancel).await?,
+        };
 
         (Some(summary), Some(push_start.elapsed().as_millis() as u64))
     };
@@ -355,6 +382,7 @@ fn resolve_head_oid(repo_root: &std::path::Path) -> Result<String> {
 async fn run_ship_dry_run(
     args: &ShipArgs,
     resolved_remote: Option<&str>,
+    hosted: Option<&HostedPush>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     // Run add in dry-run mode to show what would be staged.
@@ -370,7 +398,11 @@ async fn run_ship_dry_run(
         eprintln!("Dry run — showing what would be shipped:\n");
         eprintln!("=== Files to stage ===");
     }
-    let add_summary = run_add_without_terminal_output(&add_args, cancel).await?;
+    let add_summary = if let Some(target) = hosted {
+        target.stage(&add_args, cancel).await?
+    } else {
+        run_add_without_terminal_output(&add_args, cancel).await?
+    };
 
     if args.mode.is_machine() {
         emit_json(

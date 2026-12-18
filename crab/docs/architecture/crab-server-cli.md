@@ -23,8 +23,8 @@ for availability. Git and the documented GitHub CLI workflows remain supported.
 | Authorize | `crab auth login --hostname git.example.com --with-token` and `crab auth setup-git` | Existing cloud credential chain or `crab storage auth login --provider PROVIDER` for provider OIDC |
 | Create | `crab repo create team/models --private` | In the project, `crab configure s3://bucket/models`. GCS and Azure use `gs://` and `azure://`. |
 | Clone | `crab repo clone team/models` | `crab clone --lazy crab://bucket/models` |
-| Stage and commit | `git add` and `git commit` | `crab add` and `git commit`, or `crab ship` to include push |
-| Exchange commits | Git fetch, pull and push via HTTPS | Git fetch, pull and push via `git-remote-crab`. Also support native `crab push` and the `crab pull` wrapper with hydration policy. |
+| Stage and commit | `git add` and `git commit`, or `crab ship` to include push | `crab add` and `git commit`, or `crab ship` to include push |
+| Exchange commits | Git fetch, pull and push via HTTPS, including `crab push` | Git fetch, pull and push via `git-remote-crab`. Also support native `crab push` and the `crab pull` wrapper with hydration policy. |
 | Inspect | `crab repo view`, `crab pr status` | `crab storage status`, `crab storage cache stats`, `crab hydrate`, `crab dehydrate` |
 
 Server developers need no bucket credentials. Direct users need no hosted
@@ -223,8 +223,11 @@ creates a repository with a new server-side request ID. It defaults to an
 empty repository. Use `--add-readme`, `--license` and `--gitignore` for
 initial files from the native catalog. After a lost
 reply, look up the expected name and report uncertainty about ownership of
-the write. Never retry creation blindly. Add `--clone`, then `--source`,
-`--remote` and `--push` as explicit Git steps with separate outcomes.
+the write. Never retry creation blindly. Use either `--clone` or `--source DIR`.
+For an existing worktree, check the remote name and optional committed
+branch before creation. Attach the new repository as `--remote NAME`
+(default `origin`) and publish the selected commit only with `--push`.
+Report a failed attach or push separately from repository creation.
 Reject `--internal` because Crab supports private and public visibility.
 
 For lists, request only `nameWithOwner`, `description`, `visibility`,

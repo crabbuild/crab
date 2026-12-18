@@ -7,8 +7,10 @@ mod git;
 mod issue;
 mod label;
 mod pr;
+pub mod publication;
 mod repo;
 mod repo_admin;
+mod source;
 
 use clap::{Args, Subcommand};
 use crab_auth::token_cache::{ServerLogin, ServerLogins};

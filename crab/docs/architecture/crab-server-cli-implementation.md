@@ -93,6 +93,16 @@ during initial publication. Run the two scenarios sequentially in fresh
 buckets. A lost creation response can follow publication, so inspect the
 expected name before submitting another create.
 
+Phase I-B begins with remote selection, hosted Git push and ship,
+[`repo create --source DIR [--remote NAME] [--push]`](../../../crates/crab-cli/src/cmd/hosted/source.rs) and
+[Git LFS qualification](../../scripts/e2e/hosted_publication.py). Use
+`--publication` with Git LFS installed. The client receives no bucket
+credentials. The test compares a 129 MiB file and Git commit in a new
+clone. It also verifies remote collisions, recovery from a rejected initial
+push, and refusal to stage oversized files without LFS tracking. Use
+`crab repo clone` and `git pull` for hosted reads in this increment.
+Unified clone and pull, native hosted Xet and resumable sessions remain open.
+
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
 operations, packaged upgrades and the extended domains in J–N.
@@ -120,6 +130,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --moto
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --collaboration
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --publication
 export PLAYWRIGHT_BROWSERS_PATH="$TMPDIR/crab-browsers"
 packages/ui/node_modules/.bin/playwright install chromium --only-shell
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
@@ -164,7 +175,8 @@ alone as success. Keep deferred families out of the parser.
 Installed executable
   ├─ git-remote-crab → validate direct locator → storage provider
   ├─ mount helpers, Git filters, selected Git forwarding → existing protocols
-  ├─ configure / add / push / ship / hydrate → existing storage and Git pipelines
+  ├─ configure / add / hydrate → direct storage
+  ├─ push / ship → selected Git remote → authenticated HTTPS or direct storage
   ├─ clone / pull → existing Git wrapper and applicable hydration policy
   ├─ storage / data → relocated handlers with existing provider credentials
   └─ hosted command → parse → select origin, account and target → execute → verify → render
@@ -201,7 +213,7 @@ mode, network probe to select a protocol or retry via a different service.
 | `crab clone team/models` | Remove [profile-based expansion](../../../crates/crab-cli/src/cmd/clone.rs). Pass ordinary paths and Git URLs to Git as supplied. A relative path stays local. Use `crab repo clone` for hosted shorthand. Only `crab://` invokes Crab storage setup. |
 | `crab configure s3://bucket/models` | [Configure](../../../crates/crab-cli/src/cmd/configure.rs) initializes Git and the remote repository, installs drivers and sets tracking. [Init](../../../crates/crab-cli/src/cmd/init.rs) selects `origin` if absent, otherwise `crab`. Hosted setup must never call this path or repoint an existing storage remote. |
 | Git clone, fetch or push | Git uses its selected transport. HTTPS uses Git credentials. For `crab://`, Git invokes [the remote helper](../../../crates/crab-cli/src/main.rs). Keep protocol streams free of prompts and banners. Preserve configured hooks and Git LFS. |
-| `crab push [REMOTE]`, `crab ship --remote NAME` | Use [native selection](../../../crates/crab-cli/src/cmd/push.rs). Explicit target first, then a `crab://` upstream, a compatible remote named `crab`, then the sole compatible remote. Reject ambiguity or an HTTPS target. [Ship](../../../crates/crab-cli/src/cmd/ship.rs) validates a push target before staging or committing. Preserve `--no-push`. |
+| `crab push [REMOTE]`, `crab ship --remote NAME` | [Resolve the Git destination](../../../crates/crab-cli/src/cmd/hosted/publication.rs) before reading project configuration. Use scoped HTTPS credentials for Crab Server or the [native pipeline](../../../crates/crab-cli/src/cmd/push.rs) for `crab://`. [Ship](../../../crates/crab-cli/src/cmd/ship.rs) checks the destination before staging. Preserve `--no-push`. |
 | `crab pull --remote NAME` | [Pull](../../../crates/crab-cli/src/cmd/pull/mod.rs) invokes Git, defaulting to `origin`, then applies worktree hydration policy to changed files unless skipped. It does not use native push selection. For hosted-only checkouts document `git pull`. |
 
 Preserve the [locator](../../../crates/crab-git/src/url.rs) distinction
@@ -213,7 +225,7 @@ bucket or guess an HTTPS repository. Do not classify a direct bucket by
 the list of signed-in Crab Server hosts.
 
 In a checkout with HTTPS `origin` and `crab://` remote `crab`, use
-`git push origin main` for hosted Git and `crab push crab main` for storage.
+`crab push origin main` for hosted Git and `crab push crab main` for storage.
 Use `crab pull --remote crab --branch main` for the latter. A hosted
 `repo set-default` must leave Git upstreams and storage settings untouched.
 For CLI-initiated hosted writes validate the effective Git push destination,
@@ -690,6 +702,37 @@ the accepted commit is reachable on the base branch. Advance the source
 branch before cleanup and verify its new tip survives. Confirm a successful
 cleanup by querying remote refs independently.
 
+### Phase I-B. Unified hosted and serverless publication
+
+This phase builds on C and D and uses the repository policies from I.
+A developer can use the same `crab push` and `crab ship` commands in a
+Crab Server clone and a serverless checkout. The selected remote determines
+the transport. Only the server receives hosted credentials and only the
+direct storage client opens a bucket. Large hosted files use Git LFS in the
+first increment. Native Xet transfer to a server requires its own protocol.
+
+| Increment | Contract | Independent verification |
+| --- | --- | --- |
+| I-B.1 Remote selection | Resolve the explicit remote, branch push remote, Git push default, branch remote, then `origin`. Check the configured and effective push URLs before loading any project environment. Reject ambiguous or rewritten destinations. Keep the direct storage selector for checkouts without a Git default. | Use a checkout with HTTPS and `crab://` remotes. Switch the push destination. Test invalid overrides, multiple URLs, a missing login and revocation. No implicit mirroring or cross-transport retry. |
+| I-B.2 Existing local repositories | Add `repo create --source DIR [--remote NAME] [--push]` with the Phase D preflight. Bind publication to the confirmed clone URL and the selected local branch. | Reject a remote collision before creating. Verify that a rejected first push preserves the local history and reports the already-created repository. |
+| I-B.3 Git operations | Keep the native concurrent push and staging pipeline for storage. For HTTPS, pin the login generation, use Git receive and respect branch rules. Hosted ship uses Git filters before committing. Complete pull and clone routing without requiring direct storage configuration. | Verify the commit in a fresh clone. Reject unsupported storage flags before local mutations. Check dry-run, local-only ship, JSON output, protected branches and a failed push after commit. |
+| I-B.4 Large files | Use installed Git LFS filters and pre-push hooks for tracked files. Require the server to verify content before publishing refs. Detect oversized untracked blobs early and explain tracking without rewriting history. | Push a file larger than the [128 MiB Git object limit](../../../crates/crab-server/docs/git.md#apply-receive-limits). Check the pointer in Git and SHA-256 of the reconstructed file. |
+| I-B.5 Native Xet | Add a server-authorized, repository-bound upload session for batched missing-chunk queries, bounded payloads and integrity-checked recipes. Bind content to the repository before publishing refs. Do not expose storage credentials or deduplication results for inaccessible data. | Repeat a large upload, change a small region and measure bytes and requests. Reject corrupt or absent content and verify access revocation before commit. |
+| I-B.6 Recovery | Persist resumable transfer receipts bound to host, repository UUID, account, ref and expected tip. Report transfer progress and reconcile uncertain publication before retry. | Interrupt upload and publication separately. Resume verified bytes only and reject stale refs or changed accounts. |
+| I-B.7 Qualification | Exercise Git history and multi-GB content on RustFS and supported providers. Track per-operation requests, bytes, staging disk, memory and latency under contention. | Run clean and incremental pushes, failed transfers, mixed remotes and cold clones. Verify object IDs, file digests and untouched alternate remotes. |
+
+For both a code commit and a large model update, budget one account check
+and one repository detail read per hosted push or ship. The CLI makes zero
+direct bucket requests for hosted remotes and does no idle polling.
+Creation reuses its authenticated response for the initial push.
+Compare server-side GET, HEAD, LIST, PUT and DELETE counts to ordinary
+Git and Git LFS on the same history. A new 129 MiB LFS object adds 129 MiB
+of client upload and 129 MiB on a full fresh checkout, excluding protocol
+overhead and retries. An unchanged object should add no payload upload.
+Measure server storage overhead separately in I-B.7. For native Xet, bound
+lookup requests by chunk batches and transfer only missing bytes. Keep
+storage and hosted tests in isolated buckets with separate client homes.
+
 ## Extended server operations
 
 Each row is a server change, client change and binary test, in that order.
@@ -704,6 +747,7 @@ after enrichment and before publication.
 | --- | --- | --- |
 | I. Repository administration after D | Expose `repo edit/rename/archive/unarchive` through guarded metadata, name and archive operations. Use current field versions. Add initial-file options to creation from the native template catalog. Support `repo gitignore` and `repo license` list/view only for that catalog. Wrap [fork creation](../../../crates/crab-server/src/git_import/mod.rs) and [sync](../../../crates/crab-server/src/api/fork_sync.rs) with preview and captured upstream/fork OIDs. | Clone an initialized repo and check file contents. Rename without changing UUID, deny push while archived, then unarchive. Fork and fast-forward from upstream. Reject diverged tips and stale versions. |
 | I. Deletion after guarded identity is available | Add a deletion preview and conditional submit. Return UUID, canonical name, version, eligibility and private-fork impact from [deletion](../../../crates/crab-server/src/api/repository_deletion.rs). Require `delete_repo`, current rights, explicit target and confirmation. Abort on any change in confirmed identity or scope of deletion. | Deny personal repositories, wrong roles and missing scope. Race rename/name reuse. Confirm deletion removes only intended catalog entries and exercise restoration through the existing organization UI. |
+| [I-B. Publication](#phase-i-b-unified-hosted-and-serverless-publication) after C and D | Select the transport by Git remote and keep hosted writes under server policy. | Compare commit IDs and payload digests in fresh hosted and direct checkouts. |
 | J. Collaboration after F and G | Add repository-scoped `issue develop/lock/unlock/pin/unpin/transfer`, `pr lock/unlock/update-branch`, reviewer requests, base change, inline/pending review and [auto-merge](../../../crates/crab-server/src/api/pulls/auto_merge/mod.rs) as separate operations. Bind source, destination, author and comparison to current revisions. | Inspect created branch and linked issue, transferred destination and old link. Verify a locked discussion blocks an unauthorized reply. Review a specific diff position. Race reviewer removal, tip movement and revocation during queued merge. |
 | K. Browse and discovery after D and F | Map `repo read-dir/read-file` to commit-pinned tree/blob reads. Expose `search code/repos`, workspace `search issues/prs` and `status` through [catalog, search and personal work](../../../crates/crab-server/src/api/mod.rs). Use server cursors and honor indexing. | Compare bytes to Git at the pinned commit. Detect changed cursors, disabled indexing and mid-page revocation. A user's inbox must exclude inaccessible repositories without enumerating them client-side. |
 | L. Planning and policy after F | Add `project` list/view/create/edit/copy/close, field and item commands, links and templates only for supported [repository](../../../crates/crab-server/src/api/projects/mod.rs) or [organization](../../../crates/crab-server/src/api/organizations/projects/mod.rs) scope. Preserve item versions and collection revisions. Add `ruleset list/view/check` with server-computed inherited policy. | Read a CLI-created board in the UI. Simultaneously edit one item and show a conflict. Verify redaction on a linked private issue. Compare an effective rule result with a real protected push. |
@@ -918,7 +962,7 @@ wrong service. Use one home for coexistence and separate homes for witnesses.
 | Log into a server and a provider in both orders. Run each logout separately, including `storage auth logout --all`. Revoke each credential at its issuer. | Independently check private Git/API access and an uncached bucket read. Only targeted credentials lose access. Ambient cloud credentials stay external. No credential appears in URLs, logs or the other store. |
 | Give a server the same host string as a direct bucket. Test a local `team/models` path with a stale profile for another authority. Try reserved and previously configured service locators. | `repo clone` reaches HTTPS, direct clone reaches storage and local paths stay local. Retired locators fail before any network or store access. Provider and hosted records remain unchanged. |
 | Configure HTTPS `origin` plus direct `crab` without mirror hooks. Push distinct small text commits to separate test branches with Git and native Crab. Pull each explicitly. Run `repo view` and `storage status`. | Independent remote ref listings show only the intended branch on each destination. The hosted view resolves HTTPS. Storage status stays local. Repeat with the remote names exchanged and explicit targets. |
-| Test [push selection](../../../crates/crab-cli/src/cmd/push_tests.rs) with two unrelated storage remotes, two hosted remotes, a changed default URL and a conflicting push URL. Try `crab ship --remote origin` with HTTPS origin. | Ambiguous selections fail without prompting in scripts. An explicit valid selection works. Invalid ship leaves index and HEAD untouched. A hosted write never follows a changed or additional destination. |
+| Test [push selection](../../../crates/crab-cli/src/cmd/push_tests.rs) with two unrelated storage remotes, two hosted remotes, a changed default URL and a conflicting push URL. Try `crab ship --remote origin` with both valid and revoked HTTPS logins. | Ambiguous selections fail without prompting in scripts. An explicit valid selection works. Invalid ship leaves index and HEAD untouched. A hosted write never follows a changed or additional destination. |
 | Enable mirror mode deliberately on an isolated pair. Push via the collaboration remote, then deny direct publication and retry with another commit. Also deny the hosted push after a successful storage write. | Check the hook's exact ref batch. Storage failure blocks collaboration publication. Hosted rejection leaves the published storage ref observable. No recursive invocation or implicit rollback. |
 | Disconnect the server, then restore it and deny only client access to direct storage. Add conflicting project environment settings. | The serverless round trip succeeds offline from the server. A hosted-only clone, push and API read still succeed without client storage access. A failed path never retries with the other credentials. |
 
