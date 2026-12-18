@@ -15,41 +15,22 @@ pub struct HostedPush {
     full: String,
 }
 
-fn config(key: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["config", "--get", key])
-        .output()?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    if !output.status.success() {
-        return Err(Error::Git("Cannot read Git push configuration"));
-    }
-    let value = String::from_utf8(output.stdout)
-        .map_err(|_| Error::Input("Expected UTF-8 Git configuration"))?;
-    let value = value.strip_suffix('\n').unwrap_or(&value);
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return Err(Error::Input("Invalid Git push configuration"));
-    }
-    Ok(Some(value.to_owned()))
-}
-
 fn default_remote(local_only: bool) -> crate::core::error::Result<String> {
     let branch = push::current_branch();
     if let Some(branch) = &branch
-        && let Some(name) = config(&format!("branch.{branch}.pushRemote"))?
+        && let Some(name) = git::remote_config(&format!("branch.{branch}.pushRemote"))?
     {
         return Ok(name);
     }
-    if let Some(name) = config("remote.pushDefault")? {
+    if let Some(name) = git::remote_config("remote.pushDefault")? {
         return Ok(name);
     }
     if let Some(branch) = branch
-        && let Some(name) = config(&format!("branch.{branch}.remote"))?
+        && let Some(name) = git::remote_config(&format!("branch.{branch}.remote"))?
     {
         return Ok(name);
     }
-    if local_only || config("remote.origin.url")?.is_some() {
+    if local_only || git::remote_config("remote.origin.url")?.is_some() {
         return Ok("origin".into());
     }
     // Keep serverless checkouts with no origin usable. Never retry a selected
@@ -58,20 +39,8 @@ fn default_remote(local_only: bool) -> crate::core::error::Result<String> {
 }
 
 pub(super) fn check_url(root: &Path, remote: &str, url: &str) -> Result<()> {
-    for push in [false, true] {
-        let mut git = Command::new("git");
-        git.current_dir(root).args(["remote", "get-url", "--all"]);
-        if push {
-            git.arg("--push");
-        }
-        let output = git.args(["--", remote]).output()?;
-        if !output.status.success() || output.stdout != format!("{url}\n").as_bytes() {
-            return Err(Error::Input(
-                "Expected a single unchanged Git fetch and push URL. Check pushurl and Git URL rewrites.",
-            ));
-        }
-    }
-    Ok(())
+    git::check_remote_url(root, remote, url, false)?;
+    git::check_remote_url(root, remote, url, true)
 }
 
 /// Pin the chosen name for both transports. Local-only ship needs no login.
@@ -90,7 +59,7 @@ pub fn route(
     if name.starts_with('-') || name.contains("://") || name.chars().any(char::is_control) {
         return Err(Error::Input("Choose a configured Git remote or a crab:// URL").into());
     }
-    let url = config(&format!("remote.{name}.url"))?;
+    let url = git::remote_config(&format!("remote.{name}.url"))?;
     if local_only && !url.as_deref().is_some_and(|u| u.starts_with("https://")) {
         return Ok(None);
     }
@@ -338,12 +307,27 @@ pub(super) async fn push_command(
     let mut cmd = git::transport(host, generation, url, root).await?;
     // A commit hook can change the remote between ship's preflight and push.
     check_url(root, remote, url)?;
+    let (_, full) = repo::remote(url).ok_or(Error::Input("Invalid hosted remote"))?;
+    let executable = std::env::current_exe()?;
+    let path = executable
+        .to_str()
+        .ok_or(Error::Input("Invalid Crab executable path"))?;
     let endpoint = format!("{url}/info/lfs");
     cmd.args([
         "-c",
         &format!("lfs.pushurl={endpoint}"),
         "-c",
         &format!("remote.{remote}.lfspushurl={endpoint}"),
+        "-c",
+        "lfs.standalonetransferagent=",
+        "-c",
+        &format!("lfs.customtransfer.crab-xet.path={path}"),
+        "-c",
+        &format!("lfs.customtransfer.crab-xet.args=auth xet-transfer --hostname {host} --generation {generation} --repo {full}"),
+        "-c",
+        "lfs.customtransfer.crab-xet.direction=upload",
+        "-c",
+        "lfs.customtransfer.crab-xet.concurrent=false",
         "push",
         "--porcelain",
         "--no-recurse-submodules",

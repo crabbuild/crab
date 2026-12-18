@@ -1,4 +1,4 @@
-use super::{Error, Result, authority, snapshot};
+use super::{Client, Error, Result, authority, repo, snapshot};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -69,8 +69,9 @@ pub(super) fn credential(
     Ok(())
 }
 
-fn helper(host: &str) -> Result<String> {
-    // Git appends the operation to this POSIX shell snippet, including on Git for Windows.
+// Git invokes both credential helpers and process filters with a POSIX shell,
+// including on Git for Windows.
+pub(crate) fn quoted_executable() -> Result<String> {
     let path = std::env::current_exe()?;
     let path = path
         .to_str()
@@ -78,9 +79,13 @@ fn helper(host: &str) -> Result<String> {
         .ok_or(Error::Input("Git requires a UTF-8 executable path"))?;
     #[cfg(windows)]
     let path = path.replace('\\', "/");
+    Ok(format!("'{}'", path.replace('\'', "'\"'\"'")))
+}
+
+fn helper(host: &str) -> Result<String> {
+    let executable = quoted_executable()?;
     Ok(format!(
-        "!'{}' auth git-credential --hostname '{host}'",
-        path.replace('\'', "'\"'\"'")
+        "!{executable} auth git-credential --hostname '{host}'"
     ))
 }
 
@@ -133,6 +138,76 @@ pub(super) async fn configure(host: &str, install: bool) -> Result<()> {
         return Err(Error::Git("Cannot install the Crab Git helper"));
     }
     Ok(())
+}
+
+pub(crate) fn remote_config(key: &str) -> Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .args(["config", "--get", key])
+        .output()?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        return Err(Error::Git("Cannot read Git remote configuration"));
+    }
+    let value = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Input("Expected UTF-8 Git configuration"))?;
+    let value = value.strip_suffix('\n').unwrap_or(&value);
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(Error::Input("Invalid Git remote configuration"));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+pub(crate) fn check_remote_url(root: &Path, remote: &str, url: &str, push: bool) -> Result<()> {
+    let mut git = std::process::Command::new("git");
+    git.current_dir(root).args(["remote", "get-url", "--all"]);
+    if push {
+        git.arg("--push");
+    }
+    let output = git.args(["--", remote]).output()?;
+    if !output.status.success() || output.stdout != format!("{url}\n").as_bytes() {
+        return Err(Error::Input(if push {
+            "Expected a single unchanged Git push URL. Check pushurl and Git URL rewrites."
+        } else {
+            "Expected a single unchanged Git fetch URL. Check remote URLs and Git URL rewrites."
+        }));
+    }
+    Ok(())
+}
+
+// An ordinary Git host never receives Crab credentials. Once a login
+// matches, a failed account or repository check must stop this read.
+pub(crate) async fn read_transport(
+    root: &Path,
+    url: &str,
+    remote: &str,
+    skip_smudge: Option<bool>,
+) -> Result<Option<Command>> {
+    let Some((host, full)) = repo::remote(url) else {
+        return Ok(None);
+    };
+    let accounts = snapshot()?;
+    let Some(login) = accounts.get(&host) else {
+        return Ok(None);
+    };
+    let client = Client::new(&host, &login.token)?;
+    client.verify(login).await?;
+    repo::lookup(&client, &full).await?;
+    let mut cmd = transport(&host, login.generation, url, root).await?;
+    // Keep the checkout's LFS downloads on the same repository even when
+    // another remote or .lfsconfig supplies a different endpoint.
+    let endpoint = format!("{url}/info/lfs");
+    cmd.args([
+        "-c",
+        &format!("lfs.url={endpoint}"),
+        "-c",
+        &format!("remote.{remote}.lfsurl={endpoint}"),
+    ]);
+    if let Some(skip) = skip_smudge {
+        cmd.env("GIT_LFS_SKIP_SMUDGE", if skip { "1" } else { "0" });
+    }
+    Ok(Some(cmd))
 }
 
 pub(super) async fn clone_repo(
