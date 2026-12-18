@@ -14,6 +14,7 @@ mod pr_review;
 mod pr_workflow;
 mod project;
 pub mod publication;
+mod release;
 mod repo;
 mod repo_admin;
 mod ruleset;
@@ -94,6 +95,13 @@ pub enum Command {
         org: Option<Uuid>,
         #[command(subcommand)]
         action: project::Project,
+    },
+    /// Publish Git releases and transfer verified assets on Crab Server.
+    Release {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: release::Release,
     },
     /// Inspect local and inherited repository rules.
     Ruleset {
@@ -269,6 +277,7 @@ impl Command {
             Self::Label { target, .. }
             | Self::Issue { target, .. }
             | Self::Project { target, .. }
+            | Self::Release { target, .. }
             | Self::Ruleset { target, .. }
             | Self::Pr { target, .. }
             | Self::Search { target, .. } => OutputMode::from_flags(target.options.json, false),
@@ -293,6 +302,7 @@ impl Command {
             Self::Issue { action, .. } => action.schema(),
             Self::Pr { action, .. } => action.schema(),
             Self::Project { action, .. } => action.schema(),
+            Self::Release { action, .. } => action.schema(),
             Self::Ruleset { action, .. } => action.schema(),
             Self::Search { action, .. } => action.schema(),
             Self::Status { .. } => "server.status",
@@ -327,6 +337,7 @@ impl Command {
                 org,
                 action,
             } => action.run(&target, org, schema).await,
+            Self::Release { target, action } => action.run(&target, schema).await,
             Self::Ruleset { target, action } => action.run(&target, schema).await,
             Self::Search { target, action } => action.run(&target, schema).await,
             Self::Status { options, feed } => feed.run(&options, schema).await,

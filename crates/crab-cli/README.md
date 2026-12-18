@@ -471,6 +471,53 @@ direct-update restriction for this account, and a classic protection indicator.
 A successful check means the policy was read. Git still evaluates the actual
 change, including force pushes, commit ancestry and current permissions.
 
+## Publish a Git release
+
+Use `crab release` with a Crab Server login and a token with the `repo`
+scope. Run inside a hosted checkout or add `-R OWNER/NAME`. Dataset manifests
+stay under `crab data release`.
+
+```sh
+crab release list --limit 10 --json
+crab release create v1.0 --target main --draft --title "First release" --notes "Initial build"
+crab release view v1.0 --json
+crab release upload v1.0 dist/build.zip --version 1 --request-id "$(uuidgen)"
+crab release edit v1.0 --version 2 --publish
+crab release download v1.0 build.zip --dir downloads
+```
+
+The example assumes an existing `downloads` directory and no intervening
+changes. Read `data.version` from the last response before each change.
+`list` returns one page. Pass `--cursor` with `data.next` and keep the same
+`--query` filter. Use `view 42 --number` to select release number 42.
+Without `--number`, even a numeric argument selects a tag.
+
+Creation resolves the default branch or `--target` (branch, tag or full
+commit ID) once. Only writers see drafts. Publishing creates the tag at the
+recorded commit or checks that the existing tag resolves to it. Edit notes
+with `--notes`, change the title with `--title` or clear the prerelease flag
+with `--prerelease=false`.
+
+For recoverable automation, save a UUID before `create` or `upload` and
+pass it as `--request-id`. Pin the full commit for create retries. After
+an interruption, inspect `release view TAG --json`. Retry the same upload
+with the original request ID, version, filename, content type and bytes.
+To abandon a pending reservation, use `release delete-asset TAG --pending UUID
+--version N --yes`.
+
+Uploads accept one regular file up to 512 MiB. Use `--name` and
+`--content-type` to override the basename and `application/octet-stream`.
+Downloads take an exact asset name. The CLI verifies size and SHA-256 before
+publishing the file and refuses overwrites. Supply `--sha256 HEX` to require
+an independently obtained checksum.
+
+```sh
+crab release delete-asset v1.0 build.zip --version 3 --yes
+crab release delete v1.0 --version 4 --yes
+```
+
+Deleting a release keeps its Git tag.
+
 ## Upgrade serverless commands
 
 The command paths from `v1.2.4` and `v2.0.0-alpha.1` have changed. Update scripts and shell completions together with the binary. Existing `crab://bucket/prefix` remotes, Git filters and data formats stay in place.

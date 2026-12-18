@@ -432,7 +432,6 @@ fn retired_commands_cannot_select_a_service_or_change_local_state() {
             "managed",
             "cache",
             "workflow",
-            "release",
             "run",
         ] {
             let error = Cli::try_parse_from(["crab", command]).err().unwrap();
@@ -1294,6 +1293,14 @@ fn hosted_planning_commands_select_versioned_schemas_and_reject_ambiguous_writes
             "project item-delete ID --id ID --version 1",
             "project link ID --org ID --version 1 --repository ID",
             "project unlink ID --org ID --version 2 --repository ID",
+            "release list -R dev/cli --limit 3 --cursor 4",
+            "release view 1 --number",
+            "release create v1 --target main --draft --request-id ID",
+            "release edit v1 --version 1 --publish",
+            "release delete v1 --version 2 --yes",
+            "release upload v1 build.zip --version 1 --request-id ID",
+            "release download v1 build.zip --dir out",
+            "release delete-asset v1 build.zip --version 2 --yes",
             "ruleset list -R dev/cli",
             "ruleset view ID --inherited",
             "ruleset check main",
@@ -1328,6 +1335,13 @@ fn hosted_planning_commands_select_versioned_schemas_and_reject_ambiguous_writes
             "project item-delete ID --id ID",
             "project item-list ID --revision 2",
             "project delete ID",
+            "release publish",
+            "release edit v1 --version 1",
+            "release edit v1 --publish",
+            "release delete v1 --version 1",
+            "release upload v1 build.zip --version 0",
+            "release delete-asset v1 build.zip --yes",
+            "release list --limit 51",
             "ruleset check",
         ] {
             let args = line.replace("ID", id);

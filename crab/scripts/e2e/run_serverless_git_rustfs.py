@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --discussions | --discovery | --planning]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --discussions | --discovery | --planning | --releases]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -246,13 +246,17 @@ if __name__ == "__main__":
                           help="Check pinned reads, workspace search and inbox revocation")
     scenario.add_argument("--planning", dest="scenario", action="store_const", const="planning",
                           help="Exercise projects, linked issue privacy and inherited push rules")
+    scenario.add_argument("--releases", dest="scenario", action="store_const", const="releases",
+                          help="Check Git release publication and streamed asset recovery")
     args = parser.parse_args()
     if (args.moto or args.scenario) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
-    if args.scenario == "planning":
+    if args.scenario == "releases":
+        print("Hosted releases, protected drafts and verified transfers passed")
+    elif args.scenario == "planning":
         print("Hosted project planning and protected pushes passed")
     elif args.scenario == "discovery":
         print("Hosted browsing, search and personal work passed")

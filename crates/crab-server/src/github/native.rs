@@ -7,7 +7,7 @@
 use axum::{
     Router,
     body::Body,
-    http::{HeaderValue, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     response::Response,
 };
 use serde_json::Value;
@@ -150,12 +150,6 @@ impl Native {
         body: Option<&Value>,
     ) -> Outcome<Response> {
         let mut request = Request::builder().method(method).uri(path);
-        if let Some(host) = &self.host {
-            request = request.header(header::HOST, host);
-        }
-        if let Some(repository) = repository {
-            request = request.header("x-crab-repository-id", repository.to_string());
-        }
         let body = match body {
             Some(body) => {
                 request = request.header(header::CONTENT_TYPE, "application/json");
@@ -166,6 +160,53 @@ impl Native {
             }
             None => Body::empty(),
         };
+        self.forward(request, repository, body).await
+    }
+
+    // Keep both bodies attached to native admission and cancellation. Only
+    // transfer metadata crosses the boundary, never credentials or cookies.
+    pub(super) async fn stream(
+        &self,
+        method: Method,
+        path: &str,
+        repository: Uuid,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Outcome<Response> {
+        let mut request = Request::builder().method(method).uri(path);
+        for key in [
+            header::CONTENT_LENGTH,
+            header::CONTENT_TYPE,
+            header::CONTENT_ENCODING,
+            header::RANGE,
+        ] {
+            if let Some(value) = headers.get(&key) {
+                request = request.header(key, value);
+            }
+        }
+        let response = self.forward(request, Some(repository), body).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|_| super::unavailable())?;
+        Err(failure(status, &bytes))
+    }
+
+    async fn forward(
+        &self,
+        mut request: axum::http::request::Builder,
+        repository: Option<Uuid>,
+        body: Body,
+    ) -> Outcome<Response> {
+        if let Some(host) = &self.host {
+            request = request.header(header::HOST, host);
+        }
+        if let Some(repository) = repository {
+            request = request.header("x-crab-repository-id", repository.to_string());
+        }
         let mut request = request
             .body(body)
             .map_err(|_| Failure::invalid("Invalid request"))?;

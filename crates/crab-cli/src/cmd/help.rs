@@ -10,8 +10,8 @@ pub const COMMAND_SECTIONS: &[(&str, &[&str])] = &[
     (
         "Crab Server",
         &[
-            "auth", "repo", "org", "label", "issue", "pr", "project", "ruleset", "search",
-            "status", "api",
+            "auth", "repo", "org", "label", "issue", "pr", "project", "ruleset", "release",
+            "search", "status", "api",
         ],
     ),
     (
