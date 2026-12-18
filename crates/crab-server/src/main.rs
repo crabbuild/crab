@@ -20,6 +20,9 @@ fn main() -> crab_server::Result<std::process::ExitCode> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--sql-worker")) {
         return Ok(sql_worker::main());
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--actions-guard")) {
+        return Ok(crab_server::actions_guard());
+    }
     // Native Git publication can exceed Tokio's default worker stack. Keep
     // valid pushes from aborting the process, including in unoptimized builds.
     const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
