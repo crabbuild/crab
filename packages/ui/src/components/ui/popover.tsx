@@ -1,4 +1,5 @@
 import * as React from "react";
+import { OverlayContainer } from "./overlay-container";
 import { OverlayVisibility, useOverlayState } from "./use-overlay-state";
 import { cn } from "@/lib/utils";
 import { Popover as PopoverPrimitive } from "radix-ui";
@@ -24,12 +25,13 @@ function PopoverContent({
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Content> &
   Pick<React.ComponentProps<typeof PopoverPrimitive.Portal>, "container">) {
+  const preferred = React.useContext(OverlayContainer);
   const visible = React.useContext(OverlayVisibility);
   // Hidden panels must remove the portal itself, including an unfinished exit
   // animation. Keeping a closed portal can leave it over the next tab.
   if (!visible) return null;
   return (
-    <PopoverPrimitive.Portal container={container}>
+    <PopoverPrimitive.Portal container={container ?? preferred}>
       <PopoverPrimitive.Content
         data-slot="popover-content"
         align={align}

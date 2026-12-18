@@ -27,6 +27,7 @@ import {
 import { type CodeThemes } from "@/lib/code-theme";
 import { useMediaQuery } from "@/lib/media-query";
 import {
+  type RepositoryRoute,
   repoHref,
   repositoryRef,
   repositoryRoute,
@@ -34,19 +35,13 @@ import {
 } from "@/lib/repository-route";
 import {
   ArchiveIcon,
-  CodeIcon,
-  DatabaseIcon,
-  GearIcon,
   GitBranchIcon,
-  GitPullRequestIcon,
   HistoryIcon,
   IssueOpenedIcon,
   LawIcon,
   LinkIcon,
   SidebarCollapseIcon,
   TagIcon,
-  TableIcon,
-  ProjectIcon,
   RepoForkedIcon,
   RepoIcon,
   SearchIcon,
@@ -63,6 +58,8 @@ import {
 } from "react";
 import { CreateFile, DeleteFile, EditFile, UploadFiles } from "./files/editor";
 import { FileNavigation, FileTreePane } from "./files/navigation";
+import { ItemPane, ItemTitle, useOpenItems } from "./open-items";
+import { RepositoryTabs } from "./tabs";
 import { LatestCommit } from "./latest-commit";
 import { ForkSync } from "./fork-sync";
 import {
@@ -144,17 +141,7 @@ function clampTreePaneWidth(width: number, max = MAX_TREE_PANE_WIDTH) {
   return Math.min(max, Math.max(MIN_TREE_PANE_WIDTH, Math.round(width)));
 }
 
-export function RepositoryPage({
-  repo,
-  ownership,
-  url,
-  theme,
-  codeThemes,
-  csrf,
-  identity,
-  account,
-  onRepositoryChanged,
-}: {
+type PageProps = {
   repo: Repository;
   ownership?: OrganizationView;
   url: URL;
@@ -164,9 +151,145 @@ export function RepositoryPage({
   identity: Session["user"];
   account: string | null;
   onRepositoryChanged: () => void;
+};
+
+export function RepositoryPage({
+  route,
+  signInId,
+  ...props
+}: PageProps & { route: RepositoryRoute; signInId: string | null }) {
+  const { repo, url } = props;
+  const { view } = route;
+  const scope = JSON.stringify([props.account, signInId, repo.id]);
+  const open = useOpenItems(route, url, scope);
+  // Restored tabs are just links until opened. Loading every pane on refresh
+  // would read unrelated manifests and start background editors.
+  const panes = open.items.filter((item) => !item.dormant);
+  const refs = useRepositoryRefs(
+    repo,
+    view,
+    panes.some((item) => item.view !== "issues"),
+  );
+  const shared = { ...refs, resolveSplit: open.resolveSplit };
+  const { navigationRevision } = resolveRevision(
+    url,
+    shared.visibleRefState.data,
+  );
+  const issuesView = isIssueView(view);
+  // Keep Activity boundaries in mount order. Moving an active boundary can
+  // reconnect its effects and re-fetch the file just to reorder the strip.
+  panes.sort((a, b) => a.key - b.key);
+  return (
+    <>
+      <RepositoryTabs
+        repo={repo}
+        route={route}
+        url={url}
+        revision={navigationRevision}
+        issuesView={issuesView}
+        open={open}
+      />
+      {!open.selected && <RepositoryPane {...props} shared={shared} />}
+      <ItemTitle value={open.reportTitle}>
+        {panes.map((item) => (
+          <ItemPane
+            key={item.key}
+            itemKey={item.key}
+            markEdited={open.markEdited}
+            active={item.id === open.selected}
+          >
+            <RepositoryPane {...props} url={item.url} shared={shared} />
+          </ItemPane>
+        ))}
+      </ItemTitle>
+    </>
+  );
+}
+
+function isIssueView(view: string) {
+  return (
+    view === "issues" ||
+    view === "issue-views" ||
+    view === "labels" ||
+    view === "milestones"
+  );
+}
+
+function useRepositoryRefs(repo: Repository, view: string, needed: boolean) {
+  const refs = useRequest<Refs>(
+    !needed && (isIssueView(view) || view === "projects" || view === "forks")
+      ? null
+      : endpoint(repo, "refs"),
+  );
+  const [createdRefs, setCreatedRefs] = useState<Ref[]>([]);
+  const [deletedRefs, setDeletedRefs] = useState<string[]>([]);
+  useEffect(() => {
+    if (!refs.data) return;
+    setDeletedRefs((current) =>
+      current.filter((name) =>
+        refs.data?.refs.some((reference) => reference.name === name),
+      ),
+    );
+  }, [refs.data]);
+  const visibleRefs = refs.data
+    ? {
+        ...refs.data,
+        refs: [
+          ...createdRefs,
+          ...refs.data.refs.filter(
+            (ref) =>
+              !deletedRefs.includes(ref.name) &&
+              !createdRefs.some((created) => created.name === ref.name),
+          ),
+        ],
+      }
+    : undefined;
+  const visibleRefState = { ...refs, data: visibleRefs };
+  return { visibleRefState, setCreatedRefs, setDeletedRefs };
+}
+
+function resolveRevision(url: URL, visibleRefs: Refs | undefined) {
+  const resolvedRoute = repositoryRoute(url, visibleRefs);
+  const requestedRevision =
+    resolvedRoute?.rev === "HEAD" ? undefined : resolvedRoute?.rev;
+  const revision =
+    requestedRevision ?? visibleRefs?.head?.name ?? visibleRefs?.refs[0]?.name;
+  const selected = repositoryRef(visibleRefs, revision);
+  const rev = selected?.peeled ?? selected?.oid ?? revision;
+  const navigationRevision =
+    selected && visibleRefs
+      ? revisionAddress(visibleRefs, selected.name)
+      : revision;
+  return { resolvedRoute, revision, selected, rev, navigationRevision };
+}
+
+function RepositoryPane({
+  shared,
+  repo,
+  ownership,
+  url,
+  theme,
+  codeThemes,
+  csrf,
+  identity,
+  account,
+  onRepositoryChanged,
+}: PageProps & {
+  shared: ReturnType<typeof useRepositoryRefs> &
+    Pick<ReturnType<typeof useOpenItems>, "resolveSplit">;
 }) {
+  const { visibleRefState, setCreatedRefs, setDeletedRefs } = shared;
+  const visibleRefs = visibleRefState.data;
+  const [syncedBranch, setSyncedBranch] = useState<string>();
+
   const capture = useRequestLifetime({ scope: repo.id, route: true });
-  const route = repositoryRoute(url);
+  const {
+    resolvedRoute: route,
+    revision,
+    selected,
+    rev,
+    navigationRevision,
+  } = resolveRevision(url, visibleRefs);
   const view = route?.view ?? "code";
   const publicReader = repo.public_read_only === true;
   const publicView =
@@ -197,89 +320,31 @@ export function RepositoryPage({
       ? repo
       : undefined;
   const canCreateFork = repo.can_fork && account && !repo.archived;
-  const refs = useRequest<Refs>(
-    view === "issue-views" ||
-      view === "projects" ||
-      view === "issues" ||
-      view === "labels" ||
-      view === "milestones" ||
-      view === "forks"
-      ? null
-      : endpoint(repo, "refs"),
-  );
   const overviewReleases = useRequest<ReleasePage>(
     view === "code" && !route?.path && !publicReader
       ? endpoint(repo, "releases", { limit: "20" })
       : null,
     repo.id,
   );
-  const [createdRefs, setCreatedRefs] = useState<Ref[]>([]);
-  const [deletedRefs, setDeletedRefs] = useState<string[]>([]);
-  const [syncedBranch, setSyncedBranch] = useState<string>();
-  useEffect(() => {
-    if (!refs.data) return;
-    setDeletedRefs((current) =>
-      current.filter((name) =>
-        refs.data?.refs.some((reference) => reference.name === name),
-      ),
-    );
-  }, [refs.data]);
-  const visibleRefs = refs.data
-    ? {
-        ...refs.data,
-        refs: [
-          ...createdRefs,
-          ...refs.data.refs.filter(
-            (ref) =>
-              !deletedRefs.includes(ref.name) &&
-              !createdRefs.some((created) => created.name === ref.name),
-          ),
-        ],
-      }
-    : undefined;
-  const visibleRefState = { ...refs, data: visibleRefs };
-  const revName =
-    (route?.rev === "HEAD" ? undefined : route?.rev) ??
-    visibleRefs?.head?.name ??
-    visibleRefs?.refs[0]?.name;
-  const resolvedRoute = repositoryRoute(url, visibleRefs);
-  const requestedRevision =
-    resolvedRoute?.rev === "HEAD" ? undefined : resolvedRoute?.rev;
-  const revision = requestedRevision ?? revName;
-  const selected = repositoryRef(visibleRefs, revision);
-  const rev = selected?.peeled ?? selected?.oid ?? revision;
-  const navigationRevision =
-    selected && visibleRefs
-      ? revisionAddress(visibleRefs, selected.name)
-      : revision;
-  const path = resolvedRoute?.path ?? "";
-  const kind = resolvedRoute?.kind ?? "Tree";
+  const path = route?.path ?? "";
+  const kind = route?.kind ?? "Tree";
   const creatingFile = view === "create";
   const compactFiles = useMediaQuery("(max-width: 640px)");
   const [showTree, setShowTree] = useState(creatingFile || Boolean(path));
   const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
   const treeOpener = useRef<HTMLElement | null>(null);
-  const repositoryTabs = useRef<HTMLElement>(null);
   const [searchFocusRequest, setSearchFocusRequest] = useState(0);
   const [treePaneWidth, setTreePaneWidth] = useState(DEFAULT_TREE_PANE_WIDTH);
   const [treePaneMax, setTreePaneMax] = useState(MAX_TREE_PANE_WIDTH);
   const [fileLayout, setFileLayout] = useState<HTMLDivElement | null>(null);
   // Code and Blame share one file workspace. Changing presentation must not
   // reopen an explorer the reader just closed.
-  useEffect(
-    () => setShowTree(creatingFile || Boolean(path)),
-    [path, creatingFile],
-  );
-  useEffect(() => {
-    const nav = repositoryTabs.current;
-    const current = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!nav || !current) return;
-    const viewport = nav.getBoundingClientRect();
-    const tab = current.getBoundingClientRect();
-    if (tab.left < viewport.left) nav.scrollLeft += tab.left - viewport.left;
-    if (tab.right > viewport.right)
-      nav.scrollLeft += tab.right - viewport.right;
-  }, [view, compactFiles]);
+  const treeTarget = creatingFile ? "create" : path;
+  const [previousTarget, setPreviousTarget] = useState(treeTarget);
+  if (treeTarget !== previousTarget) {
+    setPreviousTarget(treeTarget);
+    setShowTree(Boolean(treeTarget));
+  }
   useLayoutEffect(() => {
     const layout = fileLayout;
     if (!layout || !showTree || compactFiles) return;
@@ -305,11 +370,7 @@ export function RepositoryPage({
   const fileWorkspace =
     (view === "code" || view === "blame" || view === "create") && !overview;
   useWorkspaceHeight(fileWorkspace && !compactFiles ? fileLayout : null);
-  const issuesView =
-    view === "issues" ||
-    view === "labels" ||
-    view === "milestones" ||
-    view === "issue-views";
+  const issuesView = isIssueView(view);
   const discussionNavigation =
     view === "issue-views" ||
     view === "labels" ||
@@ -378,7 +439,7 @@ export function RepositoryPage({
     lifetime.check();
     if (!response.ok) {
       const failure = body as { error?: { code?: string; message?: string } };
-      if (failure.error?.code === "branch_changed") refs.retry();
+      if (failure.error?.code === "branch_changed") visibleRefState.retry();
       throw new Error(
         failure.error?.message ?? `Request failed (${response.status})`,
       );
@@ -445,7 +506,7 @@ export function RepositoryPage({
       current.filter((ref) => ref.name !== deleted.branch),
     );
     setDeletedRefs((current) => [...new Set([...current, deleted.branch])]);
-    refs.retry();
+    visibleRefState.retry();
   }
   useEffect(() => {
     const focusSearch = (event: KeyboardEvent) => {
@@ -496,91 +557,6 @@ export function RepositoryPage({
   const showViewForks = Boolean(forkNetwork && view !== "forks");
   return (
     <>
-      <div className="repo-header">
-        <nav ref={repositoryTabs} aria-label="Repository" className="min-w-0">
-          {[
-            {
-              view: "code",
-              label: "Code",
-              icon: CodeIcon,
-              active:
-                !issuesView &&
-                view !== "pulls" &&
-                view !== "settings" &&
-                view !== "datasets" &&
-                view !== "tables" &&
-                view !== "projects",
-            },
-            {
-              view: "issues",
-              label: "Issues",
-              icon: IssueOpenedIcon,
-              active: issuesView,
-            },
-            {
-              view: "pulls",
-              label: "Pull requests",
-              icon: GitPullRequestIcon,
-              active: view === "pulls",
-            },
-            {
-              view: "projects",
-              label: "Projects",
-              icon: ProjectIcon,
-              active: view === "projects",
-            },
-            {
-              view: "datasets",
-              label: "Datasets",
-              icon: DatabaseIcon,
-              active: view === "datasets",
-            },
-            {
-              view: "tables",
-              label: "Tables",
-              icon: TableIcon,
-              active: view === "tables",
-            },
-            ...(!publicReader || repo.can_admin || repo.can_maintain
-              ? [
-                  {
-                    view: "settings",
-                    label: "Settings",
-                    icon: GearIcon,
-                    active: view === "settings",
-                  },
-                ]
-              : []),
-          ]
-            .filter(
-              (tab) =>
-                !publicReader ||
-                ["code", "datasets", "tables", "issues", "pulls"].includes(
-                  tab.view,
-                ),
-            )
-            .map(({ view: tab, label, icon: Icon, active }) => (
-              <Link
-                key={tab}
-                className={active ? "active" : ""}
-                aria-current={active ? "page" : undefined}
-                href={repoHref(repo, {
-                  view: tab,
-                  rev:
-                    tab === "datasets" || tab === "tables"
-                      ? navigationRevision
-                      : undefined,
-                  section:
-                    tab === "settings" && !repo.can_admin && !repo.can_maintain
-                      ? "security"
-                      : undefined,
-                })}
-              >
-                <Icon /> {label}
-              </Link>
-            ))}
-        </nav>
-      </div>
       {repo.fork && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm text-muted-foreground">
           {forkSource ? (
@@ -622,7 +598,7 @@ export function RepositoryPage({
                       setCreatedRefs((current) =>
                         current.filter((ref) => ref.name !== branch.name),
                       );
-                      refs.retry();
+                      visibleRefState.retry();
                     }}
                   />
                 </>
@@ -882,7 +858,7 @@ export function RepositoryPage({
                         : "general"
                     }
                     identity={identity}
-                    onDefaultChanged={refs.retry}
+                    onDefaultChanged={visibleRefState.retry}
                     onRepositoryChanged={onRepositoryChanged}
                   />
                 </Suspense>
@@ -998,6 +974,7 @@ export function RepositoryPage({
                   fallback={<div className="notice">Loading Data Studio…</div>}
                 >
                   <RepositoryDatasets
+                    resolveSplit={shared.resolveSplit}
                     theme={theme}
                     codeThemes={codeThemes}
                     account={account}
@@ -1033,7 +1010,7 @@ export function RepositoryPage({
                     refs={data}
                     url={url}
                     csrf={csrf}
-                    onPublished={refs.retry}
+                    onPublished={visibleRefState.retry}
                   />
                 </Suspense>
               ) : view === "branches" || view === "tags" ? (
@@ -1050,7 +1027,9 @@ export function RepositoryPage({
                     refs={data}
                     type={view === "branches" ? "branches" : "tags"}
                     onDeleteBranch={canWrite ? deleteBranch : undefined}
-                    onBranchCopied={canWrite ? refs.retry : undefined}
+                    onBranchCopied={
+                      canWrite ? visibleRefState.retry : undefined
+                    }
                   />
                 </Suspense>
               ) : !data.refs.length ? (
@@ -1114,7 +1093,7 @@ export function RepositoryPage({
                           view={view}
                           path={path || undefined}
                           kind={path ? kind : undefined}
-                          onRefresh={refs.retry}
+                          onRefresh={visibleRefState.retry}
                           onCreateBranch={canWrite ? createBranch : undefined}
                         />
                         <History
@@ -1135,7 +1114,7 @@ export function RepositoryPage({
                           revision={selected?.name ?? revision ?? rev}
                           archiveRevision={rev}
                           view={view}
-                          onRefresh={refs.retry}
+                          onRefresh={visibleRefState.retry}
                           onCreateBranch={canWrite ? createBranch : undefined}
                         />
                         <CommitView
@@ -1155,7 +1134,7 @@ export function RepositoryPage({
                             revision={selected?.name ?? revision ?? rev}
                             archiveRevision={rev}
                             view={view}
-                            onRefresh={refs.retry}
+                            onRefresh={visibleRefState.retry}
                             onCreateBranch={canWrite ? createBranch : undefined}
                             onBrowse={focusFileSearch}
                             onCreateFile={

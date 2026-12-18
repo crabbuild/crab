@@ -100,13 +100,16 @@ export function useRequestLifetime(
   const latest = useRef({ key });
   if (latest.current.key !== key) latest.current = { key };
   const owner = latest.current;
-  const mounted = useRef(true);
-  const previous = useRef(owner);
+  const activation = useRef<object | null>({});
+  const previous = useRef<typeof owner | null>(owner);
   const reset = useEffectEvent(() => options.reset?.());
+  // An Activity can reconnect the same owner. Invalidate work from the
+  // prior activation even if the user returns before it finishes.
   useLayoutEffect(() => {
-    mounted.current = true;
+    activation.current ??= {};
     return () => {
-      mounted.current = false;
+      activation.current = null;
+      previous.current = null;
     };
   }, []);
   useLayoutEffect(() => {
@@ -117,9 +120,11 @@ export function useRequestLifetime(
   }, [owner]);
   return useCallback(
     (extra: () => boolean = () => true) => {
+      const epoch = activation.current;
       return captureRequest(
         () =>
-          mounted.current &&
+          epoch !== null &&
+          activation.current === epoch &&
           latest.current === owner &&
           (!session || session.current()) &&
           (route === undefined || window.location.href === route) &&

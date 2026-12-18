@@ -149,10 +149,6 @@ export function FileView({
   const sourceHost = useRef<HTMLElement | null>(null);
   const symbolsRef = useRef<CodeSymbol[]>([]);
   useEffect(() => {
-    setView(previewFirst ? "preview" : "code");
-    setActiveSymbol(null);
-  }, [path, previewFirst]);
-  useEffect(() => {
     // An unknown large format starts with metadata. Opening its inspector is
     // explicit, so omission never triggers a full download just to label it.
     if (
@@ -250,6 +246,8 @@ export function FileView({
         : "smooth",
     );
     window.history.replaceState(null, "", `#L${symbol.line}`);
+    // replaceState alone leaves the repository tabs on the previous line.
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
   }
 
   const options = useMemo(

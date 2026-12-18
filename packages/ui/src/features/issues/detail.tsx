@@ -1,3 +1,4 @@
+import { useItemTitle } from "@/features/repository/open-items";
 import { Input } from "@/components/ui/input";
 import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import {
@@ -82,6 +83,9 @@ export function IssueDetail({
   }, []);
   const response = resource.data;
   const loaded = response && !("transfer" in response) ? response : undefined;
+  useItemTitle(
+    resource.unavailable || !loaded ? undefined : (issue ?? loaded).title,
+  );
   const transfer =
     response && "transfer" in response ? response.transfer : null;
   const destination =

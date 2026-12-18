@@ -150,6 +150,9 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
   forwardedRef,
 ) {
   const container = useRef<HTMLDivElement>(null);
+  // Activity disposes the view while hidden. Retain the CodeMirror state
+  // so returning to the tab restores selection and undo history as well.
+  const retained = useRef<EditorView["state"] | undefined>(undefined);
   const view = useRef<EditorView | undefined>(undefined);
   const languageConfig = useMemo(() => new Compartment(), []);
   const onChangeRef = useRef(onChange);
@@ -160,6 +163,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
   useEffect(() => {
     if (!container.current) return;
     const editor = new EditorView({
+      state: retained.current,
       doc: value,
       parent: container.current,
       extensions: [
@@ -205,6 +209,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
     view.current = editor;
     return () => {
       view.current = undefined;
+      retained.current = editor.state;
       editor.destroy();
     };
   }, [describedBy, languageConfig]);

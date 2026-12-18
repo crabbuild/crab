@@ -38,6 +38,7 @@ import {
   lazy,
   Suspense,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -707,6 +708,7 @@ function DatasetSplits({
 }
 
 export default function RepositoryDatasets({
+  resolveSplit,
   theme,
   codeThemes,
   account,
@@ -722,6 +724,7 @@ export default function RepositoryDatasets({
   theme: "light" | "dark";
   codeThemes: CodeThemes;
   account: string | null;
+  resolveSplit: (url: URL, config: string, split: string) => void;
   revision?: string;
   rev?: string;
   url: URL;
@@ -753,6 +756,15 @@ export default function RepositoryDatasets({
     params.get("split") ??
     manifest.data?.splits.find(({ config }) => config === selectedConfig)
       ?.split;
+  useLayoutEffect(() => {
+    if (
+      !browsing &&
+      selectedConfig &&
+      selectedSplit &&
+      (!params.has("config") || !params.has("split"))
+    )
+      resolveSplit(url, selectedConfig, selectedSplit);
+  }, [browsing, params, resolveSplit, selectedConfig, selectedSplit, url]);
   const compactPython =
     !browsing &&
     params.get("panel") === "python" &&
