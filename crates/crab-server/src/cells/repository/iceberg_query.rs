@@ -6,6 +6,7 @@ use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history 
 use crate::{
     auth::Identity,
     cells::{Error, Result},
+    iceberg::scan_plan::{EXCHANGE_SLOTS, SCALAR_SLOTS},
 };
 
 const RETRY_MS: i64 = 15 * 60_000;
@@ -32,6 +33,17 @@ pub(crate) struct Job {
     pub partitions: usize,
     pub exchange: Option<String>,
     pub fingerprint: String,
+    // Only digests enter the Cell. The authorized coordinator can regenerate
+    // each assignment from the pinned snapshot after a takeover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
+}
+
+impl Job {
+    pub(crate) fn part_limit(&self) -> usize {
+        // Preserve the 1 MiB raw stage read budget at every width.
+        MAX_PART.min(MAX_PART * EXCHANGE_SLOTS / self.partitions)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -215,7 +227,12 @@ impl Ledger {
         match action {
             Action::Start(job)
                 if self.work.is_none()
-                    && (2..=4).contains(&job.partitions)
+                    && (2..=SCALAR_SLOTS).contains(&job.partitions)
+                    && (job.exchange.is_none() || job.partitions <= EXCHANGE_SLOTS)
+                    && (job.pages.is_empty()
+                        || (job.exchange.is_none()
+                            && job.pages.len() == job.partitions
+                            && job.pages.iter().all(|p| p.len() == 64)))
                     && job.request.len() <= 24 * 1024
                     && job.fingerprint.len() == 64
                     && job.exchange.as_ref().is_none_or(|hash| hash.len() == 64)
@@ -274,14 +291,16 @@ impl Ledger {
         } else {
             1
         };
+        let wide = n > EXCHANGE_SLOTS;
+        let max_part = work.job.part_limit();
         if slot >= work.slots.len()
-            || metrics.len() > 4096
+            || metrics.len() > if wide { 2048 } else { 4096 }
             || buckets.len() != width
             || buckets.iter().any(|b| {
                 b.len() < 4
                     || !b.len().is_multiple_of(4)
                     || !b.is_ascii()
-                    || b.len() > MAX_PART.div_ceil(3) * 4
+                    || b.len() > max_part.div_ceil(3) * 4
             })
             || slot >= n && work.slots[..n].iter().any(Option::is_none)
         {
@@ -294,14 +313,15 @@ impl Ledger {
         let mut bytes = 0;
         for data in &buckets {
             let size = data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len()).min(2);
-            if size > MAX_PART {
+            if size > max_part {
                 return Ok(MutationResult::Rejected(Outcome::Conflict));
             }
             bytes += size;
         }
-        // Bound inline payloads to 24 KiB across eight slots. Small Arrow
+        // Bound inline payloads to 24 KiB across all slots. Small Arrow
         // results need no extra chunk documents on completion, read or release.
-        let payload = if buckets.iter().map(String::len).sum::<usize>() <= 3 * 1024 {
+        let inline = if wide { 24 * 1024 / n } else { 3 * 1024 };
+        let payload = if buckets.iter().map(String::len).sum::<usize>() <= inline {
             Payload::Inline(buckets)
         } else {
             let mut chunks = Vec::with_capacity(width);
@@ -729,8 +749,46 @@ mod tests {
             commit: "a".into(),
             partitions: 2,
             exchange: None,
+            pages: Vec::new(),
             fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn wider_scalar_plans_preserve_the_stage_budget_and_reject_wide_shuffles() {
+        let attempt = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let now = (attempt.request.as_u128() >> 80) as i64;
+        let mut ledger = Ledger::default();
+        let mut plan = job();
+        ledger.apply(
+            now,
+            attempt,
+            Action::Claim {
+                digest: "d".into(),
+                commit: Some(plan.commit.clone()),
+            },
+        );
+        plan.partitions = SCALAR_SLOTS;
+        assert_eq!(plan.part_limit() * plan.partitions, 1 << 20);
+        plan.exchange = Some("a".repeat(64));
+        assert_eq!(
+            ledger.apply(now, attempt, Action::Start(plan.clone())),
+            Outcome::Conflict
+        );
+        plan.exchange = None;
+        plan.pages = vec!["a".repeat(64)];
+        assert_eq!(
+            ledger.apply(now, attempt, Action::Start(plan.clone())),
+            Outcome::Conflict
+        );
+        plan.pages = vec!["a".repeat(64); plan.partitions];
+        assert_eq!(
+            ledger.apply(now, attempt, Action::Start(plan)),
+            Outcome::Accepted
+        );
     }
 
     #[test]

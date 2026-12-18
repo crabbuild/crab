@@ -31,6 +31,16 @@ impl Source {
         }
     }
 
+    pub(super) fn fingerprint(&self, hash: &mut blake3::Hasher) {
+        if let Some(identity) = self.observed.get() {
+            for field in [&identity.version, &identity.e_tag] {
+                let bytes = field.as_deref().unwrap_or_default().as_bytes();
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+        }
+    }
+
     pub(super) fn binding(&self) -> Option<(&str, &[u8; 32])> {
         Some((self.path.as_ref(), self.target.as_ref()?))
     }

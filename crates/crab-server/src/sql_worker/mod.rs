@@ -412,8 +412,8 @@ fn validate(plan: &LogicalPlan, aliases: &[String], dataset: bool) -> Result<()>
     Ok(())
 }
 
-// DataFusion accumulates integer SUM with wrapping addition. Two 100k-row
-// scans can contribute 10^10 values. Leave ten digits for the accumulation.
+// DataFusion accumulates integer SUM with wrapping addition. A join can
+// contribute 10^10 values. Leave ten digits for the accumulation.
 fn widen_sums(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
     Ok(plan
         .transform_up(|mut node| {

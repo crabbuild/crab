@@ -85,9 +85,9 @@ struct VerifiedManifest {
 
 // Resolve delete applicability inside each snapshot before checking
 // whether its replacement vectors preserve the parent's deleted rows.
-fn check_snapshot<'a>(
+fn check_snapshot<'a, 'b>(
     snapshot: &super::metadata::Snapshot,
-    paths: &BTreeMap<String, Manifest>,
+    paths: impl IntoIterator<Item = (&'b String, &'b Manifest)>,
     index: &'a BTreeMap<String, VerifiedManifest>,
     upper: i64,
 ) -> Result<BTreeMap<String, lineage::File<'a>>, CatalogError> {
@@ -532,8 +532,8 @@ async fn scan_manifests(
     root: &str,
     metadata: &TableMetadata,
     snapshot: &super::metadata::Snapshot,
-    (limit_files, cache): (usize, &Index),
-    select: impl FnOnce(&mut References, u64),
+    cache: &Index,
+    mut planner: Option<&mut scan::Planner>,
 ) -> Result<
     (
         BTreeMap<String, Manifest>,
@@ -558,8 +558,13 @@ async fn scan_manifests(
             "The snapshot uses encrypted or unsupported manifests",
         ));
     }
+    let limit_files = if planner.is_some() {
+        MAX_REFERENCES
+    } else {
+        PREVIEW_FILE_LIMIT
+    };
     let limit = || {
-        super::preview::unsupported(&format!(
+        unsupported(&format!(
             "The snapshot exceeds the {limit_files}-manifest or {limit_files}-file limit"
         ))
     };
@@ -575,21 +580,36 @@ async fn scan_manifests(
             return Err(invalid(path, "Invalid manifest sequence or partition spec"));
         }
     }
-    select(&mut manifests, stored_bytes);
+    if let Some(plan) = &mut planner {
+        plan.select(metadata, &mut manifests);
+    }
+    // A delete can apply to data in another manifest. Keep the complete
+    // selected set for that verifier, and the original browser preview cap.
+    let stream_data = planner.is_some() && manifests.manifests.values().all(|m| m.content == 0);
+    let byte_limit = if stream_data {
+        128 << 20
+    } else {
+        PREVIEW_STORED_MANIFEST_BYTES
+    };
+    let entry_limit = if planner.is_some() && !stream_data {
+        1024
+    } else {
+        limit_files
+    };
+    for descriptor in manifests.manifests.values() {
+        if descriptor.size > PREVIEW_MANIFEST_BYTES || descriptor.size > byte_limit - stored_bytes {
+            return Err(unsupported("The snapshot exceeds the manifest byte limit"));
+        }
+        stored_bytes += descriptor.size;
+    }
     let mut index = BTreeMap::new();
     let mut count = 0;
-    for (location, &descriptor) in &manifests.manifests {
-        let size = descriptor.size;
-        if size > PREVIEW_MANIFEST_BYTES || size > PREVIEW_STORED_MANIFEST_BYTES - stored_bytes {
-            return Err(super::preview::unsupported(
-                "The snapshot exceeds the manifest byte limit",
-            ));
-        }
-        stored_bytes += size;
+    let mut paths = BTreeMap::new();
+    let mut pages = stream::iter(manifests.manifests).map(|(location, descriptor)| async move {
         let entries = indexed(
             layout.store(),
-            key(repository, layout, root, location)?,
-            location,
+            key(repository, layout, root, &location)?,
+            &location,
             Record::File {
                 vectors: format_version == 3,
                 manifest: descriptor,
@@ -603,9 +623,17 @@ async fn scan_manifests(
                 "The snapshot uses encrypted files or data outside the supported Parquet format",
             ));
         }
-        check_partition(location, descriptor, &entries, &specs)?;
+        Ok::<_, CatalogError>((location, descriptor, entries))
+    }).buffered(if stream_data { 2 } else { 1 }).boxed();
+    while let Some((location, descriptor, entries)) = pages.try_next().await? {
+        check_partition(&location, descriptor, &entries, &specs)?;
         count += entries.claims.len() + entries.vectors.len();
-        if count > limit_files {
+        if count > entry_limit {
+            if entry_limit != limit_files {
+                return Err(unsupported(
+                    "Query exceeds the delete-aware manifest entry budget",
+                ));
+            }
             return Err(limit());
         }
         index.insert(
@@ -615,8 +643,20 @@ async fn scan_manifests(
                 references: entries,
             },
         );
+        if stream_data && let Some(plan) = &mut planner {
+            let live = check_snapshot(
+                snapshot,
+                std::iter::once((&location, &descriptor)),
+                &index,
+                metadata.next_row_id.unwrap_or(i64::MAX),
+            )?;
+            plan.page(repository, layout, root, metadata, live)?;
+            index.clear();
+        } else {
+            paths.insert(location, descriptor);
+        }
     }
-    Ok((manifests.manifests, index))
+    Ok((paths, index))
 }
 
 pub(super) async fn preview_files(
@@ -633,8 +673,8 @@ pub(super) async fn preview_files(
         root,
         metadata,
         snapshot,
-        (PREVIEW_FILE_LIMIT, &Index::default()),
-        |_, _| {},
+        &Index::default(),
+        None,
     )
     .await?;
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);

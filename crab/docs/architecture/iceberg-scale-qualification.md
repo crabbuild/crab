@@ -1,0 +1,224 @@
+# Qualifying Crab Server Tables for large teams
+
+**Recommendation.** Keep server SQL in preview. First make a selective read and a
+full scan scale independently of file layout. Next make long queries survive
+contention, disconnects and failure. Then qualify analytical SQL and branch
+writes on the same pinned data. Start the job identity and lease work alongside
+the reader. Require all three gates for a general-purpose team warehouse.
+
+For implemented limits see [native distributed execution](iceberg-query.md#native-distributed-execution).
+This proposal extends the [query design](iceberg-query.md),
+[table contract](iceberg-tables.md) and [format qualification plan](iceberg-parity.md).
+The first two sections report before and after measurements. The remaining
+sections propose acceptance criteria for a target deployment.
+
+## What failed on small inputs
+
+Tested commit `1e2b0b70e1d` through the authenticated
+`POST /api/repos/{owner}/{name}/tables/query` endpoint on one local debug
+server with its real SQL subprocess, test identity and memory-backed storage.
+Used PyIceberg 0.12 and PyArrow 26.0.1 to write v2 Parquet fixtures. Pin each
+request to the committed revision and use a fresh UUIDv7. The [server qualification suite](../../../crates/crab-server/tests/qualify_iceberg.py)
+repeats the fragmented table, small dimension and distributed read checks. These are functional observations, with no fleet or cloud
+throughput inference.
+
+| Probe | Observed response | What it isolates |
+| --- | --- | --- |
+| Identity partition by `id`, values 0–1,024, one file each, 612,950 bytes total, one manifest. Run `SELECT id FROM data WHERE id = 7 LIMIT 1`. | PyIceberg returned 7. Crab returned HTTP 400 for the file limit. | The planner counts entries in opened manifests before file pruning. |
+| Same rows and file count, two appends of 1,024 and 1 files, two manifests. Repeat for 7 and 1,024. | Both lookups succeeded with one 598-byte data read each. Full `COUNT(*)` still failed. Both operations passed with one unpartitioned file. | Manifest pruning can hide the limit. A small result cannot guarantee cheap planning. |
+| Join unique sequential IDs to a one-row table on `id`, returning only `COUNT(*)`. | 100,000 input rows returned 1. At 100,001 rows the join failed with HTTP 400. A standalone count passed on both. | Each join cursor has a selected physical row budget independent of output size. |
+| Select 8,000 then 10,000 integer IDs. Repeat in background. | 64,328 bytes worked both ways. 80,520 bytes succeeded in foreground but HTTP 202 led to `result_too_large`. Limit 10,001 failed. | Acceptance, successful computation and retrievable output are separate outcomes. |
+| Select repeated 512-byte strings. | 7,000 rows returned 3,612,360 bytes. 9,000 failed with HTTP 400. | The 4 MiB cap can bind before 10,000 rows. |
+| Fetch one saved row after 0, 23 and 24 later successful foreground submissions. | HTTP 200, 200, 404. | A repository-wide 24-entry history also controls result lifetime. Idle results can persist indefinitely. |
+| Three waves of eight simultaneous sums from one account on one replica. | Each wave returned two correct sums and six HTTP 503 responses. | The [local queue](../../../crates/crab-server/src/iceberg/query/admission.rs) includes waiters in its two-per-account limit. Multi-user capacity still needs measurement. |
+| Try `AVG(id)`, `ROW_NUMBER() OVER (ORDER BY id)` and a scalar max subquery. | All returned HTTP 400. A filtered derived table succeeded. | SQL support depends on the plan shape. The same generic error can also indicate a size limit. |
+
+## Results after the first planner changes
+
+Local debug runs on 18 December 2026 used the [five-host test and three-host
+native-scale fixture](iceberg-query.md#large-manifest-and-distributed-read-checks).
+Hosts shared one Mac, a test object store and the same process for server
+code. Each SQL worker ran in a separate process. The timings describe this
+fixture only. They exclude table creation and upload.
+
+| Operation | Checked outcome |
+| --- | --- |
+| One file with ten groups on five hosts | All ten groups contributed once. Four peers acknowledged work. Five reads fetched the small file once per participant. SUM was 435. |
+| 1,025 one-file manifests on five hosts | SUM was 524,800. The scan reported 1,025 planned manifests across the whole job and 1,025 data reads. Four peers used the assigned pages. |
+| One manifest with 1,025 identity partitions | The point lookup fetched 598 bytes in one data read. The unfiltered sum read 612,950 bytes in 1,025 data reads. |
+| Direct join with 100,001 probe rows | Joining one dimension row returned 1. A separate check with 100,001 rows on both sides returned HTTP 400 at the product bound. |
+| Three-host count and integer sum | 150,994,944 rows, 18 files, 144 groups, 180 logical reads and 1,297,292,760 data bytes. The sum matched DuckDB at −96,721,191,190,831,186,288,092. Two remote tasks processed 96 groups with no replay. Peak encoded window was 9,002,350 bytes. |
+
+The large scan took 3.129 seconds. Three further requests pinned to the
+same commit took 3.132, 2.696 and 2.540 seconds, with identical results,
+read counts and zero replays. Shutdown reported zero active reader claims.
+The first fixture attempt hit the PyIceberg writer's three-second multipart
+timeout. A fresh run used a 60-second writer timeout. No server deadline
+was relaxed.
+
+The implementation still caps aggregate reads at 1 GiB per task per input
+and a maximum of 16 scalar slots. The five-host test proves placement beyond
+four participants. Production throughput at 8 and 16 hosts, a full 1 TiB
+physical scan, delete-heavy planning, larger shuffles and table upkeep under
+continuous writes remain open gates.
+
+## 1. Scale snapshot planning, execution and table upkeep
+
+**Baseline.** At 256 MiB per file, 100 GiB needs 400 files and
+1 TiB needs 4,096. Even 512 MiB files exceed the 1,024-entry ceiling at 1 TiB.
+[Manifest selection](../../../crates/crab-server/src/iceberg/dependencies/mod.rs)
+also caps manifest descriptors before pruning and allows 4 MiB per manifest
+and 16 MiB including the list. [Delete planning](iceberg-query.md#range-planning)
+has its own 100,000-row, 32 MiB and 2,048-read limits.
+[Distributed execution](iceberg-query.md#native-distributed-execution) assigns
+whole files to at most four replicas for eligible plans. Workers can repeat
+metadata and delete work. They divide the 1 GiB and 16,384 logical read budgets
+per input. The worker pipe has a separate 1 GiB cumulative limit. Global
+ordering, LIMIT and HAVING stay local. Adding replicas alone cannot admit
+a broad scan. Reading 1 TiB in 45 seconds would require 22.8 GiB/s before planning or compute.
+
+1. **Prove the reader first.** Bind all aliases once to one Git commit,
+   table UUIDs, metadata identities, schemas and snapshots. Stream validated
+   manifest descriptors and entries into bounded task pages. Prune by spec,
+   partition, file statistics and row group only when safe. Index applicable
+   deletes by sequence, partition and file. Carry field IDs, defaults, row
+   offsets and immutable object versions through splits. Reject a changed file
+   between range reads. Preserve [Iceberg scan semantics](https://iceberg.apache.org/spec/#scan-planning).
+2. **Separate compute from Git serving.** Run many independently retryable
+   row-group tasks per worker. Schedule by projected bytes and skew. Keep
+   memory, spill, network and read limits per task plus explicit job and
+   tenant budgets. Store immutable plan pages and shuffle blocks outside the
+   Repository Cell. Commit only the accepted attempt's digest and references.
+   Bound producer backlog, split hot partitions and clean abandoned attempts.
+   Recheck sum overflow proofs when lifting the join and scan row bounds.
+3. **Make steady writes sustainable.** Git versions table pointers. Managed
+   object storage holds the data. Measure publication against growing retained
+   history, including the current 100,000-reference limits. Reuse verified
+   evidence only for matching immutable objects and schema, spec, sequence
+   and delete context. Compare incremental validation against a full walk.
+   Extend compaction beyond the [scheduled v2 subset](iceberg-tables.md#maintenance-and-cleanup)
+   of 128 files and 128 MiB. Continuous writes can prevent three days of
+   inactivity, and retained readers can defer collection. Prove bounded
+   reclamation of eligible objects under continuous traffic while protecting
+   active uploads, queries, Git history, tags and restore checkpoints. Report
+   history-pinned bytes separately from garbage.
+
+**Decision before expanding the scheduler.** Compare the native DataFusion
+worker with a dedicated distributed engine reading the same pinned inputs
+through Crab. Use identical resource limits, deletes, permission checks and
+failure drills. Select one execution path for large jobs on correctness,
+cost and operational burden before investing in a general distributed shuffle.
+Keep Git resolution, authorization and publication in Crab. The trusted Spark
+maintenance identity must never execute arbitrary user SQL.
+
+**Exit gate.** Pass both fragmented fixtures, the join boundary, >1,024
+manifests and a 1 TiB physical read verified by storage counters and a
+data-dependent checksum. Match Spark with pruning enabled and disabled,
+including deletes and evolved schemas. On a recorded deployment target p95
+under 30 minutes for the cold full scan, at least 583 MiB/s aggregate, and
+at least 1.5× throughput from 8 to 16 equivalent workers on an unsaturated
+store. Show bounded coordinator memory as task count grows. Reject corruption
+and stale attempts without partial output.
+
+## 2. Make long jobs fair, recoverable and pageable
+
+**Baseline.** [Both request modes](../../../crates/crab-server/src/iceberg/query/mod.rs)
+share a 45-second planning and execution deadline. The 15-second Unix worker
+CPU limit, 10-second peer RPC timeout, [90-second attempt lease and 15-minute
+retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
+need separate review. The local queue admits two
+coordinators per account, three per organization and eight per node.
+The repository admission limit of four active queries is independent of scan width.
+[History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
+retains only 64 KiB per background result. The
+[UI client](../../../packages/ui/src/features/repository/table-query.ts)
+buffers the response.
+
+1. **Give each submission one durable ID.** Extend the existing Cell record
+   with a fair queue, workload class, owner, cost ceiling, pinned inputs,
+   renewable reader lease, task checkpoints and fenced completion. Bound
+   interactive waiting separately from execution. Return the same ID on
+   disconnect or retry. Separate queue, task, job and result expiration.
+   Cancel through the worker and release pins, spill and permits on every exit.
+2. **Isolate teams.** Reserve capacity for Git traffic and short queries.
+   Schedule fairly across organizations, repositories and principals. Charge
+   retries and spill. Show queue position or reason, estimated scan bytes,
+   elapsed time, progress, cancellation and actionable errors in Tables.
+   Return explicit quota errors with retry guidance when the queue is full.
+   Compare [Athena workload capacity](https://docs.aws.amazon.com/athena/latest/ug/capacity-management.html).
+3. **Separate results from recent history.** Seal ordered, encrypted Arrow
+   chunks in private storage with a manifest, checksums, schema and expiration.
+   Publish once. Recheck current access and ownership on every page and export.
+   Bind opaque cursors to the result and chunk. Never rerun SQL to paginate.
+   Virtualize the grid, load only visible pages and stream downloads. Offer
+   explicit expiry, cancellation and retry states. Start with 24-hour retention
+   under a per-tenant byte quota. Compare [Databricks statement execution](https://docs.databricks.com/api/statement-execution/v1/execute-statement).
+
+**Exit gate.** Run a query past 45 seconds, close the tab, replace the
+coordinator and reopen the same job. Page and export a 1 GiB result after
+1,000 unrelated submissions. Verify exact row order for ordered SQL and
+matching row multisets otherwise. Revoke access between pages, race cancel
+with finish, lose a worker and expire a result mid-download. Require one
+terminal outcome, no unauthorized reads, no leaked permits and no duplicate
+pages. With 64 distinct users including eight heavy scans, target p95 under
+two seconds for acceptance and five seconds to first page for partition-pruned
+point lookups, including queueing. Keep Git push and fetch p95 regression
+within 10% of a Git-only run. Track starvation and rejected work explicitly.
+
+## 3. Qualify analytical SQL and branch-safe changes
+
+**Baseline.** The [SQL worker](../../../crates/crab-server/src/sql_worker/mod.rs)
+accepts a bounded read-only subset. The [catalog commit path](iceberg-tables.md#commit-protocol)
+already supports table mutations. SQL writes need a governed connection to
+that path. A compute grant alone cannot authorize publication.
+
+1. **Analytical reads.** Start with grouped and global AVG using mergeable
+   sums and non-null counts. Define null, decimal, overflow and rounding
+   behavior. Then qualify CTEs, scalar and correlated subqueries, semi/anti
+   joins and windows with partitioning, ordering, ties and explicit frames.
+   Cover skew, external sort and spill. Show supported features and precise
+   diagnostics in the editor. Never silently download physical files to
+   execute a rejected statement in the browser.
+2. **Append and DDL.** Start with INSERT and CREATE TABLE AS SELECT, then
+   branch-scoped CREATE, ALTER and DROP. Show the target branch, expected
+   head, estimated changes and destructive action confirmation. Require
+   current write grants and branch rules at submit and publish. Reject tags
+   and detached commits. Stage private outputs, validate and publish through
+   the existing Git commit and idempotency protocol. Link to the resulting
+   commit, snapshot and diff.
+3. **Row mutations.** Start UPDATE and DELETE with copy-on-write and measure
+   write amplification. Qualify MERGE and delete-file strategies separately.
+   Detect concurrent changes to affected files and predicates, including
+   newly matching rows. Reject stale plans unless safe revalidation succeeds.
+   Preserve lineage, historical reads and [Iceberg conflict semantics](https://iceberg.apache.org/docs/latest/reliability/).
+
+**Exit gate.** Compare supported SQL to Spark on nulls, duplicates, skew,
+schema changes, partition evolution and deletes. Run 1, 8 and 32 writers
+against one hot table and independent tables. Inject a lost commit response,
+branch advance, permission change and process death after staging. Require
+one visible commit per successful operation, no lost updates, explicit
+conflicts, unchanged tagged reads and eventual cleanup of unreferenced files.
+
+## Evidence required before promotion
+
+- Run release builds on the target object store. Record versions, hardware,
+  worker counts, network, region, quotas and data distribution. Compare
+  100 GiB and 1 TiB at 128–512 MiB per file plus a small-file stress case.
+  Report resident, projected, actually fetched and decompressed bytes separately.
+  A metadata count cannot certify scan throughput.
+- Run cold and warm trials plus a 24-hour mixed workload with compaction,
+  uploads, Git traffic and long reads. Report sample sizes, p50/p95/p99,
+  errors by reason, memory, spill, queue time, recovery time and cost per
+  successful job including retries. Keep the deployment in preview for
+  combinations without evidence.
+- Budget storage requests explicitly. Assuming two footer/header GETs and
+  sixteen 16 MiB range GETs per 256 MiB file, a broad scan costs about 7,200
+  data GETs at 100 GiB or 73,728 at 1 TiB. Measure metadata, deletes, HEAD,
+  paginated LIST, shuffle, retries and transferred bytes separately. A
+  selective query should read no data files outside its qualifying ranges
+  when statistics prove exclusion. Worker count should not multiply planning I/O.
+- A proposed 1 GiB result in 16 MiB chunks needs 64 chunk PUTs and one manifest
+  PUT, 65 GETs for one complete download and 65 logical deletes at expiry.
+  Target zero LIST or HEAD for a known result. At 1,000 such jobs per day
+  with 24-hour retention, budget 1,000 GiB steady state before replication,
+  temporary attempts and cleanup lag. Verify expiration under sustained load.

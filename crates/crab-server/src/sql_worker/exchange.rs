@@ -103,7 +103,12 @@ pub(super) async fn run(
         Operation::Reduce { partitions, bucket } if exchange && bucket < partitions => partitions,
         _ => return Err("invalid exchange".into()),
     };
-    if !(2..=4).contains(&parts) {
+    let limit = if scalar && !exchange {
+        super::scan_plan::SCALAR_SLOTS
+    } else {
+        super::scan_plan::EXCHANGE_SLOTS
+    };
+    if !(2..=limit).contains(&parts) {
         return Err("invalid partition count".into());
     }
     if matches!(operation, Operation::Merge { .. }) {
