@@ -10,6 +10,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useEffectEvent,
   useCallback,
   useLayoutEffect,
   useRef,
@@ -20,6 +21,12 @@ import { createPortal } from "react-dom";
 import { OverlayContainer } from "@/components/ui/overlay-container";
 import { displayHex, navigate } from "@/lib/api";
 import { repositoryRoute, type RepositoryRoute } from "@/lib/repository-route";
+import {
+  TabPosition,
+  tabPosition,
+  rememberPosition,
+  restorePosition,
+} from "./tab-position";
 import { datasetPath } from "./datasets/model";
 
 function itemFor(
@@ -90,6 +97,7 @@ function itemFor(
 
 export type Item = NonNullable<ReturnType<typeof itemFor>> & {
   key: number;
+  position: ReturnType<typeof tabPosition>;
   pinned?: boolean;
   edited?: boolean;
   description?: string;
@@ -121,10 +129,11 @@ const tabParams = new Set([
   "other",
 ]);
 
-function savedTab({ url, href, pinned, selection }: Item) {
+function savedTab({ url, href, pinned, selection, position }: Item) {
+  const scroll = position?.current ?? undefined;
   const keys = [...url.searchParams.keys()];
   if (keys.every((key) => tabParams.has(key)))
-    return { href, pinned, selection };
+    return { href, pinned, selection, scroll };
   const address = new URL(url);
   for (const key of keys)
     if (!tabParams.has(key)) address.searchParams.delete(key);
@@ -132,6 +141,7 @@ function savedTab({ url, href, pinned, selection }: Item) {
     href: address.pathname + address.search + address.hash,
     pinned,
     selection,
+    scroll,
   };
 }
 
@@ -168,6 +178,7 @@ function restoreTabs(key: string, repo: RepositoryRoute) {
         ...item,
         key: items.length + 1,
         pinned: entry.pinned === true,
+        position: tabPosition(item.view, entry.scroll),
         dormant: true,
       });
     }
@@ -189,7 +200,12 @@ export function useItemTitle(title?: string) {
 export function useOpenItems(route: RepositoryRoute, url: URL, scope: string) {
   const storageKey = "crab.tabs:" + scope;
   const [items, setItems] = useState(() => restoreTabs(storageKey, route));
-  useLayoutEffect(() => {
+  const href = url.pathname + url.search + url.hash;
+  const existing = items.find((item) => item.href === href);
+  const current = existing ?? itemFor(route, url);
+  const save = useEffectEvent((event?: PageTransitionEvent) => {
+    // Refresh leaves the active pane mounted, so its detach callback won't run.
+    if (event) rememberPosition(document, existing?.position);
     try {
       if (items.length)
         sessionStorage.setItem(storageKey, JSON.stringify(items.map(savedTab)));
@@ -197,16 +213,27 @@ export function useOpenItems(route: RepositoryRoute, url: URL, scope: string) {
     } catch {
       // Keep the in-memory strip usable when browser storage is full or disabled.
     }
+  });
+  useLayoutEffect(() => {
+    save();
   }, [items, storageKey]);
-  const href = url.pathname + url.search + url.hash;
-  const existing = items.find((item) => item.href === href);
-  const current = existing ?? itemFor(route, url);
+  useEffect(() => {
+    window.addEventListener("pagehide", save);
+    return () => {
+      window.removeEventListener("pagehide", save);
+      save();
+    };
+  }, []);
   // Reconcile before rendering the pane to avoid mounting a second editor.
   if (current && (!existing || existing.dormant)) {
     const previous = items.find((item) => item.id === current.id);
     const key =
       previous?.key ?? Math.max(0, ...items.map((item) => item.key)) + 1;
-    const next = { ...previous, ...current, key, dormant: false };
+    // A new deep link takes precedence over a dormant tab's saved position.
+    const position =
+      (previous?.dormant ? existing : previous)?.position ??
+      tabPosition(current.view);
+    const next = { ...previous, ...current, key, position, dormant: false };
     setItems(
       previous
         ? items.map((item) => (item === previous ? next : item))
@@ -313,17 +340,18 @@ export function useOpenItems(route: RepositoryRoute, url: URL, scope: string) {
 // local state. Detach its DOM too so IDs, labels and document queries stay
 // unique even when several copies of the same editor are open.
 export function ItemPane({
-  itemKey,
+  item,
   markEdited,
   active,
   children,
 }: {
-  itemKey: number;
+  item: Item;
   markEdited: (key: number) => void;
   active: boolean;
   children: ReactNode;
 }) {
   const [container] = useState(() => document.createElement("div"));
+  const { key: itemKey, position } = item;
   const scroll = useRef(0);
   // Detached panes can hold unsent comments and CodeMirror documents.
   // Only warn after editing a multiline field, never for a search or filter.
@@ -351,21 +379,27 @@ export function ItemPane({
         // Removing the pane can shrink the document and clamp scrollY to zero
         // before the parent's layout effect cleanup runs.
         scroll.current = window.scrollY;
+        rememberPosition(container, position);
         container.remove();
       };
     },
-    [container],
+    [container, position],
   );
   useLayoutEffect(() => {
     if (!active) return;
-    window.scrollTo({ top: scroll.current, behavior: "instant" });
-  }, [active]);
+    const saved = position?.current;
+    window.scrollTo({ top: saved?.top ?? scroll.current, behavior: "instant" });
+    if (position && (saved?.top || saved?.regions))
+      return restorePosition(container, position);
+  }, [active, container, position]);
   return (
     <>
       {active && <div ref={attach} className="contents" />}
       <Activity mode={active ? "visible" : "hidden"}>
         <OverlayContainer value={container}>
-          {createPortal(children, container)}
+          <TabPosition value={position}>
+            {createPortal(children, container)}
+          </TabPosition>
         </OverlayContainer>
       </Activity>
     </>

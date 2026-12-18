@@ -1032,6 +1032,8 @@ test("open items stay with their repository and sign-in across visits", async ({
 }) => {
   const rail = await openThreeFiles(page);
   const home = "/team/project";
+  const src = page.getByRole("treeitem", { name: "src", exact: true });
+  await expect(src).toHaveAttribute("aria-expanded", "true");
   await page.route("**/api/repos?owner=team&name=second", (route) =>
     route.fulfill({
       json: {
@@ -1048,8 +1050,11 @@ test("open items stay with their repository and sign-in across visits", async ({
   );
   await page.goto("/team/second/blob/main/README.md");
   await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+  await expect(src).toHaveAttribute("aria-expanded", "false");
   await page.goto(home);
   await expect(rail.getByRole("link")).toHaveCount(3);
+  await rail.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(src).toHaveAttribute("aria-expanded", "true");
   await page.route("**/api/session", (route) =>
     route.fulfill({
       json: {
@@ -1063,6 +1068,7 @@ test("open items stay with their repository and sign-in across visits", async ({
   );
   await page.goto(home + "/blob/main/README.md");
   await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+  await expect(src).toHaveAttribute("aria-expanded", "false");
 });
 
 test("open items keep working when session storage is blocked", async ({
@@ -1214,6 +1220,93 @@ test("open items restore a scrolled document when switching by keyboard", async 
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(315);
 });
 
+test("open items restore each file's vertical and horizontal position on demand after refresh", async ({
+  page,
+}) => {
+  const text = ("long line ".repeat(40) + "\n").repeat(140);
+  await routePreviewFiles(page, {
+    "file2.txt": { text, bytes: strToU8(text) },
+    "zeta.txt": { text, bytes: strToU8(text) },
+  });
+  const code = page.locator(".file-source-code [data-code]");
+  const tree = (name: string) =>
+    page.getByRole("treeitem", { name, exact: true });
+  const tab = (name: string) =>
+    page.getByRole("link", { name: `Switch to ${name}`, exact: true });
+  const position = () =>
+    code.evaluate((node) => [window.scrollY, node.scrollLeft]);
+  async function scroll(top: number, left: number) {
+    await expect(code).toBeVisible();
+    await code.evaluate(
+      (node, [y, x]) => {
+        window.scrollTo({ top: y, behavior: "instant" });
+        node.scrollLeft = x;
+      },
+      [top, left],
+    );
+    await expect.poll(position).toEqual([top, left]);
+  }
+  await page.goto("/team/project/blob/main/file2.txt");
+  await scroll(632, 130);
+  await tree("zeta.txt").click();
+  await expect(tab("zeta.txt")).toHaveAttribute("aria-current", "page");
+  await scroll(1493, 242);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/file-preview"))
+      reads.push(url.searchParams.get("path_hex") ?? "");
+  });
+  await page.reload();
+  await expect.poll(position).toEqual([1493, 242]);
+  expect(reads).toEqual([pathHex("zeta.txt")]);
+  // Clicking the offscreen tab would scroll the document up to the strip.
+  await tab("file2.txt").evaluate((node) =>
+    node.focus({ preventScroll: true }),
+  );
+  await page.keyboard.press("Enter");
+  await expect.poll(position).toEqual([632, 130]);
+  await tree("zeta.txt").click();
+  await expect.poll(position).toEqual([1493, 242]);
+  await page.goto("/team/project/blob/main/file2.txt#L100");
+  await expect(
+    page.locator('.file-source-code [data-line="100"]'),
+  ).toBeInViewport();
+});
+
+test("open items keep a background Markdown source position until the tab closes", async ({
+  page,
+}) => {
+  const text = "# Project\n\n" + "A line of text.\n\n".repeat(100);
+  await routePreviewFiles(page, {
+    "README.md": { text, bytes: strToU8(text) },
+  });
+  await page.goto("/team/project/blob/main/README.md");
+  await page.getByRole("button", { name: "Code", exact: true }).click();
+  const source = page.locator('.file-source-code [data-line="100"]');
+  await expect(source).toBeAttached();
+  const issues = page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" });
+  await issues.focus();
+  await page.evaluate(() => window.scrollTo({ top: 902, behavior: "instant" }));
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL("/team/project/issues");
+  await page.reload();
+  await page.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(source).toBeAttached();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(902);
+  await page
+    .getByRole("button", { name: "Close README.md", exact: true })
+    .click();
+  await expect(page).toHaveURL("/team/project");
+  await page.goto("/team/project/blob/main/README.md");
+  await expect(
+    page.getByRole("button", { name: "Preview", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+
 test("tab actions let users cancel closing an edited file", async ({
   page,
 }) => {
@@ -1264,6 +1357,130 @@ test("open items restore the file editor and its undo history without submitting
   );
   await editor.press("ControlOrMeta+z");
   await expect(editor).toHaveText(original!);
+});
+
+test("open items restore dataset and table scroll offsets after refresh", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 510 });
+  await routePythonSplit(page, true);
+  const address = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/index?*", (route) =>
+    route.fulfill({
+      json: { ...address, state: "ready", rows: 60, sharded: true },
+    }),
+  );
+  let profileReady = Promise.resolve();
+  await page.route(
+    "**/api/repos/team/project/datasets/profile?*",
+    async (route) => {
+      await profileReady;
+      await route.fulfill({
+        json: {
+          ...address,
+          state: "ready",
+          rows: 60,
+          columns: [
+            {
+              name: "column_0",
+              types: { string: 60 },
+              nulls: 0,
+              categories: [{ value: "sample", count: 60 }],
+            },
+          ],
+        },
+      });
+    },
+  );
+  const row = Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => [
+      `column_${i}`,
+      "long text ".repeat(4),
+    ]),
+  );
+  await page.route("**/api/repos/team/project/datasets/rows?*", (route) =>
+    route.fulfill({
+      json: {
+        ...address,
+        rows: Array.from({ length: 60 }, (_, row_idx) => ({ row_idx, row })),
+        next_offset: null,
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          commit: oid,
+          namespaces: [],
+          tables: ["events"],
+          table: {
+            name: "analytics.events",
+            location: "s3://fixture--tables/events",
+            schema: {
+              fields: [
+                {
+                  name: "long_column".repeat(20),
+                  type: "long",
+                  required: true,
+                },
+              ],
+            },
+            snapshots: [],
+            snapshot_count: 0,
+          },
+        },
+      }),
+  );
+  const grid = page.getByRole("region", { name: "Dataset table" });
+  const schema = page
+    .getByRole("table")
+    .filter({ hasText: "long_column" })
+    .locator("..");
+  const position = (node: Element) => [
+    window.scrollY,
+    node.scrollTop,
+    node.scrollLeft,
+  ];
+  await page.goto("/team/project/datasets/main?config=default&split=train");
+  const distribution = grid.getByRole("group", {
+    name: "column_0 distribution across full split",
+  });
+  await expect(distribution).toBeVisible();
+  await grid.evaluate((node) => {
+    window.scrollTo({ top: 141, behavior: "instant" });
+    node.scrollTop = 327;
+    node.scrollLeft = 109;
+  });
+  await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await schema.evaluate((node) => {
+    window.scrollTo({ top: 271, behavior: "instant" });
+    node.scrollLeft = 153;
+  });
+  await expect.poll(() => schema.evaluate(position)).toEqual([271, 0, 153]);
+  await page.reload();
+  await expect.poll(() => schema.evaluate(position)).toEqual([271, 0, 153]);
+  // Let rows paint before their sticky header grows to fit the profile.
+  let release!: () => void;
+  profileReady = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    await page.getByRole("link", { name: "Switch to default / train" }).click();
+    await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
+  } finally {
+    release();
+  }
+  await expect(distribution).toBeVisible();
+  await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
 });
 
 test("open items isolate dataset split controls and dismiss the previous split menu", async ({
@@ -6007,8 +6224,12 @@ test("file tree opens new and existing files after tab switches without reloadin
   await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
   await file("file2.txt").click();
   await expect(tab("file2.txt")).toHaveAttribute("aria-current", "page");
-  await tab("index.ts").click();
-  await expect(file("index.ts")).toHaveAttribute("aria-selected", "true");
+  const selected = page.getByRole("treeitem", { selected: true });
+  for (const name of ["index.ts", "README.md", "file2.txt", "index.ts"]) {
+    await tab(name).click();
+    await expect(selected).toHaveCount(1);
+    await expect(selected).toHaveAccessibleName(name);
+  }
   await file("README.md").click();
   await expect(page).toHaveURL("/team/project/blob/main/README.md");
   await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
@@ -6074,11 +6295,94 @@ test("file tree follows the directory revision while another commit remains open
   await expect(page).toHaveURL("/team/project/blob/main/src/index.ts");
 });
 
+test("file tree restores nested expansions on refresh and respects later collapses", async ({
+  page,
+}) => {
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/tree") &&
+      url.searchParams.get("path_hex") === pathHex("src"),
+    (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              path: "src/lib",
+              path_hex: pathHex("src/lib"),
+              kind: "Tree",
+              mode: "040000",
+              oid,
+            },
+          ],
+          next: null,
+          commit: oid,
+          generation: 1,
+          directory_oid: oid,
+        },
+      }),
+  );
+  await page.goto("/team/project/blob/main/README.md");
+  const src = page.getByRole("treeitem", { name: "src", exact: true });
+  const lib = page.getByRole("treeitem", { name: "lib", exact: true });
+  const readmeTab = page.getByRole("link", { name: "Switch to README.md" });
+  await src.click();
+  await lib.click();
+  await expect(lib).toHaveAttribute("aria-expanded", "true");
+  await readmeTab.click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  const reads: string[] = [];
+  // Strict Mode cancels the first root fetch during its mount check.
+  page.on("response", (response) => {
+    const url = new URL(response.url());
+    if (url.pathname.endsWith("/tree"))
+      reads.push(url.searchParams.get("path_hex") ?? "");
+  });
+  await page.reload();
+  await expect(lib).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    page.getByRole("treeitem", { selected: true }),
+  ).toHaveAccessibleName("README.md");
+  await expect
+    .poll(() => reads)
+    .toEqual(["", pathHex("src"), pathHex("src/lib")]);
+  await src.click();
+  await expect(src).toHaveAttribute("aria-expanded", "false");
+  await readmeTab.click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  reads.length = 0;
+  await page.reload();
+  await expect(src).toHaveAttribute("aria-expanded", "false");
+  expect(reads).toEqual([""]);
+});
+
+test("file tree restores the exact scroll position on refresh even away from the active row", async ({
+  page,
+}) => {
+  await longFileTree(page);
+  await page.goto("/team/project/blob/main/file-0.txt");
+  await expect(page.locator(".file-source-code")).toBeVisible();
+  const scroll = page.locator(
+    ".tree-sidebar [data-file-tree-virtualized-scroll]",
+  );
+  await expect(
+    page.getByRole("treeitem", { name: "file-0.txt", selected: true }),
+  ).toBeVisible();
+  await scroll.evaluate((el) => {
+    el.scrollTop = 1450;
+  });
+  const row = page.getByRole("treeitem", { name: "file-50.txt" });
+  await expect(row).toBeInViewport();
+  await page.reload();
+  await expect(row).toBeInViewport();
+  expect(await scroll.evaluate((el) => el.scrollTop)).toBe(1450);
+});
+
 test("file tree retains its scroll position across file and section switches", async ({
   page,
 }) => {
   await longFileTree(page);
   await page.goto("/team/project/blob/main/file-0.txt");
+  await expect(page.locator(".file-source-code")).toBeVisible();
   const scroll = page.locator(
     ".tree-sidebar [data-file-tree-virtualized-scroll]",
   );
@@ -6090,6 +6394,8 @@ test("file tree retains its scroll position across file and section switches", a
     el.scrollTop = 1450;
   });
   await expect(row).toBeInViewport();
+  // Pierre disables pointer events while its virtual list is scrolling.
+  await expect(row).toHaveCSS("pointer-events", "auto");
   const top = await scroll.evaluate((el) => el.scrollTop);
   await row.click();
   const link = page.getByRole("link", { name: "Switch to file-50.txt" });
@@ -6104,6 +6410,16 @@ test("file tree retains its scroll position across file and section switches", a
   await link.click();
   await expect(row).toHaveAttribute("aria-selected", "true");
   expect(await scroll.evaluate((el) => el.scrollTop)).toBe(top);
+
+  for (const name of ["file-0.txt", "file-50.txt", "file-0.txt"]) {
+    await page.getByRole("link", { name: `Switch to ${name}` }).click();
+    const active = page.getByRole("treeitem", {
+      name,
+      selected: true,
+      exact: true,
+    });
+    await expect(active).toBeInViewport();
+  }
 });
 
 test("one directory click selects, expands, and loads its children", async ({

@@ -34,10 +34,25 @@ Back can reopen a closed URL. Editing a multiline field triggers a confirmation
 on tab close, even after undo.
 
 Refreshing or returning to a repository in the same browser tab restores
-open tabs, pins and their order for the current sign-in. The URL selects
-the active view. Background tabs load when opened, so issue and pull titles
-become searchable again after visiting them. This layout uses session storage.
-If storage is unavailable, the strip still works in memory. Save work before
+open tabs, pins and their order for the current sign-in. Each file, issue,
+pull request, dataset and table tab remembers its own page position.
+Dataset grids also remember the row and column offsets, and wide table
+schemas and snapshot statistics remember their horizontal offsets. Restoring
+a tab does not rerun SQL or start a snapshot download.
+
+Files also remember their horizontal source offset. A file you
+were reading in Code reopens in Code, even if it normally opens in Preview.
+Following a new line link takes you to that line. Closing the tab discards
+its saved position.
+
+The file tree remembers expanded folders separately for each commit.
+Refreshing the same file restores the tree's scroll position, even if you scrolled
+away from its row. Opening a different file reveals it in the tree.
+The URL selects the active view. Background tabs load when opened, so issue
+and pull titles become searchable again after visiting them.
+
+This layout uses session storage. If storage is unavailable, the strip
+still works in memory. Save work before
 reloading or leaving. The layout does not save unsent comments, SQL text or
 editor contents. Each editor's draft recovery rules still apply.
 
@@ -45,9 +60,10 @@ With focus on a repository link, use Left and Right to move between links,
 Home or End to jump to an edge, and Enter to open the destination. On phones
 the icons sit above the labels and **Pull requests** reads **Pulls**.
 
-Files on the same commit share a file tree. Switching between open tabs
-keeps loaded folders, expansion and scroll position. Selecting a file in
-the tree opens its tab or returns to the existing one. A different commit
+Files on the same commit share a file tree. Switching file tabs highlights
+only the active file and scrolls just enough to reveal it. Other folders
+keep their expansion state. Selecting a file in the tree opens its tab
+or returns to the existing one. A different commit
 has its own tree, so changing revisions cannot mix directory listings.
 
 On phones, file pages show the selected branch and a parent-folder link above

@@ -174,7 +174,12 @@ export function RepositoryPage({
   // Hidden panes stop listening for resizes. Share the current layout so
   // waking a pane cannot briefly rebuild the tree at its old row height.
   const compactFiles = useMediaQuery("(max-width: 640px)");
-  const shared = { ...refs, compactFiles, resolveSplit: open.resolveSplit };
+  const shared = {
+    ...refs,
+    compactFiles,
+    scope,
+    resolveSplit: open.resolveSplit,
+  };
   const current = resolveRevision(url, refs.visibleRefState.data);
   const treeRevisions = new Set<string>();
   if (current.rev && ["code", "blame", "create"].includes(view))
@@ -194,7 +199,7 @@ export function RepositoryPage({
       return (
         <ItemPane
           key={item.key}
-          itemKey={item.key}
+          item={item}
           markEdited={open.markEdited}
           active={active}
         >
@@ -301,6 +306,7 @@ function RepositoryPane({
   shared: ReturnType<typeof useRepositoryRefs> &
     Pick<ReturnType<typeof useOpenItems>, "resolveSplit"> & {
       compactFiles: boolean;
+      scope: string;
     };
 }) {
   const { visibleRefState, setCreatedRefs, setDeletedRefs, compactFiles } =
@@ -1257,7 +1263,11 @@ function RepositoryPane({
                                   }
                                 >
                                   <RepositoryTree
-                                    key={compactFiles ? "touch" : "desktop"}
+                                    key={JSON.stringify([
+                                      shared.scope,
+                                      compactFiles,
+                                    ])}
+                                    storageKey={`crab.tree:${shared.scope}:${rev}`}
                                     repo={repo}
                                     rev={rev}
                                     activePath={

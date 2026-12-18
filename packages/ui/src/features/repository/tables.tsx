@@ -410,7 +410,10 @@ function TableDetails({
           {selected === undefined ? "Current schema" : "Snapshot schema"}
         </h3>
         {schema.length > 0 && (
-          <div className="overflow-x-auto rounded-md border">
+          <div
+            data-tab-scroll="schema"
+            className="overflow-x-auto rounded-md border"
+          >
             <table className="w-full text-left text-sm">
               <thead className="border-b bg-muted/40 text-muted-foreground">
                 <tr>
@@ -542,7 +545,10 @@ function SnapshotStats({
       <h3 className="text-sm font-semibold">
         {compare ? "Compare with current snapshot" : "Snapshot statistics"}
       </h3>
-      <div className="overflow-x-auto rounded-md border">
+      <div
+        data-tab-scroll="stats"
+        className="overflow-x-auto rounded-md border"
+      >
         <table className="w-full text-right text-sm tabular-nums">
           <thead className="bg-muted/40">
             <tr>
