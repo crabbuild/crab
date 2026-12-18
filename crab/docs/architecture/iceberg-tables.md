@@ -212,7 +212,7 @@ executor IDs in the scan stage. The fixture reads 16 partitions at the
 snapshot after a v3 delete and excludes an insert made after that snapshot.
 It exercises the operator path. The separate
 [native check](iceberg-query.md#native-distributed-execution) exercises
-DataFusion on up to four Crab replicas.
+DataFusion on up to 16 Crab replicas for additive scalar scans and up to four for exchanges.
 The engine gate exercises a one-partition selection across 34 files, a
 delete-bearing rewrite with stable row identity and a nested decimal join.
 For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)

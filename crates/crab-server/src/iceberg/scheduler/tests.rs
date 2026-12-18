@@ -58,6 +58,7 @@ pub(in crate::iceberg) async fn interrupt_after_one_partition(
         commit,
         ownership: repo.ownership_epoch,
         placement: repo.identity.placement_generation(),
+        pages: Vec::new(),
         fingerprint: prepared.fingerprint().unwrap(),
         partitions: 3,
         exchange: None,

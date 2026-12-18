@@ -558,13 +558,29 @@ impl Prepared {
     ) -> Result<Self, Failure> {
         let (plan, bindings) = Logical::bind(catalog, reader, request).await?;
         // Both inputs share one retained Git view but independent I/O budgets.
-        let inputs = futures_util::future::try_join_all(
+        let mut inputs = futures_util::future::try_join_all(
             bindings
                 .into_iter()
                 .zip(&plan.plans)
-                .map(|(bound, scan)| reader.scan(bound, scan)),
+                .map(|(bound, scan)| reader.scan(bound, scan, None)),
         )
         .await?;
+        if let [left, right] = inputs.as_mut_slice()
+            && plan.plans.iter().all(|p| p.join_key.is_some())
+        {
+            left.scan.join_limit(&right.scan);
+            right.scan.join_limit(&left.scan);
+        }
+        if let [input] = inputs.as_mut_slice()
+            && plan.plans[0].additive
+            && plan.plans[0].exchange.is_none()
+            && catalog.server.iceberg.fleet.is_some()
+        {
+            input
+                .scan
+                .split_groups(catalog.repository.layout.store())
+                .await?;
+        }
         Phase::Manifests.end();
         authorize(catalog).await?;
         Phase::Authorize.end();
@@ -575,7 +591,7 @@ impl Prepared {
         let mut hash = blake3::Hasher::new();
         // Placement and bucket encoding must agree before reusing a slot
         // written by a different process.
-        hash.update(b"weighted-files-lz4-v1");
+        hash.update(b"weighted-groups-lz4-v2");
         hash.update(self.plan.fingerprint()?.as_bytes());
         for input in &self.inputs {
             hash.update(&super::tree::canonical(&(

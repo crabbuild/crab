@@ -1381,9 +1381,76 @@ s3.aws-secret-key={SECRET}
     print("Trino REST v2 and v3 scans, defaults and nanosecond write passed", flush=True)
 
 
+def native_scale(tables):
+    """Run on fleet_demo_server only. About 1.2 GiB in the test object store."""
+    import random
+
+    endpoint = f"{SERVER}/api/repos/team/private/tables"
+    # A local debug server can spend over three seconds completing a
+    # multipart upload. This timeout only affects the PyIceberg writer.
+    tables.properties["s3.request-timeout"] = "60"
+    table = tables.create_table("qualification.measurements", schema=SCHEMA, properties={
+        "format-version": "2", "write.parquet.compression-codec": "uncompressed",
+        "write.parquet.row-group-limit": "1048576",
+    })
+    repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+    with requests.Session() as session:
+        session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate").raise_for_status()
+        headers = {
+            "origin": SERVER, "x-crab-repository-id": str(repo),
+            "x-csrf-token": session.get(f"{SERVER}/api/session").json()["csrf"],
+        }
+
+        def query(sql, *names):
+            commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
+            inputs = [dict(alias=alias, namespace=["qualification"], table=name)
+                      for alias, name in zip(("a", "b"), names)]
+            start = time.monotonic()
+            response = session.post(f"{endpoint}/query", headers=headers, timeout=60, json={
+                "rev": commit, "request_id": str(new_request_id()), "inputs": inputs, "sql": sql,
+            })
+            assert response.ok, (response.status_code, response.text[:300])
+            assert response.headers["x-crab-commit"] == commit
+            scan = json.loads(response.headers["x-crab-table-inputs"])[0]["scan"]
+            print(sql, round(time.monotonic() - start, 3), scan, flush=True)
+            return pa.ipc.open_stream(response.content).read_all().to_pylist(), scan
+
+        fragmented = tables.create_table("qualification.fragmented", schema=SCHEMA)
+        fragmented.update_spec().add_identity("id").commit()
+        fragmented.append(pa.table({"id": range(1025)}))
+        assert len(list(fragmented.scan().plan_files())) == 1025
+        result, scan = query("SELECT id FROM a WHERE id = 7 LIMIT 1", "fragmented")
+        assert result == [{"id": 7}] and scan["reads"] == 1
+        result, scan = query("SELECT SUM(id) AS s FROM a", "fragmented")
+        assert result == [{"s": 524800}] and scan["reads"] == 1025
+
+        dimension = tables.create_table("qualification.dimension", schema=SCHEMA)
+        dimension.append(rows(8))
+        probe = tables.create_table("qualification.probe", schema=SCHEMA)
+        probe.append(pa.table({"id": range(100001)}))
+        result, _ = query("SELECT COUNT(*) AS n FROM a JOIN b ON a.id = b.id", "probe", "dimension")
+        assert result == [{"n": 1}]
+
+        rng = random.Random(42)
+        expected = 0
+        count = 8 << 20
+        for i in range(18):
+            data = pa.py_buffer(rng.randbytes(count * 8))
+            ids = pa.Array.from_buffers(pa.int64(), count, [None, data])
+            batch = pa.table({"id": ids})
+            expected += duckdb.sql("SELECT sum(id) FROM batch").fetchone()[0]
+            table.append(batch)
+            print("Committed file", i + 1, flush=True)
+        result, scan = query("SELECT COUNT(*) AS n, SUM(id) AS s FROM a", "measurements")
+        assert result == [{"n": count * 18, "s": expected}], (result, expected)
+        assert scan["read_bytes"] > 1 << 30 and scan["remote_tasks"] == 2
+        assert scan["task_replays"] == 0 and scan["manifests"] == 18
+        print("Distributed checksum matched DuckDB", expected, flush=True)
+
+
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query", "native-fleet"):
+    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1392,6 +1459,9 @@ def main():
         s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
         tables = catalog("dev")
         tables.create_namespace("qualification")
+        if phase == "native-scale":
+            native_scale(tables)
+            return
         tables.create_table("qualification.events", schema=SCHEMA).append(rows(0, 1, 2, 3))
         equality_fixture(tables)
         with tempfile.TemporaryDirectory(prefix="iceberg-query-") as directory:

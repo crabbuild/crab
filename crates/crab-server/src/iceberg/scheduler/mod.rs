@@ -1,12 +1,12 @@
-//! Private placement RPCs carry only a repository, lease and ordinal. The
-//! Repository Cell is the authority for both the task and its completion.
+//! The Repository Cell authorizes each private task, its optional file
+//! assignment and its completion. A peer never trusts paths from the RPC.
 mod placement;
 
 use super::{
     Catalog, CatalogError, Failure,
-    dependencies::scan::Metrics,
+    dependencies::scan::{Metrics, Page},
     query::{self, Logical, Prepared, Worker, busy},
-    scan_plan::{BUCKET_BYTES, Operation},
+    scan_plan::{BUCKET_BYTES, EXCHANGE_SLOTS, Operation, SCALAR_SLOTS},
     snapshot::Pinned,
 };
 use crate::{
@@ -43,6 +43,7 @@ use uuid::Uuid;
 
 const ROUTE: &str = "/internal/iceberg/task";
 const TARGET: &str = "x-crab-worker-generation";
+const PAGE_BYTES: usize = 1 << 20;
 const REMOTE_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) struct Fleet {
@@ -97,7 +98,7 @@ impl Inventory for FleetClient {
         // HTTP handlers run outside the node domain, including on retries.
         let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
         let listing = self.nodes(PageRequest {
-            limit: Some(8),
+            limit: Some(32),
             ..Default::default()
         });
         let observed = timeout(Duration::from_secs(1), domain.run(listing)).await;
@@ -119,7 +120,7 @@ impl Inventory for FleetClient {
                 .or_else(|| p.load["rss_bytes"].as_u64())
                 .unwrap_or(u64::MAX)
         });
-        page.items.truncate(3);
+        page.items.truncate(SCALAR_SLOTS - 1);
         page.items
     }
 }
@@ -191,7 +192,7 @@ async fn checkpoint(
             metric.exchange_bytes = raw;
         }
     } else {
-        if bytes.len() > MAX_PART {
+        if bytes.len() > job.part_limit() {
             return Err(CatalogError::BadRequest(
                 "Query exceeds the distributed partition budget".into(),
             ));
@@ -267,7 +268,23 @@ async fn run_scan(
     checkpoint(catalog, task, job, &bytes, metrics).await
 }
 
-async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError> {
+fn page_digest(
+    logical: &str,
+    table: Uuid,
+    schema: i32,
+    snapshot: Option<i64>,
+    page: &Page,
+) -> Result<String, CatalogError> {
+    let bytes =
+        serde_json::to_vec(&(logical, table, schema, snapshot, page)).map_err(|_| busy())?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+async fn run_remote(
+    server: Arc<Server>,
+    task: Task,
+    page: Option<Page>,
+) -> Result<(), CatalogError> {
     let _bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
     let repo = server.repositories.by_id(task.repo).ok_or_else(busy)?;
     let Stage { job, parts } = inspect(&server, &repo, task.lease, Select::Task(task.slot)).await?;
@@ -279,6 +296,32 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
     let execute = async {
         if reader.commit() != job.commit {
             return Err(Failure::Catalog(busy()));
+        }
+        if let Some(page) = page {
+            let (mut plan, mut bindings) = Logical::bind(&catalog, &reader, &request).await?;
+            let [hint] = plan.plans.as_slice() else {
+                return Err(busy().into());
+            };
+            if !hint.additive || hint.exchange.is_some() || job.exchange.is_some() {
+                return Err(busy().into());
+            }
+            let bound = bindings.pop().ok_or_else(busy)?;
+            // Verify the entire assignment against durable authority before
+            // constructing a data source or reading even one file footer.
+            let (table, schema, snapshot) = bound.identity()?;
+            let digest = page_digest(&plan.fingerprint()?, table, schema, snapshot, &page)?;
+            if job.pages.get(task.slot) != Some(&digest) {
+                return Err(busy().into());
+            }
+            let mut inputs = [reader
+                .scan(bound, hint, Some((page, job.partitions)))
+                .await?];
+            let bytes = plan
+                .worker
+                .execute(&catalog, &mut inputs, Operation::Execute)
+                .await?;
+            let [input] = inputs;
+            return Ok((vec![input.scan.metrics()], bytes));
         }
         if task.slot < job.partitions {
             let prepared = Prepared::open(&catalog, &reader, &request).await?;
@@ -308,7 +351,7 @@ async fn run_remote(server: Arc<Server>, task: Task) -> Result<(), CatalogError>
     checkpoint(&catalog, task, &job, &bytes, metrics).await
 }
 
-async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task) -> bool {
+async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page>) -> bool {
     let Ok(authority) = peer.address.parse::<axum::http::uri::Authority>() else {
         return false;
     };
@@ -316,7 +359,7 @@ async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task) -> bool {
         .client
         .post(format!("http://{authority}{ROUTE}"))
         .header(TARGET, &peer.generation)
-        .json(&task)
+        .json(&(task, page))
         .send();
     matches!(timeout(REMOTE_TIME,request).await,Ok(Ok(response)) if response.status()==StatusCode::NO_CONTENT)
 }
@@ -347,11 +390,11 @@ async fn receive(
         return refused;
     };
     let work = async {
-        let bytes = to_bytes(request.into_body(), 1024)
+        let bytes = to_bytes(request.into_body(), PAGE_BYTES + 1024)
             .await
             .map_err(|_| busy())?;
-        let task = serde_json::from_slice(&bytes).map_err(|_| busy())?;
-        run_remote(server.clone(), task).await
+        let (task, page) = serde_json::from_slice(&bytes).map_err(|_| busy())?;
+        run_remote(server.clone(), task, page).await
     };
     tokio::select! {
         _=server.cancellation.cancelled()=>refused,
@@ -418,20 +461,56 @@ pub(super) async fn execute(
         return Err(busy().into());
     }
     let peers = fleet.peers().await;
+    let pages;
     let job = if let Some(job) = resume {
         if reader.commit() != job.commit || prepared.fingerprint()? != job.fingerprint {
             return Err(busy().into());
         }
+        pages = if job.pages.is_empty() {
+            Vec::new()
+        } else {
+            work.pages(&prepared, job.partitions)
+        };
         job
     } else {
-        let Some(partitions) = work.width(peers.len() + 1) else {
+        let limit = if exchange {
+            EXCHANGE_SLOTS
+        } else {
+            SCALAR_SLOTS
+        };
+        let Some(partitions) = work.width((peers.len() + 1).min(limit)) else {
             return local(catalog, reader, prepared).await;
         };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
         if json.len() > 24 * 1024 {
             return local(catalog, reader, prepared).await;
         }
+        let mut digests = Vec::new();
+        if !exchange && let [input] = prepared.inputs.as_slice() {
+            let mut assigned = work.pages(&prepared, partitions);
+            let logical = prepared.plan.fingerprint()?;
+            for page in &assigned {
+                if serde_json::to_vec(page).map_err(|_| busy())?.len() > PAGE_BYTES {
+                    digests.clear();
+                    break;
+                }
+                digests.push(page_digest(
+                    &logical,
+                    input.table,
+                    input.schema,
+                    input.snapshot,
+                    page,
+                )?);
+            }
+            if digests.is_empty() {
+                assigned.clear();
+            }
+            pages = assigned;
+        } else {
+            pages = Vec::new();
+        }
         let job = Job {
+            pages: digests,
             request: json,
             actor: app::actor(&catalog.principal).map_err(super::app_failure)?,
             commit: reader.commit(),
@@ -457,10 +536,11 @@ pub(super) async fn execute(
         lease,
         job: &job,
         peers: &peers,
+        pages: &pages,
         fleet,
     };
     match assignment.run(prepared, recovering).await {
-        // Distributed partitions have smaller budgets than the single worker.
+        // Distributed partitions share the row and checkpoint budgets.
         // A skewed split must not make a valid local query impossible.
         Err(Failure::Catalog(CatalogError::BadRequest(_))) if !recovering => {
             local(
@@ -481,6 +561,7 @@ struct Assignment<'a, 'pin> {
     lease: Attempt,
     job: &'a Job,
     peers: &'a [NodeView],
+    pages: &'a [Page],
     fleet: &'a Fleet,
 }
 
@@ -528,7 +609,7 @@ impl Assignment<'_, '_> {
                 pending
                     .iter()
                     .zip(self.peers)
-                    .map(|(&i, peer)| dispatch(self.fleet, peer, task(i))),
+                    .map(|(&i, peer)| dispatch(self.fleet, peer, task(i), self.pages.get(i))),
             );
             let owner = async {
                 if reused[0] {
@@ -545,7 +626,7 @@ impl Assignment<'_, '_> {
                 // no downstream reader except its own merge. If it dies before
                 // release, recovery recomputes that slot and seals all outputs.
                 if !recovering && (stage == 1 || self.job.exchange.is_none()) {
-                    if bytes.len() > MAX_PART {
+                    if bytes.len() > self.job.part_limit() {
                         return Err(CatalogError::BadRequest(
                             "Query exceeds the distributed partition budget".into(),
                         ));

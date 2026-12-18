@@ -343,39 +343,121 @@ async fn populate(
     name: &str,
     files_in: &[[i64; 3]],
 ) {
+    let files = files_in.iter().map(|ids| parquet_rows(ids)).collect();
+    publish_files(h, s3, key, &format!("{path}/{name}"), files, 3, usize::MAX).await;
+}
+
+#[cfg(unix)]
+async fn publish_files(
+    h: &Harness,
+    s3: &Listener,
+    key: &Key,
+    url: &str,
+    files: Vec<Vec<u8>>,
+    rows: i64,
+    per_manifest: usize,
+) {
     let put = async |location: &str, bytes: &[u8]| {
         let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
         let (status, body) = text(signed(h, Method::PUT, &url, bytes, key)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     };
-    let url = format!("{path}/{name}");
-    let (_, table) = call(h, key, Method::GET, &url, None).await;
+    let (_, table) = call(h, key, Method::GET, url, None).await;
     let root = table["metadata"]["location"].as_str().unwrap();
-    let mut files = Vec::new();
-    for (name, ids) in files_in.iter().enumerate() {
+    let mut paths = Vec::new();
+    for (name, data) in files.iter().enumerate() {
         let location = format!("{root}/data/{name}.parquet");
-        let data = parquet_columns("message t { REQUIRED INT64 id = 1; }", &[ids]);
-        put(&location, &data).await;
-        files.push((location, data.len() as i64));
+        put(&location, data).await;
+        paths.push((location, data.len() as i64));
     }
-    let records = files
-        .iter()
-        .map(|(location, size)| (location.as_str(), 1, 0, *size))
-        .collect::<Vec<_>>();
-    let manifest = format!("{root}/metadata/input.avro");
-    let entries = manifest_records(&records, 3);
-    put(&manifest, &entries).await;
+    let mut manifests = Vec::new();
+    for (i, chunk) in paths.chunks(per_manifest).enumerate() {
+        let records = chunk
+            .iter()
+            .map(|(location, size)| (location.as_str(), 1, 0, *size))
+            .collect::<Vec<_>>();
+        let manifest = format!("{root}/metadata/input-{i}.avro");
+        let entries = manifest_records(&records, rows);
+        put(&manifest, &entries).await;
+        manifests.push((manifest, entries.len() as i64));
+    }
     let change = append(&table, 1, None);
     let list = change["updates"][0]["snapshot"]["manifest-list"]
         .as_str()
         .unwrap();
-    put(
-        list,
-        &manifest_list_bytes(&manifest, entries.len() as i64, 0),
-    )
-    .await;
-    let (status, body) = call(h, key, Method::POST, &url, Some(change)).await;
+    let descriptors = manifests
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size, 0))
+        .collect::<Vec<_>>();
+    put(list, &manifest_list(&descriptors, false, 1, 0)).await;
+    let (status, body) = call(h, key, Method::POST, url, Some(change)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts five Cell hosts"]
+async fn five_replicas_scan_disjoint_groups_and_over_a_thousand_manifests() {
+    use datafusion::arrow::{array::Decimal128Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 4], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        let session = h.json("/api/session", &alice).await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let groups: Vec<_> = (0..10).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let columns: Vec<_> = groups.iter().map(|g| [g.as_slice()]).collect();
+        let refs: Vec<_> = columns.iter().map(|c| c.as_slice()).collect();
+        let data = parquet_groups("message t { REQUIRED INT64 id = 1; }", &refs);
+        publish_files(&h, &s3, &key, &format!("{path}/first"), vec![data], 30, 1).await;
+        let files = (0..1025).map(|i| parquet_rows(&[i])).collect();
+        publish_files(&h, &s3, &key, &format!("{path}/second"), files, 1, 1).await;
+        for (name, files, groups, sum) in [("first", 1, 10, 435), ("second", 1025, 1025, 524800)] {
+            let response = h
+                .http
+                .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+                .header("cookie", &alice)
+                .header("origin", &h.origin)
+                .header("x-csrf-token", session["csrf"].as_str().unwrap())
+                .header("x-crab-repository-id", repo.id.to_string())
+                .json(&json!({
+                    "request_id": Uuid::now_v7(), "rev":"dev",
+                    "inputs":[{"alias":"t","namespace":["analytics"],"table":name}],
+                    "sql":"SELECT sum(id) AS s FROM t"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let inputs: Value =
+                serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+                    .unwrap();
+            let scan = &inputs[0]["scan"];
+            assert_eq!(scan["remote_tasks"], 4, "{scan}");
+            assert_eq!(scan["selected_files"], files, "{scan}");
+            if files > 1 {
+                assert_eq!(scan["manifests"], files, "peers must not replan: {scan}");
+            }
+            assert_eq!(scan["selected_groups"], groups, "{scan}");
+            assert_eq!(scan["reads"], if files == 1 { 5 } else { files }, "{scan}");
+            let bytes = response.bytes().await.unwrap();
+            let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(
+                row.column(0)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                sum
+            );
+            assert!(rows.next().is_none());
+        }
+        h.close().await;
+    })
+    .await;
 }
 
 #[cfg(unix)]
@@ -656,6 +738,7 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         commit: "pin".into(),
         partitions: 2,
         exchange: Some("e".repeat(64)),
+        pages: Vec::new(),
         fingerprint: "a".repeat(64),
     }))
     .await
@@ -1305,6 +1388,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             commit: "pin".into(),
             partitions: 2,
             exchange: None,
+            pages: Vec::new(),
             fingerprint: "a".repeat(64),
         }),
     )

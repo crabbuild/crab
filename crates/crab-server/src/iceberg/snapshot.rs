@@ -99,6 +99,15 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    pub(super) fn identity(&self) -> Result<(Uuid, i32, Option<i64>), CatalogError> {
+        let (snapshot, schema) = self.metadata.select_snapshot(self.requested)?;
+        Ok((
+            self.metadata.table_uuid,
+            schema,
+            snapshot.map(|s| s.snapshot_id),
+        ))
+    }
+
     fn frame(&self) -> Result<Vec<u8>, CatalogError> {
         let schema = self.schema_bytes()?;
         let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
@@ -272,6 +281,7 @@ impl<'a> Pinned<'a> {
         &self,
         mut bound: Bound,
         plan: &ScanPlan,
+        assignment: Option<(scan::Page, usize)>,
     ) -> Result<InputScan, CatalogError> {
         let repository = &self.catalog.repository;
         let metadata = &bound.metadata;
@@ -284,8 +294,17 @@ impl<'a> Pinned<'a> {
                 .as_str()
                 .is_some_and(|name| plan.columns.contains(name))
         });
-        let scan = match snapshot {
-            Some(snapshot) => {
+        let scan = match (snapshot, assignment) {
+            (Some(_), Some((page, count))) => scan::Scan::from_page(
+                repository.id,
+                &repository.layout,
+                metadata.table_uuid,
+                &bound.schema,
+                plan,
+                page,
+                count,
+            )?,
+            (Some(snapshot), None) => {
                 scan::plan_scan(
                     repository.id,
                     &repository.layout,
@@ -297,7 +316,7 @@ impl<'a> Pinned<'a> {
                 )
                 .await?
             }
-            None => scan::Scan::default(),
+            (None, _) => scan::Scan::default(),
         };
         Ok(InputScan {
             table: metadata.table_uuid,
