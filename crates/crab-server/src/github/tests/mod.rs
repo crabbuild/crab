@@ -13,6 +13,7 @@ mod discovery;
 mod gh;
 mod https;
 mod planning;
+mod releases;
 mod repository_admin;
 mod server_auth;
 

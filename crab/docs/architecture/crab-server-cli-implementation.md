@@ -156,9 +156,24 @@ is resolved by the native service for the current page. Rule evaluation uses
 the receive policy and reads the default ref when a selector depends on it.
 The adapter adds no object-store scans, per-file requests or idle polling.
 
+Phase M adds [hosted Git releases](../../../crates/crab-cli/README.md#publish-a-git-release)
+through the [Crab token routes](../../../crates/crab-server/docs/github-api.md#hosted-git-releases).
+The [release scenario](../../scripts/e2e/hosted_releases.py) uses a writer,
+a reader, native browser requests and a fresh Git clone. It tests a moving
+branch, draft privacy, interrupted upload recovery, mismatched bytes, stale
+versions, publication and deletion.
+
+Each release metadata read adds two exact catalog lookups around a native
+read. Target resolution reads one root tree page with limit one. A mutation
+or asset transfer adds one identity lookup before native dispatch. Upload
+hashing reads the input locally before streaming it once. Storage uses the
+existing native multipart write and digest-addressed download (one object
+GET per download before retries). The adapter adds no object writes, scans,
+per-file checks or background polling.
+
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
-operations, packaged upgrades and the extended domains in M–N.
+operations, packaged upgrades and provider-backed CI in N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
@@ -191,6 +206,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
 ```
 
 The sections below describe the complete target, including remaining work.
@@ -838,10 +854,9 @@ after enrichment and before publication.
 | M. Hosted releases after D | Map `release list/view/create/edit/delete` to [release](../../../crates/crab-server/src/api/releases/mod.rs) records by tag and number. Resolve the exact target OID. Stream `upload/download/delete-asset` operations with version, request ID where supported, size and SHA-256. | Verify draft privacy, tag OID in a fresh clone and attachment bytes by independent download. Interrupt upload, reject stale edit and digest mismatch, confirm deletion from another client. |
 | N. Hosted CI after H | Expose `workflow list/view` and `run list/view/watch/rerun` against [provider connection history and retry](../../../crates/crab-server/src/api/integrations/mod.rs). Bind repository, connection, provider, run and commit. Only expose actions the provider supports and the account may perform. | Dispatch a real test run, observe provider and Crab state, retry exactly one failed run, cancel the watcher without cancelling the job and check access revocation. Qualify each provider independently. |
 
-File and release transfers need a streaming boundary. The current
-[delegation helper](../../../crates/crab-server/src/github/native.rs)
-buffers a bounded response and accepts JSON writes. Add a streaming path
-through the same protected router for these operations, preserving content
+The [delegation helper](../../../crates/crab-server/src/github/native.rs)
+streams file and release bodies through the protected router. Keep bounded
+JSON metadata separate from these transfers. Preserve content
 length, media type, range semantics where supported, cancellation, admission
 and integrity checks. Never buffer an entire release asset in the CLI or
 translation layer. Write downloads to a sibling temporary file and publish

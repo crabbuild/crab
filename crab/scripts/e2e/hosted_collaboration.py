@@ -34,7 +34,7 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     policy = dict(version=0, member_creation=True, baseline="write")
     if scenario == "repo-admin":
         policy.update(private_forks=True, baseline="read")
-    if scenario == "discussions":
+    if scenario in ("discussions", "releases"):
         policy["baseline"] = "read"
     alice.request(f"{team}/repository-policy", policy, "PUT")
     credentials = [first, second]
@@ -95,6 +95,10 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     if scenario == "repo-admin":
         from hosted_admin import exercise
         return exercise(a, b, alice, bob)
+
+    if scenario == "releases":
+        from hosted_releases import exercise
+        return exercise(a, b, alice, bob, first["token"])
 
     if scenario == "planning":
         from hosted_planning import exercise

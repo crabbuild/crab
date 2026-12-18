@@ -103,10 +103,7 @@ impl<'a> Client<'a> {
             && (path.contains("/browse/")
                 || path.starts_with("/api/v3/crab/search/")
                 || path.starts_with("/api/v3/crab/status?"));
-        let mut request = self
-            .http
-            .request(method, format!("https://{}{path}", self.host))
-            .bearer_auth(self.token);
+        let mut request = self.authorized(method, path);
         if let Some(media) = accept {
             request = request.header(reqwest::header::ACCEPT, media);
         }
@@ -120,6 +117,22 @@ impl<'a> Client<'a> {
         } else {
             request.send().await?
         };
+        self.checked(response, expected, accept, discovery)
+    }
+
+    fn authorized(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .request(method, format!("https://{}{path}", self.host))
+            .bearer_auth(self.token)
+    }
+
+    fn checked(
+        &self,
+        response: reqwest::Response,
+        expected: Option<StatusCode>,
+        accept: Option<&str>,
+        discovery: bool,
+    ) -> Result<(reqwest::Response, Vec<String>)> {
         let status = response.status();
         match status {
             StatusCode::CONFLICT if discovery => {
@@ -190,7 +203,11 @@ impl<'a> Client<'a> {
         expected: Option<StatusCode>,
         accept: Option<&str>,
     ) -> Result<(Vec<u8>, Vec<String>)> {
-        let (mut response, scopes) = self.request(method, path, body, expected, accept).await?;
+        let (response, scopes) = self.request(method, path, body, expected, accept).await?;
+        Ok((self.metadata(response).await?, scopes))
+    }
+
+    async fn metadata(&self, mut response: reqwest::Response) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if data.len() + chunk.len() > MAX_BODY {
@@ -200,7 +217,46 @@ impl<'a> Client<'a> {
         }
         // Do not pass a reflected bearer credential to raw API output or identity fields.
         safe_prefix(&data, self.token.as_bytes())?;
-        Ok((data, scopes))
+        Ok(data)
+    }
+
+    pub async fn upload(
+        &self,
+        path: &str,
+        file: tokio::fs::File,
+        size: u64,
+        media: &str,
+    ) -> Result<Value> {
+        let stream = tokio_util::io::ReaderStream::new(file);
+        let response = self
+            .authorized(Method::POST, path)
+            .timeout(Duration::from_secs(300))
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .header(reqwest::header::CONTENT_TYPE, media)
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await?;
+        // The native upload returns 201 on attachment, 200 for an exact replay.
+        let status = if response.status() == StatusCode::OK {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        };
+        let (response, _) = self.checked(response, Some(status), None, false)?;
+        Ok(serde_json::from_slice(&self.metadata(response).await?)?)
+    }
+
+    pub async fn download(&self, path: &str) -> Result<reqwest::Response> {
+        let response = self
+            .authorized(Method::GET, path)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await?;
+        Ok(self.checked(response, Some(StatusCode::OK), None, false)?.0)
+    }
+
+    pub fn verified_prefix(&self, bytes: &[u8]) -> Result<usize> {
+        safe_prefix(bytes, self.token.as_bytes())
     }
 
     pub async fn blob(&self, path: &str) -> Result<()> {
@@ -222,13 +278,30 @@ impl<'a> Client<'a> {
                 .checked_sub(chunk.len())
                 .ok_or(Error::Invalid("File exceeds 256 MiB"))?;
             pending.extend_from_slice(&chunk);
-            let ready = safe_prefix(&pending, self.token.as_bytes())?;
+            let ready = self.verified_prefix(&pending)?;
             output.write_all(&pending[..ready]).await?;
             pending.drain(..ready);
         }
         output.write_all(&pending).await?;
         output.flush().await?;
         Ok(())
+    }
+
+    pub async fn change(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+        expected: StatusCode,
+    ) -> Result<Value> {
+        let body = serde_json::to_vec(body)?;
+        let (bytes, _) = self
+            .send(method, path, Some(body), Some(expected), None)
+            .await?;
+        if expected == StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub async fn api(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<Vec<u8>> {

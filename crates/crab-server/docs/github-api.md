@@ -183,6 +183,30 @@ The policy check evaluates direct updates to existing refs and reports
 `can_bypass` per rule without exposing actor lists. It also indicates classic
 protection. A check never grants permission or reserves a ref.
 
+### Hosted Git releases
+
+The [Crab release commands](../../crab-cli/README.md#publish-a-git-release)
+use a Crab extension under `/api/v3/crab/repos/{owner}/{repo}/releases`.
+A personal token needs `repo` scope. Repository grants and the
+[native release API](repository-apis.md#create-and-manage-releases) govern
+draft visibility, tag publication, edits and attachment lifecycle.
+GitHub CLI `gh release` remains outside the compatibility surface.
+
+| Method and suffix | Contract |
+| --- | --- |
+| `GET /target?rev=main` | Resolve the visible commit and repository UUID. Omit `rev` for the default branch. |
+| `GET` | List with `limit`, `before` and `query`, or read one short tag with `tag`. URL-encode the tag, including slashes. |
+| `POST` | Native creation JSON with the full `target_oid` and a stable `request_id`. |
+| `GET /{number}` | Read metadata, version and assets. Writers can see pending reservations. |
+| `PATCH` or `DELETE /{number}` | Native edit or deletion JSON with the observed version. Deletion returns 204. |
+| `POST /{number}/assets` | Raw bytes with content length and type. Supply `request_id`, `name`, `version`, `size` and lowercase `sha256` in the query. Returns 201 on attachment or 200 on receipt replay. |
+| `GET` or `DELETE /{number}/assets/{uuid}` | Stream the complete attachment or remove it with a versioned JSON body. A pending request UUID selects cancellation. |
+
+Metadata reads include `repository_id`. Pass this UUID in the query on all
+writes and asset downloads. Transfers use the native protected router and
+preserve admission, cancellation and integrity checks. Downloads return the
+complete file. Partial range reads are unavailable.
+
 ## Know what is covered
 
 These GitHub CLI workflows are exercised end to end by
