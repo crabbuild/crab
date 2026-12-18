@@ -88,10 +88,72 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         "{{.State.Running}} {{.State.ExitCode}}",
         &id,
     ]);
+    docker(&["start", &id]);
+    let mut worker = Command::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "cells::watchdog::tests::crashing_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("CRAB_TEST_GUARD_ID", &id)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = BufReader::new(worker.stdout.take().unwrap());
+    let mut ack = Vec::new();
+    let started =
+        tokio::time::timeout(Duration::from_secs(10), ready.read_until(6, &mut ack)).await;
+    let before = docker(&["inspect", "--format", "{{.State.Running}}", &id]);
+    let killed = worker.kill().await;
+    let mut after = String::new();
+    for _ in 0..50 {
+        after = docker(&[
+            "inspect",
+            "--format",
+            "{{.State.Running}} {{.State.ExitCode}}",
+            &id,
+        ]);
+        if after == "false 137" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     docker(&["rm", "-f", &id]);
+    started.unwrap().unwrap();
+    assert_eq!(ack.last(), Some(&6));
+    killed.unwrap();
+    assert_eq!(before, "true");
+    assert_eq!(after, "false 137");
     assert!(wrong.is_err());
     armed.unwrap();
     renewal.unwrap();
     assert_eq!(running, "true");
     assert_eq!(status, "false 137");
+}
+
+#[test]
+#[ignore = "private subprocess of the Actions watchdog"]
+fn guard_process() {
+    let result = actions_guard();
+    // The parent has closed its copy of the readiness pipe.
+    std::process::exit(if result == std::process::ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "private subprocess of the worker crash test"]
+async fn crashing_worker() {
+    use std::io::Write;
+    let id = std::env::var("CRAB_TEST_GUARD_ID").unwrap();
+    let _guard = guard(&id).await.unwrap();
+    std::io::stdout().write_all(&[6]).unwrap();
+    std::io::stdout().flush().unwrap();
+    std::future::pending::<()>().await;
 }

@@ -22,6 +22,7 @@ pub(crate) mod runtime;
 mod sandbox;
 pub(crate) mod tenant;
 mod watchdog;
+pub use watchdog::actions_guard;
 pub(crate) mod xet_index;
 pub(crate) use initializer::{wait_for_lease_expiry, with_maintenance};
 pub(crate) mod repository;

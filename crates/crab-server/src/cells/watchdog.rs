@@ -5,10 +5,120 @@ use cellar::sdk::{Context, HandlerFuture, containers::SandboxExecutor};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    sync::Mutex,
+    time::Instant,
+};
+
+fn engine() -> Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3));
+    #[cfg(unix)]
+    let client = client.unix_socket("/var/run/docker.sock");
+    if !cfg!(target_os = "linux") {
+        return Err(Error::Invalid(
+            "Actions require a local Linux container engine",
+        ));
+    }
+    client.build().map_err(Error::sdk)
+}
+
+async fn signal(docker: &reqwest::Client, id: &str) -> bool {
+    let response = docker
+        .post(format!("http://localhost/containers/{id}/kill?signal=9"))
+        .send()
+        .await;
+    matches!(response, Ok(r) if matches!(r.status().as_u16(), 204 | 404 | 409))
+}
+
+// The pipe has one writer, owned by the serving worker. Losing the entire
+// process closes it even if the worker never runs a destructor or alarm.
+async fn guard(id: &str) -> Result<ChildStdin> {
+    use std::process::Stdio;
+    let mut command = Command::new("/proc/self/exe");
+    #[cfg(not(test))]
+    command.arg("--actions-guard");
+    #[cfg(test)]
+    command.args([
+        "--exact",
+        "cells::watchdog::tests::guard_process",
+        "--ignored",
+        "--nocapture",
+    ]);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(Error::sdk)?;
+    let mut pipe = child.stdin.take().ok_or(Error::Unavailable)?;
+    let mut ready = BufReader::new(child.stdout.take().ok_or(Error::Unavailable)?);
+    tokio::spawn(async move {
+        if !child.wait().await.is_ok_and(|status| status.success()) {
+            tracing::error!("Actions crash guard exited abnormally");
+        }
+    });
+    pipe.write_all(id.as_bytes()).await.map_err(Error::sdk)?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), ready.read_until(6, &mut response))
+        .await
+        .map_err(Error::sdk)?
+        .map_err(Error::sdk)?;
+    if response.last() != Some(&6) {
+        return Err(Error::Unavailable);
+    }
+    Ok(pipe)
+}
+
+/// Run the private Actions worker-loss guard without loading server credentials.
+#[doc(hidden)]
+pub fn actions_guard() -> std::process::ExitCode {
+    use std::io::{Read, Write};
+    let run = || -> Result<()> {
+        let mut stdin = std::io::stdin().lock();
+        let mut bytes = [0; 64];
+        stdin.read_exact(&mut bytes).map_err(Error::sdk)?;
+        let id = std::str::from_utf8(&bytes).map_err(Error::sdk)?;
+        blake3::Hash::from_hex(id).map_err(Error::sdk)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(Error::sdk)?;
+        let docker = runtime.block_on(async { engine() })?;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&[6])
+            .and_then(|()| stdout.flush())
+            .map_err(Error::sdk)?;
+        drop(stdout);
+        let mut finish = [0];
+        if stdin.read_exact(&mut finish).is_ok() && finish == *b"D" {
+            return Ok(());
+        }
+        runtime.block_on(async {
+            while !signal(&docker, id).await {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        Ok(())
+    };
+    if run().is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
 
 struct Timer {
     id: String,
+    pipe: ChildStdin,
     until: i64,
     deadline: Instant,
 }
@@ -29,18 +139,7 @@ impl Watchdog {
         fence: &str,
         platform: &str,
     ) -> Result<Arc<Self>> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3));
-        #[cfg(unix)]
-        let client = client.unix_socket("/var/run/docker.sock");
-        if !cfg!(target_os = "linux") {
-            return Err(Error::Invalid(
-                "Actions require a local Linux container engine",
-            ));
-        }
-        let docker = client.build().map_err(Error::sdk)?;
+        let docker = engine()?;
         for id in [image, fence] {
             let info = inspect(docker.get(format!("http://localhost/images/{id}/json"))).await?;
             if info["Id"] != id || info["Os"] != "linux" || info["Architecture"] != platform {
@@ -101,9 +200,15 @@ impl Watchdog {
             }
             return Ok(());
         }
+        // Demand a live crash guard before acknowledging the first lease.
+        let pipe = guard(&id).await?;
+        if Instant::now() >= deadline {
+            return Err(Error::Expired);
+        }
         timers.insert(
             scope.to_owned(),
             Timer {
+                pipe,
                 id,
                 until,
                 deadline,
@@ -115,6 +220,15 @@ impl Watchdog {
         // same container and successful catalog destruction disarms it.
         tokio::spawn(async move { owner.enforce(scope, deadline).await });
         Ok(())
+    }
+
+    async fn disarm(&self, scope: &str) {
+        let timer = self.timers.lock().await.remove(scope);
+        if let Some(mut timer) = timer {
+            // EOF also stops the exact ID. A lost disarm is harmless once the
+            // engine confirms the stop or Cellar confirms destruction.
+            let _ = timer.pipe.write_all(b"D").await;
+        }
     }
 
     async fn enforce(self: Arc<Self>, scope: String, mut deadline: Instant) {
@@ -133,13 +247,8 @@ impl Watchdog {
             };
             // Signal the immutable provider ID only. The catalog still owns
             // deletion and the Repository still charges the generation.
-            let response = self
-                .docker
-                .post(format!("http://localhost/containers/{id}/kill?signal=9"))
-                .send()
-                .await;
-            if matches!(response,Ok(ref r) if matches!(r.status().as_u16(),204|404|409)) {
-                self.timers.lock().await.remove(&scope);
+            if signal(&self.docker, &id).await {
+                self.disarm(&scope).await;
                 return;
             }
             tracing::warn!(%scope,"Actions host stop pending");
@@ -212,6 +321,19 @@ impl SandboxExecutor for Watchdog {
                 self.arm(scope, &ticket).await?;
             }
             let destroy = operation == "container.destroy";
+            if destroy && let Some(identity) = context.identity() {
+                // Cellar persists Deleting before invoking the child host. Fence
+                // renewals here even if the earlier managed cancel lost its reply.
+                let mut timers = self.timers.lock().await;
+                if let Some(timer) = timers.get_mut(&identity.scope) {
+                    timer.deadline = Instant::now();
+                    let id = timer.id.clone();
+                    drop(timers);
+                    if signal(&self.docker, &id).await {
+                        self.disarm(&identity.scope).await;
+                    }
+                }
+            }
             let mut result = self
                 .inner
                 .clone()
@@ -221,7 +343,7 @@ impl SandboxExecutor for Watchdog {
                 result["armed"] = json!(true);
             }
             if destroy && let Some(identity) = context.identity() {
-                self.timers.lock().await.remove(&identity.scope);
+                self.disarm(&identity.scope).await;
             }
             Ok(result)
         })
