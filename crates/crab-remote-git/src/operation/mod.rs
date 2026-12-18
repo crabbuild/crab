@@ -892,7 +892,7 @@ impl OperationContext {
     /// against the same operation limits as the requested object.
     #[must_use]
     pub fn with_pack_read_ahead(mut self) -> Self {
-        self.budget.pack_scan = Some(Arc::default());
+        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
         self
     }
 

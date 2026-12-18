@@ -117,6 +117,10 @@ no retargeting instructions. A cleanup failure leaves the merge in place.
 These GET routes require the `repo` scope. They delegate to the
 [native read APIs](repository-apis.md) and preserve their page boundaries,
 access checks, indexing responses and cursor validation.
+The three repository browse routes use the exact repository authorized
+at ingress. They bind the delegated read to its UUID and recheck current
+membership before returning the response. They do not list the catalog
+or load branch settings to resolve an address.
 
 | Path under `/api/v3/crab/` | Query and result |
 | --- | --- |

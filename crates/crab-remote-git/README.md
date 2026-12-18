@@ -66,6 +66,12 @@ multiple members keep their existing paths. Account opening I/O separately and
 publish read-ahead bytes alongside request savings; fewer requests do not imply
 zero total I/O.
 
+For directory entries without proven blob sizes, the reader sorts the
+selected descriptors by pack offset. A miss can cover adjacent 4 KiB
+windows needed by that page, up to the next 64 KiB boundary. An untouched
+window or pack change ends the group. Each descriptor still requires
+its own CRC check and delta validation. Proven sizes skip that work.
+
 Dense code index scans opt into 64 KiB alignment on single-entry misses.
 Concurrent requests for the same block in a scan share the first fill through
 the ordinary 4 KiB window cache. Tight budgets still admit exact reads. The

@@ -1,6 +1,35 @@
 use super::*;
 
 #[tokio::test]
+async fn hosted_tree_uses_the_exact_authorized_repository() {
+    let h = rooted().await;
+    let (_, key) = alice(&h).await;
+    rest(
+        &h,
+        &key,
+        Method::POST,
+        "/user/repos",
+        Some(json!({"name":"starter","private":true,"auto_init":true})),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    for (name, expected) in [
+        ("starter", StatusCode::OK),
+        ("Starter", StatusCode::NOT_FOUND),
+        ("missing", StatusCode::NOT_FOUND),
+    ] {
+        let path = format!("/crab/repos/alice/{name}/browse/tree?rev=main");
+        assert_eq!(
+            rest(&h, &key, Method::GET, &path, None).await.status(),
+            expected,
+            "{name}"
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test]
 async fn discovery_requires_repo_scope_and_keeps_work_cursors_bound_to_the_query() {
     let h = rooted().await;
     let (cookie, key) = alice(&h).await;

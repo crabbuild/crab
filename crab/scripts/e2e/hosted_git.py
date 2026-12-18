@@ -175,14 +175,15 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run, benchmark=None):
+def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
+                      benchmark=None, observe=None):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
                                            stderr=subprocess.PIPE, timeout=120)
 
-        def start(*args):
-            child = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL,
+        def start(*args, stdout=subprocess.DEVNULL):
+            child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout,
                                      stderr=subprocess.DEVNULL)
 
             def stop():
@@ -235,6 +236,7 @@ state_key_file = "{root}/state"
   }}
  }}
 """
+        access_log = "log {\n  output stdout\n  format json\n }" if observe else ""
         (root / "Caddyfile").write_text(f'''{{
  admin off
  auto_https off
@@ -242,12 +244,16 @@ state_key_file = "{root}/state"
 {origin} {{
  bind 127.0.0.1
  tls "{root}/public.crt" "{root}/public.key"
+ {access_log}
 {drop_created} reverse_proxy 127.0.0.1:{public}
 }}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
         server = [binary, "--config", root / "server.toml"]
-        proxy = start("caddy", "run", "--config", root / "Caddyfile")
+        proxy = start("caddy", "run", "--config", root / "Caddyfile",
+                      stdout=subprocess.PIPE if observe else subprocess.DEVNULL)
+        if observe:
+            observe(proxy.stdout)
         browser = Browser(root, host)
 
         def serve(executable=binary):
@@ -297,7 +303,9 @@ state_key_file = "{root}/state"
                 nonlocal app
                 app.terminate()
                 app.wait(timeout=120)
+                started = time.perf_counter()
                 app = serve(executable)
+                return round((time.perf_counter() - started) * 1000, 3)
 
             credential = browser.sign_in(issuer, origin)
             benchmark(root, env, browser, credential, restart)

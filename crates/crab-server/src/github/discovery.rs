@@ -11,7 +11,7 @@ use axum::{
 
 use super::{
     native::{Failure, Outcome, query},
-    repository_admin::{Target, require},
+    repository_admin::{changed, missing, require},
     rest::Rest,
 };
 use crate::{auth::personal_tokens::Scope, server::Server};
@@ -65,7 +65,13 @@ async fn browse(
     Path((owner, repo, resource)): Path<(String, String, String)>,
     Query(params): Query<Params>,
 ) -> Outcome<Response> {
-    let target = Target::lookup(&rest, &owner, &repo).await?;
+    require(&rest, Scope::Repo)?;
+    // The HTTP boundary has already scoped this principal to the exact
+    // repository. Catalog listings also read unrelated shards and settings.
+    let server = &rest.context.server;
+    let principal = rest.context.principal();
+    let key = (owner, repo);
+    let target = crate::app::repository(server, principal, &key).map_err(|_| missing())?;
     let allowed: &[&str] = match resource.as_str() {
         "tree" => &["rev", "path", "path_hex", "cursor", "limit"],
         "blob" => &["rev", "path", "path_hex"],
@@ -83,12 +89,19 @@ async fn browse(
     if params.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(Failure::invalid("Unsupported repository read parameter"));
     }
-    let path = format!("/api/repos/{}/{resource}", target.name);
+    let path = format!("/api/repos/{}/{}/{resource}", key.0, key.1);
     let response = read(&rest, &path, params, Some(target.id)).await?;
     // The repository or its grants could change during a long snapshot read.
-    if Target::lookup(&rest, &owner, &repo).await?.id != target.id {
-        return Err(super::repository_admin::changed());
+    let current = server.repositories.get(&key).ok_or_else(missing)?;
+    if current.id != target.id {
+        return Err(changed());
     }
+    crate::app::membership(server, principal, &current)
+        .await
+        .map_err(|error| match error {
+            crate::app::Error::NotFound => missing(),
+            _ => super::unavailable(),
+        })?;
     Ok(response)
 }
 

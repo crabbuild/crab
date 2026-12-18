@@ -12,6 +12,7 @@ import http.client
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -22,10 +23,41 @@ from hosted_git import hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
 
 
+def percentiles(values):
+    samples = sorted(values)
+    return [round(samples[math.ceil(p * len(samples)) - 1], 3) for p in (0.50, 0.95, 0.99)]
+
+
+class Traffic:
+    def __init__(self):
+        self.counts = Counter()
+        self.requests = []
+        self.storage_ms = []
+        self.thread = None
+
+    def observe(self, stdout):
+        def consume():
+            # Retain only numeric durations. A command can issue multiple HTTP
+            # requests if the server asks it to retry an indexing response.
+            for line in stdout:
+                event = json.loads(line)
+                if "request" not in event:
+                    continue
+                timings = {"proxy": 1000 * event["duration"]}
+                for value in event.get("resp_headers", {}).get("Server-Timing", []):
+                    for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
+                        timings[key] = float(ms)
+                self.requests.append((event["ts"], timings))
+
+        self.thread = threading.Thread(target=consume)
+        self.thread.start()
+
+
 @contextmanager
 def counted_storage(root, env):
     """Count all completed S3 requests, including retries and concurrent maintenance."""
-    counts = Counter()
+    traffic = Traffic()
+    counts = traffic.counts
     address = f"127.0.0.1:{port()}"
     config = root / "s3.caddy"
     config.write_text(f"""{{
@@ -56,6 +88,7 @@ http://{address} {{
                 method = "RANGE"
             # Never retain request headers, object names or signed query strings.
             counts[method] += 1
+            traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]
             counts["in_bytes"] += event["bytes_read"]
             if "/v2/" in unquote(request["uri"]):
@@ -78,22 +111,30 @@ http://{address} {{
         thread.start()
         try:
             env.update(AWS_ENDPOINT_URL=f"http://{address}", AWS_ENDPOINT_URL_S3=f"http://{address}")
-            yield counts
-            assert counts["PUT"] and counts["GET"] and thread.is_alive()
+            yield traffic
+            assert counts["PUT"] and counts["GET"] and thread.is_alive() and traffic.requests
         finally:
             child.terminate()
             child.wait(timeout=15)
             thread.join()
+            if traffic.thread:
+                traffic.thread.join()
 
 
-def measure(counts, repo, variant, name, workers, n, action):
+def measure(traffic, repo, variant, name, workers, n, action, ready_ms=None):
+    spans = []
+
     def one(_):
+        entered = time.time()
         start = time.perf_counter()
         try:
             action()
         except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
             return str(error.args[1]) if isinstance(error, ValueError) and len(error.args) == 2 else type(error).__name__
-        return (time.perf_counter() - start) * 1000
+        elapsed = (time.perf_counter() - start) * 1000
+        if workers == 1:
+            spans.append((entered, time.time()))
+        return elapsed
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if not name.endswith("_first"):
@@ -107,7 +148,10 @@ def measure(counts, repo, variant, name, workers, n, action):
 
             list(pool.map(prime, range(workers)))
         time.sleep(0.3)
-        before = counts.copy()
+        before = traffic.counts.copy()
+        http_start = len(traffic.requests)
+        s3_start = len(traffic.storage_ms)
+        spans.clear()
         start = time.perf_counter()
         results = list(pool.map(one, range(n)))
         elapsed = time.perf_counter() - start
@@ -115,15 +159,28 @@ def measure(counts, repo, variant, name, workers, n, action):
     samples = sorted(x for x in results if isinstance(x, float))
     failures = Counter(x for x in results if isinstance(x, str))
     assert samples, (name, failures)
+    events = traffic.requests[http_start:]
+    assert events and traffic.thread.is_alive()
+    # The client and proxy share a clock. Associate spans only for sequential
+    # calls with exactly one exchange each, never by concurrent completion order.
+    if len(events) == len(spans) == n:
+        for (entered, finished), (end, row) in zip(spans, events):
+            row["before_proxy"] = (end - entered) * 1000 - row["proxy"]
+            row["after_proxy"] = (finished - end) * 1000
+    requests = [row for _, row in events]
+    timing = {key: percentiles(row[key] for row in requests if key in row)
+              for key in sorted(set().union(*requests))}
+    storage_ms = traffic.storage_ms[s3_start:]
     print(json.dumps(dict(repo=repo, variant=variant, action=name, workers=workers, ok=len(samples),
+                          **({"ready_ms": ready_ms} if ready_ms is not None else {}),
                           errors=failures, seconds=round(elapsed, 4),
                           per_sec=round(len(samples) / elapsed, 2),
-                          ms=[round(samples[math.ceil(p * len(samples)) - 1], 2)
-                              for p in (0.50, 0.95, 0.99)],
-                          storage=counts.copy() - before)), flush=True)
+                          ms=percentiles(samples), http=len(requests), timing_ms=timing,
+                          storage_ms=percentiles(storage_ms) if storage_ms else [],
+                          storage=traffic.counts.copy() - before)), flush=True)
 
 
-def benchmark(root, env, browser, credential, restart, counts, args):
+def benchmark(root, env, browser, credential, restart, traffic, args):
     home, client = isolated_client(root, env)
     token = credential["token"].encode()
 
@@ -218,6 +275,8 @@ def benchmark(root, env, browser, credential, restart, counts, args):
         # One RustFS dataset, account, HTTPS endpoint and CLI across both
         # binaries. Reverse order on alternate repositories to reduce drift.
         variants = [("before", args.server)]
+        if args.control:
+            variants.insert(0, ("control", args.control))
         if args.compare:
             variants.append(("after", args.compare))
         if index % 2:
@@ -226,17 +285,20 @@ def benchmark(root, env, browser, credential, restart, counts, args):
         for variant, binary in variants:
             for action in actions:
                 if action in (actions[0], cli):
-                    restart(binary.resolve(strict=True))
-                    local = threading.local()
-                    time.sleep(2)
-                    if action == actions[0]:
-                        before = counts.copy()
+                    for _ in range(args.cold_runs):
+                        ready_ms = restart(binary.resolve(strict=True))
+                        local = threading.local()
                         time.sleep(2)
-                        print(json.dumps(dict(repo=repo, variant=variant, action="idle", seconds=2,
-                                              storage=counts.copy() - before)), flush=True)
-                measure(counts, repo, variant, action.__name__ + "_first", 1, 1, action)
+                        if action == actions[0]:
+                            before = traffic.counts.copy()
+                            time.sleep(2)
+                            print(json.dumps(dict(repo=repo, variant=variant, action="idle", seconds=2,
+                                                  storage=traffic.counts.copy() - before)), flush=True)
+                        measure(traffic, repo, variant, action.__name__ + "_first", 1, 1, action, ready_ms)
+                else:
+                    measure(traffic, repo, variant, action.__name__ + "_first", 1, 1, action)
                 for concurrency in args.workers:
-                    measure(counts, repo, variant, action.__name__, concurrency, args.requests, action)
+                    measure(traffic, repo, variant, action.__name__, concurrency, args.requests, action)
             # Verify pack production and receive discovery on each build.
             assert tip in git("-c", "protocol.version=2", "ls-remote", url)
             git("push", "--dry-run", url, f"{tip}:refs/heads/main")
@@ -245,8 +307,9 @@ def benchmark(root, env, browser, credential, restart, counts, args):
 
 
 def hosted(root, env, binary, *, scenario, run_client):
-    with counted_storage(root, env) as counts:
-        hosted_round_trip(root, env, binary, run_client=run_client, benchmark=lambda *params: benchmark(*params, counts, args))
+    with counted_storage(root, env) as traffic:
+        hosted_round_trip(root, env, binary, run_client=run_client, observe=traffic.observe,
+                          benchmark=lambda *params: benchmark(*params, traffic, args))
 
 
 if __name__ == "__main__":
@@ -257,9 +320,13 @@ if __name__ == "__main__":
     parser.add_argument("server", type=Path)
     parser.add_argument("repo", nargs="+", help="Local source repository[:subdirectory], at most 100 entries")
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--control", type=Path, help="Additional server build preceding the baseline")
+    parser.add_argument("--cold-runs", type=int, default=1, help="Restarts before each warm tree load")
     parser.add_argument("--tree-only", action="store_true", help="Restart directly into tree reads")
     parser.add_argument("--requests", type=int, default=40)
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 4])
     args = parser.parse_args()
+    if args.cold_runs < 1 or (args.cold_runs > 1 and not args.tree_only):
+        parser.error("Use --tree-only for multiple cold runs. At least one run is required.")
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), args.server.resolve(strict=True), hosted=hosted)
