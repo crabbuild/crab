@@ -2144,6 +2144,16 @@ the public run. It checks a redacted page during the long command,
 reads two MiB of stderr through the collector, rechecks the final digest
 and waits for the independent cleanup receipt. The test build uses a
 12-second log lifetime.
+
+On 2026-12-17 the ARM64 trial over `171ba4a7cb1` returned the first
+256 redacted lines before completion, preserved the sealed digest across
+repeated reads and returned the purge receipt with the run still successful.
+Including branch movement, live log polling and cleanup, this took 169.63
+seconds and used 475 GETs (67 ranges), 141 HEADs, 88 PUTs, 24 LISTs and
+no DELETEs. It read 773,071 bytes and wrote 49,839 bytes against the
+in-memory Git provider. The request caps were unchanged. The earlier
+shutdown alarm warning remained. The separate guard probe confirmed
+exit 137 after both deadline expiry and forced worker death.
 The job must read the original file, select Node 22, carry a file, output
 and environment update through a skipped step and pass the final shell
 checks. The test requires an observed executor claim and a successful

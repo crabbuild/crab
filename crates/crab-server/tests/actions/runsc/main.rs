@@ -302,6 +302,7 @@ impl Cell for Parent {
                         match executor::advance(&ctx, child.clone(), &manifest, cmd).await? {
                             Some(progress) if progress.index == 0 => {
                                 assert!(submitted);
+                                assert!(progress.remainder.is_none());
                                 assert_eq!(progress.observation["env"]["VALUE"], "ok");
                                 executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
                                 Value::Null
