@@ -87,6 +87,26 @@ to that path for a delete action. The native operation checks the current
 permissions, branch policy, saved head and version. The extension accepts
 no retargeting instructions. A cleanup failure leaves the merge in place.
 
+### Browsing, search and personal work
+
+These GET routes require the `repo` scope. They delegate to the
+[native read APIs](repository-apis.md) and preserve their page boundaries,
+access checks, indexing responses and cursor validation.
+
+| Path under `/api/v3/crab/` | Query and result |
+| --- | --- |
+| `repos/{owner}/{repo}/browse/tree` | Optional `rev`, `path` or `path_hex`, `limit` and `cursor`. Returns commit, directory OID, entries and `next`. |
+| `repos/{owner}/{repo}/browse/blob` | Supply the file path and use the directory's commit for `rev` to pin the download. Returns `application/octet-stream`. |
+| `repos/{owner}/{repo}/browse/code-search` | Search a repository with `q`, optional `rev`, `path`, `kind`, `case_sensitive`, `limit` and `cursor`. |
+| `search/code` | Search default branches with `q`, optional `directory`, `kind`, `case_sensitive`, `organization` and `cursor`. Groups carry pinned commits. |
+| `search/repos` | Paged catalog search with `q`, `limit` and `after`. |
+| `search/issues`, `search/prs` | Workspace discussion search with `q`, optional `scope`, `limit` and `after`. The route fixes the discussion kind. |
+| `status` | The authenticated user's personal work feed. Select `relation`, `kind`, `state`, `limit` and `after`. |
+
+Keep all filters unchanged when continuing from `next`. A scope or
+permission change can invalidate a continuation. See the
+[CLI examples](../../crab-cli/README.md#search-and-check-personal-work).
+
 ### Repository administration
 
 The [hosted commands](../../crab-cli/README.md#administer-hosted-repositories)

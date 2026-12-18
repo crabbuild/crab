@@ -15,6 +15,8 @@ use super::{
 #[derive(Subcommand)]
 pub enum Repo {
     #[command(flatten)]
+    Browse(super::browse::Browse),
+    #[command(flatten)]
     Admin(Admin),
     /// List or view native .gitignore templates.
     Gitignore {
@@ -292,6 +294,7 @@ impl Repo {
     pub(super) fn schema(&self) -> &'static str {
         match self {
             Self::Admin(action) => action.schema(),
+            Self::Browse(action) => action.schema(),
             Self::Gitignore {
                 action: Template::List,
             } => "server.repo.gitignore.list",
@@ -316,6 +319,7 @@ impl Repo {
         let hostname = options.hostname.as_deref();
         let (host, name, directory) = match &self {
             Self::Admin(action) => return action.run(options, accounts).await,
+            Self::Browse(action) => return action.run(options, accounts).await,
             Self::Gitignore { action } => {
                 return action.run("gitignore", schema, options, accounts).await;
             }

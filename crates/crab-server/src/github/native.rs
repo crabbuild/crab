@@ -8,6 +8,7 @@ use axum::{
     Router,
     body::Body,
     http::{HeaderValue, Method, Request, StatusCode, header},
+    response::Response,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -128,6 +129,26 @@ impl Native {
         repository: Option<Uuid>,
         body: Option<&Value>,
     ) -> Outcome<(StatusCode, bytes::Bytes)> {
+        let response = self.dispatch(method, path, repository, body).await?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|_| Failure {
+                status: StatusCode::BAD_GATEWAY,
+                message: "The repository service response could not be read".into(),
+            })?;
+        Ok((status, bytes))
+    }
+
+    // Browse responses can be larger than metadata. Keep the native body
+    // and its admission permit intact until the caller consumes the bytes.
+    pub(super) async fn dispatch(
+        &self,
+        method: Method,
+        path: &str,
+        repository: Option<Uuid>,
+        body: Option<&Value>,
+    ) -> Outcome<Response> {
         let mut request = Request::builder().method(method).uri(path);
         if let Some(host) = &self.host {
             request = request.header(header::HOST, host);
@@ -162,14 +183,7 @@ impl Native {
             .oneshot(request)
             .await
             .unwrap_or_else(|never| match never {});
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|_| Failure {
-                status: StatusCode::BAD_GATEWAY,
-                message: "The repository service response could not be read".into(),
-            })?;
-        Ok((status, bytes))
+        Ok(response)
     }
 }
 

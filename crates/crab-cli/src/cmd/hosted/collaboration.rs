@@ -12,7 +12,7 @@ pub struct Target {
     pub(super) options: Options,
     /// Select [HOST/]OWNER/NAME instead of inferring the signed-in Git remote.
     #[arg(short = 'R', long, global = true)]
-    repo: Option<String>,
+    pub(super) repo: Option<String>,
 }
 
 pub(super) struct Repository<'a> {
@@ -96,7 +96,7 @@ impl Target {
     }
 }
 
-fn safe(s: &str) -> String {
+pub(super) fn safe(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect()
@@ -283,83 +283,58 @@ impl List {
     }
 }
 
-#[derive(Args)]
-pub struct Terms {
-    #[command(flatten)]
-    size: Limit,
-    #[arg(required = true)]
-    terms: Vec<String>,
+pub(super) async fn issue_status(repo: &Repository<'_>) -> Result<Value> {
+    let (assigned, authored) = tokio::try_join!(
+        scoped_search(repo, Kind::Issue, "is:open assignee:@me", 30),
+        scoped_search(repo, Kind::Issue, "is:open author:@me", 30)
+    )?;
+    Ok(json!({"assigned":assigned,"authored":authored}))
 }
 
-#[derive(Subcommand)]
-pub enum Search {
-    /// Find issues in this repository.
-    Issues(Terms),
-    /// Find pull requests in this repository.
-    Prs(Terms),
-}
-
-impl Search {
-    pub(super) async fn issue_status(repo: &Repository<'_>) -> Result<Value> {
-        let open = |filter: &str| {
-            Self::Issues(Terms {
-                size: Limit { limit: 30 },
-                terms: vec!["is:open".into(), filter.into()],
-            })
-        };
-        let (assigned, authored) =
-            tokio::try_join!(open("assignee:@me").run(repo), open("author:@me").run(repo))?;
-        Ok(json!({"assigned":assigned,"authored":authored}))
+pub(super) async fn scoped_search(
+    repo: &Repository<'_>,
+    kind: Kind,
+    words: &str,
+    limit: u32,
+) -> Result<Value> {
+    let (ty, filter) = match kind {
+        Kind::Issue => ("Issue", "is:issue"),
+        Kind::Pull => ("PullRequest", "is:pr"),
+    };
+    if words.split_whitespace().any(|term| {
+        matches!(
+            term.split_once(':'),
+            Some(("repo" | "type", _) | ("is", "issue" | "pr"))
+        )
+    }) {
+        return Err(Error::Input(
+            "Select the repository with --repo and the type with the search command",
+        ));
     }
-
-    pub(super) fn schema(&self) -> &'static str {
-        match self {
-            Self::Issues(_) => "server.search.issues",
-            Self::Prs(_) => "server.search.prs",
-        }
-    }
-
-    pub(super) async fn run(self, repo: &Repository<'_>) -> Result<Value> {
-        let (ty, filter, terms) = match self {
-            Self::Issues(t) => ("Issue", "is:issue", t),
-            Self::Prs(t) => ("PullRequest", "is:pr", t),
-        };
-        let words = terms.terms.join(" ");
-        if words.split_whitespace().any(|term| {
-            matches!(
-                term.split_once(':'),
-                Some(("repo" | "type", _) | ("is", "issue" | "pr"))
-            )
-        }) {
-            return Err(Error::Input(
-                "Select the repository with --repo and the type with the search command",
+    let query = format!(
+        "query($first:Int!,$after:String,$query:String!){{ items:search(type:ISSUE,query:$query,first:$first,after:$after) {{ nodes {{ __typename ... on {ty} {{ {SUMMARY} repository {{ nameWithOwner }} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"
+    );
+    let data = pages(
+        &repo.client,
+        &query,
+        json!({"query":format!("{words} {filter} repo:{}",repo.full)}),
+        "/items",
+        limit,
+    )
+    .await?;
+    for item in data["items"]
+        .as_array()
+        .ok_or(Error::Invalid("Invalid search result"))?
+    {
+        if item["__typename"] != ty
+            || !field(&item["repository"], "nameWithOwner")?.eq_ignore_ascii_case(&repo.full)
+        {
+            return Err(Error::Invalid(
+                "Unexpected search result type or repository",
             ));
         }
-        let query = format!(
-            "query($first:Int!,$after:String,$query:String!){{ items:search(type:ISSUE,query:$query,first:$first,after:$after) {{ nodes {{ __typename ... on {ty} {{ {SUMMARY} repository {{ nameWithOwner }} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"
-        );
-        let data = pages(
-            &repo.client,
-            &query,
-            json!({"query":format!("{words} {filter} repo:{}",repo.full)}),
-            "/items",
-            terms.size.limit,
-        )
-        .await?;
-        for item in data["items"]
-            .as_array()
-            .ok_or(Error::Invalid("Invalid search result"))?
-        {
-            if item["__typename"] != ty
-                || !field(&item["repository"], "nameWithOwner")?.eq_ignore_ascii_case(&repo.full)
-            {
-                return Err(Error::Invalid(
-                    "Unexpected search result type or repository",
-                ));
-            }
-        }
-        Ok(data)
     }
+    Ok(data)
 }
 
 #[derive(Deserialize)]

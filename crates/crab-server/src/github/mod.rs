@@ -7,6 +7,7 @@
 //! this surface; cookies never do, so it needs no CSRF proof.
 
 mod collaboration;
+mod discovery;
 mod graphql;
 mod ids;
 mod native;
@@ -96,6 +97,7 @@ pub(crate) fn routes(dispatch: Dispatch) -> Router<Arc<Server>> {
     rest::routes()
         .merge(repository_admin::routes())
         .merge(collaboration::routes())
+        .merge(discovery::routes())
         .route(
             "/api/graphql",
             post(graphql).layer(DefaultBodyLimit::max(MAX_GRAPHQL_BODY_BYTES)),

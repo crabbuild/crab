@@ -1,6 +1,6 @@
 use super::{
     Error, Result,
-    collaboration::{DETAILS, Kind, List, Repository, SUMMARY, Search, field},
+    collaboration::{DETAILS, Kind, List, Repository, SUMMARY, field, issue_status},
     discussion::{LockOptions, set_lock},
     repo,
 };
@@ -143,7 +143,7 @@ impl Issue {
                 yes,
                 ..
             } => return transfer(repo, *number, destination.as_deref(), *yes).await,
-            Self::Status => return Search::issue_status(repo).await,
+            Self::Status => return issue_status(repo).await,
             Self::List(list) => return list.run(repo, Kind::Issue).await,
             Self::Create {
                 title,
