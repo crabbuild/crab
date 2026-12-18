@@ -244,10 +244,11 @@ values. Cap pages at 100. For an unfiltered full page of 30, budget one
 GraphQL request and one native catalog page. For 1,000 rows, target ten
 requests and twenty full native pages of 50, with no idle polling. Measure
 storage operations, bytes and retries against the equivalent catalog browse
-before release. Filters for visibility, fork and archive state exist, but the
-resolver stops after 20 native pages and [derives the cursor from the last returned node](../../../crates/crab-server/src/github/objects/mod.rs).
-Test sparse matches before exposing filters. If more data is advertised
-without a usable new cursor, fail explicitly and fix continuation on the server.
+before release. Visibility, fork and archive filters run in the native catalog.
+Each page uses at most one native request per 50 requested rows, rounded up,
+when the query omits `totalCount`. A sparse page can return no matches.
+Preserve the native continuation in `pageInfo.endCursor` even then. The CLI
+exposes `data.next` for `--after` and rejects missing or repeated continuations.
 
 ## Command map
 

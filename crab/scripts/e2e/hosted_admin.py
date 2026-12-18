@@ -53,6 +53,8 @@ def exercise(a, b, alice, bob):
     a.git("remote", "set-url", "origin", a.cli("repo", "view", repo)["cloneUrl"])
     a.cli("repo", "archive", repo, "--yes")
     assert a.cli("repo", "view", repo)["isArchived"]
+    archived = a.cli("repo", "list", "engineering", "--archived")
+    assert [row["nameWithOwner"] for row in archived["items"]] == [repo]
     a.git("commit", "--allow-empty", "-m", "Archived")
     a.git("push", "origin", "HEAD", fail=True)
     a.cli("repo", "edit", repo, "--description", "Frozen", fail=True)
@@ -82,6 +84,8 @@ def exercise(a, b, alice, bob):
     b.cli("repo", "delete", repo, "--confirm", before["confirmation"], fail=True)
     fork = "bob/copy"
     b.cli("repo", "fork", repo, "--fork-name", "copy", "--default-branch-only")
+    forks = b.cli("repo", "list", "--fork")
+    assert [row["nameWithOwner"] for row in forks["items"]] == [fork]
     b.cli("repo", "clone", fork, "copy")
     b.cwd = b.home / "copy"
     assert b.git("rev-parse", "HEAD") == a.git("rev-parse", "HEAD")

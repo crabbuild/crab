@@ -6,6 +6,7 @@ server and native Cells with either RustFS or Moto backing object storage.
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import http.server
 import json
@@ -174,7 +175,7 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, scenario=None):
+def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
@@ -223,6 +224,17 @@ client_id = "crab-browser"
 public_url = "{origin}"
 state_key_file = "{root}/state"
 ''')
+        # Lose the success response after the real server publishes each
+        # organization repository. The CLI must verify its receipt before cloning.
+        drop_created = ""
+        if scenario in ("collaboration", "repo-admin"):
+            drop_created = f""" reverse_proxy /api/v3/orgs/engineering/repos 127.0.0.1:{public} {{
+  @created status 201
+  handle_response @created {{
+   respond 502
+  }}
+ }}
+"""
         (root / "Caddyfile").write_text(f'''{{
  admin off
  auto_https off
@@ -230,7 +242,7 @@ state_key_file = "{root}/state"
 {origin} {{
  bind 127.0.0.1
  tls "{root}/public.crt" "{root}/public.key"
- reverse_proxy 127.0.0.1:{public}
+{drop_created} reverse_proxy 127.0.0.1:{public}
 }}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
@@ -285,9 +297,9 @@ state_key_file = "{root}/state"
             from hosted_collaboration import collaborate
             bob = Browser(root, host)
             second = bob.sign_in(issuer, origin, "bob")
-            collaborate(root, env, browser, credential, bob, second, scenario=scenario)
+            collaborate(root, env, browser, credential, bob, second, scenario=scenario, run_client=run_client)
         else:
-            exercise(root, env, browser, credential, scenario=scenario)
+            exercise(root, env, browser, credential, scenario=scenario, run_client=run_client)
 
 
 def isolated_client(root, env):
@@ -302,13 +314,16 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario):
+def exercise(root, env, browser, credential, *, scenario, run_client):
     token = credential["token"]
     credentials = [token.encode()]
     home, client = isolated_client(root, env)
 
     def run(*args, cwd=home, data=None, fail=False):
-        result = subprocess.run(args, input=data, cwd=cwd, env=client, capture_output=True, timeout=120)
+        started = time.monotonic()
+        result = run_client(args, input=data, cwd=cwd, env=client, capture_output=True, timeout=120)
+        if args[:3] == ("crab", "repo", "create"):
+            print(f"Create command took {time.monotonic() - started:.2f}s (exit {result.returncode})", flush=True)
         if any(secret in result.stdout or secret in result.stderr for secret in credentials):
             raise AssertionError("Credential disclosed by child process")
         if bool(result.returncode) != fail:
@@ -378,6 +393,11 @@ def exercise(root, env, browser, credential, *, scenario):
     assert public["visibility"] == "public" and public["description"] == "Public guide"
     limited = cli("repo", "list", "--limit", "1")
     assert len(limited["items"]) == 1 and limited["hasMore"]
+    rest = cli("repo", "list", "--after", limited["next"])
+    assert not rest["hasMore"] and len(rest["items"]) == 1
+    assert {page["items"][0]["nameWithOwner"] for page in (limited, rest)} == {"alice/demo", "alice/docs"}
+    private = cli("repo", "list", "--visibility", "private", "--source", "--no-archived")
+    assert [row["nameWithOwner"] for row in private["items"]] == ["alice/demo"]
     clone_url = f"https://{browser.host}/alice/demo.git"
     assert cli("repo", "view", "alice/demo")["cloneUrl"] == clone_url
     for _ in range(2):
@@ -403,16 +423,22 @@ def exercise(root, env, browser, credential, *, scenario):
     git("commit", "-m", "Sample")
     git("branch", "-M", "main")
     git("push", "-u", "origin", "main")
+    head = git("rev-parse", "HEAD").strip()
+    assert git("ls-remote", "origin", "refs/heads/main").split() == [head, b"refs/heads/main"]
     git("remote", "add", "crab", "crab://example/other")
     assert cli("repo", "view", cwd=writer)["defaultBranch"] == "main"
     cli("repo", "clone", "alice/demo", "reader")
     reader = home / "reader"
     assert (reader / "sample").read_bytes() == (writer / "sample").read_bytes()
     if lfs:
-        assert git("show", "HEAD:model.bin").startswith(b"version https://git-lfs.github.com/spec/v1")
-        assert (reader / "model.bin").read_bytes() == (writer / "model.bin").read_bytes()
-    assert git("rev-parse", "HEAD") == run("git", "rev-parse", "HEAD", cwd=reader)
-    git("ls-remote", "origin")
+        model = (writer / "model.bin").read_bytes()
+        assert git("show", "HEAD:model.bin").decode().splitlines() == [
+            "version https://git-lfs.github.com/spec/v1",
+            f"oid sha256:{hashlib.sha256(model).hexdigest()}",
+            f"size {len(model)}",
+        ]
+        assert (reader / "model.bin").read_bytes() == model
+    assert run("git", "rev-parse", "HEAD", cwd=reader).strip() == head
     cli("auth", "logout")
     git("ls-remote", "origin", fail=True)
     cli("repo", "list", fail=True)

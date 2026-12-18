@@ -1,12 +1,11 @@
 """Two isolated Git users collaborate through the staged Crab CLI and native server."""
 
 import json
-import subprocess
 import time
 import uuid
 
 
-def collaborate(root, env, alice, first, bob, second, *, scenario):
+def collaborate(root, env, alice, first, bob, second, *, scenario, run_client):
     team = f"/api/organizations/{alice.team}"
     alice.request(f"{team}/invitations/{bob.actor}", dict(version=0, role="member"), "PUT")
     invitation = f"{team}/invitation"
@@ -52,7 +51,7 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
             self.run("git", "config", "--global", "init.defaultBranch", "main")
 
         def run(self, *args, fail=False, data=None):
-            result = subprocess.run(args, input=data, cwd=self.cwd, env=self.env,
+            result = run_client(args, input=data, cwd=self.cwd, env=self.env,
                                     capture_output=True, timeout=120)
             for credential in credentials:
                 secret = credential["token"].encode()
@@ -122,7 +121,10 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     assert a.cli("label", "edit", "triage", "--description", "Needs attention")["color"] == "0052cc"
     labels = a.cli("label", "list", "-R", repo)["items"]
     assert next(row for row in labels if row["name"] == "triage")["description"] == "Needs attention"
-    assert a.cli("label", "list", "--limit", "1")["hasMore"]
+    first_page = a.cli("label", "list", "--limit", "1")
+    assert first_page["hasMore"]
+    rest = a.cli("label", "list", "--after", first_page["next"])
+    assert first_page["items"] + rest["items"] == labels and not rest["hasMore"]
     a.cli("repo", "create", "backup", "--private")
     copied = a.cli("label", "clone", repo, "-R", "alice/backup")
     assert [row["name"] for row in copied["items"] if row["result"] == "copied"] == ["triage"]
@@ -236,7 +238,11 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     assert merged["branchDeleted"]
     assert not b.git("ls-remote", "--heads", "origin", "refs/heads/guide")
     assert merged["state"] == "MERGED" and merged["mergeOid"]
-    assert a.cli("pr", "view", pr)["mergeCommit"]["oid"] == merged["mergeOid"]
+    receipt = merged["crabMergeRequestId"]
+    assert receipt and b.cli("pr", "view", pr)["crabMergeRequestId"] == receipt
+    observed = a.cli("pr", "view", pr)
+    assert observed["mergeCommit"]["oid"] == merged["mergeOid"]
+    assert observed["crabMergeRequestId"] is None
     b.cli("repo", "clone", repo, "verify")
     b.cwd = b.cwd / "verify"
     b.git("merge-base", "--is-ancestor", head, "origin/main")

@@ -93,8 +93,15 @@ two-account fixture resubmits the exact decision with bounded backoff for
 HTTP 429 while the original operation holds the policy lease. It verifies
 the accepted state, recipient and successor version before continuing.
 Other runs timed out during initial publication. Run scenarios sequentially in fresh
-buckets. A lost creation response can follow publication, so inspect the
-expected name before submitting another create.
+buckets. The collaboration and administration fixtures drop successful
+organization creation responses at the HTTPS proxy. Before cloning, the CLI checks the catalog
+reservation ID on the readable repository. It makes at most five recovery
+reads after an ambiguous creation and six after an ambiguous direct merge,
+each sequence bounded to 30 seconds. Neither operation replays a write.
+A matching name alone cannot confirm creation. When templates were requested,
+the CLI also requires a match on the rebuilt initial Git commit. Activation
+and initial publication share a tracked task so a disconnected caller cannot
+interrupt the handoff between them.
 
 Phase I-B begins with remote selection, hosted Git push and ship,
 [`repo create --source DIR [--remote NAME] [--push]`](../../../crates/crab-cli/src/cmd/hosted/source.rs) and
@@ -208,6 +215,55 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
 ```
+
+For a complete local pass, use the same prerequisites and run
+
+```sh
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --all-hosted
+```
+
+The [suite](../../scripts/e2e/hosted_suite.py) isolates each scenario and
+checks successful invocations against the installed CLI's Crab Server help
+tree plus hosted clone, push, pull and ship. It reports counts, median and
+maximum elapsed times for successful measured CLI processes. Timings include
+startup and Git subprocesses. Browser-driven invocations and separate race
+probes are checked by their scenarios and excluded from those samples.
+A failed scenario or a command with no successful invocation fails the suite.
+This checks public verbs. Flag combinations, provider deployments and
+multi-peer failover still need separate qualification.
+
+### Local integration measurements
+
+One run of the debug binaries against a single local Crab Server and RustFS
+passed all ten scenarios, with 346 measured successful invocations across
+102 commands. The results below use the nearest-rank median. Each command
+can include several modes, such as creating a repository with or without
+a clone, and direct and scheduled PR merges.
+
+| Command | Successes | Median (ms) | Maximum (ms) |
+| --- | ---: | ---: | ---: |
+| `auth status` | 8 | 26 | 27 |
+| `org list` | 12 | 46 | 63 |
+| `repo list` | 8 | 48 | 1574 |
+| `repo view` | 8 | 101 | 793 |
+| `repo create` | 19 | 5113 | 12435 |
+| `repo clone` | 13 | 695 | 6473 |
+| `pr view` | 6 | 102 | 426 |
+| `pr merge` | 5 | 343 | 6663 |
+| `ship` | 5 | 5500 | 22964 |
+
+For the 129 MiB model, the [publication test](../../scripts/e2e/hosted_publication.py)
+verified the original Git commit and SHA-256 in a fresh clone, then checked
+the bytes after a pull. The Xet receipt recorded 135,266,304 bytes in 17
+payload PUTs on the first upload and 71,385 bytes in one after a 4 KiB edit.
+The delta depends on chunk boundaries. These figures exclude catalog,
+metadata and background object-store requests.
+
+Disk contention changes these timings substantially. In an earlier run
+on the same shared volume, median create time was 21,854 ms and a release
+target read returned HTTP 502. Profile catalog reservation and activation
+separately from initial Git publication and clone before setting latency
+targets. The sparse catalog test bounds native reads independently of wall time.
 
 The sections below describe the complete target, including remaining work.
 
@@ -416,11 +472,15 @@ sensitive headers, credential URLs or untrusted error text.
 | Interrupt | Exit 10. Stop polling or terminate the owned child. Preserve evidence of any submitted mutation. |
 
 Only retry safe reads on transient failures, at most twice within the deadline.
-Honor `Retry-After`. Treat `202` indexing as pending. No automatic retries of
-existing GitHub mutations, including GraphQL over POST. The [resolver](../../../crates/crab-server/src/github/objects/mutations.rs)
-generates native request IDs. `clientMutationId` alone does not deduplicate
-requests. After a lost reply, query the target and show observed state without
-claiming this invocation caused it. Do not parse prose to infer a conflict.
+Treat `202` indexing as pending. A typed, bodyless GET that expects 200 can
+retry the first HTTP 502 once, before streaming any bytes. Respect a numeric
+`Retry-After` or wait 250 ms when absent. All attempts share the 30-second
+deadline. Raw `crab api` requests, asset transfers, GraphQL POSTs and mutations
+never use this retry. The [resolver](../../../crates/crab-server/src/github/objects/mutations.rs)
+generates native request IDs unless a supported mutation provides one.
+`clientMutationId` alone does not deduplicate requests. After a lost reply,
+query the target and require a matching receipt before claiming success.
+Do not parse prose to infer a conflict.
 
 For new revisioned writes, pass the caller's request UUID and captured
 version or OID through to native owners that support those guarantees. A
