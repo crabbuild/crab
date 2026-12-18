@@ -461,6 +461,15 @@ impl Repository {
         )
     }
 
+    pub(crate) async fn advertised_refs(&self) -> Result<crab_remote_git::RepositoryRefs> {
+        let view = self.open_ref_view().await?;
+        Ok(crab_remote_git::RepositoryRefs::from_maps(
+            view.head(),
+            view.refs(),
+            view.peeled_refs(),
+        )?)
+    }
+
     pub(crate) async fn open_ref_view(
         &self,
     ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {

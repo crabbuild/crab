@@ -2978,6 +2978,72 @@ async fn content_metadata_distinguishes_git_and_logical_representations() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn directory_content_matches_point_reads_and_reuses_metadata_without_pack_windows() {
+    let fixture = publish_with_runtime(
+        DeltaKind::Ref,
+        false,
+        RepositoryOptions::default(),
+        RuntimeOptions {
+            max_object_cache_entries: 0,
+            ..RuntimeOptions::default()
+        },
+    )
+    .await;
+    fixture.runtime.disable_pack_windows();
+    let cancellation = CancellationToken::new();
+    let mut first = None;
+    for _ in 0..2 {
+        let operation = fixture
+            .repository
+            .operation(OperationKind::Tree, &cancellation)
+            .await
+            .unwrap();
+        let result = async {
+            let snapshot = fixture
+                .repository
+                .snapshot(&Revision::Reference("main".to_owned()), &operation)
+                .await?;
+            fixture.backend.reset_pack_gets();
+            let result = snapshot
+                .list_directory_content(
+                    &GitPath::root(),
+                    &PageRequest::new(2000, None)?,
+                    &operation,
+                )
+                .await?;
+            let reads = fixture.backend.pack_gets();
+            if let Some(first) = &first {
+                assert_eq!(reads, 0);
+                assert_eq!(&result.items, first);
+            } else {
+                assert!(
+                    reads > 0 && reads < 100,
+                    "repeated entries must share lookup work: {reads}"
+                );
+                for (entry, metadata) in &result.items {
+                    if matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
+                        if !entry.path.as_bytes().starts_with(b"flat-") {
+                            assert_eq!(
+                                *metadata,
+                                Some(snapshot.blob_metadata(&entry.path, &operation).await?)
+                            );
+                        } else {
+                            assert_eq!(metadata.unwrap().logical_size, Some(0));
+                        }
+                    } else {
+                        assert!(metadata.is_none());
+                    }
+                }
+                first = Some(result.items);
+            }
+            Ok(())
+        }
+        .await;
+        operation.finish(result).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn directory_reads_are_immediate_and_metadata_is_page_bounded() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
     fixture.runtime.disable_pack_windows();

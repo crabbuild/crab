@@ -8,6 +8,52 @@ use crate::server::http::router;
 use crate::tests::git::{git, success};
 use crate::tests::server as fixtures;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    let commits = linear_history(path).await;
+    success(path, &["push", &url, "main"]).await;
+    let client = tempfile::tempdir().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..server.transfer_admission.local_capacity() {
+        held.push(
+            server
+                .transfer_admission
+                .wait_for_capacity(&server.cancellation)
+                .await
+                .unwrap(),
+        );
+    }
+    let refs = success(
+        path,
+        &["-c", "protocol.version=2", "ls-remote", "--symref", &url],
+    )
+    .await;
+    assert!(refs.contains("ref: refs/heads/main\tHEAD"));
+    assert!(refs.contains(&format!("{}\trefs/heads/main", commits[2])));
+    success(path, &["push", "--dry-run", &url, "main"]).await;
+    let fetch = git(client.path(), &["clone", &url, "."]).await;
+    assert!(String::from_utf8_lossy(&fetch.stderr).contains("429"));
+    let permits = server
+        .git_discovery
+        .try_acquire_many(server.git_discovery.available_permits() as u32)
+        .unwrap();
+    let discovery = git(path, &["ls-remote", &url]).await;
+    assert!(String::from_utf8_lossy(&discovery.stderr).contains("429"));
+    drop(permits);
+    for permit in held {
+        permit.release().await;
+    }
+    success(client.path(), &["clone", &url, "."]).await;
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
 /// Git cuts a shallow client's walk only at its own boundaries, so a merge of
 /// a branch that forked behind the boundary carries that branch's history.
 #[tokio::test(flavor = "multi_thread")]

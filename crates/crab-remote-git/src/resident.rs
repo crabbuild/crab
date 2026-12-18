@@ -129,13 +129,11 @@ impl ResidentBudget {
                     .and_then(Weak::upgrade)
                     .map_or(0, |disposable| disposable.reclaim());
                 if evicted > 0 {
-                    self.metrics.record(crate::MetricObservation {
-                        kind: crate::MetricKind::Cache,
-                        value: evicted as u64,
-                        duration: None,
-                        outcome: None,
-                        cache: Some(crate::CacheOutcome::Eviction),
-                    });
+                    self.metrics.record_cache(
+                        crate::CacheAccess::ResidentReclaim,
+                        crate::CacheOutcome::Eviction,
+                        evicted as u64,
+                    );
                 }
                 self.acquire(amount)
             }

@@ -16,7 +16,7 @@ pub(super) struct EdgePackedBatch<'a> {
 }
 
 impl RemoteGitReader {
-    pub(super) async fn read_verified_packed_batch(
+    pub(crate) async fn read_verified_packed_batch(
         self: &Arc<Self>,
         session: &GitObjectLocatorSession,
         requested: &[gix_hash::ObjectId],

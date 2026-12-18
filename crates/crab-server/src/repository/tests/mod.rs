@@ -45,6 +45,51 @@ fn repository(server: &Server) -> Arc<Repository> {
 }
 
 #[tokio::test]
+async fn git_discovery_reads_only_the_root_and_visible_head() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+    let server = fixture_with_store(store).await;
+    let repo = repository(&server);
+    let history = git_history(1);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    publish_next(
+        &repo,
+        root,
+        None,
+        history.oids[0].clone(),
+        Some(history.pack),
+    )
+    .await;
+    for (method, path, body) in [
+        ("GET", "info/refs?service=git-receive-pack", ""),
+        ("POST", "git-upload-pack", "0014command=ls-refs\n00010000"),
+        ("POST", "git-upload-pack", "0000"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/git/team/repo.git/{path}"))
+            .header("host", "localhost:8788")
+            .header("git-protocol", "version=2")
+            .header("content-type", "application/x-git-upload-pack-request")
+            .body(Body::from(body))
+            .unwrap();
+        reads.store(0, Ordering::Relaxed);
+        let response = router(server.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The uncheckpointed fixture has one independent head. LISTs are separate.
+        let expected = if body == "0000" { 0 } else { 2 };
+        assert_eq!(reads.load(Ordering::Relaxed), expected, "{method} {path}");
+    }
+    close(&server).await;
+}
+
+#[tokio::test]
 async fn unchanged_browse_refresh_reads_only_mutable_control_metadata() {
     let server = fixture_without_cells().await;
     let reads = Arc::new(AtomicUsize::new(0));

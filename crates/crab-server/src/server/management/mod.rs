@@ -568,6 +568,7 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             server.bulk_reads.available_permits(),
             server.dataset_reads.available_permits(),
             server.dataset_projections.available_permits(),
+            server.git_discovery.available_permits(),
         ],
         admission_capacity: [
             READ_ADMISSION_CAPACITY,
@@ -577,6 +578,7 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             BULK_READ_CAPACITY,
             DATASET_READ_CAPACITY,
             server.dataset_projections.local_capacity(),
+            GIT_ADMISSION_CAPACITY,
         ],
     });
     if server.huggingface.is_some() {

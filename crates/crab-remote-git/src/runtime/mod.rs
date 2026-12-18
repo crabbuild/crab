@@ -19,8 +19,8 @@ use crate::cache::BoundedLru;
 use crate::objects::RawTreeEntry;
 use crate::reader::{GitObject, PackIndex, PackedEntry};
 use crate::{
-    AnnotatedTag, Blame, CacheOutcome, Commit, Error, GeneratedPack, GeneratedPackCacheKey,
-    GitPath, MetricKind, MetricObservation, NoopMetrics, RemoteGitMetrics, RepositoryIdentity,
+    AnnotatedTag, Blame, CacheAccess, CacheOutcome, Commit, Error, GeneratedPack,
+    GeneratedPackCacheKey, GitPath, MetricKind, NoopMetrics, RemoteGitMetrics, RepositoryIdentity,
     RepositoryOptions, Result, SharedBlame,
 };
 
@@ -262,6 +262,7 @@ type GeneratedPackFlight = watch::Receiver<Option<SharedGeneratedPackResult>>;
 
 #[derive(Clone)]
 enum ParsedObject {
+    Blob(crate::BlobMetadata),
     Commit {
         value: crate::objects::SharedCommit,
         source_bytes: u64,
@@ -451,14 +452,14 @@ impl RemoteGitRuntime {
             caches,
             pack_windows_enabled: AtomicBool::new(true),
             pack_window_bytes,
-            packed_flights: ReadFlights::new(),
+            packed_flights: ReadFlights::new(CacheAccess::ObjectRead),
             pack_index_size_cache: Mutex::new(BoundedLru::new(
                 options.max_pack_index_cache_entries,
                 options.max_pack_index_cache_bytes,
             )),
-            pack_index_size_flights: ReadFlights::new(),
-            pack_index_flights: ReadFlights::new(),
-            pack_index_batch_flights: ReadFlights::new(),
+            pack_index_size_flights: ReadFlights::new(CacheAccess::PackIndex),
+            pack_index_flights: ReadFlights::new(CacheAccess::PackIndex),
+            pack_index_batch_flights: ReadFlights::new(CacheAccess::PackIndex),
             generated_pack_flights: Mutex::new(HashMap::new()),
             negative_cache: Mutex::new(BoundedLru::new(
                 options.max_negative_cache_entries,
@@ -467,7 +468,7 @@ impl RemoteGitRuntime {
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             resident,
-            blame_flights: ReadFlights::new(),
+            blame_flights: ReadFlights::new(CacheAccess::Blame),
             blame_flight_admission: Arc::new(Semaphore::new(options.max_decode_concurrency)),
         }
     }
@@ -637,17 +638,15 @@ impl RemoteGitRuntime {
             cache_event,
             "remote Git cache lookup"
         );
-        self.metrics.record(MetricObservation {
-            kind: MetricKind::Cache,
-            value: u64::from(value.is_some()),
-            duration: None,
-            outcome: None,
-            cache: Some(if value.is_some() {
+        self.metrics.record_cache(
+            CacheAccess::ObjectRead,
+            if value.is_some() {
                 CacheOutcome::Hit
             } else {
                 CacheOutcome::Miss
-            }),
-        });
+            },
+            1,
+        );
         value
     }
 
@@ -799,17 +798,15 @@ impl RemoteGitRuntime {
             Some(BlameCacheValue::Attribution(value)) => Some(value),
             _ => None,
         };
-        self.metrics.record(MetricObservation {
-            kind: MetricKind::Cache,
-            value: u64::from(value.is_some()),
-            duration: None,
-            outcome: None,
-            cache: Some(if value.is_some() {
+        self.metrics.record_cache(
+            CacheAccess::Blame,
+            if value.is_some() {
                 CacheOutcome::Hit
             } else {
                 CacheOutcome::Miss
-            }),
-        });
+            },
+            1,
+        );
         value
     }
 
@@ -826,13 +823,8 @@ impl RemoteGitRuntime {
             bytes,
         );
         if evicted > 0 {
-            self.metrics.record(MetricObservation {
-                kind: MetricKind::Cache,
-                value: evicted as u64,
-                duration: None,
-                outcome: None,
-                cache: Some(CacheOutcome::Eviction),
-            });
+            self.metrics
+                .record_cache(CacheAccess::Blame, CacheOutcome::Eviction, evicted as u64);
         }
     }
 
@@ -928,6 +920,35 @@ impl RemoteGitRuntime {
         );
     }
 
+    pub(crate) fn record_directory_cache(&self, hits: usize, misses: usize, evictions: usize) {
+        for (outcome, count) in [
+            (CacheOutcome::Hit, hits),
+            (CacheOutcome::Miss, misses),
+            (CacheOutcome::Eviction, evictions),
+        ] {
+            if count > 0 {
+                self.metrics
+                    .record_cache(CacheAccess::TreeMetadata, outcome, count as u64);
+            }
+        }
+    }
+
+    pub(crate) fn cached_blob_metadata(&self, key: &ObjectCacheKey) -> Option<crate::BlobMetadata> {
+        match lock(&self.caches.parsed_cache).get(key) {
+            Some(ParsedObject::Blob(metadata)) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_blob_metadata(
+        &self,
+        key: ObjectCacheKey,
+        metadata: crate::BlobMetadata,
+    ) -> usize {
+        let bytes = std::mem::size_of::<ParsedObject>() + 2 * std::mem::size_of::<ObjectCacheKey>();
+        lock(&self.caches.parsed_cache).insert(key, ParsedObject::Blob(metadata), bytes)
+    }
+
     pub(crate) async fn cached_tree(
         &self,
         key: &ObjectCacheKey,
@@ -967,6 +988,15 @@ impl RemoteGitRuntime {
         let value = lock(&self.caches.pack_index_cache)
             .get(key)
             .filter(|index| index.source_bytes <= max_source_bytes);
+        self.metrics.record_cache(
+            CacheAccess::PackIndex,
+            if value.is_some() {
+                CacheOutcome::Hit
+            } else {
+                CacheOutcome::Miss
+            },
+            1,
+        );
         let cache_event = if value.is_some() { "hit" } else { "miss" };
         tracing::debug!(
             cache_kind = "pack_index",
@@ -982,13 +1012,11 @@ impl RemoteGitRuntime {
         let bytes = index.resident_bytes();
         let evicted = lock(&self.caches.pack_index_cache).insert(key, index, bytes);
         if evicted > 0 {
-            self.metrics.record(MetricObservation {
-                kind: MetricKind::Cache,
-                value: evicted as u64,
-                duration: None,
-                outcome: None,
-                cache: Some(CacheOutcome::Eviction),
-            });
+            self.metrics.record_cache(
+                CacheAccess::PackIndex,
+                CacheOutcome::Eviction,
+                evicted as u64,
+            );
         }
     }
 
@@ -1182,13 +1210,8 @@ impl RemoteGitRuntime {
             }
         };
         if coalesced {
-            self.metrics.record(MetricObservation {
-                kind: MetricKind::Cache,
-                value: 1,
-                duration: None,
-                outcome: None,
-                cache: Some(CacheOutcome::Coalesced),
-            });
+            self.metrics
+                .record_cache(CacheAccess::GeneratedPack, CacheOutcome::Coalesced, 1);
         }
 
         loop {
@@ -1256,13 +1279,11 @@ impl RemoteGitRuntime {
             .saturating_add(std::mem::size_of::<GitObject>());
         let evicted = lock(&self.caches.object_cache).insert(key, object, bytes);
         if evicted > 0 {
-            self.metrics.record(MetricObservation {
-                kind: MetricKind::Cache,
-                value: evicted as u64,
-                duration: None,
-                outcome: None,
-                cache: Some(CacheOutcome::Eviction),
-            });
+            self.metrics.record_cache(
+                CacheAccess::ObjectRead,
+                CacheOutcome::Eviction,
+                evicted as u64,
+            );
         }
     }
 

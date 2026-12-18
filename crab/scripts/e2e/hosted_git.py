@@ -175,7 +175,7 @@ class Browser:
         return result["credential"]
 
 
-def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run):
+def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run, benchmark=None):
     with contextlib.ExitStack() as stack:
         def run(*args, data=None):
             return subprocess.check_output(args, cwd=root, env=env, input=data,
@@ -250,8 +250,8 @@ state_key_file = "{root}/state"
         proxy = start("caddy", "run", "--config", root / "Caddyfile")
         browser = Browser(root, host)
 
-        def serve():
-            app = start(*server, "serve")
+        def serve(executable=binary):
+            app = start(executable, *server[1:], "serve")
             deadline = time.monotonic() + 60
             while True:
                 if app.poll() is not None or proxy.poll() is not None:
@@ -291,6 +291,16 @@ state_key_file = "{root}/state"
                 finally:
                     if scenario.poll() is None:
                         scenario.kill()
+            return
+        if benchmark:
+            def restart(executable):
+                nonlocal app
+                app.terminate()
+                app.wait(timeout=120)
+                app = serve(executable)
+
+            credential = browser.sign_in(issuer, origin)
+            benchmark(root, env, browser, credential, restart)
             return
         credential = browser.sign_in(issuer, origin)
         if scenario in ("collaboration", "repo-admin", "discussions", "discovery", "planning", "releases"):

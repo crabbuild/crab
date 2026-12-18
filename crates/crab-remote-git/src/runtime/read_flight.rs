@@ -20,6 +20,7 @@ struct Flight<T: Clone> {
 }
 
 pub(super) struct ReadFlights<K, T: Clone> {
+    access: crate::CacheAccess,
     flights: Mutex<HashMap<K, Flight<T>>>,
 }
 
@@ -28,8 +29,9 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(access: crate::CacheAccess) -> Arc<Self> {
         Arc::new(Self {
+            access,
             flights: Mutex::new(HashMap::new()),
         })
     }
@@ -111,6 +113,11 @@ where
                 None => flight.budget.register(budget, cancellation).await?,
             };
             if let Some((rejection, lease)) = registered {
+                if work.is_some() {
+                    runtime
+                        .metrics()
+                        .record_cache(self.access, crate::CacheOutcome::Coalesced, 1);
+                }
                 break (flight, rejection, lease);
             }
             // All previous participants rejected further work. Fresh callers

@@ -102,13 +102,23 @@ git -c protocol.version=2 clone \
   https://git.example.com/git/your_team/your_project.git
 ```
 
-The server supports buffered, gzip-compressed, and chunked upload-pack requests. Authentication and membership checks happen before an empty authentication probe opens repository storage.
+The server supports buffered, gzip-compressed, and chunked upload-pack requests. Authentication and membership checks precede command handling. An empty
+authentication probe needs no Git storage reads. Protocol v2 `ls-refs` and
+receive advertisements resolve current visible refs without opening packs or
+browse indexes. An import fetch uses its pinned capture. Discovery never
+authorizes an object request. Fetch still opens the verified repository and
+checks visibility.
+
+Upload command parsing and receive advertisements share a short per-process
+limit. Fetch releases that slot after parsing and must acquire a deployment
+transfer ticket before planning or streaming. A full pool returns HTTP 429.
 
 Fetch request rules:
 
 | Resource | Limit |
 | --- | ---: |
-| Concurrent Git and LFS transfers | 4 per process |
+| Upload parsing, probes and ref advertisements | 4 per process |
+| Concurrent Git and LFS transfers | 4 per deployment, at most 4 per process |
 | Request body deadline | 30s |
 | Transmitted or decoded body | 4.25 MiB |
 | Parsed command payload | 4 MiB |
@@ -233,7 +243,7 @@ can publish a Git ref. The optional base is read from this repository alone.
 | One LFS object | Storage-provider multipart object limit |
 | Aggregate dependency content | No separate logical-byte cap; bounded receive work |
 | Verification or byte transfer | 30 minutes |
-| Shared Git and LFS transfers | 4 per process |
+| Shared Git and LFS transfers | 4 per deployment, at most 4 per process |
 
 Repository capacity and individual transfers are separate. Crab does not impose a
 10 GiB file limit or a TB/PB repository byte limit. LFS objects follow the selected

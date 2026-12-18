@@ -957,6 +957,18 @@ impl RemoteGitReader {
         let locator = self
             .locate(session, requested, budget, cancellation)
             .await?;
+        self.metadata_at_locator(session, requested, locator, budget, cancellation)
+            .await
+    }
+
+    pub(crate) async fn metadata_at_locator(
+        &self,
+        session: &GitObjectLocatorSession,
+        requested: gix_hash::ObjectId,
+        locator: GitObjectLocator,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteGitObjectMetadata> {
         let plan = self
             .delta_plan(
                 session,

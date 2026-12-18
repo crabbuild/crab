@@ -30,7 +30,8 @@ pub use error::{
     RevisionError,
 };
 pub use metrics::{
-    CacheOutcome, MetricKind, MetricObservation, MetricOutcome, NoopMetrics, RemoteGitMetrics,
+    CacheAccess, CacheOutcome, MetricKind, MetricObservation, MetricOutcome, NoopMetrics,
+    RemoteGitMetrics,
 };
 pub use objects::{
     AnnotatedTag, Blob, BlobMetadata, Commit, CommitSummary, ContentClassification, EntryKind,
@@ -54,7 +55,9 @@ pub use repository::{ObjectLimits, OperationLimits, RepositoryIdentity, Reposito
 pub use resident::ReadReservation;
 pub use revision::{ResolvedRevision, Revision};
 pub use runtime::{RemoteGitRuntime, RuntimeOptions, RuntimeSnapshot};
-pub use snapshot::{ArchiveReader, CommitMembership, RemoteGitSnapshot, SharedBlame};
+pub use snapshot::{
+    ArchiveReader, CommitMembership, DirectoryPage, RemoteGitSnapshot, SharedBlame,
+};
 pub use traversal::{
     ArchiveEntry, ArchiveStream, Blame, BlameRange, ChangeKind, Comparison, Diff,
     DiffClassification, DiffHunk, DirectoryMetadata, HistoryTraversal, Page, PageCursor,

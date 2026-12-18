@@ -177,7 +177,7 @@ def round_trip(root, env):
         assert result.returncode != 0 and error in result.stderr, target
 
 
-def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run):
+def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -214,7 +214,7 @@ def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client
                                 "create-bucket", "--bucket", "crab-test"], cwd=root, env=env,
                                check=True, timeout=30, stdout=subprocess.DEVNULL)
                 from hosted_git import hosted_round_trip
-                hosted_round_trip(root, env, hosted_server, scenario=scenario, run_client=run_client)
+                (hosted or hosted_round_trip)(root, env, hosted_server, scenario=scenario, run_client=run_client)
             else:
                 round_trip(root, env)
         finally:

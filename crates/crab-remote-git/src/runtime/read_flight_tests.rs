@@ -5,7 +5,7 @@ use tokio::sync::Notify;
 #[tokio::test]
 async fn last_waiter_retains_failure_reported_during_cancellation() {
     let runtime = Arc::new(RemoteGitRuntime::default());
-    let flights = ReadFlights::<u8, ()>::new();
+    let flights = ReadFlights::<u8, ()>::new(crate::CacheAccess::ObjectRead);
     let cancellation = CancellationToken::new();
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
     let admission = Arc::new(Semaphore::new(1));
@@ -44,7 +44,7 @@ async fn last_waiter_retains_failure_reported_during_cancellation() {
 async fn last_waiter_stops_pending_producer() {
     for cancel in [false, true] {
         let runtime = Arc::new(RemoteGitRuntime::default());
-        let flights = ReadFlights::<u8, ()>::new();
+        let flights = ReadFlights::<u8, ()>::new(crate::CacheAccess::ObjectRead);
         let cancellation = CancellationToken::new();
         let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
         let admission = Arc::new(Semaphore::new(1));

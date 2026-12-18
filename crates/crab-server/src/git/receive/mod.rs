@@ -10,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use crab_git::receive_wire;
-use crab_remote_git::RepositoryOptions;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -669,30 +668,22 @@ pub(crate) async fn advertise(
     if entry.mirror.is_some() {
         return Err(ReceiveError::RefRule(READ_ONLY_MIRROR));
     }
-    let refs = if let Some(grant) = principal.import_grant() {
-        if !grant.active(server).await {
-            return Err(ReceiveError::NotFound);
-        }
-        let view = entry.open_ref_view().await?;
-        view.refs()
-            .iter()
-            .map(|(name, oid)| {
-                let target = gix_hash::ObjectId::from_hex(oid.as_bytes())
-                    .map_err(|_| ReceiveError::Request("Invalid ref in import destination"))?;
-                Ok((name.clone(), target))
-            })
-            .collect::<Result<_>>()?
-    } else {
-        let repository = entry
-            .open_current(server, RepositoryOptions::default(), &server.cancellation)
-            .await?;
-        repository
-            .refs()
-            .entries
-            .iter()
-            .map(|reference| (reference.name.clone(), reference.target))
-            .collect()
-    };
+    let _permit = server
+        .git_discovery
+        .try_acquire()
+        .map_err(|_| ReceiveError::Busy)?;
+    if let Some(grant) = principal.import_grant()
+        && !grant.active(server).await
+    {
+        return Err(ReceiveError::NotFound);
+    }
+    let refs = entry
+        .advertised_refs()
+        .await?
+        .entries
+        .into_iter()
+        .map(|reference| (reference.name, reference.target))
+        .collect();
     // Smart HTTP wraps the receive advertisement in a service announcement.
     let mut response = b"001f# service=git-receive-pack\n0000".to_vec();
     receive_wire::advertise(&mut response, &refs)?;
