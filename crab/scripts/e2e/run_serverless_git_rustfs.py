@@ -98,7 +98,11 @@ def round_trip(root, env):
     env["HOME"] = str(root / "reader-home")
     run("git", "fetch", "origin", cwd=reader)
     assert run("git", "rev-parse", "origin/main", cwd=reader) == second_oid
-    run("crab", "pull", "--remote", "origin", "--branch", "main", cwd=reader)
+    run("git", "remote", "add", "hosted", "https://host.invalid/alice/other.git", cwd=reader)
+    run("git", "config", "branch.main.pushRemote", "hosted", cwd=reader)
+    pulled = json.loads(run("crab", "pull", "--json", cwd=reader))
+    assert pulled["schema"] == "pull" and pulled["data"]["remote"] == "origin"
+    assert pulled["data"]["changed_files"] == 1
     run("crab", "hydrate", "model.bin", cwd=reader)
     assert model.read_bytes() == second
     run("crab", "pull", "--remote", "origin", "--branch", "main", cwd=reader)
@@ -118,6 +122,30 @@ def round_trip(root, env):
     run("crab", "ship", "model.bin", "-m", "Ship model", cwd=writer)
     third_oid = run("git", "rev-parse", "HEAD", cwd=writer)
     assert third_oid != second_oid
+
+    # The same lazy reader now opts into automatic hydration. Its tracked
+    # project URL points elsewhere, so only the selected fetch URL can work.
+    env["HOME"] = str(root / "reader-home")
+    policy = reader / "crab.toml"
+    assert remote in policy.read_text()
+    policy.write_text(policy.read_text().replace(remote, "crab://crab-test/unused"))
+    (reader / ".crab/local.toml").write_text(
+        '[checkout]\nlazy = true\n[hydrate]\nauto = true\ninclude = ["*.bin"]\n'
+    )
+    auto = json.loads(run("crab", "pull", "--remote", "origin", "--json", cwd=reader))
+    assert auto["schema"] == "pull" and auto["data"]["hydrated"] == 1
+    assert run("git", "rev-parse", "HEAD", cwd=reader) == third_oid
+    assert model.read_bytes() == third
+    print("Verified automatic hydration from selected storage remote", flush=True)
+
+    # Even a normally eager checkout must leave this update as a pointer.
+    env["HOME"] = str(root / "fresh-home")
+    fresh = root / "fresh"
+    skipped = json.loads(run("crab", "pull", "--no-hydrate", "--json", cwd=fresh))
+    assert skipped["data"]["hydrated"] == 0
+    assert run("git", "rev-parse", "HEAD", cwd=fresh) == third_oid
+    assert (fresh / "model.bin").read_bytes() == run("git", "show", "HEAD:model.bin", cwd=fresh) != third
+
     home("git-home")
     run("git", "config", "--global", "alias.crab-status", "!crab status")
     run("git", "config", "--global", "alias.ship", "!echo custom")

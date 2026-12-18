@@ -203,7 +203,7 @@ enum Cmd {
         #[arg(long)]
         sync: bool,
     },
-    /// Clone a repository; crab:// remotes also get filter setup and optional hydration.
+    /// Clone a signed-in Crab Server HTTPS URL, a crab:// remote, or an ordinary Git source.
     Clone {
         /// Remote URL or path (e.g. `crab://bucket/repo` or a Git URL).
         url: String,
@@ -801,18 +801,15 @@ enum Cmd {
     Artifacts(crab::cmd::artifacts::ArtifactsCommand),
     /// Publish through Crab Server HTTPS or directly to a crab:// storage remote.
     Push(crab::cmd::push::PushArgs),
-    /// Git pull + automatic hydration of newly-fetched pointer blobs.
-    ///
-    /// Wraps `git pull` and conditionally hydrates any new pointer files
-    /// that match the hydration filter. A symmetric counterpart to `crab ship`.
+    /// Pull via Git, using Crab Server credentials for signed-in HTTPS remotes.
     Pull {
-        /// Remote name (default: origin).
-        #[arg(long, default_value = "origin")]
-        remote: String,
+        /// Fetch remote (default: branch upstream, then origin).
+        #[arg(long)]
+        remote: Option<String>,
         /// Branch to pull (default: current branch).
         #[arg(long)]
         branch: Option<String>,
-        /// Skip automatic hydration after pulling.
+        /// Skip hosted LFS downloads or automatic storage hydration for this pull.
         #[arg(long)]
         no_hydrate: bool,
         /// Structured JSON output.
@@ -1041,7 +1038,11 @@ enum Cmd {
     Coordinator(crab::cmd::coordinator::CoordinatorCmd),
     /// Git clean/smudge filter driver (invoked by Git, not users).
     #[command(hide = true)]
-    FilterProcess,
+    FilterProcess {
+        /// Leave native pointers intact for the parent pull to hydrate.
+        #[arg(long)]
+        skip_smudge: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2482,7 +2483,7 @@ impl Cmd {
                 ..
             } => "daemon.status",
             Self::Daemon { .. } => "daemon",
-            Self::FilterProcess => "filter-process",
+            Self::FilterProcess { .. } => "filter-process",
             Self::Version { .. } => "version",
             Self::SdkCapabilities { .. } => "sdk-capabilities",
             Self::SdkContentSource => "sdk-content-source",
@@ -2863,7 +2864,29 @@ fn run(
     }
     .map_err(|e| (mode, schema, e))?;
     let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
-    let hosted = matches!(command, Some(Cmd::Hosted(_))) || server_push.is_some();
+    let pull = match command {
+        Some(Cmd::Pull {
+            remote,
+            branch,
+            no_hydrate,
+            ..
+        }) => Some(
+            crab::cmd::pull::PullArgs::resolve(
+                remote.as_deref(),
+                branch.clone(),
+                *no_hydrate,
+                mode,
+            )
+            .map_err(|e| (mode, schema, e))?,
+        ),
+        _ => None,
+    };
+    let hosted = matches!(command, Some(Cmd::Hosted(_)))
+        || server_push.is_some()
+        || matches!(command, Some(Cmd::Clone { url, .. }) if url.starts_with("https://"))
+        || pull
+            .as_ref()
+            .is_some_and(crab::cmd::pull::PullArgs::is_https);
     if !hosted && !matches!(command, Some(Cmd::SdkContentSource)) {
         load_env_layered();
     }
@@ -2904,7 +2927,7 @@ fn run(
             if !hosted {
                 crab::core::first_run::maybe_show_welcome(mode);
             }
-            run_cli_stub(cli, cancel, server_push)
+            run_cli_stub(cli, cancel, server_push, pull)
                 .await
                 .map_err(|e| (mode, schema, e))
         } else {
@@ -3058,6 +3081,7 @@ async fn run_cli_stub(
     cli: Cli,
     cancel: CancellationToken,
     server_push: Option<crab::cmd::hosted::publication::HostedPush>,
+    pull: Option<crab::cmd::pull::PullArgs>,
 ) -> Result<ExitCode> {
     match cli.cmd {
         Some(Cmd::Hosted(command)) => {
@@ -3235,7 +3259,7 @@ async fn run_cli_stub(
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::FilterProcess) => {
+        Some(Cmd::FilterProcess { skip_smudge }) => {
             let _span = tracing::info_span!("filter_process").entered();
 
             // Auto-configure from crab.toml if .crab/local.toml is missing.
@@ -3243,10 +3267,17 @@ async fn run_cli_stub(
             // in repos that have crab.toml but haven't run `crab init`.
             auto_configure_from_project_config();
 
-            let config = crab::core::config::Config::resolve_local().unwrap_or_else(|e| {
+            let mut config = crab::core::config::Config::resolve_local().unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "failed to load config, using defaults");
                 crab::core::config::Config::default()
             });
+            if skip_smudge {
+                // Pull selects the hydration remote after Git completes. Avoid
+                // opening a different store during checkout, even for auto paths.
+                config.checkout.lazy = true;
+                config.hydrate.auto = false;
+                config.hydrate.speculative = false;
+            }
             let ctx = AppContext::new(config.clone(), cancel.clone());
 
             // Lazy smudge passes pointer bytes through unchanged, so avoid
@@ -4528,21 +4559,10 @@ async fn run_cli_stub(
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(Cmd::Pull {
-            remote,
-            branch,
-            no_hydrate,
-            json,
-            jsonl,
-        }) => {
+        Some(Cmd::Pull { .. }) => {
             let _span = tracing::info_span!("pull").entered();
-            let mode = OutputMode::from_flags(json, jsonl);
-            let args = crab::cmd::pull::PullArgs {
-                remote,
-                branch,
-                no_hydrate,
-                mode,
-            };
+            let args =
+                pull.ok_or_else(|| CrabError::Internal("Missing pull destination".into()))?;
             crab::cmd::pull::run_pull(&args, &cancel).await?;
             Ok(ExitCode::SUCCESS)
         }

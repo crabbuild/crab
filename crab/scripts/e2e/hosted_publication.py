@@ -1,7 +1,11 @@
-"""Exercise both Git push selection and real LFS transfer without bucket credentials."""
+"""Exercise Git remote selection and real LFS transfers without bucket credentials."""
+from base64 import b64encode
 from hashlib import sha256
+import http.client
 import json
 import os
+import ssl
+from urllib.parse import urlsplit
 
 
 def digest(path):
@@ -10,6 +14,61 @@ def digest(path):
         for block in iter(lambda: source.read(1024 * 1024), b""):
             checksum.update(block)
     return checksum.hexdigest()
+
+
+def staged_transfer(home, url, token, receipt, model):
+    host = urlsplit(url).netloc
+    route = "/git/alice/publish.git/info/lfs/crab-xet"
+    context = ssl.create_default_context(cafile=str(home.parent / "public-ca.crt"))
+
+    def request(method, path, body=None, expected=(200,)):
+        headers = {"Authorization": "Basic " + b64encode(f"alice:{token}".encode()).decode()}
+        if isinstance(body, dict):
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        connection = http.client.HTTPSConnection(host, context=context, timeout=45)
+        try:
+            connection.request(method, path, body, headers)
+            response = connection.getresponse()
+            assert response.status in expected, (method, path, response.status)
+            return response.read()
+        finally:
+            connection.close()
+
+    chunks = receipt["samples"][:2]
+    with model.open("rb") as source:
+        first, second = (source.read(size) for _, size in chunks)
+    recipe = dict(repository=receipt["repository"], chunks=chunks, size=len(first + second),
+                  oid=sha256(first + second).hexdigest())
+    wrong = dict(recipe, oid=sha256(second + first).hexdigest())
+    invalid = json.loads(request("POST", route, wrong))
+    invalid_endpoint = route + "/" + invalid["session"]
+    request("PUT", invalid_endpoint + "?first=0", first + second)
+    request("POST", invalid_endpoint, expected=(422,))
+    request("GET", route.removesuffix("crab-xet") + "objects/" + wrong["oid"]
+            + "?size=" + str(wrong["size"]), expected=(404,))
+
+    started = json.loads(request("POST", route, recipe))
+    assert started["missing"] == [0, 1]
+    recipe["resume"] = started["session"]
+    endpoint = route + "/" + started["session"]
+    request("POST", endpoint, expected=(422,))
+    request("PUT", endpoint + "?first=0", first + second[:-1], (422,))
+    request("PUT", endpoint + "?first=0", bytes(len(first)), (422,))
+    # Drop the connection between verified batches. The repeated recipe
+    # must consume the accepted first chunk only.
+    request("PUT", endpoint + "?first=0", first)
+    resumed = json.loads(request("POST", route, recipe))
+    assert resumed == dict(session=started["session"], missing=[1])
+    request("PUT", endpoint + "?first=1", second)
+
+    def denied_after_create():
+        request("POST", endpoint.replace("/publish.git/", "/attached.git/"), expected=(404,))
+
+    def denied_after_revoke():
+        request("POST", endpoint, expected=(401, 403, 404))
+
+    return denied_after_create, denied_after_revoke
 
 
 def publish(home, run, cli, revoke, credential):
@@ -21,9 +80,9 @@ def publish(home, run, cli, revoke, credential):
     def git(*args):
         return run("git", *args, cwd=writer)
 
-    def crab(*args, fail=False):
+    def crab(*args, cwd=writer, fail=False):
         print("crab", *args, "(expect failure)" if fail else "", flush=True)
-        result = json.loads(run("crab", *args, "--json", cwd=writer, fail=fail))
+        result = json.loads(run("crab", *args, "--json", cwd=cwd, fail=fail))
         assert result["schema"] == args[0]
         return result["error" if fail else "data"]
 
@@ -56,6 +115,22 @@ def publish(home, run, cli, revoke, credential):
     # No global credential helper. Git and its LFS hook both use the login
     # pinned by Crab for this single transport invocation.
     git("lfs", "install")
+    # Read using the actual clone URL. A repository path must not depend on
+    # direct storage policy, even in a worktree with a storage push default.
+    tracked = home / "tracked"
+    cloned = crab("clone", url, "tracked", "--branch", "main", "--depth", "1", cwd=home)
+    assert cloned["url"] == url and cloned["branch"] == "main" and not cloned["lazy"]
+    assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == original
+    assert run("git", "rev-parse", "--is-shallow-repository", cwd=tracked).strip() == b"true"
+    assert not (tracked / ".crab").exists()
+    run("git", "remote", "rename", "origin", "upstream", cwd=tracked)
+    run("git", "remote", "add", "origin", "crab://crab-test/independent", cwd=tracked)
+    run("git", "config", "branch.main.pushRemote", "origin", cwd=tracked)
+    run("git", "config", "remote.pushDefault", "origin", cwd=tracked)
+    run("git", "config", "remote.upstream.pushurl", "crab://crab-test/independent", cwd=tracked)
+    (tracked / "crab.toml").write_text("[invalid storage policy")
+    crab("clone", url, "unsupported", "--sync-chunk-index", cwd=home, fail=True)
+    assert not (home / "unsupported").exists()
     model = writer / "model.bin"
     with model.open("wb") as target:
         target.truncate(129 * 1024 * 1024)
@@ -84,6 +159,61 @@ def publish(home, run, cli, revoke, credential):
     assert (reader / "source.txt").read_bytes() == (writer / "source.txt").read_bytes()
     assert digest(reader / "model.bin") == expected
     print("Verified 129 MiB SHA-256 and Git commit in fresh clone", flush=True)
+
+    rewrite = "url.https://other.invalid/.insteadOf"
+    run("git", "config", rewrite, url, cwd=tracked)
+    crab("pull", cwd=tracked, fail=True)
+    crab("clone", url, "rewritten", cwd=tracked, fail=True)
+    assert not (tracked / "rewritten").exists()
+    assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == original
+    run("git", "config", "--unset-all", rewrite, cwd=tracked)
+    pulled = crab("pull", cwd=tracked)
+    assert pulled["remote"] == "upstream" and pulled["changed_files"] == 3
+    assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == shipped["commit_oid"]
+    assert digest(tracked / "model.bin") == expected
+    assert (tracked / "source.txt").read_bytes() == (writer / "source.txt").read_bytes()
+    assert not (tracked / ".crab").exists()
+    noop = json.loads(run("crab", "pull", "--remote", "upstream", "--branch", "main",
+                          "--jsonl", cwd=tracked))
+    assert noop["schema"] == "pull.event" and noop["data"]["changed_files"] == 0
+    print("Verified 129 MiB SHA-256 after pull from the configured HTTPS upstream", flush=True)
+
+    receipt_path, = (writer / ".git/crab/xet").glob("*/last.json")
+    initial = json.loads(receipt_path.read_text())
+    assert initial["oid"] == expected and initial["uploaded"] == model.stat().st_size
+    assert 17 <= initial["batches"] <= 19
+    before = receipt_path.stat().st_mtime_ns
+    assert crab("push")["refs_pushed"] == 0
+    assert receipt_path.stat().st_mtime_ns == before
+    denied_other, denied_revoked = staged_transfer(home, url, credential["token"], initial, model)
+    with model.open("r+b") as target:
+        target.seek(64 * 1024 * 1024)
+        target.write(os.urandom(4096))
+    expected = digest(model)
+    shipped = crab("ship", "model.bin", "-m", "Change 4 KiB of model")
+    delta = json.loads(receipt_path.read_text())
+    assert delta["oid"] == expected and 4096 <= delta["uploaded"] < 2 * 1024 * 1024
+    assert delta["batches"] == 1
+    assert crab("pull", cwd=tracked)["changed_files"] == 1
+    assert digest(tracked / "model.bin") == expected
+    print("Xet verified initial and incremental payload bytes and PUT counts",
+          initial["uploaded"], initial["batches"], delta["uploaded"], delta["batches"], flush=True)
+
+    # Exercise the /git/ URL advertised in the UI and pointer-only checkout.
+    ui_url = url.replace("/alice/", "/git/alice/")
+    lazy = home / "lazy"
+    assert crab("clone", ui_url, "lazy", "--lazy", cwd=home)["lazy"]
+    assert (lazy / "model.bin").read_bytes() == git("show", "HEAD:model.bin")
+    updated = os.urandom(1024 * 1024)
+    model.write_bytes(updated)
+    shipped = crab("ship", "model.bin", "-m", "New model revision")
+    assert crab("pull", "--no-hydrate", cwd=lazy)["changed_files"] == 1
+    assert (lazy / "model.bin").read_bytes() == git("show", "HEAD:model.bin")
+    assert crab("pull", "--remote", "origin", cwd=reader)["changed_files"] == 1
+    assert (reader / "model.bin").read_bytes() == updated
+    eager = home / "eager"
+    assert not crab("clone", ui_url, "eager", "--eager", cwd=home)["lazy"]
+    assert (eager / "model.bin").read_bytes() == updated
 
     # Import a committed branch without disturbing an independent origin.
     run("git", "init", "-b", "main", "local")
@@ -130,7 +260,14 @@ def publish(home, run, cli, revoke, credential):
     cli("repo", "clone", "alice/rejected", "resumed-reader")
     assert run("git", "rev-parse", "HEAD", cwd=home / "resumed-reader") == oid
 
+    denied_other()
     revoke(credential)
+    denied_revoked()
+    before = run("git", "rev-parse", "HEAD", cwd=tracked)
+    crab("pull", cwd=tracked, fail=True)
+    assert run("git", "rev-parse", "HEAD", cwd=tracked) == before
+    crab("clone", url, "revoked", cwd=home, fail=True)
+    assert not (home / "revoked").exists()
     (writer / "source.txt").write_text("must stay local\n")
     before = git("status", "--porcelain")
     crab("ship", "source.txt", "-m", "Revoked", fail=True)

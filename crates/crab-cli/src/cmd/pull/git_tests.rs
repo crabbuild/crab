@@ -81,6 +81,7 @@ fn merge_conflict_comes_from_index_in_both_output_modes() {
             "origin",
             Some("main"),
             progress,
+            Transport::Git,
             &CancellationToken::new(),
         );
         assert!(
@@ -100,6 +101,7 @@ fn unrelated_refusal_is_not_a_conflict_because_of_remote_path() {
         "origin",
         Some("main"),
         false,
+        Transport::Git,
         &CancellationToken::new(),
     );
     assert!(
@@ -121,6 +123,7 @@ fn failed_transport_keeps_diagnostics_in_both_output_modes() {
             "origin",
             Some("main"),
             progress,
+            Transport::Git,
             &CancellationToken::new(),
         );
         assert!(
@@ -136,10 +139,26 @@ fn no_op_merge_and_rebase_ignore_stale_orig_head() {
         let cancel = CancellationToken::new();
         let initial = head(&fixture.client, &cancel).unwrap().unwrap();
         commit(&fixture.upstream, "file.txt", "remote\n");
-        pull_in(&fixture.client, "origin", Some("main"), false, &cancel).unwrap();
+        pull_in(
+            &fixture.client,
+            "origin",
+            Some("main"),
+            false,
+            Transport::Git,
+            &cancel,
+        )
+        .unwrap();
         git(&fixture.client, &["config", "pull.rebase", rebase]);
         git(&fixture.client, &["update-ref", "ORIG_HEAD", &initial]);
-        let changed = pull_in(&fixture.client, "origin", Some("main"), false, &cancel).unwrap();
+        let changed = pull_in(
+            &fixture.client,
+            "origin",
+            Some("main"),
+            false,
+            Transport::Git,
+            &cancel,
+        )
+        .unwrap();
         assert!(changed.is_empty());
     }
 }
@@ -154,6 +173,7 @@ fn fast_forward_returns_exact_add_modify_delete_and_rename_paths() {
         "origin",
         Some("main"),
         false,
+        Transport::Git,
         &CancellationToken::new(),
     )
     .unwrap();
@@ -180,6 +200,7 @@ fn initial_pull_lists_the_new_tree() {
         "origin",
         Some("main"),
         false,
+        Transport::Git,
         &CancellationToken::new(),
     )
     .unwrap();
@@ -198,6 +219,7 @@ fn merge_and_rebase_return_only_paths_changed_from_the_local_snapshot() {
             "origin",
             Some("main"),
             false,
+            Transport::Git,
             &CancellationToken::new(),
         )
         .unwrap();
@@ -209,9 +231,16 @@ fn merge_and_rebase_return_only_paths_changed_from_the_local_snapshot() {
 async fn successful_pull_does_not_cancel_its_callers_other_work() {
     let fixture = fixture();
     let cancel = CancellationToken::new();
-    pull(&fixture.client, "origin", Some("main"), false, &cancel)
-        .await
-        .unwrap();
+    pull(
+        &fixture.client,
+        "origin",
+        Some("main"),
+        false,
+        Transport::Git,
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert!(!cancel.is_cancelled());
 }
 
@@ -317,6 +346,7 @@ async fn cancellation_precedes_repository_access() {
         "origin",
         None,
         false,
+        Transport::Git,
         &cancel,
     )
     .await;
@@ -371,7 +401,15 @@ async fn cancellation_joins_git_and_its_hook_before_returning() {
         stop.cancel();
         started
     });
-    let result = pull(&fixture.client, "origin", Some("main"), false, &cancel).await;
+    let result = pull(
+        &fixture.client,
+        "origin",
+        Some("main"),
+        false,
+        Transport::Git,
+        &cancel,
+    )
+    .await;
     assert!(watcher.join().unwrap(), "hook was not reached");
     assert!(matches!(result, Err(CrabError::Cancelled)));
     let before = std::fs::read(&ready).unwrap();
