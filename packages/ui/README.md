@@ -3,6 +3,48 @@
 React application embedded by `crab-server`. GitHub repository layouts and
 interactions are the reference; Geist colors and typography define the theme.
 
+Repository tabs remember the last browsing URL in each section while you
+stay in the same repository and sign-in. Switch from a file to a filtered
+issue list and back to resume at the same line. Choose the active tab again
+to return to its starting page. Datasets and Tables start at the last Git
+revision you browsed, then keep their own selections. Settings always opens
+at its entry page. Creation forms do not replace a saved location.
+
+Open a file, issue, pull request, dataset split, dataset file or Iceberg table
+to add a tab under the repository links. Select the current section again
+to browse for another item. A file's code, blame and edit views share a tab.
+A pull request keeps its selected subpage. Changing a split or table opens
+another tab while changing a panel or snapshot updates the current one.
+
+Use the magnifier beside the tab count or **Alt+Shift+O** to search open tabs.
+Combine words from a path, revision, item type, number, issue or pull title,
+split or table name. Use ↑ and ↓ to choose a match, Enter to open it and
+Escape to cancel. Search uses information already loaded for those tabs.
+
+Right-click a tab, long-press it or press **Shift+F10** on its link. The
+**…** menu acts on the selected tab. Pin tabs to group them on the left.
+Drag a tab to the blue insertion line to reorder it within its group. Use
+**Move tab left** or **Move tab right** for the same operation from the menu.
+**Close other tabs** and the left and right close commands spare pins.
+**Close all tabs** includes pins. **Close unpinned tabs** keeps just the pins.
+
+Close an unpinned tab with ×, middle-click or Delete on its link. Closing
+the active item selects the next tab to the right, then the left if needed.
+Back can reopen a closed URL. Editing a multiline field triggers a confirmation
+on tab close, even after undo.
+
+Refreshing or returning to a repository in the same browser tab restores
+open tabs, pins and their order for the current sign-in. The URL selects
+the active view. Background tabs load when opened, so issue and pull titles
+become searchable again after visiting them. This layout uses session storage.
+If storage is unavailable, the strip still works in memory. Save work before
+reloading or leaving. The layout does not save unsent comments, SQL text or
+editor contents. Each editor's draft recovery rules still apply.
+
+With focus on a repository link, use Left and Right to move between links,
+Home or End to jump to an edge, and Enter to open the destination. On phones
+the icons sit above the labels and **Pull requests** reads **Pulls**.
+
 On phones, file pages show the selected branch and a parent-folder link above
 the source. Open **Repository files** to browse the scrollable tree or search
 by path. Subfolder listings start with **..** to go up one level.
@@ -273,6 +315,21 @@ the browser's Host and Origin. For authenticated development, configure Crab's
 and signed group claims. Browser tests use port
 5175, mock transport per scenario, and check both interactions and accessibility.
 Build the UI before building `crab-server`; its build script embeds `dist/`.
+
+### Check repository navigation
+
+Run `npm run test:browser -- --grep "repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging"` for the focused checks.
+For a live pass, use the [local server setup](../../crates/crab-server/docs/development.md)
+and enable the [S3 listener](../../crates/crab-server/docs/s3.md#enable-the-s3-listener)
+for Iceberg. In one repository, open a file at a line, a filtered issue list,
+a pull request's **Files changed** view, a dataset split, and a table. Open
+two of each. Enter distinct issue drafts and SQL queries. Revisit each tab at
+phone width and check that the drafts and file explorer state stay separate. Check the URL and visible content together, then
+select the active tab and use Back. Once loading settles, check the network
+panel. Moving focus, pinning, reordering and filtering tabs should start no
+repository requests. Drag tabs in both groups and refresh on an issue.
+Verify the order, pins and active URL, and check that background files and
+datasets stay unloaded. Close other tabs and verify that pins survive.
 
 ## Server-owned contracts
 

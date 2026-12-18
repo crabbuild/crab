@@ -14,6 +14,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -593,6 +594,7 @@ export function useRequest<T>(
     scope: JSON.stringify([url, repositoryId, identity, attempt, revision]),
     session,
   });
+  const lastRead = useRef<typeof capture>(null);
   const interval = useEffectEvent((data: T) => live?.interval?.(data) ?? null);
   useEffect(() => {
     if (!url) {
@@ -611,6 +613,10 @@ export function useRequest<T>(
     let timer: ReturnType<typeof setTimeout>;
     let busy = false;
     let last: T | undefined;
+    // Activity reconnects effects on return. Revalidate in place so the
+    // loading state doesn't unmount a resumed editor or its draft.
+    const resuming = lastRead.current === capture;
+    lastRead.current = capture;
     // Preserve same-address controls during a revision read, and keep denied
     // content hidden until a new response proves the address is available.
     setState((previous) =>
@@ -619,7 +625,7 @@ export function useRequest<T>(
       previous.identity === identity &&
       previous.session === session?.key &&
       (previous.unavailable ||
-        (revision !== undefined && previous.data !== undefined))
+        ((resuming || revision !== undefined) && previous.data !== undefined))
         ? previous
         : {
             loading: true,

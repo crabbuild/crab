@@ -1,3 +1,4 @@
+import { useItemTitle } from "@/features/repository/open-items";
 import {
   ConversationLockControl,
   ConversationLockStatus,
@@ -208,6 +209,7 @@ export function PullDetail({
     setEpoch((value) => value + 1);
   }
   const data = pull.unavailable ? undefined : (current ?? pull.data);
+  useItemTitle(data?.title);
   const suggestions = useSuggestionBatch(repo, number, data, csrf, account);
   const thread = Number(url.searchParams.get("thread"));
   const reply = Number(url.searchParams.get("reply"));

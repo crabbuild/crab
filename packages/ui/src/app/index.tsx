@@ -985,7 +985,7 @@ export function App() {
                             timingLabel="Repository catalog"
                           >
                             {() =>
-                              repo ? (
+                              repo && route ? (
                                 <DiscussionRepository.Provider value={repo}>
                                   <DiscussionCsrf.Provider
                                     value={session.data?.csrf ?? ""}
@@ -999,6 +999,10 @@ export function App() {
                                     >
                                       <RepositoryPage
                                         key={repo.id}
+                                        signInId={
+                                          session.data?.sign_in_id ?? null
+                                        }
+                                        route={route}
                                         repo={repo}
                                         ownership={repositoryOwnership}
                                         url={url}

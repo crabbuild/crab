@@ -842,6 +842,466 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("repository tabs resume the file and issue filter until reselected", async ({
+  page,
+}) => {
+  const file = `/team/project/blob/${oid}/src/index.ts#L7`;
+  await page.goto(file);
+  const tabs = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  const code = tabs.getByRole("link", { name: "Code", exact: true });
+  const issues = tabs.getByRole("link", { name: "Issues" });
+  await issues.click();
+  await page.getByRole("link", { name: /^Closed \d+$/ }).click();
+  await expect(page).toHaveURL(/q=is%3Aclosed/);
+  const filtered = page.url();
+  await expect(tabs.getByRole("link", { name: "Datasets" })).toHaveAttribute(
+    "href",
+    `/team/project/datasets/${oid}`,
+  );
+  await code.click();
+  await expect(page).toHaveURL(file);
+  await issues.click();
+  await expect(page).toHaveURL(filtered);
+  await issues.click();
+  await expect(page).toHaveURL("/team/project/issues");
+  await page.goBack();
+  await expect(page).toHaveURL(filtered);
+  await code.click();
+  await code.click();
+  await expect(page).toHaveURL("/team/project");
+});
+
+test("repository tabs keep data selections separate and skip creation forms", async ({
+  page,
+}) => {
+  const selection =
+    "/team/project/datasets/main?config=default&split=train&panel=profile";
+  await page.goto(selection);
+  const tabs = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  await tabs.getByRole("link", { name: "Tables" }).click();
+  await expect(page).toHaveURL("/team/project/tables/main");
+  await tabs.getByRole("link", { name: "Datasets" }).click();
+  await expect(page).toHaveURL(selection);
+  await page.goto("/team/project/issues/new");
+  await tabs.getByRole("link", { name: "Code" }).click();
+  await expect(tabs.getByRole("link", { name: "Issues" })).toHaveAttribute(
+    "href",
+    "/team/project/issues",
+  );
+  await expect(tabs.getByRole("link", { name: "Datasets" })).toHaveAttribute(
+    "href",
+    "/team/project/datasets/main",
+  );
+});
+
+test("all repository tabs fit a phone and arrow keys only move focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/team/project/issues");
+  const tabs = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  const issues = tabs.getByRole("link", { name: "Issues" });
+  await issues.focus();
+  await page.keyboard.press("End");
+  await expect(tabs.getByRole("link", { name: "Settings" })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.getByRole("link", { name: "Code" })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(tabs.getByRole("link", { name: "Pulls" })).toBeFocused();
+  await expect(issues).toHaveAttribute("aria-current", "page");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL("/team/project/pulls");
+  await page.evaluate(() => document.fonts.ready);
+  expect(await tabs.evaluate((nav) => nav.scrollWidth - nav.clientWidth)).toBe(
+    0,
+  );
+});
+
+test("open items keep file controls, change presentation in place and close with the keyboard", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/src/index.ts#L7");
+  const items = page.getByRole("navigation", { name: "Open items" });
+  const code = page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Code" });
+  await page
+    .getByRole("button", { name: "Close file tree", exact: true })
+    .click();
+  await code.click();
+  await page
+    .getByRole("region", { name: "Folders and files" })
+    .getByRole("link", { name: "README.md", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Blame", exact: true }).click();
+  await expect(items.getByRole("link")).toHaveCount(2);
+  const readme = items.getByRole("link", { name: "Switch to README.md" });
+  await readme.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(
+    items.getByRole("link", { name: "Switch to index.ts" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL("/team/project/blob/main/src/index.ts#L7");
+  await expect(
+    page.getByRole("button", { name: "Open file tree", exact: true }),
+  ).toBeVisible();
+  await items.getByRole("button", { name: "List open items (2)" }).click();
+  await page.getByRole("menuitem", { name: /README.md/ }).click();
+  await expect(page).toHaveURL("/team/project/blame/main/README.md");
+  await readme.press("Delete");
+  await expect(page).toHaveURL("/team/project/blob/main/src/index.ts#L7");
+  await expect(items.getByRole("link")).toBeFocused();
+  await items.getByRole("button", { name: "Close index.ts" }).click();
+  await expect(items).toHaveCount(0);
+  await expect(page).toHaveURL("/team/project");
+  await page.goBack();
+  await expect(items.getByRole("link")).toHaveCount(1);
+});
+
+async function openThreeFiles(page: Page) {
+  await page.goto("/team/project/blob/main/src/navigation.rs");
+  await page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Code" })
+    .click();
+  await page
+    .getByRole("region", { name: "Folders and files" })
+    .getByRole("link", { name: "README.md", exact: true })
+    .click();
+  await page.getByRole("link", { name: "source entry" }).click();
+  await expect(page.locator(".file-source-code")).toBeVisible();
+  return page.getByRole("navigation", { name: "Open items" });
+}
+
+test("tab dragging restores order, pins and the active file without reading background files", async ({
+  page,
+}) => {
+  const rail = await openThreeFiles(page);
+  const tab = (name: string) =>
+    rail.getByRole("link", { name: `Switch to ${name}` });
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/file-preview")) reads.push(url.href);
+  });
+  await tab("navigation.rs").dragTo(tab("index.ts"));
+  await expect(rail.getByRole("link")).toHaveText([
+    "README.md",
+    "index.ts",
+    "navigation.rs",
+  ]);
+  await tab("navigation.rs").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Pin tab", exact: true }).click();
+  await tab("index.ts").dragTo(tab("README.md"));
+  await tab("navigation.rs").dragTo(tab("README.md"));
+  const order = ["navigation.rs", "index.ts", "README.md"];
+  await expect(rail.getByRole("link")).toHaveText(order);
+  await expect(tab("index.ts")).toHaveAttribute("aria-current", "page");
+  expect(reads).toEqual([]);
+  await page.reload();
+  await expect(page.locator(".file-source-code")).toBeVisible();
+  await expect(rail.getByRole("link")).toHaveText(order);
+  await expect(tab("index.ts")).toHaveAttribute("aria-current", "page");
+  await expect(
+    rail.getByRole("button", { name: "Unpin navigation.rs" }),
+  ).toBeVisible();
+  expect(reads).toHaveLength(1);
+  await tab("README.md").click();
+  await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
+  await rail.getByRole("button", { name: "Close index.ts" }).click();
+  await page.reload();
+  await expect(rail.getByRole("link")).toHaveText([
+    "navigation.rs",
+    "README.md",
+  ]);
+});
+
+test("open items stay with their repository and sign-in across visits", async ({
+  page,
+}) => {
+  const rail = await openThreeFiles(page);
+  const home = "/team/project";
+  await page.route("**/api/repos?owner=team&name=second", (route) =>
+    route.fulfill({
+      json: {
+        repositories: [
+          {
+            id: "00000000-0000-4000-8000-000000000100",
+            owner: "team",
+            name: "second",
+            access: "read",
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/team/second/blob/main/README.md");
+  await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+  await page.goto(home);
+  await expect(rail.getByRole("link")).toHaveCount(3);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "local",
+        sign_in_id: "second-session",
+        user: null,
+        csrf: null,
+      },
+    }),
+  );
+  await page.goto(home + "/blob/main/README.md");
+  await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+});
+
+test("open items keep working when session storage is blocked", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "sessionStorage", {
+      get() {
+        throw new DOMException("Blocked", "SecurityError");
+      },
+    });
+  });
+  const rail = await openThreeFiles(page);
+  await rail
+    .getByRole("link", { name: "Switch to index.ts" })
+    .dragTo(rail.getByRole("link", { name: "Switch to navigation.rs" }));
+  await expect(rail.getByRole("link")).toHaveText([
+    "index.ts",
+    "navigation.rs",
+    "README.md",
+  ]);
+});
+
+test("tab pinning and searching a background file leave the active file and its reads alone", async ({
+  page,
+}) => {
+  const rail = await openThreeFiles(page);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/repos/")) reads.push(url.pathname);
+  });
+  const readme = rail.getByRole("link", { name: "Switch to README.md" });
+  await readme.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Pin tab", exact: true }).click();
+  await expect(rail.getByRole("link")).toHaveText([
+    "README.md",
+    "navigation.rs",
+    "index.ts",
+  ]);
+  await readme.click({ button: "middle" });
+  await expect(rail.getByRole("link")).toHaveCount(3);
+  await page.keyboard.press("Alt+Shift+o");
+  const search = page.getByRole("searchbox", { name: "Search open tabs" });
+  await expect(search).toBeFocused();
+  await search.fill("no such file");
+  await expect(page.getByText("No matching tabs")).toBeVisible();
+  await search.fill("file MAIN src/nav");
+  await expect(page.getByRole("menuitem")).toHaveCount(1);
+  await expectNoAccessibilityViolations(page);
+  await expect(page).toHaveURL("/team/project/blob/main/src/index.ts");
+  expect(reads).toEqual([]);
+  await search.press("Enter");
+  await expect(page).toHaveURL("/team/project/blob/main/src/navigation.rs");
+  await rail.getByRole("button", { name: "Unpin README.md" }).click();
+  await readme.click({ button: "middle" });
+  await expect(rail.getByRole("link")).toHaveText([
+    "navigation.rs",
+    "index.ts",
+  ]);
+});
+
+for (const [direction, survivors] of [
+  ["left", ["README.md", "index.ts"]],
+  ["right", ["navigation.rs", "README.md"]],
+] as const) {
+  test(`tab actions close tabs to the ${direction} of the clicked file`, async ({
+    page,
+  }) => {
+    const rail = await openThreeFiles(page);
+    await rail
+      .getByRole("link", { name: "Switch to README.md" })
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", {
+        name: `Close tabs to the ${direction}`,
+        exact: true,
+      })
+      .click();
+    await expect(rail.getByRole("link")).toHaveText([...survivors]);
+    await expect(rail.getByRole("link").last()).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+}
+
+test("tab menu preserves pins on group closes and clears section history on close all", async ({
+  page,
+}) => {
+  const rail = await openThreeFiles(page);
+  const actions = rail.getByRole("button", {
+    name: "Tab actions",
+    exact: true,
+  });
+  const menu = (name: string) =>
+    page.getByRole("menuitem", { name, exact: true });
+  await actions.click();
+  await menu("Move tab left").click();
+  await expect(rail.getByRole("link")).toHaveText([
+    "navigation.rs",
+    "index.ts",
+    "README.md",
+  ]);
+  await actions.click();
+  await menu("Pin tab").click();
+  await rail
+    .getByRole("link", { name: "Switch to README.md" })
+    .press("Shift+F10");
+  await menu("Close other tabs").click();
+  await expect(rail.getByRole("link")).toHaveText(["index.ts", "README.md"]);
+  await actions.click();
+  await menu("Close unpinned tabs").click();
+  await expect(rail.getByRole("link")).toHaveText(["index.ts"]);
+  await actions.click();
+  await expect(menu("Close tabs to the left")).toBeDisabled();
+  await menu("Close all tabs").click();
+  await expect(rail).toHaveCount(0);
+  await expect(page).toHaveURL("/team/project");
+  await page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" })
+    .click();
+  await expect(
+    page
+      .getByRole("navigation", { name: "Repository", exact: true })
+      .getByRole("link", { name: "Code" }),
+  ).toHaveAttribute("href", "/team/project");
+});
+
+test("open items restore a scrolled document when switching by keyboard", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/src/navigation.rs");
+  await expect(
+    page.locator('.file-source-code [data-line="82"]'),
+  ).toBeAttached();
+  const issues = page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" });
+  await issues.focus();
+  await page.evaluate(() => window.scrollTo({ top: 315, behavior: "instant" }));
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL("/team/project/issues");
+  await page.getByRole("link", { name: "Switch to navigation.rs" }).click();
+  await expect(
+    page.locator('.file-source-code [data-line="82"]'),
+  ).toBeAttached();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(315);
+});
+
+test("tab actions let users cancel closing an edited file", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/README.md");
+  await page
+    .getByRole("button", { name: "Edit this file", exact: true })
+    .click();
+  const editor = page.getByLabel("File content");
+  await expect(editor).toBeFocused();
+  await editor.press("ControlOrMeta+a");
+  await page.keyboard.insertText("Draft in progress");
+  const close = page.getByRole("button", {
+    name: "Close README.md",
+    exact: true,
+  });
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await close.click();
+  await expect(editor).toHaveText("Draft in progress");
+  page.once("dialog", (dialog) => dialog.accept());
+  await close.click();
+  await expect(page).toHaveURL("/team/project");
+  await expect(close).toHaveCount(0);
+});
+
+test("open items restore the file editor and its undo history without submitting", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/README.md");
+  await page
+    .getByRole("button", { name: "Edit this file", exact: true })
+    .click();
+  const editor = page.getByLabel("File content");
+  await expect(editor).toBeFocused();
+  const original = await editor.textContent();
+  await editor.press("ControlOrMeta+a");
+  await page.keyboard.insertText("Draft in progress");
+  await page.getByLabel("Commit message").fill("Update instructions");
+  const navigation = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  await navigation.getByRole("link", { name: "Issues" }).click();
+  await expect(editor).toHaveCount(0);
+  await page.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(editor).toHaveText("Draft in progress");
+  await expect(page.getByLabel("Commit message")).toHaveValue(
+    "Update instructions",
+  );
+  await editor.press("ControlOrMeta+z");
+  await expect(editor).toHaveText(original!);
+});
+
+test("open items isolate dataset split controls and dismiss the previous split menu", async ({
+  page,
+}) => {
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        card: null,
+        splits: ["train", "validation"].map((split) => ({
+          config: "default",
+          split,
+          files: [split + ".csv"],
+          viewer: true,
+        })),
+      },
+    }),
+  );
+  await page.goto(
+    "/team/project/datasets/main?config=default&split=train&panel=profile",
+  );
+  const split = page.getByRole("combobox", { name: "Split", exact: true });
+  await split.click();
+  await page.getByRole("option", { name: "validation" }).click();
+  await expect(split).toHaveText("validation");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  const items = page.getByRole("navigation", { name: "Open items" });
+  await items.getByRole("link", { name: "Switch to default / train" }).click();
+  await expect(split).toHaveText("train");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await items
+    .getByRole("button", { name: "Close default / validation" })
+    .click();
+  await expect(split).toHaveText("train");
+  await expect(items.getByRole("link")).toHaveCount(1);
+});
+
 test("GitHub paths retain file context, pin permalinks, and restore browser history", async ({
   page,
 }) => {

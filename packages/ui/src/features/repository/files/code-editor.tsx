@@ -74,6 +74,9 @@ export function CodeEditor({
 }) {
   const id = useId();
   const container = useRef<HTMLDivElement>(null);
+  // Activity disposes the view while hidden. Retain the CodeMirror state
+  // so returning to the tab restores selection and undo history as well.
+  const retained = useRef<EditorView["state"] | undefined>(undefined);
   const editor = useRef<EditorView | undefined>(undefined);
   const onChange = useRef(setContent);
   onChange.current = setContent;
@@ -88,6 +91,7 @@ export function CodeEditor({
   useEffect(() => {
     if (!container.current) return;
     const view = new EditorView({
+      state: retained.current,
       parent: container.current,
       doc: content,
       extensions: [
@@ -117,6 +121,7 @@ export function CodeEditor({
     if (autoFocus) view.focus();
     return () => {
       editor.current = undefined;
+      retained.current = view.state;
       view.destroy();
     };
   }, [autoFocus, config, syntax, id, label]);
