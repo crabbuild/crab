@@ -113,6 +113,9 @@ pub(super) struct Progress {
     pub index: usize,
     pub observation: Value,
     pub terminated: bool,
+    // Consume only in the transaction appending this page. The same
+    // checkpoint can contain several records or a partial next record.
+    pub remainder: Option<(String, Value)>,
 }
 
 pub(super) async fn publish(
@@ -216,21 +219,39 @@ pub(super) fn advance(
         let mut data = STANDARD.decode(saved["data"].as_str().ok_or_else(invalid)?)?;
         let position = status["position"]
             .as_u64()
-            .filter(|v| *v <= 64)
+            .filter(|v| *v <= 256)
             .ok_or_else(invalid)?;
         let cursor = status["cursor"]
             .as_u64()
             .filter(|v| *v <= position)
             .ok_or_else(invalid)?;
-        if saved["cursor"] == cursor && data.ends_with(b"\n") {
+        if let Some(end) = data
+            .iter()
+            .position(|b| *b == b'\n')
+            .filter(|_| saved["cursor"] == cursor)
+        {
             let index = saved["index"]
                 .as_u64()
                 .filter(|v| *v < 8)
                 .ok_or_else(invalid)? as usize;
+            let observation: Value = serde_json::from_slice(&data[..end])?;
+            let remainder = if observation.get("chunk").is_some() {
+                if end > 4096 || observation.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(invalid().into());
+                }
+                saved["data"] = json!(STANDARD.encode(&data[end + 1..]));
+                Some((key, saved))
+            } else {
+                if end > OBSERVATION_BYTES + 4096 || end + 1 != data.len() {
+                    return Err(invalid().into());
+                }
+                None
+            };
             return Ok(Some(Progress {
                 index,
-                observation: serde_json::from_slice(&data)?,
+                observation,
                 terminated: terminated && cursor == position,
+                remainder,
             }));
         }
         if cursor == position {
@@ -248,7 +269,9 @@ pub(super) fn advance(
             if frame["channel"] != "stdout"
                 || frame["sequence"] != sequence
                 || frame["chunk_digest"] != digest
-                || data.len() + bytes.len() > OBSERVATION_BYTES + 4096 + 1
+                || data.len() > OBSERVATION_BYTES + 4096
+                || bytes.len() > 64 * 1024
+                || data.len() + bytes.len() > 72 * 1024
             {
                 return Err(invalid().into());
             }

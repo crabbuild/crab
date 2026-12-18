@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const EXPIRY: &str = "actions/v1/log-expiry";
+const STREAM_BYTES: u32 = 4 * 1024 * 1024;
+#[cfg(not(test))]
+const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+#[cfg(test)]
+const RETENTION_MS: i64 = 12_000;
+
 // The guest can report an index or a redaction, never text for display.
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +25,7 @@ struct Stream {
 
 impl Stream {
     fn render(&self, approved: &[String]) -> Result<Value> {
-        if self.bytes > 1024 * 1024
+        if self.bytes > STREAM_BYTES
             || self.lines.len() > 256
             || (self.bytes == 0) != self.lines.is_empty()
         {
@@ -42,6 +49,7 @@ impl Stream {
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Step {
+    part: usize,
     exit: Option<u8>,
     stdout: Stream,
     stderr: Stream,
@@ -51,20 +59,42 @@ impl Step {
     fn render(&self, approved: &[String]) -> Result<Value> {
         let stdout = self.stdout.render(approved)?;
         let stderr = self.stderr.render(approved)?;
-        Ok(json!({"exit":self.exit,"stdout":stdout,"stderr":stderr}))
+        Ok(json!({"part":self.part,"exit":self.exit,"stdout":stdout,"stderr":stderr}))
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Chunk {
+    index: usize,
+    part: usize,
+    partial: bool,
+    digest: String,
+    stdout: u32,
+    stderr: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Log {
     approved: Vec<String>,
-    steps: Vec<Step>,
+    pages: Vec<Chunk>,
     sealed: bool,
     digest: String,
 }
 
 fn key(job: usize) -> String {
     format!("actions/v1/log/{job:02}")
+}
+
+fn chunk_key(job: usize, cursor: usize) -> String {
+    format!("actions/v1/chunk/{job:02}/{cursor:02}")
+}
+
+fn expired_key(job: usize) -> String {
+    format!("actions/v1/log-expired/{job:02}")
+}
+
+fn checksum(step: &Step) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(step)?)))
 }
 
 impl Log {
@@ -74,7 +104,7 @@ impl Log {
             job,
             &run.enrollment,
             &self.approved,
-            &self.steps,
+            &self.pages,
             self.sealed,
         ))?;
         Ok(format!("{:x}", Sha256::digest(data)))
@@ -96,6 +126,7 @@ pub(super) struct Record<'a> {
     pub job: usize,
     pub index: usize,
     pub approved: &'a [String],
+    pub partial: bool,
     pub seal: bool,
 }
 
@@ -105,26 +136,64 @@ impl Record<'_> {
         step.render(self.approved)?;
         let mut log = Log::load(ctx, self.run, self.job)?.unwrap_or_else(|| Log {
             approved: self.approved.to_vec(),
-            steps: vec![],
+            pages: vec![],
             sealed: false,
             digest: String::new(),
         });
-        // A lost delivery replays the same step. Neither a replacement nor
-        // a gap may be acknowledged as a complete log.
-        if log.approved != self.approved || self.index >= 8 || self.index > log.steps.len() {
+        if log.approved != self.approved
+            || self.index >= 8
+            || step.part >= 8
+            || ctx.document::<i64>(EXPIRY)?.is_some()
+        {
             return Err(Error::RequestConflict);
         }
-        if let Some(prior) = log.steps.get(self.index) {
-            if *prior != step || self.index + 1 != log.steps.len() {
+        let sizes = (step.stdout.lines.len(), step.stderr.lines.len());
+        if self.partial
+            && (step.exit.is_some()
+                || self.seal
+                || step.part == 7
+                || !matches!(sizes, (256, 0) | (0, 256)))
+        {
+            return Err(Error::Invalid("Invalid Actions log chunk"));
+        }
+        let digest = checksum(&step)?;
+        // A lost delivery may replay only the last immutable page. Sealing
+        // is separate because termination can arrive after the final line.
+        let last = log.pages.last();
+        if let Some(prior) = last.filter(|p| (p.index, p.part) == (self.index, step.part)) {
+            if prior.digest != digest || prior.partial != self.partial {
                 return Err(Error::RequestConflict);
             }
             if log.sealed || !self.seal {
                 return Ok(());
             }
-        } else if log.sealed {
-            return Err(Error::RequestConflict);
         } else {
-            log.steps.push(step);
+            let expected = match last {
+                None => (0, 0),
+                Some(p) if p.partial => (p.index, p.part + 1),
+                Some(p) => (p.index + 1, 0),
+            };
+            if log.sealed || expected != (self.index, step.part) {
+                return Err(Error::RequestConflict);
+            }
+            let mut stdout = step.stdout.bytes;
+            let mut stderr = step.stderr.bytes;
+            if let Some(p) = last.filter(|p| p.partial) {
+                stdout += p.stdout;
+                stderr += p.stderr;
+            }
+            if stdout > STREAM_BYTES || stderr > STREAM_BYTES {
+                return Err(Error::Invalid("Actions log stream limit"));
+            }
+            ctx.put_document(&chunk_key(self.job, log.pages.len()), &step)?;
+            log.pages.push(Chunk {
+                index: self.index,
+                part: step.part,
+                partial: self.partial,
+                digest,
+                stdout,
+                stderr,
+            });
         }
         log.sealed = self.seal;
         log.digest = log.digest(self.run, self.job)?;
@@ -157,23 +226,91 @@ impl Read for Page {
         else {
             return Ok(None);
         };
+        let expires = ctx.document::<i64>(EXPIRY)?;
         let Some(log) = Log::load(ctx, &page.run, index)? else {
-            return Ok(None);
+            return ctx.document(&expired_key(index));
         };
-        if page.cursor > log.steps.len() {
+        if expires.is_some_and(|at| ctx.now_ms() >= at) {
+            return Ok(Some(expired(&log)));
+        }
+        if page.cursor > log.pages.len() {
             return Ok(None);
         }
-        let step = log
-            .steps
-            .get(page.cursor)
-            .map(|s| s.render(&log.approved))
-            .transpose()?;
+        let step = if let Some(chunk) = log.pages.get(page.cursor) {
+            let step = ctx
+                .document::<Step>(&chunk_key(index, page.cursor))?
+                .ok_or(Error::Invalid("Missing Actions log chunk"))?;
+            if checksum(&step)? != chunk.digest {
+                return Err(Error::Invalid("Actions log chunk integrity failure"));
+            }
+            let mut value = step.render(&log.approved)?;
+            value["index"] = json!(chunk.index);
+            value["partial"] = json!(chunk.partial);
+            Some(value)
+        } else {
+            None
+        };
         let next = page.cursor + usize::from(step.is_some());
         Ok(Some(
             json!({"job":page.job,"cursor":page.cursor,"step":step,"next":next,
-          "complete":log.sealed,"eof":log.sealed && next==log.steps.len(),"sha256":log.digest}),
+            "complete":log.sealed,"eof":log.sealed && next==log.pages.len(),"sha256":log.digest,
+            "expires_ms":expires}),
         ))
     }
+}
+
+fn expired(log: &Log) -> Value {
+    json!({"expired":true,"complete":log.sealed,"sha256":log.digest,"pages":log.pages.len()})
+}
+
+// The Repository has acknowledged retirement. From here the attempt owns
+// its log deadline independently of source GC or a later owner change.
+pub(super) fn schedule(ctx: &Transaction<'_>) -> Result<()> {
+    let run = ctx
+        .document::<Run>(actions::STATE)?
+        .ok_or(Error::NotInitialized)?;
+    if run.enrollment.is_none() {
+        return ctx.set_alarm(None);
+    }
+    let until = ctx
+        .document::<i64>(EXPIRY)?
+        .unwrap_or_else(|| ctx.now_ms().saturating_add(RETENTION_MS));
+    ctx.put_document(EXPIRY, &until)?;
+    ctx.set_alarm(Some(until))
+}
+
+pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<()> {
+    let Some(until) = ctx.document::<i64>(EXPIRY)? else {
+        return ctx.set_alarm(None);
+    };
+    if ctx.now_ms() < until {
+        return ctx.set_alarm(Some(until));
+    }
+    // A command checkpoint can contain a partially consumed log frame.
+    // Delete it too. Bound each transaction to one job and four checkpoints.
+    let commands = ctx.documents_after::<Value>("actions/v1/command/", None, 4)?;
+    for (key, _) in &commands {
+        ctx.delete_document(key)?;
+    }
+    let logs = ctx.documents_after::<Log>("actions/v1/log/", None, 2)?;
+    if let Some((key, log)) = logs.first() {
+        let job = key
+            .trim_start_matches("actions/v1/log/")
+            .parse::<usize>()
+            .map_err(Error::sdk)?;
+        if log.pages.len() > 64 || log.digest != log.digest(run, job)? {
+            return Err(Error::Invalid("Actions log cleanup integrity failure"));
+        }
+        for cursor in 0..log.pages.len() {
+            ctx.delete_document(&chunk_key(job, cursor))?;
+        }
+        let mut receipt = expired(log);
+        receipt["purged"] = json!(true);
+        ctx.put_document(&expired_key(job), &receipt)?;
+        ctx.delete_document(key)?;
+    }
+    let pending = logs.len() > 1 || commands.len() == 4;
+    ctx.set_alarm(pending.then_some(ctx.now_ms()))
 }
 
 #[cfg(test)]
@@ -198,7 +335,7 @@ mod tests {
                 lines: vec![None],
             },
             Stream {
-                bytes: 1_048_577,
+                bytes: STREAM_BYTES + 1,
                 lines: vec![None],
             },
             Stream {

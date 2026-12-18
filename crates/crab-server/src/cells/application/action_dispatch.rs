@@ -297,29 +297,45 @@ pub(super) async fn drive(
     else {
         return Ok(());
     };
-    if progress.observation["runner"] != runner || progress.index >= count {
+    let partial = progress.remainder.is_some();
+    if (!partial && progress.observation["runner"] != runner) || progress.index >= count {
         return Err(Error::Invalid("Invalid Actions step observation"));
     }
+    let field = if partial { "chunk" } else { "log" };
     let log = progress
         .observation
         .as_object_mut()
-        .and_then(|o| o.remove("log"))
+        .and_then(|o| o.remove(field))
         .ok_or(Error::Invalid("Missing Actions log"))?;
-    let mut result: Observation = serde_json::from_value(progress.observation)?;
+    let observation = (!partial)
+        .then(|| serde_json::from_value::<Observation>(progress.observation))
+        .transpose()?;
     let next = progress.index + 1;
     let receipt = crate::cells::action_logs::Record {
         run,
         job,
         index: progress.index,
         approved: host.log_lines(),
-        seal: next == count && progress.terminated,
+        partial,
+        seal: !partial && next == count && progress.terminated,
     };
     // The durable frame checkpoint precedes provider acknowledgement.
     // Publish the redacted page before releasing another step or result.
     storage
-        .transaction_sync(|s| Ok(receipt.append(&Transaction::alarm(s, unix_now_ms()?), log)?))
+        .transaction_sync(|s| {
+            let now = unix_now_ms()?;
+            receipt.append(&Transaction::alarm(s, now), log)?;
+            if let Some((key, saved)) = progress.remainder {
+                s.put_json(&key, &saved)?;
+                s.set_alarm(now)?;
+            }
+            Ok(())
+        })
         .map_err(Error::sdk)?;
     storage.sync().await.map_err(Error::sdk)?;
+    let Some(mut result) = observation else {
+        return Ok(());
+    };
     if next < count {
         let instruction = prepare(next, result)?;
         if progress.terminated

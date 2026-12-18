@@ -102,34 +102,66 @@ function receive(index) {
     throw new Error("step authorization timed out");
 }
 
-let log;
+let log, totals;
+function emit(value) {
+    const data = Buffer.from(JSON.stringify(value) + "\n");
+    let offset = 0;
+    while (offset < data.length) {
+        const written = fs.writeSync(1, data, offset, data.length - offset);
+        requireValid(written > 0);
+        offset += written;
+    }
+}
+
+function emptyStream() {
+    return { bytes: 0, lines: [] };
+}
 // Compare complete lines, including partial writes across pipe reads. Only
 // allowlisted indices and redaction markers enter the managed output spool.
-function capture(stream, channel, reject) {
+function capture(stream, name, reject) {
+    const channel = log[name];
+    let length = 0;
     let pending = Buffer.alloc(0);
     let oversized = false;
     const finish = () => {
-        if (channel.lines.length >= 256) return reject(new Error("log quota exceeded"));
+        channel.bytes += length;
+        length = 0;
         const index = oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line)));
         channel.lines.push(index < 0 ? null : index);
+        // Flush one full stream only. The other pipe can still hold an
+        // incomplete line, which must not be matched or counted twice.
+        if (channel.lines.length === 256) {
+            requireValid(log.part < 7);
+            const chunk = { part: log.part++, exit: null, stdout: emptyStream(), stderr: emptyStream() };
+            chunk[name] = channel;
+            emit({ chunk });
+            channel.lines = [];
+            channel.bytes = 0;
+        }
         pending = Buffer.alloc(0);
         oversized = false;
     };
-    stream.on("data", chunk => {
-        channel.bytes += chunk.length;
-        if (channel.bytes > 1048576) return reject(new Error("log quota exceeded"));
+    function consume(chunk) {
+        totals[name] += chunk.length;
+        requireValid(totals[name] <= 4 * 1024 * 1024);
         for (let start = 0; start < chunk.length;) {
             const end = chunk.indexOf(10, start);
             const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+            length += part.length + Number(end >= 0);
             oversized ||= pending.length + part.length > 128;
             if (!oversized) pending = Buffer.concat([pending, part]);
             if (end < 0) break;
             finish();
             start = end + 1;
         }
+    }
+    stream.on("data", chunk => {
+        try { consume(chunk); } catch (error) { stream.destroy(); reject(error); }
     });
     stream.on("error", reject);
-    stream.on("end", () => { if (pending.length || oversized) finish(); });
+    stream.on("end", () => {
+        try { if (length) finish(); } catch (error) { reject(error); }
+    });
 }
 
 async function run(command, args, env, input) {
@@ -155,8 +187,8 @@ async function run(command, args, env, input) {
             child.on("error", reject);
             child.on("exit", stop);
             child.on("close", resolve);
-            capture(child.stdout, log.stdout, reject);
-            capture(child.stderr, log.stderr, reject);
+            capture(child.stdout, "stdout", reject);
+            capture(child.stderr, "stderr", reject);
             if (input) {
                 child.stdin.on("error", reject);
                 child.stdin.end(input);
@@ -229,7 +261,8 @@ async function collect() {
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
     for (let index = 0; index < first.count; index++) {
         const { step, id } = index === 0 ? first : receive(index);
-        log = { exit: null, stdout: {bytes: 0, lines: []}, stderr: {bytes: 0, lines: []} };
+        totals = { stdout: 0, stderr: 0 };
+        log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
         if (!step) {
             if (id) steps[id] = { outcome: "skipped", conclusion: "skipped", outputs: {} };
         } else {
@@ -260,7 +293,7 @@ async function collect() {
         remaining();
         requireValid(Buffer.byteLength(body) <= 32768 && Buffer.byteLength(JSON.stringify({failed, steps, env, runner, files:null})) <= 2048);
         requireValid(Buffer.byteLength(JSON.stringify(log)) < 4096);
-        fs.writeSync(1, JSON.stringify({ ...observation, log }) + "\n");
+        emit({ ...observation, log });
     }
 }
 collect().catch(() => { process.exitCode = 1; });
