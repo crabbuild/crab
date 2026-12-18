@@ -199,7 +199,7 @@ export function RepositoryPage({
       return (
         <ItemPane
           key={item.key}
-          itemKey={item.key}
+          item={item}
           markEdited={open.markEdited}
           active={active}
         >

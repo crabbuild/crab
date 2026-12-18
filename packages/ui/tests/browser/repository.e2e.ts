@@ -1220,6 +1220,93 @@ test("open items restore a scrolled document when switching by keyboard", async 
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(315);
 });
 
+test("open items restore each file's vertical and horizontal position on demand after refresh", async ({
+  page,
+}) => {
+  const text = ("long line ".repeat(40) + "\n").repeat(140);
+  await routePreviewFiles(page, {
+    "file2.txt": { text, bytes: strToU8(text) },
+    "zeta.txt": { text, bytes: strToU8(text) },
+  });
+  const code = page.locator(".file-source-code [data-code]");
+  const tree = (name: string) =>
+    page.getByRole("treeitem", { name, exact: true });
+  const tab = (name: string) =>
+    page.getByRole("link", { name: `Switch to ${name}`, exact: true });
+  const position = () =>
+    code.evaluate((node) => [window.scrollY, node.scrollLeft]);
+  async function scroll(top: number, left: number) {
+    await expect(code).toBeVisible();
+    await code.evaluate(
+      (node, [y, x]) => {
+        window.scrollTo({ top: y, behavior: "instant" });
+        node.scrollLeft = x;
+      },
+      [top, left],
+    );
+    await expect.poll(position).toEqual([top, left]);
+  }
+  await page.goto("/team/project/blob/main/file2.txt");
+  await scroll(632, 130);
+  await tree("zeta.txt").click();
+  await expect(tab("zeta.txt")).toHaveAttribute("aria-current", "page");
+  await scroll(1493, 242);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/file-preview"))
+      reads.push(url.searchParams.get("path_hex") ?? "");
+  });
+  await page.reload();
+  await expect.poll(position).toEqual([1493, 242]);
+  expect(reads).toEqual([pathHex("zeta.txt")]);
+  // Clicking the offscreen tab would scroll the document up to the strip.
+  await tab("file2.txt").evaluate((node) =>
+    node.focus({ preventScroll: true }),
+  );
+  await page.keyboard.press("Enter");
+  await expect.poll(position).toEqual([632, 130]);
+  await tree("zeta.txt").click();
+  await expect.poll(position).toEqual([1493, 242]);
+  await page.goto("/team/project/blob/main/file2.txt#L100");
+  await expect(
+    page.locator('.file-source-code [data-line="100"]'),
+  ).toBeInViewport();
+});
+
+test("open items keep a background Markdown source position until the tab closes", async ({
+  page,
+}) => {
+  const text = "# Project\n\n" + "A line of text.\n\n".repeat(100);
+  await routePreviewFiles(page, {
+    "README.md": { text, bytes: strToU8(text) },
+  });
+  await page.goto("/team/project/blob/main/README.md");
+  await page.getByRole("button", { name: "Code", exact: true }).click();
+  const source = page.locator('.file-source-code [data-line="100"]');
+  await expect(source).toBeAttached();
+  const issues = page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" });
+  await issues.focus();
+  await page.evaluate(() => window.scrollTo({ top: 902, behavior: "instant" }));
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL("/team/project/issues");
+  await page.reload();
+  await page.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(source).toBeAttached();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(902);
+  await page
+    .getByRole("button", { name: "Close README.md", exact: true })
+    .click();
+  await expect(page).toHaveURL("/team/project");
+  await page.goto("/team/project/blob/main/README.md");
+  await expect(
+    page.getByRole("button", { name: "Preview", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+
 test("tab actions let users cancel closing an edited file", async ({
   page,
 }) => {

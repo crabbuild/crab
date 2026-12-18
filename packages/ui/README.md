@@ -34,14 +34,20 @@ Back can reopen a closed URL. Editing a multiline field triggers a confirmation
 on tab close, even after undo.
 
 Refreshing or returning to a repository in the same browser tab restores
-open tabs, pins and their order for the current sign-in. The file tree
-remembers expanded folders separately for each commit. Refreshing the
-same file also restores the tree's scroll position, even if you scrolled
+open tabs, pins and their order for the current sign-in. Each open file
+remembers its vertical position and horizontal source offset. A file you
+were reading in Code reopens in Code, even if it normally opens in Preview.
+Following a new line link takes you to that line. Closing the tab discards
+its saved position.
+
+The file tree remembers expanded folders separately for each commit.
+Refreshing the same file restores the tree's scroll position, even if you scrolled
 away from its row. Opening a different file reveals it in the tree.
 The URL selects the active view. Background tabs load when opened, so issue
-and pull titles become searchable again after visiting them. This layout
-uses session storage.
-If storage is unavailable, the strip still works in memory. Save work before
+and pull titles become searchable again after visiting them.
+
+This layout uses session storage. If storage is unavailable, the strip
+still works in memory. Save work before
 reloading or leaving. The layout does not save unsent comments, SQL text or
 editor contents. Each editor's draft recovery rules still apply.
 
