@@ -507,7 +507,7 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
     match ctx.document::<Terminal>(RESULT)? {
         Some(result) if result.delivered => {
-            ctx.set_alarm(None)?;
+            super::action_logs::cleanup(ctx, &run)?;
             return Ok(None);
         }
         Some(_) => {}
@@ -556,5 +556,5 @@ pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
     result.delivered = true;
     ctx.delete_document(RETIRING)?;
     ctx.put_document(RESULT, &result)?;
-    ctx.set_alarm(None)
+    super::action_logs::schedule(ctx)
 }

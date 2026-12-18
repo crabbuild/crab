@@ -631,9 +631,11 @@ jobs:
           test "$(cat message)" = captured
           test "$(wc -c < payload)" -eq 147456
           test "$(cat src/sample-24)" = 24
+          for i in {1..512}; do echo private; done
           printf "build ready\n"
           printf "hidden"; printf " diagnostic\n"
           printf "private error\n" >&2
+          head -c 2097152 /dev/zero >&2
           sleep 65
           node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1)'
           echo built > build.txt
@@ -746,6 +748,7 @@ jobs:
     let id = accepted["run"]["key"]["run"].as_str().unwrap();
     let detail = format!("/api/repos/team/private/actions/runs/{id}");
     let mut claimed = false;
+    let mut live = None;
     let result = tokio::time::timeout(Duration::from_secs(200), async {
         loop {
             let view = h.json(&detail, &alice).await;
@@ -754,6 +757,28 @@ jobs:
                 .is_some_and(|jobs| !jobs.is_empty());
             if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
                 break view;
+            }
+            if claimed
+                && live.is_none()
+                && let Some(job) = view["jobs"][0]["id"].as_str()
+            {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+                let response = h
+                    .http
+                    .get(format!("{}{detail}/jobs/{encoded}/logs?cursor=2", h.origin))
+                    .header(header::COOKIE, &alice)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == StatusCode::OK {
+                    let page: Value = response.json().await.unwrap();
+                    if page["step"]["partial"] == true && page["complete"] == false {
+                        live = Some(page);
+                    }
+                } else {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                }
             }
             // The dispatch alarm normally runs every three seconds. Avoid
             // repeated repository reads between ticks during a long step.
@@ -767,20 +792,47 @@ jobs:
     let job = view["jobs"][0]["id"].as_str().unwrap();
     let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
     let logs = format!("{detail}/jobs/{encoded}/logs");
-    let page = h.json(&format!("{logs}?cursor=2"), &alice).await;
-    let end = h.json(&format!("{logs}?cursor=4"), &alice).await;
-    let repeated = h.json(&format!("{logs}?cursor=2"), &alice).await;
+    let page = h.json(&format!("{logs}?cursor=4"), &alice).await;
+    let end = h.json(&format!("{logs}?cursor=6"), &alice).await;
+    let repeated = h.json(&format!("{logs}?cursor=4"), &alice).await;
+    let expired = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let value = h.json(&logs, &alice).await;
+            if value["purged"] == true {
+                break value;
+            }
+        }
+    })
+    .await;
+    let retained = h.json(&detail, &alice).await;
     h.close().await;
     let costs = calls();
     eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
+    let live = live.unwrap();
+    assert_eq!(
+        live["step"]["stdout"]["lines"],
+        json!(vec!["[redacted]"; 256])
+    );
+    assert_eq!(live["step"]["index"], 2);
+    let expired = expired.unwrap();
+    assert_eq!(expired["expired"], true);
+    assert_eq!(expired["sha256"], page["sha256"]);
+    assert!(expired.get("step").is_none());
+    assert_eq!(retained["status"], "success");
     assert_eq!(page["job"], job);
     assert_eq!(page, repeated);
     assert_eq!(
         page["step"]["stdout"]["lines"],
         json!(["build ready", "[redacted]"])
     );
-    assert_eq!(page["step"]["stderr"]["lines"], json!(["[redacted]"]));
-    assert_eq!(page["next"], 3);
+    assert_eq!(
+        page["step"]["stderr"]["lines"],
+        json!(["[redacted]", "[redacted]"])
+    );
+    assert_eq!(page["step"]["stderr"]["bytes"], 2097152 + 14);
+    assert_eq!(page["step"]["part"], 2);
+    assert_eq!(page["next"], 5);
     assert_eq!(page["complete"], true);
     assert_eq!(page["eof"], false);
     assert_eq!(page["sha256"], end["sha256"]);
