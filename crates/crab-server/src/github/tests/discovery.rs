@@ -68,3 +68,70 @@ async fn discovery_requires_repo_scope_and_keeps_work_cursors_bound_to_the_query
     }
     h.close().await;
 }
+
+#[tokio::test]
+async fn sparse_repository_pages_keep_the_scan_cursor_and_native_read_budget() {
+    use crate::github::{Context, Dispatch, SCHEMA, graphql, objects};
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    let h = rooted().await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let native=Router::new().route("/api/repos/personal",get(move |Query(params):Query<HashMap<String,String>>|{
+        let index=counter.fetch_add(1,Ordering::Relaxed);
+        async move {
+            assert_eq!(params["q"],"is:private fork:false archived:true");
+            assert_eq!(params["limit"],"1");
+            if index==0 {
+                assert!(!params.contains_key("after"));
+                Json(json!({"repositories":[],"next":"sparse+/="}))
+            } else {
+                assert_eq!(params["after"],"sparse+/=");
+                Json(json!({"repositories":[{"id":uuid::Uuid::now_v7(),"owner":"me","name":"target","archived":true,"visibility":"private","fork":false}],"next":null}))
+            }
+        }
+    }));
+    let context = Context::new(
+        h.server.clone(),
+        crate::auth::Principal::local(),
+        &Dispatch(native),
+        &Default::default(),
+    );
+    let mut request=graphql::Request{
+        query:"query($after:String){viewer{repositories(first:1,after:$after,visibility:PRIVATE,isFork:false,isArchived:true){nodes{nameWithOwner} pageInfo{hasNextPage endCursor}}}}".into(),
+        operation_name:None,
+        variables:Default::default(),
+    };
+    for page in 1..=2 {
+        let reply = graphql::execute(
+            SCHEMA.as_ref().unwrap(),
+            &context,
+            &objects::Query,
+            &objects::Mutation,
+            &request,
+        )
+        .await;
+        assert!(reply.get("errors").is_none(), "{reply}");
+        let result = &reply["data"]["viewer"]["repositories"];
+        assert_eq!(reads.load(Ordering::Relaxed), page);
+        assert_eq!(result["pageInfo"]["hasNextPage"], page == 1);
+        if page == 1 {
+            assert_eq!(result["nodes"], json!([]));
+            assert_eq!(result["pageInfo"]["endCursor"], "sparse+/=");
+            request
+                .variables
+                .insert("after".into(), result["pageInfo"]["endCursor"].clone());
+        } else {
+            assert_eq!(result["nodes"][0]["nameWithOwner"], "me/target");
+        }
+    }
+    drop(context);
+    h.close().await;
+}

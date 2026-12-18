@@ -740,6 +740,7 @@ fn reject_page(paging: &Paging) -> Outcome<()> {
 
 #[derive(Deserialize)]
 struct NewRepository {
+    crab_request_id: Option<Uuid>,
     name: String,
     #[serde(default)]
     description: Option<String>,
@@ -797,6 +798,7 @@ async fn create_repository(
                 "description": input.description,
                 "visibility": if private { "PRIVATE" } else { "PUBLIC" },
                 "ownerId": owner_id,
+                "crabRequestId": input.crab_request_id,
                 "crabAddReadme": input.auto_init,
                 "crabGitignoreTemplate": input.gitignore_template,
                 "crabLicenseTemplate": input.license_template,
@@ -825,19 +827,99 @@ async fn create_org_repo(
     create_repository(&rest, Some(org), input).await
 }
 
-async fn repository(rest: Rest, Path((owner, repo)): Path<(String, String)>) -> Outcome<Response> {
+#[derive(Deserialize)]
+struct CreationQuery {
+    crab_request_id: Option<Uuid>,
+    #[serde(default)]
+    crab_readme: bool,
+    crab_gitignore: Option<String>,
+    crab_license: Option<String>,
+}
+
+impl CreationQuery {
+    fn verify_initial(&self, rest: &Rest, row: &Value) -> Option<bool> {
+        let head = &row["initial"]["target"];
+        let date = time::OffsetDateTime::parse(
+            head["committedDate"].as_str()?,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok()?;
+        let actor = crate::app::actor(rest.context.principal()).ok()?;
+        let initial = crate::api::catalog::InitialFiles {
+            add_readme: self.crab_readme,
+            hub_attributes: false,
+            gitignore_template: self.crab_gitignore.clone(),
+            license_template: self.crab_license.clone(),
+            repo_name: row["name"].as_str()?.to_owned(),
+            description: row["description"].as_str().unwrap_or_default().to_owned(),
+        };
+        let owner = &row["owner"];
+        let (oid, _) = initial
+            .commit(
+                &actor,
+                u64::try_from(date.unix_timestamp()).ok()?,
+                owner["login"].as_str()?,
+                owner["__typename"] == "Organization",
+            )
+            .ok()?;
+        Some(head["oid"] == oid.to_string())
+    }
+}
+
+// The reservation UUID survives publication. Derive it with the same
+// namespace as the catalog, without storing another receipt or looking up a name twice.
+fn matches_creation(row: &Value, request: Uuid) -> bool {
+    let Some(NodeId::Repository(id)) = row["id"].as_str().and_then(NodeId::decode) else {
+        return false;
+    };
+    let owner = &row["owner"];
+    let namespace = match owner["id"].as_str().and_then(NodeId::decode) {
+        Some(NodeId::Organization(org)) => crate::catalog::organization_namespace(org),
+        Some(NodeId::User(_)) => match owner["login"].as_str() {
+            Some(login) => login.to_owned(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    crate::catalog::browser_repository_id(&namespace, request) == id
+}
+
+async fn repository(
+    rest: Rest,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(query): Query<CreationQuery>,
+) -> Outcome<Response> {
+    let initial = query.crab_request_id.is_some()
+        && (query.crab_readme || query.crab_gitignore.is_some() || query.crab_license.is_some());
     let data = rest
         .graphql(
             &document(&[
                 ACTOR,
                 REPO,
                 REPO_DETAIL,
-                "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ...repo ...detail } }",
+                "query($owner:String!, $name:String!, $initial:Boolean!) {
+                repository(owner:$owner, name:$name) {
+                    ...repo ...detail
+                    initial:defaultBranchRef @include(if:$initial) {
+                        target { ... on Commit { oid committedDate } }
+                    }
+                }
+            }",
             ]),
-            json!({"owner": owner, "name": repo}),
+            json!({"owner":owner, "name":repo, "initial":initial}),
         )
         .await?;
-    Ok(Json(repository_json(&rest, &data["repository"])).into_response())
+    let row = &data["repository"];
+    let mut view = repository_json(&rest, row);
+    if let Some(request) = query.crab_request_id {
+        let verified = matches_creation(row, request);
+        view["crab_creation_verified"] = json!(verified);
+        if verified && initial {
+            view["crab_initial_commit_verified"] =
+                json!(query.verify_initial(&rest, row) == Some(true));
+        }
+    }
+    Ok(Json(view).into_response())
 }
 
 /// Deletes a repository. GitHub requires `delete_repo` scope on top of the

@@ -75,6 +75,31 @@ people and teams; Crab teams have no slug, so a team's `slug` is its UUID.
 
 ## Crab CLI extensions
 
+Owner repository connections forward visibility, fork and archive filters to
+the native catalog. Use `pageInfo.hasNextPage` and `pageInfo.endCursor` even
+when a bounded scan returns no nodes. Keep the owner and filters unchanged.
+
+Personal and organization repository creation accept an optional nonzero UUID
+as `crab_request_id` in REST or `crabRequestId` in `CreateRepositoryInput`.
+After a lost response, a caller with read access can use
+`GET /api/v3/repos/{owner}/{name}?crab_request_id={uuid}`. The returned
+`crab_creation_verified` flag compares the repository UUID with the catalog
+reservation derived from that namespace and request. This check adds no
+catalog reads. For initial files, also supply the original options as
+`crab_readme=true`, `crab_gitignore` and `crab_license` where applicable.
+After a reservation match, `crab_initial_commit_verified` compares the
+default branch tip with the commit rebuilt from the templates, repository
+metadata, current actor and observed Git timestamp. A missing or advanced
+branch cannot confirm that commit. This adds one commit detail read on
+recovery. Ordinary repository reads skip the check.
+
+`mergePullRequest` accepts an optional nonzero UUID in `input.crabRequestId`.
+The server generates a UUID when omitted. `PullRequest.crabMergeRequestId`
+exposes the pending or completed request only to its author with write access.
+A receipt alone does not establish publication. Check the PR identity,
+reviewed head, merged state and merge commit. Recover a lost response with
+a read of that PR. Do not repeat the mutation automatically.
+
 The [Crab CLI](../../crab-cli/README.md#collaborate-on-crab-server) selects
 `StatusCheckRollup.crabComplete` to verify that the server read every
 native check-run page. A commit supports up to 100 runs. Older peers that

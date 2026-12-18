@@ -6,10 +6,35 @@ async fn versioned_edits_reject_wrong_id_stale_version_and_insufficient_scope() 
     let h = rooted().await;
     let (cookie, writer) = alice(&h).await;
     let reader = token(&h, &cookie, &["read:org"]).await;
+    let request = Uuid::now_v7();
     let created = rest(&h,&writer,Method::POST,"/user/repos",Some(json!({
-        "name":"starter","private":true,"auto_init":true,"gitignore_template":"Rust","license_template":"MIT"
+        "crab_request_id":request,"name":"starter","private":true,"auto_init":true,"gitignore_template":"Rust","license_template":"MIT"
     }))).await.error_for_status().unwrap().json::<Value>().await.unwrap();
     assert_eq!(created["default_branch"], "main");
+    for (candidate, matches) in [(request, true), (Uuid::now_v7(), false)] {
+        let lookup = format!("/repos/alice/starter?crab_request_id={candidate}");
+        let read = rest(&h, &writer, Method::GET, &lookup, None)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(read["crab_creation_verified"], matches);
+    }
+    for (template, matches) in [("Rust", true), ("C%2B%2B", false)] {
+        let lookup = format!(
+            "/repos/alice/starter?crab_request_id={request}&crab_readme=true&crab_license=MIT&crab_gitignore={template}"
+        );
+        let read = rest(&h, &writer, Method::GET, &lookup, None)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(read["crab_initial_commit_verified"], matches);
+    }
     let path = "/crab/repos/alice/starter/description";
     let preview = rest(&h, &writer, Method::GET, path, None)
         .await

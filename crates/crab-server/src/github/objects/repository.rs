@@ -248,8 +248,7 @@ pub(super) fn repository_list(rows: &[Value]) -> Vec<Arc<dyn Object<Context>>> {
         .collect()
 }
 
-/// Lists repositories from a native browse endpoint into a GitHub page,
-/// applying GitHub's filters the native browse does not take itself.
+/// Page the native catalog with the same filters and cursor on every read.
 pub(super) async fn repositories(
     context: &Context,
     field: &Field<'_>,
@@ -263,15 +262,41 @@ pub(super) async fn repositories(
         .map(str::to_ascii_lowercase);
     let fork = field.argument("isFork").and_then(Value::as_bool);
     let archived = field.argument("isArchived").and_then(Value::as_bool);
-    let keep = |row: &Value| {
-        privacy
-            .as_deref()
-            .is_none_or(|privacy| row["visibility"] == privacy)
-            && fork.is_none_or(|fork| row["fork"] == fork)
-            && archived.is_none_or(|archived| row["archived"] == archived)
-    };
+    let mut filters = Vec::new();
+    match privacy.as_deref() {
+        Some("private") => filters.push("is:private"),
+        Some("public") => filters.push("is:public"),
+        Some(_) => {
+            return Ok(R::object(
+                Connection::new(
+                    "RepositoryConnection",
+                    "RepositoryEdge",
+                    Vec::new(),
+                    0,
+                    false,
+                )
+                .scalar("totalDiskUsage", 0),
+            ));
+        }
+        None => {}
+    }
+    if let Some(fork) = fork {
+        filters.push(if fork { "fork:only" } else { "fork:false" });
+    }
+    if let Some(archived) = archived {
+        filters.push(if archived {
+            "archived:true"
+        } else {
+            "archived:false"
+        });
+    }
+    let filter = filters.join(" ");
+    let filter = filter.as_str();
     let fetch = |cursor: Option<String>, limit: usize| async move {
         let mut pairs = base.to_vec();
+        if !filter.is_empty() {
+            pairs.push(("q", filter));
+        }
         let limit = limit.to_string();
         pairs.push(("limit", &limit));
         if let Some(cursor) = &cursor {
@@ -284,19 +309,26 @@ pub(super) async fn repositories(
         let rows = response["repositories"]
             .as_array()
             .cloned()
-            .unwrap_or_default();
-        Ok::<_, FieldError>((rows, response["next"].as_str().map(str::to_owned)))
+            .ok_or_else(crate::github::unavailable)?;
+        let next = match response.get("next") {
+            Some(Value::Null) => None,
+            Some(Value::String(next)) if !next.is_empty() && Some(next) != cursor.as_ref() => {
+                Some(next.clone())
+            }
+            _ => return Err(crate::github::unavailable().into()),
+        };
+        Ok::<_, FieldError>((rows, next))
     };
     let mut rows = Vec::new();
     let mut cursor = page.after.clone();
     let mut reads = 0;
-    // Each native page is no larger than the rows still needed, so the
-    // native cursor always resumes exactly after this GitHub page.
-    while rows.len() < page.size && reads < MAX_NATIVE_PAGES {
+    // Archive filtering can examine 128 repositories per native request.
+    // Bound sparse pages to the same round trips as a full page.
+    while rows.len() < page.size && reads < page.size.div_ceil(NATIVE_PAGE) {
         let (batch, next) =
             fetch(cursor.clone(), (page.size - rows.len()).min(NATIVE_PAGE)).await?;
         reads += 1;
-        rows.extend(batch.into_iter().filter(|row| keep(row)));
+        rows.extend(batch);
         cursor = next;
         if cursor.is_none() {
             break;
@@ -312,22 +344,17 @@ pub(super) async fn repositories(
             }
             let (batch, next) = fetch(Some(after), NATIVE_PAGE).await?;
             reads += 1;
-            total += batch.iter().filter(|row| keep(row)).count();
+            total += batch.len();
             scan = next;
         }
     }
-    let end = cursor.unwrap_or_default();
-    let nodes = repository_list(&rows)
-        .into_iter()
-        .map(|node| (node, end.clone()))
-        .collect();
     Ok(R::object(
-        Connection::new(
+        Connection::native_page(
             "RepositoryConnection",
             "RepositoryEdge",
-            nodes,
+            repository_list(&rows),
             total,
-            has_next,
+            cursor,
         )
         .scalar("totalDiskUsage", 0),
     ))

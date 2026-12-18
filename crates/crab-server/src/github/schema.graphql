@@ -479,6 +479,7 @@ type IssueCommentEdge {
 union IssueOrPullRequest = Issue | PullRequest
 
 type PullRequest implements Node & UniformResourceLocatable {
+  crabMergeRequestId: String
   additions: Int!
   assignees(first: Int, after: String, last: Int, before: String): UserConnection!
   author: Actor
@@ -939,6 +940,7 @@ type ReopenPullRequestPayload {
 }
 
 input MergePullRequestInput {
+  crabRequestId: String
   authorEmail: String
   clientMutationId: String
   commitBody: String
@@ -1010,6 +1012,7 @@ type RemoveLabelsFromLabelablePayload {
 }
 
 input CreateRepositoryInput {
+  crabRequestId: String
   crabAddReadme: Boolean
   crabGitignoreTemplate: String
   crabLicenseTemplate: String
