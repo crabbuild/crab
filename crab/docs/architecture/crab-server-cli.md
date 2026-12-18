@@ -22,9 +22,9 @@ for availability. Git and the documented GitHub CLI workflows remain supported.
 | --- | --- | --- |
 | Authorize | `crab auth login --hostname git.example.com --with-token` and `crab auth setup-git` | Existing cloud credential chain or `crab storage auth login --provider PROVIDER` for provider OIDC |
 | Create | `crab repo create team/models --private` | In the project, `crab configure s3://bucket/models`. GCS and Azure use `gs://` and `azure://`. |
-| Clone | `crab repo clone team/models` | `crab clone --lazy crab://bucket/models` |
+| Clone | `crab repo clone team/models` or `crab clone HTTPS_URL` | `crab clone --lazy crab://bucket/models` |
 | Stage and commit | `git add` and `git commit`, or `crab ship` to include push | `crab add` and `git commit`, or `crab ship` to include push |
-| Exchange commits | Git fetch, pull and push via HTTPS, including `crab push` | Git fetch, pull and push via `git-remote-crab`. Also support native `crab push` and the `crab pull` wrapper with hydration policy. |
+| Exchange commits | Git fetch, pull and push via HTTPS, including `crab pull` and `crab push` | Git fetch, pull and push via `git-remote-crab`. Also support native `crab push` and the `crab pull` wrapper with hydration policy. |
 | Inspect | `crab repo view`, `crab pr status` | `crab storage status`, `crab storage cache stats`, `crab hydrate`, `crab dehydrate` |
 
 Server developers need no bucket credentials. Direct users need no hosted
@@ -106,8 +106,9 @@ Retire the service selector `--service`. Keep `--remote` scoped to its caller.
 All unlisted paths retain their owners. This includes `init`, `configure`,
 `setup`, `clone`, `track`, `add`, `ship`, `fetch`, `push`, `pull`, `mirror`,
 `hydrate`, `dehydrate`, `mount`, `lfs`, `gc`, `fsck`, `doctor`, `optimize`,
-`replica` and Git's hidden drivers. Hosted clones use `crab repo clone`
-and standard [Git over HTTPS](../../../crates/crab-server/docs/git.md).
+`replica` and Git's hidden drivers. Hosted clones use `crab repo clone` for shorthand or
+`crab clone` for the repository URL. On signed-in hosts, clone and pull
+use a scoped helper for [Git over HTTPS](../../../crates/crab-server/docs/git.md).
 
 ### Breaking release and migration
 

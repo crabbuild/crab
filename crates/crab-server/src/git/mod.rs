@@ -648,6 +648,14 @@ pub(crate) fn routes() -> axum::Router<Arc<Server>> {
     for prefix in ["/git", ""] {
         router = router
             .route(
+                &format!("{prefix}/{{owner}}/{{name}}/info/lfs/crab-xet"),
+                post(lfs::xet::begin),
+            )
+            .route(
+                &format!("{prefix}/{{owner}}/{{name}}/info/lfs/crab-xet/{{session}}"),
+                post(lfs::xet::complete).put(lfs::xet::append),
+            )
+            .route(
                 &format!("{prefix}/{{owner}}/{{name}}/info/lfs/objects/batch"),
                 post(lfs::batch).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
             )

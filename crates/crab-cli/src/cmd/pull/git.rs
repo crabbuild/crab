@@ -9,11 +9,18 @@ use tokio_util::sync::CancellationToken;
 use crate::core::error::{CrabError, Result, check_cancelled};
 use crate::git::process::{self, GIT_ENV_REMOVALS, MAX_CAPTURE_BYTES, capture_output};
 
+pub(super) enum Transport {
+    Git,
+    Storage,
+    Hosted(Command),
+}
+
 pub(super) async fn pull(
     root: &Path,
     remote: &str,
     branch: Option<&str>,
     show_progress: bool,
+    transport: Transport,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
     check_cancelled(cancel)?;
@@ -25,7 +32,14 @@ pub(super) async fn pull(
     // child token revokes only this pull, not its caller or sibling work.
     let _cancel_on_drop = cancel.clone().drop_guard();
     tokio::task::spawn_blocking(move || {
-        pull_in(&root, &remote, branch.as_deref(), show_progress, &cancel)
+        pull_in(
+            &root,
+            &remote,
+            branch.as_deref(),
+            show_progress,
+            transport,
+            &cancel,
+        )
     })
     .await
     .map_err(|error| CrabError::Io(io::Error::other(error)))?
@@ -36,6 +50,7 @@ fn pull_in(
     remote: &str,
     branch: Option<&str>,
     show_progress: bool,
+    transport: Transport,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>> {
     let before = head(root, cancel)?;
@@ -45,7 +60,26 @@ fn pull_in(
     }
     args.extend(["--", remote]);
     args.extend(branch);
-    let output = run(root, &args, show_progress, cancel)?;
+    let hosted = matches!(transport, Transport::Hosted(_));
+    let command = match transport {
+        Transport::Git => Command::new("git"),
+        Transport::Hosted(cmd) => {
+            // Do not pass the scoped helper on to unrelated submodule remotes.
+            args.insert(1, "--no-recurse-submodules");
+            cmd
+        }
+        Transport::Storage => {
+            // Keep clean filtering active for merges, but defer pointer reads
+            // until pull has the changed path list and selected storage URL.
+            let executable = crate::cmd::hosted::git::quoted_executable()?;
+            let mut cmd = Command::new("git");
+            cmd.arg("-c").arg(format!(
+                "filter.crab.process={executable} filter-process --skip-smudge"
+            ));
+            cmd
+        }
+    };
+    let output = execute(command, root, &args, show_progress && !hosted, cancel)?;
     if output.status.success() {
         let after = head(root, cancel)?.ok_or_else(|| invalid("successful pull has no HEAD"))?;
         return changed_paths(root, before.as_deref(), &after, cancel);
@@ -74,6 +108,12 @@ fn pull_in(
             count: files.len(),
             files,
         });
+    }
+    if hosted {
+        return Err(crate::core::error::ServerError::Git(
+            "Git pull failed. Check the branch, local changes, server access and Git LFS.",
+        )
+        .into());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if let Some(reason) = transport_error(&stderr) {
@@ -169,7 +209,16 @@ fn run(
     show_progress: bool,
     cancel: &CancellationToken,
 ) -> Result<process::Output<Vec<u8>>> {
-    let mut command = Command::new("git");
+    execute(Command::new("git"), root, args, show_progress, cancel)
+}
+
+fn execute(
+    mut command: Command,
+    root: &Path,
+    args: &[&str],
+    show_progress: bool,
+    cancel: &CancellationToken,
+) -> Result<process::Output<Vec<u8>>> {
     command.args(args).current_dir(root).env("LC_ALL", "C");
     for key in GIT_ENV_REMOVALS {
         command.env_remove(key);

@@ -8,9 +8,10 @@ use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::cmd::hosted::git as hosted;
 use crate::core::config::Config;
 use crate::core::error::{Result, check_cancelled};
-use crate::core::output::OutputMode;
+use crate::core::output::{JsonlStream, OutputMode, emit_json};
 use crate::core::pattern::{PatternFilter, build_filter};
 use crate::core::style::CliStyle;
 use crate::git::worktree::WorktreeContext;
@@ -18,16 +19,82 @@ use crate::read::PointerCandidate;
 
 mod git;
 
-/// Arguments for the `crab pull` command.
+/// Fetch selection pinned before the CLI loads project environment variables.
 pub struct PullArgs {
-    /// Remote name (default: "origin").
-    pub remote: String,
-    /// Branch to pull (default: current branch).
-    pub branch: Option<String>,
-    /// Skip automatic hydration after pulling.
-    pub no_hydrate: bool,
-    /// Output mode.
-    pub mode: OutputMode,
+    remote: String,
+    url: String,
+    branch: Option<String>,
+    no_hydrate: bool,
+    mode: OutputMode,
+}
+
+impl PullArgs {
+    pub fn resolve(
+        remote: Option<&str>,
+        branch: Option<String>,
+        no_hydrate: bool,
+        mode: OutputMode,
+    ) -> Result<Self> {
+        let current = super::push::current_branch();
+        // Fetch selection ignores pushRemote, pushDefault and pushurl.
+        let upstream = match current.as_deref() {
+            Some(name) => hosted::remote_config(&format!("branch.{name}.remote"))?,
+            None => None,
+        };
+        let selected = remote.or(upstream.as_deref()).unwrap_or("origin");
+        let remote = selected.to_owned();
+        let url = if selected == "." {
+            // Git uses "." for a tracking branch in the same repository.
+            remote.clone()
+        } else {
+            hosted::remote_config(&format!("remote.{remote}.url"))?.ok_or(
+                crate::core::error::ServerError::Input(
+                    "Choose a configured Git fetch remote with --remote",
+                ),
+            )?
+        };
+        // Preserve Git's merge ref for a tracked branch. Other remotes
+        // need an explicit ref, even for a same-name branch.
+        let branch = match (branch, current) {
+            (None, Some(name))
+                if upstream.as_deref() != Some(selected)
+                    || hosted::remote_config(&format!("branch.{name}.merge"))?.is_none() =>
+            {
+                Some(name)
+            }
+            (branch, _) => branch,
+        };
+        Ok(Self {
+            remote,
+            url,
+            branch,
+            no_hydrate,
+            mode,
+        })
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.url.starts_with("https://")
+    }
+
+    fn finish(&self, changed_files: usize, hydrated: u64) -> Result<()> {
+        if !self.mode.is_machine() {
+            return Ok(());
+        }
+        let result = serde_json::json!({
+            "remote": self.remote,
+            "changed_files": changed_files,
+            "hydrated": hydrated,
+        });
+        match self.mode {
+            OutputMode::Json => emit_json("pull", "1.0", &result)?,
+            OutputMode::Jsonl => {
+                JsonlStream::new("pull.event", "1.0", std::io::stdout()).emit_result(&result)?;
+            }
+            OutputMode::Text => {}
+        }
+        Ok(())
+    }
 }
 
 /// Run the `crab pull` command: git pull + conditional hydration.
@@ -38,6 +105,16 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
     let cwd = std::env::current_dir()?;
     let repo_root = WorktreeContext::resolve_from_path(&cwd)?.current_worktree_root;
 
+    let transport = hosted::read_transport(
+        &repo_root,
+        &args.url,
+        &args.remote,
+        args.no_hydrate.then_some(true),
+    )
+    .await?;
+    if args.is_https() || args.url.starts_with("crab://") {
+        hosted::check_remote_url(&repo_root, &args.remote, &args.url, false)?;
+    }
     // Phase 1: git pull
     if !args.mode.is_machine() {
         eprintln!(
@@ -52,6 +129,11 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
         &args.remote,
         args.branch.as_deref(),
         !args.mode.is_machine(),
+        match transport {
+            Some(cmd) => git::Transport::Hosted(cmd.into_std()),
+            None if args.url.starts_with("crab://") => git::Transport::Storage,
+            None => git::Transport::Git,
+        },
         cancel,
     )
     .await?;
@@ -68,7 +150,7 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
                 ))
             );
         }
-        return Ok(());
+        return args.finish(changed_files.len(), 0);
     }
 
     // Show what was pulled.
@@ -80,21 +162,23 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
         );
     }
 
-    if args.no_hydrate {
+    if args.no_hydrate || !args.url.starts_with("crab://") {
         if !args.mode.is_machine() {
             eprintln!(
                 "{}",
                 style.ok(&format!(
-                    "Pull complete ({} file(s) updated, hydration skipped, {:.1}s)",
+                    "Pull complete ({} file(s) updated, {:.1}s)",
                     changed_files.len(),
                     pull_elapsed.as_secs_f64()
                 ))
             );
         }
-        return Ok(());
+        return args.finish(changed_files.len(), 0);
     }
 
-    let config = Config::resolve_for_repo(&repo_root)?;
+    let mut config = Config::resolve_for_repo(&repo_root)?;
+    // A different storage remote in crab.toml must not supply this pull.
+    config.remote_url = Some(args.url.clone());
     let hydration_plan = pull_hydration_plan(&config)?;
     let filter = match hydration_plan {
         PullHydrationPlan::Skip(reason) => {
@@ -109,7 +193,7 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
                     ))
                 );
             }
-            return Ok(());
+            return args.finish(changed_files.len(), 0);
         }
         PullHydrationPlan::All => None,
         PullHydrationPlan::Filtered(ref filter) => Some(filter),
@@ -129,7 +213,7 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
                 ))
             );
         }
-        return Ok(());
+        return args.finish(changed_files.len(), 0);
     }
 
     if !args.mode.is_machine() {
@@ -155,7 +239,7 @@ pub async fn run_pull(args: &PullArgs, cancel: &CancellationToken) -> Result<()>
         );
     }
 
-    Ok(())
+    args.finish(changed_files.len(), hydrated.hydrated)
 }
 
 enum PullHydrationPlan {

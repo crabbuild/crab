@@ -1,5 +1,6 @@
 mod admission;
 mod locking;
+pub(crate) mod xet;
 
 use std::{ops::Range, sync::Arc, time::Duration};
 
@@ -347,11 +348,23 @@ pub(crate) async fn batch_for_repository(
             .is_some_and(|transfers| transfers.iter().any(|transfer| transfer == name))
     };
     let xet = allow_xet && upload && offers("xet");
+    let native = !allow_xet
+        && upload
+        && offers("crab-xet")
+        && principal.personal_token().is_some()
+        && batch
+            .objects
+            .iter()
+            .any(|object| object.size >= 1024 * 1024)
+        && batch
+            .objects
+            .iter()
+            .all(|object| (1..=xet::MAX_SIZE).contains(&object.size));
     if batch
         .hash_algo
         .as_deref()
         .is_some_and(|hash| hash != "sha256")
-        || (!xet && batch.transfers.is_some() && !offers("basic"))
+        || (!xet && !native && batch.transfers.is_some() && !offers("basic"))
     {
         return Err(Error::Request(
             "Only supported SHA-256 transfers can be requested",
@@ -404,7 +417,13 @@ pub(crate) async fn batch_for_repository(
                     result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
                 Err(LfsError::ObjectMissing { .. } | LfsError::ObjectCorrupt { .. }) if upload => {
-                    result["actions"] = json!({"upload":{"href":action_url(&pointer, true),"header":action_headers}});
+                    result["actions"] = if native {
+                        let href =
+                            format!("{}&repository={}", action_url(&pointer, true), entry.id);
+                        json!({"upload":{"href":href}})
+                    } else {
+                        json!({"upload":{"href":action_url(&pointer, true),"header":action_headers}})
+                    };
                 }
                 Err(LfsError::ObjectMissing { .. }) => {
                     result["error"] = json!({"code":404,"message":"LFS object not found"})
@@ -435,7 +454,10 @@ pub(crate) async fn batch_for_repository(
         () = cancel.cancelled() => return Err(Error::Cancelled),
         result = tokio::time::timeout(BUDGET, work) => result.map_err(|_| Error::Cancelled)??,
     };
-    Ok(batch_response("basic", results))
+    Ok(batch_response(
+        if native { "crab-xet" } else { "basic" },
+        results,
+    ))
 }
 
 fn batch_response(transfer: &str, objects: Vec<serde_json::Value>) -> Response {
@@ -683,6 +705,23 @@ pub(crate) async fn upload_object(
             "LFS uploads require identity content encoding",
         ));
     }
+    publish_upload(server, principal, entry, pointer, Upload::Body(request)).await
+}
+
+enum Upload {
+    Body(Request),
+    Staged(crate::local_disk::StagingDirectory),
+}
+
+// Both transfer modes must revalidate the grant and destination before
+// the same guarded, SHA-256 checked multipart publication.
+async fn publish_upload(
+    server: &Arc<Server>,
+    principal: Principal,
+    entry: Arc<Repository>,
+    pointer: LfsPointer,
+    upload: Upload,
+) -> Result<Response> {
     let cancel = server.cancellation.child_token();
     let permit = server.acquire_transfer(&cancel).await?;
     let _guard = cancel.clone().drop_guard();
@@ -691,33 +730,40 @@ pub(crate) async fn upload_object(
     server.receives.spawn(async move {
         let _permit = permit;
         let work = async {
-            let directory = worker_server
-                .stage_upload(&entry, pointer.size, &cancel)
-                .await?;
+            let directory = match upload {
+                Upload::Staged(directory) => directory,
+                Upload::Body(request) => {
+                    let directory = worker_server
+                        .stage_upload(&entry, pointer.size, &cancel)
+                        .await?;
+                    let path = directory.path().join("lfs");
+                    let mut file = tokio::fs::File::create(&path).await?;
+                    let mut stream = request.into_body().into_data_stream();
+                    let mut received = 0_u64;
+                    loop {
+                        let chunk = tokio::select! {
+                            () = cancel.cancelled() => return Err(Error::Cancelled),
+                            chunk = stream.next() => chunk,
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        let chunk = chunk?;
+                        received = received
+                            .checked_add(chunk.len() as u64)
+                            .filter(|size| *size <= pointer.size)
+                            .ok_or(Error::Request("LFS upload exceeds declared size"))?;
+                        file.write_all(&chunk).await?;
+                    }
+                    file.flush().await?;
+                    drop(file);
+                    if received != pointer.size {
+                        return Err(Error::Request("LFS upload does not match declared size"));
+                    }
+                    directory
+                }
+            };
             let path = directory.path().join("lfs");
-            let mut file = tokio::fs::File::create(&path).await?;
-            let mut stream = request.into_body().into_data_stream();
-            let mut received = 0_u64;
-            loop {
-                let chunk = tokio::select! {
-                    () = cancel.cancelled() => return Err(Error::Cancelled),
-                    chunk = stream.next() => chunk,
-                };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let chunk = chunk?;
-                received = received
-                    .checked_add(chunk.len() as u64)
-                    .filter(|size| *size <= pointer.size)
-                    .ok_or(Error::Request("LFS upload exceeds declared size"))?;
-                file.write_all(&chunk).await?;
-            }
-            file.flush().await?;
-            drop(file);
-            if received != pointer.size {
-                return Err(Error::Request("LFS upload does not match declared size"));
-            }
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }

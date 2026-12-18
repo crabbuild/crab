@@ -203,7 +203,7 @@ pub(super) async fn infer(accounts: &Accounts, hostname: Option<&str>) -> Result
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
-struct Repository {
+pub(super) struct Repository {
     #[serde(rename(deserialize = "full_name"))]
     name_with_owner: String,
     #[serde(rename(deserialize = "html_url"))]
@@ -222,9 +222,14 @@ struct Repository {
     topics: Option<Vec<String>>,
 }
 
-pub(super) async fn require_push(client: &Client<'_>, full: &str) -> Result<()> {
+pub(super) async fn lookup(client: &Client<'_>, full: &str) -> Result<Repository> {
     let repo: Repository = client.get(&format!("/api/v3/repos/{full}")).await?;
     repo.validate(client.host, full)?;
+    Ok(repo)
+}
+
+pub(super) async fn require_push(client: &Client<'_>, full: &str) -> Result<()> {
+    let repo = lookup(client, full).await?;
     if repo.is_archived == Some(true) || !repo.permissions.is_some_and(|p| p["push"] == true) {
         return Err(Error::Access(
             "Repository is archived or the account lacks write access",
@@ -416,9 +421,7 @@ impl Repo {
             }
             repo
         } else {
-            let repo: Repository = client.get(&format!("/api/v3/repos/{name}")).await?;
-            repo.validate(&host, &name)?;
-            repo
+            lookup(&client, &name).await?
         };
         if let Some(path) = directory.as_deref() {
             let result =

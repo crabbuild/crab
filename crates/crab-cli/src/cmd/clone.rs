@@ -3,8 +3,9 @@
 //! For `crab://` remotes, wraps `git clone` with automatic filter
 //! driver setup, lazy checkout configuration, and optional post-clone
 //! hydration. Replaces the manual sequence of `git clone` → `crab init`
-//! → `crab hydrate`. For ordinary Git remotes, delegates to `git clone`
-//! without writing Crab configuration into the cloned repository.
+//! → `crab hydrate`. HTTPS clones on signed-in Crab Server hosts use the
+//! scoped credential helper. Other Git sources use ordinary Git credentials.
+//! Neither path writes direct storage configuration.
 //!
 //! The `--lazy` flag (default) leaves files as pointer blobs so the clone
 //! is fast even for multi-GB repos. Users can then selectively hydrate
@@ -112,14 +113,14 @@ pub async fn run_clone_in(
     .entered();
 
     if !crab_remote {
-        run_git_clone(parent, args, &target_dir)?;
+        let lazy = run_git_clone(parent, args, &target_dir, cancel).await?;
         check_cancelled(cancel)?;
 
         let clone_summary = CloneSummary {
             url: args.url.clone(),
             directory: target_dir.display().to_string(),
             branch: args.branch.clone(),
-            lazy: false,
+            lazy,
             duration_ms: start.elapsed().as_millis() as u64,
         };
 
@@ -573,38 +574,46 @@ fn repo_name_from_path_segments<'a>(segments: impl IntoIterator<Item = &'a str>)
     Some(raw_name.to_owned())
 }
 
-/// Run a regular `git clone` for non-Crab repositories.
-fn run_git_clone(parent: &Path, args: &CloneArgs, target: &Path) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.arg("clone");
-
-    if let Some(ref branch) = args.branch {
+async fn run_git_clone(
+    parent: &Path,
+    args: &CloneArgs,
+    target: &Path,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let transport =
+        crate::cmd::hosted::git::read_transport(parent, &args.url, "origin", args.lazy).await?;
+    let hosted = transport.is_some();
+    if hosted && (!args.include.is_empty() || !args.exclude.is_empty() || args.sync_chunk_index) {
+        return Err(crate::core::error::ServerError::Input(
+            "Selective Crab hydration and chunk-index sync require a crab:// remote",
+        )
+        .into());
+    }
+    let mut cmd = transport.unwrap_or_else(|| tokio::process::Command::new("git"));
+    cmd.kill_on_drop(true).current_dir(parent).arg("clone");
+    if let Some(branch) = &args.branch {
         cmd.arg("--branch").arg(branch);
     }
-
     if let Some(depth) = args.depth {
         cmd.arg("--depth").arg(depth.to_string());
     }
-
-    cmd.arg("--");
-    cmd.arg(&args.url);
-    cmd.arg(target);
-    cmd.current_dir(parent);
-
-    cmd.stdout(std::process::Stdio::inherit());
-    cmd.stderr(std::process::Stdio::inherit());
-
-    tracing::info!(url = %args.url, "running git clone");
-
-    let status = cmd.status()?;
+    cmd.arg("--").arg(&args.url).arg(target);
+    if args.mode.is_machine() {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    let status = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(CrabError::Cancelled),
+        result = cmd.status() => result?,
+    };
     if !status.success() {
         return Err(CrabError::Protocol(format!(
             "git clone exited with status {}",
             status.code().unwrap_or(-1),
         )));
     }
-
-    Ok(())
+    Ok(hosted && args.lazy == Some(true))
 }
 
 /// Run `git clone` without materializing the worktree.
