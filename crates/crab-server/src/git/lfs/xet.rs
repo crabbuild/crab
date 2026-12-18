@@ -30,13 +30,20 @@ impl Drop for Session {
     }
 }
 
-struct Stage {
+enum Stage {
+    Local(LocalStage),
+    Direct(direct::Incoming),
+}
+
+struct LocalStage {
     directory: crate::local_disk::StagingDirectory,
     plan: Plan,
 }
 
 #[derive(Deserialize)]
 struct Recipe {
+    #[serde(default)]
+    direct: bool,
     repository: Uuid,
     oid: String,
     size: u64,
@@ -125,8 +132,8 @@ async fn stage(
     entry: &Repository,
     cancel: &CancellationToken,
     recipe: Recipe,
-) -> Result<Stage> {
-    let mut plan = Plan::new(recipe.chunks, recipe.size)?;
+    mut plan: Plan,
+) -> Result<LocalStage> {
     let directory = server.stage_upload(entry, recipe.size, cancel).await?;
     let path = directory.path().join("lfs");
     tokio::fs::File::create(&path).await?;
@@ -140,7 +147,7 @@ async fn stage(
         let store = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
         let mut stream = match store.get_stream(&base.oid, base.size, None).await {
             Ok((_, _, stream)) => stream,
-            Err(LfsError::ObjectMissing { .. }) => return Ok(Stage { directory, plan }),
+            Err(LfsError::ObjectMissing { .. }) => return Ok(LocalStage { directory, plan }),
             Err(e) => return Err(e.into()),
         };
         let runtime = tokio::runtime::Handle::current();
@@ -174,11 +181,11 @@ async fn stage(
             }
             plan.missing
                 .retain(|index| plan.offsets.contains_key(&plan.chunks[*index]));
-            Ok(Stage { directory, plan })
+            Ok(LocalStage { directory, plan })
         })
         .await?;
     }
-    Ok(Stage { directory, plan })
+    Ok(LocalStage { directory, plan })
 }
 
 async fn authorize(
@@ -220,7 +227,7 @@ pub(crate) async fn begin(
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let _permit = server.acquire_transfer(&cancel).await?;
-    let recipe: Recipe = serde_json::from_slice(&body(request, 12 << 20).await?)
+    let mut recipe: Recipe = serde_json::from_slice(&body(request, 12 << 20).await?)
         .map_err(|_| Error::Request("Invalid Xet recipe"))?;
     if recipe.repository != entry.id {
         return Err(Error::NotFound);
@@ -234,7 +241,9 @@ pub(crate) async fn begin(
             return Err(Error::NotFound);
         }
         let stage = session.stage.try_lock().map_err(|_| Error::Busy)?;
-        let stage = stage.as_ref().ok_or(Error::NotFound)?;
+        let Some(Stage::Local(stage)) = stage.as_ref() else {
+            return Err(Error::NotFound);
+        };
         if stage.plan.chunks != recipe.chunks {
             return Err(Error::Request("Xet recipe changed"));
         }
@@ -247,11 +256,29 @@ pub(crate) async fn begin(
         Ok(())
     };
     check_capacity(&*sessions.lock().await)?;
-    let stage = tokio::time::timeout(BUDGET, stage(&server, &entry, &cancel, recipe))
-        .await
-        .map_err(|_| Error::Cancelled)??;
     let id = Uuid::now_v7();
-    let result = response(id, &stage.plan);
+    let plan = Plan::new(std::mem::take(&mut recipe.chunks), recipe.size)?;
+    // A direct whole-object PUT must not undo local or base-chunk reuse.
+    let (stage, result) = if recipe.direct
+        && recipe.base.is_none()
+        && recipe.size >= direct::MIN_SIZE
+        && plan.missing.len() == plan.chunks.len()
+        && direct::enabled(&server, &entry, &principal)
+    {
+        let (incoming, action) = direct::Incoming::begin(&server, &entry, &pointer, id).await?;
+        let result = (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"session":id,"upload":action})),
+        )
+            .into_response();
+        (Stage::Direct(incoming), result)
+    } else {
+        let stage = tokio::time::timeout(BUDGET, stage(&server, &entry, &cancel, recipe, plan))
+            .await
+            .map_err(|_| Error::Cancelled)??;
+        let result = response(id, &stage.plan);
+        (Stage::Local(stage), result)
+    };
     let finished = server.cancellation.child_token();
     {
         let mut map = sessions.lock().await;
@@ -316,7 +343,9 @@ pub(crate) async fn append(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut stage = session.stage.try_lock().map_err(|_| Error::Busy)?;
-        let stage = stage.as_mut().ok_or(Error::NotFound)?;
+        let Some(Stage::Local(stage)) = stage.as_mut() else {
+            return Err(Error::NotFound);
+        };
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(stage.directory.path().join("lfs"))?;
@@ -335,7 +364,9 @@ pub(crate) async fn complete(
     let stage = {
         let mut guard = session.stage.try_lock().map_err(|_| Error::Busy)?;
         let stage = guard.as_ref().ok_or(Error::NotFound)?;
-        if !stage.plan.missing.is_empty() {
+        if let Stage::Local(local) = stage
+            && !local.plan.missing.is_empty()
+        {
             return Err(Error::Request("Xet chunks missing"));
         }
         guard.take().ok_or(Error::NotFound)?
@@ -346,7 +377,10 @@ pub(crate) async fn complete(
         principal,
         entry,
         session.pointer.clone(),
-        Upload::Staged(stage.directory),
+        Upload::Prepared(match stage {
+            Stage::Local(local) => Payload::Local(local.directory),
+            Stage::Direct(incoming) => Payload::Direct(incoming),
+        }),
     )
     .await
 }

@@ -369,6 +369,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
             #[cfg(feature = "provider-cdn")]
             cdn: Default::default(),
             url: "s3://bucket/root".into(),
+            lfs_transfer_origin: None,
             region: None,
         },
         cells: crab_server::CellsConfig {

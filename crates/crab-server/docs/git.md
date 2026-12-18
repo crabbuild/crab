@@ -199,7 +199,7 @@ Git discovers LFS at `/git/{owner}/{name}.git/info/lfs/objects/batch`. No separa
 
 ### Understand the LFS protocol
 
-The batch API supports SHA-256 `basic` transfers. Read tokens download; write tokens upload. Every action URL uses the configured canonical origin and the same scoped token.
+The batch API supports SHA-256 `basic` transfers. Read tokens download; write tokens upload. By default, every action URL uses the configured canonical origin and the same scoped token.
 
 ```mermaid
 sequenceDiagram
@@ -241,11 +241,52 @@ Under the repository's `info/lfs` URL, the adapter uses three operations.
 - `POST crab-xet/{session}` requires complete coverage, rechecks the grant
   and publishes through the same LFS verification and GC guards as basic.
 
-Each call requires write access and the same personal token. A session
+Each call requires write access and the same personal token. A locally staged session
 reserves the object size on the serving process for up to 30 minutes.
 Each process admits up to 16 staged sessions and four per grant. A restart,
 expiry or ownership move can require sending the object again. No session
 can publish a Git ref. The optional base is read from this repository alone.
+
+### Delegate large LFS transfers to S3
+
+By default Crab Server streams LFS bytes. To let clients reach the same
+bucket through a separate path-style HTTPS origin, set this option on each
+serving peer. The internal storage endpoint can remain private.
+
+```toml
+[storage]
+url = "s3://bucket/repositories"
+lfs_transfer_origin = "https://objects.example.com"
+```
+
+Use an authenticated deployment with a dedicated storage origin, matching
+region and bucket, and a provider that enforces conditional writes and
+SHA-256 checksums. Preserve the signed host, path, query and headers.
+Keep the bucket private. Redact query strings from logs. An action is a
+bearer URL for one method and key, valid for up to 300 seconds. Revocation
+blocks new actions and publication, but an issued URL can still be used
+until it expires. Expire abandoned or replayed staging objects under
+`.crab/http-server/v1/lfs-staging/` within the storage root using a bucket
+lifecycle rule longer than the 30-minute session lifetime.
+
+- For personal tokens, verified downloads of at least 1 MiB get an
+  authenticated basic action with no Crab authorization header. Git LFS
+  checks the downloaded SHA-256. Each full download moves one object GET
+  to the client. The batch verification step still runs on the server.
+- For a new Crab Xet recipe with `direct: true`, no base and no repeated
+  chunks, a 1 MiB through 4 GiB object can receive an `upload` action
+  instead of chunk indices. The client sends one PUT with `If-None-Match: *`
+  and `x-amz-checksum-sha256` to a private session key. Completion checks
+  the grant, size and SHA-256 before conditional copy to the canonical key.
+  Ref publication still requires Git receive.
+- Budget for a staging PUT, a full staging GET, a provider-side copy,
+  destination verification (including a full GET on a receipt miss),
+  receipt operations and a staging DELETE. Multipart copy can require
+  multiple provider requests. This avoids proxying the upload and local
+  disk staging at the cost of additional storage I/O and temporary space.
+- Incremental or repeated chunks retain Xet reuse. Basic uploads, small
+  objects and repositories subject to organization billing retain the
+  server transfer path. No client needs bucket credentials.
 
 ### Apply LFS limits
 

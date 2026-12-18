@@ -67,6 +67,7 @@ def exercise_team(home, run, cli, recover=None):
     last = commit(3)
     measure("Crab push", lambda: run("crab", "push", "origin", "main", cwd=writer))
     sync("Crab pull", last, "crab", "pull")
+    sync("Unchanged Crab fetch", last, "crab", "fetch")
     for root in readers:
         assert (root / "log").read_text() == "3"
         assert git("status", "--porcelain", cwd=root) == b""

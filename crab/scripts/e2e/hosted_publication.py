@@ -71,7 +71,7 @@ def staged_transfer(home, url, token, receipt, model):
     return denied_after_create, denied_after_revoke
 
 
-def publish(home, run, cli, revoke, credential):
+def publish(home, run, cli, revoke, credential, *, direct=False):
     repo = "alice/publish"
     writer = home / "publish"
     created = cli("repo", "create", repo, "--private", "--clone")
@@ -163,10 +163,23 @@ def publish(home, run, cli, revoke, credential):
     rewrite = "url.https://other.invalid/.insteadOf"
     run("git", "config", rewrite, url, cwd=tracked)
     crab("pull", cwd=tracked, fail=True)
+    run("crab", "fetch", cwd=tracked, fail=True)
     crab("clone", url, "rewritten", cwd=tracked, fail=True)
     assert not (tracked / "rewritten").exists()
     assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == original
     run("git", "config", "--unset-all", rewrite, cwd=tracked)
+    remote_ref = "refs/remotes/upstream/main"
+    run("crab", "fetch", "--remote", "missing", cwd=tracked, fail=True)
+    run("crab", "fetch", "--all", cwd=tracked, fail=True)
+    run("crab", "fetch", "--no-sync-chunk-index", cwd=tracked, fail=True)
+    preview = json.loads(run("crab", "fetch", "upstream", "--dry-run", "--json", cwd=tracked))
+    assert preview["schema"] == "server.fetch" and preview["data"]["dryRun"]
+    assert run("git", "rev-parse", remote_ref, cwd=tracked).decode().strip() == original
+    fetched = json.loads(run("crab", "fetch", "--jsonl", cwd=tracked))
+    assert fetched["schema"] == "server.fetch.event" and fetched["data"]["remote"] == "upstream"
+    assert run("git", "rev-parse", remote_ref, cwd=tracked).decode().strip() == shipped["commit_oid"]
+    assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == original
+    assert not (tracked / "model.bin").exists()
     pulled = crab("pull", cwd=tracked)
     assert pulled["remote"] == "upstream" and pulled["changed_files"] == 3
     assert run("git", "rev-parse", "HEAD", cwd=tracked).decode().strip() == shipped["commit_oid"]
@@ -181,7 +194,10 @@ def publish(home, run, cli, revoke, credential):
     receipt_path, = (writer / ".git/crab/xet").glob("*/last.json")
     initial = json.loads(receipt_path.read_text())
     assert initial["oid"] == expected and initial["uploaded"] == model.stat().st_size
-    assert 17 <= initial["batches"] <= 19
+    if direct:
+        assert initial["batches"] == 1
+    else:
+        assert 17 <= initial["batches"] <= 19
     before = receipt_path.stat().st_mtime_ns
     assert crab("push")["refs_pushed"] == 0
     assert receipt_path.stat().st_mtime_ns == before
@@ -203,6 +219,14 @@ def publish(home, run, cli, revoke, credential):
     ui_url = url.replace("/alice/", "/git/alice/")
     lazy = home / "lazy"
     assert crab("clone", ui_url, "lazy", "--lazy", cwd=home)["lazy"]
+    assert (lazy / "model.bin").read_bytes() == git("show", "HEAD:model.bin")
+    payload = lazy / ".git/lfs/objects" / expected[:2] / expected[2:4] / expected
+    fetch = ("crab", "fetch", "--remote", "origin", "--include", "*.bin", "--json")
+    assert json.loads(run(*fetch, "--dry-run", cwd=lazy))["data"]["dryRun"]
+    assert not payload.exists()
+    warmed = json.loads(run(*fetch, cwd=lazy))
+    assert warmed["data"]["operation"] == "lfs"
+    assert digest(payload) == expected
     assert (lazy / "model.bin").read_bytes() == git("show", "HEAD:model.bin")
     updated = os.urandom(1024 * 1024)
     model.write_bytes(updated)
@@ -263,6 +287,7 @@ def publish(home, run, cli, revoke, credential):
     denied_other()
     revoke(credential)
     denied_revoked()
+    run("crab", "fetch", cwd=tracked, fail=True)
     before = run("git", "rev-parse", "HEAD", cwd=tracked)
     crab("pull", cwd=tracked, fail=True)
     assert run("git", "rev-parse", "HEAD", cwd=tracked) == before

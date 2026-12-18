@@ -413,6 +413,7 @@ async fn start_test_node(
             #[cfg(feature = "provider-cdn")]
             cdn: Default::default(),
             url: "s3://test/repositories".into(),
+            lfs_transfer_origin: None,
             region: None,
         },
         cells: crate::CellsConfig {

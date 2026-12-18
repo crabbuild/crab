@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --discussions | --discovery | --planning | --releases | --team | --failover]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --direct-lfs | --discussions | --discovery | --planning | --releases | --team | --failover]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -82,7 +82,13 @@ def round_trip(root, env):
         return result["data"]
 
     assert status()["pointer"] == 1
+    # A configured Git endpoint wins over a stale project content URL.
+    policy = reader / "crab.toml"
+    original = policy.read_text()
+    assert remote in original
+    policy.write_text(original.replace(remote, "crab://crab-test/unused"))
     fetched = json.loads(run("crab", "fetch", "--include", "model.bin", "--json", cwd=reader))
+    policy.write_text(original)
     assert fetched["schema"] == "fetch" and fetched["data"]["objects_fetched"] == 1
     assert fetched["data"]["bytes_downloaded"] == len(first)
     assert model.read_bytes() == pointer
@@ -244,6 +250,8 @@ if __name__ == "__main__":
                           help="Exercise repository administration, Git and browser restoration")
     scenario.add_argument("--publication", dest="scenario", action="store_const", const="publication",
                           help="Publish code and a large Git LFS object through Crab Server")
+    scenario.add_argument("--direct-lfs", dest="scenario", action="store_const", const="direct-lfs",
+                          help="Check scoped HTTPS uploads and downloads against RustFS")
     scenario.add_argument("--discussions", dest="scenario", action="store_const", const="discussions",
                           help="Exercise issue transfers, PR reviews, branch updates and auto-merge")
     scenario.add_argument("--discovery", dest="scenario", action="store_const", const="discovery",
@@ -262,10 +270,14 @@ if __name__ == "__main__":
     if (args.moto or args.scenario) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
+    if args.scenario == "direct-lfs" and args.moto:
+        parser.error("Direct LFS qualification requires RustFS")
     if args.scenario == "all":
         from hosted_suite import suite
         scenarios = ("collaboration", None, "auth-only", "web-login", "repo-admin", "publication",
                      "discussions", "discovery", "planning", "releases", "team", "failover")
+        if not args.moto:
+            scenarios += ("direct-lfs",)
         suite(main, args.crab.resolve(strict=True), server, args.moto, scenarios)
         raise SystemExit(0)
     with tempfile.TemporaryDirectory() as directory:
@@ -282,6 +294,8 @@ if __name__ == "__main__":
         print("Hosted browsing, search and personal work passed")
     elif args.scenario == "discussions":
         print("Hosted issues, reviews and scheduled merges passed")
+    elif args.scenario == "direct-lfs":
+        print("Signed LFS transfers and hosted publication passed")
     elif args.scenario == "publication":
         print("Hosted publication and large-file round trip passed")
     elif args.scenario == "repo-admin":

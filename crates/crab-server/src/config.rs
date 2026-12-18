@@ -282,6 +282,9 @@ pub struct StorageConfig {
     /// S3 signing region; when absent, use the provider environment configuration.
     #[serde(default)]
     pub region: Option<String>,
+    /// Delegate large LFS payload transfers to short-lived HTTPS S3 URLs.
+    #[serde(default)]
+    pub lfs_transfer_origin: Option<Url>,
     /// Operator routes indexed by exact physical repository prefix.
     #[cfg(feature = "provider-cdn")]
     #[serde(default)]
@@ -562,6 +565,19 @@ impl Config {
         {
             return Err(Error::Config(
                 "storage.url must use s3://, gs://, or az:// with a nonempty root prefix",
+            ));
+        }
+        if let Some(origin) = &self.storage.lfs_transfer_origin
+            && (storage.cloud != crab_storage::StorageProviderKind::S3
+                || !root_url(origin)
+                || origin.scheme() != "https"
+                || self
+                    .auth
+                    .as_ref()
+                    .is_none_or(|auth| auth.public_url.origin() == origin.origin()))
+        {
+            return Err(Error::Config(
+                "storage.lfs_transfer_origin requires S3 storage, authentication and a separate HTTPS origin",
             ));
         }
         if let Some(region) = &self.storage.region

@@ -140,6 +140,15 @@ pub(super) async fn configure(host: &str, install: bool) -> Result<()> {
     Ok(())
 }
 
+// Fetch and pull follow branch tracking independently of pushRemote,
+// remote.pushDefault and any push-only URL.
+pub(crate) fn upstream(branch: Option<&str>) -> Result<Option<String>> {
+    match branch {
+        Some(name) => remote_config(&format!("branch.{name}.remote")),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn remote_config(key: &str) -> Result<Option<String>> {
     let output = std::process::Command::new("git")
         .args(["config", "--get", key])

@@ -36,11 +36,7 @@ impl PullArgs {
         mode: OutputMode,
     ) -> Result<Self> {
         let current = super::push::current_branch();
-        // Fetch selection ignores pushRemote, pushDefault and pushurl.
-        let upstream = match current.as_deref() {
-            Some(name) => hosted::remote_config(&format!("branch.{name}.remote"))?,
-            None => None,
-        };
+        let upstream = hosted::upstream(current.as_deref())?;
         let selected = remote.or(upstream.as_deref()).unwrap_or("origin");
         let remote = selected.to_owned();
         let url = if selected == "." {

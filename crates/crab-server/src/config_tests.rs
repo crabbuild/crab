@@ -25,6 +25,31 @@ fn signing_region_is_explicit_and_s3_only() {
 }
 
 #[test]
+fn delegated_lfs_requires_authenticated_s3_and_a_separate_https_origin() {
+    let mut config = local_config("s3://bucket/repositories");
+    assert!(config.storage.lfs_transfer_origin.is_none());
+    config.storage.lfs_transfer_origin = Some("https://objects.example".parse().unwrap());
+    assert!(config.validate().is_err());
+    config.auth = Some(toml::from_str(
+        "issuer='https://identity.example'\nclient_id='browser'\npublic_url='https://git.example'\nstate_key_file='/run/secrets/state'",
+    ).unwrap());
+    assert!(config.validate().is_ok());
+    for origin in [
+        "http://objects.example",
+        "https://git.example",
+        "https://objects.example/path",
+        "https://objects.example?query",
+        "https://user@objects.example",
+    ] {
+        config.storage.lfs_transfer_origin = Some(origin.parse().unwrap());
+        assert!(config.validate().is_err(), "{origin}");
+    }
+    config.storage.lfs_transfer_origin = Some("https://objects.example".parse().unwrap());
+    config.storage.url = local_config("gs://bucket/repositories").storage.url;
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn billing_rejects_unqualified_content_listeners() {
     let billing = crate::BillingConfig {
         database_url_file: "/run/secrets/billing/postgres".into(),

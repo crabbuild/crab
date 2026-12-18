@@ -683,8 +683,14 @@ enum Cmd {
         #[arg(long, short)]
         debug: bool,
     },
-    /// Pre-fetch objects from the remote into the local cache.
+    /// Fetch Crab Server refs, or prewarm file content without updating the checkout.
     Fetch {
+        /// Select a Git remote, defaulting to the tracked upstream and then origin.
+        #[arg(value_name = "REMOTE")]
+        target: Option<String>,
+        /// Select a configured fetch remote by name.
+        #[arg(long, conflicts_with = "target")]
+        remote: Option<String>,
         /// Include patterns (e.g. `*.safetensors`).
         #[arg(long = "include", value_name = "PATTERN")]
         include: Vec<String>,
@@ -2881,7 +2887,17 @@ fn run(
         ),
         _ => None,
     };
+    let fetch = match command {
+        Some(Cmd::Fetch { target, remote, .. }) => {
+            crab::cmd::fetch::FetchRemote::resolve(remote.as_deref().or(target.as_deref()))
+                .map_err(|e| (mode, schema, e))?
+        }
+        _ => None,
+    };
     let hosted = matches!(command, Some(Cmd::Hosted(_)))
+        || fetch
+            .as_ref()
+            .is_some_and(crab::cmd::fetch::FetchRemote::is_https)
         || server_push.is_some()
         || matches!(command, Some(Cmd::Clone { url, .. }) if url.starts_with("https://"))
         || pull
@@ -2927,7 +2943,7 @@ fn run(
             if !hosted {
                 crab::core::first_run::maybe_show_welcome(mode);
             }
-            run_cli_stub(cli, cancel, server_push, pull)
+            run_cli_stub(cli, cancel, server_push, pull, fetch)
                 .await
                 .map_err(|e| (mode, schema, e))
         } else {
@@ -3082,6 +3098,7 @@ async fn run_cli_stub(
     cancel: CancellationToken,
     server_push: Option<crab::cmd::hosted::publication::HostedPush>,
     pull: Option<crab::cmd::pull::PullArgs>,
+    fetch: Option<crab::cmd::fetch::FetchRemote>,
 ) -> Result<ExitCode> {
     match cli.cmd {
         Some(Cmd::Hosted(command)) => {
@@ -4379,18 +4396,21 @@ async fn run_cli_stub(
             no_sync_chunk_index,
             json,
             jsonl,
+            ..
         }) => {
-            run_fetch_command(
+            let args = crab::cmd::fetch::FetchArgs {
                 include,
                 exclude,
                 all,
                 dry_run,
                 no_sync_chunk_index,
-                json,
-                jsonl,
-                &cancel,
-            )
-            .await
+                mode: OutputMode::from_flags(json, jsonl),
+            };
+            match fetch {
+                Some(remote) => remote.run(&args, &cancel).await?,
+                None => crab::cmd::fetch::run_fetch(&args, &cancel).await?,
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Prune {
             dry_run,

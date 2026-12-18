@@ -526,6 +526,28 @@ pub fn build_static_env_store(bucket: &str, provider: StorageProviderKind) -> Re
     Ok(store_from_built(identity, built))
 }
 
+/// Sign path-style S3 requests against a public origin without changing the internal transport.
+pub fn build_static_env_s3_signer(
+    bucket: &str,
+    region: Option<&str>,
+    origin: &url::Url,
+) -> Result<Arc<dyn object_store::signer::Signer>> {
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_config(
+            AmazonS3ConfigKey::S3Endpoint,
+            origin.as_str().trim_end_matches('/'),
+        )
+        .with_virtual_hosted_style_request(false);
+    if let Some(region) = region {
+        builder = builder.with_region(region);
+    }
+    let signer = builder
+        .build()
+        .map_err(|source| provider_config_error(StorageProviderKind::S3, bucket, source))?;
+    Ok(Arc::new(signer))
+}
+
 /// Builds an S3 store with a fixed signing region and the refreshable default credential chain.
 pub fn build_static_env_s3_store(bucket: &str, region: &str) -> Result<Store> {
     let built = build_static_env_s3_object_store(bucket, Some(region))?;

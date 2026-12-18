@@ -1,4 +1,5 @@
 mod admission;
+mod direct;
 mod locking;
 pub(crate) mod xet;
 
@@ -60,6 +61,8 @@ pub(crate) enum Error {
     Query(#[from] QueryRejection),
     #[error("invalid LFS object identity")]
     Identity(#[from] crab_git::lfs_pointer::LfsPointerError),
+    #[error("LFS action signing failed")]
+    Signing(#[source] object_store::Error),
     #[error("LFS object operation failed")]
     Object(#[from] LfsError),
     #[error("LFS lock operation failed")]
@@ -347,6 +350,7 @@ pub(crate) async fn batch_for_repository(
             .as_ref()
             .is_some_and(|transfers| transfers.iter().any(|transfer| transfer == name))
     };
+    let delegate = !allow_xet && !upload && direct::enabled(server, entry, principal);
     let xet = allow_xet && upload && offers("xet");
     let native = !allow_xet
         && upload
@@ -413,6 +417,12 @@ pub(crate) async fn batch_for_repository(
             let mut result = json!({"oid":object.oid,"size":object.size,"authenticated":true});
             match lfs.verify_size(&pointer.oid, pointer.size).await {
                 Ok(()) if upload => already_uploaded.push((pointer.oid, pointer.size)),
+                Ok(()) if delegate && pointer.size >= direct::MIN_SIZE => {
+                    // An authenticated basic action needs no credential helper.
+                    // Never attach the Crab Authorization header to a storage URL.
+                    result["actions"] =
+                        json!({"download":direct::download(server, entry, &pointer).await?});
+                }
                 Ok(()) => {
                     result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
@@ -462,7 +472,10 @@ pub(crate) async fn batch_for_repository(
 
 fn batch_response(transfer: &str, objects: Vec<serde_json::Value>) -> Response {
     (
-        [(header::CONTENT_TYPE, CONTENT_TYPE)],
+        [
+            (header::CONTENT_TYPE, CONTENT_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         Json(json!({"transfer":transfer,"hash_algo":"sha256","objects":objects})),
     )
         .into_response()
@@ -710,11 +723,15 @@ pub(crate) async fn upload_object(
 
 enum Upload {
     Body(Request),
-    Staged(crate::local_disk::StagingDirectory),
+    Prepared(Payload),
 }
 
-// Both transfer modes must revalidate the grant and destination before
-// the same guarded, SHA-256 checked multipart publication.
+enum Payload {
+    Local(crate::local_disk::StagingDirectory),
+    Direct(direct::Incoming),
+}
+
+// All transfer modes revalidate the grant and destination before publication.
 async fn publish_upload(
     server: &Arc<Server>,
     principal: Principal,
@@ -730,8 +747,8 @@ async fn publish_upload(
     server.receives.spawn(async move {
         let _permit = permit;
         let work = async {
-            let directory = match upload {
-                Upload::Staged(directory) => directory,
+            let ready = match upload {
+                Upload::Prepared(payload) => payload,
                 Upload::Body(request) => {
                     let directory = worker_server
                         .stage_upload(&entry, pointer.size, &cancel)
@@ -760,10 +777,9 @@ async fn publish_upload(
                     if received != pointer.size {
                         return Err(Error::Request("LFS upload does not match declared size"));
                     }
-                    directory
+                    Payload::Local(directory)
                 }
             };
-            let path = directory.path().join("lfs");
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -812,6 +828,11 @@ async fn publish_upload(
                     })?;
             }
             let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
+            let directory = match ready {
+                Payload::Local(directory) => directory,
+                Payload::Direct(incoming) => return incoming.publish(&lfs, &pointer).await,
+            };
+            let path = directory.path().join("lfs");
             // Once multipart publication starts, drain it through completion/abort.
             // Dropping this future on disconnect could strand uploaded parts.
             lfs.put_stream_with_size(&pointer.oid, Some(pointer.size), &path)

@@ -1,5 +1,6 @@
 //! Upload-only Git LFS custom transfer adapter for Crab Server.
 use super::{Error, Result, ServerLogin, client, git, repo};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use crab_xet::chunker::GearChunker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
 
 const MAX_BATCH: usize = 8 << 20;
+const TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
 
 #[derive(Deserialize)]
 struct Upload {
@@ -31,7 +33,8 @@ struct Action {
 #[derive(Deserialize)]
 struct Session {
     session: Uuid,
-    missing: Vec<usize>,
+    missing: Option<Vec<usize>>,
+    upload: Option<Action>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,7 +49,7 @@ struct Receipt {
 
 type Chunk = (String, u32);
 
-fn recipe(upload: &Upload) -> Result<Vec<Chunk>> {
+fn recipe(upload: &Upload) -> Result<(Vec<Chunk>, [u8; 32])> {
     if !(1..=4_u64 << 30).contains(&upload.size) || upload.oid.len() != 64 {
         return Err(Error::Git("Invalid LFS object"));
     }
@@ -71,10 +74,11 @@ fn recipe(upload: &Upload) -> Result<Vec<Chunk>> {
     if let Some(chunk) = gear.finalize() {
         chunks.push((chunk.hash.hex(), chunk.data.len() as u32));
     }
-    if crab_git::lfs_pointer::hex_encode(&digest.finalize().into()) != upload.oid {
+    let digest = digest.finalize().into();
+    if crab_git::lfs_pointer::hex_encode(&digest) != upload.oid {
         return Err(Error::Git("LFS object SHA-256 changed"));
     }
-    Ok(chunks)
+    Ok((chunks, digest))
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -107,7 +111,7 @@ fn emit(event: Value) -> Result<()> {
 async fn send(request: reqwest::RequestBuilder, login: &ServerLogin) -> Result<reqwest::Response> {
     let response = request
         .basic_auth(&login.login, Some(&login.token))
-        .timeout(Duration::from_secs(1800))
+        .timeout(TRANSFER_TIMEOUT)
         .send()
         .await?;
     if !response.status().is_success() {
@@ -152,7 +156,7 @@ async fn transfer(
         .strip_prefix(&prefix)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or(Error::Invalid("Unexpected Crab Server transfer action"))?;
-    let chunks = tokio::task::block_in_place(|| recipe(upload))?;
+    let (chunks, digest) = tokio::task::block_in_place(|| recipe(upload))?;
     let scope = blake3::hash(format!("{lfs}/{repository}/{}", login.generation).as_bytes());
     let dir = root.join(scope.to_hex().as_str());
     let pending = dir.join(&upload.oid);
@@ -168,7 +172,7 @@ async fn transfer(
     let url = format!("{lfs}/crab-xet");
     let request = http.post(&url).json(&json!({
         "repository":repository,"oid":upload.oid,"size":upload.size,"chunks":chunks,
-        "resume":resume,"base":base.map(|r|json!({"oid":r.oid,"size":r.size}))
+        "direct":true,"resume":resume,"base":base.map(|r|json!({"oid":r.oid,"size":r.size}))
     }));
     let mut response = send(request, login).await?;
     let mut bytes = Vec::new();
@@ -178,39 +182,78 @@ async fn transfer(
         }
         bytes.extend_from_slice(&part);
     }
-    let Session { session, missing } = serde_json::from_slice(&bytes)?;
-    let ranges = requested(&chunks, &missing)?;
-    tokio::task::block_in_place(|| save(&pending, &session))?;
-    let endpoint = format!("{url}/{session}");
-    let mut file = tokio::fs::File::open(&upload.path).await?;
-    let mut uploaded = 0u64;
-    let mut batches = 0;
-    let mut index = 0;
-    while index < missing.len() {
-        let first = missing[index];
-        let mut data = Vec::with_capacity(MAX_BATCH);
-        while let Some(&(offset, size)) = ranges.get(index) {
-            if data.len() + size > MAX_BATCH {
-                break;
+    let session: Session = serde_json::from_slice(&bytes)?;
+    let endpoint = format!("{url}/{}", session.session);
+    let (uploaded, batches) = match (session.missing, session.upload) {
+        (None, Some(action)) => {
+            // The storage capability is the only credential for this request.
+            // Never follow redirects, log the URL or use the server auth helper.
+            let url = reqwest::Url::parse(&action.href)
+                .map_err(|_| Error::Invalid("Invalid storage transfer URL"))?;
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                return Err(Error::Invalid("Expected HTTPS storage transfer URL"));
             }
-            file.seek(io::SeekFrom::Start(offset)).await?;
-            let start = data.len();
-            data.resize(start + size, 0);
-            file.read_exact(&mut data[start..]).await?;
-            index += 1;
+            let file = tokio::fs::File::open(&upload.path).await?;
+            let response = http
+                .put(url)
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .header(reqwest::header::CONTENT_LENGTH, upload.size)
+                .header("x-amz-checksum-sha256", STANDARD.encode(digest))
+                .body(reqwest::Body::wrap_stream(
+                    tokio_util::io::ReaderStream::with_capacity(file.take(upload.size), 256 * 1024),
+                ))
+                .timeout(TRANSFER_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                return Err(Error::Rejected(
+                    response.status().as_u16(),
+                    "Storage rejected staged upload",
+                ));
+            }
+            emit(
+                json!({"event":"progress","oid":upload.oid,"bytesSoFar":upload.size,"bytesSinceLast":upload.size}),
+            )?;
+            (upload.size, 1)
         }
-        let len = data.len() as u64;
-        send(
-            http.put(format!("{endpoint}?first={first}")).body(data),
-            login,
-        )
-        .await?;
-        batches += 1;
-        uploaded += len;
-        emit(
-            json!({"event":"progress","oid":upload.oid,"bytesSoFar":uploaded,"bytesSinceLast":len}),
-        )?;
-    }
+        (Some(missing), None) => {
+            let session = session.session;
+            let ranges = requested(&chunks, &missing)?;
+            tokio::task::block_in_place(|| save(&pending, &session))?;
+            let mut file = tokio::fs::File::open(&upload.path).await?;
+            let mut uploaded = 0u64;
+            let mut batches = 0;
+            let mut index = 0;
+            while index < missing.len() {
+                let first = missing[index];
+                let mut data = Vec::with_capacity(MAX_BATCH);
+                while let Some(&(offset, size)) = ranges.get(index) {
+                    if data.len() + size > MAX_BATCH {
+                        break;
+                    }
+                    file.seek(io::SeekFrom::Start(offset)).await?;
+                    let start = data.len();
+                    data.resize(start + size, 0);
+                    file.read_exact(&mut data[start..]).await?;
+                    index += 1;
+                }
+                let len = data.len() as u64;
+                send(
+                    http.put(format!("{endpoint}?first={first}")).body(data),
+                    login,
+                )
+                .await?;
+                batches += 1;
+                uploaded += len;
+                emit(
+                    json!({"event":"progress","oid":upload.oid,"bytesSoFar":uploaded,"bytesSinceLast":len}),
+                )?;
+            }
+            (uploaded, batches)
+        }
+        _ => return Err(Error::Invalid("Invalid Xet session")),
+    };
     send(http.post(endpoint), login).await?;
     if uploaded < upload.size {
         emit(
@@ -238,7 +281,11 @@ async fn transfer(
     };
     tokio::task::block_in_place(|| {
         save(&last, &receipt)?;
-        fs::remove_file(pending)?;
+        match fs::remove_file(pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     })
 }
