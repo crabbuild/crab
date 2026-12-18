@@ -329,12 +329,41 @@ struct LazyPackSidecars {
 
 #[derive(Debug, Clone)]
 struct LazyPackIndex {
+    kinds: Option<Arc<LazyKinds>>,
     source_size: u64,
     index: RemoteGitSidecarRange,
     reverse_index: RemoteGitSidecarRange,
 }
 
+#[derive(Debug)]
+struct LazyKinds {
+    range: RemoteGitSidecarRange,
+    verified: tokio::sync::OnceCell<crab_git::pack_locator::PackKinds>,
+}
+
 impl RemoteGitPackSource {
+    /// Bind an optional kind sidecar without expanding index reads or fetching pack bodies.
+    pub fn with_lazy_kinds(mut self, range: RemoteGitSidecarRange) -> Result<Self> {
+        let invalid = || Error::RepositoryState {
+            reason: RepositoryStateError::InconsistentGeneration,
+        };
+        let lazy = self.lazy_index.as_mut().ok_or_else(invalid)?;
+        if range.length == 0
+            || range
+                .offset
+                .checked_add(range.length)
+                .is_none_or(|end| end > lazy.source_size)
+            || blake3::Hash::from_hex(&range.blake3).is_err()
+        {
+            return Err(invalid());
+        }
+        lazy.kinds = Some(Arc::new(LazyKinds {
+            range,
+            verified: tokio::sync::OnceCell::new(),
+        }));
+        Ok(self)
+    }
+
     fn authenticated_object_size(&self) -> Option<u64> {
         self.lazy_sidecars
             .as_ref()
@@ -490,6 +519,7 @@ impl RemoteGitPackSource {
             kind_metadata: None,
             lazy_sidecars: None,
             lazy_index: Some(LazyPackIndex {
+                kinds: None,
                 source_size,
                 index,
                 reverse_index,
@@ -629,6 +659,86 @@ impl RemoteGitReader {
 
     fn pack_source(&self, pack_id: &MerkleHash) -> Option<&RemoteGitPackSource> {
         self.pack_sources.get(pack_id)
+    }
+
+    pub(crate) async fn object_kind(
+        &self,
+        locator: &GitObjectLocator,
+        oid: gix_hash::ObjectId,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<gix_object::Kind>> {
+        use crab_metadata::git_object_locator::GitObjectKind;
+        use gix_object::Kind;
+        if let Some(kind) = locator.metadata.kind {
+            return Ok(Some(match kind {
+                GitObjectKind::Commit => Kind::Commit,
+                GitObjectKind::Tree => Kind::Tree,
+                GitObjectKind::Blob => Kind::Blob,
+                GitObjectKind::Tag => Kind::Tag,
+            }));
+        }
+        let Some(source) = self.pack_source(&locator.pack_id) else {
+            return Ok(None);
+        };
+        let Some(lazy) = &source.lazy_index else {
+            return Ok(None);
+        };
+        let Some(kinds) = &lazy.kinds else {
+            return Ok(None);
+        };
+        let corrupt = || Error::Corrupt {
+            stage: CorruptionStage::PackIndex,
+        };
+        let index = self
+            .load_pack_index(locator.pack_id, budget, cancellation)
+            .await?;
+        let position = index
+            .offset_position(locator.location.pack_offset)
+            .ok_or_else(corrupt)?;
+        if index.object_ids.get(index.offset_order[position] as usize) != Some(&oid) {
+            return Err(corrupt());
+        }
+        // One authenticated range per touched pack. The retained Bytes keep
+        // their admission charge, and a failed or cancelled load is retryable.
+        let verified = kinds
+            .verified
+            .get_or_try_init(|| async {
+                let range = kinds.range.clone();
+                let count = index.object_ids.len() as u64;
+                let checksum = gix_hash::ObjectId::from(index.pack_checksum);
+                if range.length
+                    > crab_git::max_pack_kind_metadata_size(count).ok_or_else(corrupt)?
+                {
+                    return Err(corrupt());
+                }
+                let scratch = crab_git::max_pack_kind_metadata_external_bases(range.length, count)
+                    .checked_mul(size_of::<(u64, gix_hash::ObjectId)>() as u64)
+                    .ok_or_else(corrupt)?;
+                let reservation = self
+                    .runtime
+                    .reserve_bytes(usize_limit(scratch, "resident read bytes")?)
+                    .await?;
+                read_index_window_from_store(
+                    &self.store,
+                    &self.runtime,
+                    source.path.as_ref().ok_or_else(corrupt)?,
+                    Some(lazy.source_size),
+                    range.offset..range.offset + range.length,
+                    budget.read_admission(cancellation.clone()),
+                    cancellation,
+                    move |bytes, cancel| {
+                        let _scratch = &reservation;
+                        let bytes = verified_lazy_sidecar(&bytes, range.offset, &range, cancel)?;
+                        crab_git::pack_locator::PackKinds::decode(bytes, checksum, count)
+                            .map_err(|_| corrupt())
+                    },
+                )
+                .await
+            })
+            .await?;
+        check_cancelled(cancellation)?;
+        verified.at(position).map(Some).ok_or_else(corrupt)
     }
 
     pub(crate) fn has_pack_sources(&self) -> bool {
@@ -4520,17 +4630,9 @@ impl PackIndex {
         let pack_offset = *self.pack_offsets.get(position).ok_or(Error::Corrupt {
             stage: CorruptionStage::PackIndex,
         })?;
-        let sorted_position = self
-            .offset_order
-            .binary_search_by_key(&pack_offset, |entry_position| {
-                self.pack_offsets
-                    .get(*entry_position as usize)
-                    .copied()
-                    .unwrap_or(u64::MAX)
-            })
-            .map_err(|_| Error::Corrupt {
-                stage: CorruptionStage::PackIndex,
-            })?;
+        let sorted_position = self.offset_position(pack_offset).ok_or(Error::Corrupt {
+            stage: CorruptionStage::PackIndex,
+        })?;
         let next_offset = self
             .offset_order
             .get(sorted_position.saturating_add(1))
@@ -4550,16 +4652,19 @@ impl PackIndex {
         })
     }
 
-    fn position_at_offset(&self, pack_offset: u64) -> Option<usize> {
-        let sorted_position = self
-            .offset_order
+    fn offset_position(&self, pack_offset: u64) -> Option<usize> {
+        self.offset_order
             .binary_search_by_key(&pack_offset, |entry_position| {
                 self.pack_offsets
                     .get(*entry_position as usize)
                     .copied()
                     .unwrap_or(u64::MAX)
             })
-            .ok()?;
+            .ok()
+    }
+
+    fn position_at_offset(&self, pack_offset: u64) -> Option<usize> {
+        let sorted_position = self.offset_position(pack_offset)?;
         let position = *self.offset_order.get(sorted_position)? as usize;
         Some(position)
     }

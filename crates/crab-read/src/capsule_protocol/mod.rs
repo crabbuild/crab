@@ -1597,6 +1597,11 @@ impl CapsuleRepositoryView {
                         blake3: member.reverse_index().blake3().to_owned(),
                     },
                 )?
+                .with_lazy_kinds(crab_remote_git::RemoteGitSidecarRange {
+                    offset: member.locator().offset(),
+                    length: member.locator().length(),
+                    blake3: member.locator().blake3().to_owned(),
+                })?
             };
             let preferred_pack_ids = if admitted_pack_ids.is_empty() {
                 &frontier_pack_ids

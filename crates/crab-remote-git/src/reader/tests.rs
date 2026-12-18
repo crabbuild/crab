@@ -1818,6 +1818,18 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
     let store = Store::new(Arc::new(InMemory::new()));
     let path = ObjectPath::from("v2/capsules/index-batch");
     let mut body = vec![0; 100];
+    let kinds = crab_git::encode_pack_kind_metadata(
+        gix_hash::ObjectId::from([1; 20]),
+        &[gix_object::Kind::Blob],
+    )
+    .unwrap();
+    let kind_range = RemoteGitSidecarRange {
+        offset: body.len() as u64,
+        length: kinds.len() as u64,
+        blake3: blake3::hash(&kinds).to_hex().to_string(),
+    };
+    body.extend_from_slice(&kinds);
+    let start = body.len();
     let mut sources = HashMap::new();
     let mut inventory = Vec::new();
     for value in [1_u8, 2] {
@@ -1851,6 +1863,8 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
                 range.clone(),
                 range,
             )
+            .unwrap()
+            .with_lazy_kinds(kind_range.clone())
             .unwrap(),
         );
         inventory.push(GitPackInventoryEntry {
@@ -1859,7 +1873,7 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
             pack_size: 100,
         });
     }
-    let window_size = (body.len() - 100) as u64;
+    let window_size = (body.len() - start) as u64;
     store.put(&path, Bytes::from(body)).await.unwrap();
     let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
         store,
@@ -1873,6 +1887,43 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
     )
     .unwrap();
     (reader, window_size)
+}
+
+#[tokio::test]
+async fn visible_object_kinds_share_one_read_and_reject_mismatched_pack_checksums() {
+    let (reader, _) = lazy_index_fixture(64).await;
+    let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
+    let cancel = CancellationToken::new();
+    let lookups = reader
+        .lookup_batch_from_pack_indexes(&[[1; 20], [2; 20]], &budget, &cancel)
+        .await
+        .unwrap();
+    let [GitObjectLookup::Hit(first), GitObjectLookup::Hit(second)] = lookups.as_slice() else {
+        panic!("expected two indexed objects");
+    };
+    let read = || reader.object_kind(first, [1; 20].into(), &budget, &cancel);
+    let (left, right) = tokio::try_join!(read(), read()).unwrap();
+    assert_eq!(
+        (left, right),
+        (Some(gix_object::Kind::Blob), Some(gix_object::Kind::Blob))
+    );
+    // A single coalesced index request and one kind range. Neither body exists.
+    assert_eq!(
+        budget
+            .usage()
+            .await
+            .amount(BudgetDimension::StorageRequests),
+        2
+    );
+    assert!(matches!(
+        reader
+            .object_kind(second, [2; 20].into(), &budget, &cancel)
+            .await,
+        Err(Error::Corrupt {
+            stage: CorruptionStage::PackIndex
+        })
+    ));
+    reader.runtime.shutdown().await;
 }
 
 #[tokio::test]

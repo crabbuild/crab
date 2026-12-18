@@ -23,7 +23,6 @@ use crab_metadata::{
         FileCatalogEntry, PointerCatalog, PointerCatalogLookup, ShardCatalogEntry,
         XorbCatalogEntry, XorbChunkEntry,
     },
-    git_object_locator::GitObjectKind,
     git_visibility::{GitVisibilityEdit, GitVisibilityIndex},
 };
 use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository};
@@ -1026,21 +1025,11 @@ impl GraphSource for Source<'_> {
         if !self.visible(oid)? {
             return Ok(None);
         }
-        let bytes = oid.as_bytes().try_into()?;
-        let kind = self
+        if let Some(kind) = self
             .handle
-            .block_on(self.operation.catalog_object_kinds(&[bytes]))?
-            .into_iter()
-            .next()
-            .flatten()
-            .map(|kind| match kind {
-                GitObjectKind::Commit => Kind::Commit,
-                GitObjectKind::Tree => Kind::Tree,
-                GitObjectKind::Blob => Kind::Blob,
-                GitObjectKind::Tag => Kind::Tag,
-            });
-        if kind.is_some() {
-            return Ok(kind);
+            .block_on(self.operation.pinned_object_kind(*oid))?
+        {
+            return Ok(Some(kind));
         }
         // Indexed kinds are optional. Only a proven visible body's verified
         // read may establish its kind without expanding the allowed closure.

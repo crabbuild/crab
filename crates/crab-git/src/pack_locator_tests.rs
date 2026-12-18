@@ -184,6 +184,12 @@ fn pack_kind_metadata_round_trips_in_pack_offset_order() {
     )
     .expect("encode kind metadata");
 
+    let compact =
+        super::PackKinds::decode(bytes.clone().into(), locations.pack_checksum(), 3).unwrap();
+    assert_eq!(compact.at(0), Some(gix_object::Kind::Blob));
+    assert_eq!(compact.at(2), Some(gix_object::Kind::Commit));
+    assert_eq!(compact.at(3), None);
+    assert!(super::PackKinds::decode(bytes.clone().into(), locations.pack_checksum(), 2).is_err());
     let decoded = decode_pack_kind_metadata(&bytes, locations).expect("decode kind metadata");
 
     assert_eq!(decoded.len(), 3);
