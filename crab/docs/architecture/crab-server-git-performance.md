@@ -3,9 +3,10 @@
 Design and implementation · 2026-12-18 · source baseline `7c59d4ff416`
 
 Crab Server uses short, bounded admission for Git discovery and shares
-directory metadata between the UI and hosted CLI. The first three changes
-below require no storage migration. See the [RustFS benchmark](../benchmarks/hosted-git-rustfs.md)
-for measurements and limits. Generated pack reuse and changes to push
+directory metadata between the UI and hosted CLI. The changes require
+no storage migration. See the [initial RustFS comparison](../benchmarks/hosted-git-rustfs.md)
+and [release measurements](../benchmarks/hosted-git-release-rustfs.md)
+for results and limits. Generated pack reuse and changes to push
 acknowledgement remain proposals.
 
 ## Which requests reach the server?
@@ -207,6 +208,8 @@ separate protocol and authorization design.
    chain. Only pointer-sized candidates require reconstructed bytes.
    The reader separates candidates across packs and gaps containing a
    complete 4 KiB window to limit reads of unrelated data on sparse pages.
+   A cold descriptor miss can fill adjacent required windows in the
+   same 64 KiB block when the read budget permits.
    Cached representation facts share the parsed LRU. The selected mode
    and current literal catalog determine the final classification.
 3. **Admission.** Four local slots bound probes, command parsing and receive
@@ -214,6 +217,10 @@ separate protocol and authorization design.
    Browser [interactive capacity](../../../crates/crab-server/src/api/read_admission.rs)
    remains independent. Test small fetch and push fairness under concurrent
    clones before changing the transfer limit.
+4. **Hosted tree and blob reads.** [Hosted browse](../../../crates/crab-server/src/github/discovery.rs)
+   uses the exact repository grant from ingress. It pins the UUID for
+   native dispatch and rechecks the name, UUID and current membership
+   before responding. This removes two full repository listings per call.
 
 ## Follow-up proposals
 

@@ -9,6 +9,10 @@ a dedicated host and representative network latency.
 
 [Raw measurements](hosted-git-rustfs.json) · [Workload](../../scripts/e2e/benchmark_hosted_git.py) · [Design](../architecture/crab-server-git-performance.md)
 
+The [release follow-up](hosted-git-release-rustfs.md) investigates the
+first-call and hosted CLI regressions with separate process, proxy,
+read and storage timings.
+
 ## What changed
 
 - **Warm UI tree.** One pinned page lookup, batched object metadata and
