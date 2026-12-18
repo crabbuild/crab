@@ -63,10 +63,11 @@ pub fn s3_virtual_hosted_style_from_env() -> Option<bool> {
 /// continue to work after explicit client options are applied.
 #[must_use]
 pub fn default_client_options() -> ClientOptions {
-    let allow_http = std::env::var("AWS_ALLOW_HTTP")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
-    explicit_client_options(allow_http)
+    explicit_client_options(allow_http_from_env())
+}
+
+pub(crate) fn allow_http_from_env() -> bool {
+    std::env::var("AWS_ALLOW_HTTP").is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
 }
 
 pub(crate) fn explicit_client_options(allow_http: bool) -> ClientOptions {

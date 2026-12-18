@@ -29,6 +29,7 @@ const BUDGET: Duration = super::receive::REQUEST_BUDGET;
 type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) use admission::LfsGcAdmission;
+pub(crate) use direct::Transfers;
 pub(crate) use locking::{create_lock, list_locks, unlock_lock, verify_locks};
 
 #[derive(Debug, thiserror::Error)]
@@ -350,7 +351,11 @@ pub(crate) async fn batch_for_repository(
             .as_ref()
             .is_some_and(|transfers| transfers.iter().any(|transfer| transfer == name))
     };
-    let delegate = !allow_xet && !upload && direct::enabled(server, entry, principal);
+    let delegate = if allow_xet || upload {
+        None
+    } else {
+        Transfers::for_repository(server, entry, principal)
+    };
     let xet = allow_xet && upload && offers("xet");
     let native = !allow_xet
         && upload
@@ -413,17 +418,33 @@ pub(crate) async fn batch_for_repository(
     let work = async {
         let mut results = Vec::with_capacity(objects.len());
         let mut already_uploaded = Vec::new();
-        for (object, pointer) in batch.objects.iter().zip(objects) {
+        // Bound concurrent metadata reads while preserving batch order. Keep
+        // uploads serial so duplicate OIDs cannot race receipt publication.
+        let checks = futures_util::stream::iter(batch.objects.into_iter().zip(objects))
+            .map(|(object, pointer)| {
+                let lfs = &lfs;
+                async move {
+                    let transfer = delegate.filter(|_| pointer.size >= direct::MIN_SIZE);
+                    let verified = match transfer {
+                        Some(store) => store.verify_download(lfs, &pointer).await,
+                        None => lfs.verify_size(&pointer.oid, pointer.size).await,
+                    };
+                    (object, pointer, verified.map(|()| transfer))
+                }
+            })
+            .buffered(if delegate.is_some() { 4 } else { 1 });
+        tokio::pin!(checks);
+        while let Some((object, pointer, verified)) = checks.next().await {
             let mut result = json!({"oid":object.oid,"size":object.size,"authenticated":true});
-            match lfs.verify_size(&pointer.oid, pointer.size).await {
-                Ok(()) if upload => already_uploaded.push((pointer.oid, pointer.size)),
-                Ok(()) if delegate && pointer.size >= direct::MIN_SIZE => {
+            match verified {
+                Ok(None) if upload => already_uploaded.push((pointer.oid, pointer.size)),
+                Ok(Some(transfers)) => {
                     // An authenticated basic action needs no credential helper.
                     // Never attach the Crab Authorization header to a storage URL.
                     result["actions"] =
-                        json!({"download":direct::download(server, entry, &pointer).await?});
+                        json!({"download":direct::download(transfers, entry, &pointer).await?});
                 }
-                Ok(()) => {
+                Ok(None) => {
                     result["actions"] = json!({"download":{"href":action_url(&pointer, false),"header":action_headers}});
                 }
                 Err(LfsError::ObjectMissing { .. } | LfsError::ObjectCorrupt { .. }) if upload => {
@@ -827,11 +848,16 @@ async fn publish_upload(
                         Error::Settings(Box::new(app::Error::RepositoryBilling(Box::new(error))))
                     })?;
             }
-            let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
             let directory = match ready {
                 Payload::Local(directory) => directory,
-                Payload::Direct(incoming) => return incoming.publish(&lfs, &pointer).await,
+                Payload::Direct(incoming) => {
+                    let transfers = Transfers::for_repository(&worker_server, &entry, &principal)
+                        .ok_or(Error::Forbidden)?;
+                    let lfs = LfsObjectStore::new(transfers.origin.clone(), &entry.config.prefix);
+                    return incoming.publish(&lfs, &pointer).await;
+                }
             };
+            let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
             let path = directory.path().join("lfs");
             // Once multipart publication starts, drain it through completion/abort.
             // Dropping this future on disconnect could strand uploaded parts.

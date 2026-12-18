@@ -845,6 +845,29 @@ impl LfsObjectStore {
         }))
     }
 
+    /// Verify a newly copied object and bind its receipt to the proven version.
+    pub async fn verify_copy(&self, oid: &[u8; 32], expected_size: u64) -> Result<()> {
+        // A delegated one-part copy can supply SHA-256 and the destination
+        // validator together. A later HEAD cannot establish that binding.
+        if let Some(identity) = self
+            .store
+            .s3_sha256_proof(&self.object_path(oid), oid, expected_size)
+            .await
+        {
+            Self::record_verification_receipt(
+                &self.store,
+                &self.prefix,
+                oid,
+                expected_size,
+                identity.e_tag,
+                identity.version,
+            )
+            .await;
+            return Ok(());
+        }
+        self.verify_size(oid, expected_size).await
+    }
+
     /// Verifies size and identity, backfilling a receipt only after hashing the object.
     pub async fn verify_size(&self, oid: &[u8; 32], expected_size: u64) -> Result<()> {
         let (store, prefix, verified) =

@@ -143,6 +143,12 @@ one full-object verification before later range reuse. New uploads never bind
 verified input bytes to an unrelated later HEAD response; receipts retain the
 identity of the verified GET or acknowledged PUT.
 
+`verify_copy(oid, expected_size)` checks a newly copied destination. On a
+checksum-enabled S3 transfer store, a matching size and provider SHA-256
+let the same response supply the receipt validator. A missing proof uses
+the ordinary verified path. A competing creator must be checked separately
+because the winner can use a different upload layout.
+
 `verify_origin(oid, expected_size)` performs a fresh SHA-256 and exact-size check
 without reading/writing verification receipts or using the configured fallback.
 Supply an origin-only store and bound the expected size and request deadline at

@@ -550,6 +550,23 @@ async fn heartbeat_renews_ownership_through_a_slow_phase() {
 }
 
 #[tokio::test]
+async fn create_only_copy_reports_existing_destination_after_one_attempt() {
+    let inner = Arc::new(crate::test_support::CountingObjectStore::new(Arc::new(
+        InMemory::new(),
+    )));
+    let store = Store::new(inner.clone());
+    let from = Path::from("staging");
+    let to = Path::from("canonical");
+    store.put(&from, Bytes::from_static(b"new")).await.unwrap();
+    store.put(&to, Bytes::from_static(b"old")).await.unwrap();
+    assert!(matches!(
+        store.copy_if_not_exists(&from, &to).await,
+        Err(StorageError::StateConflict { .. })
+    ));
+    assert_eq!(inner.copy_requests(), 1);
+}
+
+#[tokio::test]
 async fn put_then_get_roundtrips_bytes() {
     let store = memory_store();
     let path = Path::from("blobs/hello");

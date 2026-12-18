@@ -272,18 +272,30 @@ lifecycle rule longer than the 30-minute session lifetime.
 - For personal tokens, verified downloads of at least 1 MiB get an
   authenticated basic action with no Crab authorization header. Git LFS
   checks the downloaded SHA-256. Each full download moves one object GET
-  to the client. The batch verification step still runs on the server.
+  to the client. The server verifies up to four objects at a time in a
+  delegated download batch and returns actions in request order. A matching
+  checksum HEAD replaces the receipt lookup for that object.
 - For a new Crab Xet recipe with `direct: true`, no base and no repeated
   chunks, a 1 MiB through 4 GiB object can receive an `upload` action
   instead of chunk indices. The client sends one PUT with `If-None-Match: *`
   and `x-amz-checksum-sha256` to a private session key. Completion checks
   the grant, size and SHA-256 before conditional copy to the canonical key.
   Ref publication still requires Git receive.
-- Budget for a staging PUT, a full staging GET, a provider-side copy,
-  destination verification (including a full GET on a receipt miss),
-  receipt operations and a staging DELETE. Multipart copy can require
-  multiple provider requests. This avoids proxying the upload and local
-  disk staging at the cost of additional storage I/O and temporary space.
+- The private S3 endpoint must support checksum-enabled multipart copy.
+  Crab compares the staging and destination sizes and provider SHA-256
+  checksums before acknowledging completion. It binds the receipt to the
+  validator from the same destination response. Git receive still hashes
+  the canonical bytes independently before publishing a ref.
+- Budget for a staging PUT, two verification HEADs, a one-part conditional
+  copy (initiate, copy part, complete), a receipt PUT, staging cleanup
+  and the Git receive GET. The initial upload batch also probes for an
+  existing object. A missing or unusable checksum requires ordinary byte
+  or receipt verification, which can add full reads. On encrypted buckets,
+  grant the server the permissions needed to retrieve checksums.
+- A create conflict ends that copy attempt. The server verifies the
+  existing object, reuses a valid winner and streams a repair from staging
+  only when needed. Repair verifies size and SHA-256 before multipart
+  completion. A failed integrity check cannot publish a Git ref.
 - Incremental or repeated chunks retain Xet reuse. Basic uploads, small
   objects and repositories subject to organization billing retain the
   server transfer path. No client needs bucket credentials.

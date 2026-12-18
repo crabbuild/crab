@@ -203,6 +203,15 @@ readback-required; endpoint names and ETags never qualify an immutable write.
 Uploads divide existing byte buffers into zero-copy 8 MiB HTTP frames so
 multi-GiB objects do not exceed macOS's vectored-write limit.
 
+`provider_store::build_s3_transfer_store` enables checksum verification
+for delegated LFS uploads on a separate connection pool. It retains the
+canonical bucket, region and endpoint. `Store::s3_sha256_proof` uses a
+signed origin HEAD with checksum mode enabled. It accepts an exact size
+and a matching provider SHA-256 for a full object or a one-part copy.
+For a one-part composite, SHA-256 hashes the binary digest of that part.
+User metadata and ETags cannot establish this proof. Missing, ambiguous
+or unsupported headers require the caller's normal verification path.
+
 S3 create-only bodies of at least 32 MiB use multipart transfer with 16 MiB parts and at most
 four active parts per built store, shared by its clones. Part planning grows
 the part size when necessary to stay within 10,000 parts. Each part retries its

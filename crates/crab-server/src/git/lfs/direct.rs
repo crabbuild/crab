@@ -1,18 +1,67 @@
 //! Delegated LFS data transfers. Ref updates always use Git receive.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::TryStreamExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const TTL: Duration = Duration::from_mins(5);
 pub(super) const MIN_SIZE: u64 = 1 << 20;
 
-pub(super) fn enabled(server: &Server, entry: &Repository, principal: &Principal) -> bool {
-    // Billed repositories retain the server's GC lease through the final
-    // byte. A delegated transfer has no server-observable disconnect.
-    server.lfs_signer.is_some()
-        && principal.personal_token().is_some()
-        && (server.billing.is_none() || entry.owning_organization().is_none())
+pub(crate) struct Transfers {
+    signer: Arc<dyn object_store::signer::Signer>,
+    pub(super) origin: crab_storage::Store,
+}
+
+impl Transfers {
+    pub(crate) fn new(
+        bucket: &str,
+        region: Option<&str>,
+        public: &url::Url,
+    ) -> crab_storage::Result<Self> {
+        Ok(Self {
+            signer: crab_storage::provider_store::build_static_env_s3_signer(
+                bucket, region, public,
+            )?,
+            origin: crab_storage::provider_store::build_s3_transfer_store(bucket, region)?,
+        })
+    }
+
+    pub(super) fn for_repository<'a>(
+        server: &'a Server,
+        entry: &Repository,
+        principal: &Principal,
+    ) -> Option<&'a Self> {
+        // Billed repositories retain the server's GC lease through the final
+        // byte. A delegated transfer has no server-observable disconnect.
+        let transfers = server.lfs_transfers.as_ref()?;
+        principal.personal_token()?;
+        if server.billing.is_some() && entry.owning_organization().is_some() {
+            return None;
+        }
+        // The copy client must address the same physical target as the
+        // repository. A scoped read route cannot establish this binding.
+        let prefix = object_store::path::Path::from(entry.config.prefix.as_str());
+        let target = transfers.origin.target_identity()?;
+        (entry.store.read_prefix_target_identity(&prefix) == Some(target)).then_some(transfers)
+    }
+
+    pub(super) async fn verify_download(
+        &self,
+        lfs: &LfsObjectStore,
+        pointer: &LfsPointer,
+    ) -> crab_lfs::Result<()> {
+        let path = lfs.object_path_for(&pointer.oid);
+        if self
+            .origin
+            .s3_sha256_proof(&path, &pointer.oid, pointer.size)
+            .await
+            .is_some()
+        {
+            return Ok(());
+        }
+        lfs.verify_size(&pointer.oid, pointer.size).await
+    }
 }
 
 fn action(url: url::Url) -> Result<serde_json::Value> {
@@ -25,14 +74,14 @@ fn action(url: url::Url) -> Result<serde_json::Value> {
 }
 
 pub(super) async fn download(
-    server: &Server,
+    transfers: &Transfers,
     entry: &Repository,
     pointer: &LfsPointer,
 ) -> Result<serde_json::Value> {
     let path = LfsObjectStore::object_path_for_prefix(&entry.config.prefix, &pointer.oid);
-    let signer = server.lfs_signer.as_ref().ok_or(Error::NotFound)?;
     action(
-        signer
+        transfers
+            .signer
             .signed_url(Method::GET, &path, TTL)
             .await
             .map_err(Error::Signing)?,
@@ -46,6 +95,7 @@ pub(super) struct Incoming {
 
 impl Incoming {
     pub(super) async fn begin(
+        transfers: &Transfers,
         server: &Server,
         entry: &Repository,
         pointer: &LfsPointer,
@@ -71,8 +121,8 @@ impl Incoming {
                 header::HeaderName::from_static("x-amz-checksum-sha256"),
                 checksum,
             );
-        let signer = server.lfs_signer.as_ref().ok_or(Error::NotFound)?;
-        let url = signer
+        let url = transfers
+            .signer
             .signed_url_opts(Method::PUT, &key, TTL, &options)
             .await
             .map_err(Error::Signing)?;
@@ -101,14 +151,35 @@ impl Incoming {
         // Only a create-only PUT is delegated. Verify the private staging
         // object before copying, and bind receipts to the destination itself.
         let staged = LfsObjectStore::new(lfs.store().clone(), self.prefix.as_ref());
-        staged.verify_origin(&pointer.oid, pointer.size).await?;
         let from = staged.object_path_for(&pointer.oid);
+        if staged
+            .store()
+            .s3_sha256_proof(&from, &pointer.oid, pointer.size)
+            .await
+            .is_none()
+        {
+            staged.verify_origin(&pointer.oid, pointer.size).await?;
+        }
         let to = lfs.object_path_for(&pointer.oid);
         match lfs.store().copy_if_not_exists(&from, &to).await {
-            Ok(()) | Err(crab_storage::StorageError::StateConflict { .. }) => {}
+            Ok(()) => lfs.verify_copy(&pointer.oid, pointer.size).await?,
+            Err(crab_storage::StorageError::StateConflict { .. }) => {
+                // Reuse a valid concurrent upload without opening the source.
+                // A corrupt destination needs the ordinary hash-before-commit repair.
+                let source = futures_util::stream::once(async {
+                    staged
+                        .store()
+                        .get_stream(&from, None)
+                        .await
+                        .map(|(_, _, bytes)| bytes)
+                })
+                .try_flatten()
+                .map_err(LfsError::from);
+                lfs.put_byte_stream_with_size(&pointer.oid, pointer.size, source)
+                    .await?;
+            }
             Err(error) => return Err(LfsError::from(error).into()),
         }
-        lfs.verify_size(&pointer.oid, pointer.size).await?;
         Ok(())
     }
 }
@@ -152,6 +223,15 @@ mod tests {
             .unwrap();
         incoming.publish(&lfs, &pointer).await.unwrap();
         incoming.publish(&lfs, &pointer).await.unwrap();
+        repo.store
+            .put_overwrite(
+                &lfs.object_path_for(&pointer.oid),
+                Bytes::from_static(b"wrong"),
+            )
+            .await
+            .unwrap();
+        incoming.publish(&lfs, &pointer).await.unwrap();
+        lfs.verify_origin(&pointer.oid, pointer.size).await.unwrap();
         server.shutdown_runtimes().await.unwrap();
     }
 }

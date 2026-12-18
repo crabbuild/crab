@@ -548,6 +548,35 @@ pub fn build_static_env_s3_signer(
     Ok(Arc::new(signer))
 }
 
+/// Build an origin store for delegated uploads with SHA-256 multipart copies.
+///
+/// Keep the algorithm local to these copies. Enabling it on every bucket
+/// operation would change unrelated multipart and journal uploads.
+pub fn build_s3_transfer_store(bucket: &str, region: Option<&str>) -> Result<Store> {
+    let builder = static_s3_builder(bucket, region).with_checksum_algorithm(Checksum::SHA256);
+    let endpoint = s3_endpoint_from_env();
+    let built = build_s3_object_store(bucket, builder, None, endpoint.as_deref(), true)?;
+    let identity = BucketIdentity::new(StorageProviderKind::S3, bucket, bucket);
+    let mut store = store_from_built(identity, built);
+    let client = reqwest::Client::builder()
+        .https_only(!crate::provider_options::allow_http_from_env())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|source| {
+            provider_config_error(
+                StorageProviderKind::S3,
+                bucket,
+                object_store::Error::Generic {
+                    store: "S3 checksum client",
+                    source: Box::new(source),
+                },
+            )
+        })?;
+    store.checksum_client = Some(client);
+    Ok(store)
+}
+
 /// Builds an S3 store with a fixed signing region and the refreshable default credential chain.
 pub fn build_static_env_s3_store(bucket: &str, region: &str) -> Result<Store> {
     let built = build_static_env_s3_object_store(bucket, Some(region))?;
@@ -720,13 +749,18 @@ fn build_static_env_s3_object_store(
     region: Option<&str>,
 ) -> Result<BuiltObjectStore> {
     let endpoint = s3_endpoint_from_env();
+    let builder = static_s3_builder(bucket, region);
+    build_s3_object_store(bucket, builder, None, endpoint.as_deref(), true)
+}
+
+fn static_s3_builder(bucket: &str, region: Option<&str>) -> AmazonS3Builder {
     let mut builder = AmazonS3Builder::from_env()
         .with_bucket_name(bucket)
         .with_client_options(default_client_options());
     if let Some(region) = region {
         builder = builder.with_region(region);
     }
-    build_s3_object_store(bucket, builder, None, endpoint.as_deref(), true)
+    builder
 }
 
 fn build_s3_object_store(

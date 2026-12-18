@@ -213,10 +213,23 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
             # Only clients use this origin. Server and Cellar traffic never
             # reaches it. Reject forwarded credentials and unsigned actions.
             store = f"https://127.0.0.1:{port()}"
+            internal_host = f"127.0.0.1:{port()}"
+            internal = f"http://{internal_host}"
+            origin_reads = []
             transfer_setting = f'lfs_transfer_origin = "{store}"'
             (root / "Storefile").write_text(f"""{{
  admin off
  auto_https off
+}}
+{internal} {{
+ bind 127.0.0.1
+ log {{
+  output stdout
+  format json
+ }}
+ @other not path */lfs/objects/* */lfs/receipts/*
+ log_skip @other
+ reverse_proxy {env["AWS_ENDPOINT_URL"]}
 }}
 {store} {{
  bind 127.0.0.1
@@ -241,14 +254,22 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
             service = start("caddy", "run", "--config", root / "Storefile",
                             "--adapter", "caddyfile", stdout=subprocess.PIPE)
 
+            env.update(AWS_ENDPOINT_URL=internal, AWS_ENDPOINT_URL_S3=internal)
+
             def observe_transfers():
-                # Discard capability URLs. Only method, status and byte counts
-                # leave the observer.
+                # Keep only counts and sizes. Never persist signed queries.
+                first_download = False
                 for line in service.stdout:
                     event = json.loads(line)
                     if "request" in event:
                         method = event["request"]["method"]
                         target = urllib.parse.urlsplit(event["request"]["uri"])
+                        if event["request"]["host"] == internal_host:
+                            if not first_download and method == "GET":
+                                origin_reads.append(event["size"])
+                            continue
+                        if method == "GET":
+                            first_download = True
                         if method == "PUT":
                             headers = urllib.parse.parse_qs(target.query).get("X-Amz-SignedHeaders", [""])[0]
                             if ("/.crab/http-server/v1/lfs-staging/" not in target.path or
@@ -408,6 +429,9 @@ state_key_file = "{root}/state"
                      failover=failover if scenario == "failover" else None)
             if scenario == "direct-lfs":
                 model_size = 129 * 1024 * 1024
+                # Only Git receive should GET bytes. Staging, copy and the
+                # first clone use checksum HEADs without a receipt lookup.
+                assert origin_reads == [model_size], origin_reads
                 assert sum(m == "PUT" and status == 200 and sent == model_size
                            for m, status, sent, _ in transfers) == 1, transfers
                 assert all(method in ("GET", "PUT") and status == 200
