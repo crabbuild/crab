@@ -474,6 +474,56 @@ pub(super) async fn cancel(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LogCursor {
+    #[serde(default)]
+    cursor: usize,
+}
+
+pub(super) async fn logs(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id, job)): Path<(String, String, Uuid, String)>,
+    axum::extract::Query(query): axum::extract::Query<LogCursor>,
+) -> Result<Response> {
+    use crate::cells::action_logs::Page;
+    let path = (owner, name);
+    let repo = app::repository(&server, &principal, &path)?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
+        .filter(|e| {
+            !e.pending
+                && e.run.enrollment.is_some()
+                && e.run.key.repository == repo.id
+                && e.run.owner_epoch == repo.ownership_epoch
+        })
+        .ok_or(Error::NotFound)?;
+    let target = Address::ActionRun(entry.run.key);
+    let page = Page {
+        run: entry.run,
+        job,
+        cursor: query.cursor,
+    };
+    let value = app::query_output(cell.client.query::<Page>(target, None, page).await)?
+        .ok_or(Error::NotFound)?;
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id
+        || current.ownership_epoch != repo.ownership_epoch
+        || !app::membership(&server, &principal, &current)
+            .await?
+            .principal
+            .can_write(repo.id)
+    {
+        return Err(Error::Forbidden);
+    }
+    Ok(Json(value).into_response())
+}
+
 pub(super) async fn run(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

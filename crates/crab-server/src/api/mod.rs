@@ -671,6 +671,10 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
             axum::routing::post(actions::cancel),
         )
         .route(
+            "/api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs",
+            axum::routing::get(actions::logs),
+        )
+        .route(
             "/api/repos/{owner}/{name}/actions/runs/{run}",
             axum::routing::get(actions::run),
         )

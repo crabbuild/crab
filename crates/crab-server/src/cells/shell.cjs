@@ -102,13 +102,43 @@ function receive(index) {
     throw new Error("step authorization timed out");
 }
 
+let log;
+// Compare complete lines, including partial writes across pipe reads. Only
+// allowlisted indices and redaction markers enter the managed output spool.
+function capture(stream, channel, reject) {
+    let pending = Buffer.alloc(0);
+    let oversized = false;
+    const finish = () => {
+        if (channel.lines.length >= 256) return reject(new Error("log quota exceeded"));
+        const index = oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line)));
+        channel.lines.push(index < 0 ? null : index);
+        pending = Buffer.alloc(0);
+        oversized = false;
+    };
+    stream.on("data", chunk => {
+        channel.bytes += chunk.length;
+        if (channel.bytes > 1048576) return reject(new Error("log quota exceeded"));
+        for (let start = 0; start < chunk.length;) {
+            const end = chunk.indexOf(10, start);
+            const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+            oversized ||= pending.length + part.length > 128;
+            if (!oversized) pending = Buffer.concat([pending, part]);
+            if (end < 0) break;
+            finish();
+            start = end + 1;
+        }
+    });
+    stream.on("error", reject);
+    stream.on("end", () => { if (pending.length || oversized) finish(); });
+}
+
 async function run(command, args, env, input) {
     remaining();
     // Give each command its own process group. If the parent or Repository
     // disappears, stop the group locally without waiting for a cancel RPC.
     const child = spawn(command, args, {
         cwd: workspace, env, detached: true,
-        stdio: [input ? "pipe" : "ignore", "ignore", "ignore"],
+        stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
     });
     const stop = () => {
         if (!child.pid) return;
@@ -123,7 +153,10 @@ async function run(command, args, env, input) {
     try {
         const status = await new Promise((resolve, reject) => {
             child.on("error", reject);
-            child.on("exit", resolve);
+            child.on("exit", stop);
+            child.on("close", resolve);
+            capture(child.stdout, log.stdout, reject);
+            capture(child.stderr, log.stderr, reject);
             if (input) {
                 child.stdin.on("error", reject);
                 child.stdin.end(input);
@@ -196,6 +229,7 @@ async function collect() {
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
     for (let index = 0; index < first.count; index++) {
         const { step, id } = index === 0 ? first : receive(index);
+        log = { exit: null, stdout: {bytes: 0, lines: []}, stderr: {bytes: 0, lines: []} };
         if (!step) {
             if (id) steps[id] = { outcome: "skipped", conclusion: "skipped", outputs: {} };
         } else {
@@ -207,6 +241,7 @@ async function collect() {
             requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
             stepDeadline = performance.now() + minutes * 60000;
             const status = await execute(step, index, output, environment);
+            log.exit = status;
             stepDeadline = Infinity;
             const outcome = status === 0 ? "success" : "failure";
             const conclusion = status !== 0 && !step["continue-on-error"] ? "failure" : "success";
@@ -220,10 +255,12 @@ async function collect() {
         files = Object.create(null);
         count = bytes = 0;
         inventory("", 0);
-        const body = JSON.stringify({ failed, steps, env, runner, files });
+        const observation = { failed, steps, env, runner, files };
+        const body = JSON.stringify(observation);
         remaining();
         requireValid(Buffer.byteLength(body) <= 32768 && Buffer.byteLength(JSON.stringify({failed, steps, env, runner, files:null})) <= 2048);
-        fs.writeSync(1, body + "\n");
+        requireValid(Buffer.byteLength(JSON.stringify(log)) < 4096);
+        fs.writeSync(1, JSON.stringify({ ...observation, log }) + "\n");
     }
 }
 collect().catch(() => { process.exitCode = 1; });

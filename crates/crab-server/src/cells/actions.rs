@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub(in crate::cells) const CLASS: &str = "ActionRun";
 pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
-const STATE: &str = "actions/v1/run";
+pub(super) const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
 const OBSERVED: &str = "actions/v1/observed";
@@ -488,6 +488,9 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
     let target = serde_json::to_value(key)?;
     match id {
         Inspect::ID if input["key"] == target => invoke_read::<Inspect>(ctx, input),
+        super::action_logs::Page::ID if input["run"]["key"] == target => {
+            invoke_read::<super::action_logs::Page>(ctx, input)
+        }
         PrepareStep::ID if input["run"]["key"] == target => invoke_read::<PrepareStep>(ctx, input),
         _ => Err(Error::Invalid("Invalid ActionRun read")),
     }

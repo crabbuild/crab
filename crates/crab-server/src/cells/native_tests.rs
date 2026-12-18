@@ -1108,7 +1108,8 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use super::repository::actions::permits::{Active, Authority, Evidence};
-    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+    use crate::tests::actions::{public, signed};
+    use ed25519_dalek::{Signer, SigningKey};
     use std::time::Duration;
 
     let repository = Uuid::now_v7();
@@ -1118,27 +1119,27 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     let local = tempfile::tempdir().unwrap();
     let issuer = SigningKey::from_bytes(&[11; 32]);
     let key = SigningKey::from_bytes(&[13; 32]);
-    let public =
-        |key: &SigningKey| blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string();
-    let options = crate::ActionsExecutorConfig {
-        issuer: public(&issuer),
-        policy: local.path().join("policy.json"),
-        signature: local.path().join("policy.sig"),
-        signing_key: local.path().join("key.der"),
-    };
     let expires = unix_now_ms().unwrap() + 120000;
-    let document = serde_json::to_vec(&serde_json::json!({
-        "profile":"crab-steps-v2", "repository":repository, "owner_epoch":1,
-        "commit":"a".repeat(40), "plan_digest":plan.digest().unwrap(),
-        "executor":public(&key), "image":format!("sha256:{}", "5".repeat(64)),
-        "fence_image":format!("sha256:{}", "6".repeat(64)), "expires_ms":expires,
-    }))
-    .unwrap();
-    std::fs::write(&options.policy, &document).unwrap();
-    std::fs::write(&options.signing_key, key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    let options = signed(
+        local.path(),
+        &issuer,
+        &key,
+        serde_json::json!({
+            "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),
+            "plan_digest":plan.digest().unwrap(),"image":format!("sha256:{}","5".repeat(64)),
+            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
+        }),
+    );
+    let document = std::fs::read(&options.policy).unwrap();
     std::fs::write(&options.signature, key.sign(&document).to_bytes()).unwrap();
     assert!(enrollment::Enrollment::load(&options).await.is_err());
     std::fs::write(&options.signature, issuer.sign(&document).to_bytes()).unwrap();
+    let mut wrong = options.clone();
+    wrong.release_key = public(&issuer);
+    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
+    let mut wrong = options.clone();
+    wrong.server_source = "0".repeat(40);
+    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
     let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
     let (expirations, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {

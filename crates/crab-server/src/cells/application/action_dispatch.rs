@@ -56,6 +56,23 @@ async fn report(
     command_from_alarm::<Report>(context, target, report).await
 }
 
+async fn deliver_lease(
+    context: &Context,
+    host: &Enrollment,
+    child: &cellar::sdk::containers::SandboxAllocation,
+    until: i64,
+) -> Result<()> {
+    // Only a committed expiry can cross the sandbox boundary. Bind the
+    // signature to this allocation so another job cannot extend the clock.
+    let message = format!("crab/actions/lease/v1/{}/{until}", child.execution_scope);
+    let signature = host.key.sign(message.as_bytes()).to_bytes().to_vec();
+    let ticket = serde_json::to_vec(&(until, signature))?;
+    executor::publish(context, child, "/tmp/job/lease", &ticket)
+        .await
+        .map_err(Error::sdk)?;
+    Ok(())
+}
+
 // Recover the Repository sequence even if the heartbeat reply was lost.
 // Keep the delivery receipt separate from the immutable frame ack digest.
 async fn heartbeat(
@@ -91,14 +108,7 @@ async fn heartbeat(
             .await?
             .ok_or(Error::RequestConflict)?
     };
-    // Only a committed expiry can cross the sandbox boundary. Bind the
-    // signature to this allocation so another job cannot extend the clock.
-    let message = format!("crab/actions/lease/v1/{}/{until}", child.execution_scope);
-    let signature = host.key.sign(message.as_bytes()).to_bytes().to_vec();
-    let ticket = serde_json::to_vec(&(until, signature))?;
-    executor::publish(context, child, "/tmp/job/lease", &ticket)
-        .await
-        .map_err(Error::sdk)?;
+    deliver_lease(context, host, child, until).await?;
     storage
         .put_json(&key, &Value::from(until))
         .map_err(Error::sdk)?;
@@ -146,6 +156,7 @@ pub(super) async fn drive(
     let count = first.count;
     let output_files = first.output_files;
     let mut step = serde_json::to_value(first)?;
+    step["log_lines"] = serde_json::to_value(host.log_lines())?;
     // The lease is assigned after reservation. Bind all static command
     // bytes first, then obtain the deadline only from Repository authority.
     let template = executor::command(step.clone(), runner.clone(), 0);
@@ -269,8 +280,18 @@ pub(super) async fn drive(
             return Ok(());
         }
     }
+    if !submitted {
+        // A lost submit reply must never leave an unguarded command. Arm
+        // the child host before crossing the managed execution boundary.
+        deliver_lease(context, host, &child, until).await?;
+        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
+            || until <= unix_now_ms()?
+        {
+            return Ok(());
+        }
+    }
     let cmd = executor::command(step, runner.clone(), until);
-    let Some(progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
+    let Some(mut progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
         .await
         .map_err(Error::sdk)?
     else {
@@ -279,8 +300,26 @@ pub(super) async fn drive(
     if progress.observation["runner"] != runner || progress.index >= count {
         return Err(Error::Invalid("Invalid Actions step observation"));
     }
+    let log = progress
+        .observation
+        .as_object_mut()
+        .and_then(|o| o.remove("log"))
+        .ok_or(Error::Invalid("Missing Actions log"))?;
     let mut result: Observation = serde_json::from_value(progress.observation)?;
     let next = progress.index + 1;
+    let receipt = crate::cells::action_logs::Record {
+        run,
+        job,
+        index: progress.index,
+        approved: host.log_lines(),
+        seal: next == count && progress.terminated,
+    };
+    // The durable frame checkpoint precedes provider acknowledgement.
+    // Publish the redacted page before releasing another step or result.
+    storage
+        .transaction_sync(|s| Ok(receipt.append(&Transaction::alarm(s, unix_now_ms()?), log)?))
+        .map_err(Error::sdk)?;
+    storage.sync().await.map_err(Error::sdk)?;
     if next < count {
         let instruction = prepare(next, result)?;
         if progress.terminated

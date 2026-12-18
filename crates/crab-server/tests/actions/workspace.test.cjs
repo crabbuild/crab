@@ -23,7 +23,7 @@ function collect(step, ttl = 60000, following = [], source) {
             source = { commit, chunks: Math.ceil(pack.length / 65536),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
-        const first = { step, id: step?.id, count: following.length + 1, source };
+        const first = { step, id: step?.id, count: following.length + 1, source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
         return spawnSync(process.execPath, ["-e", collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -43,8 +43,18 @@ test("a tolerated failure preserves outcome and excludes command logs", () => {
     assert.equal(result.stderr, "");
     assert.deepEqual(JSON.parse(result.stdout), {
         failed: false, env: {}, files: {}, runner: { os: "Linux" },
+        log: { exit: 23, stdout: {bytes: 11, lines: [null]}, stderr: {bytes: 4, lines: [null]} },
         steps: { build: { outcome: "failure", conclusion: "success", outputs: { name: "value" } } },
     });
+});
+
+test("only exact approved lines survive split writes, long lines and partial final lines", () => {
+    const result = collect({run: 'printf appro; sleep 0.1; printf "ved\\n"; printf "approved%0200d\\n" 1; printf private >&2'});
+    assert.equal(result.status, 0);
+    const { log } = JSON.parse(result.stdout);
+    assert.deepEqual(log.stdout.lines, [0, null]);
+    assert.deepEqual(log.stderr.lines, [null]);
+    assert.ok(!result.stdout.includes("private"));
 });
 
 test("a skipped step observes an empty workspace", () => {
@@ -59,6 +69,7 @@ for (const [reason, run, ttl] of [
     ["symlink", "ln -s source link"],
     ["incomplete output", 'echo malformed > "$GITHUB_OUTPUT"'],
     ["oversized file", "dd if=/dev/zero of=large bs=1048576 count=5"],
+    ["log line quota", 'for i in {1..257}; do echo diagnostic; done'],
     ["oversized output", 'printf "key=%02000d\\n" 1 >> "$GITHUB_OUTPUT"'],
     ["oversized inventory", 'for i in {1..161}; do touch "file$i"; done'],
 ]) {

@@ -315,6 +315,10 @@ pub struct CellsConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionsExecutorConfig {
+    pub release_key: String,
+    pub server_source: String,
+    pub catalog: PathBuf,
+    pub catalog_signature: PathBuf,
     pub issuer: String,
     pub policy: PathBuf,
     pub signature: PathBuf,

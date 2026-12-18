@@ -138,7 +138,7 @@ pub(super) async fn publish(
     let delivery = SandboxCatalog::open(ctx)?
         .execute_child(ctx, child, "container.exec_output", request)
         .await?;
-    if delivery["exit_code"] != 0 {
+    if delivery["exit_code"] != 0 || (path == "/tmp/job/lease" && delivery["armed"] != true) {
         return Err(std::io::Error::other("Actions sandbox delivery failed").into());
     }
     Ok(())
@@ -248,7 +248,7 @@ pub(super) fn advance(
             if frame["channel"] != "stdout"
                 || frame["sequence"] != sequence
                 || frame["chunk_digest"] != digest
-                || data.len() + bytes.len() > OBSERVATION_BYTES + 1
+                || data.len() + bytes.len() > OBSERVATION_BYTES + 4096 + 1
             {
                 return Err(invalid().into());
             }

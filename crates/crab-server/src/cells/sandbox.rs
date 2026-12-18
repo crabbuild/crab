@@ -44,13 +44,12 @@ pub(super) fn engine(
 
 pub(super) fn application(
     application: Arc<dyn Application>,
-    digest: String,
-) -> SdkResult<Arc<dyn Application>> {
-    let executor = cellar_container::ChildExecutor::native_with_executions(digest)?;
-    Ok(Arc::new(Enrolled {
+    executor: Arc<dyn SandboxExecutor>,
+) -> Arc<dyn Application> {
+    Arc::new(Enrolled {
         application,
-        executor: Arc::new(executor),
-    }))
+        executor,
+    })
 }
 
 // Cellar's Registry owns the existing business cells. The execution class

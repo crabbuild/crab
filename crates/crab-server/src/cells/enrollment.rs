@@ -1,5 +1,5 @@
 //! Operator authority for a pinned workflow and a local Cellar executor.
-use super::{Error, Result, actions::Run};
+use super::{Error, Result, actions::Run, unix_now_ms};
 use crate::ActionsExecutorConfig;
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
@@ -11,6 +11,9 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 struct Approval {
     profile: String,
+    catalog_sha256: String,
+    #[serde(default)]
+    log_lines: Vec<String>,
     repository: uuid::Uuid,
     owner_epoch: u32,
     commit: String,
@@ -19,6 +22,81 @@ struct Approval {
     image: String,
     fence_image: String,
     expires_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    digest: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: String,
+    source: String,
+    expires: i64,
+    platform: String,
+    inventory_sha256: String,
+    labels: Vec<String>,
+    image_sha256: String,
+    manifest: Descriptor,
+    image: String,
+    fence_sha256: String,
+    fence_manifest: Descriptor,
+    fence_image: String,
+}
+
+fn architecture() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Ok("arm64"),
+        "x86_64" => Ok("amd64"),
+        _ => Err(Error::Invalid("Unsupported Actions architecture")),
+    }
+}
+
+fn hex(value: &str, n: usize) -> bool {
+    value.len() == n
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn image(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+}
+
+impl Descriptor {
+    fn valid(&self) -> bool {
+        image(&self.digest) && (1..=1024 * 1024).contains(&self.size)
+    }
+}
+
+async fn signed(
+    path: &std::path::Path,
+    signature: &std::path::Path,
+    signer: &str,
+) -> Result<(Vec<u8>, VerifyingKey)> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.map_err(Error::sdk)?;
+    let mut bytes = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(Error::sdk)?;
+    if bytes.len() > 16384 {
+        return Err(Error::Invalid("Oversized Actions document"));
+    }
+    let signature = tokio::fs::read(signature).await.map_err(Error::sdk)?;
+    let key = blake3::Hash::from_hex(signer).map_err(Error::sdk)?;
+    let key = VerifyingKey::from_bytes(key.as_bytes()).map_err(Error::sdk)?;
+    key.verify_strict(
+        &bytes,
+        &Signature::from_slice(&signature).map_err(Error::sdk)?,
+    )
+    .map_err(Error::sdk)?;
+    Ok((bytes, key))
 }
 
 pub(crate) struct Enrollment {
@@ -32,37 +110,46 @@ pub(crate) struct Enrollment {
 
 impl Enrollment {
     pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
-        let document = tokio::fs::read(&config.policy).await.map_err(Error::sdk)?;
-        let signature = tokio::fs::read(&config.signature)
-            .await
-            .map_err(Error::sdk)?;
+        let (document, issuer) = signed(&config.policy, &config.signature, &config.issuer).await?;
+        let (release, signer) = signed(
+            &config.catalog,
+            &config.catalog_signature,
+            &config.release_key,
+        )
+        .await?;
         let secret = tokio::fs::read(&config.signing_key)
             .await
             .map_err(Error::sdk)?;
         let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
-        let issuer = blake3::Hash::from_hex(&config.issuer).map_err(Error::sdk)?;
-        let issuer = VerifyingKey::from_bytes(issuer.as_bytes()).map_err(Error::sdk)?;
-        Self::verify(&document, &signature, issuer, key)
-    }
-
-    fn verify(
-        document: &[u8],
-        signature: &[u8],
-        issuer: VerifyingKey,
-        key: SigningKey,
-    ) -> Result<Self> {
-        issuer
-            .verify_strict(
-                document,
-                &Signature::from_slice(signature).map_err(Error::sdk)?,
-            )
-            .map_err(Error::sdk)?;
-        let approval: Approval = serde_json::from_slice(document)?;
-        let image = |s: &str| {
-            s.strip_prefix("sha256:")
-                .is_some_and(|v| blake3::Hash::from_hex(v).is_ok())
-        };
-        if approval.profile != "crab-steps-v2"
+        let approval: Approval = serde_json::from_slice(&document)?;
+        let catalog: Catalog = serde_json::from_slice(&release)?;
+        let expiry = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
+        if issuer == signer
+            || key.verifying_key() == signer
+            || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
+            || catalog.schema != "crab.actions.v2"
+            || !hex(&catalog.source, 40)
+            || catalog.source != config.server_source
+            || catalog.platform != format!("linux/{}", architecture()?)
+            || catalog.labels != ["ubuntu-24.04", "ubuntu-latest"]
+            || catalog.inventory_sha256 != crate::actions::plan::inventory_digest()
+            || !hex(&catalog.image_sha256, 64)
+            || !hex(&catalog.fence_sha256, 64)
+            || !catalog.manifest.valid()
+            || !catalog.fence_manifest.valid()
+            || catalog.image != approval.image
+            || catalog.fence_image != approval.fence_image
+            || approval.expires_ms > expiry
+            || approval.expires_ms <= unix_now_ms()?
+        {
+            return Err(Error::Invalid("Invalid Actions release catalog"));
+        }
+        if approval.profile != "crab-steps-v3"
+            || approval.log_lines.len() > 16
+            || approval
+                .log_lines
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
             || approval.repository.is_nil()
             || approval.executor
                 != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
@@ -107,7 +194,11 @@ impl Enrollment {
         self.approval.expires_ms
     }
 
-    pub fn install(
+    pub fn log_lines(&self) -> &[String] {
+        &self.approval.log_lines
+    }
+
+    pub async fn install(
         &self,
         services: &mut ExternalNodeServices,
         graph: &mut DeploymentGraph,
@@ -126,6 +217,14 @@ impl Enrollment {
             )
             .map_err(Error::sdk)?,
         );
-        super::sandbox::application(application, self.digest.clone()).map_err(Error::sdk)
+        let executor = super::watchdog::Watchdog::install(
+            self.digest.clone(),
+            self.key.verifying_key(),
+            &self.approval.image,
+            &self.approval.fence_image,
+            architecture()?,
+        )
+        .await?;
+        Ok(super::sandbox::application(application, executor))
     }
 }
