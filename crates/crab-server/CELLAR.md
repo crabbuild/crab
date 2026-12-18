@@ -159,7 +159,10 @@ Omit `cells.actions_executor` to disable execution. The first profile is
 for operator-reviewed, non-secret jobs on dedicated Linux hosts.
 It requires a local Docker socket, runsc with the qualified 128 MiB root
 overlay, a pinned unprivileged runner image and the Cellar fence image.
-Preload both images. The runner image must provide `/usr/bin/env`,
+Before enabling the executor, [verify both OCI archives and the action
+inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
+with the independent Ed25519 release key. Preload the selected images
+and compare their Docker IDs to the verified receipt. The runner image must provide `/usr/bin/env`,
 `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
 and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
@@ -178,19 +181,27 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v2` |
+   | `profile` | `crab-steps-v3` |
+   | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
+   | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
    | `commit`, `plan_digest` | Reviewed 40-digit Git ID and 64-digit plan digest |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
    | `image`, `fence_image` | Distinct immutable Docker image IDs, each `sha256:` plus 64 hex digits |
-   | `expires_ms` | Absolute expiry in Unix milliseconds |
+   | `expires_ms` | Absolute expiry in Unix milliseconds, no later than the catalog expiry |
 
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`
    to the detached 64-byte signature file path and `signing_key` to the
-   private executor key path (PKCS#8 DER). Keep the issuer's private key
-   offline. Startup checks the signature, key pair and profile. Expired
-   approvals cannot admit new work.
+   private executor key path (PKCS#8 DER). Set `catalog` and `catalog_signature`
+   to the release JSON and raw 64-byte signature paths. Pin `release_key`
+   to the independent 64-digit hex public key and `server_source` to the
+   deployed build's 40-digit lowercase Git commit from trusted build records.
+   Keep the release and issuer private keys offline. Startup checks both
+   signatures, three distinct keys, the approval and catalog bindings, and
+   the local Docker image IDs, OS and architecture. The operator must
+   verify that the installed binary matches the configured source.
+   Expired approvals cannot admit new work.
 4. Submit with a new submission ID. Check `run.enrollment` for the SHA-256
    of the signed document and `executor_jobs` for active claims. Approval
    applies to every matching submission until expiry. A branch move or
@@ -198,8 +209,8 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v2` profile runs up to eight steps in a shared workspace.
-It replaces the unreleased v1 profile. Review and sign the new profile
+The `crab-steps-v3` profile runs up to eight steps in a shared workspace.
+It replaces the unreleased v2 profile. Review and sign the new profile
 before enabling it. The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
@@ -236,12 +247,21 @@ It uses the later of wall time and startup wall time plus monotonic elapsed
 time. A valid renewal must arrive before the five-second collection margin.
 Expiry or invalid evidence stops the current process group and prevents a
 success report. A step timeout also bounds the command independently.
-Retirement still requires the matching catalog tombstone. This watchdog
-assumes a responsive, trusted collector and synchronized clocks at launch.
-A stalled guest, killed collector or descendant that creates a new session
-requires host-level fencing. Never use the collector to isolate hostile code.
+Before submission, the worker host independently verifies the signed
+deadline, child scope, Cellar labels, running container and runner image.
+It binds a monotonic timer to that full container ID. Without renewal
+the host sends SIGKILL through the local engine, including when the
+collector stalls or descendants change process groups. Successful
+destruction disarms the timer. Retirement still requires the matching
+catalog tombstone. This requires synchronized clocks at launch, a live
+worker and a responsive engine. The timer does not survive worker loss.
 
-Ordinary command logs are discarded. Use only non-secret single-line
+[Job logs](docs/checks.md#execution-logs) record complete steps. The
+collector sends only byte counts and indexes into the approved lines.
+Other lines become `[redacted]`. More than 256 lines or 1 MiB on either
+stream per step fails collection. Keep secrets out of the job, including
+approved literals. The observed line order and counts remain visible.
+Use only non-secret single-line
 `NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
 accepts up to 160 entries, eight directory levels, 4 MiB of regular file
 content and 32 KiB of serialized observations per step. Step outcomes,

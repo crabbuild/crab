@@ -1950,12 +1950,28 @@ local receipt. It does no Git transfer. Idle runs have no heartbeat.
 The collector monitors the process group locally. It accepts a valid
 extension only before the previous deadline's five-second margin.
 A missed renewal prevents a success report and stops the process group.
-Remaining gates include a host-side stop independent of guest health,
-cross-host partition recovery, arbitrary actions and checkout paths,
-durable redacted logs and end-to-end failover of enrolled jobs. The
-release verifier still needs an independently provisioned release key,
-approved media, provenance and upgrade evidence. Automatic event capture
-and check selection remain Phase 4 work.
+The worker verifies the same signed expiry before submission and on
+renewal. Each delivery adds one filtered local engine lookup. Startup
+inspects both immutable image IDs. A monotonic worker timer kills that
+container at expiry without relying on the parent or collector. The
+worker and local engine must remain available. Killing a container
+does not release accounting or replace catalog retirement.
+
+The collector encodes only approved line indexes and redaction markers.
+[Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
+one step at a time. ActionRun stores one digest-checked document per
+job, up to eight steps and 256 lines per stream per step. Each completed
+step adds a local read and write before advancement, with a final seal
+after stream drain. Each page reads the attempt, at most 32 jobs and
+one log. No additional Git or object-store requests are issued directly
+for these operations. Cell replication and checkpoints still carry the
+bounded records. Idle jobs have no log poller.
+
+Remaining gates include worker restart and cross-host partition recovery,
+arbitrary actions and checkout paths, streamed logs with independent
+retention and end-to-end failover. The operator still needs certified
+release media, independent production keys, provenance and upgrade
+evidence. Automatic event capture and check selection remain Phase 4 work.
 
 The full phase requires the following capabilities.
 
@@ -1979,38 +1995,56 @@ still completes while Actions work is due.
 Run the [media verifier](../../scripts/release/verify_actions_catalog.py)
 from the trusted release checkout. Supply the PEM verification key,
 expected server commit and target platform independently of the media.
-The signature covers the exact JSON bytes with OpenSSL `dgst -sha256`.
+The detached Ed25519 signature covers the exact JSON bytes (at most 16 KiB).
 The catalog has these fields.
 
 | Field | Required value |
 | --- | --- |
-| `schema`, `source` | `crab.actions.v1` and the full server commit |
+| `schema`, `source` | `crab.actions.v2` and the full server commit |
 | `expires`, `platform` | Future Unix time in seconds and `linux/arm64` or `linux/amd64` |
 | `inventory_sha256` | SHA-256 of the exact checked-in `inputs.sha256` bytes |
-| `image_sha256` | SHA-256 of the entire uncompressed OCI archive `runner.tar` |
-| `manifest` | Selected OCI manifest descriptor with `digest` including the `sha256:` prefix and byte `size` |
+| `image_sha256`, `fence_sha256` | SHA-256 of the uncompressed OCI archives `runner.tar` and `fence.tar` |
+| `image`, `fence_image` | Distinct Docker image IDs, each the selected manifest digest or its configuration digest with the `sha256:` prefix |
+| `manifest`, `fence_manifest` | Each selected OCI manifest descriptor with `digest` including the `sha256:` prefix and byte `size` |
 | `labels` | `["ubuntu-24.04", "ubuntu-latest"]` |
 
-The media directory contains `catalog.json`, `catalog.sig`, `runner.tar`
+The media directory contains `catalog.json`, `catalog.sig`, `runner.tar`, `fence.tar`
 and the action and platform-specific Node archives named in the inventory.
 Keep it immutable during verification. The tool verifies the selected
 manifest, configuration, platform and layer digests. It prints the catalog,
-manifest and config identities without importing images or running installers.
-Only the selected manifest is verified. Other tags in the tar have no
+manifest and runtime image identities without importing images or running installers.
+Only the selected manifests are verified. Other tags in the tar have no
 authority. An installer must bind those same immutable bytes and identities.
 
+On an offline release host, select reviewed manifest digests and an
+expiry in Unix seconds. Set both IDs from the release host's immutable
+image records. Docker can use the platform manifest digest or the config
+digest. A tag or multi-platform index ID is refused. Require the same
+ID on every enrolled engine. Review the prepared bytes before signing.
+On the installation host run only the verification command with the
+independently trusted Ed25519 PEM public key.
+
 ```sh
+python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+  --prepare --source "$(git rev-parse HEAD)" --platform linux/arm64 \
+  --runner-manifest "$runner_manifest" --fence-manifest "$fence_manifest" \
+  --image "$runner_id" --fence-image "$fence_id" \
+  --expires "$expiry" > "$media/catalog.json"
+openssl pkeyutl -sign -rawin -inkey "$offline_release_key" \
+  -in "$media/catalog.json" -out "$media/catalog.sig"
+
 python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
   --key "$trusted_key" --source "$(git rev-parse HEAD)" --platform linux/arm64
 python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
 ```
 
-An isolated qualification key verified the cached ARM64 base manifest
+An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
 and the matching action and Node archives. This checked media integrity
 only. The release owner must still certify image contents, tool versions,
-label compatibility and redistribution rights. The serving process does
-not load this receipt or enable execution.
+label compatibility and redistribution rights. [Executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+requires the signed two-image catalog itself and a separately signed
+deployment approval. Never install a qualification key as a trust root.
 
 #### Workflow language qualification
 
@@ -2075,13 +2109,24 @@ to the guest and pass the same arguments following `--`.
 
 ```sh
 cargo test --locked -p crab-server --lib -- \
+  --ignored --exact cells::watchdog::tests::host_stops_sandbox_without_guest_or_parent_progress \
+  --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node \
   --test-threads=1 --nocapture
 ```
 
-The fixture signs an approval using disposable keys and the actual image
-IDs. It pushes a Git repository, submits its workflow over authenticated
-HTTP, advances the branch, replays the request and polls the public run.
+The first test launches a runsc sleep process without a collector.
+It rejects a ticket for another scope, extends the deadline and
+checks that the process survives the initial deadline, then exits
+with status 137 after the worker signals the container.
+
+The HTTP fixture signs a test catalog and approval using disposable keys
+and the actual image IDs. Its synthetic archive descriptors exercise
+enrollment only. It pushes a Git repository, submits its workflow over
+authenticated HTTP, advances the branch, replays the request and polls
+the public run. It reads two log pages and rechecks the final digest
+after completion.
 The job must read the original file, select Node 22, carry a file, output
 and environment update through a skipped step and pass the final shell
 checks. The test requires an observed executor claim and a successful
