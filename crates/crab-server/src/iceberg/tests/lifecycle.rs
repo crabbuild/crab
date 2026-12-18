@@ -440,6 +440,20 @@ async fn assert_scheduled_expiration(h: Harness) {
     assert_eq!(now["table"]["snapshot_count"], 2);
     assert_eq!(old["table"]["snapshot_count"], 3);
     assert_eq!(now["table"]["snapshots"][1]["id"], "2");
+    let page = "/api/repos/team/private/tables?namespace=analytics&table=events&snapshot_offset=2";
+    let pinned = old["commit"].as_str().unwrap();
+    let last = h.json(&format!("{page}&rev={pinned}"), &alice).await;
+    assert_eq!(last["table"]["snapshots"][0]["id"], "1");
+    for revision in ["dev", now["commit"].as_str().unwrap()] {
+        let response = h
+            .http
+            .get(format!("{}{page}&rev={revision}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     assert_eq!(
         history(&h, &alice, "dev").await[0],
         "Expire Iceberg snapshots"

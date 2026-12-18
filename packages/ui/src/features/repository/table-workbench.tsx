@@ -1,12 +1,4 @@
-import {
-  useContext,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  useEffect,
-  type ComponentProps,
-} from "react";
+import { useContext, useId, useMemo, useRef, useState, useEffect } from "react";
 import {
   PlayIcon,
   PlusIcon,
@@ -30,11 +22,15 @@ import {
   type QueryRelation,
 } from "./files/previews/data/query";
 import { QueryResults, Schema } from "./files/previews/data/workbench";
-import { topLevelColumns, type TableRows } from "./table-rows";
+import { dataInput, topLevelColumns, type TableSource } from "./table-rows";
 import { QueryHistory } from "./table-history";
 import { runQuery, type Execution, type Input as Source } from "./table-query";
 
-type Props = ComponentProps<typeof TableRows>;
+type Props = TableSource & {
+  reference: string;
+  other?: string;
+  schema: ReturnType<typeof topLevelColumns>;
+};
 type Draft = { name: string; sql: string };
 type Tab = Draft & {
   id: number;
@@ -225,6 +221,7 @@ export default function ServerSQL(props: Props) {
     table,
     snapshot,
     other,
+    panel: "sql",
   });
   const relations = useMemo(
     () => [
@@ -306,15 +303,7 @@ export default function ServerSQL(props: Props) {
     const request = new AbortController();
     controller.current = request;
     const lifetime = capture(() => !request.signal.aborted);
-    const inputs: Source[] = [
-      {
-        alias: "data",
-        namespace: namespace.split("."),
-        table,
-        snapshot: snapshot ?? null,
-        current,
-      },
-    ];
+    const inputs: Source[] = [dataInput(props)];
     if (joined && secondName)
       inputs.push({
         alias: "other",

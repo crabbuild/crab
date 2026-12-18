@@ -80,7 +80,7 @@ export type IcebergConnection = { warehouse: string, reference: string, s3_endpo
 export type IcebergSnapshot = { id: string, operation: string, totals: { [key in string]: string }, timestamp_ms: number, };
 
 // prettier-ignore
-export type IcebergTableView = { name: string, location: string, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, };
+export type IcebergTableView = { name: string, location: string, format_version: number, schema_id: number, schema: unknown, current_snapshot: string | null, snapshot_count: number, snapshots: Array<IcebergSnapshot>, snapshot_context: Array<IcebergSnapshot>, };
 
 // prettier-ignore
 export type IcebergBrowserView = { can_compute: boolean, connection: IcebergConnection | null, commit: string | null, namespaces: Array<string>, tables: Array<string>, next_cursor: string | null, table: IcebergTableView | null, };

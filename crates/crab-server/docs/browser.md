@@ -331,7 +331,30 @@ numbered reads.
 
 ## Iceberg SQL workbench
 
-Open **Tables**, choose a namespace and table, then use **Run on server**.
+Open **Tables** and choose a namespace. Filter the current catalog page by
+name or object type. **Connect** shows the REST catalog and S3 settings for
+the selected Git revision. Open **Table maintenance** in the catalog to see
+its schedule and latest runs. Closing it stops status polling.
+
+Choose a table to inspect it. The URL records the active panel. Switching
+panels keeps your SQL editor and loaded rows in memory for that table version.
+
+- **Overview** shows the Iceberg format version, schema ID, storage location
+  and writer-reported snapshot statistics. Search top-level fields by name,
+  type or comment. Open **Schema JSON** to inspect nested fields.
+- **Preview** offers **Preview on server** with compute access. It runs
+  `SELECT * FROM data LIMIT 100` at the displayed revision. The row limit
+  bounds the result. The scan may still read the full input. Search and sort
+  apply only to the sample. **Open rows and SQL** runs DuckDB locally and
+  downloads the complete physical snapshot, including deleted row contents.
+- **History** lists retained snapshots in pages of 50. Open an ID to pin the
+  commit, inspect the recorded schema and compare totals. **Back to current
+  table** stays at that Git commit. Use the revision picker to return to a
+  branch. Writers can rename, restore a recent snapshot or drop a table from
+  **Table actions** on a writable branch.
+- **SQL** opens the workbench. Choose **Run on server** to execute a query.
+  See [native SQL limits](../../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
+
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
 and S3 access. Removing membership pauses a grant until the account rejoins.
@@ -359,10 +382,6 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   excludes SQL and results. A historical selection keeps its snapshot ID and
   recorded schema. The default selection uses the current schema and snapshot
   at that commit. Recipients need access and the revision must still be retained.
-
-The server sends bounded query results. **Open rows and SQL** separately
-downloads physical snapshot files for local DuckDB queries, including deleted
-row contents. See [native SQL limits](../../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
 
 ## Data Studio
 

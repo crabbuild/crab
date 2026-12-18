@@ -337,6 +337,19 @@ and signed group claims. Browser tests use port
 5175, mock transport per scenario, and check both interactions and accessibility.
 Build the UI before building `crab-server`; its build script embeds `dist/`.
 
+### Check Iceberg Tables
+
+Run `npm run test:browser -- iceberg-tables.e2e.ts`. The suite checks the
+[Tables browser](../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+with mocked HTTP, Arrow results and local DuckDB. For live verification,
+build the UI, then run `cargo build -p crab-server --locked --bins` from
+the repository root for the SQL worker. Follow the disposable server and
+PyIceberg steps in
+`crates/crab-server/tests/demo_iceberg.py`. Open `team/private`, choose the
+`iceberg-demo` branch and inspect `demo.events`. Compare the server sample
+and local rows with PyIceberg before and after selecting the first snapshot.
+Verify the historical view retains the full commit and snapshot ID on reload.
+
 ### Check repository navigation
 
 Run `npm run test:browser -- --grep "repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging|file tree"` for the focused checks.

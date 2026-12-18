@@ -1,4 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
+import {
+  expectNoAccessibilityViolations,
+  selectDarkTheme,
+} from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
 
 test("table creation pins the displayed branch and retries the same request", async ({
@@ -94,6 +98,9 @@ test("table creation pins the displayed branch and retries the same request", as
                 schema: {
                   fields: [{ name: "id", type: "long", required: true }],
                 },
+                format_version: 2,
+                schema_id: 0,
+                snapshot_context: [],
                 current_snapshot: "712",
                 snapshot_count: 2,
                 snapshots: [
@@ -137,10 +144,11 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(
     page.getByRole("heading", { name: "analytics.events" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Table actions" }).click();
   await expect(
-    page.getByRole("button", { name: "Rename table" }),
+    page.getByRole("menuitem", { name: "Rename table" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Restore snapshot" }).click();
+  await page.getByRole("menuitem", { name: "Restore snapshot" }).click();
   const restore = page.getByRole("dialog", { name: "Restore snapshot" });
   const confirm = restore.getByRole("button", { name: "Restore snapshot" });
   await expect(confirm).toBeDisabled();
@@ -157,7 +165,9 @@ test("table creation pins the displayed branch and retries the same request", as
   await expect(
     page.getByRole("heading", { name: "analytics.events" }),
   ).toBeVisible();
-  await expect(page.getByRole("button", { name: "Drop table" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Table actions" })).toHaveCount(
+    0,
+  );
 });
 
 test("table browsing pins later pages and recovers from an invalid cursor", async ({
@@ -205,6 +215,15 @@ test("table browsing pins later pages and recovers from an invalid cursor", asyn
   );
   const path = "/team/project/tables/feature%2Fdocs?namespace=analytics";
   await page.goto(path);
+  await expect(
+    page.getByRole("link", { name: "archive Namespace" }),
+  ).toBeVisible();
+  await page.getByLabel("Object type").selectOption("Table");
+  await expect(
+    page.getByText("No matching objects on this page."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await page.getByLabel("Filter catalog entries").fill("ARCH");
   await expect(
     page.getByRole("link", { name: "archive Namespace" }),
   ).toBeVisible();
@@ -287,6 +306,8 @@ test("maintenance updates from due to running to a recorded failure", async ({
     },
   );
   await page.goto("/team/project/tables/main");
+  expect(reads).toBe(0);
+  await page.getByText("Table maintenance", { exact: true }).click();
   await expect(page.getByText("Maintenance is due.")).toBeVisible();
   await page.clock.fastForward(10_000);
   await expect(page.getByText(/Running since/)).toBeVisible();
@@ -297,6 +318,9 @@ test("maintenance updates from due to running to a recorded failure", async ({
   );
   await expect(page.getByText(/Next run /)).toBeVisible();
   await page.clock.fastForward(60_000);
+  expect(reads).toBe(3);
+  await page.getByText("Table maintenance", { exact: true }).click();
+  await page.clock.fastForward(86_400_000);
   expect(reads).toBe(3);
 });
 
@@ -347,13 +371,33 @@ function frame(
   ]);
 }
 
-async function mockSnapshots(page: Page, schema: typeof previewSchema) {
+const scan = {
+  manifests: 3,
+  selected_manifests: 1,
+  manifest_bytes: 123,
+  files: 4,
+  selected_files: 1,
+  groups: 32,
+  selected_groups: 2,
+  read_bytes: 1024,
+  selected_rows: 100,
+  reads: 3,
+  remote_tasks: 0,
+  exchange_bytes: 0,
+};
+
+async function mockSnapshots(
+  page: Page,
+  schema: typeof previewSchema,
+  canCompute = false,
+) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/tables",
     (route) =>
       route.fulfill({
         json: {
+          can_compute: canCompute,
           connection: {
             warehouse: "team/project/refs/tags/v1",
             reference: "refs/tags/v1",
@@ -367,6 +411,9 @@ async function mockSnapshots(page: Page, schema: typeof previewSchema) {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
             schema,
+            format_version: 2,
+            schema_id: 0,
+            snapshot_context: [],
             current_snapshot: "712",
             snapshot_count: 2,
             snapshots: [
@@ -445,6 +492,7 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     },
   );
   await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await page.getByRole("tab", { name: "Preview" }).click();
   await page.getByRole("button", { name: "Open rows and SQL" }).click();
   const rows = page.getByRole("region", { name: "Rows and SQL" });
   await expect(rows.getByRole("alert")).toContainText(
@@ -454,6 +502,8 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
   const workbench = page.getByRole("region", {
     name: "analytics.events query workbench",
   });
+  const run = workbench.getByRole("button", { name: "Run query" });
+  await expect(run).toBeEnabled({ timeout: 20_000 });
   await expect(workbench.getByRole("cell", { name: "tag-row" })).toBeVisible();
   await expect(
     workbench.getByRole("cell", { name: "9007199254740993", exact: true }),
@@ -464,7 +514,7 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
   await workbench
     .getByRole("textbox", { name: "SQL query" })
     .fill("SELECT sum(event_id) AS total FROM data");
-  await workbench.getByRole("button", { name: "Run query" }).click();
+  await run.click();
   await expect(
     workbench.getByRole("cell", { name: "9007199254741008", exact: true }),
   ).toBeVisible();
@@ -473,14 +523,14 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     .fill(
       "SELECT count(*) AS old_rows FROM data WHERE quota = 9007199254740997",
     );
-  await workbench.getByRole("button", { name: "Run query" }).click();
+  await run.click();
   await expect(
     workbench.getByRole("cell", { name: "2", exact: true }),
   ).toBeVisible();
   await workbench
     .getByRole("textbox", { name: "SQL query" })
     .fill("SELECT payload FROM data WHERE quota IS NULL");
-  await workbench.getByRole("button", { name: "Run query" }).click();
+  await run.click();
   await expect(
     workbench.getByRole("cell", { name: "explicit-null" }),
   ).toBeVisible();
@@ -488,6 +538,7 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
     workbench.getByRole("cell", { name: "deleted-row" }),
   ).toHaveCount(0);
   expect(attempts).toBe(2);
+  await page.getByRole("tab", { name: /History/ }).click();
   await page
     .getByRole("link", { name: "View snapshot 9007199254740995" })
     .click();
@@ -504,9 +555,12 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
   await expect(
     stats.getByRole("row", { name: /Physical records/ }),
   ).toContainText("+1");
+  await stats.getByText("Estimate storage cost").click();
   await stats.getByLabel(/Storage rate/).fill("0.125");
   await expect(stats.getByRole("status")).toContainText("$0.125 per month");
+  await page.getByRole("tab", { name: "Preview" }).click();
   await page.getByRole("button", { name: "Open rows and SQL" }).click();
+  await expect(run).toBeEnabled({ timeout: 20_000 });
   await expect(
     workbench.getByRole("cell", { name: "deleted-row" }),
   ).toBeVisible();
@@ -546,16 +600,19 @@ test("distinguishes Spark field ID zero from an absent Parquet ID", async ({
   );
   await page.goto("/team/project/tables/main?namespace=analytics&table=events");
   const open = page.getByRole("button", { name: "Open rows and SQL" });
+  await page.getByRole("tab", { name: "Preview" }).click();
   await open.click();
   await expect(page.getByRole("cell", { name: "42", exact: true })).toBeVisible(
     { timeout: 20000 },
   );
+  await page.getByRole("tab", { name: /History/ }).click();
   await page
     .getByRole("link", { name: "View snapshot 9007199254740995" })
     .click();
   await expect(
     page.getByRole("heading", { name: "Snapshot schema" }),
   ).toBeVisible();
+  await page.getByRole("tab", { name: "Preview" }).click();
   await open.click();
   await expect(page.getByText(/different Parquet column layout/)).toBeVisible({
     timeout: 20000,
@@ -607,6 +664,9 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
             name: second ? "analytics.dim" : "analytics.events",
             location: "s3://fixture--tables/events",
             schema: previewSchema,
+            format_version: 2,
+            schema_id: 0,
+            snapshot_context: [],
             current_snapshot: "712",
             snapshot_count: 0,
             snapshots: [],
@@ -658,20 +718,6 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
           status: 503,
           json: { error: { message: "Busy" } },
         });
-      const scan = {
-        manifests: 3,
-        selected_manifests: 1,
-        manifest_bytes: 123,
-        files: 4,
-        selected_files: 1,
-        groups: 32,
-        selected_groups: 2,
-        read_bytes: 1024,
-        selected_rows: 100,
-        reads: 3,
-        remote_tasks: 0,
-        exchange_bytes: 0,
-      };
       return route.fulfill({
         contentType: "application/vnd.apache.arrow.stream",
         headers: {
@@ -701,6 +747,7 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
     "/team/project/tables/main?namespace=analytics&table=events&snapshot=" +
       snapshot,
   );
+  await page.getByRole("tab", { name: "SQL", exact: true }).click();
   const bench = page.getByRole("region", { name: "SQL workbench" });
   const editor = bench.getByRole("textbox", { name: "SQL query" });
   await bench.getByText("Add a second table", { exact: false }).click();
@@ -709,10 +756,22 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
   await expect(bench.getByText(/analytics[.]dim.*Snapshot 712/)).toBeVisible();
   await editor.fill("SELECT even");
   await editor.press("Control+Space");
-  await expect(page.getByRole("option", { name: /event_id/ })).toBeVisible();
+  // CodeMirror keeps stale options visible while refreshing the list.
+  const completion = page.getByRole("option", {
+    name: /event_id/,
+    selected: true,
+  });
+  await expect(completion).toBeVisible();
+  await expect(page.locator(".cm-tooltip-autocomplete-disabled")).toHaveCount(
+    0,
+  );
   await editor.press("Enter");
   await expect(editor).toHaveText("SELECT event_id");
   await editor.fill(sql);
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(bench).toBeHidden();
+  await page.getByRole("tab", { name: "SQL", exact: true }).click();
+  await expect(editor).toHaveText(sql);
   await bench.getByLabel("Query name").fill("Event IDs");
   await bench.getByRole("button", { name: "Save SQL" }).click();
   await bench.getByLabel("New query").click();
@@ -780,7 +839,7 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
   const pinned = bench.getByRole("link", { name: "Pinned revision" });
   await expect(pinned).toHaveAttribute(
     "href",
-    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events&snapshot=${snapshot}&other=analytics.dim`,
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events&snapshot=${snapshot}&other=analytics.dim&panel=sql`,
   );
   await pinned.click();
   await bench.getByLabel("Saved SQL").selectOption({ label: "Event IDs" });
@@ -935,6 +994,9 @@ test("background history separates pinned results and never polls while closed",
             name: "analytics.events",
             schema: previewSchema,
             location: "s3://fixture--tables/events",
+            format_version: 2,
+            schema_id: 0,
+            snapshot_context: [],
             current_snapshot: "712",
             snapshots: [],
             snapshot_count: 0,
@@ -980,6 +1042,7 @@ test("background history separates pinned results and never polls while closed",
     },
   );
   await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await page.getByRole("tab", { name: "SQL", exact: true }).click();
   const bench = page.getByRole("region", { name: "SQL workbench" });
   const submit = bench.getByRole("button", { name: "Run in background" });
   await expect(submit).toBeVisible();
@@ -995,4 +1058,206 @@ test("background history separates pinned results and never polls while closed",
   ).toBeVisible();
   expect(downloads).toBe(1);
   expect(submitted).toBe(1);
+});
+
+test("overview searches wide schemas without starting compute or file reads", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const schema = {
+    fields: Array.from({ length: 85 }, (_, id) => ({
+      id,
+      name: "event_field_" + id,
+      type: id === 0 ? "long" : "string",
+      required: id === 0,
+      doc: id === 84 ? "External order reference" : "",
+    })),
+  };
+  await mockSnapshots(page, schema);
+  const unexpected: string[] = [];
+  page.on("request", (req) => {
+    const path = new URL(req.url()).pathname;
+    if (/\/tables\/(query|rows|maintenance)$/.test(path)) unexpected.push(path);
+  });
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const search = page.getByRole("searchbox", { name: "Search columns" });
+  await expect(search).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByRole("row", { name: /event_field_84/ })).toBeVisible();
+  await search.fill("LONG");
+  await expect(page.getByRole("row", { name: /event_field_0/ })).toBeVisible();
+  await search.fill("order reference");
+  await expect(page.getByRole("row", { name: /event_field_84/ })).toBeVisible();
+  await search.fill("absent");
+  await expect(page.getByText("No matching columns.")).toBeVisible();
+  await search.clear();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "team/project/refs/tags/v1",
+  );
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await selectDarkTheme(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.reload();
+  await expect(search).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await page.getByRole("tab", { name: "Overview" }).focus();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("tab", { name: /History/ })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/panel=history/);
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(375);
+  expect(unexpected).toEqual([]);
+});
+
+test("history pins older pages and compares snapshots outside the first page", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const older = "9007199254740995";
+  const snapshots = ["12", "11", older].map((id, i) => ({
+    id,
+    operation: "append",
+    timestamp_ms: 1700000000000 - i,
+    totals: { "total-records": String(12 - i) },
+  }));
+  let requests = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables"),
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const offset = params.get("snapshot_offset");
+      if (offset) {
+        requests++;
+        expect(offset).toBe("2");
+        expect(params.get("rev")).toBe(lifecycle.head);
+        if (requests === 1)
+          return route.fulfill({
+            status: 503,
+            json: { error: { message: "Busy" } },
+          });
+      }
+      return route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          connection: {
+            warehouse: "team/project/main",
+            reference: params.get("rev"),
+            region: "us-east-1",
+          },
+          tables: [],
+          namespaces: [],
+          can_compute: false,
+          table: {
+            format_version: 3,
+            schema_id: 0,
+            name: "analytics.events",
+            location: "s3://fixture--tables/events",
+            schema: offset ? null : previewSchema,
+            current_snapshot: "12",
+            snapshot_count: 3,
+            snapshots: offset ? snapshots.slice(2) : snapshots.slice(0, 2),
+            snapshot_context: params.has("snapshot") ? snapshots.slice(2) : [],
+          },
+        },
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=history",
+  );
+  await page.getByRole("button", { name: "Older" }).click();
+  await expect(page.getByRole("alert")).toContainText("Busy");
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("button", { name: "Older" })).toBeDisabled();
+  await page.getByRole("link", { name: "View snapshot " + older }).click();
+  await expect(
+    page.getByRole("row", { name: /Physical records/ }),
+  ).toContainText("+2");
+  expect(requests).toBe(2);
+});
+
+test("server preview is explicit, pinned, searchable and rejects stale results", async ({
+  page,
+}) => {
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  const snapshot = "9007199254740995";
+  let previews = 0;
+  let files = 0;
+  await page.route("**/tables/rows*", (route) => {
+    files++;
+    return route.abort();
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      previews++;
+      expect(route.request().postDataJSON()).toMatchObject({
+        rev: lifecycle.head,
+        sql: "SELECT * FROM data LIMIT 100",
+        inputs: [
+          {
+            alias: "data",
+            namespace: ["analytics"],
+            table: "events",
+            snapshot,
+          },
+        ],
+      });
+      return route.fulfill({
+        contentType: "application/vnd.apache.arrow.stream",
+        headers: {
+          "X-Crab-Commit": lifecycle.head,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            {
+              alias: "data",
+              uuid: "table",
+              schema: 1,
+              snapshot: previews === 1 ? snapshot : "712",
+              scan,
+            },
+          ]),
+        },
+        body: Buffer.from(
+          tableToIPC(
+            tableFromArrays({
+              event_id: BigInt64Array.from([9007199254740993n, 2n]),
+            }),
+          ),
+        ),
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&snapshot=" +
+      snapshot,
+  );
+  await page.getByRole("tab", { name: "Preview" }).click();
+  const sample = page.getByRole("region", { name: "Server preview" });
+  const preview = sample.getByRole("button", { name: "Preview on server" });
+  await expect(preview).toBeVisible();
+  expect(previews).toBe(0);
+  await preview.click();
+  const cell = sample.getByRole("cell", { name: "9007199254740993" });
+  await expect(cell).toBeVisible();
+  await sample.getByRole("button", { name: "event_id" }).click();
+  await expect(sample.getByRole("cell").first()).toHaveText("2");
+  await sample.getByLabel("Search rows").fill("900719");
+  await expect(sample.getByRole("cell")).toHaveCount(1);
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.getByRole("tab", { name: "Preview" }).click();
+  await expect(cell).toBeVisible();
+  await sample.getByRole("button", { name: "Refresh preview" }).click();
+  await expect(sample.getByRole("alert")).toContainText(
+    "different or incomplete query inputs",
+  );
+  await expect(cell).toHaveCount(0);
+  expect(previews).toBe(2);
+  expect(files).toBe(0);
 });
