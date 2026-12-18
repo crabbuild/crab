@@ -1,8 +1,10 @@
 //! Crab Server commands. These run before any project or provider configuration.
 mod api;
+mod browse;
 mod client;
 mod collaboration;
 mod device;
+mod discovery;
 mod discussion;
 pub(crate) mod git;
 mod issue;
@@ -31,7 +33,8 @@ use crate::core::{
     output::{OutputMode, emit_json},
 };
 use client::Client;
-use collaboration::{Org, Search, Target};
+use collaboration::{Org, Target};
+use discovery::Search;
 
 type Result<T> = std::result::Result<T, Error>;
 type Accounts = BTreeMap<String, ServerLogin>;
@@ -80,7 +83,14 @@ pub enum Command {
         #[command(subcommand)]
         action: pr::Pr,
     },
-    /// Search a single repository for issues or pull requests.
+    /// Show personal issues and pull requests across accessible repositories.
+    Status {
+        #[command(flatten)]
+        options: Options,
+        #[command(flatten)]
+        feed: discovery::Inbox,
+    },
+    /// Search repositories, code, issues and pull requests.
     Search {
         #[command(flatten)]
         target: Target,
@@ -233,9 +243,10 @@ impl Options {
 impl Command {
     pub fn output_mode(&self) -> OutputMode {
         match self {
-            Self::Auth { options, .. } | Self::Repo { options, .. } | Self::Org { options, .. } => {
-                OutputMode::from_flags(options.json, false)
-            }
+            Self::Status { options, .. }
+            | Self::Auth { options, .. }
+            | Self::Repo { options, .. }
+            | Self::Org { options, .. } => OutputMode::from_flags(options.json, false),
             Self::Label { target, .. }
             | Self::Issue { target, .. }
             | Self::Pr { target, .. }
@@ -261,6 +272,7 @@ impl Command {
             Self::Issue { action, .. } => action.schema(),
             Self::Pr { action, .. } => action.schema(),
             Self::Search { action, .. } => action.schema(),
+            Self::Status { .. } => "server.status",
             Self::Api(_) => "server.api",
         }
     }
@@ -287,10 +299,8 @@ impl Command {
                 schema,
                 action.run(&target.resolve(&snapshot()?).await?).await?,
             ),
-            Self::Search { target, action } => target.print(
-                schema,
-                action.run(&target.resolve(&snapshot()?).await?).await?,
-            ),
+            Self::Search { target, action } => action.run(&target, schema).await,
+            Self::Status { options, feed } => feed.run(&options, schema).await,
             Self::Pr { target, action } => action.run(&target, schema).await,
             Self::Api(api) => Ok(api.run().await?),
         }

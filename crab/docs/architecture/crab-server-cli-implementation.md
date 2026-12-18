@@ -123,9 +123,26 @@ adds no per-file storage operations. Diff evaluation, ref writes and
 background jobs use native paths. Checking transfer or merge progress
 requires an explicit read from the CLI.
 
+Phase K adds [snapshot reads](../../../crates/crab-cli/README.md#browse-hosted-files),
+[workspace search and personal work](../../../crates/crab-cli/README.md#search-and-check-personal-work)
+using the [native read routes](../../../crates/crab-server/docs/github-api.md#browsing-search-and-personal-work).
+The [discovery scenario](../../scripts/e2e/hosted_discovery.py) compares Git
+object IDs and binary bytes across a branch update, searches a historical
+revision without the default branch index, and revokes repository access
+between catalog, code, discussion and personal work pages.
+
+Each repository read uses two exact catalog lookups around one native
+snapshot operation. A directory page performs the existing bounded blob
+metadata reads. File transfers stream the native body. Each workspace page
+uses one native request. The status overview requests three personal work
+feeds and a selected relation requests one. Native work queries check
+visible repositories on the server. Workspace code search scans at most
+four repositories and 32 paths per repository on the unindexed path.
+There is no idle polling or client-side repository traversal.
+
 The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
-operations, packaged upgrades and the extended domains in K–N.
+operations, packaged upgrades and the extended domains in L–N.
 
 Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
@@ -156,6 +173,7 @@ packages/ui/node_modules/.bin/playwright install chromium --only-shell
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
 ```
 
 The sections below describe the complete target, including remaining work.

@@ -44,7 +44,7 @@ pub(super) fn changed() -> Failure {
     }
 }
 
-fn require(rest: &Rest, scope: Scope) -> Outcome<()> {
+pub(super) fn require(rest: &Rest, scope: Scope) -> Outcome<()> {
     if !rest
         .context
         .principal()

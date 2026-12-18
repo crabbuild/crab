@@ -44,7 +44,9 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
         def cli(self, *args, fail=False, data=None):
             print(self.home.name, "crab", *args, "(expect failure)" if fail else "", flush=True)
             result = json.loads(self.run("crab", *args, "--json", fail=fail, data=data))
-            depth = 3 if args[1] in ("license", "gitignore") else 2
+            depth = 1 if args[0] == "status" else 2
+            if args[1:2] in (("license",), ("gitignore",)):
+                depth = 3
             assert result["schema"] == "server." + ".".join(args[:depth])
             return result["error" if fail else "data"]
 
@@ -72,6 +74,10 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     if scenario == "repo-admin":
         from hosted_admin import exercise
         return exercise(a, b, alice, bob)
+
+    if scenario == "discovery":
+        from hosted_discovery import exercise
+        return exercise(a, b, alice)
 
     if scenario == "discussions":
         from hosted_discussions import exercise

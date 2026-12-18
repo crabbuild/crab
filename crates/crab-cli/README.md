@@ -153,6 +153,61 @@ Use `crab push` after resolving the failure. Use `crab auth setup-git` for
 ordinary Git outside the CLI. Direct Crab/Xet pointers depend on their own
 store. Copying a pointer alone cannot migrate a dataset to Crab Server.
 
+## Browse hosted files
+
+Use a hosted checkout or pass `-R [HOST/]OWNER/NAME`. A directory page
+identifies the exact commit Crab Server read. Reuse it for later pages and
+file downloads so a branch update cannot change the result.
+
+```sh
+crab repo read-dir -R team/tools --ref main --json > tree.json
+commit=$(jq -r .data.commit tree.json)
+crab repo read-dir src -R team/tools --ref "$commit"
+crab repo read-file src/lib.rs -R team/tools --ref "$commit" > lib.rs
+```
+
+Omit the path to list the root. For names that cannot be represented as
+UTF-8, pass the entry's `path_hex` to `--path-hex` instead of a path.
+`read-file` streams raw bytes to stdout, up to the server's 256 MiB limit.
+It rejects `--json`. Check the exit code before using a redirected file.
+An interrupted download can leave a partial file.
+
+## Search and check personal work
+
+Use `crab status` to see issues assigned to you, incoming review requests
+and your open pull requests across repositories you can access. Use
+`--relation` for one feed. Use `crab storage status` for local hydration.
+
+```sh
+crab status
+crab status --relation authored --kind issue --state all --json
+crab status --relation review-requested
+crab search repos atlas
+crab search issues --workspace --owner team "setup"
+crab search prs --workspace "guide"
+crab search code "parse_config" --kind symbol
+crab search code -R team/tools --directory src --ref main "timeout"
+```
+
+Issue and PR searches use the selected or inferred repository unless
+you request `--workspace`. Code search defaults to the workspace and
+accepts `-R` for a single repository. Each file match carries its repository,
+commit and path. Use those values with `repo read-file` to inspect it.
+
+These discovery commands return one server page. Use `--json` and repeat
+the same filters with `--cursor` set to `data.next` while `data.hasMore`
+is true. For the status overview, take the cursor from a section and
+select that relation for the next page. Restart from the first page if
+the server rejects a changed cursor. Directory pages allow 200 entries,
+catalog and work pages 50, and repository code search 40. Workspace code
+search examines up to four repositories per page and returns up to 20
+files. A page may have no matches and still have a continuation.
+
+The server can scan a pinned revision when its code index is unavailable.
+Workspace code results include counts of indexed, scanning and limited
+repositories. Check `skipped` for files the server could not search.
+An HTTP 202 indicates indexing is pending. Retry the read later.
+
 ## Administer hosted repositories
 
 Choose initial files from the server's template catalog. A license preview

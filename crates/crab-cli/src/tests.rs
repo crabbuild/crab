@@ -430,7 +430,6 @@ fn retired_commands_cannot_select_a_service_or_change_local_state() {
             "login",
             "logout",
             "managed",
-            "status",
             "cache",
             "workflow",
             "release",
@@ -526,6 +525,31 @@ fn hosted_storage_and_data_commands_select_distinct_machine_schemas() {
             ("issue comment 1 --body test", "server.issue.comment"),
             ("issue close 1 --reason not-planned", "server.issue.close"),
             ("issue reopen 1", "server.issue.reopen"),
+            ("status", "server.status"),
+            (
+                "status --relation assigned --cursor -token",
+                "server.status",
+            ),
+            ("status --relation review-requested", "server.status"),
+            (
+                "repo read-dir -R team/tools --ref main",
+                "server.repo.read-dir",
+            ),
+            (
+                "repo read-file src/lib.rs -R team/tools",
+                "server.repo.read-file",
+            ),
+            ("search repos guide", "server.search.repos"),
+            (
+                "search code -R team/tools --ref main guide",
+                "server.search.code",
+            ),
+            ("search code guide", "server.search.code"),
+            ("search issues --workspace guide", "server.search.issues"),
+            (
+                "search prs --workspace --owner team guide",
+                "server.search.prs",
+            ),
             ("search issues label:bug", "server.search.issues"),
             ("search prs author:alice", "server.search.prs"),
             ("pr list --state merged", "server.pr.list"),
@@ -615,6 +639,14 @@ fn collaboration_commands_reject_unsupported_and_conflicting_writes() {
             "issue close 1 --reason duplicate",
             "issue list --limit 0",
             "search prs --limit 10001 bug",
+            "search prs --workspace -R team/tools guide",
+            "search issues --owner team guide",
+            "search code --ref main guide",
+            "repo read-dir --limit 201",
+            "repo read-file path --path-hex 00",
+            "status --workflow",
+            "status --porcelain",
+            "status --kind issue",
         ] {
             assert!(
                 Cli::try_parse_from(["crab"].into_iter().chain(args.split_ascii_whitespace()))
