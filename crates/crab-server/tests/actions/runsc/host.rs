@@ -400,6 +400,16 @@ fn api_routes_to_runner_and_retires_at_capacity() {
 #[test]
 #[ignore = "requires two isolated hosts and an empty local S3 emulator"]
 fn live_parent_handoff_between_hosts() {
+    handoff(false);
+}
+
+#[test]
+#[ignore = "requires two isolated hosts and an empty local S3 emulator"]
+fn live_cancellation_between_hosts() {
+    handoff(true);
+}
+
+fn handoff(cancel: bool) {
     let runtime = |threads| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -474,6 +484,13 @@ fn live_parent_handoff_between_hosts() {
             )
             .unwrap();
             wait("release").await;
+            if cancel {
+                // This parent has no engine. Require a reply for exactly the
+                // runner's live execution before transferring the parent.
+                let stopped = call(&client, &address, "lost", "cancel").await;
+                assert_eq!(stopped["target"], first["target"]);
+                assert_eq!(stopped["cancel_requested"], true);
+            }
             assert_stopped(
                 node.shutdown(ShutdownMode::Handoff).await.unwrap(),
                 ShutdownMode::Handoff,
@@ -500,6 +517,18 @@ fn live_parent_handoff_between_hosts() {
         let observed = call(&client, &address, "lost", "observe").await;
         let frame = call(&client, &address, "lost", "read/0").await;
         let live = jobs(&profile.image);
+        if cancel {
+            // Verify the remote effect before a retry or deletion can mask
+            // a lost stop. The new parent must recover the same revocation.
+            assert_eq!(observed["cancel_requested"], true);
+            assert_eq!(
+                docker(&["inspect", "--format", "{{.State.Running}}", &id]),
+                "false"
+            );
+            let replay = call(&client, &address, "lost", "cancel").await;
+            assert_eq!(replay["target"], observed["target"]);
+            assert_eq!(replay["cancel_requested"], true);
+        }
         assert_eq!(call(&client, &address, "lost", "retire").await, true);
         let retired = call(&client, &address, "lost", "allocation").await;
         assert_absent(&id);
@@ -510,7 +539,9 @@ fn live_parent_handoff_between_hosts() {
         let expected: Value = serde_json::from_slice(&fs::read("witness").unwrap()).unwrap();
         assert_eq!(owner, "runner");
         assert_eq!(live, id);
-        assert_eq!(observed["state"], "running");
+        if !cancel {
+            assert_eq!(observed["state"], "running");
+        }
         assert!(!observed["target"].is_null() && !frame.is_null());
         assert_eq!(expected, json!([allocation, observed["target"], frame]));
         assert_eq!(retired["state"], "deleted");
