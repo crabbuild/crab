@@ -60,6 +60,7 @@ import { CreateFile, DeleteFile, EditFile, UploadFiles } from "./files/editor";
 import { FileNavigation, FileTreePane } from "./files/navigation";
 import { ItemPane, ItemTitle, useOpenItems } from "./open-items";
 import { RepositoryTabs } from "./tabs";
+import { TreeSlot, TreeWorkspace } from "./tree/workspace";
 import { LatestCommit } from "./latest-commit";
 import { ForkSync } from "./fork-sync";
 import {
@@ -170,38 +171,58 @@ export function RepositoryPage({
     view,
     panes.some((item) => item.view !== "issues"),
   );
-  const shared = { ...refs, resolveSplit: open.resolveSplit };
-  const { navigationRevision } = resolveRevision(
-    url,
-    shared.visibleRefState.data,
-  );
+  // Hidden panes stop listening for resizes. Share the current layout so
+  // waking a pane cannot briefly rebuild the tree at its old row height.
+  const compactFiles = useMediaQuery("(max-width: 640px)");
+  const shared = { ...refs, compactFiles, resolveSplit: open.resolveSplit };
+  const current = resolveRevision(url, refs.visibleRefState.data);
+  const treeRevisions = new Set<string>();
+  if (current.rev && ["code", "blame", "create"].includes(view))
+    treeRevisions.add(current.rev);
   const issuesView = isIssueView(view);
   // Keep Activity boundaries in mount order. Moving an active boundary can
   // reconnect its effects and re-fetch the file just to reorder the strip.
-  panes.sort((a, b) => a.key - b.key);
+  const views = panes
+    .sort((a, b) => a.key - b.key)
+    .map((item) => {
+      const active = item.id === open.selected;
+      const location = active
+        ? current
+        : resolveRevision(item.url, refs.visibleRefState.data);
+      if (location.rev && ["code", "blame", "edit"].includes(item.view))
+        treeRevisions.add(location.rev);
+      return (
+        <ItemPane
+          key={item.key}
+          itemKey={item.key}
+          markEdited={open.markEdited}
+          active={active}
+        >
+          <RepositoryPane
+            {...props}
+            url={item.url}
+            shared={shared}
+            location={location}
+          />
+        </ItemPane>
+      );
+    });
   return (
     <>
       <RepositoryTabs
         repo={repo}
         route={route}
         url={url}
-        revision={navigationRevision}
+        revision={current.navigationRevision}
         issuesView={issuesView}
         open={open}
       />
-      {!open.selected && <RepositoryPane {...props} shared={shared} />}
-      <ItemTitle value={open.reportTitle}>
-        {panes.map((item) => (
-          <ItemPane
-            key={item.key}
-            itemKey={item.key}
-            markEdited={open.markEdited}
-            active={item.id === open.selected}
-          >
-            <RepositoryPane {...props} url={item.url} shared={shared} />
-          </ItemPane>
-        ))}
-      </ItemTitle>
+      <TreeWorkspace revisions={treeRevisions}>
+        {!open.selected && (
+          <RepositoryPane {...props} shared={shared} location={current} />
+        )}
+        <ItemTitle value={open.reportTitle}>{views}</ItemTitle>
+      </TreeWorkspace>
     </>
   );
 }
@@ -264,6 +285,7 @@ function resolveRevision(url: URL, visibleRefs: Refs | undefined) {
 }
 
 function RepositoryPane({
+  location: paneLocation,
   shared,
   repo,
   ownership,
@@ -275,10 +297,14 @@ function RepositoryPane({
   account,
   onRepositoryChanged,
 }: PageProps & {
+  location: ReturnType<typeof resolveRevision>;
   shared: ReturnType<typeof useRepositoryRefs> &
-    Pick<ReturnType<typeof useOpenItems>, "resolveSplit">;
+    Pick<ReturnType<typeof useOpenItems>, "resolveSplit"> & {
+      compactFiles: boolean;
+    };
 }) {
-  const { visibleRefState, setCreatedRefs, setDeletedRefs } = shared;
+  const { visibleRefState, setCreatedRefs, setDeletedRefs, compactFiles } =
+    shared;
   const visibleRefs = visibleRefState.data;
   const [syncedBranch, setSyncedBranch] = useState<string>();
 
@@ -289,7 +315,7 @@ function RepositoryPane({
     selected,
     rev,
     navigationRevision,
-  } = resolveRevision(url, visibleRefs);
+  } = paneLocation;
   const view = route?.view ?? "code";
   const publicReader = repo.public_read_only === true;
   const publicView =
@@ -329,7 +355,6 @@ function RepositoryPane({
   const path = route?.path ?? "";
   const kind = route?.kind ?? "Tree";
   const creatingFile = view === "create";
-  const compactFiles = useMediaQuery("(max-width: 640px)");
   const [showTree, setShowTree] = useState(creatingFile || Boolean(path));
   const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
   const treeOpener = useRef<HTMLElement | null>(null);
@@ -1221,28 +1246,30 @@ function RepositoryPane({
                                   </Button>
                                 )}
                               </div>
-                              {/* The tree can mount after a resize while a file
+                              <TreeSlot key={rev} rev={rev}>
+                                {/* The tree can mount after a resize while a file
                                   preview has active work. Keep its load local. */}
-                              <Suspense
-                                fallback={
-                                  <div className="notice" role="status">
-                                    <Spinner /> Loading files…
-                                  </div>
-                                }
-                              >
-                                <RepositoryTree
-                                  key={rev}
-                                  repo={repo}
-                                  rev={rev}
-                                  activePath={
-                                    path ? displayHex(path) : undefined
+                                <Suspense
+                                  fallback={
+                                    <div className="notice" role="status">
+                                      <Spinner /> Loading files…
+                                    </div>
                                   }
-                                  activePathHex={path || undefined}
-                                  touchTargets={compactFiles}
-                                  focusRequest={searchFocusRequest}
-                                  onSelect={selectEntry}
-                                />
-                              </Suspense>
+                                >
+                                  <RepositoryTree
+                                    key={compactFiles ? "touch" : "desktop"}
+                                    repo={repo}
+                                    rev={rev}
+                                    activePath={
+                                      path ? displayHex(path) : undefined
+                                    }
+                                    activePathHex={path || undefined}
+                                    touchTargets={compactFiles}
+                                    focusRequest={searchFocusRequest}
+                                    onSelect={selectEntry}
+                                  />
+                                </Suspense>
+                              </TreeSlot>
                             </FileTreePane>
                           )}
                           {dockTree && (

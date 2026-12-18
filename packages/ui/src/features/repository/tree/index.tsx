@@ -107,6 +107,31 @@ export function RepositoryTree({
     truncated: false,
   });
   const normalizedQuery = query.trim();
+  // The virtual list lives in Pierre's shadow root. Browsers reset its native
+  // scroll offset when the sidebar moves, even though the model survives.
+  const scrollTop = useRef(0);
+  useLayoutEffect(() => {
+    const viewport = model
+      .getFileTreeContainer()
+      ?.shadowRoot?.querySelector<HTMLElement>(
+        "[data-file-tree-virtualized-scroll]",
+      );
+    if (!viewport) return;
+    const remember = () => {
+      if (viewport.isConnected && viewport.clientHeight)
+        scrollTop.current = viewport.scrollTop;
+    };
+    viewport.addEventListener("scroll", remember);
+    // The parent attaches the portal after this layout effect.
+    const frame = requestAnimationFrame(() => {
+      if (viewport.isConnected && !viewport.scrollTop && scrollTop.current)
+        viewport.scrollTop = scrollTop.current;
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener("scroll", remember);
+    };
+  });
   const captureSearch = useRequestLifetime({
     scope: JSON.stringify([repo.id, rev, normalizedQuery]),
   });
@@ -277,10 +302,13 @@ export function RepositoryTree({
       if (!item) return;
       frame = requestAnimationFrame(() => {
         if (!operation.current()) return;
+        // Clicking a row already selected it. Only reveal paths reached by
+        // navigation, and leave the scroll position alone for visible rows.
+        if (model.getSelectedPaths()[0] === activePath) return;
         syncingSelection.current = true;
         item.select();
         syncingSelection.current = false;
-        model.scrollToPath(activePath, { offset: "center" });
+        model.scrollToPath(activePath, { offset: "nearest" });
       });
     })();
     return () => {
