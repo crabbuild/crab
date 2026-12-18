@@ -609,21 +609,33 @@ returns 204. Unknown runs and runs from a previous ownership epoch return
 
 #### Execution logs
 
-Repository writers can read one step at a time with
+Repository writers can read one page at a time with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs?cursor=0`.
-URL-encode the expanded ID from `jobs[].id` as one path segment (for example,
-`build[0]` becomes `build%5B0%5D`). Continue using the returned `next` cursor. A page contains
-`job`, `cursor`, `next`, `step`, `complete`, `eof` and the job log's
-current `sha256`. Each step has an exit status and separate stdout and
-stderr byte counts and lines. Only exact lines approved by the issuer
-can appear as text. Other lines read `[redacted]`.
+URL-encode the expanded ID from `jobs[].id` as one path segment.
+For example, `build[0]` becomes `build%5B0%5D`. Continue with the returned
+`next` cursor. A page contains `job`, `cursor`, `next`, `step`, `complete`,
+`eof`, `expires_ms` and the job log's current `sha256`.
 
-Before the first checkpoint, unknown jobs and unavailable logs return
-404. At the current end, `step` is null. A drained terminal stream seals
-the log (`complete`). The final page then has `eof: true`. Cancellation
-or collection failure can leave an incomplete log. Check the run state
-before polling again. Logs are stored with the attempt in ActionRun
-and have no separate retention timer.
+A step can span multiple pages. Group them by the zero-based `step.index`
+and append each stream in `step.part` order. A full group of 256 lines
+on either stream produces a page with `partial: true`, even if the command
+is still running. The final page of the step has `partial: false` and
+includes the exit code, or null for a skipped step. Byte counts are per
+page and stream. Only exact lines approved by the issuer can appear as
+text. Other lines read `[redacted]`.
+
+Unknown jobs, missing logs and positions past the current end return 404.
+At the current end, `step` is null. A drained terminal stream seals the
+log (`complete`). The final page then has `eof: true`. Cancellation or
+collection failure can leave an incomplete log. Check the run state
+before polling again.
+
+After retirement and terminal delivery, ActionRun sets `expires_ms` to
+30 days after acknowledgement, independently of source expiry. At that
+deadline reads return `expired: true`, the digest, completeness and page
+count. The cleanup alarm deletes the stored pages and frame checkpoints.
+A `purged: true` receipt confirms page deletion for the job. The run
+result stays available.
 
 #### Concurrency
 
