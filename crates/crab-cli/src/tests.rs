@@ -1270,3 +1270,72 @@ fn gc_grace_period_preserves_explicit_override() {
         }
     });
 }
+
+#[test]
+fn hosted_planning_commands_select_versioned_schemas_and_reject_ambiguous_writes() {
+    parse_cli_on_large_stack(|| {
+        let id = "0195434a-b17f-7b6b-b855-d0bf045dd621";
+        for line in [
+            "project list --org ID",
+            "project view ID",
+            "project template-list",
+            "project create --title Test",
+            "project edit ID --title Renamed --version 2",
+            "project close ID --version 2",
+            "project mark-template ID --version 2",
+            "project copy ID --version 3 -t Copy",
+            "project field-list ID",
+            "project field-create ID --version 1 --name Due --data-type date",
+            "project field-delete ID --version 2 --id ID",
+            "project item-list ID --cursor ID --revision 20",
+            "project item-create ID --title Draft",
+            "project item-add ID --issue 1",
+            "project item-edit ID --id ID --version 2 --status Todo",
+            "project item-delete ID --id ID --version 1",
+            "project link ID --org ID --version 1 --repository ID",
+            "project unlink ID --org ID --version 2 --repository ID",
+            "ruleset list -R dev/cli",
+            "ruleset view ID --inherited",
+            "ruleset check main",
+        ] {
+            let args = line.replace("ID", id);
+            let cmd = Cli::try_parse_from(
+                ["crab"]
+                    .into_iter()
+                    .chain(args.split_ascii_whitespace())
+                    .chain(["--json"]),
+            )
+            .unwrap()
+            .cmd
+            .unwrap();
+            let path = args
+                .split_ascii_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(".");
+            assert_eq!(cmd.schema_name(), format!("server.{path}"));
+            assert_eq!(cmd.output_mode(), OutputMode::Json);
+        }
+        for line in [
+            "project list --org ID -R a/b",
+            "project edit ID --version 1",
+            "project close ID",
+            "project field-create ID --version 1 --name Tag --data-type single-select",
+            "project item-add ID --issue 1 --pr 2",
+            "project item-add ID",
+            "project item-edit ID --id ID --title change",
+            "project item-edit ID --id ID --version 0 --title change",
+            "project item-delete ID --id ID",
+            "project item-list ID --revision 2",
+            "project delete ID",
+            "ruleset check",
+        ] {
+            let args = line.replace("ID", id);
+            assert!(
+                Cli::try_parse_from(["crab"].into_iter().chain(args.split_ascii_whitespace()))
+                    .is_err(),
+                "{line}"
+            );
+        }
+    });
+}

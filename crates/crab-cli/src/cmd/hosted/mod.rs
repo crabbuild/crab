@@ -12,9 +12,11 @@ mod label;
 mod pr;
 mod pr_review;
 mod pr_workflow;
+mod project;
 pub mod publication;
 mod repo;
 mod repo_admin;
+mod ruleset;
 mod source;
 mod xet;
 
@@ -82,6 +84,23 @@ pub enum Command {
         target: Target,
         #[command(subcommand)]
         action: pr::Pr,
+    },
+    /// Plan work in a repository or organization project.
+    Project {
+        #[command(flatten)]
+        target: Target,
+        /// Organization UUID instead of a repository.
+        #[arg(long, global = true, conflicts_with = "repo")]
+        org: Option<Uuid>,
+        #[command(subcommand)]
+        action: project::Project,
+    },
+    /// Inspect local and inherited repository rules.
+    Ruleset {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: ruleset::Ruleset,
     },
     /// Show personal issues and pull requests across accessible repositories.
     Status {
@@ -249,6 +268,8 @@ impl Command {
             | Self::Org { options, .. } => OutputMode::from_flags(options.json, false),
             Self::Label { target, .. }
             | Self::Issue { target, .. }
+            | Self::Project { target, .. }
+            | Self::Ruleset { target, .. }
             | Self::Pr { target, .. }
             | Self::Search { target, .. } => OutputMode::from_flags(target.options.json, false),
             Self::Api(_) => OutputMode::Text,
@@ -271,6 +292,8 @@ impl Command {
             Self::Label { action, .. } => action.schema(),
             Self::Issue { action, .. } => action.schema(),
             Self::Pr { action, .. } => action.schema(),
+            Self::Project { action, .. } => action.schema(),
+            Self::Ruleset { action, .. } => action.schema(),
             Self::Search { action, .. } => action.schema(),
             Self::Status { .. } => "server.status",
             Self::Api(_) => "server.api",
@@ -299,6 +322,12 @@ impl Command {
                 schema,
                 action.run(&target.resolve(&snapshot()?).await?).await?,
             ),
+            Self::Project {
+                target,
+                org,
+                action,
+            } => action.run(&target, org, schema).await,
+            Self::Ruleset { target, action } => action.run(&target, schema).await,
             Self::Search { target, action } => action.run(&target, schema).await,
             Self::Status { options, feed } => feed.run(&options, schema).await,
             Self::Pr { target, action } => action.run(&target, schema).await,

@@ -9,7 +9,28 @@ import uuid
 def collaborate(root, env, alice, first, bob, second, *, scenario):
     team = f"/api/organizations/{alice.team}"
     alice.request(f"{team}/invitations/{bob.actor}", dict(version=0, role="member"), "PUT")
-    bob.request(f"{team}/invitation", dict(version=1, accept=True), "POST")
+    invitation = f"{team}/invitation"
+    decision = dict(version=1, accept=True)
+    try:
+        accepted = bob.request(invitation, decision, "POST")
+    except ValueError as error:
+        if error.args != ("POST", invitation, 504):
+            raise
+        # The detached catalog write can still hold the policy lease after a
+        # timeout. Reuse its exact version so decide_locked can recover it.
+        print("Invitation timed out. Recovering the same decision.", flush=True)
+        for delay in (1, 2, 4, 8, 16):
+            time.sleep(delay)
+            try:
+                accepted = bob.request(invitation, decision, "POST")
+                break
+            except ValueError as busy:
+                if busy.args != ("POST", invitation, 429):
+                    raise
+        else:
+            raise
+    assert accepted["recipient"] == bob.actor and accepted["state"] == "accepted"
+    assert accepted["version"] == decision["version"] + 1
     policy = dict(version=0, member_creation=True, baseline="write")
     if scenario == "repo-admin":
         policy.update(private_forks=True, baseline="read")
@@ -74,6 +95,10 @@ def collaborate(root, env, alice, first, bob, second, *, scenario):
     if scenario == "repo-admin":
         from hosted_admin import exercise
         return exercise(a, b, alice, bob)
+
+    if scenario == "planning":
+        from hosted_planning import exercise
+        return exercise(a, b, alice)
 
     if scenario == "discovery":
         from hosted_discovery import exercise

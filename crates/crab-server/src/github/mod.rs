@@ -12,6 +12,7 @@ mod graphql;
 mod ids;
 mod native;
 mod objects;
+mod planning;
 mod repository_admin;
 mod rest;
 
@@ -98,6 +99,7 @@ pub(crate) fn routes(dispatch: Dispatch) -> Router<Arc<Server>> {
         .merge(repository_admin::routes())
         .merge(collaboration::routes())
         .merge(discovery::routes())
+        .merge(planning::routes())
         .route(
             "/api/graphql",
             post(graphql).layer(DefaultBodyLimit::max(MAX_GRAPHQL_BODY_BYTES)),
