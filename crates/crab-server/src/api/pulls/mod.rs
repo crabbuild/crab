@@ -303,6 +303,14 @@ async fn pull_view<'a>(
     let assignees = Selection::load(server, principal, repo, pull.assignees.iter()).await?;
     let can_write = assignees.principal.can_write(repo.id);
     let can_triage = assignees.principal.can_triage(repo.id);
+    // A disconnected merge worker may still finish. Only the submitting
+    // writer can attribute a pending or completed merge to their request.
+    let merge_request_id = pull
+        .merge
+        .as_ref()
+        .or(pull.merge_pending.as_ref())
+        .filter(|merge| can_write && actor.is_some_and(|actor| same_author(&merge.author, actor)))
+        .map(|merge| &merge.request_id);
     let same_author = actor.is_some_and(|actor| same_author(&pull.author, actor));
     let can_write_head = if can_write
         && pull.state == PullState::Open
@@ -390,6 +398,7 @@ async fn pull_view<'a>(
             "checks": requirements.checks.iter().map(|check| check.view(head_oid)).collect::<Vec<_>>(),
             "satisfied": requirements.satisfied,
         },
+        "merge_request_id": merge_request_id,
         "merge": pull.merge.as_ref().map(|merge| json!({
             "author": authors.view(&merge.author),
             "method": merge.method,

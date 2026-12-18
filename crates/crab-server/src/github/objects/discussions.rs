@@ -1196,6 +1196,9 @@ impl Object<Context> for PullRequest {
             }),
             "closed" => R::leaf(state != "open"),
             "merged" => R::leaf(state == "merged"),
+            "crabMergeRequestId" => {
+                R::Leaf(self.detail(context).await?["merge_request_id"].clone())
+            }
             "closedAt" => R::Leaf(timestamp(&row["closed_at"])),
             "mergedAt" => R::Leaf(timestamp(&row["merged_at"])),
             "createdAt" | "publishedAt" => R::Leaf(timestamp(&row["created_at"])),
@@ -1254,6 +1257,9 @@ impl Object<Context> for PullRequest {
             "mergeable" => R::leaf("UNKNOWN"),
             "mergeStateStatus" => R::leaf(merge_state_status(self.detail(context).await?)),
             "reviewDecision" => R::Leaf(review_decision(self.detail(context).await?)),
+            // A list row owns its state. Looking up every open PR adds a
+            // detail read per row and can mix in a later merge.
+            "mergeCommit" | "mergedBy" if state != "merged" => R::null(),
             "mergeCommit" => match self.detail(context).await?["merge"]["commit_oid"].as_str() {
                 Some(oid) => R::object(Commit::new(&self.repository, oid.to_owned(), None)),
                 None => R::null(),
@@ -1954,19 +1960,13 @@ pub(super) async fn issues(
     .await?;
     let nodes = items
         .into_iter()
-        .map(|item| {
-            (
-                Arc::new(Issue::new(repository, item, false)) as Arc<dyn Object<Context>>,
-                next.clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    Ok(R::object(Connection::new(
+        .map(|item| Arc::new(Issue::new(repository, item, false)) as Arc<dyn Object<Context>>);
+    Ok(R::object(Connection::native_page(
         "IssueConnection",
         "IssueEdge",
         nodes,
         usize::try_from(total).unwrap_or(usize::MAX),
-        next.is_some(),
+        next,
     )))
 }
 
@@ -1989,21 +1989,15 @@ pub(super) async fn pull_requests(
         }
         _ => total,
     };
-    let nodes = items
-        .into_iter()
-        .map(|item| {
-            (
-                Arc::new(PullRequest::new(repository, item, false)) as Arc<dyn Object<Context>>,
-                next.clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    Ok(R::object(Connection::new(
+    let nodes = items.into_iter().map(|item| {
+        Arc::new(PullRequest::new(repository, item, false)) as Arc<dyn Object<Context>>
+    });
+    Ok(R::object(Connection::native_page(
         "PullRequestConnection",
         "PullRequestEdge",
         nodes,
         usize::try_from(total).unwrap_or(usize::MAX),
-        next.is_some(),
+        next,
     )))
 }
 
@@ -2052,24 +2046,21 @@ pub(super) async fn search(context: &Context, field: &Field<'_>) -> Result<R> {
     let q = terms.join(" ");
     let (items, next, total) =
         discussion_page(context, &repository.api("issues"), &q, sort, &page, None).await?;
-    let nodes = items
-        .into_iter()
-        .map(|item| {
-            let node: Arc<dyn Object<Context>> = if item["kind"] == "pull" {
-                Arc::new(PullRequest::new(&repository, item, false))
-            } else {
-                Arc::new(Issue::new(&repository, item, false))
-            };
-            (node, next.clone().unwrap_or_default())
-        })
-        .collect();
+    let nodes = items.into_iter().map(|item| {
+        let node: Arc<dyn Object<Context>> = if item["kind"] == "pull" {
+            Arc::new(PullRequest::new(&repository, item, false))
+        } else {
+            Arc::new(Issue::new(&repository, item, false))
+        };
+        node
+    });
     Ok(R::object(
-        Connection::new(
+        Connection::native_page(
             "SearchResultItemConnection",
             "SearchResultItemEdge",
             nodes,
             usize::try_from(total).unwrap_or(usize::MAX),
-            next.is_some(),
+            next,
         )
         .scalar("issueCount", total)
         .scalar("codeCount", 0)

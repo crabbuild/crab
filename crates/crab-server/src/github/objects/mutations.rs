@@ -700,8 +700,19 @@ async fn pull_state(
         .ok_or_else(|| missing(&id))
 }
 
+fn request_id(input: &Map<String, Value>) -> Result<Uuid> {
+    match string(input, "crabRequestId") {
+        Some(value) => Uuid::parse_str(value)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| FieldError::unprocessable("Invalid request ID")),
+        None => Ok(Uuid::now_v7()),
+    }
+}
+
 async fn merge_pull(context: &Context, input: &Map<String, Value>) -> Result<PullRequest> {
     let (repository, number, id) = pull_subject(context, input).await?;
+    let request_id = request_id(input)?;
     let method = match string(input, "mergeMethod").unwrap_or("MERGE") {
         "SQUASH" => "squash",
         "REBASE" => "rebase",
@@ -727,13 +738,13 @@ async fn merge_pull(context: &Context, input: &Map<String, Value>) -> Result<Pul
             expected.unwrap_or_default()
         )));
     }
-    send(
+    let merged = send(
         context,
         Method::POST,
         &repository,
         format!("pulls/{number}/merge"),
         json!({
-            "request_id": Uuid::now_v7(),
+            "request_id":request_id,
             "version": detail["version"],
             "method": method,
             "base_oid": detail["base_oid"],
@@ -742,9 +753,12 @@ async fn merge_pull(context: &Context, input: &Map<String, Value>) -> Result<Pul
         }),
     )
     .await?;
-    PullRequest::find(context, &repository, number)
-        .await?
-        .ok_or_else(|| missing(&id))
+    // The native merge returns the complete pull view at publication.
+    // A separate lookup can observe a subsequent branch change.
+    if merged["number"] != number || merged["state"] != "merged" {
+        return Err(missing(&id));
+    }
+    Ok(PullRequest::new(&repository, merged, true))
 }
 
 async fn add_review(context: &Context, input: &Map<String, Value>) -> Result<Review> {
@@ -918,7 +932,7 @@ async fn create_repository(
         None => "/api/repos/creation".to_owned(),
     };
     let body = json!({
-        "request_id": Uuid::now_v7(),
+        "request_id": request_id(input)?,
         "name": name,
         "description": string(input, "description").unwrap_or_default(),
         "visibility": visibility,
@@ -930,5 +944,10 @@ async fn create_repository(
         .native
         .send(Method::POST, &path, None, Some(&body))
         .await?;
-    Repository::find(context, text(&created, "owner"), text(&created, "name")).await
+    let repo = Repository::find(context, text(&created, "owner"), text(&created, "name")).await?;
+    // A rename and immediate name reuse must never redirect the creation response.
+    if created["id"] != repo.id.to_string() {
+        return Err(crate::github::unavailable().into());
+    }
+    Ok(repo)
 }

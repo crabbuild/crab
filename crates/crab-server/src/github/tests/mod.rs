@@ -617,13 +617,24 @@ async fn tokens_push_over_github_style_urls_and_drive_pull_requests() {
     );
     assert!(diff.contains("+Now with docs.\n"), "{diff}");
 
-    data(
+    let receipt = uuid::Uuid::now_v7();
+    let publication=data(
         &h,
         &token,
-        "mutation PullRequestMerge($input:MergePullRequestInput!){mergePullRequest(input: $input){clientMutationId}}",
-        json!({"input": {"pullRequestId": pull_id, "mergeMethod": "MERGE", "expectedHeadOid": detail["headRefOid"]}}),
+        "mutation PullRequestMerge($input:MergePullRequestInput!){mergePullRequest(input: $input){pullRequest { crabMergeRequestId merged mergeCommit {oid} }}}",
+        json!({"input": {"pullRequestId": pull_id, "mergeMethod": "MERGE", "expectedHeadOid": detail["headRefOid"],"crabRequestId":receipt}}),
     )
     .await;
+    let confirmed=data(&h,&token,
+        "{repository(owner:\"alice\",name:\"tools\"){pullRequest(number:1){crabMergeRequestId merged mergeCommit {oid}}}}",json!({})).await;
+    assert_eq!(
+        publication["mergePullRequest"]["pullRequest"]["crabMergeRequestId"],
+        receipt.to_string()
+    );
+    assert_eq!(
+        confirmed["repository"]["pullRequest"],
+        publication["mergePullRequest"]["pullRequest"]
+    );
     let merged: Value = rest(&h, &token, Method::GET, "/repos/alice/tools/pulls/1", None)
         .await
         .json()

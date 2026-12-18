@@ -56,7 +56,7 @@ impl Label {
 
     pub(super) async fn run(self, repo: &Repository<'_>) -> Result<Value> {
         match self {
-            Self::List(size) => labels(repo, size.limit).await,
+            Self::List(size) => labels(repo, size.limit, size.after.as_deref()).await,
             Self::Create {
                 name,
                 color,
@@ -87,12 +87,12 @@ impl Label {
     }
 }
 
-async fn labels(repo: &Repository<'_>, limit: u32) -> Result<Value> {
+async fn labels(repo: &Repository<'_>, limit: u32, after: Option<&str>) -> Result<Value> {
     repo.pages(
         "",
         "labels(first:$first,after:$after)",
         "id name color description",
-        json!({}),
+        json!({"after":after}),
         limit,
     )
     .await
@@ -154,7 +154,7 @@ async fn clone_labels(repo: &Repository<'_>, source: &str, force: bool) -> Resul
         client: super::Client::new(repo.client.host, &repo.login.token)?,
         login: repo.login,
     };
-    let (from, to) = tokio::try_join!(labels(&source, 100), labels(repo, 1000))?;
+    let (from, to) = tokio::try_join!(labels(&source, 100, None), labels(repo, 1000, None))?;
     let items = from["items"]
         .as_array()
         .ok_or(Error::Invalid("Invalid source labels"))?;

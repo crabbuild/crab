@@ -781,13 +781,13 @@ async fn create_organization(
 pub(crate) struct HubInitialAttributes;
 
 #[derive(Clone)]
-struct InitialFiles {
-    add_readme: bool,
-    hub_attributes: bool,
-    gitignore_template: Option<String>,
-    license_template: Option<String>,
-    repo_name: String,
-    description: String,
+pub(crate) struct InitialFiles {
+    pub(crate) add_readme: bool,
+    pub(crate) hub_attributes: bool,
+    pub(crate) gitignore_template: Option<String>,
+    pub(crate) license_template: Option<String>,
+    pub(crate) repo_name: String,
+    pub(crate) description: String,
 }
 
 impl InitialFiles {
@@ -800,6 +800,52 @@ impl InitialFiles {
             repo_name: input.name.clone(),
             description: input.description.trim().to_owned(),
         }
+    }
+
+    // Recovery rebuilds the same commit bytes at the observed
+    // Git timestamp. A branch created by another writer is insufficient.
+    pub(crate) fn commit(
+        &self,
+        actor: &crate::auth::Identity,
+        seconds: u64,
+        owner: &str,
+        organization: bool,
+    ) -> app::Result<crate::git::templates::InitialCommit> {
+        let year = crate::git::templates::utc_year(seconds);
+        let name = actor.name.trim();
+        let holder = if organization || name.is_empty() {
+            owner
+        } else {
+            name
+        };
+        let mut owned_files = Vec::new();
+        if self.hub_attributes {
+            owned_files.push((
+                ".gitattributes",
+                crate::huggingface::INITIAL_ATTRIBUTES.as_bytes().to_vec(),
+            ));
+        }
+        if self.add_readme {
+            owned_files.push((
+                "README.md",
+                crate::git::templates::readme_content(&self.repo_name, &self.description)
+                    .into_bytes(),
+            ));
+        }
+        if let Some(template) = &self.gitignore_template {
+            let content = crate::git::templates::gitignore_content(template).ok_or(
+                app::Error::Invalid("Choose a supported .gitignore template"),
+            )?;
+            owned_files.push((".gitignore", content.as_bytes().to_vec()));
+        }
+        if let Some(spdx) = &self.license_template {
+            let content = crate::git::templates::license_content(spdx, year, holder)
+                .ok_or(app::Error::Invalid("Choose a supported license template"))?;
+            owned_files.push(("LICENSE", content.into_bytes()));
+        }
+
+        crate::git::templates::build_initial_commit(&owned_files, actor, seconds)
+            .map_err(|error| app::Error::InitialCommitObject(Box::new(error)))
     }
 
     fn is_empty(&self) -> bool {
@@ -987,47 +1033,12 @@ async fn publish_initial_commit(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let year = crate::git::templates::utc_year(seconds);
-    let holder = if repository.organization.is_some() {
-        repository.config.owner.clone()
-    } else {
-        let name = actor.name.trim();
-        if name.is_empty() {
-            repository.config.owner.clone()
-        } else {
-            name.to_owned()
-        }
-    };
-
-    let mut owned_files = Vec::new();
-    if initial.hub_attributes {
-        owned_files.push((
-            ".gitattributes",
-            crate::huggingface::INITIAL_ATTRIBUTES.as_bytes().to_vec(),
-        ));
-    }
-    if initial.add_readme {
-        owned_files.push((
-            "README.md",
-            crate::git::templates::readme_content(&initial.repo_name, &initial.description)
-                .into_bytes(),
-        ));
-    }
-    if let Some(template) = &initial.gitignore_template {
-        let content = crate::git::templates::gitignore_content(template).ok_or(
-            app::Error::Invalid("Choose a supported .gitignore template"),
-        )?;
-        owned_files.push((".gitignore", content.as_bytes().to_vec()));
-    }
-    if let Some(spdx) = &initial.license_template {
-        let content = crate::git::templates::license_content(spdx, year, &holder)
-            .ok_or(app::Error::Invalid("Choose a supported license template"))?;
-        owned_files.push(("LICENSE", content.into_bytes()));
-    }
-
-    let (commit_oid, objects) =
-        crate::git::templates::build_initial_commit(&owned_files, &actor, seconds)
-            .map_err(|error| app::Error::InitialCommitObject(Box::new(error)))?;
+    let (commit_oid, objects) = initial.commit(
+        &actor,
+        seconds,
+        &repository.config.owner,
+        repository.organization.is_some(),
+    )?;
 
     crate::git::receive::publish_objects(
         Arc::clone(server),
@@ -1059,27 +1070,45 @@ async fn publish(
     default_branch: String,
     initial: InitialFiles,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
-    let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
+    // Keep activation and the requested initial commit in one tracked task.
+    // Losing the HTTP response must not strand a new repository between them.
     let worker = Arc::clone(server);
-    let init_branch = default_branch.clone();
-    let result = server
+    let principal = principal.clone();
+    server
         .receives
         .spawn(async move {
-            if record.application == RepositoryApplicationState::EmptyCellPending {
-                catalog.initialize_git(&record, &init_branch, true).await?;
-                worker
-                    .initialize_catalog_repository(
-                        record.id,
-                        RepositoryApplicationState::EmptyCellPending,
-                    )
-                    .await?;
-            }
-            let (document, _) = catalog.load().await?;
-            worker.install_catalog(document).await?;
-            Ok::<_, crate::Error>(record)
+            finish_publication(&worker, &principal, record, default_branch, initial).await
         })
         .await
         .map_err(|error| app::Error::Cell(crate::cells::Error::sdk(error)))?
+}
+
+async fn finish_publication(
+    server: &Arc<Server>,
+    principal: &Principal,
+    result: CatalogRecord,
+    default_branch: String,
+    initial: InitialFiles,
+) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
+    let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
+    let setup = async {
+        if result.application == RepositoryApplicationState::EmptyCellPending {
+            catalog
+                .initialize_git(&result, &default_branch, true)
+                .await?;
+            server
+                .initialize_catalog_repository(
+                    result.id,
+                    RepositoryApplicationState::EmptyCellPending,
+                )
+                .await?;
+        }
+        let (document, _) = catalog.load().await?;
+        server.install_catalog(document).await?;
+        Ok::<_, crate::Error>(())
+    };
+    setup
+        .await
         .map_err(|error| app::Error::RepositorySetup(Box::new(error)))?;
     let key = (result.owner.clone(), result.name.clone());
     let repository = server

@@ -163,7 +163,12 @@ impl Issue {
             | Self::Close { number, .. }
             | Self::Reopen { number } => *number,
         };
-        let issue = repo.item(Kind::Issue, number).await?;
+        let fields = if matches!(self, Self::View { .. } | Self::Edit { .. }) {
+            format!("{SUMMARY} {DETAILS}")
+        } else {
+            "id number".to_owned()
+        };
+        let issue = repo.item(Kind::Issue, number, &fields).await?;
         let id = field(&issue, "id")?;
         match self {
             Self::Comment { body, .. } => repo.comment(id, &body).await,

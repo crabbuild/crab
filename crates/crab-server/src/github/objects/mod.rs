@@ -248,6 +248,7 @@ pub(super) struct Connection {
     nodes: Vec<(Arc<dyn Object<Context>>, String)>,
     total: usize,
     has_next: bool,
+    continuation: Option<String>,
     // Count fields of specialized connections such as search results.
     scalars: serde_json::Map<String, Value>,
     lists: Vec<(&'static str, &'static str, Vec<Value>)>,
@@ -267,9 +268,28 @@ impl Connection {
             nodes,
             total,
             has_next,
+            continuation: None,
             scalars: serde_json::Map::new(),
             lists: Vec::new(),
         }
+    }
+
+    // A filtered native scan can advance without returning an edge. Keep
+    // that boundary so a caller can resume after an empty page.
+    pub(super) fn native_page(
+        typename: &'static str,
+        edge: &'static str,
+        items: impl IntoIterator<Item = Arc<dyn Object<Context>>>,
+        total: usize,
+        next: Option<String>,
+    ) -> Self {
+        let nodes = items
+            .into_iter()
+            .map(|node| (node, next.clone().unwrap_or_default()))
+            .collect();
+        let mut page = Self::new(typename, edge, nodes, total, next.is_some());
+        page.continuation = next;
+        page
     }
 
     /// Slices an already complete, ordered list into the requested page.
@@ -362,7 +382,7 @@ impl Object<Context> for Connection {
                     "hasNextPage": self.has_next,
                     "hasPreviousPage": false,
                     "startCursor": self.nodes.first().map(|(_, cursor)| cursor),
-                    "endCursor": self.nodes.last().map(|(_, cursor)| cursor),
+                    "endCursor": self.continuation.as_ref().or_else(|| self.nodes.last().map(|(_, cursor)| cursor)),
                 }),
             )),
             "totalCount" => R::leaf(self.total),

@@ -46,37 +46,47 @@ fn safe_prefix(bytes: &[u8], token: &[u8]) -> Result<usize> {
 
 // A 202 carries indexing metadata, even on the binary blob endpoint.
 // Respect the server's delay without resetting the original read deadline.
-async fn read_when_ready(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+async fn read_when_ready(
+    request: reqwest::RequestBuilder,
+    indexing: bool,
+) -> Result<reqwest::Response> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    for attempt in 0..=2 {
+    let mut attempt = 0;
+    loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
         let response = request
             .try_clone()
             .ok_or(Error::Invalid("Expected a bodyless read"))?
             .timeout(remaining)
             .send()
             .await?;
-        if response.status() != StatusCode::ACCEPTED {
+        // Retry one gateway failure before accepting any bytes. Only
+        // bodyless typed reads enter here, never Git or API mutations.
+        let gateway = response.status() == StatusCode::BAD_GATEWAY && attempt == 0;
+        if !gateway && (!indexing || response.status() != StatusCode::ACCEPTED) {
             return Ok(response);
         }
-        let Some(seconds) = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-        else {
-            break;
+        let delay = match response.headers().get(reqwest::header::RETRY_AFTER) {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(Duration::from_secs),
+            None if gateway => Some(Duration::from_millis(250)),
+            None => None,
         };
-        let delay = Duration::from_secs(seconds);
-        if attempt == 2 || delay >= deadline.saturating_duration_since(tokio::time::Instant::now())
-        {
-            break;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(delay) = delay.filter(|d| *d < remaining && attempt < 2) {
+            tokio::time::sleep(delay).await;
+            if tokio::time::Instant::now() < deadline {
+                attempt += 1;
+                continue;
+            }
         }
-        drop(response);
-        tokio::time::sleep(delay).await;
+        if gateway {
+            return Ok(response);
+        }
+        break;
     }
     Err(Error::Rejected(
         202,
@@ -98,8 +108,8 @@ impl<'a> Client<'a> {
         expected: Option<StatusCode>,
         accept: Option<&str>,
     ) -> Result<(reqwest::Response, Vec<String>)> {
-        let discovery = method == Method::GET
-            && expected == Some(StatusCode::OK)
+        let read = method == Method::GET && body.is_none() && expected == Some(StatusCode::OK);
+        let discovery = read
             && (path.contains("/browse/")
                 || path.starts_with("/api/v3/crab/search/")
                 || path.starts_with("/api/v3/crab/status?"));
@@ -112,8 +122,8 @@ impl<'a> Client<'a> {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
         }
-        let response = if discovery {
-            read_when_ready(request).await?
+        let response = if read {
+            read_when_ready(request, discovery).await?
         } else {
             request.send().await?
         };
@@ -347,11 +357,19 @@ impl<'a> Client<'a> {
     }
 
     pub async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        Ok(self.graphql_page(query, variables).await?.0)
+    }
+
+    pub async fn graphql_page(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<(Value, Vec<String>)> {
         let body = serde_json::to_vec(&serde_json::json!({"query":query,"variables":variables}))?;
         if body.len() > 512 * 1024 {
             return Err(Error::Input("GraphQL request exceeds 512 KiB"));
         }
-        let data = self
+        let (data, scopes) = self
             .send(
                 Method::POST,
                 "/api/graphql",
@@ -359,8 +377,7 @@ impl<'a> Client<'a> {
                 Some(StatusCode::OK),
                 None,
             )
-            .await?
-            .0;
+            .await?;
         let mut response: Value = serde_json::from_slice(&data)?;
         if response
             .get("errors")
@@ -374,7 +391,7 @@ impl<'a> Client<'a> {
         if !response["data"].is_object() {
             return Err(Error::Invalid("Missing GraphQL result"));
         }
-        Ok(response["data"].take())
+        Ok((response["data"].take(), scopes))
     }
 
     pub async fn viewer(&self) -> Result<Viewer> {
@@ -409,13 +426,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn an_indexing_body_is_never_treated_as_a_file() {
+    async fn reads_bound_gateway_retries_and_never_stream_indexing_responses() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/blob", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             for status in [
+                "502 Bad Gateway",
+                "200 OK",
+                "502 Bad Gateway",
+                "502 Bad Gateway",
                 "202 Accepted",
                 "200 OK",
                 "202 Accepted",
@@ -433,10 +454,14 @@ mod tests {
             }
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let response = read_when_ready(client.get(&url)).await.unwrap();
+        for expected in [StatusCode::OK, StatusCode::BAD_GATEWAY] {
+            let response = read_when_ready(client.get(&url), false).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let response = read_when_ready(client.get(&url), true).await.unwrap();
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"200 OK");
         assert!(matches!(
-            read_when_ready(client.get(&url)).await,
+            read_when_ready(client.get(&url), true).await,
             Err(Error::Rejected(202, _))
         ));
         server.await.unwrap();

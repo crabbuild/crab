@@ -1,6 +1,6 @@
 use super::{
     Error, Result,
-    collaboration::{Kind, List, PULL_FIELDS, Repository, Target, field},
+    collaboration::{DETAILS, Kind, List, PULL_FIELDS, Repository, Target, field},
     git,
     pr_workflow::{self, Workflow},
     repo, snapshot,
@@ -185,10 +185,17 @@ impl Pr {
             | Self::Review { selector: s, .. }
             | Self::Merge { selector: s, .. } => s.pr.as_deref(),
         };
+        let fields = match &self {
+            Self::View(_) | Self::Status | Self::Checkout(_) | Self::Merge { .. } => {
+                format!("{PULL_FIELDS} {DETAILS} crabMergeRequestId")
+            }
+            _ => "id number headOid:headRefOid headRefName headRepository { nameWithOwner }"
+                .to_owned(),
+        };
         let (number, inspected) = if let Some(reference) = selector {
             (parse_number(reference, repo.client.host, &repo.full)?, None)
         } else {
-            let (number, inspected) = current(&repo).await?;
+            let (number, inspected) = current(&repo, &fields).await?;
             (number, Some(inspected))
         };
         if matches!(self, Self::Diff(_)) {
@@ -209,7 +216,7 @@ impl Pr {
         // Looking it up again here could silently select a newer push.
         let pr = match inspected {
             Some(pr) => pr,
-            None => repo.item(Kind::Pull, number).await?,
+            None => repo.item(Kind::Pull, number, &fields).await?,
         };
         target.print(schema, self.execute(&repo, number, pr).await?)
     }
@@ -468,37 +475,120 @@ async fn require_checkout(repo: &Repository<'_>) -> Result<()> {
     Ok(())
 }
 
-async fn current(repo: &Repository<'_>) -> Result<(u32, Value)> {
+async fn current(repo: &Repository<'_>, fields: &str) -> Result<(u32, Value)> {
     require_checkout(repo).await?;
     let branch = git::local(&["symbolic-ref", "--short", "HEAD"]).await?;
-    let data = repo
+    // Two matching heads already prove ambiguity. Use the selected row for
+    // the operation so another push cannot replace the inspected head.
+    let mut data = repo
         .pages(
             "$branch:String!",
             "pullRequests(states:[OPEN],headRefName:$branch,first:$first,after:$after)",
-            "number headRefName headRepository { nameWithOwner }",
+            fields,
             json!({"branch":branch}),
-            100,
+            2,
         )
         .await?;
+    let (number, remote) = unique_head(&mut data, &repo.full, &branch)?;
+    let local = git::local(&["rev-parse", "HEAD"]).await?;
+    require_head(field(&remote, "headOid")?, &local)?;
+    Ok((number, remote))
+}
+
+fn unique_head(data: &mut Value, full: &str, branch: &str) -> Result<(u32, Value)> {
+    let complete = data["hasMore"] == false;
     let items = data["items"]
-        .as_array()
+        .as_array_mut()
         .ok_or(Error::Invalid("Invalid pull request collection"))?;
-    let [item] = items.as_slice() else {
+    if !complete || items.len() != 1 {
         return Err(Error::Input(
             "No unique open pull request. Specify its number.",
         ));
-    };
-    if item["headRepository"]["nameWithOwner"] != repo.full || item["headRefName"] != branch {
+    }
+    let item = items[0].take();
+    if item["headRepository"]["nameWithOwner"] != full || item["headRefName"] != branch {
         return Err(Error::Input("Specify the pull request number for a fork"));
     }
     let number = item["number"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
         .ok_or(Error::Invalid("Invalid pull request number"))?;
-    let local = git::local(&["rev-parse", "HEAD"]).await?;
-    let remote = repo.item(Kind::Pull, number).await?;
-    require_head(field(&remote, "headOid")?, &local)?;
-    Ok((number, remote))
+    field(&item, "id")?;
+    Ok((number, item))
+}
+
+fn matches_merge(row: &Value, pr: &Value, request: &str) -> bool {
+    row["crabMergeRequestId"] == request
+        && row["number"] == pr["number"]
+        && row["id"] == pr["id"]
+        && row["headOid"] == pr["headOid"]
+}
+
+async fn publish_merge(
+    repo: &Repository<'_>,
+    pr: &Value,
+    number: u32,
+    method: &str,
+) -> Result<Value> {
+    let request = uuid::Uuid::now_v7().to_string();
+    let input = json!({
+        "pullRequestId":field(pr,"id")?, "expectedHeadOid":field(pr,"headOid")?,
+        "mergeMethod":method, "crabRequestId":request,
+    });
+    let fields = format!("{PULL_FIELDS} body crabMergeRequestId");
+    let source = match repo
+        .mutate(
+            "mergePullRequest",
+            input,
+            &format!("pullRequest {{ {fields} }}"),
+        )
+        .await
+    {
+        Ok(mut result) if matches_merge(&result["pullRequest"], pr, &request) => {
+            return Ok(result["pullRequest"].take());
+        }
+        Ok(_) => Error::Invalid("Unexpected merge result"),
+        Err(
+            error @ (Error::Transport(_)
+            | Error::Rejected(200 | 500..=599, _)
+            | Error::Decode(_)
+            | Error::Invalid(_)),
+        ) => error,
+        Err(error) => return Err(error),
+    };
+
+    // Publication can outlive the HTTP request. Observe only this writer's
+    // exact merge. Never replay the mutation or clean up a concurrent merge.
+    let observe = async {
+        for delay in [0, 1, 2, 4, 8, 8] {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            let row = repo.item(Kind::Pull, number, &fields).await.ok()?;
+            if !matches_merge(&row, pr, &request) {
+                break;
+            }
+            if row["merged"] == true {
+                return Some(row);
+            }
+            if row["state"] != "OPEN" {
+                break;
+            }
+        }
+        None
+    };
+    if let Ok(Some(row)) = tokio::time::timeout(std::time::Duration::from_secs(30), observe).await {
+        return Ok(row);
+    }
+    Err(Error::Unknown {
+        url: format!(
+            "https://{}/{}/pull/{number}?request_id={request}",
+            repo.client.host, repo.full
+        ),
+        observation: "Merge unconfirmed. Check crabMergeRequestId with pr view --json.",
+        source: Box::new(source),
+    })
 }
 
 async fn merge(
@@ -527,12 +617,7 @@ async fn merge(
         // A retry following a partial result must never submit another merge.
         pr.clone()
     } else {
-        change(
-            repo,
-            "mergePullRequest",
-            json!({"pullRequestId":field(pr,"id")?,"expectedHeadOid":oid,"mergeMethod":method}),
-        )
-        .await?
+        publish_merge(repo, pr, number, method).await?
     };
     if result["id"] != pr["id"] || result["merged"] != true || result["state"] != "MERGED" {
         return Err(Error::Invalid(
@@ -684,6 +769,37 @@ async fn check_pages(repo: &Repository<'_>, number: u32, oid: &str) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_confirmation_binds_the_request_to_the_reviewed_pull_and_head() {
+        let pr = json!({"number":1,"id":"pull","headOid":"reviewed"});
+        let mut result = pr.clone();
+        result["crabMergeRequestId"] = json!("receipt");
+        assert!(matches_merge(&result, &pr, "receipt"));
+        for key in ["id", "number", "headOid", "crabMergeRequestId"] {
+            let mut changed = result.clone();
+            changed[key] = Value::Null;
+            assert!(!matches_merge(&changed, &pr, "receipt"), "{key}");
+        }
+    }
+
+    #[test]
+    fn branch_selection_rejects_incomplete_duplicate_and_fork_heads() {
+        let row = json!({"number":1,"id":"p1","headRepository":{"nameWithOwner":"a/b"},"headRefName":"next"});
+        let page = json!({"items":[row],"hasMore":false});
+        assert_eq!(unique_head(&mut page.clone(), "a/b", "next").unwrap().0, 1);
+        assert!(unique_head(&mut page.clone(), "a/fork", "next").is_err());
+        assert!(unique_head(&mut page.clone(), "a/b", "other").is_err());
+        assert!(unique_head(&mut json!({"items":[row],"hasMore":true}), "a/b", "next").is_err());
+        assert!(
+            unique_head(
+                &mut json!({"items":[row,row],"hasMore":false}),
+                "a/b",
+                "next"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn explicit_pull_request_cannot_change_the_repository_or_host() {

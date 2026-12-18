@@ -80,9 +80,7 @@ impl Target {
                         println!("{}", safe(body));
                     }
                 }
-                if data["hasMore"] == true {
-                    eprintln!("More results available. Increase --limit to see them.");
-                }
+                continuation(&data);
             } else {
                 print_row(&data);
                 if let Some(body) = data["body"].as_str().filter(|body| !body.is_empty()) {
@@ -93,6 +91,12 @@ impl Target {
                 }
             }
         })
+    }
+}
+
+pub(super) fn continuation(data: &Value) {
+    if let Some(next) = data["next"].as_str() {
+        eprintln!("Continue with --after {}", safe(next));
     }
 }
 
@@ -142,6 +146,9 @@ pub struct Limit {
     /// Maximum number of results.
     #[arg(short='L',long,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=10000))]
     pub(super) limit: u32,
+    /// Resume with data.next from the same query and filters.
+    #[arg(long, allow_hyphen_values = true)]
+    pub(super) after: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -160,20 +167,19 @@ impl Org {
         let accounts = snapshot()?;
         let (host, login) = select(&accounts, options.hostname.as_deref())?;
         let client = Client::new(host, &login.token)?;
-        let viewer = client.verify(login).await?;
-        if !viewer
-            .scopes
-            .iter()
-            .any(|s| s == "read:org" || s == "admin:org" || s == "write:org")
-        {
-            return Err(Error::Access("Organization listing requires read:org scope").into());
-        }
         let query = "query($first:Int!,$after:String){
-            viewer { items:organizations(first:$first,after:$after){
+            viewer { id login items:organizations(first:$first,after:$after){
                 nodes { id login description url } pageInfo { hasNextPage endCursor }
             } }
         }";
-        let data = pages(&client, query, json!({}), "/viewer/items", limit.limit).await?;
+        let data = pages(
+            &client,
+            query,
+            json!({"after":limit.after}),
+            Collection::Organizations(login),
+            limit.limit,
+        )
+        .await?;
         options.print(schema, &data, || {
             if let Some(items) = data["items"].as_array() {
                 for item in items {
@@ -182,46 +188,92 @@ impl Org {
                     }
                 }
             }
+            continuation(&data);
         })
     }
 }
 
-// Follow opaque cursors on the same document. The caller supplies only fixed
-// selections and passes all server or user strings in variables.
-async fn pages(
+pub(super) enum Collection<'a> {
+    Organizations(&'a ServerLogin),
+    Repositories,
+    Repository,
+    Search,
+}
+
+impl Collection<'_> {
+    fn page<'a>(&self, data: &'a mut Value, scopes: &[String]) -> Result<&'a mut Value> {
+        let path = match self {
+            Self::Organizations(login) => {
+                // Verify the identity and scopes of the page itself. An empty
+                // membership list can also mean the token lacks read:org.
+                if data["viewer"]["id"] != login.node_id || data["viewer"]["login"] != login.login {
+                    return Err(Error::Access("Account changed. Sign in again."));
+                }
+                if !scopes
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "read:org" | "admin:org" | "write:org"))
+                {
+                    return Err(Error::Access(
+                        "Organization listing requires read:org scope",
+                    ));
+                }
+                "/viewer/items"
+            }
+            Self::Repositories => "/repositoryOwner/repositories",
+            Self::Repository => "/repository/items",
+            Self::Search => "/items",
+        };
+        data.pointer_mut(path)
+            .ok_or(Error::Rejected(404, "Repository or collection unavailable"))
+    }
+}
+
+// Resume only on the same document. The native catalog can make progress
+// without a match, so expose a short page instead of scanning without a bound.
+pub(super) async fn pages(
     client: &Client<'_>,
     query: &str,
     mut vars: Value,
-    path: &str,
+    collection: Collection<'_>,
     limit: u32,
 ) -> Result<Value> {
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
+    if let Some(after) = vars["after"].as_str() {
+        seen.insert(after.to_owned());
+    }
     loop {
         let first = (limit as usize - items.len()).min(100);
         vars["first"] = json!(first);
-        let mut data = client.graphql(query, vars.clone()).await?;
-        let page = data
-            .pointer_mut(path)
-            .ok_or(Error::Rejected(404, "Repository or collection unavailable"))?;
-        let more = page["pageInfo"]["hasNextPage"]
-            .as_bool()
-            .ok_or(Error::Invalid("Invalid pagination metadata"))?;
+        let (mut data, scopes) = client.graphql_page(query, vars.clone()).await?;
+        let page = collection.page(&mut data, &scopes)?;
+        let next = next_cursor(&page["pageInfo"], &mut seen)?;
         let nodes = page["nodes"]
             .as_array_mut()
             .ok_or(Error::Invalid("Invalid collection"))?;
-        if nodes.len() > first || nodes.iter().any(|n| !n.is_object()) || more && nodes.is_empty() {
+        if nodes.len() > first || nodes.iter().any(|n| !n.is_object()) {
             return Err(Error::Invalid("Invalid page of results"));
         }
+        let short = nodes.len() < first;
         items.append(nodes);
-        if !more || items.len() == limit as usize {
-            return Ok(json!({"items":items,"hasMore":more}));
+        if next.is_none() || items.len() == limit as usize || short {
+            return Ok(json!({"items":items,"hasMore":next.is_some(),"next":next}));
         }
-        let cursor = field(&page["pageInfo"], "endCursor")?;
-        if !seen.insert(cursor.to_owned()) {
-            return Err(Error::Invalid("Repeated pagination cursor"));
+        vars["after"] = json!(next);
+    }
+}
+
+fn next_cursor(info: &Value, seen: &mut BTreeSet<String>) -> Result<Option<String>> {
+    match info["hasNextPage"].as_bool() {
+        Some(false) => Ok(None),
+        Some(true) => {
+            let cursor = field(info, "endCursor")?;
+            if cursor.chars().any(char::is_control) || !seen.insert(cursor.to_owned()) {
+                return Err(Error::Invalid("Invalid or repeated pagination cursor"));
+            }
+            Ok(Some(cursor.to_owned()))
         }
-        vars["after"] = json!(cursor);
+        None => Err(Error::Invalid("Invalid pagination metadata")),
     }
 }
 
@@ -276,7 +328,7 @@ impl List {
             &format!("$states:[{ty}!],$labels:[String!]"),
             &format!("{collection}(states:$states,labels:$labels,first:$first,after:$after)"),
             fields,
-            json!({"states":states,"labels":self.labels}),
+            json!({"states":states,"labels":self.labels,"after":self.size.after}),
             self.size.limit,
         )
         .await
@@ -285,8 +337,8 @@ impl List {
 
 pub(super) async fn issue_status(repo: &Repository<'_>) -> Result<Value> {
     let (assigned, authored) = tokio::try_join!(
-        scoped_search(repo, Kind::Issue, "is:open assignee:@me", 30),
-        scoped_search(repo, Kind::Issue, "is:open author:@me", 30)
+        scoped_search(repo, Kind::Issue, "is:open assignee:@me", 30, None),
+        scoped_search(repo, Kind::Issue, "is:open author:@me", 30, None)
     )?;
     Ok(json!({"assigned":assigned,"authored":authored}))
 }
@@ -296,6 +348,7 @@ pub(super) async fn scoped_search(
     kind: Kind,
     words: &str,
     limit: u32,
+    after: Option<&str>,
 ) -> Result<Value> {
     let (ty, filter) = match kind {
         Kind::Issue => ("Issue", "is:issue"),
@@ -317,8 +370,8 @@ pub(super) async fn scoped_search(
     let data = pages(
         &repo.client,
         &query,
-        json!({"query":format!("{words} {filter} repo:{}",repo.full)}),
-        "/items",
+        json!({"query":format!("{words} {filter} repo:{}",repo.full),"after":after}),
+        Collection::Search,
         limit,
     )
     .await?;
@@ -430,7 +483,7 @@ impl Repository<'_> {
             &self.client,
             &query,
             self.variables(vars)?,
-            "/repository/items",
+            Collection::Repository,
             limit,
         )
         .await
@@ -457,12 +510,12 @@ impl Repository<'_> {
         Ok(data["result"].take())
     }
 
-    pub async fn item(&self, kind: Kind, number: u32) -> Result<Value> {
-        let (key, fields) = match kind {
-            Kind::Issue => ("issue", SUMMARY),
-            Kind::Pull => ("pullRequest", PULL_FIELDS),
+    pub async fn item(&self, kind: Kind, number: u32, fields: &str) -> Result<Value> {
+        let key = match kind {
+            Kind::Issue => "issue",
+            Kind::Pull => "pullRequest",
         };
-        let selection = format!("item:{key}(number:$number) {{ {fields} {DETAILS} }}");
+        let selection = format!("item:{key}(number:$number) {{ {fields} }}");
         let mut data = self
             .read("$number:Int!", &selection, json!({"number":number}))
             .await?;
@@ -488,5 +541,26 @@ impl Repository<'_> {
         let comment = result["commentEdge"]["node"].take();
         field(&comment, "id")?;
         Ok(comment)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_requires_an_advancing_printable_cursor_even_at_limit() {
+        let mut seen = BTreeSet::from(["prior".to_owned()]);
+        for cursor in [Value::Null, json!(""), json!("prior"), json!("bad\nvalue")] {
+            assert!(
+                next_cursor(&json!({"hasNextPage":true,"endCursor":cursor}), &mut seen).is_err()
+            );
+        }
+        let next = next_cursor(&json!({"hasNextPage":true,"endCursor":"a+/="}), &mut seen).unwrap();
+        assert_eq!(next.as_deref(), Some("a+/="));
+        assert_eq!(
+            next_cursor(&json!({"hasNextPage":false}), &mut seen).unwrap(),
+            None
+        );
     }
 }

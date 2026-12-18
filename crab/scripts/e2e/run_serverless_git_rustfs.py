@@ -177,7 +177,7 @@ def round_trip(root, env):
         assert result.returncode != 0 and error in result.stderr, target
 
 
-def main(root, binary, hosted_server=None, moto=False, scenario=None):
+def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -214,7 +214,7 @@ def main(root, binary, hosted_server=None, moto=False, scenario=None):
                                 "create-bucket", "--bucket", "crab-test"], cwd=root, env=env,
                                check=True, timeout=30, stdout=subprocess.DEVNULL)
                 from hosted_git import hosted_round_trip
-                hosted_round_trip(root, env, hosted_server, scenario=scenario)
+                hosted_round_trip(root, env, hosted_server, scenario=scenario, run_client=run_client)
             else:
                 round_trip(root, env)
         finally:
@@ -248,10 +248,18 @@ if __name__ == "__main__":
                           help="Exercise projects, linked issue privacy and inherited push rules")
     scenario.add_argument("--releases", dest="scenario", action="store_const", const="releases",
                           help="Check Git release publication and streamed asset recovery")
+    scenario.add_argument("--all-hosted", dest="scenario", action="store_const", const="all",
+                          help="Run every hosted scenario and require every public command to succeed")
     args = parser.parse_args()
     if (args.moto or args.scenario) and not args.server:
         parser.error("Hosted options require the crab-server binary")
     server = args.server.resolve(strict=True) if args.server else None
+    if args.scenario == "all":
+        from hosted_suite import suite
+        scenarios = ("collaboration", None, "auth-only", "web-login", "repo-admin", "publication",
+                     "discussions", "discovery", "planning", "releases")
+        suite(main, args.crab.resolve(strict=True), server, args.moto, scenarios)
+        raise SystemExit(0)
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
     if args.scenario == "releases":

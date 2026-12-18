@@ -1,4 +1,7 @@
-use super::repo_admin::Admin;
+use super::{
+    collaboration::{self, Collection, Limit, safe},
+    repo_admin::Admin,
+};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,11 +57,7 @@ pub enum Repo {
         push: bool,
     },
     /// List repositories owned by an account or organization.
-    List {
-        owner: Option<String>,
-        #[arg(long,short='L',default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=10000))]
-        limit: u32,
-    },
+    List(Catalog),
     /// Inspect a repository or the unique signed-in HTTPS remote.
     View {
         #[arg(value_name = "[HOST/]OWNER/NAME")]
@@ -72,6 +71,28 @@ pub enum Repo {
         name: String,
         directory: Option<PathBuf>,
     },
+}
+
+#[derive(Args)]
+pub struct Catalog {
+    owner: Option<String>,
+    #[command(flatten)]
+    size: Limit,
+    /// Restrict results to public or private repositories.
+    #[arg(long,value_parser=["public","private"])]
+    visibility: Option<String>,
+    /// Only show forks.
+    #[arg(long, conflicts_with = "source")]
+    fork: bool,
+    /// Exclude forks.
+    #[arg(long)]
+    source: bool,
+    /// Only show archived repositories.
+    #[arg(long, conflicts_with = "no_archived")]
+    archived: bool,
+    /// Exclude archived repositories.
+    #[arg(long)]
+    no_archived: bool,
 }
 
 #[derive(Args)]
@@ -222,6 +243,10 @@ pub(super) struct Repository {
     homepage: Option<String>,
     is_template: Option<bool>,
     topics: Option<Vec<String>>,
+    #[serde(default, skip_serializing)]
+    crab_creation_verified: bool,
+    #[serde(default, skip_serializing)]
+    crab_initial_commit_verified: bool,
 }
 
 pub(super) async fn lookup(client: &Client<'_>, full: &str) -> Result<Repository> {
@@ -304,7 +329,7 @@ impl Repo {
             } => "server.repo.license.list",
             Self::License { .. } => "server.repo.license.view",
             Self::Create { .. } => "server.repo.create",
-            Self::List { .. } => "server.repo.list",
+            Self::List(_) => "server.repo.list",
             Self::View { .. } => "server.repo.view",
             Self::Clone { .. } => "server.repo.clone",
         }
@@ -326,23 +351,21 @@ impl Repo {
             Self::License { action } => {
                 return action.run("license", schema, options, accounts).await;
             }
-            Self::List { owner, limit } => {
+            Self::List(catalog) => {
                 let (host, login) = select(accounts, hostname)?;
                 let client = Client::new(host, &login.token)?;
-                let items = list(
-                    &client,
-                    owner.as_deref().unwrap_or(&login.login),
-                    *limit as usize,
-                )
-                .await?;
+                let items = catalog.list(&client, &login.login).await?;
                 return options.print(schema, &items, || {
                     for row in &items.items {
                         println!(
                             "{}\t{}\t{}",
                             row.name_with_owner,
                             row.visibility,
-                            row.description.as_deref().unwrap_or("")
+                            safe(row.description.as_deref().unwrap_or("")).replace('\n', " ")
                         );
+                    }
+                    if let Some(next) = &items.next {
+                        eprintln!("Continue with --after {next}");
                     }
                 });
             }
@@ -453,7 +476,7 @@ impl Repo {
                 if !created && directory.is_none() {
                     println!("{}  {}", repo.name_with_owner, repo.visibility);
                     if let Some(description) = &repo.description {
-                        println!("{description}");
+                        println!("{}", safe(description));
                     }
                     println!(
                         "Default branch: {}",
@@ -535,7 +558,8 @@ async fn create(
     if snapshot()?.get(client.host).map(|l| l.generation) != Some(login.generation) {
         return Err(Error::Access("Login changed before creation"));
     }
-    let body = json!({"name":name,"description":description,"visibility":visibility,
+    let request = uuid::Uuid::now_v7();
+    let body = json!({"crab_request_id":request,"name":name,"description":description,"visibility":visibility,
         "auto_init":initial.add_readme,"gitignore_template":initial.gitignore,"license_template":initial.license});
     let result: Result<Repository> = client.post(&path, &body).await;
     match result.and_then(|repo| {
@@ -548,14 +572,19 @@ async fn create(
         Ok(repo) => Ok(repo),
         Err(err @ (Error::Access(_) | Error::Rejected(400..=499, _))) => Err(err),
         Err(source) => {
-            // Creation has no client receipt. A matching name may belong to
-            // a concurrent request, so even a successful read cannot authorize cloning.
-            let observation = match client
-                .get::<Repository>(&format!("/api/v3/repos/{full}"))
-                .await
-            {
-                Ok(repo) if repo.validate(client.host, full).is_ok() => {
-                    "A repository is visible at this name."
+            let observe = initial.observe(client, full, request);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), observe).await;
+            let observation = match result {
+                Ok(Some(row))
+                    if row.visibility == visibility
+                        && row.description.as_deref().unwrap_or_default()
+                            == description.unwrap_or_default().trim()
+                        && initial.confirmed(&row) =>
+                {
+                    return Ok(row);
+                }
+                Ok(Some(_)) => {
+                    "A repository is visible, but creation or initialization could not be confirmed."
                 }
                 _ => "The repository could not be verified.",
             };
@@ -565,6 +594,52 @@ async fn create(
                 source: Box::new(source),
             })
         }
+    }
+}
+
+impl Initial {
+    // A matching reservation identifies the repository. Requested files
+    // also require proof of the exact initial Git commit before cloning.
+    fn confirmed(&self, row: &Repository) -> bool {
+        let files = self.add_readme || self.gitignore.is_some() || self.license.is_some();
+        row.crab_creation_verified && (!files || row.crab_initial_commit_verified)
+    }
+
+    async fn observe(
+        &self,
+        client: &Client<'_>,
+        full: &str,
+        request: uuid::Uuid,
+    ) -> Option<Repository> {
+        let request = request.to_string();
+        let mut params = vec![("crab_request_id", request.as_str())];
+        if self.add_readme {
+            params.push(("crab_readme", "true"));
+        }
+        if let Some(name) = self.gitignore.as_deref() {
+            params.push(("crab_gitignore", name));
+        }
+        if let Some(name) = self.license.as_deref() {
+            params.push(("crab_license", name));
+        }
+        let path = super::discovery::url(&format!("/api/v3/repos/{full}"), &params);
+        let mut visible = None;
+        for delay in [0, 1, 2, 4, 8] {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            match client.get::<Repository>(&path).await {
+                Ok(row) if row.validate(client.host, full).is_ok() => {
+                    if !row.crab_creation_verified || self.confirmed(&row) {
+                        return Some(row);
+                    }
+                    visible = Some(row);
+                }
+                Err(Error::Rejected(404 | 500..=599, _)) => {}
+                _ => break,
+            }
+        }
+        visible
     }
 }
 
@@ -579,94 +654,92 @@ struct Row {
     is_fork: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Listing {
     items: Vec<Row>,
     has_more: bool,
+    next: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Page {
-    nodes: Vec<Row>,
-    #[serde(rename = "pageInfo")]
-    info: PageInfo,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PageInfo {
-    has_next_page: bool,
-    end_cursor: Option<String>,
-}
-
-async fn list(client: &Client<'_>, owner: &str, limit: usize) -> Result<Listing> {
-    if !component(owner) {
-        return Err(Error::Input("Invalid repository owner"));
-    }
-    let query = r"query($owner:String!, $first:Int!, $after:String) {
-      repositoryOwner(login:$owner) { repositories(first:$first,after:$after) {
-        nodes { nameWithOwner url description visibility isArchived isFork }
-        pageInfo { hasNextPage endCursor }
-      } }
-    }";
-    let mut items = Vec::new();
-    let mut cursor = None;
-    let mut seen = BTreeSet::new();
-    loop {
-        let first = (limit - items.len()).min(100);
-        let mut response: Value = client
-            .post(
-                "/api/graphql",
-                &json!({"query":query,"variables":{"owner":owner,"first":first,"after":cursor}}),
-            )
-            .await?;
-        if response.get("errors").is_some() {
-            return Err(Error::Rejected(
-                200,
-                "Repository query failed. Check the owner and access permissions.",
-            ));
+impl Catalog {
+    async fn list(&self, client: &Client<'_>, login: &str) -> Result<Listing> {
+        let owner = self.owner.as_deref().unwrap_or(login);
+        if !component(owner) {
+            return Err(Error::Input("Invalid repository owner"));
         }
-        if response["data"]["repositoryOwner"].is_null() {
-            return Err(Error::Rejected(404, "Unknown repository owner."));
-        }
-        let mut page: Page =
-            serde_json::from_value(response["data"]["repositoryOwner"]["repositories"].take())?;
-        if page.nodes.len() > first {
-            return Err(Error::Invalid("Too many results from server"));
-        }
-        for row in &mut page.nodes {
+        let query = r"query($owner:String!, $first:Int!, $after:String, $visibility:RepositoryVisibility, $fork:Boolean, $archived:Boolean) {
+          repositoryOwner(login:$owner) {
+            repositories(first:$first,after:$after,visibility:$visibility,isFork:$fork,isArchived:$archived) {
+              nodes { nameWithOwner url description visibility isArchived isFork }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }";
+        let fork = (self.fork || self.source).then_some(self.fork);
+        let archived = (self.archived || self.no_archived).then_some(self.archived);
+        let vars = json!({
+            "owner":owner,"after":self.size.after,
+            "visibility":self.visibility.as_deref().map(str::to_ascii_uppercase),
+            "fork":fork,"archived":archived
+        });
+        let data = collaboration::pages(
+            client,
+            query,
+            vars,
+            Collection::Repositories,
+            self.size.limit,
+        )
+        .await?;
+        let mut listing: Listing = serde_json::from_value(data)?;
+        for row in &mut listing.items {
+            row.visibility.make_ascii_lowercase();
             if !row
                 .name_with_owner
                 .split_once('/')
                 .is_some_and(|(o, n)| o.eq_ignore_ascii_case(owner) && component(n))
                 || row.url != format!("https://{}/{}", client.host, row.name_with_owner)
+                || !matches!(row.visibility.as_str(), "public" | "private")
+                || self
+                    .visibility
+                    .as_ref()
+                    .is_some_and(|v| v != &row.visibility)
+                || fork.is_some_and(|f| f != row.is_fork)
+                || archived.is_some_and(|a| a != row.is_archived)
             {
                 return Err(Error::Invalid("Unexpected repository in listing"));
             }
-            row.visibility.make_ascii_lowercase();
         }
-        items.extend(page.nodes);
-        let has_more = page.info.has_next_page;
-        if !has_more {
-            return Ok(Listing { items, has_more });
-        }
-        cursor = page
-            .info
-            .end_cursor
-            .filter(|c| !c.is_empty() && seen.insert(c.clone()));
-        if cursor.is_none() || seen.len() > limit {
-            return Err(Error::Invalid("Repository pagination did not advance"));
-        }
-        if items.len() == limit {
-            return Ok(Listing { items, has_more });
-        }
+        Ok(listing)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_recovery_requires_the_reservation_and_any_requested_initial_commit() {
+        let mut row: Repository = serde_json::from_value(json!({
+            "full_name":"me/demo","html_url":"https://host.test/me/demo",
+            "clone_url":"https://host.test/me/demo.git","visibility":"private"
+        }))
+        .unwrap();
+        let mut initial = Initial {
+            add_readme: false,
+            gitignore: None,
+            license: None,
+        };
+        assert!(!initial.confirmed(&row));
+        row.crab_creation_verified = true;
+        assert!(initial.confirmed(&row));
+        initial.add_readme = true;
+        assert!(!initial.confirmed(&row));
+        row.crab_initial_commit_verified = true;
+        assert!(initial.confirmed(&row));
+        row.crab_creation_verified = false;
+        assert!(!initial.confirmed(&row));
+    }
 
     #[test]
     fn native_template_keys_cannot_add_path_segments() {
