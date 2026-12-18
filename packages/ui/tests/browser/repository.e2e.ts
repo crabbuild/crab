@@ -2541,17 +2541,19 @@ test("source stays beside the file tree across tablet widths and remains reachab
   await expectNoAccessibilityViolations(page);
 });
 
-test("scrolls a long file tree inside the sheet", async ({
-  browserName,
-  context,
-  page,
-}) => {
+async function longFileTree(page: Page) {
   await page.route("**/api/repos/team/project/tree?*", (route) =>
     route.fulfill({
       json: {
         items: Array.from({ length: 100 }, (_, index) => {
           const path = `file-${index}.txt`;
-          return { path, path_hex: pathHex(path), kind: "Blob", oid };
+          return {
+            path,
+            path_hex: pathHex(path),
+            kind: "Blob",
+            oid,
+            mode: "100644",
+          };
         }),
         next: null,
         commit: oid,
@@ -2560,6 +2562,14 @@ test("scrolls a long file tree inside the sheet", async ({
       },
     }),
   );
+}
+
+test("scrolls a long file tree inside the sheet", async ({
+  browserName,
+  context,
+  page,
+}) => {
+  await longFileTree(page);
   await page.setViewportSize({ width: 390, height: 700 });
   await page.goto("/team/project/blob/main/README.md");
   const openFiles = page.getByRole("button", { name: "Open file tree" });
@@ -5658,26 +5668,7 @@ test("file tree scrolls independently while its resize grip stays viewport-cente
   await routePreviewFiles(page, {
     "long.txt": { text: source, bytes: strToU8(source) },
   });
-  await page.route("**/api/repos/team/project/tree?*", (route) =>
-    route.fulfill({
-      json: {
-        items: Array.from({ length: 100 }, (_, index) => {
-          const path = `file-${index}.txt`;
-          return {
-            path,
-            path_hex: pathHex(path),
-            kind: "Blob",
-            oid,
-            mode: "100644",
-          };
-        }),
-        next: null,
-        commit: oid,
-        generation: 1,
-        directory_oid: oid,
-      },
-    }),
-  );
+  await longFileTree(page);
   await page.goto(`/team/project/blob/main/long.txt`);
   const sidebar = page.locator(".tree-sidebar");
   const separator = page.getByRole("separator", {
@@ -5995,6 +5986,124 @@ test("deep links expand the active path and select its file", async ({
   });
   expect(state.active).toBe("index.ts");
   expect(state.expanded).toContain("src");
+});
+
+test("file tree opens new and existing files after tab switches without reloading folders", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/src/index.ts");
+  const tabs = page.getByRole("navigation", { name: "Open items" });
+  const file = (name: string) =>
+    page.getByRole("treeitem", { name, exact: true });
+  const tab = (name: string) =>
+    tabs.getByRole("link", { name: `Switch to ${name}` });
+  await expect(file("index.ts")).toHaveAttribute("aria-selected", "true");
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/tree"))
+      reads.push(request.url());
+  });
+  await file("README.md").click();
+  await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
+  await file("file2.txt").click();
+  await expect(tab("file2.txt")).toHaveAttribute("aria-current", "page");
+  await tab("index.ts").click();
+  await expect(file("index.ts")).toHaveAttribute("aria-selected", "true");
+  await file("README.md").click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  await expect(page.getByRole("link", { name: "source entry" })).toBeVisible();
+  await expect(tabs.getByRole("link")).toHaveCount(3);
+  await file("zeta.txt").click();
+  await expect(page).toHaveURL("/team/project/blob/main/zeta.txt");
+  await expect(tab("zeta.txt")).toHaveAttribute("aria-current", "page");
+  await expect(file("src")).toHaveAttribute("aria-expanded", "true");
+  expect(reads).toEqual([]);
+  const first = await tabs.getByRole("link").first().boundingBox();
+  expect(first?.x).toBe(0);
+  expect(first?.height).toBeLessThanOrEqual(32);
+});
+
+test("file tree keeps expanded folders when desktop tabs reopen on a phone", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/README.md");
+  await page.getByRole("link", { name: "source entry" }).click();
+  const entry = page.getByRole("treeitem", { name: "index.ts", exact: true });
+  await expect(entry).toHaveAttribute("aria-selected", "true");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const openFiles = page.getByRole("button", { name: "Open file tree" });
+  await openFiles.click();
+  await expect(entry).toBeVisible();
+  await page.getByRole("treeitem", { name: "README.md", exact: true }).click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  await openFiles.click();
+  await entry.click();
+  await expect(page).toHaveURL("/team/project/blob/main/src/index.ts");
+});
+
+test("file tree follows the directory revision while another commit remains open", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/refs",
+    (route) =>
+      route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid },
+          generation: 1,
+          refs: [
+            { name: "refs/heads/main", oid },
+            { name: "refs/heads/topic", oid: pathOid },
+          ],
+        },
+      }),
+  );
+  await page.goto("/team/project/blob/main/README.md");
+  const src = page.getByRole("treeitem", { name: "src", exact: true });
+  await src.click();
+  await expect(page).toHaveURL("/team/project/tree/main/src");
+  await page.getByRole("button", { name: /^Switch branches or tags/ }).click();
+  await page.getByRole("menuitemradio", { name: "topic", exact: true }).click();
+  await expect(page).toHaveURL("/team/project/tree/topic/src");
+  await expect(src).toHaveCount(1);
+  await page.getByRole("treeitem", { name: "zeta.txt", exact: true }).click();
+  await expect(page).toHaveURL("/team/project/blob/topic/zeta.txt");
+  await page.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(src).toHaveAttribute("aria-expanded", "true");
+  await page.getByRole("treeitem", { name: "index.ts", exact: true }).click();
+  await expect(page).toHaveURL("/team/project/blob/main/src/index.ts");
+});
+
+test("file tree retains its scroll position across file and section switches", async ({
+  page,
+}) => {
+  await longFileTree(page);
+  await page.goto("/team/project/blob/main/file-0.txt");
+  const scroll = page.locator(
+    ".tree-sidebar [data-file-tree-virtualized-scroll]",
+  );
+  const row = page.getByRole("treeitem", { name: "file-50.txt", exact: true });
+  await expect(
+    page.getByRole("treeitem", { name: "file-0.txt", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await scroll.evaluate((el) => {
+    el.scrollTop = 1450;
+  });
+  await expect(row).toBeInViewport();
+  const top = await scroll.evaluate((el) => el.scrollTop);
+  await row.click();
+  const link = page.getByRole("link", { name: "Switch to file-50.txt" });
+  await expect(link).toHaveAttribute("aria-current", "page");
+  await expect(row).toHaveAttribute("aria-selected", "true");
+  expect(await scroll.evaluate((el) => el.scrollTop)).toBe(top);
+  await page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" })
+    .click();
+  await expect(scroll).toHaveCount(0);
+  await link.click();
+  await expect(row).toHaveAttribute("aria-selected", "true");
+  expect(await scroll.evaluate((el) => el.scrollTop)).toBe(top);
 });
 
 test("one directory click selects, expands, and loads its children", async ({

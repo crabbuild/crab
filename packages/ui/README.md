@@ -45,6 +45,11 @@ With focus on a repository link, use Left and Right to move between links,
 Home or End to jump to an edge, and Enter to open the destination. On phones
 the icons sit above the labels and **Pull requests** reads **Pulls**.
 
+Files on the same commit share a file tree. Switching between open tabs
+keeps loaded folders, expansion and scroll position. Selecting a file in
+the tree opens its tab or returns to the existing one. A different commit
+has its own tree, so changing revisions cannot mix directory listings.
+
 On phones, file pages show the selected branch and a parent-folder link above
 the source. Open **Repository files** to browse the scrollable tree or search
 by path. Subfolder listings start with **..** to go up one level.
@@ -318,7 +323,7 @@ Build the UI before building `crab-server`; its build script embeds `dist/`.
 
 ### Check repository navigation
 
-Run `npm run test:browser -- --grep "repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging"` for the focused checks.
+Run `npm run test:browser -- --grep "repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging|file tree"` for the focused checks.
 For a live pass, use the [local server setup](../../crates/crab-server/docs/development.md)
 and enable the [S3 listener](../../crates/crab-server/docs/s3.md#enable-the-s3-listener)
 for Iceberg. In one repository, open a file at a line, a filtered issue list,
