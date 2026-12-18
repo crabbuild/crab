@@ -29,9 +29,28 @@ type SearchState = {
   error?: string;
 };
 
+type TreeLayout = { expanded: string[]; scrollTop: number; path?: string };
+
+function readTree(key: string): TreeLayout | undefined {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? "null");
+    if (
+      Array.isArray(saved?.expanded) &&
+      saved.expanded.every((path: unknown) => typeof path === "string") &&
+      Number.isFinite(saved.scrollTop) &&
+      saved.scrollTop >= 0 &&
+      (saved.path === undefined || typeof saved.path === "string")
+    )
+      return saved;
+  } catch {
+    // Storage can be blocked or contain invalid JSON.
+  }
+}
+
 export function RepositoryTree({
   repo,
   rev,
+  storageKey,
   activePath,
   activePathHex,
   touchTargets = false,
@@ -40,12 +59,17 @@ export function RepositoryTree({
 }: {
   repo: Repository;
   rev: string;
+  storageKey: string;
   activePath?: string;
   activePathHex?: string;
   touchTargets?: boolean;
   focusRequest: number;
   onSelect: (entry: Entry) => void;
 }) {
+  const [saved] = useState(() => readTree(storageKey));
+  const initialPath = useRef(
+    saved?.path === activePath ? activePath : undefined,
+  );
   const entries = useRef(new Map<string, Entry>());
   const select = useRef(onSelect);
   const syncingSelection = useRef(false);
@@ -78,8 +102,6 @@ export function RepositoryTree({
   const { model } = useFileTree({
     paths: [],
     initialExpansion: "closed",
-    initialExpandedPaths: ancestors.map(({ path }) => `${path}/`),
-    initialSelectedPaths: activePath ? [activePath] : [],
     flattenEmptyDirectories: false,
     fileTreeSearchMode: "hide-non-matches",
     search: true,
@@ -109,7 +131,9 @@ export function RepositoryTree({
   const normalizedQuery = query.trim();
   // The virtual list lives in Pierre's shadow root. Browsers reset its native
   // scroll offset when the sidebar moves, even though the model survives.
-  const scrollTop = useRef(0);
+  const scrollTop = useRef(
+    saved?.path === activePath ? (saved?.scrollTop ?? 0) : 0,
+  );
   useLayoutEffect(() => {
     const viewport = model
       .getFileTreeContainer()
@@ -122,9 +146,15 @@ export function RepositoryTree({
         scrollTop.current = viewport.scrollTop;
     };
     viewport.addEventListener("scroll", remember);
-    // The parent attaches the portal after this layout effect.
+    // Wait for the portal and expanded folders. A partial list would clamp
+    // the saved offset and overwrite it with a position near the top.
     const frame = requestAnimationFrame(() => {
-      if (viewport.isConnected && !viewport.scrollTop && scrollTop.current)
+      if (
+        !pending &&
+        viewport.isConnected &&
+        !viewport.scrollTop &&
+        scrollTop.current
+      )
         viewport.scrollTop = scrollTop.current;
     });
     return () => {
@@ -214,6 +244,7 @@ export function RepositoryTree({
     const controller = new AbortController();
     const operation = captureTree(() => !controller.signal.aborted);
     const loads = new Map<string, Promise<void>>();
+    const toExpand = new Set(saved?.expanded);
     entries.current.clear();
     model.resetPaths([]);
     setError("");
@@ -270,21 +301,65 @@ export function RepositoryTree({
       return pendingLoad;
     }
     const unsubscribe = model.subscribe(() => {
+      const restore: string[] = [];
       for (const row of model.getVisibleRows(0, model.getVisibleCount())) {
-        if (row.kind !== "directory" || !row.isExpanded) continue;
+        if (row.kind !== "directory") continue;
+        if (toExpand.delete(row.path) && !row.isExpanded)
+          restore.push(row.path);
+        if (!row.isExpanded) continue;
         const entry = entries.current.get(row.path.replace(/\/$/, ""));
         if (entry) void load(entry.path, entry.path_hex);
       }
+      // Expand only paths returned by this revision. Expansion synchronously
+      // notifies subscribers, so consume the whole batch before opening it.
+      for (const path of restore) {
+        const item = model.getItem(path);
+        if (item && "expand" in item) item.expand();
+      }
     });
+    // Snapshot only on navigation or refresh, never on each scroll event.
+    // Unseen descendants of collapsed folders stay dormant until reopened.
+    function save() {
+      if (!entries.current.size) return;
+      const expanded = new Set(toExpand);
+      for (const path of loads.keys()) {
+        if (!path) continue;
+        const item = model.getItem(path);
+        if (item && "isExpanded" in item && item.isExpanded())
+          expanded.add(item.getPath());
+      }
+      const layout: TreeLayout = {
+        expanded: [...expanded],
+        scrollTop: scrollTop.current,
+        path: model.getSelectedPaths()[0]?.replace(/\/$/, ""),
+      };
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify(layout));
+      } catch {
+        // Navigation still works in memory if storage is full or disabled.
+      }
+    }
+    window.addEventListener("pagehide", save);
     loadDirectory.current = load;
     void load("", "");
     return () => {
+      window.removeEventListener("pagehide", save);
+      save();
       controller.abort();
       unsubscribe();
       if (loadDirectory.current === load)
         loadDirectory.current = () => Promise.resolve();
     };
-  }, [repo.owner, repo.name, rev, model, attempt, captureTree]);
+  }, [
+    repo.owner,
+    repo.name,
+    rev,
+    model,
+    attempt,
+    captureTree,
+    saved,
+    storageKey,
+  ]);
   useEffect(() => {
     let frame: number | undefined;
     let cancelled = false;
@@ -315,7 +390,11 @@ export function RepositoryTree({
         } finally {
           syncingSelection.current = false;
         }
-        model.scrollToPath(activePath, { offset: "nearest" });
+        // A refresh may intentionally leave the active file off screen.
+        // Subsequent tab switches and new deep links must still reveal it.
+        if (initialPath.current !== activePath)
+          model.scrollToPath(activePath, { offset: "nearest" });
+        initialPath.current = undefined;
       });
     })();
     return () => {

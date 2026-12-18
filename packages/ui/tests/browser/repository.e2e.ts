@@ -1032,6 +1032,8 @@ test("open items stay with their repository and sign-in across visits", async ({
 }) => {
   const rail = await openThreeFiles(page);
   const home = "/team/project";
+  const src = page.getByRole("treeitem", { name: "src", exact: true });
+  await expect(src).toHaveAttribute("aria-expanded", "true");
   await page.route("**/api/repos?owner=team&name=second", (route) =>
     route.fulfill({
       json: {
@@ -1048,8 +1050,11 @@ test("open items stay with their repository and sign-in across visits", async ({
   );
   await page.goto("/team/second/blob/main/README.md");
   await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+  await expect(src).toHaveAttribute("aria-expanded", "false");
   await page.goto(home);
   await expect(rail.getByRole("link")).toHaveCount(3);
+  await rail.getByRole("link", { name: "Switch to README.md" }).click();
+  await expect(src).toHaveAttribute("aria-expanded", "true");
   await page.route("**/api/session", (route) =>
     route.fulfill({
       json: {
@@ -1063,6 +1068,7 @@ test("open items stay with their repository and sign-in across visits", async ({
   );
   await page.goto(home + "/blob/main/README.md");
   await expect(rail.getByRole("link")).toHaveText(["README.md"]);
+  await expect(src).toHaveAttribute("aria-expanded", "false");
 });
 
 test("open items keep working when session storage is blocked", async ({
@@ -6078,6 +6084,88 @@ test("file tree follows the directory revision while another commit remains open
   await expect(page).toHaveURL("/team/project/blob/main/src/index.ts");
 });
 
+test("file tree restores nested expansions on refresh and respects later collapses", async ({
+  page,
+}) => {
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/tree") &&
+      url.searchParams.get("path_hex") === pathHex("src"),
+    (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              path: "src/lib",
+              path_hex: pathHex("src/lib"),
+              kind: "Tree",
+              mode: "040000",
+              oid,
+            },
+          ],
+          next: null,
+          commit: oid,
+          generation: 1,
+          directory_oid: oid,
+        },
+      }),
+  );
+  await page.goto("/team/project/blob/main/README.md");
+  const src = page.getByRole("treeitem", { name: "src", exact: true });
+  const lib = page.getByRole("treeitem", { name: "lib", exact: true });
+  const readmeTab = page.getByRole("link", { name: "Switch to README.md" });
+  await src.click();
+  await lib.click();
+  await expect(lib).toHaveAttribute("aria-expanded", "true");
+  await readmeTab.click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  const reads: string[] = [];
+  // Strict Mode cancels the first root fetch during its mount check.
+  page.on("response", (response) => {
+    const url = new URL(response.url());
+    if (url.pathname.endsWith("/tree"))
+      reads.push(url.searchParams.get("path_hex") ?? "");
+  });
+  await page.reload();
+  await expect(lib).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    page.getByRole("treeitem", { selected: true }),
+  ).toHaveAccessibleName("README.md");
+  await expect
+    .poll(() => reads)
+    .toEqual(["", pathHex("src"), pathHex("src/lib")]);
+  await src.click();
+  await expect(src).toHaveAttribute("aria-expanded", "false");
+  await readmeTab.click();
+  await expect(page).toHaveURL("/team/project/blob/main/README.md");
+  reads.length = 0;
+  await page.reload();
+  await expect(src).toHaveAttribute("aria-expanded", "false");
+  expect(reads).toEqual([""]);
+});
+
+test("file tree restores the exact scroll position on refresh even away from the active row", async ({
+  page,
+}) => {
+  await longFileTree(page);
+  await page.goto("/team/project/blob/main/file-0.txt");
+  await expect(page.locator(".file-source-code")).toBeVisible();
+  const scroll = page.locator(
+    ".tree-sidebar [data-file-tree-virtualized-scroll]",
+  );
+  await expect(
+    page.getByRole("treeitem", { name: "file-0.txt", selected: true }),
+  ).toBeVisible();
+  await scroll.evaluate((el) => {
+    el.scrollTop = 1450;
+  });
+  const row = page.getByRole("treeitem", { name: "file-50.txt" });
+  await expect(row).toBeInViewport();
+  await page.reload();
+  await expect(row).toBeInViewport();
+  expect(await scroll.evaluate((el) => el.scrollTop)).toBe(1450);
+});
+
 test("file tree retains its scroll position across file and section switches", async ({
   page,
 }) => {
@@ -6095,6 +6183,8 @@ test("file tree retains its scroll position across file and section switches", a
     el.scrollTop = 1450;
   });
   await expect(row).toBeInViewport();
+  // Pierre disables pointer events while its virtual list is scrolling.
+  await expect(row).toHaveCSS("pointer-events", "auto");
   const top = await scroll.evaluate((el) => el.scrollTop);
   await row.click();
   const link = page.getByRole("link", { name: "Switch to file-50.txt" });

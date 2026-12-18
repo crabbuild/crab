@@ -34,9 +34,13 @@ Back can reopen a closed URL. Editing a multiline field triggers a confirmation
 on tab close, even after undo.
 
 Refreshing or returning to a repository in the same browser tab restores
-open tabs, pins and their order for the current sign-in. The URL selects
-the active view. Background tabs load when opened, so issue and pull titles
-become searchable again after visiting them. This layout uses session storage.
+open tabs, pins and their order for the current sign-in. The file tree
+remembers expanded folders separately for each commit. Refreshing the
+same file also restores the tree's scroll position, even if you scrolled
+away from its row. Opening a different file reveals it in the tree.
+The URL selects the active view. Background tabs load when opened, so issue
+and pull titles become searchable again after visiting them. This layout
+uses session storage.
 If storage is unavailable, the strip still works in memory. Save work before
 reloading or leaving. The layout does not save unsent comments, SQL text or
 editor contents. Each editor's draft recovery rules still apply.
