@@ -147,20 +147,56 @@ async fn partition_alarm_reclaims_old_pages_and_retains_prepared_bytes_and_audit
     };
     let write = |generation, digest| Write {
         expected: generation,
+        inline: Vec::new(),
         next: Some(Head {
             generation: generation + 1,
             changes: generation + 1,
             pages: vec![digest],
         }),
     };
-    let old = stage(row, 0, "obsolete", Some(0)).await;
+    let inline = |generation, text: &str| {
+        let digest = blake3::hash(text.as_bytes()).to_hex().to_string();
+        let mut input = write(generation, digest.clone());
+        input.inline.push(Page {
+            digest,
+            text: text.to_owned(),
+        });
+        input
+    };
+    let obsolete = inline(0, "obsolete");
+    let old = obsolete.inline[0].digest.clone();
+    let mut incomplete = obsolete.clone();
+    incomplete
+        .next
+        .as_mut()
+        .unwrap()
+        .pages
+        .push(blake3::hash(b"missing").to_hex().to_string());
     assert!(
-        client
-            .command::<Save>(row, identity(), write(0, old.clone()))
+        !client
+            .command::<Save>(row, identity(), incomplete)
             .await
             .unwrap()
             .output
     );
+    assert!(read(row, 0, old.clone()).await.is_none());
+    assert!(
+        client
+            .command::<Save>(row, identity(), obsolete)
+            .await
+            .unwrap()
+            .output
+    );
+    let stale = inline(0, "stale");
+    let stale_digest = stale.inline[0].digest.clone();
+    assert!(
+        !client
+            .command::<Save>(row, identity(), stale)
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(read(row, 0, stale_digest).await.is_none());
     let audited = stage(audit, 1, "retained audit", None).await;
     let key = || AuditKey {
         shard: 1,
@@ -181,7 +217,11 @@ async fn partition_alarm_reclaims_old_pages_and_retains_prepared_bytes_and_audit
             .unwrap()
             .output
     );
-    let pending = stage(row, 0, "new commit", Some(1)).await;
+    let prepared = Prepared {
+        commit,
+        write: inline(1, "new commit"),
+    };
+    let pending = prepared.write.inline[0].digest.clone();
     assert_eq!(
         client
             .command::<Decide>(decisions, identity(), DecideInput::Begin(commit))
@@ -190,20 +230,23 @@ async fn partition_alarm_reclaims_old_pages_and_retains_prepared_bytes_and_audit
             .output,
         Outcome::Pending
     );
-    assert!(
-        client
-            .command::<Prepare>(
-                row,
-                identity(),
-                Prepared {
-                    commit,
-                    write: write(1, pending.clone())
-                }
-            )
-            .await
-            .unwrap()
-            .output
-    );
+    for _ in 0..2 {
+        assert!(
+            client
+                .command::<Prepare>(row, identity(), prepared.clone())
+                .await
+                .unwrap()
+                .output
+        );
+    }
+    let saved = client
+        .query::<ReadView>(row, None, ())
+        .await
+        .unwrap()
+        .output
+        .prepared
+        .unwrap();
+    assert!(saved.write.inline.is_empty());
     assert!(read(row, 0, pending.clone()).await.is_some());
     assert_eq!(
         client

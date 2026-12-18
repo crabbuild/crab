@@ -206,7 +206,7 @@ async fn stage_pages(
     mut contents: &str,
     previous: Option<Vec<String>>,
     staged_from: Option<u64>,
-) -> Result<Vec<String>, CatalogError> {
+) -> Result<(Vec<String>, Vec<Page>), CatalogError> {
     let mut pages = Vec::new();
     let address = Address::Catalog(partition);
     let shard = page_shard(partition);
@@ -229,6 +229,11 @@ async fn stage_pages(
         }
         pages.push(digest);
         contents = remaining;
+        // Carry the final bounded batch on Save or Prepare. An audit uses
+        // a separate seal command and must stage every page before sealing.
+        if contents.is_empty() && staged_from.is_some() {
+            break;
+        }
         if staged.len() == PAGE_BATCH || (contents.is_empty() && !staged.is_empty()) {
             client
                 .command::<PutPages>(
@@ -243,7 +248,7 @@ async fn stage_pages(
                 .await?;
         }
     }
-    Ok(pages)
+    Ok((pages, staged))
 }
 
 fn audit_key(position: audit::Position) -> AuditKey {
@@ -265,7 +270,7 @@ pub(super) async fn store_audit(
             "catalog audit record exceeds its byte limit",
         ));
     }
-    let pages = stage_pages(
+    let (pages, _) = stage_pages(
         client,
         Partition::Snapshot(key.shard),
         &contents,
@@ -714,8 +719,9 @@ impl CatalogStore {
                     changes.insert(Partition::rows(source));
                 }
             }
-            WriteScope::Reservation => recheck = fence_reservation(&base.heads, &mut changes),
-            WriteScope::Collection => changes.extend((0..=ROW_SHARDS).map(Partition::Rows)),
+            WriteScope::Reservation | WriteScope::Collection => {
+                recheck = fence_rows(&base.heads, &mut changes, scope);
+            }
         }
         let mut staged = Vec::with_capacity(changes.len());
         for partition in changes {
@@ -734,9 +740,9 @@ impl CatalogStore {
                 .into_iter()
                 .map(|(partition, head, change)| async move {
                     let expected = head.generation;
-                    let next = if let Some(contents) = change {
+                    let (next, inline) = if let Some(contents) = change {
                         let generation = expected.checked_add(1).ok_or(CatalogError::Conflict)?;
-                        let pages = stage_pages(
+                        let (pages, inline) = stage_pages(
                             client,
                             partition,
                             &contents,
@@ -744,18 +750,28 @@ impl CatalogStore {
                             Some(expected),
                         )
                         .await?;
-                        Some(Head {
-                            generation,
-                            changes: head.changes + u64::from(count && partition == counter),
-                            pages,
-                        })
+                        (
+                            Some(Head {
+                                generation,
+                                changes: head.changes + u64::from(count && partition == counter),
+                                pages,
+                            }),
+                            inline,
+                        )
                     } else {
                         if expected == 0 {
                             client.initialize(Address::Catalog(partition)).await?;
                         }
-                        None
+                        (None, Vec::new())
                     };
-                    Ok::<_, CatalogError>((partition, transaction::Write { expected, next }))
+                    Ok::<_, CatalogError>((
+                        partition,
+                        transaction::Write {
+                            expected,
+                            next,
+                            inline,
+                        },
+                    ))
                 }),
         )
         .buffer_unordered(READ_CONCURRENCY)
@@ -768,8 +784,21 @@ impl CatalogStore {
 // Every writer that can change namespace ownership or repository count takes
 // Rows(0). Concurrent metadata edits preserve both, and any conflicting rename
 // must prepare the same name claim. Revalidate other rows under the header.
-fn fence_reservation(heads: &Heads, changes: &mut BTreeSet<Partition>) -> BTreeMap<Partition, u64> {
+fn fence_rows(
+    heads: &Heads,
+    changes: &mut BTreeSet<Partition>,
+    scope: WriteScope,
+) -> BTreeMap<Partition, u64> {
     changes.insert(Partition::Rows(0));
+    // Collection writes must exclude metadata edits on all populated rows.
+    // An empty row cannot acquire its first record without the header guard.
+    if matches!(scope, WriteScope::Collection) {
+        changes.extend(
+            heads
+                .iter()
+                .filter_map(|(&partition, head)| (!head.pages.is_empty()).then_some(partition)),
+        );
+    }
     heads
         .iter()
         .filter(|(partition, _)| !changes.contains(*partition))
