@@ -34,8 +34,13 @@ Back can reopen a closed URL. Editing a multiline field triggers a confirmation
 on tab close, even after undo.
 
 Refreshing or returning to a repository in the same browser tab restores
-open tabs, pins and their order for the current sign-in. Each open file
-remembers its vertical position and horizontal source offset. A file you
+open tabs, pins and their order for the current sign-in. Each file, issue,
+pull request, dataset and table tab remembers its own page position.
+Dataset grids also remember the row and column offsets, and wide table
+schemas and snapshot statistics remember their horizontal offsets. Restoring
+a tab does not rerun SQL or start a snapshot download.
+
+Files also remember their horizontal source offset. A file you
 were reading in Code reopens in Code, even if it normally opens in Preview.
 Following a new line link takes you to that line. Closing the tab discards
 its saved position.

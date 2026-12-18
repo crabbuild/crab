@@ -8,7 +8,6 @@ import {
 import {
   Activity,
   createContext,
-  createRef,
   useContext,
   useEffect,
   useEffectEvent,
@@ -17,12 +16,17 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { OverlayContainer } from "@/components/ui/overlay-container";
 import { displayHex, navigate } from "@/lib/api";
 import { repositoryRoute, type RepositoryRoute } from "@/lib/repository-route";
+import {
+  TabPosition,
+  tabPosition,
+  rememberPosition,
+  restorePosition,
+} from "./tab-position";
 import { datasetPath } from "./datasets/model";
 
 function itemFor(
@@ -91,16 +95,9 @@ function itemFor(
     );
 }
 
-type FilePosition = { top: number; left: number; source: boolean };
-// Each file owns one snapshot across pinning and reordering. Capturing it
-// before the pane detaches must not schedule a render or fetch another file.
-export const OpenFilePosition = createContext<
-  RefObject<FilePosition | null> | undefined
->(undefined);
-
 export type Item = NonNullable<ReturnType<typeof itemFor>> & {
   key: number;
-  position?: RefObject<FilePosition | null>;
+  position: ReturnType<typeof tabPosition>;
   pinned?: boolean;
   edited?: boolean;
   description?: string;
@@ -181,7 +178,7 @@ function restoreTabs(key: string, repo: RepositoryRoute) {
         ...item,
         key: items.length + 1,
         pinned: entry.pinned === true,
-        position: filePosition(item.view, entry.scroll),
+        position: tabPosition(item.view, entry.scroll),
         dormant: true,
       });
     }
@@ -189,42 +186,6 @@ function restoreTabs(key: string, repo: RepositoryRoute) {
     // Browser storage may be blocked or contain malformed JSON.
   }
   return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-}
-
-function rememberFile(container: ParentNode, position: Item["position"]) {
-  if (!position) return;
-  const body = container.querySelector(".file-body");
-  if (!body) return;
-  const source = body.querySelector(".file-source-code");
-  const code =
-    source
-      ?.querySelector("diffs-container")
-      ?.shadowRoot?.querySelector<HTMLElement>("[data-code]") ??
-    body.querySelector<HTMLElement>(".blame-source");
-  position.current = {
-    top: window.scrollY,
-    left: code?.scrollLeft ?? 0,
-    source: !!source,
-  };
-}
-
-function filePosition(view: Item["view"], scroll?: FilePosition) {
-  if (view !== "code" && view !== "blame") return;
-  const position = createRef<FilePosition>();
-  if (
-    scroll &&
-    Number.isFinite(scroll.top) &&
-    scroll.top >= 0 &&
-    Number.isFinite(scroll.left) &&
-    scroll.left >= 0
-  ) {
-    position.current = {
-      top: scroll.top,
-      left: scroll.left,
-      source: scroll.source === true,
-    };
-  }
-  return position;
 }
 
 export const ItemTitle = createContext<((title?: string) => void) | null>(null);
@@ -244,7 +205,7 @@ export function useOpenItems(route: RepositoryRoute, url: URL, scope: string) {
   const current = existing ?? itemFor(route, url);
   const save = useEffectEvent((event?: PageTransitionEvent) => {
     // Refresh leaves the active pane mounted, so its detach callback won't run.
-    if (event) rememberFile(document, existing?.position);
+    if (event) rememberPosition(document, existing?.position);
     try {
       if (items.length)
         sessionStorage.setItem(storageKey, JSON.stringify(items.map(savedTab)));
@@ -271,7 +232,7 @@ export function useOpenItems(route: RepositoryRoute, url: URL, scope: string) {
     // A new deep link takes precedence over a dormant tab's saved position.
     const position =
       (previous?.dormant ? existing : previous)?.position ??
-      filePosition(current.view);
+      tabPosition(current.view);
     const next = { ...previous, ...current, key, position, dormant: false };
     setItems(
       previous
@@ -418,7 +379,7 @@ export function ItemPane({
         // Removing the pane can shrink the document and clamp scrollY to zero
         // before the parent's layout effect cleanup runs.
         scroll.current = window.scrollY;
-        rememberFile(container, position);
+        rememberPosition(container, position);
         container.remove();
       };
     },
@@ -426,16 +387,19 @@ export function ItemPane({
   );
   useLayoutEffect(() => {
     if (!active) return;
-    window.scrollTo({ top: scroll.current, behavior: "instant" });
-  }, [active]);
+    const saved = position?.current;
+    window.scrollTo({ top: saved?.top ?? scroll.current, behavior: "instant" });
+    if (position && (saved?.top || saved?.regions))
+      return restorePosition(container, position);
+  }, [active, container, position]);
   return (
     <>
       {active && <div ref={attach} className="contents" />}
       <Activity mode={active ? "visible" : "hidden"}>
         <OverlayContainer value={container}>
-          <OpenFilePosition value={position}>
+          <TabPosition value={position}>
             {createPortal(children, container)}
-          </OpenFilePosition>
+          </TabPosition>
         </OverlayContainer>
       </Activity>
     </>

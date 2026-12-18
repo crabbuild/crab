@@ -1359,6 +1359,130 @@ test("open items restore the file editor and its undo history without submitting
   await expect(editor).toHaveText(original!);
 });
 
+test("open items restore dataset and table scroll offsets after refresh", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 510 });
+  await routePythonSplit(page, true);
+  const address = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/index?*", (route) =>
+    route.fulfill({
+      json: { ...address, state: "ready", rows: 60, sharded: true },
+    }),
+  );
+  let profileReady = Promise.resolve();
+  await page.route(
+    "**/api/repos/team/project/datasets/profile?*",
+    async (route) => {
+      await profileReady;
+      await route.fulfill({
+        json: {
+          ...address,
+          state: "ready",
+          rows: 60,
+          columns: [
+            {
+              name: "column_0",
+              types: { string: 60 },
+              nulls: 0,
+              categories: [{ value: "sample", count: 60 }],
+            },
+          ],
+        },
+      });
+    },
+  );
+  const row = Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => [
+      `column_${i}`,
+      "long text ".repeat(4),
+    ]),
+  );
+  await page.route("**/api/repos/team/project/datasets/rows?*", (route) =>
+    route.fulfill({
+      json: {
+        ...address,
+        rows: Array.from({ length: 60 }, (_, row_idx) => ({ row_idx, row })),
+        next_offset: null,
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    (route) =>
+      route.fulfill({
+        json: {
+          connection: {
+            warehouse: "team/project/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          commit: oid,
+          namespaces: [],
+          tables: ["events"],
+          table: {
+            name: "analytics.events",
+            location: "s3://fixture--tables/events",
+            schema: {
+              fields: [
+                {
+                  name: "long_column".repeat(20),
+                  type: "long",
+                  required: true,
+                },
+              ],
+            },
+            snapshots: [],
+            snapshot_count: 0,
+          },
+        },
+      }),
+  );
+  const grid = page.getByRole("region", { name: "Dataset table" });
+  const schema = page
+    .getByRole("table")
+    .filter({ hasText: "long_column" })
+    .locator("..");
+  const position = (node: Element) => [
+    window.scrollY,
+    node.scrollTop,
+    node.scrollLeft,
+  ];
+  await page.goto("/team/project/datasets/main?config=default&split=train");
+  const distribution = grid.getByRole("group", {
+    name: "column_0 distribution across full split",
+  });
+  await expect(distribution).toBeVisible();
+  await grid.evaluate((node) => {
+    window.scrollTo({ top: 141, behavior: "instant" });
+    node.scrollTop = 327;
+    node.scrollLeft = 109;
+  });
+  await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await schema.evaluate((node) => {
+    window.scrollTo({ top: 271, behavior: "instant" });
+    node.scrollLeft = 153;
+  });
+  await expect.poll(() => schema.evaluate(position)).toEqual([271, 0, 153]);
+  await page.reload();
+  await expect.poll(() => schema.evaluate(position)).toEqual([271, 0, 153]);
+  // Let rows paint before their sticky header grows to fit the profile.
+  let release!: () => void;
+  profileReady = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    await page.getByRole("link", { name: "Switch to default / train" }).click();
+    await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
+  } finally {
+    release();
+  }
+  await expect(distribution).toBeVisible();
+  await expect.poll(() => grid.evaluate(position)).toEqual([141, 327, 109]);
+});
+
 test("open items isolate dataset split controls and dismiss the previous split menu", async ({
   page,
 }) => {

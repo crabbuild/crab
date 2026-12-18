@@ -18,7 +18,7 @@ import {
 import { CodeSymbolsPanel } from "@/features/repository/files/symbols/panel";
 import { FileCodeOwners } from "./codeowners";
 import { FileWorkspace } from "./workspace";
-import { OpenFilePosition } from "../open-items";
+import { TabPosition } from "../tab-position";
 import {
   endpoint,
   navigate,
@@ -46,7 +46,6 @@ import {
   Suspense,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -109,8 +108,7 @@ export function FileView({
   codeThemes,
   write,
 }: Props) {
-  const position = useContext(OpenFilePosition);
-  const viewer = useRef<HTMLDivElement>(null);
+  const position = useContext(TabPosition);
   const preview = previewDescriptor(name);
   const previewFirst = preview !== null;
   const state = useRequest<FilePreviewContent>(
@@ -152,25 +150,6 @@ export function FileView({
   const [symbolsOpen, setSymbolsOpen] = useState(true);
   const [activeSymbol, setActiveSymbol] = useState<CodeSymbol | null>(null);
   const sourceHost = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    const top = position?.current?.top;
-    const node = viewer.current;
-    if (!node || !top) return;
-    // A restored tab starts out as a loading notice. Once the source is
-    // rendered, let the browser clamp the offset if the file is now shorter.
-    const observer = new ResizeObserver(() => {
-      if (!node.isConnected) return;
-      if (
-        !sourceHost.current &&
-        document.documentElement.scrollHeight < top + innerHeight
-      )
-        return;
-      observer.disconnect();
-      window.scrollTo({ top, behavior: "instant" });
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [position]);
   const symbolsRef = useRef<CodeSymbol[]>([]);
   useEffect(() => {
     // An unknown large format starts with metadata. Opening its inspector is
@@ -688,7 +667,7 @@ export function FileView({
     </Result>
   );
   return (
-    <div className="file-viewer" ref={viewer}>
+    <div className="file-viewer">
       {navigation}
       {header}
       <FileWorkspace symbols={symbols}>{contents}</FileWorkspace>

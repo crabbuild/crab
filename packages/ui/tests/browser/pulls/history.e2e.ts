@@ -420,6 +420,35 @@ test("comment drafts and retry identities survive tabs, metadata refresh and a l
   expect(model.writes[2].request_id).not.toBe(model.writes[0].request_id);
 });
 
+test("open items restore issue and pull request positions independently after refresh", async ({
+  page,
+}) => {
+  await historyFixture(page);
+  const top = () => page.evaluate(() => window.scrollY);
+  const latest = page.locator("#issuecomment-65");
+  await page.goto("/team/project/issues/1");
+  await expect(latest).toBeVisible();
+  await page.evaluate(() =>
+    window.scrollTo({ top: 1217, behavior: "instant" }),
+  );
+  await expect.poll(top).toBe(1217);
+  await page.goto("/team/project/pull/1");
+  await expect(latest).toBeVisible();
+  await page.evaluate(() =>
+    window.scrollTo({ top: 2349, behavior: "instant" }),
+  );
+  await expect.poll(top).toBe(2349);
+  await page.reload();
+  await expect(latest).toBeVisible();
+  await expect.poll(top).toBe(2349);
+  await page.getByRole("link", { name: "Switch to Issue #1" }).click();
+  await expect(latest).toBeVisible();
+  await expect.poll(top).toBe(1217);
+  await page.goto("/team/project/pull/1#issuecomment-1");
+  await expect(page.locator("#issuecomment-1")).toBeFocused();
+  await expect(page.locator("#issuecomment-1")).toBeInViewport();
+});
+
 test("issue focus and subsequent windows retain a newer canonical contribution", async ({
   page,
 }) => {
