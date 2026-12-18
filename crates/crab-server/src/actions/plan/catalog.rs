@@ -12,7 +12,7 @@ pub(super) struct Pin {
     archive_sha256: String,
 }
 
-pub(super) fn digest() -> String {
+pub(crate) fn digest() -> String {
     format!("{:x}", Sha256::digest(MANIFEST.as_bytes()))
 }
 

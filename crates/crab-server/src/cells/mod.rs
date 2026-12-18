@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod action_logs;
 pub(crate) mod actions;
 mod address;
 pub(crate) use address::Address;
@@ -20,6 +21,7 @@ pub(crate) use timing::CommandTiming;
 pub(crate) mod runtime;
 mod sandbox;
 pub(crate) mod tenant;
+mod watchdog;
 pub(crate) mod xet_index;
 pub(crate) use initializer::{wait_for_lease_expiry, with_maintenance};
 pub(crate) mod repository;

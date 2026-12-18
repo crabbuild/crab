@@ -1,5 +1,6 @@
 //! Bound and freeze the manual workflow graph before submitting any Cell mutation.
 mod catalog;
+pub(crate) use catalog::digest as inventory_digest;
 mod condition;
 mod event;
 #[cfg(test)]

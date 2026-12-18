@@ -241,7 +241,8 @@ pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
         }))
     })
     .unwrap();
-    let app = sandbox::application(Arc::new(registry), digest).unwrap();
+    let executor = ChildExecutor::native_with_executions(digest).unwrap();
+    let app = sandbox::application(Arc::new(registry), Arc::new(executor));
     let mut host = native::prepare_named(
         path,
         app,

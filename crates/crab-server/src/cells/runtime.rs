@@ -320,7 +320,9 @@ pub(crate) async fn start_with_buckets(
         })))?,
     };
     if let Some(enrollment) = &executor {
-        application = enrollment.install(&mut services, &mut graph, application)?;
+        application = enrollment
+            .install(&mut services, &mut graph, application)
+            .await?;
     }
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {

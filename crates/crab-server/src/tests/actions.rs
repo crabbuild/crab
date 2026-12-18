@@ -1,0 +1,67 @@
+//! Independent, disposable release and deployment signers for enrolled tests.
+use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub(crate) fn public(key: &SigningKey) -> String {
+    blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
+}
+
+pub(crate) fn signed(
+    dir: &std::path::Path,
+    issuer: &SigningKey,
+    key: &SigningKey,
+    mut policy: Value,
+) -> crate::ActionsExecutorConfig {
+    let release = SigningKey::from_bytes(&rand::random());
+    let config = crate::ActionsExecutorConfig {
+        server_source: "c".repeat(40),
+        release_key: public(&release),
+        catalog: dir.join("catalog.json"),
+        catalog_signature: dir.join("catalog.sig"),
+        issuer: public(issuer),
+        policy: dir.join("policy.json"),
+        signature: dir.join("policy.sig"),
+        signing_key: dir.join("key.der"),
+    };
+    let catalog = serde_json::to_vec(&json!({
+        "schema":"crab.actions.v2","source":config.server_source,
+        "expires":policy["expires_ms"].as_i64().unwrap()/1000+1,
+        "platform":if cfg!(target_arch="aarch64"){"linux/arm64"}else{"linux/amd64"},
+        "inventory_sha256":crate::actions::plan::inventory_digest(),
+        "labels":["ubuntu-24.04","ubuntu-latest"],
+        "image":policy["image"],"fence_image":policy["fence_image"],
+        "image_sha256":"1".repeat(64),"fence_sha256":"2".repeat(64),
+        "manifest":{"digest":format!("sha256:{}","3".repeat(64)),"size":100},
+        "fence_manifest":{"digest":format!("sha256:{}","4".repeat(64)),"size":101}
+    }))
+    .unwrap();
+    policy["catalog_sha256"] = json!(format!("{:x}", Sha256::digest(&catalog)));
+    policy["profile"] = json!("crab-steps-v3");
+    policy["executor"] = json!(public(key));
+    let document = serde_json::to_vec(&policy).unwrap();
+    std::fs::write(&config.catalog, &catalog).unwrap();
+    std::fs::write(&config.catalog_signature, release.sign(&catalog).to_bytes()).unwrap();
+    std::fs::write(&config.policy, &document).unwrap();
+    std::fs::write(&config.signature, issuer.sign(&document).to_bytes()).unwrap();
+    std::fs::write(&config.signing_key, key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
+    config
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn image(tag: &str) -> String {
+    let result = std::process::Command::new("docker")
+        .args([
+            "--host",
+            "unix:///var/run/docker.sock",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            tag,
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}

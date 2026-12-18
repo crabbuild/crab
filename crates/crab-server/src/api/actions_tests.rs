@@ -610,7 +610,8 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node() {
-    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
     use std::time::Duration;
 
     crate::tests::server::init_test_tracing();
@@ -630,6 +631,9 @@ jobs:
           test "$(cat message)" = captured
           test "$(wc -c < payload)" -eq 147456
           test "$(cat src/sample-24)" = 24
+          printf "build ready\n"
+          printf "hidden"; printf " diagnostic\n"
+          printf "private error\n" >&2
           sleep 65
           node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1)'
           echo built > build.txt
@@ -670,33 +674,16 @@ jobs:
     let keys = tempfile::tempdir().unwrap();
     let dir = keys.path().to_owned();
     let reviewed = commit.clone();
-    let image = |tag: &str| {
-        let result = std::process::Command::new("docker")
-            .args(["image", "inspect", "--format", "{{.Id}}", tag])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-        String::from_utf8(result.stdout).unwrap().trim().to_owned()
-    };
     let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
     let store = crab_storage::Store::new(origin.clone());
     let h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
-        let public = |k:&SigningKey|blake3::Hash::from_bytes(k.verifying_key().to_bytes()).to_string();
-        let policy = serde_json::to_vec(&json!({
-            "profile":"crab-steps-v2","repository":repo,"owner_epoch":epoch,
-            "commit": reviewed,"plan_digest":plan.digest().unwrap(),
-            "executor":public(&key),"image":image("crab-runsc-probe"),
-            "fence_image":image("crab-probe-fence"),"expires_ms":crate::cells::unix_now_ms().unwrap()+240_000,
-        })).unwrap();
-        let options = crate::ActionsExecutorConfig {
-            issuer: public(&issuer), policy:dir.join("policy"), signature:dir.join("signature"), signing_key:dir.join("key"),
-        };
-        std::fs::write(&options.policy,&policy).unwrap();
-        std::fs::write(&options.signature,issuer.sign(&policy).to_bytes()).unwrap();
-        std::fs::write(&options.signing_key,key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
-        options
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+240_000
+        }))
     }).await;
     let alice = h.login().await;
     h.write(
@@ -774,12 +761,30 @@ jobs:
         }
     })
     .await;
-    h.close().await;
-    let costs = calls();
-    eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
     let view = result.unwrap();
     assert!(claimed);
     assert_eq!(view["status"], "success");
+    let job = view["jobs"][0]["id"].as_str().unwrap();
+    let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+    let logs = format!("{detail}/jobs/{encoded}/logs");
+    let page = h.json(&format!("{logs}?cursor=2"), &alice).await;
+    let end = h.json(&format!("{logs}?cursor=4"), &alice).await;
+    let repeated = h.json(&format!("{logs}?cursor=2"), &alice).await;
+    h.close().await;
+    let costs = calls();
+    eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
+    assert_eq!(page["job"], job);
+    assert_eq!(page, repeated);
+    assert_eq!(
+        page["step"]["stdout"]["lines"],
+        json!(["build ready", "[redacted]"])
+    );
+    assert_eq!(page["step"]["stderr"]["lines"], json!(["[redacted]"]));
+    assert_eq!(page["next"], 3);
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["eof"], false);
+    assert_eq!(page["sha256"], end["sha256"]);
+    assert_eq!(end["eof"], true);
     assert_eq!(view["jobs"][0]["state"], "success");
     assert_eq!(view["run"]["commit"], commit);
     assert!(
