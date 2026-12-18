@@ -251,15 +251,32 @@ Before submission, the worker host independently verifies the signed
 deadline, child scope, Cellar labels, running container and runner image.
 It binds a monotonic timer to that full container ID. Without renewal
 the host sends SIGKILL through the local engine, including when the
-collector stalls or descendants change process groups. Successful
-destruction disarms the timer. Retirement still requires the matching
-catalog tombstone. This requires synchronized clocks at launch, a live
-worker and a responsive engine. The timer does not survive worker loss.
+collector stalls or descendants change process groups. The parent asks
+Cellar to persist cancellation and route it to the execution host. Once
+Cellar records deletion intent, the host closes renewal and signals the
+bound container before provider teardown. Retirement still requires the
+matching catalog tombstone.
 
-[Job logs](docs/checks.md#execution-logs) record complete steps. The
-collector sends only byte counts and indexes into the approved lines.
-Other lines become `[redacted]`. More than 256 lines or 1 MiB on either
-stream per step fails collection. Keep secrets out of the job, including
+Each active container also has a separate local guard process. The worker
+starts the same executable through `/proc/self/exe` in a new process
+group with an empty environment. A private pipe carries only the full
+container ID and a disarm byte. The guard must acknowledge startup before
+submission. Worker death closes the pipe. The surviving guard then requests
+SIGKILL for that ID and retries engine failures every three seconds.
+It never deletes a container, renews a lease or changes the ledger.
+Reserve one process per active allocation. Keep clocks synchronized.
+Stopping the entire service control group can also stop its guards.
+Simultaneous loss of both processes or the host requires external fencing.
+After a worker crash, the Repository lease and normal retirement path
+still decide the job outcome. No command is resubmitted.
+
+[Job logs](docs/checks.md#execution-logs) stream one page when either
+pipe reaches 256 complete lines. The final page includes both remaining
+streams. Each step allows seven intermediate pages and a final page,
+with at most 4 MiB of input on each pipe. Crossing a limit fails
+collection. Earlier pages stay available as incomplete evidence.
+The collector sends only byte counts and indexes into the approved lines.
+Other lines become `[redacted]`. Keep secrets out of the job, including
 approved literals. The observed line order and counts remain visible.
 Use only non-secret single-line
 `NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector

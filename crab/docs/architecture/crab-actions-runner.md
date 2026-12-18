@@ -1953,23 +1953,37 @@ A missed renewal prevents a success report and stops the process group.
 The worker verifies the same signed expiry before submission and on
 renewal. Each delivery adds one filtered local engine lookup. Startup
 inspects both immutable image IDs. A monotonic worker timer kills that
-container at expiry without relying on the parent or collector. The
-worker and local engine must remain available. Killing a container
-does not release accounting or replace catalog retirement.
+container at expiry without relying on the parent or collector. Cellar
+routes cancellation and records deletion intent before asking the child
+host to destroy the generation. The worker fences renewals and signals
+the bound ID at this boundary. A separate process watches for worker
+death via a private pipe. It can signal only the original ID. It runs
+without server configuration and cannot release capacity. The surviving
+guard still needs the local engine. Host failure or simultaneous loss of
+the worker and guard remains outside this protection.
 
 The collector encodes only approved line indexes and redaction markers.
 [Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
-one step at a time. ActionRun stores one digest-checked document per
-job, up to eight steps and 256 lines per stream per step. Each completed
-step adds a local read and write before advancement, with a final seal
-after stream drain. Each page reads the attempt, at most 32 jobs and
-one log. No additional Git or object-store requests are issued directly
-for these operations. Cell replication and checkpoints still carry the
-bounded records. Idle jobs have no log poller.
+as commands run. ActionRun stores a checksummed manifest per job and
+at most 64 immutable pages. Each step allows 4 MiB per stream, seven
+256-line pages and one final page. A managed frame can contain multiple
+pages or part of a page. Checkpoint it before provider acknowledgement.
+Consume one complete page and advance the saved byte position atomically.
+Only the final observation can release a new instruction. Stream drain
+still gates a successful seal.
 
-Remaining gates include worker restart and cross-host partition recovery,
-arbitrary actions and checkout paths, streamed logs with independent
-retention and end-to-end failover. The operator still needs certified
+Each page adds a local manifest update and a page write. An authorized
+read checks the attempt, up to 32 job IDs, the deadline, one manifest
+and one page. After confirmed retirement and terminal delivery, a separate
+30-day alarm removes at most one job's pages and four command checkpoints
+per transaction. Expired reads disclose only receipt metadata, even
+before the alarm runs. The source cleanup worker never removes logs.
+No new direct Git or object-store calls are needed. Cell replication and
+checkpoints still carry the bounded records. Idle jobs have no log poller.
+
+Remaining gates include whole-host and partition recovery, arbitrary
+actions and checkout paths, object-backed logs at the full output
+budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
 evidence. Automatic event capture and check selection remain Phase 4 work.
 
@@ -2119,14 +2133,18 @@ cargo test --locked -p crab-server --lib -- \
 The first test launches a runsc sleep process without a collector.
 It rejects a ticket for another scope, extends the deadline and
 checks that the process survives the initial deadline, then exits
-with status 137 after the worker signals the container.
+with status 137 after the worker signals the container. It restarts
+the test container, kills a second worker process with SIGKILL and
+requires the surviving guard to stop the container before cleanup.
 
 The HTTP fixture signs a test catalog and approval using disposable keys
 and the actual image IDs. Its synthetic archive descriptors exercise
 enrollment only. It pushes a Git repository, submits its workflow over
 authenticated HTTP, advances the branch, replays the request and polls
-the public run. It reads two log pages and rechecks the final digest
-after completion.
+the public run. It checks a redacted page during the long command,
+reads two MiB of stderr through the collector, rechecks the final digest
+and waits for the independent cleanup receipt. The test build uses a
+12-second log lifetime.
 The job must read the original file, select Node 22, carry a file, output
 and environment update through a skipped step and pass the final shell
 checks. The test requires an observed executor claim and a successful
