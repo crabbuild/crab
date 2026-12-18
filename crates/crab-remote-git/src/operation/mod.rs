@@ -1,3 +1,4 @@
+mod directory;
 mod tree_prefetch;
 
 use std::sync::Arc;
@@ -844,36 +845,45 @@ impl OperationContext {
         mode: crate::EntryMode,
     ) -> Result<crate::Blob> {
         let mut blob = crate::objects::parse_blob(object, mode)?;
-        if blob.metadata.classification == crate::ContentClassification::CrabPointer
-            && self.state.pointer_intent_unavailable
-        {
+        self.apply_pointer_intent(std::slice::from_mut(&mut blob.metadata))
+            .await?;
+        Ok(blob)
+    }
+
+    async fn apply_pointer_intent(&self, blobs: &mut [crate::BlobMetadata]) -> Result<()> {
+        let pointers = blobs
+            .iter_mut()
+            .filter(|blob| blob.classification == crate::ContentClassification::CrabPointer)
+            .collect::<Vec<_>>();
+        if pointers.is_empty() {
+            return Ok(());
+        }
+        if self.state.pointer_intent_unavailable {
             return Err(Error::RepositoryState {
                 reason: crate::RepositoryStateError::IncompletePointerCatalog,
             });
         }
-        if blob.metadata.classification == crate::ContentClassification::CrabPointer
-            && let Some(catalog) = &self.state.pointer_catalog
-        {
-            let oid = blob.metadata.oid.to_string();
-            let store = self
-                .state
-                .store
-                .clone()
-                .with_read_admission(self.read_admission());
+        if let Some(catalog) = &self.state.pointer_catalog {
+            let oids = pointers
+                .iter()
+                .map(|blob| blob.oid.to_string())
+                .collect::<Vec<_>>();
             let literals = self
-                .read_metadata(catalog.literals(&store, std::slice::from_ref(&oid)))
+                .read_metadata(catalog.literals(&self.metadata_store(), &oids))
                 .await?;
-            if let Some(size) = literals.get(&oid) {
-                if *size != blob.metadata.git_size {
-                    return Err(Error::Corrupt {
-                        stage: crate::CorruptionStage::PointerCatalog,
-                    });
+            for (blob, oid) in pointers.into_iter().zip(oids) {
+                if let Some(size) = literals.get(&oid) {
+                    if *size != blob.git_size {
+                        return Err(Error::Corrupt {
+                            stage: crate::CorruptionStage::PointerCatalog,
+                        });
+                    }
+                    blob.classification = crate::ContentClassification::OrdinaryGit;
+                    blob.logical_size = Some(*size);
                 }
-                blob.metadata.classification = crate::ContentClassification::OrdinaryGit;
-                blob.metadata.logical_size = Some(*size);
             }
         }
-        Ok(blob)
+        Ok(())
     }
 
     /// Share bounded read-ahead across neighboring pack entries in a dense scan.
@@ -882,7 +892,7 @@ impl OperationContext {
     /// against the same operation limits as the requested object.
     #[must_use]
     pub fn with_pack_read_ahead(mut self) -> Self {
-        self.budget.pack_scan = Some(Arc::default());
+        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
         self
     }
 

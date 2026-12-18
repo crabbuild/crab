@@ -72,10 +72,32 @@ pub struct MetricObservation {
     pub cache: Option<CacheOutcome>,
 }
 
+/// Operation and cache being observed. No caller-provided labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheAccess {
+    TreeMetadata,
+    ObjectRead,
+    PackIndex,
+    Blame,
+    GeneratedPack,
+    ResidentReclaim,
+}
+
 /// Sink for runtime observations without repository content in labels.
 pub trait RemoteGitMetrics: Send + Sync + 'static {
     /// Record one bounded observation.
     fn record(&self, observation: MetricObservation);
+
+    /// Count cache events, retaining aggregate observations for existing sinks.
+    fn record_cache(&self, _access: CacheAccess, outcome: CacheOutcome, count: u64) {
+        self.record(MetricObservation {
+            kind: MetricKind::Cache,
+            value: count,
+            duration: None,
+            outcome: None,
+            cache: Some(outcome),
+        });
+    }
 }
 
 pub(crate) struct WorkObservation {

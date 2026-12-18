@@ -30,7 +30,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .layer(DefaultBodyLimit::max(8192))
 }
 
-fn missing() -> Failure {
+pub(super) fn missing() -> Failure {
     Failure {
         status: StatusCode::NOT_FOUND,
         message: "Not Found".into(),

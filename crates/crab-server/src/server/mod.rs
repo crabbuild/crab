@@ -87,6 +87,7 @@ pub(crate) struct Server {
     pub(crate) bulk_reads: Arc<Semaphore>,
     pub(crate) dataset_reads: Arc<Semaphore>,
     pub(crate) dataset_requests: Semaphore,
+    pub(crate) git_discovery: Semaphore,
     pub(crate) transfer_admission: TransferAdmission,
     pub(crate) dataset_projections: TransferAdmission,
     /// Memory budget for buffered Hub writes and package registry uploads.
@@ -165,6 +166,7 @@ impl Server {
             ),
             dataset_projections: transfer_admission
                 .dataset_projections(crate::transfer_admission::DATASET_PROJECTION_CAPACITY),
+            git_discovery: Semaphore::new(GIT_ADMISSION_CAPACITY),
             transfer_admission,
             local_staging,
             #[cfg(feature = "provider-cdn")]
@@ -677,6 +679,7 @@ pub async fn serve(config: Config) -> Result<()> {
         bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
         dataset_reads: Arc::new(Semaphore::new(DATASET_READ_CAPACITY)),
         dataset_requests: Semaphore::new(DATASET_REQUEST_CAPACITY),
+        git_discovery: Semaphore::new(GIT_ADMISSION_CAPACITY),
         transfer_admission,
         dataset_projections,
         hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),

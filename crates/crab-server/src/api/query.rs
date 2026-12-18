@@ -10,7 +10,6 @@ use crab_remote_git::{
     Blob, EntryKind, Error, GitPath, HistoryTraversal, OperationKind, PageRequest,
     RemoteGitRepository, RemoteGitSnapshot, Revision, RevisionError, TreeChange, TreeEntry,
 };
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -114,29 +113,17 @@ pub(super) async fn execute(
                 json!({"items":items,"next":next.map(|cursor|encode_cursor(&server.cursor_key,repository_id,cursor))})
             }
             Action::Tree => {
-                let result = snapshot.list_directory(&path, &page, &operation).await?;
-                // Inspect only this page, with bounded concurrency. Pointer
-                // metadata supplies logical sizes without hydrating payloads.
-                // Erase the page stream to bound the router's Send proof.
-                let items = stream::iter(result.items.into_iter().map(|entry: TreeEntry| {
-                    let snapshot = &snapshot;
-                    let operation = &operation;
-                    async move {
-                        let mut value = entry_json(&entry);
-                        if matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
-                            let metadata = snapshot.blob_metadata(&entry.path, operation).await?;
-                            value["size"] = json!(metadata.logical_size);
-                            value["classification"] = json!(format!("{:?}", metadata.classification));
-                        }
-                        Ok::<_, Error>(value)
+                let result = snapshot.list_directory_content(&path, &page, &operation).await?;
+                let items = result.items.into_iter().map(|(entry, metadata)| {
+                    let mut value = entry_json(&entry);
+                    if let Some(metadata) = metadata {
+                        value["size"] = json!(metadata.logical_size);
+                        value["classification"] = json!(format!("{:?}", metadata.classification));
                     }
-                })).buffered(4).boxed().try_collect::<Vec<_>>().await?;
-                let directory = snapshot
-                    .entry(&path, &operation)
-                    .await?
-                    .ok_or(Error::PathNotFound)?;
+                    value
+                }).collect::<Vec<_>>();
                 json!({
-                    "directory_oid": directory.oid.to_string(),
+                    "directory_oid": result.oid.to_string(),
                     "items": items,
                     "next": result.next.map(|cursor|encode_cursor(&server.cursor_key,repository_id,cursor)),
                 })

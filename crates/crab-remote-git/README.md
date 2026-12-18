@@ -66,6 +66,12 @@ multiple members keep their existing paths. Account opening I/O separately and
 publish read-ahead bytes alongside request savings; fewer requests do not imply
 zero total I/O.
 
+For directory entries without proven blob sizes, the reader sorts the
+selected descriptors by pack offset. A miss can cover adjacent 4 KiB
+windows needed by that page, up to the next 64 KiB boundary. An untouched
+window or pack change ends the group. Each descriptor still requires
+its own CRC check and delta validation. Proven sizes skip that work.
+
 Dense code index scans opt into 64 KiB alignment on single-entry misses.
 Concurrent requests for the same block in a scan share the first fill through
 the ordinary 4 KiB window cache. Tight budgets still admit exact reads. The
@@ -117,6 +123,7 @@ peeling; non-tip commits retain bounded breadth-first reachability traversal.
 | Reuse a handle | Caller-held Capsule capture | Revalidate root and ref-head authority in the capture owner; never infer freshness from a legacy manifest ETag |
 | Select a revision | `refs`, `resolve`, `snapshot` | Selection stays within pinned visible refs |
 | Browse content | `entry`, `list_directory`, `list_tree_blobs`, `list_tree_recursive`, `read_blob` | Paths are opaque `GitPath` bytes; bounded blob pages seek by prefix/continuation without reading bodies |
+| Directory content | `list_directory_content` | Pinned directory ID, ordered immediate entries, logical sizes and pointer classifications. Only small candidates need reconstructed bodies. |
 | Inspect changes | `history`, `path_history`, `merge_bases`, `compare`, `diff`, `blame` | Aggregate work limits apply, including cache hits |
 | Stream an archive | `archive_stream` | Transfers operation cleanup ownership to the stream |
 | Generate a response pack | `generate_pack` and cached variants | Verified output; reuse requires matching identity and request policy |

@@ -7,9 +7,24 @@ fn snapshot() -> RuntimeSnapshot {
         catalog_healthy: true,
         draining: false,
         receive_workers: 1,
-        admission_available: [16, 3, 8, 1, 12, 8, 2],
-        admission_capacity: [16, 4, 8, 2, 12, 8, 2],
+        admission_available: [16, 3, 8, 1, 12, 8, 2, 4],
+        admission_capacity: [16, 4, 8, 2, 12, 8, 2, 4],
     }
+}
+
+#[test]
+fn git_cache_counts_misses_and_shared_fills_by_operation() {
+    use crab_remote_git::{CacheAccess, CacheOutcome, RemoteGitMetrics};
+    let metrics = Metrics::new().unwrap();
+    metrics.record_cache(CacheAccess::TreeMetadata, CacheOutcome::Miss, 5);
+    metrics.record_cache(CacheAccess::ObjectRead, CacheOutcome::Coalesced, 2);
+    let rendered = metrics.render(snapshot());
+    assert!(rendered.contains(
+        r#"crab_git_cache_events_total{operation="tree",class="blob_metadata",outcome="miss"} 5"#
+    ));
+    assert!(rendered.contains(
+        r#"crab_git_cache_events_total{operation="read",class="object",outcome="coalesced"} 2"#
+    ));
 }
 
 #[test]

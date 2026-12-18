@@ -87,6 +87,42 @@ async fn adjacent_pack_reads_reuse_bounded_source_bytes() {
 }
 
 #[tokio::test]
+async fn directory_read_ahead_stops_at_the_last_selected_window_and_respects_admission() {
+    for (limit, expected_reads, fetched) in [(32768, 2, 16384 + 8), (24, 3, 24)] {
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let (reader, pack, bytes) = stored_pack_reader(runtime.clone(), "directory").await;
+        let mut budget = OperationBudget::new(
+            crate::OperationLimits {
+                max_fetched_bytes: limit,
+                ..Default::default()
+            },
+            runtime.clone(),
+        );
+        budget.read_ahead = Some(PackReadAhead::Directory {
+            pack,
+            offsets: 12..12288,
+        });
+        let cancel = CancellationToken::new();
+        for start in [12, 8200, 12288] {
+            let actual = reader
+                .read_pack_range(&pack, start, start + 8, &budget, &cancel, true)
+                .await
+                .unwrap();
+            assert_eq!(actual, bytes.slice(start as usize..start as usize + 8));
+        }
+        let usage = budget.usage().await;
+        runtime.shutdown().await;
+        assert_eq!(
+            (
+                usage.amount(BudgetDimension::StorageRequests),
+                usage.amount(BudgetDimension::FetchedBytes)
+            ),
+            (expected_reads, fetched)
+        );
+    }
+}
+
+#[tokio::test]
 async fn concurrent_scan_reads_share_one_admitted_block() {
     for (limit, requests, fetched) in [(SCAN_BLOCK_BYTES * 2, 1, SCAN_BLOCK_BYTES + 8), (16, 2, 16)]
     {
@@ -99,7 +135,7 @@ async fn concurrent_scan_reads_share_one_admitted_block() {
             },
             runtime.clone(),
         );
-        budget.pack_scan = Some(Arc::default());
+        budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
         let cancel = CancellationToken::new();
         let (first, second) = tokio::try_join!(
             reader.read_pack_range(&pack_id, 12, 20, &budget, &cancel, true),

@@ -2422,17 +2422,11 @@ fn record_generated_pack_cache(
     cache: crate::CacheOutcome,
     value: u64,
 ) {
-    repository
-        .state
-        .runtime
-        .metrics()
-        .record(crate::MetricObservation {
-            kind: crate::MetricKind::Cache,
-            value,
-            duration: None,
-            outcome: None,
-            cache: Some(cache),
-        });
+    repository.state.runtime.metrics().record_cache(
+        crate::CacheAccess::GeneratedPack,
+        cache,
+        value,
+    );
     tracing::info!(
         target: "crab_remote_git::telemetry",
         telemetry_event = "generated_pack_cache",

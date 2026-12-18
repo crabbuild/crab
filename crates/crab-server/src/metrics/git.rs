@@ -1,8 +1,9 @@
-use crab_remote_git::{MetricKind, MetricObservation, RemoteGitMetrics};
+use crab_remote_git::{CacheAccess, CacheOutcome, MetricKind, MetricObservation, RemoteGitMetrics};
 
 use super::{Counter, Gauge, Histogram, Key, KeyName, METADATA, Metrics, Recorder, Unit, key};
 
 pub(super) struct GitReadMetrics {
+    cache_events: [[Counter; 4]; 6],
     checksum_bytes: Counter,
     checksum_seconds: Histogram,
     blame_producers: Counter,
@@ -18,6 +19,11 @@ pub(super) struct GitReadMetrics {
 
 impl GitReadMetrics {
     pub(super) fn new(recorder: &impl Recorder) -> Self {
+        super::describe_counter(
+            recorder,
+            "crab_git_cache_events_total",
+            "Git cache events by operation and cache class. Evictions count displaced entries.",
+        );
         super::describe_counter(
             recorder,
             "crab_git_cache_verification_bytes_total",
@@ -80,6 +86,29 @@ impl GitReadMetrics {
             );
         }
         Self {
+            cache_events: [
+                ("tree", "blob_metadata"),
+                ("read", "object"),
+                ("lookup", "pack_index"),
+                ("blame", "blame"),
+                ("fetch", "generated_pack"),
+                ("reclaim", "resident"),
+            ]
+            .map(|(operation, class)| {
+                ["hit", "miss", "coalesced", "eviction"].map(|outcome| {
+                    recorder.register_counter(
+                        &key(
+                            "crab_git_cache_events_total",
+                            &[
+                                ("operation", operation),
+                                ("class", class),
+                                ("outcome", outcome),
+                            ],
+                        ),
+                        &METADATA,
+                    )
+                })
+            }),
             checksum_bytes: recorder.register_counter(
                 &Key::from_static_name("crab_git_cache_verification_bytes_total"),
                 &METADATA,
@@ -129,6 +158,10 @@ impl GitReadMetrics {
 }
 
 impl RemoteGitMetrics for Metrics {
+    fn record_cache(&self, access: CacheAccess, outcome: CacheOutcome, count: u64) {
+        self.inner.git.cache_events[access as usize][outcome as usize].increment(count);
+    }
+
     fn record(&self, observation: MetricObservation) {
         let metrics = &self.inner.git;
         match observation.kind {

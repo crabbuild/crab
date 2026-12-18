@@ -261,7 +261,12 @@ pub(crate) async fn upload_pack_read(
     }
     let cancel = server.cancellation.child_token();
     let guard = cancel.clone().drop_guard();
-    let permit = server.acquire_transfer(&cancel).await?;
+    // Bound body buffering and decompression even before the command is known.
+    // Only fetch needs a deployment-wide transfer lease.
+    let discovery = server
+        .git_discovery
+        .try_acquire()
+        .map_err(|_| GitError::Busy)?;
     let pinned_import = server
         .git_import
         .as_ref()
@@ -296,34 +301,41 @@ pub(crate) async fn upload_pack_read(
             "Only one command is allowed per HTTP request",
         ));
     }
-    let (view, repository) = match pinned_import {
-        Some(capture) => capture,
-        None => {
-            entry
-                .open_capsule_read_repository(&server, upload_pack_repository_options()?, &cancel)
-                .await?
-        }
-    };
-    let classify_billing_payload = server.billing.is_some() && scope.is_none();
-    let scoped_refs = if let Some((name, target)) = scope {
-        let reference = repository
-            .refs()
-            .find(&name)
-            .filter(|reference| reference.target == target)
+    drop(body);
+    let scoped = |refs: &RepositoryRefs| -> Result<Option<RepositoryRefs>, GitError> {
+        let Some((name, target)) = &scope else {
+            return Ok(None);
+        };
+        let reference = refs
+            .find(name)
+            .filter(|reference| reference.target == *target)
             .ok_or(GitError::NotFound)?;
-        Some(RepositoryRefs {
+        Ok(Some(RepositoryRefs {
             entries: vec![reference.clone()],
             ..RepositoryRefs::default()
-        })
-    } else {
-        None
+        }))
     };
-    let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
     let mut response = Vec::new();
     match request.command.as_str() {
         "ls-refs" => {
             let request = wire::parse_ls_refs(&request.args)?;
-            write_refs(&mut response, advertised, &request, &cancel).await?;
+            // Imports must advertise the exact capture the eventual fetch will use.
+            let current;
+            let refs = match &pinned_import {
+                Some((_, repository)) => repository.refs(),
+                None => {
+                    current = entry.advertised_refs().await?;
+                    &current
+                }
+            };
+            let scoped_refs = scoped(refs)?;
+            write_refs(
+                &mut response,
+                scoped_refs.as_ref().unwrap_or(refs),
+                &request,
+                &cancel,
+            )
+            .await?;
             Ok((
                 [("content-type", "application/x-git-upload-pack-result")],
                 response,
@@ -332,6 +344,23 @@ pub(crate) async fn upload_pack_read(
         }
         "fetch" => {
             let request = wire::parse_fetch(&request.args)?;
+            drop(discovery);
+            let permit = server.acquire_transfer(&cancel).await?;
+            let (view, repository) = match pinned_import {
+                Some(capture) => capture,
+                None => {
+                    entry
+                        .open_capsule_read_repository(
+                            &server,
+                            upload_pack_repository_options()?,
+                            &cancel,
+                        )
+                        .await?
+                }
+            };
+            let classify_billing_payload = server.billing.is_some() && scope.is_none();
+            let scoped_refs = scoped(repository.refs())?;
+            let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
             if let Some(scoped_refs) = &scoped_refs
                 && request
                     .deepen_not

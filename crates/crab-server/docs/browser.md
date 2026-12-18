@@ -65,6 +65,16 @@ common, so a push imports only its new layers; see
 cannot authorize a revision: the foreground reader still checks current ref
 visibility before querying the Cell.
 
+The browser and hosted `crab repo read-dir` share the directory reader.
+It resolves the path once, batches missing blob metadata for the selected
+page, and classifies small Git representations without hydrating pointer
+targets. The owner process caches representation facts under the pinned
+repository identity, generation and object ID. Symlink semantics and
+literal intent are applied to the selected entries. The cache shares the
+parsed-object limits and is disposable on eviction or owner handoff.
+`crab_git_cache_events_total` reports hits, misses, evictions and shared
+fills by operation and cache class.
+
 New repository Cells use one canonical schema containing only consumed commit
 summaries and attribution data. Only native Cellar application storage is
 supported; no previous-runtime reader or importer is provided.

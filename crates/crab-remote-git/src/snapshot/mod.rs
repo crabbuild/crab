@@ -44,6 +44,13 @@ pub struct RemoteGitSnapshot {
     pub(crate) commit_graph: Option<Arc<CommitGraphIndex>>,
 }
 
+/// A pinned directory page with logical sizes for blob-backed entries.
+pub struct DirectoryPage {
+    pub oid: ObjectId,
+    pub items: Vec<(TreeEntry, Option<BlobMetadata>)>,
+    pub next: Option<PageCursor>,
+}
+
 enum AheadHistory<'a> {
     Page(&'a PageRequest),
     Commit(ObjectId),
@@ -986,6 +993,51 @@ impl RemoteGitSnapshot {
         metadata: DirectoryMetadata,
         operation: &OperationContext,
     ) -> Result<Page<TreeEntry>> {
+        let (_, mut result) = self.directory_page(path, page, operation).await?;
+        let items = &mut result.items;
+        if metadata == DirectoryMetadata::BlobSizes {
+            let positions_and_oids = items
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink))
+                .map(|(position, entry)| (position, entry.oid))
+                .collect::<Vec<_>>();
+            let oids = positions_and_oids
+                .iter()
+                .map(|(_, oid)| *oid)
+                .collect::<Vec<_>>();
+            let objects = operation.read_objects(&oids).await?;
+            for ((position, _), object) in positions_and_oids.into_iter().zip(objects) {
+                let mode = items[position].mode;
+                let blob = operation.parse_blob(object, mode).await?;
+                items[position].size = Some(blob.metadata.git_size);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Classify this page without walking child paths or hydrating external content.
+    pub async fn list_directory_content(
+        &self,
+        path: &GitPath,
+        page: &PageRequest,
+        operation: &OperationContext,
+    ) -> Result<DirectoryPage> {
+        let (oid, page) = self.directory_page(path, page, operation).await?;
+        let items = operation.directory_content(page.items).await?;
+        Ok(DirectoryPage {
+            oid,
+            items,
+            next: page.next,
+        })
+    }
+
+    async fn directory_page(
+        &self,
+        path: &GitPath,
+        page: &PageRequest,
+        operation: &OperationContext,
+    ) -> Result<(ObjectId, Page<TreeEntry>)> {
         self.ensure_operation(operation)?;
         let directory = self
             .entry(path, operation)
@@ -1033,26 +1085,8 @@ impl RemoteGitSnapshot {
             .charge(BudgetDimension::Entries, (end - start) as u64)
             .await?;
         operation.ensure_active()?;
-        let mut items = materialize_tree(&entries[start..end], path)?;
+        let items = materialize_tree(&entries[start..end], path)?;
         operation.ensure_active()?;
-        if metadata == DirectoryMetadata::BlobSizes {
-            let positions_and_oids = items
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink))
-                .map(|(position, entry)| (position, entry.oid))
-                .collect::<Vec<_>>();
-            let oids = positions_and_oids
-                .iter()
-                .map(|(_, oid)| *oid)
-                .collect::<Vec<_>>();
-            let objects = operation.read_objects(&oids).await?;
-            for ((position, _), object) in positions_and_oids.into_iter().zip(objects) {
-                let mode = items[position].mode;
-                let blob = operation.parse_blob(object, mode).await?;
-                items[position].size = Some(blob.metadata.git_size);
-            }
-        }
         let next = if end < entries.len() {
             items
                 .last()
@@ -1064,7 +1098,7 @@ impl RemoteGitSnapshot {
         } else {
             None
         };
-        Ok(Page { items, next })
+        Ok((directory.oid, Page { items, next }))
     }
 
     /// Find the newest first-parent commit that changed each listed directory entry.

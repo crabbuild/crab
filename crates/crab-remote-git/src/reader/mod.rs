@@ -29,7 +29,7 @@ use object_store::path::Path as ObjectPath;
 use sha1::{Digest, Sha1};
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::OperationBudget;
+use crate::budget::{OperationBudget, PackReadAhead};
 use crate::pack::PackStreamVerifier;
 use crate::{BudgetDimension, RemoteGitRuntime, RepositoryIdentity};
 use crate::{CorruptionStage, Error, InflatedEntryError, RepositoryStateError, Result};
@@ -116,7 +116,12 @@ const MAX_COALESCED_SOURCE_GAP_BYTES: u64 = 64 * 1024;
 const MAX_COALESCED_SOURCE_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const DELTA_PREFETCH_BATCH_SIZE: usize = 50_000;
 const MATERIALIZE_CHUNK_SIZE: usize = 256;
-const SCAN_BLOCK_BYTES: u64 = 64 * 1024;
+pub(crate) const SCAN_BLOCK_BYTES: u64 = 64 * 1024;
+
+fn aligned_window(start: u64, end: u64, alignment: u64) -> std::ops::Range<u64> {
+    start / alignment * alignment..end.div_ceil(alignment).saturating_mul(alignment)
+}
+
 // Small hashes stay inline; larger bodies must yield the async executor.
 const INLINE_CHECKSUM_BYTES: usize = 64 * 1024;
 const REQUESTED_OBJECT_SIZE: &str = "requested object bytes";
@@ -671,7 +676,7 @@ impl RemoteGitReader {
         let mut alignment = crate::runtime::PACK_WINDOW_BYTES;
         let _guard = if read_ahead
             && self.runtime.pack_windows_enabled()
-            && let Some(lanes) = &budget.pack_scan
+            && let Some(PackReadAhead::Scan(lanes)) = &budget.read_ahead
         {
             alignment = SCAN_BLOCK_BYTES;
             let lane = (start / alignment) as usize % lanes.len();
@@ -696,10 +701,18 @@ impl RemoteGitReader {
         } else {
             length
         };
+        let mut window = aligned_window(start, end, alignment);
+        if read_ahead
+            && let Some(PackReadAhead::Directory { pack, offsets }) = &budget.read_ahead
+            && pack == pack_id
+            && offsets.contains(&start)
+        {
+            window.end = window.end.max(offsets.end);
+        }
         self.read_pack_range_admitted(
             pack_id,
             start..end,
-            alignment,
+            window,
             maximum,
             budget.read_admission(cancellation.clone()),
             cancellation,
@@ -711,7 +724,7 @@ impl RemoteGitReader {
         &self,
         pack_id: &MerkleHash,
         range: std::ops::Range<u64>,
-        alignment: u64,
+        aligned: std::ops::Range<u64>,
         maximum: u64,
         admission: Arc<dyn crab_storage::ReadAdmission>,
         cancellation: &CancellationToken,
@@ -766,11 +779,8 @@ impl RemoteGitReader {
                 check_cancelled(cancellation)?;
                 return Ok(bytes);
             }
-            let window_start = start / alignment * alignment;
-            let window_end = end
-                .div_ceil(alignment)
-                .saturating_mul(alignment)
-                .min(pack_size);
+            let window_start = aligned.start;
+            let window_end = aligned.end.min(pack_size);
             let window_bytes = window_end - window_start;
             // Aligned edges let the next delta or batch read reuse neighbours.
             // Speculation must fit current I/O and memory admission. Failed
@@ -957,6 +967,18 @@ impl RemoteGitReader {
         let locator = self
             .locate(session, requested, budget, cancellation)
             .await?;
+        self.metadata_at_locator(session, requested, locator, budget, cancellation)
+            .await
+    }
+
+    pub(crate) async fn metadata_at_locator(
+        &self,
+        session: &GitObjectLocatorSession,
+        requested: gix_hash::ObjectId,
+        locator: GitObjectLocator,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteGitObjectMetadata> {
         let plan = self
             .delta_plan(
                 session,
@@ -2590,7 +2612,7 @@ impl RemoteGitReader {
                         .read_pack_range_admitted(
                             &locator.pack_id,
                             pack_offset..end,
-                            crate::runtime::PACK_WINDOW_BYTES,
+                            aligned_window(pack_offset, end, crate::runtime::PACK_WINDOW_BYTES),
                             maximum,
                             shared_budget.clone(),
                             &shared_cancellation,
@@ -2805,22 +2827,27 @@ impl RemoteGitReader {
         let pack_offset = locator.location.pack_offset;
         let entry = gix_pack::data::Entry::from_bytes(&bytes, pack_offset, 20)
             .map_err(|source| Error::PackEntry { oid, source })?;
-        if entry.header.as_kind().is_none() {
-            check_limit(
-                "inflated pack entry bytes",
-                entry.decompressed_size,
-                max_inflated,
-            )?;
-            budget
-                .charge(BudgetDimension::InflatedBytes, entry.decompressed_size)
-                .await?;
+        if let Some(kind) = entry.header.as_kind() {
+            // The caller verified the packed CRC. Only deltas need inflation.
+            return Ok(EntryDescriptor::Base {
+                kind,
+                size: entry.decompressed_size,
+            });
         }
+        check_limit(
+            "inflated pack entry bytes",
+            entry.decompressed_size,
+            max_inflated,
+        )?;
+        budget
+            .charge(BudgetDimension::InflatedBytes, entry.decompressed_size)
+            .await?;
         let token = cancellation.clone();
         let resident = self.runtime.resident.clone();
         let descriptor = self
             .runtime
             .run_cpu(cancellation, move || {
-                inspect_entry(oid, pack_offset, bytes, max_inflated, &token, &resident)
+                inspect_delta(oid, pack_offset, bytes, max_inflated, &token, &resident)
             })
             .await?;
         Ok(descriptor)
@@ -4693,7 +4720,7 @@ pub(crate) fn materialized_bytes(
     Ok((delta.base_size as u64).saturating_add(delta.result_size as u64))
 }
 
-fn inspect_entry(
+fn inspect_delta(
     oid: gix_hash::ObjectId,
     pack_offset: u64,
     bytes: Bytes,
@@ -4702,14 +4729,6 @@ fn inspect_entry(
     resident: &Arc<crate::resident::ResidentBudget>,
 ) -> Result<EntryDescriptor> {
     check_cancelled(cancellation)?;
-    let entry = gix_pack::data::Entry::from_bytes(&bytes, pack_offset, 20)
-        .map_err(|source| Error::PackEntry { oid, source })?;
-    if let Some(kind) = entry.header.as_kind() {
-        return Ok(EntryDescriptor::Base {
-            kind,
-            size: entry.decompressed_size,
-        });
-    }
     let packed = inflate_entry(
         oid,
         pack_offset,
