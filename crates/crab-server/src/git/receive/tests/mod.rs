@@ -245,6 +245,7 @@ fn rustfs_root() -> StorageRoot {
     assert!(prefix.starts_with("qualification/http-push-"));
     StorageRoot::build(&crate::StorageConfig {
         url: format!("s3://{bucket}/{prefix}"),
+        lfs_transfer_origin: None,
         region: None,
         #[cfg(feature = "provider-cdn")]
         cdn: Default::default(),

@@ -1,4 +1,4 @@
-//! `crab fetch` — prewarm canonical local caches for selected Crab files.
+//! `crab fetch` — fetch hosted refs or prewarm selected file content.
 //!
 //! Selection comes from Git pointer blobs, not bucket-global object listing.
 //! Each selected file is reconstructed into a hash-verifying sink through the
@@ -12,12 +12,14 @@ use std::time::Instant;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::cmd::hosted::git;
 use crate::cmd::hydrate::{HydrateArgs, Hydrator};
 use crate::core::config::Config;
-use crate::core::error::{CrabError, Result, check_cancelled};
+use crate::core::error::{CrabError, Result, ServerError, check_cancelled};
 use crate::core::output::event_payloads::{PERF_PHASE_SCHEMA, PerfPhasePayload};
 use crate::core::output::{JsonlStream, OutputMode, emit_json};
 use crate::core::perf_phase::PhaseTimer;
+use crate::git::worktree::WorktreeContext;
 use crate::read::PointerCandidate;
 
 const MAX_FETCH_CANDIDATES: usize = 1_000_000;
@@ -51,10 +53,136 @@ pub struct FetchSummary {
     pub duration_ms: u64,
 }
 
+/// Git endpoint pinned before reading any project environment.
+pub struct FetchRemote {
+    name: String,
+    url: String,
+}
+
+impl FetchRemote {
+    pub fn resolve(explicit: Option<&str>) -> Result<Option<Self>> {
+        // SDK prefetch is pinned to a content source that can differ from
+        // the worktree's Git origin. Never substitute another remote for it.
+        if std::env::var_os(crab_remote::local::DIRECT_CDN_CHECKOUT_BINDING_ENV)
+            .is_some_and(|path| !path.is_empty())
+        {
+            if explicit.is_some() {
+                return Err(ServerError::Input("Cannot override a bound CDN checkout").into());
+            }
+            return Ok(None);
+        }
+        let upstream = match explicit {
+            Some(_) => None,
+            None => git::upstream(super::push::current_branch().as_deref())?,
+        };
+        let name = explicit.or(upstream.as_deref()).unwrap_or("origin");
+        if name.starts_with('-') || name.contains("://") || name.chars().any(char::is_control) {
+            return Err(ServerError::Input("Choose a configured fetch remote").into());
+        }
+        let Some(url) = git::remote_config(&format!("remote.{name}.url"))? else {
+            if explicit.is_some() || upstream.is_some() {
+                return Err(ServerError::Input("Missing Git fetch remote").into());
+            }
+            // A configured storage-only checkout may have no Git remote.
+            return Ok(None);
+        };
+        if !url.starts_with("https://") && !url.starts_with("crab://") {
+            return Err(ServerError::Input("Expected an HTTPS or crab:// fetch remote").into());
+        }
+        Ok(Some(Self {
+            name: name.to_owned(),
+            url,
+        }))
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.url.starts_with("https://")
+    }
+
+    pub async fn run(&self, args: &FetchArgs, cancel: &CancellationToken) -> Result<()> {
+        check_cancelled(cancel)?;
+        let root =
+            WorktreeContext::resolve_from_path(&std::env::current_dir()?)?.current_worktree_root;
+        git::check_remote_url(&root, &self.name, &self.url, false)?;
+        if !self.is_https() {
+            return Box::pin(prewarm(&root, args, Some(&self.url), cancel)).await;
+        }
+        if args.all || args.no_sync_chunk_index {
+            return Err(ServerError::Input(
+                "--all and --no-sync-chunk-index require direct storage",
+            )
+            .into());
+        }
+        let start = Instant::now();
+        let mut command = git::read_transport(&root, &self.url, &self.name, None)
+            .await?
+            .ok_or(ServerError::Access(
+                "Sign in to the selected Crab Server or use git fetch",
+            ))?;
+        git::check_remote_url(&root, &self.name, &self.url, false)?;
+        let files = !args.include.is_empty() || !args.exclude.is_empty();
+        if files {
+            // Match storage prewarming: select the current commit and never
+            // drive the checkout's smudge filter or change its index.
+            command.args(["lfs", "fetch"]);
+            if !args.include.is_empty() {
+                command.arg(format!("--include={}", args.include.join(",")));
+            }
+            if !args.exclude.is_empty() {
+                command.arg(format!("--exclude={}", args.exclude.join(",")));
+            }
+        } else {
+            command.args(["fetch", "--no-recurse-submodules"]);
+        }
+        if args.dry_run {
+            command.arg("--dry-run");
+        }
+        command.args(["--", &self.name]);
+        if files {
+            command.arg("HEAD");
+        }
+        for key in crate::git::process::GIT_ENV_REMOVALS {
+            command.env_remove(key);
+        }
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CrabError::Cancelled),
+            status = command.status() => status?,
+        };
+        if !status.success() {
+            return Err(ServerError::Git(
+                "Fetch failed. Check the remote, Git LFS and repository access.",
+            )
+            .into());
+        }
+        let operation = if files { "lfs" } else { "refs" };
+        let result = serde_json::json!({"remote":self.name, "operation":operation, "dryRun":args.dry_run, "durationMs":elapsed_millis(start)});
+        match args.mode {
+            OutputMode::Text => eprintln!(
+                "{} {} from {}",
+                if args.dry_run {
+                    "Would fetch"
+                } else {
+                    "Fetched"
+                },
+                operation,
+                self.name
+            ),
+            OutputMode::Json => emit_json("server.fetch", "1.0", result)?,
+            OutputMode::Jsonl => JsonlStream::new("server.fetch.event", "1.0", std::io::stdout())
+                .emit_result(&result)?,
+        }
+        Ok(())
+    }
+}
+
 /// Run `crab fetch` in the current working directory.
 pub async fn run_fetch(args: &FetchArgs, cancel: &CancellationToken) -> Result<()> {
     let cwd = std::env::current_dir().map_err(CrabError::Io)?;
-    let worktree = crate::git::worktree::WorktreeContext::resolve_from_path(&cwd)?;
+    let worktree = WorktreeContext::resolve_from_path(&cwd)?;
     run_fetch_in(&worktree.current_worktree_root, args, cancel).await
 }
 
@@ -69,7 +197,19 @@ fn emit_phase(stream: Option<&Mutex<JsonlStream<Stdout>>>, payload: PerfPhasePay
 
 /// Fetch selected repository content through the canonical hydrate path.
 pub async fn run_fetch_in(root: &Path, args: &FetchArgs, cancel: &CancellationToken) -> Result<()> {
-    let config = Config::resolve_for_repo(root)?;
+    Box::pin(prewarm(root, args, None, cancel)).await
+}
+
+async fn prewarm(
+    root: &Path,
+    args: &FetchArgs,
+    selected: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut config = Config::resolve_for_repo(root)?;
+    if let Some(url) = selected {
+        config.remote_url = Some(url.to_owned());
+    }
     let candidates = resolve_candidates(root, args, &config, cancel)?;
     if candidates.len() > MAX_FETCH_CANDIDATES {
         return Err(CrabError::Configuration {
@@ -93,9 +233,12 @@ pub async fn run_fetch_in(root: &Path, args: &FetchArgs, cancel: &CancellationTo
         );
     }
     check_cancelled(cancel)?;
-    let (parsed, operation) = match crate::auth::cdn_checkout::Checkout::load()? {
-        Some(checkout) => (checkout.source_url().into(), "fetch-content"),
-        None => (read_remote(root)?, "fetch"),
+    let (parsed, operation) = match selected {
+        Some(url) => (crate::git::url::CrabUrl::parse(url)?, "fetch"),
+        None => match crate::auth::cdn_checkout::Checkout::load()? {
+            Some(checkout) => (checkout.source_url().into(), "fetch-content"),
+            None => (read_remote(root)?, "fetch"),
+        },
     };
     let selection =
         crate::replication::select_read_store(&config, &parsed, operation, cancel).await?;

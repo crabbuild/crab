@@ -254,6 +254,7 @@ pub(super) async fn versioned_billing_harness() -> (Harness, String) {
     assert!(crab_storage::s3_endpoint_from_env().is_none());
     let root = StorageRoot::build(&StorageConfig {
         url: format!("s3://{bucket}/clock-{}", Uuid::now_v7()),
+        lfs_transfer_origin: None,
         region: Some(region.clone()),
         #[cfg(feature = "provider-cdn")]
         cdn: Default::default(),

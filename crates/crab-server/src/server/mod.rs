@@ -99,6 +99,7 @@ pub(crate) struct Server {
     pub(crate) app_admission: Semaphore,
     pub(crate) maintenance_admission: Arc<Semaphore>,
     pub(crate) cancellation: CancellationToken,
+    pub(crate) lfs_signer: Option<Arc<dyn object_store::signer::Signer>>,
     pub(crate) xet_uploads: crate::git::lfs::xet::Sessions,
     pub(crate) receives: tokio_util::task::TaskTracker,
     pub(crate) auth: Option<Authentication>,
@@ -175,6 +176,7 @@ impl Server {
             app_admission: Semaphore::new(APP_ADMISSION_CAPACITY),
             maintenance_admission: Arc::new(Semaphore::new(MAINTENANCE_ADMISSION_CAPACITY)),
             cancellation: CancellationToken::new(),
+            lfs_signer: None,
             xet_uploads: Default::default(),
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
@@ -476,6 +478,18 @@ pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
     let root = crate::storage_root::StorageRoot::build(&config.storage)?;
+    let lfs_signer = config
+        .storage
+        .lfs_transfer_origin
+        .as_ref()
+        .map(|origin| {
+            crab_storage::provider_store::build_static_env_s3_signer(
+                &root.bucket_label,
+                config.storage.region.as_deref(),
+                origin,
+            )
+        })
+        .transpose()?;
     let auth =
         match config.auth.clone() {
             Some(config) => Some(Authentication::new(config, &root).map_err(|source| {
@@ -707,6 +721,7 @@ pub async fn serve(config: Config) -> Result<()> {
         app_admission: Semaphore::new(APP_ADMISSION_CAPACITY),
         maintenance_admission: Arc::new(Semaphore::new(MAINTENANCE_ADMISSION_CAPACITY)),
         cancellation: cancellation.clone(),
+        lfs_signer,
         xet_uploads: Default::default(),
         receives: tokio_util::task::TaskTracker::new(),
         auth,

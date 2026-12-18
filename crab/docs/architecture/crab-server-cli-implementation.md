@@ -111,7 +111,7 @@ credentials. The test compares a 129 MiB file and Git commit in a new
 clone. It also verifies remote collisions, recovery from a rejected initial
 push, and refusal to stage oversized files without LFS tracking. Hosted
 reads accept the server HTTPS URL in `crab clone` and the fetch remote in
-`crab pull`. The read scenario checks
+`crab fetch` and `crab pull`. The read scenario checks
 a shallow clone, a mixed checkout whose push target is storage, ordinary
 and lazy Git LFS checkout, and revoked access. The hosted test also checks
 [negotiated Xet uploads](../../../crates/crab-server/docs/git.md#upload-changed-chunks-with-crab),
@@ -215,6 +215,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --team
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --direct-lfs
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --failover
 ```
 
@@ -223,9 +224,17 @@ edits one and pushes a tree with 500 independent 8 KiB blobs. Eight separate
 checkouts using one identity run unchanged and incremental Git fetches,
 then Git and Crab pulls after single-file pushes. The checks cover remote
 tracking refs, unchanged worktree heads after fetch, fast-forwarded heads
-after pull, clean checkouts and Git object integrity. Hosted ref fetches use
-`git fetch`. The separate `crab fetch` command prewarms direct-storage file
-content.
+after pull, clean checkouts and Git object integrity. Hosted `crab fetch`
+runs authenticated Git fetch,
+or Git LFS fetch at HEAD when given include or exclude patterns. Direct
+storage keeps file prewarming. Fetch and pull share the branch upstream
+and origin selection order. Push also honors push-specific configuration.
+
+The `--direct-lfs` scenario repeats the publication test through a separate
+HTTPS origin for RustFS. It checks a signed whole-object PUT, signed GETs,
+incremental chunk reuse, lazy checkout, ref-only fetch and revoked access.
+See [delegated transfers](../../../crates/crab-server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+for deployment requirements and costs.
 
 The `--failover` scenario starts a second server on the same bucket with
 its own Cellar data directory. After the initial push and four clones, it
@@ -278,6 +287,28 @@ payload PUTs on the first upload and 71,385 bytes in one after a 4 KiB edit.
 The delta depends on chunk boundaries. These figures exclude catalog,
 metadata and background object-store requests.
 
+With `--direct-lfs`, the client sent the initial 129 MiB in one signed PUT.
+Four signed GETs returned the full 129 MiB across clone, pull and cache
+warming. The 4 KiB edit still took one incremental Xet batch.
+
+Two local RustFS runs used identical 129 MiB inputs, debug builds and a
+counting proxy in front of storage. The second run reversed the route
+order. The table counts requests under LFS payload, receipt and staging
+paths per push. Counts were identical across runs for each route.
+It excludes Git, catalog, background work outside those paths and the
+asynchronous staging cleanup (one DELETE). Neither route listed LFS keys.
+
+| Route | GET | HEAD | PUT | POST | Storage response bodies | Push | Median of three clones |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Server | 1 | 2 | 18 | 2 | 129 MiB | 36.94 s, 37.44 s | 7.29 s, 6.12 s |
+| Signed | 4 | 2 | 3 | 2 | 387 MiB | 20.24 s, 28.36 s | 9.25 s, 8.99 s |
+
+Times are in run order. The three storage PUTs on the signed route
+include the staging write, copy part and receipt write. Verification of staging and destination added two
+full reads. Clones used two GETs and one HEAD on either route. The host
+was compiling other work during both runs. Measure on the target deployment
+before enabling delegation, especially when storage reads incur egress fees.
+
 Disk contention changes these timings substantially. In an earlier run
 on the same shared volume, median create time was 21,854 ms and a release
 target read returned HTTP 502. Profile catalog reservation and activation
@@ -310,7 +341,7 @@ durable writes remain material costs. Four-reader results varied and
 showed no consistent wall-time improvement. These samples establish
 request costs for this workload only.
 
-Hosted `crab clone`, `crab pull` and publication check the saved account and
+Hosted `crab clone`, `crab fetch`, `crab pull` and publication check the saved account and
 the remote in one GraphQL query. The selected Git URL stays local. The
 query binds the viewer ID and login, canonical repository name, HTTPS URL
 and visibility. Publication also requires the repo scope, an unarchived

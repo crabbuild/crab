@@ -207,11 +207,63 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
         issuer = stack.enter_context(identity_provider(run, root, origin))
         (root / "state").write_bytes(secrets.token_bytes(48))
 
+        transfer_setting = ""
+        transfers = []
+        if scenario == "direct-lfs":
+            # Only clients use this origin. Server and Cellar traffic never
+            # reaches it. Reject forwarded credentials and unsigned actions.
+            store = f"https://127.0.0.1:{port()}"
+            transfer_setting = f'lfs_transfer_origin = "{store}"'
+            (root / "Storefile").write_text(f"""{{
+ admin off
+ auto_https off
+}}
+{store} {{
+ bind 127.0.0.1
+ tls "{root}/public.crt" "{root}/public.key"
+ log {{
+  output stdout
+  format json
+ }}
+ @signed {{
+  query X-Amz-Expires=300
+  not header Authorization *
+  not header Cookie *
+ }}
+ handle @signed {{
+  reverse_proxy {env["AWS_ENDPOINT_URL"]}
+ }}
+ handle {{
+  respond 403
+ }}
+}}
+""")
+            service = start("caddy", "run", "--config", root / "Storefile",
+                            "--adapter", "caddyfile", stdout=subprocess.PIPE)
+
+            def observe_transfers():
+                # Discard capability URLs. Only method, status and byte counts
+                # leave the observer.
+                for line in service.stdout:
+                    event = json.loads(line)
+                    if "request" in event:
+                        method = event["request"]["method"]
+                        target = urllib.parse.urlsplit(event["request"]["uri"])
+                        if method == "PUT":
+                            headers = urllib.parse.parse_qs(target.query).get("X-Amz-SignedHeaders", [""])[0]
+                            if ("/.crab/http-server/v1/lfs-staging/" not in target.path or
+                                    not {"if-none-match", "x-amz-checksum-sha256"} <= set(headers.split(";"))):
+                                method = "invalid upload scope"
+                        transfers.append((method, event["status"], event.get("bytes_read", 0), event["size"]))
+
+            threading.Thread(target=observe_transfers, daemon=True).start()
+
         def configure(path, api, management, data):
             path.write_text(f'''listen = "127.0.0.1:{api}"
 management_listen = "127.0.0.1:{management}"
 [storage]
 url = "s3://crab-test/repositories"
+{transfer_setting}
 [cells]
 durability = "object"
 data_dir = "{data}"
@@ -354,6 +406,20 @@ state_key_file = "{root}/state"
         else:
             exercise(root, env, browser, credential, scenario=scenario, run_client=run_client,
                      failover=failover if scenario == "failover" else None)
+            if scenario == "direct-lfs":
+                model_size = 129 * 1024 * 1024
+                assert sum(m == "PUT" and status == 200 and sent == model_size
+                           for m, status, sent, _ in transfers) == 1, transfers
+                assert all(method in ("GET", "PUT") and status == 200
+                           for method, status, _, _ in transfers), transfers
+                assert sum(m == "GET" and status == 200 and received == model_size
+                           for m, status, _, received in transfers) >= 3, transfers
+                staged = json.loads(run("aws", "--endpoint-url", env["AWS_ENDPOINT_URL"],
+                                        "s3api", "list-objects-v2", "--bucket", "crab-test",
+                                        "--prefix", "repositories/.crab/http-server/v1/lfs-staging/",
+                                        "--max-keys", "1", "--no-paginate"))
+                assert not staged.get("Contents"), "Completed upload left staging data"
+                print("Verified signed transfers without Crab credentials", transfers, flush=True)
 
 
 def isolated_client(root, env):
@@ -370,7 +436,7 @@ def isolated_client(root, env):
 
 def exercise(root, env, browser, credential, *, scenario, run_client, failover=None):
     token = credential["token"]
-    credentials = [token.encode()]
+    credentials = [token.encode(), b"X-Amz-Signature="]
     home, client = isolated_client(root, env)
 
     def run(*args, cwd=home, data=None, fail=False):
@@ -427,9 +493,9 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
 
         exercise_team(home, run, cli, recover if failover else None)
         return
-    if scenario == "publication":
+    if scenario in ("publication", "direct-lfs"):
         from hosted_publication import publish
-        publish(home, run, cli, revoke, credential)
+        publish(home, run, cli, revoke, credential, direct=scenario == "direct-lfs")
         return
     if scenario == "auth-only":
         replacement = browser.issue_token("CLI rotation", ["read:org"])

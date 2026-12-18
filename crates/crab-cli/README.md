@@ -74,7 +74,7 @@ git push -u origin HEAD
   outcome is uncertain, inspect the repository with `crab repo view`
   before attempting another write.
 
-## Clone and pull through the selected Git remote
+## Clone, fetch and pull through the selected Git remote
 
 After `crab auth login`, copy the HTTPS clone URL from Crab Server. Both
 `https://HOST/OWNER/NAME.git` and `https://HOST/git/OWNER/NAME.git` use
@@ -85,14 +85,27 @@ credentials for these commands.
 ```sh
 crab clone https://git.example.com/git/team/models.git --branch main
 cd models || exit
+crab fetch
+crab fetch upstream --dry-run
+crab fetch --remote origin --include '*.bin'
 crab pull
 crab pull --remote upstream --branch main
 ```
 
-With no `--remote`, pull follows the current branch's fetch upstream, then
+With no explicit remote, fetch and pull follow the current branch's upstream, then
 `origin`. The last example assumes a configured remote named `upstream`.
 Push defaults and separate push URLs do not change the fetch destination.
-Use `--branch` to override the tracked branch. The JSON and JSONL results
+On a signed-in HTTPS remote, plain `crab fetch` updates remote-tracking
+refs and leaves HEAD and the checkout alone. With `--include` or
+`--exclude`, it only fills the Git LFS cache for matching files at HEAD.
+The hosted JSON result uses `server.fetch` and reports `operation` as
+`refs` or `lfs`. Use `git fetch` for other HTTPS hosts.
+
+Crab Server can [delegate large Git LFS transfers](../crab-server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+to HTTPS storage. The CLI follows the server's decision automatically.
+Git negotiation, permission checks and ref updates stay on Crab Server.
+
+For pull, use `--branch` to override the tracked branch. The JSON and JSONL results
 report the selected remote, changed path count and native hydration count.
 
 - For HTTPS, install Git LFS for large files. Use `crab clone --lazy` or
@@ -721,7 +734,7 @@ crab dehydrate --all
 crab dehydrate --all --ignore-profiles
 ~~~
 
-Use `crab fetch` to pre-warm the local cache without changing the working
+On direct storage, use `crab fetch` to pre-warm the local cache without changing the working
 tree:
 
 ~~~bash
@@ -745,7 +758,8 @@ the proof-gated protocol-v2 profile described in Current limitations.
 | Commit and push in one step | `crab ship -m "message"` |
 | Push an existing commit | `crab push` |
 | Pull from the fetch remote and apply its checkout policy | `crab pull` |
-| Pre-fetch data without checkout changes | `crab fetch` |
+| Fetch hosted refs or prewarm direct storage | `crab fetch` |
+| Cache selected content at HEAD without checkout changes | `crab fetch --include '*.bin'` |
 | Materialize content | `crab hydrate <patterns>` |
 | Free local disk | `crab dehydrate --all` |
 | Compare files at two Git refs | `crab diff REF1 REF2` |
