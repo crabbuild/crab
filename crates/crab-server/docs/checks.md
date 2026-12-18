@@ -586,7 +586,8 @@ step can populate it with a shallow checkout from Crab with at most
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials or Internet access. The enrolled executor can renew a running
 job beyond its initial minute within the approved deadlines. On loss of
-renewal the collector stops the active command group. A different plan,
+renewal the collector stops the active command group. At lease expiry
+the live worker independently signals the bound container through Docker. A different plan,
 commit or ownership epoch stays in the planning queue. Discovery and
 preview always return `execution_enabled: false`.
 
@@ -594,8 +595,9 @@ Preview and manual admission resolve `actions/checkout` and `actions/setup-node`
 at `v4` or the corresponding full commit SHA in the
 [qualification inventory](../tests/actions/inputs.sha256). A new reservation
 checks the inventory digest, revision and archive SHA-256 before charging
-quota. Replaying the same submission keeps its original pins. This inventory
-has no release signature and cannot authorize execution.
+quota. Replaying the same submission keeps its original pins. Execution also requires
+an independent release signature binding that inventory to the server
+source, platform, runner and fence images, plus a deployment approval.
 
 Writers can cancel a pending or queued attempt with
 `POST /api/repos/{owner}/{name}/actions/runs/{run}/cancel` (no body).
@@ -604,6 +606,26 @@ HTTP 202 means cancellation is pending. Poll the same run until it leaves
 committed still wins. Repeating the request after the terminal receipt
 returns 204. Unknown runs and runs from a previous ownership epoch return
 404. A writer cancellation leaves the run's `superseded_by` empty.
+
+#### Execution logs
+
+Repository writers can read one step at a time with
+`GET /api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs?cursor=0`.
+URL-encode the expanded ID from `jobs[].id` as one path segment (for example,
+`build[0]` becomes `build%5B0%5D`). Continue using the returned `next` cursor. A page contains
+`job`, `cursor`, `next`, `step`, `complete`, `eof` and the job log's
+current `sha256`. Each step has an exit status and separate stdout and
+stderr byte counts and lines. Only exact lines approved by the issuer
+can appear as text. Other lines read `[redacted]`.
+
+Before the first checkpoint, unknown jobs and unavailable logs return
+404. At the current end, `step` is null. A drained terminal stream seals
+the log (`complete`). The final page then has `eof: true`. Cancellation
+or collection failure can leave an incomplete log. Check the run state
+before polling again. Logs are stored with the attempt in ActionRun
+and have no separate retention timer.
+
+#### Concurrency
 
 Workflow and ordinary job `concurrency` accept a string or a mapping such as
 
