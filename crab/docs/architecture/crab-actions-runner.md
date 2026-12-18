@@ -1735,6 +1735,15 @@ a backend between trials.
    on the runner. Require the runner test to pass and the test containers
    and bridges to be gone. Bound each process externally to 215 seconds.
 
+For remote cancellation, run `host::live_cancellation_between_hosts`
+instead on both machines with a fresh bucket. Use the planned handoff
+sequence. At `release` the API sends cancellation to the exact target on
+the runner before relinquishing ownership. After `recover` the runner
+checks the durable cancellation and stopped container before replaying
+cancellation or requesting destruction. The original target, generation
+and unread frame must still match the witness. This exercises the SDK
+transport with separate hosts and no access to Docker from the API.
+
 With Cellar 0.2.2, two ARM64 Linux VMs and Moto 5.2.7, the runner passed
 after planned handoff in 23.19 seconds and abrupt API VM loss in 53.42
 seconds. The serving peer changed from `api` to `runner`. The container ID,
