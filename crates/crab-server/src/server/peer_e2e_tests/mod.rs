@@ -242,8 +242,9 @@ impl Host {
     }
 
     pub(crate) async fn stop(self, mode: ShutdownMode) {
-        let NodeOutcome::Stopped(report) = self.cells.node.shutdown(mode).await.unwrap() else {
-            panic!("node was fenced");
+        let outcome = self.cells.node.shutdown(mode).await.unwrap();
+        let NodeOutcome::Stopped(report) = outcome else {
+            panic!("{} did not drain: {outcome:?}", self.cells.owner.name);
         };
         crate::cells::runtime::finish_shutdown(NodeOutcome::Stopped(report)).unwrap();
         self.stop.cancel();
@@ -589,9 +590,22 @@ pub(crate) async fn query_cluster_on(
             .await,
         );
     }
-    run(harness, &mut hosts).await;
+    // An HTTP assertion can unwind with a background scan still running.
+    // Drain tracked work before its Cellar owner so a teardown cancellation
+    // cannot obscure the original request failure.
+    use futures_util::FutureExt;
+    let server = harness.server.clone();
+    let result = std::panic::AssertUnwindSafe(run(harness, &mut hosts))
+        .catch_unwind()
+        .await;
+    server.cancellation.cancel();
+    server.receives.close();
+    server.receives.wait().await;
     for peer in hosts {
         peer.stop(ShutdownMode::Preserve).await;
     }
     first.stop(ShutdownMode::Preserve).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

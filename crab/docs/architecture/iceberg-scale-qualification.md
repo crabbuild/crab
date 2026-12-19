@@ -214,9 +214,9 @@ updated paths.
   history polling. There was one run and its Arrow count was three.
 - The earlier ten-minute comparison with the small in-memory tables
   completed 551 requests and replayed ten tasks. The earlier 503 was
-  intermittent. A history GET during development also returned 503 alongside
-  a cancelled Cellar actor task. The connection between those failures is
-  unproven. Capacity exhaustion, failed ownership checks and sustained
+  intermittent. A GET during development returned 503 alongside
+  a cancelled Cellar actor task. That log did not identify the GET route
+  or record the node outcome. Capacity exhaustion, failed ownership checks and sustained
   outages can still reject work.
 
 The disk-backed concurrent workload gives each private repository three
@@ -255,6 +255,70 @@ replays. The two clients recorded p99 latencies of 2,579 and 2,907 ms.
 The runs overlapped other work on the same Mac. They do not establish
 24-hour availability or a speedup over the baseline.
 
+### History under full bulk-read admission
+
+With every bulk slot held, the original server returned HTTP 503 with
+`SQL history read capacity is busy` on the authenticated history GET.
+The revised server passed the same test with both published Cellar 0.2.2
+and a local build of 0.2.2 with [Cellar #429](https://github.com/crabbuild/cellar/pull/429)
+applied. The slots stayed occupied through the Arrow download. A separate
+test closed Cell admission and verified that the next poll returned 503.
+
+The two-account test now reserves all but two bulk slots and runs a history
+poller per account alongside both clients. Each poller waits 500 ms after
+the previous response. A saturated sample means no bulk slot was free at
+the start of the GET. The test requires overlap, checks every HTTP status
+and fails on the first unexpected response. The extra polls belong to the
+fixture. The server adds no idle polling or data-object requests.
+
+Cellar 0.2.2 starts a detached actor effect and dispatches a second task
+to join it. Closing the execution domain aborts both. The join can observe
+cancellation before its own abort and panic. This is a shutdown race. It
+does not establish why a specific node closed. A closed or fenced node
+must still refuse history requests. The fixture drains tracked scans on
+assertion failure and reports the Cellar shutdown outcome. The companion
+change removes the second task in production. Crab needs a published
+release with that fix before it can ship the cancellation change.
+
+#### Ten-minute local runs
+
+The paired run used the published 0.2.2 source plus the production change
+from [Cellar #429](https://github.com/crabbuild/cellar/pull/429). Two
+accounts shared one three-replica fleet. The history totals below count
+the extra pollers only. Each background query also polled for completion,
+downloaded the saved result and checked denial to the other account.
+
+| Build and account | Exact queries | Saved | Polls | Started at full bulk capacity | History p99 (ms) | Query p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Published, first | 453 | 46 | 1,134 | 1,079 | 406 | 4,066 |
+| Published, second | 448 | 45 | 1,130 | 1,083 | 447 | 3,974 |
+| Paired, first | 186 | 19 | 912 | 841 | 2,734 | 13,163 |
+| Paired, second | 182 | 19 | 910 | 841 | 2,781 | 11,517 |
+
+The run on the published pin used the three-replica workload alone.
+It read 372,373,255,536 bytes in 49,152 ranges with no 503s or replays.
+All 91 cross-account checks denied access. Teardown logged three
+alarm-source warnings. Different competing loads prevent a direct
+performance comparison. A separate checksum on the published pin with
+the rebuilt worker passed across 16 replicas in 37.960 seconds with
+2,176 ranges and no replay.
+
+The paired clients read 151,921,870,192 bytes in 20,056 ranges. All
+38 cross-account checks denied access. Neither client received a 503.
+A separate 16-replica fleet ran eight and then twelve authenticated
+checksums on the same volume. Each pass covered 64 distinct files
+(16.39 GiB), 1,024 row groups and 33,554,432 rows. The ID sum was
+562,949,936,644,096. Every pass used 15 peers and took 21.531–35.304
+seconds. The 352,086,799,360 bytes in 43,520 ranges include rereads.
+Neither workload reported data HEADs, full GETs or scan replays.
+
+During the paired run two node renewals exceeded the 2.5-second attempt bound and returned
+ambiguous outcomes. The wide fixtures also logged four internal HTTP
+header timeouts. Cellar logged seven alarm-source warnings at teardown.
+All nodes returned successful shutdown proofs. No task cancellation panic
+was logged. These runs do not prove an availability or latency objective
+under sustained storage loss. The host also ran unrelated builds.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
@@ -281,7 +345,10 @@ exercise disk contention. The two-account test uses the small in-memory
 fixture if `CRAB_ICEBERG_PHYSICAL_DIR` is unset. Set
 `CRAB_ICEBERG_RANGE_DELAY_MS=700` for the delayed checksum only. Use
 `iceberg::tests::preview::scale::transient_pressure` with the same test
-flags for the injected admission stall.
+flags for the injected admission stall. For the 16.39 GiB variant, generate
+64 files with `--files 64`, select `CRAB_ICEBERG_FILES=64` and keep 16
+hosts. Run `CRAB_ICEBERG_RUNS=8` then `CRAB_ICEBERG_RUNS=12` on the
+checksum command while the two-account test runs.
 
 Use `--files 4096` and `CRAB_ICEBERG_FILES=4096` on a sufficiently large
 volume for a 1 TiB input. `CRAB_ICEBERG_RUNS` repeats the query against the

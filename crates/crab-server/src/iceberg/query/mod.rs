@@ -353,8 +353,16 @@ where
     if matches!(result, Err(crate::cells::Error::Unavailable)) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         for delay in [250, 1000] {
+            // Closed ingress belongs to a draining or fenced node. Only
+            // another owner can recover it, so stop retrying on this client.
+            if cell.client.is_closed() {
+                break;
+            }
             let retry = async {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+                if cell.client.is_closed() {
+                    return Err(crate::cells::Error::Unavailable);
+                }
                 attempt().await
             };
             result = tokio::select! {
@@ -367,6 +375,10 @@ where
                 break;
             }
         }
+    }
+    if matches!(result, Err(crate::cells::Error::Unavailable)) {
+        tracing::warn!(repository=%repo.id, operation=Q::ID, closed=cell.client.is_closed(),
+            "Iceberg Cell read unavailable");
     }
     app::query_output(result).map_err(super::app_failure)
 }

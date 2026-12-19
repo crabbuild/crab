@@ -17,6 +17,24 @@ fn setting(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+async fn history_page(h: &Harness, history: &str, cookie: &str) -> Value {
+    let response = h
+        .http
+        .get(format!("{}{history}", h.origin))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET {history}: {}",
+        response.text().await.unwrap()
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response.json().await.unwrap()
+}
+
 async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwest::Response {
     let id = receipt["id"].as_str().unwrap();
     let history = format!("{root}/queries");
@@ -24,21 +42,7 @@ async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwes
         Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
         async {
             loop {
-                let response = h
-                    .http
-                    .get(format!("{}{history}", h.origin))
-                    .header("cookie", cookie)
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    response.status(),
-                    StatusCode::OK,
-                    "history: {}",
-                    response.text().await.unwrap()
-                );
-                assert_eq!(response.headers()["cache-control"], "no-store");
-                let rows: Value = response.json().await.unwrap();
+                let rows = history_page(h, &history, cookie).await;
                 let row = rows
                     .as_array()
                     .unwrap()
@@ -86,6 +90,8 @@ async fn transient_pressure_preserves_one_submission_and_its_result() {
         .observe(tokio::time::sleep(Duration::from_millis(5500)))
         .await;
     assert!(pressure.stalled());
+    let slots = h.server.bulk_reads.clone();
+    let capacity = slots.available_permits() as u32;
     let response = h
         .write(
             Method::POST,
@@ -100,18 +106,12 @@ async fn transient_pressure_preserves_one_submission_and_its_result() {
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let receipt = response.json().await.unwrap();
-    let slots = h.server.bulk_reads.clone();
-    let held = slots
-        .clone()
-        .acquire_many_owned(slots.available_permits() as u32)
-        .await
-        .unwrap();
-    let release = async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        drop(held);
-    };
-    let (download, ()) = tokio::join!(result(&h, root, &cookie, receipt), release);
+    let held = slots.acquire_many_owned(capacity).await.unwrap();
+    // Background work can hold every bulk slot longer than the read
+    // queue deadline. Both polls and downloads must still make progress.
+    let download = result(&h, root, &cookie, receipt).await;
     let bytes = download.bytes().await.unwrap();
+    drop(held);
     let row = StreamReader::try_new(bytes.as_ref(), None)
         .unwrap()
         .next()
@@ -134,6 +134,26 @@ async fn transient_pressure_preserves_one_submission_and_its_result() {
         1
     );
     h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_fails_closed_when_cell_admission_ends() {
+    let h = Harness::with_ci_key("iceberg-history").await;
+    let cookie = h.login().await;
+    let path = "/api/repos/team/private/tables/queries";
+    let page = history_page(&h, path, &cookie).await;
+    assert_eq!(page, json!([]));
+    h.server.cells().unwrap().close_admission();
+    let response = h
+        .http
+        .get(format!("{}{path}", h.origin))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    h.close().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 const ROWS_PER_FILE: i64 = 16 * 32768;
@@ -319,6 +339,7 @@ async fn physical_checksum() {
 async fn two_repository_load() {
     crate::tests::server::init_test_tracing();
     let duration = Duration::from_secs(setting("CRAB_ICEBERG_LOAD_SECONDS", 180) as u64);
+    assert!(!duration.is_zero());
     let corpus = Corpus::open();
     let store = match &corpus {
         Some(corpus) => corpus.store(Duration::ZERO),
@@ -432,7 +453,28 @@ async fn two_repository_load() {
         if let Some(corpus) = &corpus {
             corpus.counter.reset();
         }
+        // Leave one bulk slot for each client. A poll must still reach
+        // the ledger while both accounts are scanning physical inputs.
+        let bulk = &h.server.bulk_reads;
+        let held = bulk.try_acquire_many((bulk.available_permits() - tenants.len()) as u32).unwrap();
         let start = Instant::now();
+        let poll = async |index: usize| {
+            let (root, _, cookie, ..) = &tenants[index];
+            let mut samples = Vec::new();
+            let mut saturated = 0;
+            while start.elapsed() < duration {
+                let began = Instant::now();
+                saturated += usize::from(bulk.available_permits() == 0);
+                let rows = history_page(&h, &format!("{root}/queries"), cookie).await;
+                assert!(rows.as_array().is_some_and(|runs| runs.len() <= 24));
+                samples.push(began.elapsed().as_millis());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            samples.sort_unstable();
+            let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
+            eprintln!("tenant={index} polls={} saturated={saturated} history_p99_ms={p99}", samples.len());
+            saturated
+        };
         let run = async |index: usize| {
             let (root, repo, cookie, csrf, commit, value) = &tenants[index];
             let mut samples = Vec::new();
@@ -560,7 +602,9 @@ async fn two_repository_load() {
             );
             (fetched, requests)
         };
-        let (first, second) = tokio::join!(run(0), run(1));
+        let (first, second, a, b) = tokio::join!(run(0), run(1), poll(0), poll(1));
+        drop(held);
+        assert!(a + b > 0, "history never overlapped full bulk admission");
         if let Some(corpus) = &corpus {
             let bytes = corpus.counter.response_bytes();
             let counts = corpus.counter.counts();
