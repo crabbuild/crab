@@ -48,7 +48,7 @@ const REMOTE_TIME: Duration = Duration::from_secs(10);
 
 fn remote_time(page: Option<&Page>, background: bool) -> Duration {
     if background {
-        return Duration::from_secs(240);
+        return Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS - 60);
     }
     if page.is_some_and(Page::large) {
         Duration::from_secs(35)
@@ -156,14 +156,9 @@ async fn inspect(
     lease: Attempt,
     select: Select,
 ) -> Result<Stage, CatalogError> {
-    let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
-    app::query_output(
-        cell.client
-            .query::<Inspect>(&cell.target, None, (lease, select))
-            .await,
-    )
-    .map_err(super::app_failure)?
-    .ok_or_else(busy)
+    query::read::<Inspect>(server, repo, (lease, select))
+        .await?
+        .ok_or_else(busy)
 }
 
 fn complete(parts: Vec<Option<Part>>) -> Result<Vec<Part>, CatalogError> {
@@ -343,7 +338,7 @@ async fn run_remote(
         return Err(busy());
     }
     let (catalog, request) = query::persisted(&server, &repo, &job).await?;
-    let reader = Pinned::open(&catalog).await?;
+    let reader = Pinned::at(&catalog, &catalog.reference, job.background).await?;
     let execute = async {
         if reader.commit() != job.commit {
             return Err(Failure::Catalog(busy()));
@@ -416,7 +411,19 @@ async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page
         .header(TARGET, &peer.generation)
         .json(&(task, page))
         .send();
-    matches!(timeout(remote_time(page, task.background),request).await,Ok(Ok(response)) if response.status()==StatusCode::NO_CONTENT)
+    match timeout(remote_time(page, task.background), request).await {
+        Ok(Ok(response)) if response.status() == StatusCode::NO_CONTENT => true,
+        result => {
+            let reason = match result {
+                Err(_) => "deadline",
+                Ok(Err(_)) => "transport",
+                Ok(Ok(_)) => "peer",
+            };
+            tracing::warn!(repository=%task.repo, request=%task.lease.request, slot=task.slot,
+                reason, "Iceberg peer did not acknowledge task");
+            false
+        }
+    }
 }
 
 pub(crate) fn router(server: Arc<Server>) -> Router {

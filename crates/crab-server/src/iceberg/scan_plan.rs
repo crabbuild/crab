@@ -23,6 +23,9 @@ impl InputKind {
     }
 }
 
+// Leave one minute between the worker CPU, peer wall and coordinator
+// limits. The outer limit fits inside a fresh UUID's 15-minute retry pin.
+pub(crate) const BACKGROUND_SECONDS: u64 = 12 * 60;
 pub(crate) const SPILL_BYTES: u64 = 512 << 20;
 pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 

@@ -74,7 +74,12 @@ pub(crate) use super::dependencies::scan::Metrics;
 
 impl Request {
     fn deadline(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now() + Duration::from_secs(if self.background { 300 } else { 45 })
+        tokio::time::Instant::now()
+            + Duration::from_secs(if self.background {
+                super::scan_plan::BACKGROUND_SECONDS
+            } else {
+                45
+            })
     }
 
     fn tables(&self) -> Result<Vec<(TableName, Option<i64>)>, CatalogError> {
@@ -162,26 +167,11 @@ pub(super) async fn execute(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
-    // Local execution shares the node with peer and recovery workers. A
-    // pressured node must not convert refused remote work into more local load.
-    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
-        return Err(busy());
-    }
     let ticket = server
         .iceberg
         .coordinators
         .enter(account, repository.organization)?;
-    let permit = tokio::time::timeout(
-        Duration::from_secs(2),
-        server.iceberg.queries.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| busy())?
-    .map_err(|_| busy())?;
-    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
-        return Err(busy());
-    }
-    let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
+    let (permit, bulk) = ticket.acquire(&server, background).await?;
     ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
@@ -201,7 +191,7 @@ pub(super) async fn execute(
         let candidate = tokio::select! {
             _ = cancel.cancelled() => return Err(busy()),
             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-            opened = Pinned::open(&catalog) => opened,
+            opened = Pinned::at(&catalog, &catalog.reference, background) => opened,
         };
         // Resolve first so admission and commit binding share one Cell
         // transaction. No table lookup can precede the winning binding.
@@ -254,7 +244,7 @@ pub(super) async fn execute(
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(busy()),
                         _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-                        reader = Pinned::at(&catalog, &commit) => reader?,
+                        reader = Pinned::at(&catalog, &commit, background) => reader?,
                     }
                 }
                 _ => candidate?,
@@ -347,6 +337,40 @@ pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
     Ok(())
 }
 
+// Only repeat read-only Cell lookups during transient unavailability.
+// Mutations have a separate identity-bound retry in the Cell client.
+pub(super) async fn read<Q: crate::cells::application::Read>(
+    server: &Server,
+    repo: &Repository,
+    input: Q::Input,
+) -> Result<Q::Output, CatalogError>
+where
+    Q::Input: Clone,
+{
+    let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
+    let attempt = || cell.client.query::<Q>(&cell.target, None, input.clone());
+    let mut result = attempt().await;
+    if matches!(result, Err(crate::cells::Error::Unavailable)) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for delay in [250, 1000] {
+            let retry = async {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                attempt().await
+            };
+            result = tokio::select! {
+                biased;
+                _ = server.cancellation.cancelled() => return Err(busy()),
+                _ = tokio::time::sleep_until(deadline) => break,
+                value = retry => value,
+            };
+            if !matches!(result, Err(crate::cells::Error::Unavailable)) {
+                break;
+            }
+        }
+    }
+    app::query_output(result).map_err(super::app_failure)
+}
+
 pub(super) async fn change(
     server: &Server,
     repo: &Repository,
@@ -386,7 +410,11 @@ async fn run(
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Failure::Catalog(busy())),
-        _ = tokio::time::sleep_until(deadline) => Err(Failure::Catalog(busy())),
+        _ = tokio::time::sleep_until(deadline) => {
+            tracing::warn!(repository=%catalog.repository.id, request=%lease.request,
+                background=request.background, "Iceberg execution deadline reached");
+            Err(Failure::Catalog(CatalogError::Unavailable("Table query execution deadline reached".into())))
+        },
         error = scheduler::maintain(catalog,lease,true), if request.background => Err(error.into()),
         error = reader.expired() => Err(error.into()),
         result = async {
@@ -472,7 +500,7 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
     };
     let result = async {
         let (catalog, request) = persisted(server, repo, &job).await?;
-        let reader = Pinned::open(&catalog).await?;
+        let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
         let deadline = request.deadline();
         let output = run(
             &catalog,

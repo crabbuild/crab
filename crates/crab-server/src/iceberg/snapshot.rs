@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 use crab_coordination::read_retention_runtime::{ReadRetentionPin, RetainedRead};
 use crab_metadata::capsule_protocol::MAX_CATALOG_BYTES;
-use crab_remote_git::{OperationKind, Revision};
+use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
 use serde_json::Value;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -143,21 +143,38 @@ fn lost() -> CatalogError {
 
 impl<'a> Pinned<'a> {
     pub(super) async fn open(catalog: &'a Catalog) -> Result<Self, CatalogError> {
-        Self::at(catalog, &catalog.reference).await
+        Self::at(catalog, &catalog.reference, false).await
     }
 
-    pub(super) async fn at(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
+    pub(super) async fn at(
+        catalog: &'a Catalog,
+        reference: &str,
+        background: bool,
+    ) -> Result<Self, CatalogError> {
+        let mut options = catalog.server.options;
+        if background {
+            // Git validates wall time again at finish, after the last group.
+            // Preserve all other limits and leave unrelated readers unchanged.
+            let mut limits = options.operation_limits();
+            limits.max_duration = Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS);
+            options = RepositoryOptions::new(options.object_limits(), limits)
+                .map_err(super::read_failure)?;
+        }
         let result = catalog
             .server
             .iceberg
             .pressure
-            .observe(Self::capture(catalog, reference))
+            .observe(Self::capture(catalog, reference, options))
             .await;
         Phase::View.end();
         result
     }
 
-    async fn capture(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
+    async fn capture(
+        catalog: &'a Catalog,
+        reference: &str,
+        options: RepositoryOptions,
+    ) -> Result<Self, CatalogError> {
         let repo = &catalog.repository;
         let server = &catalog.server;
         let revision = Revision::parse(reference).map_err(super::read_failure)?;
@@ -168,7 +185,7 @@ impl<'a> Pinned<'a> {
             .await
             .map_err(|e| super::api_failure(e.into()))?;
         let (view, git) = repo
-            .open_capsule_repository(server, server.options, &cancel)
+            .open_capsule_repository(server, options, &cancel)
             .await
             .map_err(super::service_failure)?;
         Phase::View.end();

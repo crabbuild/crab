@@ -1654,17 +1654,20 @@ async fn scalar_checksum(background: bool) {
             let receipt: Value = response.json().await.unwrap();
             let id = receipt["id"].as_str().unwrap();
             let history = "/api/repos/team/private/tables/queries";
-            tokio::time::timeout(std::time::Duration::from_secs(315), async {
-                loop {
-                    let runs = h.json(history, &alice).await;
-                    assert_eq!(runs[0]["id"], id);
-                    if runs[0]["state"] != "running" {
-                        assert_eq!(runs[0]["state"], "completed", "{runs}");
-                        break;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
+                async {
+                    loop {
+                        let runs = h.json(history, &alice).await;
+                        assert_eq!(runs[0]["id"], id);
+                        if runs[0]["state"] != "running" {
+                            assert_eq!(runs[0]["state"], "completed", "{runs}");
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-            })
+                },
+            )
             .await
             .unwrap();
             h.http

@@ -450,7 +450,7 @@ pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
 
 pub(crate) struct Inspect;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Select {
     Task(usize),
     Stage(usize),

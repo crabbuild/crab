@@ -27,6 +27,27 @@ impl Pressure {
             .map_or(true, |w| w.stalled.is_some_and(|t| Instant::now() < t))
     }
 
+    // Wait on the observed expiry, then check for extensions. The caller
+    // bounds the wait and holds only its per-account queue ticket.
+    pub(super) async fn ready(&self, background: bool) -> bool {
+        loop {
+            let until = {
+                let Ok(windows) = self.0.lock() else {
+                    return false;
+                };
+                if background {
+                    windows.local
+                } else {
+                    windows.stalled
+                }
+            };
+            let Some(until) = until.filter(|t| *t > Instant::now()) else {
+                return true;
+            };
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
     pub(super) async fn observe<F: Future>(&self, operation: F) -> F::Output {
         let mut operation = std::pin::pin!(operation);
         let step = SERVING_LEASE / 4;

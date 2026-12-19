@@ -27,6 +27,7 @@ pub(in crate::iceberg) struct Provider {
     mode: Mode,
     inner: Arc<dyn ObjectStore>,
     physical: Option<Arc<dyn ObjectStore>>,
+    read_delay: std::time::Duration,
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
@@ -39,6 +40,7 @@ impl Default for Provider {
             mode: Mode::All,
             inner: Arc::new(InMemory::new()),
             physical: None,
+            read_delay: std::time::Duration::ZERO,
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
@@ -49,9 +51,13 @@ impl Default for Provider {
 
 impl Provider {
     #[cfg(unix)]
-    pub(in crate::iceberg) fn physical(store: Arc<dyn ObjectStore>) -> Self {
+    pub(in crate::iceberg) fn physical(
+        store: Arc<dyn ObjectStore>,
+        read_delay: std::time::Duration,
+    ) -> Self {
         Self {
             physical: Some(store),
+            read_delay,
             mode: Mode::NativeTableData,
             ..Default::default()
         }
@@ -118,6 +124,9 @@ impl ObjectStore for Provider {
         }
         // The physical fixture keeps only immutable Parquet inputs on disk.
         // Catalog CAS and manifest publication still need a mutable provider.
+        if !opts.head && !self.read_delay.is_zero() {
+            tokio::time::sleep(self.read_delay).await;
+        }
         let source = self.physical.as_ref().unwrap_or(&self.inner);
         let mut result = source.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.

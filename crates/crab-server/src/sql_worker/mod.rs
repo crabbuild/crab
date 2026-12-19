@@ -66,7 +66,7 @@ fn run() -> Result<()> {
         limit(Resource::Core, 0)?;
         let cpu = match kind {
             InputKind::FullDataset { .. } => 240,
-            InputKind::BackgroundIceberg => 210,
+            InputKind::BackgroundIceberg => scan_plan::BACKGROUND_SECONDS - 120,
             _ => 15,
         };
         limit(Resource::Cpu, cpu)?;
