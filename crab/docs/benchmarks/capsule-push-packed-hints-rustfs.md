@@ -5,6 +5,14 @@ Product: Crab 2.0.0 development builds, before and after replacing the global
 hint writer. RustFS, its durability settings, upload concurrency and immutable
 write verification were unchanged.
 
+On this fixture, hint traffic accounts for most of the request savings.
+
+```text
+             GETs     PUTs     Hint requests     Whole push
+Paged       5,036  +  1,840  =         6,876          6,950
+Packed         18  +      2  =            20             77
+```
+
 ## Measured request cost
 
 Each push introduced three fresh, incompressible files totaling 200 MiB. Both

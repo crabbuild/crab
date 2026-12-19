@@ -5,6 +5,12 @@ found slower first calls and higher CLI p99 alongside a warm UI gain.
 This run uses three server binaries and one unchanged release CLI.
 [Window measurements](hosted-git-release-rustfs.json) · [Harness](../../scripts/e2e/benchmark_hosted_git.py)
 
+```text
+Compare the same release CLI across three server builds
+  ├─ First call after restart → include startup effects
+  └─ Warm calls               → compare repeated reads
+```
+
 ## Findings
 
 - **First read after readiness.** Against P0, median UI latency fell from
@@ -65,7 +71,9 @@ Each row summarizes twelve independent process restarts across the two
 repositories. All values are medians in ms except the maximum. Ready
 measures process launch through the first successful session probe,
 including probe polling. The request starts separately after a fixed
-settling interval. The proxy duration includes routing, authorization,
+settling interval.
+
+The proxy duration includes routing, authorization,
 Cell access and native dispatch. Open and read are nested Server-Timing
 phases. Before and after proxy are end-to-end time on either side of
 that interval. Medians of separate phases need not sum to the total.
@@ -136,7 +144,9 @@ and background work can overlap it.
 Two slow windows remain visible. The serial `chi` window had high proxy
 and RustFS p99, while the four-worker `jwt` window had high proxy p99
 with sub-millisecond read and S3 p99. In the latter, native total p99
-was 3.36 ms. This localizes the remaining delay outside the timed native
+was 3.36 ms.
+
+This localizes the remaining delay outside the timed native
 handler, but the traces do not separate scheduling, admission, access
 checks and individual slow storage requests. A low S3 p99 can still
 hide a few slow requests. These results do not guarantee a latency bound.
@@ -176,6 +186,7 @@ rose slightly (12,013 to 12,074). Git ranges varied by window.
 Totals for 12 first calls or 1,600 warm attempts per row. GET excludes
 range GET and LIST. Git ranges count responses under `v2/` and are
 a subset of ranges. Out and in are S3 response and request body bytes.
+
 The proxy counts application traffic, auth, background work and retries
 from the same isolated instance. Windows include 100 ms after the last
 response. Background work may cross a boundary. No idle subtraction or
@@ -209,7 +220,9 @@ Use the [same local prerequisites and source trees](hosted-git-rustfs.md#workloa
 The server revisions are main (`39fe1f87976`, raw label `control`),
 the initial PR (`4d14f292098`, `before`) and the fix (`89b9c788ab6`, `after`).
 These builds predate the rebase onto `352e2d3bd0c`. The rebase includes
-separate upstream hosted CLI changes. To reproduce the measured sources
+separate upstream hosted CLI changes.
+
+To reproduce the measured sources
 from the rebased PR, start with a disposable checkout of `39fe1f87976`.
 Build main, apply the first patch and build P0, then apply the second
 and build the fix. Both patches reproduce the measured Rust source
@@ -247,12 +260,16 @@ python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$jwt" "$chi" \
 Each invocation starts fresh RustFS storage. In the paired runs the first
 repository runs main, P0, fix. The second runs fix, P0, main. The next
 invocation swaps the repositories. The longer check drops main and uses
-one restart per client per build and repository. UI uses authenticated
+one restart per client per build and repository.
+
+UI uses authenticated
 HTTPS tree reads with persistent connections. CLI launches a new
 `crab repo read-dir` for every request.
 The test verifies the commit, tree and every returned path, mode, OID
 and size against Git. It checks real push, discovery, push dry run and
-fresh clone separately. Cold refers to a new server process with existing
+fresh clone separately.
+
+Cold refers to a new server process with existing
 durable Cells and OS caches. After readiness the harness waits 4 s for
 UI including a 2 s idle sample, and 2 s for CLI. Every window has an
 additional 300 ms settling delay. Warm tests prime each worker before

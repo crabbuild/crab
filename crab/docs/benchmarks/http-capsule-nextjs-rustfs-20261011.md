@@ -6,6 +6,15 @@ gate, historical commit queries had long tails, background index construction
 issued substantial origin traffic, and bulk native receive exceeded the harness
 deadline. This receipt does not establish production readiness.
 
+A fast response percentile can hide missed requests. Compare the
+[offered and successful rates](#load-and-latency) in the same window.
+
+```text
+Offered/s   Successful/s   p95       Capacity
+      100           98.7   31 ms     pass
+      500          447.0    6 ms     fail
+```
+
 ## Runtime and workload
 
 October 11, 2026; server source `26d7b6d68d84d3eb6b870d568120b2c56a5d7242`,
@@ -20,7 +29,9 @@ The source was `vercel/next.js` at
 `d8c1c1b0002db8ccb63b58095f338e8bf423fa99`: 32,431 first-parent commits and
 33,998 tracked paths. The current CLI published two packs totaling 2,661,416,518
 bytes in 330.7 seconds, then checkpointed in 2.75 seconds. The HTTP server
-adopted this fresh repository in 222.2 seconds. All results below use the reset
+adopted this fresh repository in 222.2 seconds.
+
+All results below use the reset
 `CRBRUN01` format; the older `CRBRUN07` fixture was not reused as current-format
 proof. The background integrity proof completed in 305 seconds and
 `/integrityz` returned 200 for the populated repository's exact state digest.
@@ -77,7 +88,9 @@ Internet/provider latency.
 
 The first process-cold reader open took 1.61 seconds. In the mixed historical
 sample, commit p95 was 3.75 seconds and maximum 5.14 seconds; blob p95 was
-50.6 ms and directory p95 was 87.4 ms. Historical OID authorization used bounded
+50.6 ms and directory p95 was 87.4 ms.
+
+Historical OID authorization used bounded
 raw reachability traversal while complete browse indexes were unavailable. One
 slow commit operation read 4,601 storage objects. Hot `main` reads do not prove
 equivalent latency for arbitrary historical commits.
@@ -101,7 +114,9 @@ Whole-deployment counters include warmup and concurrent background work:
 
 The idle interval included 32,342 Next.js Git requests and 691 Cell requests.
 These totals cannot be assigned to individual HTTP reads or treated as a
-steady-state request budget. `generation::browse::build` constructs a complete
+steady-state request budget.
+
+`generation::browse::build` constructs a complete
 graph, but path-state construction still uses the reader opened before that
 graph was attached. Historical snapshot resolution consequently repeats raw
 reachability walks. Reusing the validated graph during index construction and
@@ -110,7 +125,9 @@ measuring a completed-index deployment remain required performance work.
 A separate full native HTTP push sent a 2,449,495,576-byte pack containing
 714,606 objects. It missed the harness's 1,200-second deadline before a success
 acknowledgement. Approximately 33.0 GiB of staging was observed with a configured
-32 GiB Cell disk limit. Cancellation removed the staging files and left the
+32 GiB Cell disk limit.
+
+Cancellation removed the staging files and left the
 target ref empty. This does not prove that the server's separate 30-minute
 receive deadline expired. Quarantine inflation, repeated graph reads, pack
 normalization, and actual staging admission require further qualification.

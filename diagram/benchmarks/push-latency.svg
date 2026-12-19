@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 357" role="img" aria-labelledby="title description">
+  <title id="title">Median latency with 50 clients on local RustFS</title>
+  <desc id="description">Each client updates a distinct key. A verified S3 write and conditional update take 1975.4 milliseconds, compared with 4220.3 milliseconds for a full Git push. These independent controls do not add up to a single push.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="357" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Median latency with 50 clients on local RustFS</text>
+  <text class="heading" x="29" y="74">Independent tests, milliseconds</text>
+  <text x="220" y="120" style="text-anchor:end">Read root</text>
+  <rect x="240" y="100" width="2.07" height="26" rx="1" fill="#94a3b8"/>
+  <text x="825" y="120" style="text-anchor:end;font-variant-numeric:tabular-nums">18.6</text>
+  <text x="220" y="167" style="text-anchor:end">Local pack and index</text>
+  <rect x="240" y="147" width="31.10" height="26" rx="1" fill="#c4b5fd"/>
+  <text x="825" y="167" style="text-anchor:end;font-variant-numeric:tabular-nums">279.9</text>
+  <text x="220" y="214" style="text-anchor:end">Verified write and CAS</text>
+  <rect x="240" y="194" width="219.49" height="26" rx="1" fill="#fbbf24"/>
+  <text x="825" y="214" style="text-anchor:end;font-variant-numeric:tabular-nums">1,975.4</text>
+  <text x="220" y="261" style="text-anchor:end">Crab CLI push</text>
+  <rect x="240" y="241" width="319.74" height="26" rx="1" fill="#22d3ee"/>
+  <text x="825" y="261" style="text-anchor:end;font-variant-numeric:tabular-nums">2,877.7</text>
+  <text x="220" y="308" style="text-anchor:end">Git push</text>
+  <rect x="240" y="288" width="468.92" height="26" rx="1" fill="#22d3ee"/>
+  <text x="825" y="308" style="text-anchor:end;font-variant-numeric:tabular-nums">4,220.3</text>
+  <path d="M239 90V326" stroke="#94a3b8" stroke-width="2" fill="none"/>
+</svg>

@@ -1,11 +1,19 @@
 # Capsule v2: 100 GiB Xet RustFS GA qualification
 
+| Run | Byte checks | Transport checks |
+| --- | --- | --- |
+| September 28 | Passed | Failed |
+| September 29 | Passed | Passed |
+
+Use the candidate and binary digests below when comparing these runs.
+
 ## September 28 current-head run: bytes passed, transport gate failed
 
 Candidate `9b91d0b3d06620cdbadf8ae85f93955877e266c6` used the frozen Crab
 binary SHA-256 `019cbb5e6056def05905b0421e5303dc4180cb39b9a73ca441d0a2738f9eb4b1`
 against isolated local RustFS 1.0.0 GA. The default workload had 50 model files
 of 2 GiB each, 500 code files, and three successive 100 GiB file versions.
+
 Its 300 GiB logical model-file history retained 21,604,718,908 bytes of
 external xorbs (6.71% of logical bytes), with shards still independent of
 capsules. A cold cross-repository push reused the shared chunks of a
@@ -22,7 +30,9 @@ took 16.3 minutes. Historical versions 0, 1, and 2 each hydrated from a fresh
 cache and passed all 50 model-file and 500 code-file SHA-256 comparisons.
 Retained-history dependency verification passed for all three versions;
 version 2 took 21.9 minutes. Restoring the oldest checkpoint preserved every
-xorb and shard object and the exact old ref. A fresh clone hydrated that old
+xorb and shard object and the exact old ref.
+
+A fresh clone hydrated that old
 100 GiB version byte-identically, then fetched and hydrated the republished
 latest 100 GiB version byte-identically. Across seven full hydrate/hash sweeps,
 all 3,850 file comparisons passed. Strict native Git fsck and final remote
@@ -31,15 +41,19 @@ Crab fsck passed; remote fsck reported zero errors and repair failures.
 **The harness status is failed.** Its request meter recorded three upstream
 `TimeoutError` events during the initial version-0 seed push, yielding three
 meter-generated 5xx responses. The push retried and completed; version-1 and
-version-2 pushes and every measured read phase recorded no proxy errors. The
-meter uses a 60-second upstream connection timeout. A separate path-traced
+version-2 pushes and every measured read phase recorded no proxy errors.
+
+The meter uses a 60-second upstream connection timeout. A separate path-traced
 seed-push diagnostic reproduced the three timeouts: each was a duplicate PUT
 to an xorb key that had already received successful PUT and GET responses in
-that push. All 330 distinct xorb keys had a successful PUT. A subsequent
-create-only PUT to one of those occupied keys returned HTTP 412 in 41 ms
+that push. All 330 distinct xorb keys had a successful PUT.
+
+A subsequent create-only PUT to one of those occupied keys returned HTTP 412 in 41 ms
 directly against RustFS and in 382 ms through the meter. These probes narrow
 the failure but do not establish why the three original duplicate requests
-stalled under load. The diagnostic was stopped after its successful seed push;
+stalled under load.
+
+The diagnostic was stopped after its successful seed push;
 it is not a substitute for a complete clean rerun. Passing byte and fsck
 checks do not waive the zero-proxy-error gate. This run also does not compare
 protocol v2 against v1 or qualify hosted providers.
@@ -61,6 +75,7 @@ three-version 100 GiB workload on RustFS 1.0.0 GA with the frozen binary
 SHA-256 `019cbb5e6056def05905b0421e5303dc4180cb39b9a73ca441d0a2738f9eb4b1`.
 Its report records `passed`, 4,207/4,207 checks, 322 commands, no failed
 checks, and no request-meter proxy errors across 16,219 object-store requests.
+
 All historical and restored-file byte checks passed; final remote fsck found
 zero errors and performed zero repairs. The initial push used 749 requests,
 successive pushes 132 each; the three repacks used 11, 18 and 18 requests.

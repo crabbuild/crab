@@ -1,10 +1,18 @@
 # Crab Server asset previews on RustFS
 
+```text
+Generated asset
+  ├─ Git LFS repository ────┐
+  └─ Crab/Xet repository ──┴─→ server → browser preview
+```
+
 ## Test setup
 
 On 2026-12-18, Chrome 159 drove the repository file view on an Apple M2 Max
 with 32 GB of memory. The server used a private disk-backed RustFS bucket on
-loopback. Git LFS pushed generated assets to one repository. A second repository
+loopback. Git LFS pushed generated assets to one repository.
+
+A second repository
 used native Crab pointers, chunks and shards. The tests used local trust,
 generated assets and public test fixtures. No production repository or
 cloud credentials were needed.
@@ -39,15 +47,18 @@ node crab/scripts/e2e/verify_asset_previews.mjs \
 The script opens each pointer, checks for zero content requests, clicks
 **Preview** and waits for controls, a decoded texture or finite media duration
 plus two animation frames. It checks commit pinning, camera movement, PNG
-export or playback and seeking, and page width at 390 CSS pixels. It emits one
+export or playback and seeking, and page width at 390 CSS pixels.
+
+It emits one
 JSON line per file. Pass `--scan` before the URLs to exercise **Scan shape**
 on eligible models. This can read gigabytes. Each scan must add one request.
 
 Reported bytes are response body lengths from stored-content or blob requests.
 Media playback can cancel open-ended requests, so media lengths are omitted.
 To measure origin traffic separately, count completed operations and response
-bytes on the server's S3 endpoint during each click-to-ready interval. Count
-payload keys under `lfs/objects/` or `xorbs/` separately from receipts,
+bytes on the server's S3 endpoint during each click-to-ready interval.
+
+Count payload keys under `lfs/objects/` or `xorbs/` separately from receipts,
 repository metadata, coordination and background operations. A browser Range
 request can cause a complete storage block to be read and verified.
 
@@ -73,7 +84,9 @@ describe supported layouts, browser budgets and origin verification costs.
 
 The following observations use the final bundle and checkout build. For each
 row the browser opened a new page in a shared browser context. The click
-timer excludes navigation, pointer metadata and scrolling. The first STL
+timer excludes navigation, pointer metadata and scrolling.
+
+The first STL
 also paid for loading the 3D viewer. Timing varies with cache state, disk
 contention and hardware. These loopback observations cannot predict WAN
 latency, production throughput or physical phone performance.
@@ -103,6 +116,7 @@ Chrome rendered all 16 LFS cases and six native cases without page errors or
 horizontal page overflow at 390 CSS pixels. The native subset covered small
 and large GLB, OBJ, EXR, MP4 and WAV. The LFS cases also included linked
 glTF, binary and ASCII STL, HDR, TIFF, Basis and RGBA8 KTX2, MOV and FLAC.
+
 Exposure or channel changes affected canvas pixels and PNG downloads were
 nonempty. A 2560 × 1440 PackBits TIFF with 4:2:0 YCbCr exposed a decoder
 failure in the first run. The viewer now expands the shared chroma samples
@@ -117,7 +131,9 @@ scheduling and do not measure display or GPU latency.
 MP4 and MOV used 95 seconds of H.264/AAC. WAV and FLAC used 320 seconds of
 stereo audio. Playback, pause and seeking to the end succeeded. LFS media
 metadata appeared in 0.38–0.58 seconds. Native MP4 took 3.58 seconds to show
-metadata and 1.85 seconds to seek. Two storage block GETs had already returned
+metadata and 1.85 seconds to seek.
+
+Two storage block GETs had already returned
 90,663,944 bytes when metadata appeared for the 90,664,795-byte video.
 Browser metadata preload does not bound storage traffic. A native seek can
 also fetch a previously verified block again.
@@ -126,6 +142,7 @@ The STL scan preserved the original view when canceled. A completed scan took
 2.83 seconds and one 1,258,291,200-byte range. The GLB and OBJ scans took
 1.82 and 0.83 seconds. Each used one additional request. An invalid GLB
 showed an explicit header error with the original download still available.
+
 Switching KTX2 from mip 1 to mip 2 read an 848-byte header and the 4 MiB mip.
 After a video frame step, a commit-pinned issue draft link reopened at
 4.533 seconds. No issue was submitted.
@@ -135,7 +152,9 @@ After a video frame step, a commit-pinned issue draft link reopened at
 A follow-up run exercised 13 Git LFS fixtures via the same server and a
 rebuilt production UI. The browser opened the previews, exercised filters
 or layer visibility, checked commit pinning and verified the page width at
-390 CSS pixels. Local controls fetched no additional content. The script
+390 CSS pixels.
+
+Local controls fetched no additional content. The script
 expects layered art with at least one switchable layer. It includes the
 explicit **Inspect layers** action in its Photoshop measurements.
 
@@ -218,8 +237,9 @@ are excluded from the checkout.
 
 The follow-up used a fresh loopback RustFS bucket. A production UI proxy
 forwarded API requests to Crab Server and preserved the server CSP. The
-native fixture used Crab CLI to generate pointers, shards and xorbs. The
-test server used a storage prefix, so the fixture's shared shards and
+native fixture used Crab CLI to generate pointers, shards and xorbs.
+
+The test server used a storage prefix, so the fixture's shared shards and
 xorbs were copied under that prefix before catalog adoption. These setup
 writes are excluded from preview costs.
 
@@ -227,7 +247,9 @@ Chrome switched to Issues and returned to the same file tab. The cut at
 51% matched the original canvas image after restoration for both arrays
 and the tower. Keyboard orbit still changed the image. On the IGES plane,
 Enter, Shift + Right, a tab switch and Enter completed a 5.3246 mm
-measurement. In a 320 CSS pixel touch viewport the smallest section or
+measurement.
+
+In a 320 CSS pixel touch viewport the smallest section or
 ruler control measured 44 pixels. For a 3,072 × 2,048 TGA, selecting red,
 flipping horizontally and rotating clockwise produced a 2,048 × 3,072
 PNG after returning. The first two vertical pixels were opaque gray 170
@@ -246,7 +268,9 @@ Each surface used one full payload GET. Each oversized file required an
 explicit second action and used one HEAD and one 206 GET at RustFS. No
 other LFS payload operations occurred. Samples use the pinned file directly
 and retain zero additional bytes in object storage. They can miss entire
-parts. Renderer measurements sampled the largest RSS among the initial
+parts.
+
+Renderer measurements sampled the largest RSS among the initial
 Chrome renderer PIDs every 175 ms from before Preview through interaction.
 They include the page, exclude the GPU process and may miss short peaks.
 In particular, the geometry caps apply to the assembled mesh. A single
@@ -262,7 +286,9 @@ physical phone or public WAN was used.
 Native pointers used one 4 MiB browser range each for the STEP plant,
 IGES plant, IFC district and 108 MiB GLB. Counting only shards and xorbs,
 each used one HEAD and three GETs, including a 12-byte range, with no
-LIST, PUT or DELETE. Origin totals were 17,063,396, 13,902,023, 32,885,650
+LIST, PUT or DELETE.
+
+Origin totals were 17,063,396, 13,902,023, 32,885,650
 and 67,472,723 bytes respectively. Verification and compression make these
 totals dependent on the storage layout. Tab restoration used no further
 content requests. A precomputed mesh could preserve placement and reduce

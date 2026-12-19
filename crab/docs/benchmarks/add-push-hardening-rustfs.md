@@ -3,6 +3,11 @@
 Qualification for PR #156. Local RustFS results establish the exercised paths,
 not universal correctness or production cloud performance.
 
+```text
+Add → select files → stage recipes → record Git pointers
+Push → validate dependencies → publish → retire staged inputs
+```
+
 ## Audit evidence map
 
 | Changed boundary | Entry/caller → owner → callee | Siblings and proof |
@@ -31,7 +36,9 @@ Dependency contracts checked in the resolved source: rusqlite 0.34 maps
 `Immediate` to `BEGIN IMMEDIATE` and rolls transactions back on drop; SQLite
 insert/delete triggers maintain counts inside that transaction; Tokio 1.52.1
 timeouts may accept an immediately-ready future after its deadline, so paging
-explicitly checks the deadline before polling. The Crab database batch wrapper
+explicitly checks the deadline before polling.
+
+The Crab database batch wrapper
 preserves input ordering; receipt lookup validates referenced proof records
 before admitting a completed page.
 
@@ -88,7 +95,9 @@ The first run completed initial add (612.749 s) and push (618.033 s). It was
 intentionally interrupted during the edited-version add after a separate
 64-MiB live probe exposed concurrent proof-state interference: one worker
 retained 1,057 remote chunks and prepared four boundary chunks; four workers
-retained 777 and prepared 284. The add workers shared mutable per-push receipt
+retained 777 and prepared 284.
+
+The add workers shared mutable per-push receipt
 state across awaits. This caused unnecessary preparation, not evidence of
 incorrect reconstructed bytes.
 
@@ -96,6 +105,7 @@ The receipt-isolation fix is committed as `6e23f81ee16c`. Its release binary
 SHA-256 is `e2ad0e0212c150168c8aa9b2a4ff4087148d4cfdc2dfe8b37c8984d7b2cd63a2`.
 The repeated live probe retained 1,057 remote chunks and prepared four boundary
 chunks with both worker counts. The fresh lifecycle rerun passed all 132 checks.
+
 The full default-feature library suite passed 4,145 tests with three ignored
 using `--test-threads=1`; the Crab clippy gate also passed. A preceding parallel
 run had ten Git/LFS fixture/lock failures, none in receipt validation. Serial
@@ -143,8 +153,9 @@ threshold after commits; repeated commits amplified local index write costs.
 The production fix also runs unowned payload inventory cleanup once per batch.
 
 The smoke harness previously created its cache root with mode 0755 under umask
-022. Crab correctly rejected that root for private proof-cache access. Fresh
-fixture roots now use 0700; existing roots are not chmodded and the product's
+022. Crab correctly rejected that root for private proof-cache access.
+
+Fresh fixture roots now use 0700; existing roots are not chmodded and the product's
 security checks are unchanged. This qualification error must not be attributed
 solely to product retirement performance. Timings use consecutive edits on a
 shared workstation/USB SSD, not an isolated or universally reproducible bound.
@@ -159,6 +170,7 @@ shared workstation/USB SSD, not an isolated or universally reproducible bound.
 Is batching the best fix rather than merely plausible? It removes repeated
 durable commits and global inventory scans at their owning boundary, instead of
 weakening fsync/checkpoint behavior or deferring correctness-critical cleanup.
+
 The tradeoff is a longer individual write transaction, held for the complete
 retirement set, and potentially more WAL retained until commit, while measured
 total cleanup time falls. Database failures
@@ -168,12 +180,16 @@ separate transaction; existing retry/recovery handles an interrupted cleanup.
 The follow-up staging suite passed 217 tests with one ignored; strict
 all-target staging clippy and the 11 smoke-harness source tests passed. A new
 RustFS bucket passed all 132 lifecycle checks with the batched implementation
-and corrected private cache root. The exercised binary SHA-256 is
+and corrected private cache root.
+
+The exercised binary SHA-256 is
 `e03a72a7646e89a9ea08886076f736570ec1a255198e814ca2dfb57c436a31a9`.
 Its runtime source is merged PR #156 plus this retirement/timing patch; the
 build embeds the pre-squash revision `ce3fdecfc033`, whose runtime source is
 identical to the merged `a371fb7d0024`. Reports record the latter checkout as
-dirty. The fresh 100-GiB follow-up passed all 1,223 checks: 50 large files
+dirty.
+
+The fresh 100-GiB follow-up passed all 1,223 checks: 50 large files
 (2 GiB each, ten shared content families), 500 small code files, three versions,
 commit/push, cold clone/hydration, dehydration and rehydration. All 1,100
 SHA-256 comparisons passed. Final Git fsck passed and the harness removed its
@@ -182,15 +198,18 @@ isolated repository/cache data and fresh RustFS bucket, retaining reports.
 The full default-feature Crab library replay passed 4,145 tests with three
 ignored. Earlier runs exposed unchanged timing-sensitive cache-lock and
 50-ms cancellation tests under competing disk activity; a long external
-temporary-directory override also exceeded a Unix-socket path limit. The
-final run used normal temporary paths after the large live workload finished;
+temporary-directory override also exceeded a Unix-socket path limit.
+
+The final run used normal temporary paths after the large live workload finished;
 no assertions were weakened. The Crab CI lint-category gate passed with its
 existing allowed warnings, as did workspace formatting and diff checks.
 
 Its first edited push completed in 113.972 seconds versus the previous
 245.025 seconds, uploading exactly the same 57,579,824 bytes. Aggregate
 post-success work fell from 108.758 to 29.793 seconds; the new retirement
-subphase measured 28.510 seconds. Manifest preparation took 22.873 seconds,
+subphase measured 28.510 seconds.
+
+Manifest preparation took 22.873 seconds,
 candidate metadata publication 13.819 seconds, and xorb upload 2.262 seconds.
 This is a substantial reduction, not a claim that a 55-MiB delta costs only
 its network transfer time: validation and metadata still scale with the file
@@ -200,7 +219,9 @@ The first edited add took 867.690 seconds versus 620.299 previously. Its
 chunking worker time was essentially unchanged and remote lookup worker time
 was lower, so the wall-time difference is not isolated to a code regression.
 Initial add/push also slowed from 559.033/593.262 to 682.618/706.740 seconds on
-the shared SSD. These separate runs do not establish improved add latency.
+the shared SSD.
+
+These separate runs do not establish improved add latency.
 Initial-push miss invalidation (29.323 seconds) and proof-cache work (27.308
 seconds) remain additional opportunities; on the first edited push those
 subphases took only 0.320 and 0.942 seconds, respectively.
@@ -210,7 +231,9 @@ again with identical uploaded bytes (57,285,483). Aggregate post-success work
 fell from 131.536 to 30.215 seconds, including 29.892 seconds of retirement.
 Manifest preparation took 16.788 seconds and candidate metadata publication
 11.088 seconds. The second edited add took 737.900 seconds versus 642.509
-previously. After this push, an immutable read of the closed staging database
+previously.
+
+After this push, an immutable read of the closed staging database
 found zero files, chunks, pending chunks, recipes, chunk/prepared payloads,
 push snapshots and path leases; `PRAGMA quick_check` returned `ok`, and no
 prepared plan/payload files remained. Cold hydration took 2,336.695 seconds,

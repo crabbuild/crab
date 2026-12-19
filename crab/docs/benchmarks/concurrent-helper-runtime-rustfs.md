@@ -2,10 +2,10 @@
 
 Qualification date: November 7, 2026. Control: `1ea2f5c5c2a4` on `crab-v2`.
 
-Bulk branch setup reduced the time to publish 50 agents' first commits from
-117–123 seconds to 18.3 seconds on this fixture. Reducing helper runtime workers
-also reduced thread pressure. The runtime experiment did **not** establish a
-consistent latency improvement across all concurrency levels.
+| Change | Observed result |
+| --- | --- |
+| Bulk setup for 50 first commits | 117–123 seconds fell to 18.3 seconds. |
+| Fewer helper workers | Lower thread pressure. Latency gains varied by concurrency. |
 
 ## Environment and method
 

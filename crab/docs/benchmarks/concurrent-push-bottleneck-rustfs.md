@@ -4,6 +4,10 @@ Diagnosis date: October 30, 2026. Product binary: implementation `328694a48e5`; 
 
 The primary reproduced bottleneck is the shared backend small-object write/durability path. Independent ref CAS keys still share one RustFS instance and its APFS USB SSD. Normal Git adds a repository-wide ref census. Client process, thread and pack costs amplify pressure but are not required to reproduce seconds of latency.
 
+![At 50 clients a root read took 18.6 ms, a verified write and conditional update took 1,975.4 ms, and a Git push took 4,220.3 ms at the median.](../../../diagram/benchmarks/push-latency.svg)
+
+These controls measure separate operations. Their times are not additive.
+
 ## Isolation results
 
 Same medium curl fixture, 87 refs; ordinary pushes introduce one new 4 KiB blob/commit. SDK control writes an 8 KiB object, reads and verifies it, then conditionally updates a distinct small head. Each client owns a different key. SDK construction/warmup and thread creation are outside measured waves, connections persist, and retries are disabled.
@@ -31,7 +35,9 @@ The completed additional controls used unique new keys. The same-bucket conditio
 
 The completed controls have zero failures. Conditional requests and sharing one bucket do not explain the plateau. Zero-byte latency also excludes bulk payload bandwidth as the main limit. Concurrent writes produced root-read p95 tails around 0.3–0.4 seconds while root-read medians stayed near 1–2 ms.
 
-Live macOS `sample` call trees show RustFS workers waiting in `fcntl`, directory creation and rename operations. Two sampled caller offsets were `0x5df4bf0` and `0x8257160`. Disassembly of the installed binary, after accounting for its image load address, shows `mov w1, #0x33` immediately before `fcntl`; the latter function is identified as `std::fs::File::sync_all`. The local SDK and [Apple’s published header](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h) identify command 51 as `F_FULLFSYNC`, which flushes filesystem state and requests a media flush.
+Live macOS `sample` call trees show RustFS workers waiting in `fcntl`, directory creation and rename operations. Two sampled caller offsets were `0x5df4bf0` and `0x8257160`.
+
+Disassembly of the installed binary, after accounting for its image load address, shows `mov w1, #0x33` immediately before `fcntl`; the latter function is identified as `std::fs::File::sync_all`. The local SDK and [Apple’s published header](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h) identify command 51 as `F_FULLFSYNC`, which flushes filesystem state and requests a media flush.
 
 This proves active full-flush work in the live write path. It does not separately quantify filesystem locks, metadata work and device-flush time, nor prove the number of flushes per PUT. The sampled RustFS executable was version `1.0.0-rc.1`.
 
@@ -62,7 +68,10 @@ The request-only proxy census measured:
 
 All observed push requests returned 200, except normal Git’s expected missing replica-discovery probe (one 404 per client). There were no observed 412 conflicts or 5xx responses in these completed push censuses. Proxy timings are excluded from the latency results.
 
-Normal Git receives `list for-push` before its push specifications. The helper captures every current ref: `crab/src/git/remote_helper.rs:2321` → `crates/crab-read/src/capsule_protocol.rs:3960` → `crates/crab-metadata/src/capsule_protocol/store.rs:523`. Capture performs LIST → bounded parallel GET/decode → activation checks → LIST, with bounded retry when the listing changes. A write to an unrelated ref can force a recapture. The PR cache saves unchanged bodies across retries, not the initial census in a new helper process.
+Normal Git receives `list for-push` before its push specifications. The helper captures every current ref: `crab/src/git/remote_helper.rs:2321` → `crates/crab-read/src/capsule_protocol.rs:3960` → `crates/crab-metadata/src/capsule_protocol/store.rs:523`. Capture performs LIST → bounded parallel GET/decode → activation checks → LIST, with bounded retry when the listing changes.
+
+A write to an unrelated ref can force a recapture. The PR cache saves unchanged
+bodies across retries, not the initial census in a new helper process.
 
 CLI knows the selected destination before capture: `crab/src/cmd/push.rs:652` → `crates/crab-read/src/capsule_protocol.rs:4055`. Its exact 6-request case is two root GETs, one selected-head GET, capsule PUT + verification GET, and ref-head PUT. Normal Git’s 96-request case includes all 87 census heads plus a fresh publication-head read.
 
@@ -70,9 +79,26 @@ For 50 clients on the same 87-ref layout, the stable no-compaction request floor
 
 ## Secondary client costs
 
-Existing production timing logs show the upload and CAS medians rising from about 57/41 ms at one CLI client to 616/664 ms at 50. Time through preparation rises from 60 ms to 1.11 seconds for CLI, and from 101 ms to 2.08 seconds for normal Git. Preparation includes setup, discovery, ancestry, packing and visibility work; it is not a pure Git timer. Phase medians must not be added as a decomposition of the median total.
+Existing production timing logs show the upload and CAS medians rising from
+about 57/41 ms at one CLI client to 616/664 ms at 50. Time through preparation
+rises from 60 ms to 1.11 seconds for CLI, and from 101 ms to 2.08 seconds for
+normal Git.
 
-The command-tree CPU median was 74 ms versus 261 ms wall time for one CLI client, and 117 ms versus 2,878 ms at 50. That is largely off-CPU waiting rather than proportional extra Git computation. Local-only pack/index work grows from 31 to 280 ms and reaches about 147 pairs/s at 50, much higher than complete-push throughput. It contributes to latency but cannot by itself explain the full plateau. The remaining preparation envelope is not fully attributed: filesystem/database access, scheduling and network waits have not been separated by a client stack profile. The clone/packs, diagnostic files and backend also share the same physical volume.
+Preparation includes setup, discovery, ancestry, packing and visibility work; it
+is not a pure Git timer. Phase medians must not be added as a decomposition of
+the median total.
+
+The command-tree CPU median was 74 ms versus 261 ms wall time for one CLI
+client, and 117 ms versus 2,878 ms at 50. That is largely off-CPU waiting rather
+than proportional extra Git computation. Local-only pack/index work grows from
+31 to 280 ms and reaches about 147 pairs/s at 50, much higher than complete-push
+throughput.
+
+It contributes to latency but cannot by itself explain the full plateau. The
+remaining preparation envelope is not fully attributed: filesystem/database
+access, scheduling and network waits have not been separated by a client stack
+profile. The clone/packs, diagnostic files and backend also share the same
+physical volume.
 
 `crab/src/main.rs:2926` creates at least four and otherwise CPU-count Tokio workers for each process. On the 12-core host, 50 CLI processes reached 888 total Crab threads; normal Git reached 860. This is a measurable pressure multiplier. The storage-only experiment uses no Crab runtime and still shows the main slowdown.
 
@@ -86,7 +112,15 @@ Foreground history compaction is per ref and bounded by its source-selection pol
 
 ## Evidence and next work
 
-The diagnosis used the actual qualified product binary, a fresh offline copy of the mature RustFS volume, direct signed S3 operations, native Git pack/index checks, existing publication timing logs, command CPU accounting, process/thread samples, and live backend stack samples. All 754 completed diagnostic Git/CLI pushes succeeded and final live refs matched. No source changes, weakened integrity checks, provider config changes, or Rust builds were needed. All three private RustFS instances were stopped cleanly.
+The diagnosis used the actual qualified product binary, a fresh offline copy of
+the mature RustFS volume, direct signed S3 operations, native Git pack/index
+checks, existing publication timing logs, command CPU accounting, process/thread
+samples, and live backend stack samples.
+
+All 754 completed diagnostic Git/CLI pushes succeeded and final live refs
+matched. No source changes, weakened integrity checks, provider config changes,
+or Rust builds were needed. All three private RustFS instances were stopped
+cleanly.
 
 Dependency contracts were read in the resolved `object_store` 0.14.1 S3 implementation: create uses `If-None-Match: *`, update uses the captured ETag in `If-Match`, and 409 conflict retry is distinct from 412 precondition failure. The installed botocore 1.43.123 model documents those same headers; its control retries were explicitly disabled. The SDK/header/disassembly checks above establish the platform flush contract without guessing RustFS internals.
 

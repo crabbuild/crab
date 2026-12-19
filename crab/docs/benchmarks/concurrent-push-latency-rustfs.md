@@ -4,6 +4,15 @@ Measured October 30–31, 2026 against `origin/crab-v2` at `07e92219964`; candid
 
 This change removes three Git subprocesses from common direct-parent pushes and reuses unchanged, version-bound ref-head bodies within a single discovery retry loop. Native pack fsck, conditional ref publication, stable before/after listings and fresh multi-ref activation checks remain active.
 
+Read p50 and throughput together. For one CLI agent, the candidate
+completed more pushes per second even as the median push took longer.
+
+```text
+One CLI agent      Baseline    Candidate
+Median latency     247.6 ms    268.0 ms
+Throughput           2.48/s      3.60/s
+```
+
 ## Workload and method
 
 - curl at `70c084a0123b468fe7078e3fc72c78e1b66394b6`: 40,069 commits, 4,565 files, 18.5 MB current tree, 288.7 MiB source pack.
@@ -46,7 +55,11 @@ These repeated-trial medians show why pooled results need caution.
 
 All 3,656 pushes succeeded, including warmups; 3,168 pushes were timed. Exact live ref checks passed after every case in every trial.
 
-After a clean RustFS restart, the second candidate trial was audited independently: all stored capsule runs were downloaded and decoded with the unchanged canonical capsule decoder, their Git packs installed into an empty native Git database without source alternates, and `git fsck --full --strict` passed. All 914 acknowledged commits, per-ref parent chains, final refs and 3,743,744 payload bytes matched. This proves stored Git bytes and ref discovery after restart; it does not qualify the standard empty cold-clone path.
+After a clean RustFS restart, the second candidate trial was audited independently: all stored capsule runs were downloaded and decoded with the unchanged canonical capsule decoder, their Git packs installed into an empty native Git database without source alternates, and `git fsck --full --strict` passed.
+
+All 914 acknowledged commits, per-ref parent chains, final refs and 3,743,744
+payload bytes matched. This proves stored Git bytes and ref discovery after
+restart; it does not qualify the standard empty cold-clone path.
 
 Cache reuse explicitly excludes S3’s mutable `null` version ID unless a usable ETag identifies the body. An overwrite can retain that version ID ([AWS contract](https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html)); a regression test reproduces the stale-head failure and passes with the guard.
 
