@@ -4,7 +4,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 
 interface Listing {
-  pull_request_workflow?: { id: string; path: string; reference: string };
+  pull_request_workflow?: {
+    id: string;
+    path: string;
+    reference: string;
+    merge_group?: boolean;
+  };
 }
 
 export function RequiredWorkflows({
@@ -83,10 +88,10 @@ export function RequiredWorkflows({
       )}
       {selected.length > 0 &&
         data &&
-        (queued ? (
+        (queued && !approved?.merge_group ? (
           <p role="status">
-            Queue candidates need a separate result. This requirement will block
-            queued merges.
+            Queue candidates need a signed merge group plan. This workflow has
+            no queue approval.
           </p>
         ) : (
           (selected.some((id) => id !== approved?.id) ||
