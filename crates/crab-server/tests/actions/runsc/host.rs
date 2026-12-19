@@ -223,6 +223,54 @@ async fn launch(host: native::Prepared) -> (Node, String) {
     (node, host.url)
 }
 
+pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
+    let profile = Profile::load();
+    let digest = digest(profile.image.as_bytes());
+    let registry = Registry::new(|ctx, event| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let parent = ctx.namespace("PARENTS")?.get_by_name("probe");
+            Ok(Output::Http(parent.fetch(&ctx, request).await?))
+        })
+    })
+    .cell("Parent", |_, _| {
+        Ok(Arc::new(Parent {
+            executor: "workspace".into(),
+        }))
+    })
+    .unwrap();
+    let executor = ChildExecutor::native_with_executions(digest).unwrap();
+    let app = sandbox::application(Arc::new(registry), Arc::new(executor));
+    let mut host = native::prepare_named(
+        path,
+        app,
+        native::SCRIPT,
+        vec!["Parent".into()],
+        vec![("PARENTS".into(), "Parent".into())],
+    )
+    .await
+    .unwrap();
+    host.config.runtime.handler_budget = Duration::from_secs(10);
+    host.config.actor.core.operation_deadline_ms = Some(15_000);
+    host.services.containers = Some(
+        sandbox::engine(
+            &mut host.graph,
+            profile.image.clone(),
+            profile.fence,
+            sandbox::Resources {
+                instance: "basic",
+                slots: 2,
+                memory_bytes: 1 << 30,
+            },
+        )
+        .unwrap(),
+    );
+    let (node, address) = launch(host).await;
+    (node, address, profile.image)
+}
+
 pub(super) async fn start(path: &Path, stall_start: bool) -> (Node, String, String) {
     let profile = Profile::load();
     let mut host = profile.prepare(path, native::SCRIPT, stall_start).await;
@@ -516,6 +564,7 @@ fn handoff(cancel: bool) {
         let allocation = call(&client, &address, "lost", "allocation").await;
         let observed = call(&client, &address, "lost", "observe").await;
         let frame = call(&client, &address, "lost", "read/0").await;
+        assert_eq!(call(&client, &address, "lost", "stale").await, true);
         let live = jobs(&profile.image);
         if cancel {
             // Verify the remote effect before a retry or deletion can mask
@@ -531,6 +580,8 @@ fn handoff(cancel: bool) {
         }
         assert_eq!(call(&client, &address, "lost", "retire").await, true);
         let retired = call(&client, &address, "lost", "allocation").await;
+        assert_eq!(call(&client, &address, "lost", "retire").await, true);
+        assert_eq!(call(&client, &address, "lost", "allocation").await, retired);
         assert_absent(&id);
         assert!(!original.group.try_exists().unwrap());
         let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();

@@ -1,0 +1,331 @@
+//! Operator authority for a pinned workflow and a local Cellar executor.
+use super::{Error, Result, actions::Run, unix_now_ms};
+use crate::ActionsExecutorConfig;
+use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+// The scheduler and the local Cellar resource profile share this bound.
+// Retained output keeps a slot occupied through confirmed retirement.
+pub(super) const EXECUTOR_SLOTS: usize = 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    profile: String,
+    catalog_sha256: String,
+    #[serde(default)]
+    log_lines: Vec<String>,
+    repository: uuid::Uuid,
+    owner_epoch: u32,
+    commit: Option<String>,
+    trusted_branch: Option<TrustedBranch>,
+    plan_digest: String,
+    executor: String,
+    image: String,
+    fence_image: String,
+    expires_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedBranch {
+    reference: String,
+    path: String,
+    #[serde(default)]
+    on_push: bool,
+    #[serde(default)]
+    on_pull_request: bool,
+    #[serde(default)]
+    include_updates: bool,
+    merge_group_plan_digest: Option<String>,
+}
+
+impl Approval {
+    fn valid_source(&self) -> bool {
+        match (&self.commit, &self.trusted_branch) {
+            (Some(commit), None) => hex(commit, 40),
+            (None, Some(branch)) => {
+                !(branch.on_push && branch.on_pull_request)
+                    && (!branch.include_updates || branch.on_pull_request)
+                    && branch
+                        .merge_group_plan_digest
+                        .as_ref()
+                        .is_none_or(|digest| {
+                            branch.include_updates && hex(digest, 64) && digest != &self.plan_digest
+                        })
+                    && branch.reference.starts_with("refs/heads/")
+                    && crab_git::validate_push_refname(&branch.reference).is_ok()
+                    && branch
+                        .path
+                        .strip_prefix(".github/workflows/")
+                        .is_some_and(crate::actions::workflow_filename)
+            }
+            _ => false,
+        }
+    }
+
+    fn covers(&self, run: &Run) -> bool {
+        // A branch grant deliberately trusts the code at successive tips.
+        // Match the captured full ref, never a prefix or a live branch lookup.
+        match (&self.commit, &self.trusted_branch) {
+            (Some(commit), None) => !run.automatic() && run.commit == *commit,
+            (None, Some(branch)) => {
+                run.push.is_some() == branch.on_push
+                    && run.pull.is_some() == branch.on_pull_request
+                    && match &run.pull {
+                        Some(pull) => {
+                            (branch.include_updates
+                                || pull.activity
+                                    == super::repository::actions::pull::Activity::Opened)
+                                && pull.base_ref == branch.reference
+                                && run.reference == pull.reference()
+                        }
+                        None => run.reference == branch.reference,
+                    }
+                    && run.path == branch.path
+                    && hex(&run.commit, 40)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    digest: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema: String,
+    source: String,
+    expires: i64,
+    platform: String,
+    inventory_sha256: String,
+    labels: Vec<String>,
+    image_sha256: String,
+    manifest: Descriptor,
+    image: String,
+    fence_sha256: String,
+    fence_manifest: Descriptor,
+    fence_image: String,
+}
+
+fn architecture() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "aarch64" => Ok("arm64"),
+        "x86_64" => Ok("amd64"),
+        _ => Err(Error::Invalid("Unsupported Actions architecture")),
+    }
+}
+
+fn hex(value: &str, n: usize) -> bool {
+    value.len() == n
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn image(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+}
+
+impl Descriptor {
+    fn valid(&self) -> bool {
+        image(&self.digest) && (1..=1024 * 1024).contains(&self.size)
+    }
+}
+
+async fn signed(
+    path: &std::path::Path,
+    signature: &std::path::Path,
+    signer: &str,
+) -> Result<(Vec<u8>, VerifyingKey)> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.map_err(Error::sdk)?;
+    let mut bytes = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(Error::sdk)?;
+    if bytes.len() > 16384 {
+        return Err(Error::Invalid("Oversized Actions document"));
+    }
+    let signature = tokio::fs::read(signature).await.map_err(Error::sdk)?;
+    let key = blake3::Hash::from_hex(signer).map_err(Error::sdk)?;
+    let key = VerifyingKey::from_bytes(key.as_bytes()).map_err(Error::sdk)?;
+    key.verify_strict(
+        &bytes,
+        &Signature::from_slice(&signature).map_err(Error::sdk)?,
+    )
+    .map_err(Error::sdk)?;
+    Ok((bytes, key))
+}
+
+pub(crate) struct Enrollment {
+    // The server owns the Cell node. A strong reference here would keep
+    // both alive during shutdown. Until installation checkout fails closed.
+    pub server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
+    approval: Approval,
+    digest: String,
+    pub key: SigningKey,
+}
+
+impl Enrollment {
+    pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
+        let (document, issuer) = signed(&config.policy, &config.signature, &config.issuer).await?;
+        let (release, signer) = signed(
+            &config.catalog,
+            &config.catalog_signature,
+            &config.release_key,
+        )
+        .await?;
+        let secret = tokio::fs::read(&config.signing_key)
+            .await
+            .map_err(Error::sdk)?;
+        let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
+        let approval: Approval = serde_json::from_slice(&document)?;
+        let catalog: Catalog = serde_json::from_slice(&release)?;
+        let expiry = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
+        if issuer == signer
+            || key.verifying_key() == signer
+            || approval.catalog_sha256 != format!("{:x}", Sha256::digest(&release))
+            || catalog.schema != "crab.actions.v2"
+            || !hex(&catalog.source, 40)
+            || catalog.source != config.server_source
+            || catalog.platform != format!("linux/{}", architecture()?)
+            || catalog.labels != ["ubuntu-24.04", "ubuntu-latest"]
+            || catalog.inventory_sha256 != crate::actions::plan::inventory_digest()
+            || !hex(&catalog.image_sha256, 64)
+            || !hex(&catalog.fence_sha256, 64)
+            || !catalog.manifest.valid()
+            || !catalog.fence_manifest.valid()
+            || catalog.image != approval.image
+            || catalog.fence_image != approval.fence_image
+            || approval.expires_ms > expiry
+            || approval.expires_ms <= unix_now_ms()?
+        {
+            return Err(Error::Invalid("Invalid Actions release catalog"));
+        }
+        if approval.profile != "crab-steps-v5"
+            || approval.log_lines.len() > 16
+            || approval
+                .log_lines
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
+            || approval.repository.is_nil()
+            || approval.executor
+                != blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()
+            || key.verifying_key() == issuer
+            || !image(&approval.image)
+            || !image(&approval.fence_image)
+            || approval.image == approval.fence_image
+            || blake3::Hash::from_hex(&approval.plan_digest).is_err()
+            || !approval.valid_source()
+        {
+            return Err(Error::Invalid("Invalid Actions executor approval"));
+        }
+        Ok(Self {
+            server: Default::default(),
+            approval,
+            digest: format!("{:x}", Sha256::digest(document)),
+            key,
+        })
+    }
+
+    pub fn automatic_policy(&self) -> Option<super::repository::actions::push::Policy> {
+        let branch = self
+            .approval
+            .trusted_branch
+            .as_ref()
+            .filter(|b| b.on_push || b.on_pull_request)?;
+        Some(super::repository::actions::push::Policy {
+            on_pull_request: branch.on_pull_request,
+            include_updates: branch.include_updates,
+            merge_group: branch.merge_group_plan_digest.is_some(),
+            repository: self.approval.repository,
+            epoch: self.approval.owner_epoch,
+            reference: branch.reference.clone(),
+            path: branch.path.clone(),
+            enrollment: self.digest.clone(),
+            expires_ms: self.expires_ms(),
+        })
+    }
+
+    pub fn approve(&self, run: &Run, now: i64) -> Option<&str> {
+        let policy = &self.approval;
+        let digest = if run.pull.as_ref().is_some_and(|p| p.group().is_some()) {
+            policy
+                .trusted_branch
+                .as_ref()?
+                .merge_group_plan_digest
+                .as_ref()?
+        } else {
+            &policy.plan_digest
+        };
+        (run.key.repository == policy.repository
+            && run.owner_epoch == policy.owner_epoch
+            && policy.covers(run)
+            && &run.plan_digest == digest
+            && policy.expires_ms > now)
+            .then_some(&self.digest)
+    }
+
+    pub fn authorizes(&self, run: &Run, now: i64) -> bool {
+        self.approve(run, now)
+            .is_some_and(|digest| run.enrollment.as_deref() == Some(digest))
+    }
+
+    pub fn executor(&self) -> &str {
+        &self.approval.executor
+    }
+
+    pub fn expires_ms(&self) -> i64 {
+        self.approval.expires_ms
+    }
+
+    pub fn log_lines(&self) -> &[String] {
+        &self.approval.log_lines
+    }
+
+    pub async fn install(
+        &self,
+        services: &mut ExternalNodeServices,
+        graph: &mut DeploymentGraph,
+        application: Arc<dyn Application>,
+    ) -> Result<Arc<dyn Application>> {
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Invalid(
+                "Actions execution requires Linux with runsc",
+            ));
+        }
+        services.containers = Some(
+            super::sandbox::engine(
+                graph,
+                self.approval.image.clone(),
+                self.approval.fence_image.clone(),
+                super::sandbox::Resources {
+                    instance: "compute-2",
+                    slots: EXECUTOR_SLOTS as u64,
+                    memory_bytes: 4 << 30,
+                },
+            )
+            .map_err(Error::sdk)?,
+        );
+        let executor = super::watchdog::Watchdog::install(
+            self.digest.clone(),
+            self.key.verifying_key(),
+            &self.approval.image,
+            &self.approval.fence_image,
+            architecture()?,
+        )
+        .await?;
+        Ok(super::sandbox::application(application, executor))
+    }
+}

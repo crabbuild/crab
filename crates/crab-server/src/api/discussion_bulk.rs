@@ -189,7 +189,7 @@ async fn edit(
         items: input.items,
         action: input.action,
         eligible,
-        reopen_available: Default::default(),
+        reopen_comparison: Default::default(),
         issue_type_authority: None,
     };
     let output = if let (Action::IssueType { type_id }, Some(organization)) =
@@ -229,10 +229,10 @@ async fn edit(
             &repo,
             candidates,
             super::pulls::reopen::Access::Triage,
-            move |reopen_available, grant| async move {
+            move |reopen_comparison, grant| async move {
                 let mut command = command;
                 command.can_triage = grant.principal.can_triage(source.id);
-                command.reopen_available = reopen_available;
+                command.reopen_comparison = reopen_comparison;
                 submit(&worker, &source, command).await
             },
         )

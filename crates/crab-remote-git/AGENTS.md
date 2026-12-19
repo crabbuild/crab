@@ -36,7 +36,8 @@ this crate opens no stored manifest or ref journal.
 
 - Keep repository identity, captured inventory and lookup-source binding checks in snapshot construction; locator presence alone is not a visibility proof.
   `snapshot_retained` requires an independently authorized exact root. Keep it
-  out of generic revision resolution.
+  out of generic revision resolution. Apply `RepositoryOptions::without_ref_namespace`
+  before binding graph roots so indexed and graphless revision reads share visibility.
   Source: `crates/crab-remote-git/src/repository.rs`.
 - Finish each OperationContext with its semantic result so the locator session closes and close failures remain observable. Runtime shutdown is a separate process-lifecycle obligation.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.

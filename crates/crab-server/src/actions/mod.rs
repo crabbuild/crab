@@ -1,17 +1,28 @@
+pub(crate) mod changes;
+pub(crate) mod plan;
+
 use crab_remote_git::{
     ContentClassification, EntryKind, Error, GitPath, OperationContext, PageRequest,
     RemoteGitSnapshot, Result,
 };
 use serde::Serialize;
 
-const MAX_FILES: usize = 32;
+pub(crate) const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn workflow_filename(filename: &str) -> bool {
+    filename.len() <= 255
+        && !filename.contains(['/', '\\', '\0'])
+        && matches!(filename.rsplit_once('.'), Some((_, "yml" | "yaml")))
+}
 
 #[derive(Serialize)]
 struct Workflow {
     path: String,
     oid: String,
+    #[serde(skip)]
+    source: Option<String>,
     diagnostic: Option<&'static str>,
 }
 
@@ -22,6 +33,18 @@ pub(crate) struct Discovery {
 }
 
 impl Discovery {
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.diagnostic.is_none()
+            && self
+                .workflows
+                .iter()
+                .any(|w| w.path == path && w.source.is_some())
+    }
+
+    pub(crate) fn paths(&self) -> std::collections::BTreeSet<String> {
+        self.workflows.iter().map(|w| w.path.clone()).collect()
+    }
+
     fn refused(reason: &'static str) -> Self {
         // A partial listing must never look like a workflow was deleted.
         Self {
@@ -29,6 +52,39 @@ impl Discovery {
             diagnostic: Some(reason),
         }
     }
+}
+
+// A publication needs names only. One directory page bounds the extra
+// work regardless of repository size. Never read workflow bodies here.
+pub(crate) async fn published_paths(
+    snapshot: &RemoteGitSnapshot,
+    operation: &OperationContext,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    let directory = GitPath::new(b".github/workflows".to_vec())?;
+    let mut paths = std::collections::BTreeSet::new();
+    let page = match snapshot
+        .list_directory(&directory, &PageRequest::new(128, None)?, operation)
+        .await
+    {
+        Err(Error::PathNotFound | Error::PathComponentNotTree { .. }) => return Ok(Some(paths)),
+        other => other?,
+    };
+    if page.next.is_some() {
+        return Ok(None);
+    }
+    for entry in page.items {
+        let path = entry.path.as_bytes();
+        if path.ends_with(b".yml") || path.ends_with(b".yaml") {
+            let Ok(path) = std::str::from_utf8(path) else {
+                return Ok(None);
+            };
+            if path.len() > 1024 || paths.len() == MAX_FILES {
+                return Ok(None);
+            }
+            paths.insert(path.to_owned());
+        }
+    }
+    Ok(Some(paths))
 }
 
 pub(crate) async fn discover(
@@ -73,6 +129,7 @@ pub(crate) async fn discover(
                     path: path.to_owned(),
                     oid: entry.oid.to_string(),
                     diagnostic,
+                    source: None,
                 },
             ));
         }
@@ -90,8 +147,11 @@ pub(crate) async fn discover(
             let blob = snapshot.read_blob(&path, operation).await?;
             if blob.metadata.classification != ContentClassification::OrdinaryGit
                 || blob.bytes.contains(&0)
-                || std::str::from_utf8(&blob.bytes).is_err()
             {
+                workflow.diagnostic = Some("not_git_text");
+            } else if let Ok(source) = std::str::from_utf8(&blob.bytes) {
+                workflow.source = Some(source.to_owned());
+            } else {
                 workflow.diagnostic = Some("not_git_text");
             }
         }

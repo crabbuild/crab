@@ -1,0 +1,812 @@
+//! Bounded conditions for planning. Runtime values stay unknown until their owner
+//! completes. Parsing both sides prevents a short-circuit from hiding a bad name.
+use super::{Check, Fields, Value, identifier};
+use github_actions_expressions::{Expr, SpannedExpr, call::Function, literal::Literal, op::BinOp};
+use std::collections::BTreeSet;
+
+const LIMIT: usize = 16 * 1024;
+
+pub(super) struct Context<'a> {
+    pub inputs: &'a Fields,
+    pub github: &'a Fields,
+    pub needs: &'a [&'a str],
+    pub settled: &'a [(&'a str, &'a str, Fields)],
+    pub runtime: Option<&'a super::Observation>,
+    pub matrix: Option<&'a Fields>,
+    pub strategy: Option<&'a Fields>,
+    pub step: Option<&'a BTreeSet<String>>,
+}
+
+type Operand = Option<Value>;
+
+impl Context<'_> {
+    pub fn condition(&self, condition: Option<&Value>) -> Check<Option<bool>> {
+        // Job conditions imply success() unless the expression contains a
+        // status call. A quoted function name must not change that default.
+        let evaluate = |value, saw_status: bool| {
+            let unsuccessful = if self.step.is_some() {
+                self.runtime.is_some_and(|r| r.failed)
+            } else {
+                self.settled.iter().any(|(_, state, _)| *state != "success")
+            };
+            if !saw_status && unsuccessful {
+                Some(false)
+            } else {
+                value
+            }
+        };
+        let Some(condition) = condition else {
+            return Ok(evaluate(Some(true), false));
+        };
+        if let Some(enabled) = condition.as_bool() {
+            return Ok(evaluate(Some(enabled), false));
+        }
+        let text = condition.as_str().ok_or("expected a condition")?.trim();
+        if text.len() > 16 * 1024 {
+            return Err("condition exceeds 16 KiB");
+        }
+        let rest = match text.strip_prefix("${{") {
+            Some(inner) => inner.strip_suffix("}}").ok_or("unterminated condition")?,
+            None => text,
+        };
+        let mut eval = Evaluation::new(self, true);
+        let result = eval.expression(rest)?;
+        Ok(evaluate(result.as_ref().map(truth), eval.saw_status))
+    }
+
+    // A lone expression preserves its type. Interpolation coerces primitives
+    // to text. Validate every segment even if a prior one needs runtime data.
+    pub(super) fn template(&self, value: &Value) -> Check<Operand> {
+        if super::scalar(value) {
+            return Ok(Some(value.clone()));
+        }
+        let mut rest = value
+            .as_str()
+            .filter(|v| v.len() <= LIMIT && !v.contains('\0'))
+            .ok_or("expected a bounded template")?;
+        let mut eval = Evaluation::new(self, false);
+        let mut out = String::new();
+        let mut deferred = false;
+        while let Some((literal, body)) = rest.split_once("${{") {
+            let (source, tail) = template_expression(body)?;
+            let result = eval.expression(source)?;
+            rest = tail;
+            if literal.is_empty() && eval.expressions == 1 && rest.is_empty() {
+                return Ok(result);
+            }
+            out.push_str(literal);
+            match result {
+                Some(value) => out.push_str(&text(&value)?),
+                None => deferred = true,
+            }
+            if out.len() > LIMIT {
+                return Err("interpolation exceeds 16 KiB");
+            }
+        }
+        out.push_str(rest);
+        if out.len() > LIMIT {
+            return Err("interpolation exceeds 16 KiB");
+        }
+        Ok((!deferred).then_some(Value::String(out)))
+    }
+
+    pub(super) fn resolve(&self, value: &Value) -> Check<Value> {
+        self.template(value)?
+            .filter(super::scalar)
+            .ok_or("expected a known planning value")
+    }
+
+    pub(super) fn concurrency(&self, value: &Value) -> Check<super::Concurrency> {
+        let (group, cancel) = if value.is_object() {
+            let opts = super::fields(value, &["group", "cancel-in-progress", "queue"])?;
+            if opts.get("queue").is_some_and(|q| q != "single") {
+                return Err("only single pending workflow queues are supported");
+            }
+            (&value["group"], opts.get("cancel-in-progress"))
+        } else {
+            (value, None)
+        };
+        let resolved = self.resolve(group)?;
+        let name = resolved
+            .as_str()
+            .ok_or("expected a workflow concurrency group")?;
+        if name.trim().is_empty()
+            || name.len() > 256
+            || !name.bytes().all(|c| matches!(c, b' '..=b'~'))
+        {
+            return Err("expected 1 to 256 printable ASCII characters in concurrency group");
+        }
+        let cancel_in_progress = match cancel {
+            None => false,
+            Some(v) => self
+                .resolve(v)?
+                .as_bool()
+                .ok_or("expected boolean cancel-in-progress")?,
+        };
+        Ok(super::Concurrency {
+            group: name.to_ascii_lowercase(),
+            cancel_in_progress,
+        })
+    }
+
+    fn lookup(&self, token: &str) -> Check<Operand> {
+        // Only a verified comparison can supply these runtime fields.
+        // Do not let a preview stand in for a published candidate.
+        if self.step.is_some()
+            && let Some(name) = token.strip_prefix("github.")
+            && let Some(event) = self.github.get("event_name").and_then(Value::as_str)
+            && matches!(
+                (event, name),
+                (
+                    "pull_request" | "merge_group",
+                    "ref" | "ref_name" | "sha" | "event.action"
+                ) | (
+                    "pull_request",
+                    "event.number" | "event.pull_request.head.sha" | "event.pull_request.base.sha"
+                ) | (
+                    "merge_group",
+                    "event.merge_group.head_sha"
+                        | "event.merge_group.base_sha"
+                        | "event.merge_group.base_ref"
+                        | "event.merge_group.head_ref"
+                )
+            )
+        {
+            return Ok(self.github.get(name).cloned());
+        }
+        if token == "needs.*.result" {
+            return Ok((self.needs.len() == self.settled.len()).then(|| {
+                Value::Array(
+                    self.settled
+                        .iter()
+                        .map(|(_, state, _)| Value::from(*state))
+                        .collect(),
+                )
+            }));
+        }
+        let mut parts = token.split('.');
+        let scope = parts.next();
+        let key = parts
+            .next()
+            .filter(|key| identifier(key))
+            .ok_or("invalid condition variable")?;
+        let field = parts.next();
+        if let (Some(runtime), Some(scope @ ("steps" | "runner" | "job" | "env"))) =
+            (self.runtime, scope)
+        {
+            return Ok(Some(runtime.property(scope, key, field, parts.next())));
+        }
+        let map = match (scope, field) {
+            (Some("inputs"), None) => self.inputs,
+            (Some("github"), None) => self.github,
+            (Some("matrix"), None) => self
+                .matrix
+                .ok_or("matrix is unavailable before expansion")?,
+            (Some("strategy"), None) => self
+                .strategy
+                .ok_or("strategy unavailable before expansion")?,
+            (Some("env"), None) if self.step.is_some() => return Ok(None),
+            (Some("runner"), None)
+                if self.step.is_some()
+                    && matches!(
+                        key,
+                        "os" | "arch" | "name" | "temp" | "tool_cache" | "debug" | "environment"
+                    ) =>
+            {
+                return Ok(None);
+            }
+            (Some("job"), None) if self.step.is_some() && key == "status" => return Ok(None),
+            (Some("needs"), Some("result"))
+                if self.needs.iter().any(|v| v.eq_ignore_ascii_case(key))
+                    && parts.next().is_none() =>
+            {
+                return Ok(self
+                    .settled
+                    .iter()
+                    .find(|(v, _, _)| v.eq_ignore_ascii_case(key))
+                    .map(|(_, status, _)| Value::from(*status)));
+            }
+            (Some("steps"), Some("outcome" | "conclusion"))
+                if self.step.is_some_and(|ids| ids.contains(key)) && parts.next().is_none() =>
+            {
+                return Ok(None);
+            }
+            (Some("needs" | "steps"), Some("outputs")) => {
+                let known = if scope == Some("needs") {
+                    self.needs.iter().any(|v| v.eq_ignore_ascii_case(key))
+                } else {
+                    self.step.is_some_and(|ids| ids.contains(key))
+                };
+                if known
+                    && let Some(output) = parts.next().filter(|k| identifier(k))
+                    && parts.next().is_none()
+                {
+                    if scope == Some("steps") {
+                        return Ok(None);
+                    }
+                    return Ok(self
+                        .settled
+                        .iter()
+                        .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
+                        .map(|(_, _, values)| {
+                            values
+                                .get(output)
+                                .cloned()
+                                .unwrap_or_else(|| Value::from(""))
+                        }));
+                }
+                return Err("invalid output reference");
+            }
+            _ => return Err("unsupported condition or undeclared dependency"),
+        };
+        map.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+            .map(Some)
+            .ok_or("unknown condition variable")
+    }
+}
+
+fn truth(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Array(_) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn text(value: &Value) -> Check<String> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Ok(value.to_string()),
+        Value::Null => Ok(String::new()),
+        _ => Err("expected a primitive expression value"),
+    }
+}
+
+fn template_expression(body: &str) -> Check<(&str, &str)> {
+    let mut quoted = false;
+    let end = body
+        .char_indices()
+        .find_map(|(i, ch)| {
+            if ch == '\'' {
+                quoted = !quoted;
+            }
+            (!quoted && ch == '}' && body[i..].starts_with("}}")).then_some(i)
+        })
+        .ok_or("unterminated expression")?;
+    Ok((&body[..end], &body[end + 2..]))
+}
+
+fn parse(source: &str) -> Check<SpannedExpr<'_>> {
+    // The AST elides parentheses and can contain arbitrarily long
+    // left-associative chains. Bound both before allocating the tree.
+    let mut depth = 0usize;
+    let mut operators = 0;
+    let mut quoted = false;
+    for ch in source.chars() {
+        match ch {
+            '\'' => quoted = !quoted,
+            _ if quoted => continue,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '&' | '|' | '=' | '!' | '<' | '>' => operators += 1,
+            _ => {}
+        }
+        if depth > 24 || operators > 512 {
+            return Err("expression too complex");
+        }
+    }
+    Expr::parse(source).map_err(|_| "invalid Actions expression or function arguments")
+}
+
+// Only positive patterns add files. A literal suffix is a superset filter,
+// never a substitute for ordered glob evaluation on the server. Dynamic
+// patterns and unrestricted wildcards require a full inventory.
+pub(super) fn hash_suffixes(value: &Value) -> Option<BTreeSet<String>> {
+    fn visit(node: &SpannedExpr<'_>, out: &mut BTreeSet<String>) -> Option<()> {
+        match &node.inner {
+            Expr::Call(call) if matches!(call.func, Function::HashFiles) => {
+                for arg in &call.args {
+                    let Expr::Literal(Literal::String(raw)) = &arg.inner else {
+                        return None;
+                    };
+                    if !raw.starts_with('!') {
+                        let suffix = hash_suffix(raw)?;
+                        out.insert(suffix.to_owned());
+                        if out.len() > 32 {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    visit(arg, out)?;
+                }
+            }
+            Expr::UnExpr { expr, .. } => visit(expr, out)?,
+            Expr::BinExpr(binary) => {
+                visit(&binary.lhs, out)?;
+                visit(&binary.rhs, out)?;
+            }
+            Expr::Context(_) | Expr::Literal(_) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+    fn collect(value: &Value, out: &mut BTreeSet<String>) -> Option<()> {
+        match value {
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect(v, out)?;
+                }
+            }
+            Value::String(text) if text.to_ascii_lowercase().contains("hashfiles") => {
+                if !text.contains("${{") {
+                    visit(&parse(text.trim()).ok()?, out)?;
+                }
+                let mut rest = text.as_str();
+                while let Some((_, body)) = rest.split_once("${{") {
+                    let (source, tail) = template_expression(body).ok()?;
+                    visit(&parse(source).ok()?, out)?;
+                    rest = tail;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut out = BTreeSet::new();
+    collect(value, &mut out)?;
+    Some(out)
+}
+
+pub(super) fn hash_suffix(pattern: &str) -> Option<&str> {
+    // A leading **/ also matches the workspace root.
+    pattern
+        .rsplit(['*', '/'])
+        .next()
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+}
+
+struct Evaluation<'a> {
+    context: &'a Context<'a>,
+    remaining: usize,
+    expressions: usize,
+    allow_status: bool,
+    saw_status: bool,
+}
+
+impl<'a> Evaluation<'a> {
+    fn new(context: &'a Context<'a>, allow_status: bool) -> Self {
+        Self {
+            context,
+            remaining: 256,
+            expressions: 0,
+            allow_status,
+            saw_status: false,
+        }
+    }
+
+    fn expression(&mut self, source: &str) -> Check<Operand> {
+        self.expressions += 1;
+        let expr = parse(source)?;
+        self.eval(&expr, 0)
+    }
+
+    fn eval(&mut self, node: &SpannedExpr<'_>, depth: usize) -> Check<Operand> {
+        if depth > 24 || self.remaining == 0 {
+            return Err("expression too complex");
+        }
+        self.remaining -= 1;
+        match &node.inner {
+            Expr::Literal(literal) => Ok(Some(match literal {
+                Literal::String(s) => Value::from(s.as_ref()),
+                Literal::Boolean(b) => Value::Bool(*b),
+                Literal::Number(n) if n.is_finite() => {
+                    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+                        Value::from(*n as i64)
+                    } else {
+                        Value::from(*n)
+                    }
+                }
+                Literal::Null => Value::Null,
+                _ => return Err("invalid condition number"),
+            })),
+            Expr::Context(ctx) => {
+                let mut path = Vec::new();
+                for part in &ctx.parts {
+                    match &part.inner {
+                        Expr::Identifier(id) => path.push(id.as_str()),
+                        Expr::Star => path.push("*"),
+                        Expr::Index(key) => match &key.inner {
+                            Expr::Literal(Literal::String(key)) if identifier(key) => {
+                                path.push(key.as_ref())
+                            }
+                            Expr::Star => path.push("*"),
+                            _ => return Err("expected a literal property name"),
+                        },
+                        _ => return Err("unsupported context expression"),
+                    }
+                }
+                self.context.lookup(&path.join(".").to_ascii_lowercase())
+            }
+            Expr::UnExpr { expr, .. } => {
+                Ok(self.eval(expr, depth + 1)?.map(|v| Value::Bool(!truth(&v))))
+            }
+            Expr::BinExpr(binary) => {
+                let left = self.eval(&binary.lhs, depth + 1)?;
+                let right = self.eval(&binary.rhs, depth + 1)?;
+                match binary.op {
+                    BinOp::Or => Ok(left.and_then(|v| if truth(&v) { Some(v) } else { right })),
+                    BinOp::And => Ok(left.and_then(|v| if truth(&v) { right } else { Some(v) })),
+                    _ => compare(&binary.op, left, right),
+                }
+            }
+            Expr::Call(call) => {
+                use Function::*;
+                if matches!(call.func, Always | Success | Failure | Cancelled) {
+                    if !self.allow_status {
+                        return Err("status functions require a condition");
+                    }
+                    self.saw_status = true;
+                    if call.func == Always {
+                        return Ok(Some(Value::Bool(true)));
+                    }
+                    if self.context.step.is_some() {
+                        // Revoked jobs cannot request another step, even for always().
+                        return Ok(self.context.runtime.map(|r| {
+                            Value::Bool(match call.func {
+                                Success => !r.failed,
+                                Failure => r.failed,
+                                _ => false,
+                            })
+                        }));
+                    }
+                    if self.context.needs.len() != self.context.settled.len() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Value::Bool(match call.func {
+                        Success => self.context.settled.iter().all(|(_, s, _)| *s == "success"),
+                        Failure => self.context.settled.iter().any(|(_, s, _)| *s == "failure"),
+                        // A replaced leg does not cancel its entire workflow.
+                        _ => false,
+                    })));
+                }
+                let count = call.args.len();
+                let mut args = call
+                    .args
+                    .iter()
+                    .map(|arg| self.eval(arg, depth + 1))
+                    .collect::<Check<Vec<_>>>()?;
+                match (call.func, args.as_mut_slice()) {
+                    (Join, [items]) => join(items.take(), Some(Value::from(","))),
+                    (Join, [items, separator]) => join(items.take(), separator.take()),
+                    (Contains | StartsWith | EndsWith, [a, b]) => {
+                        predicate(call.func, a.take(), b.take())
+                    }
+                    (FromJSON, [arg]) => from_json(arg.take()),
+                    (ToJSON, [arg]) => arg
+                        .as_ref()
+                        .map(|v| {
+                            serde_json::to_string_pretty(v)
+                                .ok()
+                                .filter(|s| s.len() <= LIMIT)
+                                .map(Value::String)
+                                .ok_or("toJSON result exceeds 16 KiB")
+                        })
+                        .transpose(),
+                    (Case, [pairs @ .., default]) => {
+                        for [predicate, value] in pairs.as_chunks_mut::<2>().0 {
+                            match predicate {
+                                Some(Value::Bool(true)) => return Ok(value.take()),
+                                Some(Value::Bool(false)) => {}
+                                None => return Ok(None),
+                                _ => return Err("expected boolean case predicate"),
+                            }
+                        }
+                        Ok(default.take())
+                    }
+                    (Format, [pattern, values @ ..]) => format_values(pattern.as_ref(), values),
+                    (HashFiles, [_, ..]) if self.context.step.is_some() && count <= 32 => {
+                        if args.iter().flatten().any(|a| !a.is_string()) {
+                            return Err("expected hashFiles patterns");
+                        }
+                        self.context
+                            .runtime
+                            .map(|r| r.hash_files(&args))
+                            .transpose()
+                    }
+                    _ => Err("unsupported function at this expression scope"),
+                }
+            }
+            _ => Err("unsupported expression"),
+        }
+    }
+}
+
+fn compare(op: &BinOp, left: Operand, right: Operand) -> Check<Operand> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(None);
+    };
+    // Use the Actions numeric coercions and ordinal string comparison.
+    // Preserve the planner's numeric-only restriction on ordering.
+    use github_actions_expressions::Evaluation as Data;
+    let numeric = left.is_number() && right.is_number();
+    let left = Data::try_from(left).map_err(|_| "unsupported comparison operand")?;
+    let right = Data::try_from(right).map_err(|_| "unsupported comparison operand")?;
+    let value = match op {
+        BinOp::Eq => left.sema() == right.sema(),
+        BinOp::Neq => left.sema() != right.sema(),
+        BinOp::Lt if numeric => left.sema() < right.sema(),
+        BinOp::Gt if numeric => left.sema() > right.sema(),
+        BinOp::Le if numeric => left.sema() <= right.sema(),
+        BinOp::Ge if numeric => left.sema() >= right.sema(),
+        _ => return Err("ordered comparisons require numbers"),
+    };
+    Ok(Some(Value::Bool(value)))
+}
+
+fn join(items: Operand, separator: Operand) -> Check<Operand> {
+    let items = match &items {
+        Some(Value::Array(values)) => Some(values.as_slice()),
+        Some(value @ Value::String(_)) => Some(std::slice::from_ref(value)),
+        None => None,
+        _ => return Err("join requires a string or array of strings"),
+    };
+    let separator = match &separator {
+        Some(Value::String(s)) if s.is_ascii() => s.as_str(),
+        None => return Ok(None),
+        _ => return Err("expected an ASCII separator"),
+    };
+    let Some(items) = items else { return Ok(None) };
+    let mut result = String::new();
+    // Check before appending. Repeated separators can amplify a short
+    // expression, especially when one join feeds another.
+    for (index, value) in items.iter().enumerate() {
+        let text = value
+            .as_str()
+            .filter(|s| s.is_ascii())
+            .ok_or("expected an ASCII string")?;
+        let between = if index == 0 { "" } else { separator };
+        if result.len() + between.len() + text.len() > 16 * 1024 {
+            return Err("join result exceeds 16 KiB");
+        }
+        result.push_str(between);
+        result.push_str(text);
+    }
+    Ok(Some(Value::String(result)))
+}
+
+fn predicate(name: Function, left: Operand, right: Operand) -> Check<Operand> {
+    if let Some(Value::Array(items)) = &left {
+        if name != Function::Contains {
+            return Err("only contains accepts an array");
+        }
+        return match right {
+            Some(Value::String(item)) if item.is_ascii() => {
+                Ok(Some(Value::Bool(items.iter().any(|v| {
+                    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&item))
+                }))))
+            }
+            None => Ok(None),
+            _ => Err("expected an ASCII string for array membership"),
+        };
+    }
+    let text = |v: Value| match v {
+        Value::String(s) if s.is_ascii() => Ok(s.to_ascii_lowercase()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) if n.is_i64() => Ok(n.to_string()),
+        _ => Err("expected an ASCII string, boolean or integer"),
+    };
+    let left = left.map(text).transpose()?;
+    let right = right.map(text).transpose()?;
+    let (Some(left), Some(right)) = (left, right) else {
+        return Ok(None);
+    };
+    let result = if name == Function::Contains {
+        left.contains(&right)
+    } else if name == Function::StartsWith {
+        left.starts_with(&right)
+    } else {
+        left.ends_with(&right)
+    };
+    Ok(Some(Value::Bool(result)))
+}
+
+fn from_json(arg: Operand) -> Check<Operand> {
+    let Some(arg) = arg else { return Ok(None) };
+    let json = arg
+        .as_str()
+        .filter(|s| s.len() <= 16 * 1024)
+        .ok_or("fromJSON requires a string up to 16 KiB")?;
+    let value: Value = serde_json::from_str(json).map_err(|_| "invalid fromJSON value")?;
+    match &value {
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Number(_) => {}
+        Value::Array(items)
+            if items.len() <= 256
+                && items.iter().all(|v| v.as_str().is_some_and(str::is_ascii)) => {}
+        _ => return Err("expected a scalar or up to 256 ASCII strings"),
+    }
+    Ok(Some(value))
+}
+
+fn format_values(pattern: Option<&Value>, values: &[Operand]) -> Check<Operand> {
+    if values.len() > 254 {
+        return Err("too many format arguments");
+    }
+    let Some(pattern) = pattern else {
+        return Ok(None);
+    };
+    let pattern = text(pattern)?;
+    let mut rest = pattern.as_str();
+    let mut result = String::new();
+    let mut deferred = false;
+    while let Some(i) = rest.find(['{', '}']) {
+        result.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            result.push_str(&rest[..1]);
+            rest = &rest[2..];
+        } else {
+            let (index, tail) = rest
+                .strip_prefix('{')
+                .and_then(|s| s.split_once('}'))
+                .ok_or("invalid format string")?;
+            let arg = index
+                .parse::<usize>()
+                .ok()
+                .filter(|_| index.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|i| values.get(i))
+                .ok_or("invalid format argument index")?;
+            match arg {
+                Some(value) => result.push_str(&text(value)?),
+                None => deferred = true,
+            }
+            rest = tail;
+        }
+        if result.len() > LIMIT {
+            return Err("format exceeds 16 KiB");
+        }
+    }
+    result.push_str(rest);
+    if result.len() > LIMIT {
+        return Err("format exceeds 16 KiB");
+    }
+    Ok((!deferred).then_some(Value::String(result)))
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_groups_must_resolve_before_admission() {
+    let plan = |group: &str| {
+        super::fixture(&format!(
+            "name: CI\non: workflow_dispatch\nconcurrency: {group}\njobs: {{test: {{runs-on: ubuntu-latest, steps: [{{run: echo hi}}]}}}}"
+        ))
+    };
+    let group = plan("{group: '${{ github.workflow }}-${{ github.ref }}', queue: single, cancel-in-progress: \"${{ github.ref_name == 'main' }}\"}").unwrap().concurrency.unwrap();
+    assert_eq!(group.group, "ci-refs/heads/main");
+    assert!(group.cancel_in_progress);
+    for invalid in [
+        "''",
+        "{}",
+        "{group: CI, queue: max}",
+        "{group: CI, cancel-in-progress: yes}",
+        "'${{ matrix.os }}'",
+        "'${{ inputs.missing }}'",
+        "'${{ always() }}'",
+        "'${{ github.ref'",
+    ] {
+        assert!(plan(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn string_predicates_and_numeric_comparisons_are_bounded() {
+    let fields = Fields::new();
+    let context = Context {
+        inputs: &fields,
+        github: &fields,
+        needs: &["build"],
+        settled: &[],
+        runtime: None,
+        matrix: None,
+        strategy: None,
+        step: None,
+    };
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s)));
+    for (expression, expected) in [
+        (
+            "contains('Release-22', 'EASE') && endsWith('v22', 22)",
+            Some(true),
+        ),
+        ("startsWith('Feature/foo', 'main') || 4 < 2", Some(false)),
+        ("1 >= 1 && -2 <= 0 && 3 > 2", Some(true)),
+        ("contains(needs.build.outputs.kind, 'prod')", None),
+    ] {
+        assert_eq!(evaluate(expression).unwrap(), expected);
+    }
+    for expr in [
+        "startsWith('a')",
+        "endsWith('x', 'y', 'z')",
+        "'x' < 'y'",
+        "true || contains(inputs.missing, 'x')",
+    ] {
+        assert!(evaluate(expr).is_err(), "{expr}");
+    }
+    assert!(
+        evaluate(&format!(
+            "{}true{}",
+            "contains('a',".repeat(28),
+            ")".repeat(28)
+        ))
+        .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_membership_matches_whole_strings_and_defers_job_outputs() {
+    let fields = Fields::new();
+    let context = Context {
+        inputs: &fields,
+        github: &fields,
+        needs: &["build"],
+        settled: &[],
+        runtime: None,
+        matrix: None,
+        strategy: None,
+        step: None,
+    };
+    let evaluate = |s: &str| context.condition(Some(&Value::from(s)));
+    for (expression, expected) in [
+        (
+            r#"contains(fromJSON('["push","pull_request"]'), 'PUSH')"#,
+            Some(true),
+        ),
+        (r#"contains(fromJSON('["push"]'), 'us')"#, Some(false)),
+        ("fromJSON('3') > 2 && !fromJSON('false')", Some(true)),
+        ("fromJSON('[]') && true", Some(true)),
+        (r#"join(fromJSON('["a","B"]')) == 'a,b'"#, Some(true)),
+        ("join(fromJSON('[]'), '-')", Some(false)),
+        ("join('abc', '-') == 'abc'", Some(true)),
+        ("join(fromJSON(needs.build.outputs.tags), '-')", None),
+        ("!contains(needs.*.result, 'failure')", None),
+        (
+            "contains(fromJSON(needs.build.outputs.events), 'push')",
+            None,
+        ),
+    ] {
+        assert_eq!(evaluate(expression).unwrap(), expected, "{expression}");
+    }
+    let root = Context {
+        needs: &[],
+        ..context
+    };
+    assert_eq!(
+        root.condition(Some(&Value::from("contains(needs.*.result, 'failure')")))
+            .unwrap(),
+        Some(false)
+    );
+    for invalid in [
+        "fromJSON('invalid')",
+        "fromJSON('[[1]]')",
+        "fromJSON('{}')",
+        "startsWith(fromJSON('[]'), 's')",
+        "fromJSON('true', 'false')",
+        "contains(needs.*.results, 'success')",
+        "true || needs.b*.result",
+        "needs.*.result.extra",
+        "join(true)",
+        "join(needs.build.outputs.tags, false)",
+        "join('a', 'b', 'c')",
+        &format!(r#"join(fromJSON('["a","b","c"]'), '{}')"#, "x".repeat(8192)),
+        &format!("fromJSON('{}')", Value::from(vec!["x"; 257])),
+    ] {
+        assert!(evaluate(invalid).is_err(), "{invalid}");
+    }
+}

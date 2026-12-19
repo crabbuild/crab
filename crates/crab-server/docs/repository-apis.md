@@ -2672,7 +2672,12 @@ Each entry contains `id` (UUID),
 `include`, `exclude`, `restrict_creations`, `restrict_updates`, `restrict_deletions`, optional `force_pushes` (`allow` or `block`),
 `require_pull_request`, `required_approvals`, `required_code_owner_reviews`, `require_last_push_approval`,
 `require_conversation_resolution`, `require_up_to_date`, `require_merge_queue`, `require_linear_history`,
-`required_checks`, `required_integrations`, and optional `review_dismissal`.
+`required_checks`, `required_integrations`, optional `required_workflows`,
+and optional `review_dismissal`. Exact branch protections and repository
+branch rulesets accept up to 16 distinct, nonzero workflow UUIDs per rule.
+Organization rulesets cannot name repository-local workflows. See
+[required workflows](checks.md#require-a-crab-actions-workflow) for
+enrollment, merge blocking and candidate limitations.
 Branch-only settings must have
 empty or zero values on tag rulesets. A stale replacement returns HTTP 409.
 

@@ -197,6 +197,7 @@ enum Recovery {
 }
 
 struct PublishAttempt {
+    capture: Option<ActionSource>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -527,7 +528,7 @@ async fn run_request(
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
     }
-    let fence = if input.defer_readiness {
+    let mut fence = if input.defer_readiness {
         // The import grant writes an unpublished destination under its job
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
@@ -598,7 +599,27 @@ async fn run_request(
             None
         }
     });
+    let mut capture = None;
+    if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref())
+        && let Some(push) = super::action_push::capture(
+            server,
+            &entry,
+            principal,
+            &input.publication,
+            &request.updates,
+            plan,
+        )?
+    {
+        capture = Some(ActionSource::for_event(
+            &entry,
+            push.binding.submission,
+            &push.commit,
+            Some(&push.origin),
+        )?);
+        fence.push = Some(push);
+    }
     let attempt = PublishAttempt {
+        capture,
         fence,
         directory,
         plan_id: plan_id.clone(),
@@ -609,6 +630,7 @@ async fn run_request(
         .updates
         .iter()
         .map(|update| update.name.clone())
+        .chain(attempt.capture.iter().flat_map(ActionSource::names))
         .chain(
             attempt
                 .stacks()
@@ -822,7 +844,7 @@ fn sends_publication_webhook(
 }
 
 struct RefMutation<'a> {
-    fence: Option<&'a Fence>,
+    fence: Option<Fence>,
     writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -913,6 +935,12 @@ impl RefMutation<'_> {
             {
                 return Err(ReceiveError::RefRule(
                     "Merge candidate refs are managed by Crab",
+                ));
+            }
+            // A ref at either ancestor would also block creation of every event root.
+            if update.name == "refs/crab/actions" || crate::git::actions_event_ref(&update.name) {
+                return Err(ReceiveError::RefRule(
+                    "Actions retention refs are managed by Crab",
                 ));
             }
             let rewrite = self.rewritten_refs.contains(&update.name);
@@ -1154,7 +1182,7 @@ async fn publish_attempt(
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();
     let mut mutation = RefMutation {
-        fence: attempt.fence.as_ref(),
+        fence: attempt.fence,
         writers,
         updates: &request.updates,
         previous: &view,
@@ -1204,7 +1232,13 @@ async fn publish_attempt(
     let max_ref_updates = if defer_readiness {
         MAX_IMPORT_REF_UPDATES
     } else {
-        1024
+        // Private roots accompany the public commands. They must not
+        // displace an otherwise valid command from a full atomic push.
+        crab_git::receive_wire::MAX_COMMANDS
+            + attempt
+                .capture
+                .as_ref()
+                .map_or(0, |source| source.updates.len())
     };
     // The pack validator classifies each update independently. Publication
     // rechecks the rules only for refs proved to be non-fast-forward.
@@ -1278,12 +1312,18 @@ async fn publish_attempt(
     let scratch = server
         .local_staging
         .scratch(Arc::clone(&attempt.directory))?;
+    // Internal refs share the public transaction and its ref/GC leases.
+    // Keep auth, webhook and protocol acknowledgements on the original commands.
+    let mut edits = request.updates.clone();
+    if let Some(capture) = &attempt.capture {
+        edits.extend_from_slice(&capture.updates);
+    }
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
         visibility,
         scratch,
         pack,
-        request.updates.clone(),
+        edits,
         visibility_bases,
         cancel,
         options,
@@ -1340,10 +1380,27 @@ async fn publish_attempt(
     };
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
+    if let Some(push) = mutation.fence.as_mut().and_then(|f| f.push.as_deref_mut()) {
+        super::action_push::record_base(push, prepared.plan());
+    }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();
     mutation.check_policy(&policy, view.head(), actor)?;
+    if let Some(fence) = mutation.fence.as_mut()
+        && !defer_readiness
+        && principal.import_grant().is_none()
+        && let Some(branch) = &server.actions_policy
+        && branch.on_pull_request
+        && branch.include_updates
+        && entry.id == branch.repository
+        && entry.ownership_epoch == branch.epoch
+        && view.head() == branch.reference
+        && crate::cells::unix_now_ms().map_err(crate::Error::from)? < branch.expires_ms
+    {
+        fence.pulls =
+            super::action_push::changes(branch, refs.get(&branch.reference), &request.updates);
+    }
     let dependency_limits = dependency_limits();
     let pointers = prepared.plan().pointers();
     let source = match &input.publication {
@@ -1642,6 +1699,16 @@ pub(super) async fn committed_plan(
     updates: &[crab_git::receive_plan::RefUpdate],
     plan_id: &str,
 ) -> Result<bool> {
+    Ok(committed_transaction(entry, updates, plan_id)
+        .await?
+        .is_some())
+}
+
+async fn committed_transaction(
+    entry: &Repository,
+    updates: &[crab_git::receive_plan::RefUpdate],
+    plan_id: &str,
+) -> Result<Option<String>> {
     let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
         &entry.store,
         &entry.layout,
@@ -1649,7 +1716,7 @@ pub(super) async fn committed_plan(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let receipt_updates = receipt
         .transaction()
@@ -1657,7 +1724,13 @@ pub(super) async fn committed_plan(
         .iter()
         .map(|edit| (edit.ref_name(), (edit.expected_old(), edit.new_oid())))
         .collect::<BTreeMap<_, _>>();
-    if updates.len() != receipt_updates.len()
+    if (updates.len() != receipt_updates.len()
+        && !super::action_push::has_capture(
+            entry.id,
+            plan_id,
+            updates,
+            receipt.transaction().edits(),
+        ))
         || updates.iter().any(|update| {
             let expected_old = update.old.map(|oid| oid.to_string());
             let new_oid = update.new.map(|oid| oid.to_string());
@@ -1672,7 +1745,7 @@ pub(super) async fn committed_plan(
             "Publication receipt does not match the ref update",
         ));
     }
-    Ok(true)
+    Ok(Some(receipt.transaction().id()?))
 }
 
 async fn committed_pull_branch(
@@ -1998,7 +2071,7 @@ async fn commit_authorized(
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
     let lease_ttl = mutation.publication.lease_ttl();
-    let outcome = if let Some(fence) = mutation.fence {
+    let outcome = if let Some(fence) = &mutation.fence {
         let authority = fence.publication_authority(server, entry, mutation.writers);
         let outcome = artifacts
             .commit_authorized(plan_id, lease_ttl, cancel, Some(authority))
@@ -2030,7 +2103,7 @@ async fn commit_authorized(
             && let Err(error) = fence::retarget(
                 server,
                 entry,
-                mutation.fence,
+                mutation.fence.as_ref(),
                 mutation.writers,
                 root,
                 Head {
@@ -2070,5 +2143,256 @@ fn dependency_limits() -> DependencyProofLimits {
             max_chunks: 1_000_000,
             max_duration: super::REQUEST_BUDGET,
         },
+    }
+}
+
+// Internal roots may add a server-built PR merge. Never accept ref names, packs,
+// policy bypasses or a plan ID from the HTTP request.
+pub(crate) struct ActionSource {
+    plan: String,
+    updates: Vec<crab_git::receive_plan::RefUpdate>,
+}
+
+impl ActionSource {
+    pub(crate) fn capture(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
+        Self::for_event(repo, event, commit, None)
+    }
+
+    fn for_event(
+        repo: &Repository,
+        event: uuid::Uuid,
+        commit: &str,
+        origin: Option<&crate::cells::repository::actions::push::Origin>,
+    ) -> Result<Self> {
+        use crate::cells::repository::actions::push::Comparison;
+        let parse = |oid: &str| {
+            gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(|_| ReceiveError::BranchChanged)
+        };
+        let target = parse(commit)?;
+        // On a force push the previous tree may immediately lose its last
+        // public ref. Retain it in the same transaction until source expiry.
+        let previous = match origin {
+            Some(origin) if matches!(origin.comparison, Some(Comparison::Previous)) => Some(parse(
+                origin
+                    .previous
+                    .as_deref()
+                    .ok_or(ReceiveError::BranchChanged)?,
+            )?),
+            _ => None,
+        };
+        let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
+        let plan = blake3::hash(format!("{}:{prefix}:{target}", repo.id).as_bytes()).to_string();
+        let updates = super::action_push::roots(event, target, previous);
+        Ok(Self { plan, updates })
+    }
+
+    pub(crate) async fn removal(
+        repo: &Repository,
+        run: &crate::cells::actions::Run,
+    ) -> Result<Self> {
+        let source = Self::for_event(repo, run.event, &run.commit, run.push.as_ref())?;
+        if let Some(origin) = &run.push {
+            source
+                .verify_push(repo, &run.reference, origin, &run.source_transaction)
+                .await?;
+        } else if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
+            return Err(ReceiveError::BranchChanged);
+        }
+        Ok(source.deletion(&run.source_transaction))
+    }
+
+    pub(crate) async fn push_roots(
+        repo: &Repository,
+        pending: &crate::cells::repository::actions::push::Pending,
+    ) -> Result<Self> {
+        let push = &pending.push;
+        let source = Self::for_event(
+            repo,
+            push.binding.submission,
+            &push.commit,
+            Some(&push.origin),
+        )?;
+        source
+            .verify_push(repo, &push.reference, &push.origin, &pending.transaction)
+            .await?;
+        Ok(source)
+    }
+
+    async fn verify_push(
+        &self,
+        repo: &Repository,
+        reference: &str,
+        origin: &crate::cells::repository::actions::push::Origin,
+        transaction: &str,
+    ) -> Result<()> {
+        let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+            &repo.store,
+            &repo.layout,
+            &origin.plan,
+        )
+        .await?
+        .ok_or(ReceiveError::BranchChanged)?;
+        let edits = receipt.transaction().edits();
+        let commit = self.updates[0]
+            .new
+            .ok_or(ReceiveError::BranchChanged)?
+            .to_string();
+        if receipt.transaction().id()? != transaction
+            || !edits.iter().any(|e| {
+                e.ref_name() == reference
+                    && e.expected_old() == origin.previous.as_deref()
+                    && e.new_oid() == Some(commit.as_str())
+            })
+            || !self.updates.iter().all(|u| {
+                edits.iter().any(|e| {
+                    e.ref_name() == u.name
+                        && e.expected_old().is_none()
+                        && e.new_oid() == u.new.map(|oid| oid.to_string()).as_deref()
+                })
+            })
+        {
+            return Err(ReceiveError::BranchChanged);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deletion(mut self, transaction: &str) -> Self {
+        // The original publication binds all names and old OIDs. Cleanup
+        // has its own stable plan so an unknown marker is never resubmitted.
+        self.plan =
+            blake3::hash(format!("expire:{}:{transaction}", self.plan).as_bytes()).to_string();
+        for update in &mut self.updates {
+            update.old = update.new.take();
+        }
+        self
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.updates.iter().map(|edit| edit.name.clone())
+    }
+
+    pub(crate) async fn receipt(&self, repo: &Repository) -> Result<Option<String>> {
+        committed_transaction(repo, &self.updates, &self.plan).await
+    }
+
+    // Capture and expiry must serialize against the same writers in the
+    // same order. Only capture also needs the selected and default branches.
+    pub(crate) async fn with_leases<T, Fut>(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        names: BTreeSet<String>,
+        operation: impl FnOnce(GcWriters, CancellationToken) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        crab_remote::publication::with_capsule_plan(
+            &repo.store,
+            &repo.layout,
+            &self.plan,
+            crate::storage_root::POLICY_LEASE_TTL,
+            &server.cancellation,
+            |scoped| self.with_ref_leases(server, repo, names, scoped, operation),
+        )
+        .await
+    }
+
+    // Receipt recovery still needs comparison and policy leases. A committed
+    // plan can never reacquire publication admission or write another pack.
+    pub(crate) async fn with_ref_leases<T, Fut>(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        mut names: BTreeSet<String>,
+        scoped: CancellationToken,
+        operation: impl FnOnce(GcWriters, CancellationToken) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        names.extend(self.names());
+        crab_remote::publication::with_leases(
+            &repo.store,
+            &repo.layout,
+            names,
+            crate::storage_root::POLICY_LEASE_TTL,
+            &scoped,
+            |writers, scoped| async move {
+                settings::with_ruleset_lease(
+                    server,
+                    settings::RulesetScope::Repository(repo),
+                    &scoped,
+                    |cancel| operation(writers, cancel),
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    // Caller holds the plan, source, destination and policy leases in that
+    // order. Use the normal publication authority including billing and GC
+    // pins, without synthesizing user push events for these internal refs.
+    pub(crate) async fn publish(
+        &self,
+        server: &Server,
+        repo: &Repository,
+        fence: Option<&Fence>,
+        writers: &GcWriters,
+        cancel: &CancellationToken,
+        objects: Vec<(gix_object::Kind, Vec<u8>)>,
+    ) -> Result<String> {
+        let (view, git) = repo
+            .open_capsule_repository(server, repository_options(server)?, cancel)
+            .await?;
+        view.root().root().require_current_format()?;
+        let visibility = view.git_visibility_index().await?;
+        let (directory, pack) = if objects.is_empty() {
+            (server.local_staging.create(1, cancel).await?, None)
+        } else {
+            let (directory, file) = super::generated_pack(server, objects, None, cancel).await?;
+            (directory, Some(BufReader::new(file)))
+        };
+        let scratch = server.local_staging.scratch(Arc::new(directory))?;
+        let options = validate::options(
+            repo.layout.clone(),
+            None,
+            self.updates.len(),
+            BTreeSet::new(),
+            None,
+            BTreeSet::new(),
+        );
+        let prepared = crab_remote::prepare::prepare_capsule(
+            git,
+            visibility,
+            scratch,
+            pack,
+            self.updates.clone(),
+            BTreeMap::new(),
+            cancel,
+            options,
+        )
+        .await
+        .map_err(validate::map_error)?;
+        let artifacts = prepared
+            .upload_capsule(&view, dependency_limits(), cancel)
+            .await
+            .map_err(validate::map_error)?;
+        let authority = fence.map(|f| f.publication_authority(server, repo, writers));
+        let outcome = artifacts
+            .commit_authorized(Some(&self.plan), TTL, cancel, authority)
+            .await
+            .map_err(validate::map_error)?;
+        repo.invalidate().await;
+        if let crab_remote::prepare::CapsuleCommitOutcome::Indeterminate { source, .. } = outcome {
+            return Err(ReceiveError::Write(*source));
+        }
+        if let Some(fence) = fence {
+            fence.finished(server, repo).await;
+        }
+        self.receipt(repo)
+            .await?
+            .ok_or(ReceiveError::Request("Missing Actions source receipt"))
     }
 }

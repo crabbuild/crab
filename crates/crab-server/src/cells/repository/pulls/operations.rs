@@ -1,5 +1,6 @@
 use super::storage::{head_repository, store_head_repository};
 use super::*;
+use crate::cells::repository::actions::pull::{self as actions, Activity};
 use crate::cells::repository::collaboration::{
     Subject, SubjectKind, Target,
     activity::{self, Action},
@@ -177,6 +178,13 @@ fn write_pull(
     collaboration::links::branches::promotion::create(context, &record)?;
     cross::record(context, &record, cross_links)?;
     collaboration::links::keywords::projection::changed(context, record.number, "", &record.body)?;
+    actions::changed(
+        context,
+        &record,
+        Activity::Opened,
+        &record.base_oid,
+        &record.head_oid,
+    )?;
     webhooks::pull(context, &record, webhooks::PullAction::Opened)?;
     crate::cells::repository::collaboration::body_written(context, &source, None, &record.body)?;
     collaboration::mentions::assigned(context, &source, &[], &record.assignees)?;
@@ -274,7 +282,7 @@ impl Mutation for UpdatePull {
         }
         if pull.state == PullState::Closed
             && input.state == Some(PullState::Open)
-            && !input.reopen_available
+            && input.reopen_comparison.is_none()
         {
             return Ok(MutationResult::Rejected(
                 UpdatePullOutcome::BranchesUnavailable,
@@ -370,6 +378,17 @@ impl Mutation for UpdatePull {
             };
             activity::append(context, target, &input.actor, action)?;
             let event = if pull.state == PullState::Open {
+                let tips = input
+                    .reopen_comparison
+                    .as_ref()
+                    .ok_or(crate::cells::Error::RequestConflict)?;
+                actions::changed(
+                    context,
+                    &pull,
+                    Activity::Reopened,
+                    &tips.base_oid,
+                    &tips.head_oid,
+                )?;
                 webhooks::PullAction::Reopened
             } else {
                 webhooks::PullAction::Closed

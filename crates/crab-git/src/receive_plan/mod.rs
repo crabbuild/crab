@@ -92,6 +92,15 @@ pub struct PointerDependency {
     pub pointer: PointerKind,
 }
 
+/// Comparison origin for a newly introduced linear history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchBase {
+    /// The history starts at a root commit.
+    Empty,
+    /// First parent already visible before the publication.
+    Commit(ObjectId),
+}
+
 /// Candidate refs after exact comparisons and graph checks, without publication.
 #[derive(Debug)]
 pub struct ValidatedRefUpdates {
@@ -99,6 +108,7 @@ pub struct ValidatedRefUpdates {
     peeled: BTreeMap<String, ObjectId>,
     pointers: Vec<PointerDependency>,
     changed_path_hashes: BTreeSet<[u8; 32]>,
+    creation_bases: BTreeMap<String, BranchBase>,
     linear_history: BTreeMap<String, bool>,
     rewritten_refs: BTreeSet<String>,
 }
@@ -122,6 +132,11 @@ impl ValidatedRefUpdates {
     /// Returns Blake3 identities for exact raw paths changed by newly introduced commits.
     pub fn changed_path_hashes(&self) -> &BTreeSet<[u8; 32]> {
         &self.changed_path_hashes
+    }
+
+    /// Return a new branch's proven base, or None for an ambiguous or absent introduction.
+    pub fn creation_base(&self, reference: &str) -> Option<BranchBase> {
+        self.creation_bases.get(reference).copied()
     }
 
     /// Reports whether each inspected ref introduces zero merge commits.
@@ -395,8 +410,13 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             );
         }
     }
-    let changed_path_hashes =
-        validator.changed_path_hashes(updates, &rewritten_refs, &mut inspected_trees)?;
+    let mut creation_bases = BTreeMap::new();
+    let changed_path_hashes = validator.changed_path_hashes(
+        updates,
+        &rewritten_refs,
+        &mut inspected_trees,
+        &mut creation_bases,
+    )?;
     Ok(ValidatedRefUpdates {
         refs,
         peeled,
@@ -410,6 +430,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
             })
             .collect(),
         changed_path_hashes,
+        creation_bases,
         linear_history,
         rewritten_refs,
     })

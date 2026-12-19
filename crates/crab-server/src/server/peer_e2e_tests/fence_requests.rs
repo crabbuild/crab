@@ -178,6 +178,54 @@ async fn push_decision_pins_through_the_receive_gc_admission() {
         ),
         (22, 18)
     );
+    // The ordinary HTTP fixture bypasses the publication fence. Exercise
+    // continuity through a real owner and two pushes with no dispatch between.
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let source = "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo build}]}}";
+    std::fs::write(workflows.join("keep.yml"), source).unwrap();
+    let publish = async |present: bool| {
+        let file = workflows.join("ci.yml");
+        if present {
+            std::fs::write(file, source).unwrap();
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
+        success(path, &["add", ".github"]).await;
+        success(path, &["commit", "-m", "update workflows"]).await;
+        success(path, &["push", &url, "main"]).await;
+    };
+    let client = reqwest::Client::new();
+    let dispatch = async |name: &str| {
+        let commit = success(path, &["rev-parse", "HEAD"]).await;
+        let response = client
+            .post(format!(
+                "{}/api/repos/team/repo/actions/workflows/{name}/dispatch",
+                host.origin
+            ))
+            .header("origin", &host.origin)
+            .header("x-crab-repository-id", repo.id.to_string())
+            .json(
+                &serde_json::json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["run"]["workflow"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    publish(true).await;
+    let prior = dispatch("ci.yml").await;
+    let stable = dispatch("keep.yml").await;
+    publish(false).await;
+    publish(true).await;
+    assert_ne!(dispatch("ci.yml").await, prior);
+    assert_eq!(dispatch("keep.yml").await, stable);
     drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }

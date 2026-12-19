@@ -692,6 +692,7 @@ fn reference_rows(snapshot: &RepositorySnapshot) -> crate::Result<Vec<projection
         .manifest
         .refs
         .iter()
+        .filter(|(name, _)| !crate::git::actions_event_ref(name))
         .map(|(name, oid)| {
             Ok(projection::RefRow {
                 name: name.as_bytes().to_vec(),

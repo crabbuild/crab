@@ -2,18 +2,14 @@ use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
+const RUNS: &str = "/api/repos/team/private/actions/runs";
 const ROUTE: &str = "/api/repos/team/private/actions/workflows";
 
-#[tokio::test(flavor = "multi_thread")]
-async fn discovery_follows_the_authorized_default_branch_without_running_jobs() {
-    let h = Harness::new(false).await;
-    let alice = h.login().await;
-    let initial = h.json(ROUTE, &alice).await;
-    assert_eq!(initial["workflows"], json!([]));
+async fn enable_pushes(h: &Harness, alice: &str) -> String {
     h.write(
         Method::PUT,
         "/api/repos/team/private/settings/branch-protections",
-        &alice,
+        alice,
         json!({"expected_version":0,"rules":[]}),
     )
     .await
@@ -23,7 +19,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
         .write(
             Method::POST,
             "/api/git-token",
-            &alice,
+            alice,
             json!({"owner":"team","repository":"private","access":"write"}),
         )
         .await
@@ -32,6 +28,88 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
         .json()
         .await
         .unwrap();
+    token["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_comparisons_expand_replacements_and_reject_partial_path_lists() {
+    use crab_remote_git::{OperationKind, RepositoryOptions};
+    let h = Harness::new(false).await;
+    let token = enable_pushes(&h, &h.login().await).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let commit = async || {
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "tree"]).await;
+        let id = git::success(path, &["rev-parse", "HEAD"]).await;
+        gix_hash::ObjectId::from_hex(id.as_bytes()).unwrap()
+    };
+    let item = path.join("item");
+    std::fs::write(&item, "file").unwrap();
+    let file = commit().await;
+    std::fs::remove_file(&item).unwrap();
+    std::fs::create_dir(&item).unwrap();
+    std::fs::write(item.join("child"), "file").unwrap();
+    let directory = commit().await;
+    for i in 0..299 {
+        std::fs::write(path.join(format!("f{i}")), "file").unwrap();
+    }
+    let full = commit().await;
+    std::fs::write(path.join("overflow"), "file").unwrap();
+    let overflow = commit().await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let repo = h.server.repositories.values()[0].clone();
+    let cancel = h.server.cancellation.child_token();
+    let (_, git) = repo
+        .open_capsule_repository(&h.server, RepositoryOptions::default(), &cancel)
+        .await
+        .unwrap();
+    let paths = async |head, base| {
+        let op = git
+            .operation(OperationKind::Compare, &cancel)
+            .await
+            .unwrap();
+        let snapshot = git.snapshot_retained(head, &op).await.unwrap();
+        let outcome = crate::actions::changes::paths(&git, &snapshot, base, &op).await;
+        op.finish(outcome).await.unwrap()
+    };
+    for (from, to) in [(file, directory), (directory, file)] {
+        let mut names = paths(to, Some(from)).await.unwrap();
+        names.sort();
+        assert_eq!(names, ["item", "item/child"]);
+    }
+    assert_eq!(paths(full, None).await.unwrap().len(), 300);
+    assert!(paths(overflow, None).await.is_none());
+    assert!(paths(full, Some(file)).await.is_none());
+    assert_eq!(paths(overflow, Some(full)).await.unwrap(), ["overflow"]);
+    drop(git);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_follows_the_authorized_default_branch_without_running_jobs() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
+    for query in ["limit=0", "limit=21", "before=broken"] {
+        let response = h
+            .http
+            .get(format!("{}{RUNS}?{query}", h.origin))
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let initial = h.json(ROUTE, &alice).await;
+    assert_eq!(initial["workflows"], json!([]));
+    let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -51,18 +129,25 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     git::success(path, &["commit", "-m", "workflows"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
     let blob = git::success(path, &["rev-parse", "HEAD:.github/workflows/node.yml"]).await;
-    let push = async || {
-        git::with_http_token(
-            path,
-            token["token"].as_str().unwrap(),
-            &["push", &remote, "main"],
-        )
-        .await
-    };
+    let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
     assert!(push().await);
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
     assert_eq!(result["execution_enabled"], false);
+    let preview = h
+        .write(
+            Method::POST,
+            &format!("{ROUTE}/node.yml/plan"),
+            &alice,
+            json!({"event":"push","branch":"main"}),
+        )
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let plan: Value = preview.json().await.unwrap();
+    assert_eq!(plan["matched"], true);
+    assert_eq!(plan["jobs"][0]["runner"], "ubuntu-latest");
+    assert_eq!(plan["commit"], commit);
+    assert_eq!(plan["plan_digest"].as_str().unwrap().len(), 64);
     assert_eq!(result["workflows"].as_array().unwrap().len(), 2);
     assert_eq!(result["workflows"][0]["diagnostic"], "workflow_too_large");
     assert_eq!(
@@ -83,5 +168,1987 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     let changed = h.json(ROUTE, &alice).await;
     assert_ne!(changed["commit"], commit);
     assert_eq!(changed["workflows"].as_array().unwrap().len(), 1);
+    let matrix = include_str!("../../tests/actions/language/matrix.yml");
+    for source in [
+        matrix.to_owned(),
+        matrix.replace("steps.record.", "steps.unknown."),
+    ] {
+        std::fs::write(workflows.join("matrix.yml"), &source).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "matrix"]).await;
+        assert!(push().await);
+        let response = h
+            .write(
+                Method::POST,
+                &format!("{ROUTE}/matrix.yml/plan"),
+                &alice,
+                json!({"event":"push","branch":"main"}),
+            )
+            .await;
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap();
+        if source == matrix {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["jobs"][0]["runner"], "ubuntu-latest");
+            assert_eq!(body["jobs"][1]["runner"], "ubuntu-24.04");
+            assert_eq!(body["jobs"][2]["state"], "blocked");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["path"], ".github/workflows/matrix.yml");
+            assert_eq!(
+                body["line"],
+                matrix.lines().position(|l| l.trim() == "outputs:").unwrap() + 1
+            );
+            assert!(body["remediation"].is_string());
+        }
+    }
     h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
+    use crate::tests::auth_state::{DelayedAuth, PausedPut};
+    let origin = std::sync::Arc::new(DelayedAuth::default());
+    let mut h =
+        Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
+    let mut work = h.source_work.take().unwrap();
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let workflows = path.join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let push = async || {
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "capture"]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on:
+  workflow_dispatch:
+    inputs:
+      lane: {type: string, default: Blue}
+      linux:
+        type: choice
+        options: [ubuntu-24.04]
+        required: true
+concurrency: {group: 'ci-${{ inputs.lane }}', cancel-in-progress: false}
+jobs:
+  build:
+    if: >-
+      github.ref == 'refs/heads/main' && inputs.linux == 'ubuntu-24.04'
+      && contains(fromJSON('["push","workflow_dispatch"]'), github.event_name)
+      && join(fromJSON('["ubuntu","24.04"]'), '-') == inputs.linux
+    runs-on: ${{ inputs.linux }}
+    concurrency:
+      group: "build-${{ matrix.variant }}-${{ matrix.variant == 'a' && 'shared' || inputs.lane }}"
+      cancel-in-progress: "${{ startsWith(github.ref, 'refs/heads/') }}"
+    strategy:
+      matrix: {variant: [a, b]}
+    steps: [{run: echo building}]
+  publish:
+    needs: build
+    if: always() && !contains(needs.*.result, 'failure')
+    uses: ./.github/workflows/report.yaml
+"#,
+    )
+    .unwrap();
+    std::fs::write(workflows.join("report.yaml"),"on: workflow_call\njobs:\n  report:\n    runs-on: ubuntu-latest\n    steps: [{run: echo report}]\n").unwrap();
+    let commit = push().await;
+    let dispatch = async |body: Value| {
+        h.write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/dispatch"),
+            &alice,
+            body,
+        )
+        .await
+    };
+    let mut body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit,"inputs":{"linux":"windows-latest"}});
+    assert_eq!(
+        dispatch(body.clone()).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    body["inputs"]["linux"] = json!("ubuntu-24.04");
+    let repo = h.server.repositories.values()[0].clone();
+    let preview = async |inputs: Value| {
+        h.write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/plan"),
+            &alice,
+            json!({"event":"workflow_dispatch","inputs":inputs}),
+        )
+        .await
+    };
+    assert_eq!(
+        preview(json!({})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let reviewed: Value = preview(body["inputs"].clone()).await.json().await.unwrap();
+    assert_eq!(reviewed["commit"], commit);
+    assert_eq!(reviewed["execution_enabled"], false);
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    let pause_capture = async |request: Value| {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *origin.next_create_prefix.lock().unwrap() = Some(PausedPut {
+            path: repo.layout.read_retention_prefix(),
+            entered,
+            release,
+        });
+        let mut attempt = Box::pin(dispatch(request));
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("capture did not start"),
+            ready = waiting => ready.unwrap(),
+            result = &mut attempt => panic!("dispatch finished before retaining source: {}", result.status()),
+        }
+        (resume, attempt)
+    };
+    // The second request commits after the first has missed its receipt.
+    // Both must recover the same run without a second publication.
+    let (resume, attempt) = pause_capture(body.clone()).await;
+    let first = dispatch(body.clone()).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let accepted: Value = first.json().await.unwrap();
+    assert_eq!(reviewed["repository"], accepted["run"]["key"]["repository"]);
+    assert_eq!(reviewed["owner_epoch"], accepted["run"]["owner_epoch"]);
+    assert_eq!(reviewed["plan_digest"], accepted["run"]["plan_digest"]);
+    resume.send(()).unwrap();
+    let replay = attempt.await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.json::<Value>().await.unwrap(), accepted);
+    let key = accepted["run"]["key"]["run"].as_str().unwrap();
+    let detail = format!("/api/repos/team/private/actions/runs/{key}");
+    let view = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let run = h.json(&detail, &alice).await;
+            if run["status"] != "pending" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["status"], "queued");
+    assert_eq!(view["execution_enabled"], false);
+    assert_eq!(view["jobs"][0]["state"], "queued");
+    assert_eq!(view["jobs"][2]["state"], "blocked");
+    assert_eq!(view["reserved_jobs"], json!(["build[0]", "build[1]"]));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while h.json(&detail, &alice).await["permits_pending"] != false {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["jobs"][2]["needs"], json!(["build[0]", "build[1]"]));
+    assert_eq!(view["run"]["commit"], commit);
+    let submit = async |lane: &str| {
+        let mut request = body.clone();
+        request["submission_id"] = json!(uuid::Uuid::now_v7());
+        request["inputs"]["lane"] = json!(lane);
+        let response = dispatch(request).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["run"]["key"]["run"].clone()
+    };
+    let observe = async |id: &Value| {
+        let url = format!(
+            "/api/repos/team/private/actions/runs/{}",
+            id.as_str().unwrap()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let view = h.json(&url, &alice).await;
+                if !matches!(view["status"].as_str(), Some("cancelling" | "pending")) {
+                    break view;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let other = submit("green").await;
+    let replaced_job = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let run = h.json(&detail, &alice).await;
+            if run["jobs"][0]["state"] == "cancelled" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(replaced_job["jobs"][0]["superseded_by"], other);
+    assert_eq!(replaced_job["jobs"][1]["state"], "queued");
+    assert_eq!(replaced_job["jobs"][2]["state"], "blocked");
+    let second = submit("BLUE").await;
+    let replaced = observe(&accepted["run"]["key"]["run"]).await;
+    assert_eq!(replaced["status"], "cancelled");
+    assert_eq!(replaced["superseded_by"], second);
+    assert_eq!(replaced["jobs"][0]["state"], "cancelled");
+    assert_eq!(replaced["jobs"][0]["superseded_by"], other);
+    assert_eq!(replaced["jobs"][2]["state"], "cancelled");
+    // The first receipt must leave the replacement's group intact.
+    let third = submit("blue").await;
+    let previous = observe(&second).await;
+    assert_eq!(previous["status"], "cancelled");
+    assert_eq!(previous["superseded_by"], third);
+    assert_eq!(observe(&other).await["status"], "queued");
+    assert_eq!(observe(&third).await["status"], "queued");
+    let cancel = async |id: &Value| {
+        let url = format!(
+            "/api/repos/team/private/actions/runs/{}/cancel",
+            id.as_str().unwrap()
+        );
+        h.write(Method::POST, &url, &alice, json!({}))
+            .await
+            .status()
+    };
+    assert_eq!(
+        cancel(&json!(uuid::Uuid::now_v7())).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(cancel(&other).await, StatusCode::ACCEPTED);
+    let cancelled = observe(&other).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["superseded_by"].is_null());
+    assert_eq!(cancelled["jobs"][1]["state"], "cancelled");
+    assert_eq!(cancelled["jobs"][2]["state"], "cancelled");
+    assert_eq!(cancel(&other).await, StatusCode::NO_CONTENT);
+    assert_eq!(observe(&third).await["status"], "queued");
+    // A terminal dispatch sharing the active workflow group must release its
+    // own charge without displacing the queued attempt.
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on: workflow_dispatch
+concurrency: ci-blue
+jobs:
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
+    steps: [{run: echo disabled}]
+  publish:
+    needs: disabled
+    uses: ./.github/workflows/report.yaml
+  release:
+    needs: publish
+    if: true
+    runs-on: ubuntu-latest
+    steps: [{run: echo release}]
+"#,
+    )
+    .unwrap();
+    let skipped_commit = push().await;
+    let request = json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":skipped_commit, "inputs":{}});
+    let response = dispatch(request.clone()).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let skipped = response.json::<Value>().await.unwrap();
+    let id = &skipped["run"]["key"]["run"];
+    let terminal = observe(id).await;
+    assert_eq!(terminal["status"], "invalid_workflow");
+    let jobs = terminal["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|job| job["state"] == "skipped"));
+    assert_eq!(
+        dispatch(request).await.json::<Value>().await.unwrap(),
+        skipped
+    );
+    // The run can be visible before the Repository commits the receipt.
+    // Observe release without issuing a cancellation that could cause it.
+    let cell = h.server.cells().unwrap().repository(repo.id).unwrap();
+    let wait_finished = async |id: &Value| {
+        let run = serde_json::from_value(id.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let entry = cell
+                    .client
+                    .query::<super::queue::Lookup>(repo.id, None, run)
+                    .await
+                    .unwrap()
+                    .output
+                    .unwrap();
+                if entry.finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_finished(id).await;
+    let page = h.json(&format!("{RUNS}?limit=2"), &alice).await;
+    assert_eq!(page["runs"][0]["id"], *id);
+    assert_eq!(page["runs"][0]["status"], "invalid_workflow");
+    assert_eq!(page["runs"][0]["commit"], skipped_commit);
+    assert_eq!(page["runs"][1]["id"], third);
+    assert_eq!(page["next"], third);
+    let previous = h
+        .json(
+            &format!("{RUNS}?before={}", page["next"].as_str().unwrap()),
+            &alice,
+        )
+        .await;
+    assert_eq!(previous["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(previous["runs"][0]["id"], second);
+    assert_eq!(previous["runs"][1]["id"], other);
+    assert_eq!(previous["runs"][1]["status"], "cancelled");
+    assert_eq!(previous["runs"][2]["id"], key);
+    assert!(previous["next"].is_null());
+    assert_eq!(
+        cell.client
+            .query::<super::queue::History>(
+                repo.id,
+                None,
+                super::queue::History {
+                    repository: repo.id,
+                    epoch: repo.ownership_epoch + 1,
+                    before: None,
+                    limit: 20
+                }
+            )
+            .await
+            .unwrap()
+            .output,
+        json!({"runs":[],"next":null})
+    );
+    assert_eq!(cancel(id).await, StatusCode::NO_CONTENT);
+    assert_eq!(observe(&third).await["status"], "queued");
+    std::fs::write(
+        workflows.join("ci.yml"),
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    concurrency: one-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: packages/web, persist-credentials: false}
+  publish:
+    needs: build
+    uses: ./.github/workflows/report.yaml
+  release:
+    needs: publish
+    if: true
+    runs-on: ubuntu-latest
+    steps: [{run: echo release}]
+"#,
+    )
+    .unwrap();
+    let revision = push().await;
+    let submit_build = async || {
+        let response = dispatch(
+            json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":revision,"inputs":{}}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["run"]["key"]["run"].clone()
+    };
+    let displaced = submit_build().await;
+    let replacement = submit_build().await;
+    wait_finished(&displaced).await;
+    let ended = observe(&displaced).await;
+    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["jobs"][0]["state"], "cancelled");
+    assert_eq!(ended["jobs"][0]["superseded_by"], replacement);
+    assert_eq!(ended["jobs"][1]["state"], "skipped");
+    assert_eq!(ended["jobs"][2]["state"], "skipped");
+    assert_eq!(observe(&replacement).await["status"], "queued");
+    std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
+    // Pause after selecting a valid workflow. The ref must still point at
+    // that capture when the submission is committed under publication leases.
+    let next = {
+        let (resume, attempt) = pause_capture(
+            json!({"submission_id":uuid::Uuid::now_v7(), "expected_commit":revision,"inputs":{}}),
+        )
+        .await;
+        let moved = push().await;
+        resume.send(()).unwrap();
+        assert_eq!(attempt.await.status(), StatusCode::CONFLICT);
+        moved
+    };
+    assert_eq!(observe(&replacement).await["status"], "queued");
+    let event = uuid::Uuid::parse_str(body["submission_id"].as_str().unwrap()).unwrap();
+    let retained = crate::git::receive::ActionSource::capture(&repo, event, &commit).unwrap();
+    assert_eq!(
+        retained.receipt(&repo).await.unwrap().unwrap(),
+        accepted["run"]["source_transaction"]
+    );
+    let view = repo.open_view().await.unwrap();
+    for name in retained.names() {
+        assert_eq!(view.refs().get(&name), Some(&commit));
+    }
+    assert_eq!(
+        dispatch(body.clone()).await.json::<Value>().await.unwrap(),
+        accepted
+    );
+    let expire = async |id: &str| {
+        use tower::ServiceExt;
+        let route = format!("/internal/repositories/team/private/actions/runs/{id}/expire-source");
+        crate::server::management::router(h.server.clone(), axum::Router::new())
+            .oneshot(
+                axum::http::Request::post(route)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(expire(third.as_str().unwrap()).await, StatusCode::CONFLICT);
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
+    let cleanup = calls();
+    eprintln!("manual source expiration {cleanup:?}");
+    assert!(
+        cleanup.gets + cleanup.heads <= 192
+            && cleanup.puts <= 64
+            && cleanup.lists <= 8
+            && cleanup.deletes <= 24
+    );
+    assert!(cleanup.read_bytes <= 4 * 1024 * 1024 && cleanup.written_bytes <= 1024 * 1024);
+    assert_eq!(expire(key).await, StatusCode::NO_CONTENT);
+    let replay = calls();
+    eprintln!("replayed expiration {replay:?}");
+    assert_eq!(replay.puts + replay.deletes, 0);
+    let view = repo.open_view().await.unwrap();
+    for name in retained.names() {
+        assert!(!view.refs().contains_key(&name));
+    }
+    let expired = h.json(&detail, &alice).await;
+    assert!(expired["source"]["expired"]["transaction"].is_string());
+    assert_eq!(
+        dispatch(body.clone()).await.json::<Value>().await.unwrap(),
+        accepted
+    );
+    assert_eq!(h.json(&detail, &alice).await["source"], expired["source"]);
+    let mut stale = body.clone();
+    stale["submission_id"] = json!(uuid::Uuid::now_v7());
+    assert_eq!(dispatch(stale).await.status(), StatusCode::CONFLICT);
+    let mut changed = body.clone();
+    changed["expected_commit"] = json!(next);
+    assert_eq!(dispatch(changed).await.status(), StatusCode::CONFLICT);
+    // Lose a scheduled delivery before starting the real worker. The next
+    // durable wake must complete it without another operator request.
+    let skipped_id = uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !matches!(work.recv().await.unwrap(),crate::cells::repository::actions::push::Work::Expire(key) if key.run == skipped_id) {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(observe(id).await["source"], "retained");
+    let worker = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        work,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !observe(id).await["source"]["expired"]["transaction"].is_string() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = repo.open_view().await.unwrap();
+    let roots = crate::git::receive::ActionSource::capture(
+        &repo,
+        serde_json::from_value(skipped["run"]["event"].clone()).unwrap(),
+        skipped["run"]["commit"].as_str().unwrap(),
+    )
+    .unwrap();
+    for name in roots.names() {
+        assert!(!view.refs().contains_key(&name));
+    }
+    let mut members = h.server.repositories.values()[0].config.members.clone();
+    members[0].access = crate::RepositoryAccess::Read;
+    members[1].access = crate::RepositoryAccess::Admin;
+    h.server
+        .catalog()
+        .unwrap()
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert_eq!(dispatch(body).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(cancel(&third).await, StatusCode::FORBIDDEN);
+    assert_eq!(observe(&third).await["status"], "queued");
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    for claim in repo
+        .store
+        .list_prefix(&repo.layout.read_retention_prefix())
+        .await
+        .unwrap()
+    {
+        if claim.location.as_ref().ends_with("/claim") {
+            assert!(
+                crab_coordination::read_retention::load_read_retention_root(
+                    repo.store.inner(),
+                    &claim.location
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node() {
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    crate::tests::server::init_test_tracing();
+    let source = r#"on: workflow_dispatch
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - id: record
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
+          test "$(cat message)" = captured
+          test "$(wc -c < payload)" -eq 786432
+          test "$(cat src/sample-320)" = 320
+          for i in {1..512}; do echo private; done
+          printf "build ready\n"
+          printf "hidden"; printf " diagnostic\n"
+          printf "private error\n" >&2
+          head -c 2097152 /dev/zero >&2
+          sleep 65
+          node -e 'if (process.versions.node.split(".")[0] !== "22") process.exit(1)'
+          echo built > build.txt
+          echo target=bin >> "$GITHUB_OUTPUT"
+          echo FLAG=ok >> "$GITHUB_ENV"
+      - if: false
+        id: skipped
+        run: exit 1
+      - run: |
+          test "$(cat build.txt)" = built
+          test -n "${{ hashFiles('build.txt') }}"
+          test "${{ steps.record.outputs.target }}" = bin
+          test "${{ steps.skipped.conclusion }}" = skipped
+          test "$FLAG" = ok
+"#;
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    std::fs::write(path.join("message"), "captured").unwrap();
+    // Incompressible data crosses multiple bounded sandbox messages.
+    let mut payload = vec![0; 768 * 1024];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut payload);
+    std::fs::write(path.join("payload"), payload).unwrap();
+    std::fs::write(path.join("compressible"), vec![0; 2 * 1024 * 1024]).unwrap();
+    std::fs::create_dir(path.join("src")).unwrap();
+    for i in 1..=320 {
+        std::fs::write(path.join(format!("src/sample-{i}")), i.to_string()).unwrap();
+    }
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "approved"]).await;
+    let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let reviewed = commit.clone();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let h = Harness::with_executor(store, move |repo, epoch| {
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+240_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
+    assert!(push().await);
+    let body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit});
+    let dispatch = async || {
+        h.write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/dispatch"),
+            &alice,
+            body.clone(),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    // Include dispatch, branch movement, replay and polling so every Git
+    // request made by the live executor counts against the same budget.
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    let accepted = dispatch().await;
+    assert_eq!(accepted["execution_enabled"], true);
+    std::fs::write(path.join("message"), "moved").unwrap();
+    git::success(path, &["commit", "-am", "move main"]).await;
+    assert!(push().await);
+    assert_eq!(dispatch().await, accepted);
+    let id = accepted["run"]["key"]["run"].as_str().unwrap();
+    let detail = format!("/api/repos/team/private/actions/runs/{id}");
+    let mut claimed = false;
+    let mut live = None;
+    let result = tokio::time::timeout(Duration::from_secs(200), async {
+        loop {
+            let view = h.json(&detail, &alice).await;
+            claimed |= view["executor_jobs"]
+                .as_array()
+                .is_some_and(|jobs| !jobs.is_empty());
+            if view["executor_jobs"] == json!([]) && view["status"] != "queued" {
+                break view;
+            }
+            if claimed
+                && live.is_none()
+                && let Some(job) = view["jobs"][0]["id"].as_str()
+            {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+                let response = h
+                    .http
+                    .get(format!("{}{detail}/jobs/{encoded}/logs?cursor=2", h.origin))
+                    .header(header::COOKIE, &alice)
+                    .send()
+                    .await
+                    .unwrap();
+                if response.status() == StatusCode::OK {
+                    let page: Value = response.json().await.unwrap();
+                    if page["step"]["partial"] == true && page["complete"] == false {
+                        live = Some(page);
+                    }
+                } else {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                }
+            }
+            // The dispatch alarm normally runs every three seconds. Avoid
+            // repeated repository reads between ticks during a long step.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    })
+    .await;
+    let view = result.unwrap();
+    assert!(claimed);
+    assert_eq!(view["status"], "success");
+    let job = view["jobs"][0]["id"].as_str().unwrap();
+    let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+    let logs = format!("{detail}/jobs/{encoded}/logs");
+    let page = h.json(&format!("{logs}?cursor=4"), &alice).await;
+    let end = h.json(&format!("{logs}?cursor=6"), &alice).await;
+    let repeated = h.json(&format!("{logs}?cursor=4"), &alice).await;
+    let expired = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let value = h.json(&logs, &alice).await;
+            if value["purged"] == true {
+                break value;
+            }
+        }
+    })
+    .await;
+    let history = h.json(RUNS, &alice).await;
+    assert_eq!(history["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(history["runs"][0]["status"], "success");
+    let retained = h.json(&detail, &alice).await;
+    h.close().await;
+    let costs = calls();
+    eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
+    let live = live.unwrap();
+    assert_eq!(
+        live["step"]["stdout"]["lines"],
+        json!(vec!["[redacted]"; 256])
+    );
+    assert_eq!(live["step"]["index"], 2);
+    let expired = expired.unwrap();
+    assert_eq!(expired["expired"], true);
+    assert_eq!(expired["sha256"], page["sha256"]);
+    assert!(expired.get("step").is_none());
+    assert_eq!(retained["status"], "success");
+    assert_eq!(page["job"], job);
+    assert_eq!(page, repeated);
+    assert_eq!(
+        page["step"]["stdout"]["lines"],
+        json!(["build ready", "[redacted]"])
+    );
+    assert_eq!(
+        page["step"]["stderr"]["lines"],
+        json!(["[redacted]", "[redacted]"])
+    );
+    assert_eq!(page["step"]["stderr"]["bytes"], 2097152 + 14);
+    assert_eq!(page["step"]["part"], 2);
+    assert_eq!(page["next"], 5);
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["eof"], false);
+    assert_eq!(page["sha256"], end["sha256"]);
+    assert_eq!(end["eof"], true);
+    assert_eq!(view["jobs"][0]["state"], "success");
+    assert_eq!(view["run"]["commit"], commit);
+    assert!(
+        costs.gets + costs.heads <= 1024
+            && costs.lists <= 64
+            && costs.puts <= 256
+            && costs.deletes <= 96
+    );
+    assert!(costs.read_bytes <= 16 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn pull_open_runs_only_the_approved_two_parent_merge() {
+    use crate::cells::repository::actions::push::Work;
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    crate::tests::server::init_test_tracing();
+    let source = r#"on: {pull_request: {branches: [main], types: [opened, reopened, synchronize], paths: [proposal]}}
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+      - run: |
+          set -e
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test "${{ github.ref }}" = "refs/pull/5/merge"
+          echo "${{ github.event.action }}"
+          test "${{ github.sha }}" = "${{ steps.source.outputs.commit }}"
+          git cat-file -p HEAD | {
+            read -r tree
+            read -r base
+            read -r head
+            test "$base" = "parent ${{ github.event.pull_request.base.sha }}"
+            test "$head" = "parent ${{ github.event.pull_request.head.sha }}"
+          }
+          test "$(cat target)" = "base"
+          test "$(cat proposal)" = "head"
+          echo verified
+"#;
+    let plan = crate::actions::plan::fixture_event(
+        source,
+        crate::actions::plan::Event::PullRequest {
+            base: "main".into(),
+            activity: "opened".into(),
+            changed_paths: Some(vec!["proposal".into()]),
+        },
+    )
+    .unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let mut h = Harness::with_executor(store, move |repo,epoch|{
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true,"include_updates":true},
+            "plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["verified","opened","synchronize","reopened"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    let repo = h.server.repositories.values()[0].clone();
+    let mut work = h.source_work.take().unwrap();
+    let _ = std::mem::take(&mut *origin.requests.lock().unwrap());
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let file = path.join(".github/workflows/ci.yml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, source).unwrap();
+    let commit = async |name: &str| {
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", name]).await;
+        git::success(path, &["rev-parse", "HEAD"]).await
+    };
+    let root = commit("root").await;
+    std::fs::write(path.join("target"), "base").unwrap();
+    let base = commit("main").await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let open = async |branch: &str| {
+        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        let request = json!({"request_id":uuid::Uuid::now_v7(),"title":"Test proposal","body":"",
+            "base_ref":"refs/heads/main","head_ref":format!("refs/heads/{branch}")});
+        for _ in 0..2 {
+            h.write(
+                Method::POST,
+                "/api/repos/team/private/pulls",
+                &alice,
+                request.clone(),
+            )
+            .await
+            .error_for_status()
+            .unwrap();
+        }
+    };
+    let deliver = async |item: Work| {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(item).await.unwrap();
+        drop(sender);
+        crate::server::management::action_sources::run(h.server.clone(), receiver)
+            .await
+            .unwrap();
+    };
+    let change_state = async |number: u64, version: u64, state: &str| {
+        let url = format!("/api/repos/team/private/pulls/{number}");
+        h.write(
+            Method::PATCH,
+            &url,
+            &alice,
+            json!({"version":version,"state":state}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    };
+    for (index, branch) in ["conflict", "changed", "ignored", "stale"]
+        .into_iter()
+        .enumerate()
+    {
+        git::success(path, &["switch", "-c", branch, &root]).await;
+        let changed = if branch == "ignored" {
+            "other"
+        } else {
+            "proposal"
+        };
+        std::fs::write(path.join(changed), "head").unwrap();
+        if branch == "conflict" {
+            std::fs::write(path.join("target"), "incompatible").unwrap();
+        }
+        if branch == "changed" {
+            std::fs::write(&file, source.replace("echo verified", "exit 1")).unwrap();
+        }
+        commit(branch).await;
+        open(branch).await;
+        let next = tokio::time::timeout(Duration::from_secs(20), work.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Work::Pull(ref pending) = next else {
+            panic!("missing pull work")
+        };
+        let binding = pending.binding.clone();
+        if branch == "stale" {
+            std::fs::write(path.join(changed), "advanced").unwrap();
+            std::fs::write(&file, source.replace("echo verified", "exit 1")).unwrap();
+            commit("advanced").await;
+            assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        }
+        deliver(next).await;
+        if branch == "stale" {
+            let newer = tokio::time::timeout(Duration::from_secs(20), work.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(&newer,Work::Pull(p) if p.origin.activity.name()=="synchronize"));
+            deliver(newer).await;
+        }
+        change_state(index as u64 + 1, 1, "closed").await;
+        let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+        let remaining = crate::app::query_output(
+            cell.client
+                .query::<crate::cells::repository::actions::Submission>(repo.id, None, binding)
+                .await,
+        )
+        .unwrap();
+        assert!(remaining.is_none(), "reservation left for {branch}");
+        assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]), "{branch}");
+        assert!(
+            !repo
+                .open_view()
+                .await
+                .unwrap()
+                .refs()
+                .keys()
+                .any(|name| crate::git::actions_event_ref(name))
+        );
+    }
+    git::success(path, &["switch", "-c", "feature", &root]).await;
+    std::fs::write(path.join("proposal"), "head").unwrap();
+    let head = commit("feature").await;
+    open("feature").await;
+    let first = tokio::time::timeout(Duration::from_secs(20), work.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Work::Pull(first) = first else {
+        panic!("missing pull work")
+    };
+    assert_eq!(first.origin.head_oid, head);
+    assert_eq!(first.origin.base_oid, base);
+    // Lose the worker after Git commit but before admission. Only the
+    // scheduled alarm knows the prepared SHA. A late original hint must
+    // neither start another run nor delete the admitted private roots.
+    let mut interrupted = first.clone();
+    interrupted.interrupt_after_capture = true;
+    deliver(Work::Pull(interrupted)).await;
+    let captured = repo
+        .open_view()
+        .await
+        .unwrap()
+        .refs()
+        .iter()
+        .filter(|(name, _)| crate::git::actions_event_ref(name))
+        .map(|(_, oid)| oid.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0], captured[1]);
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
+    let worker = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        work,
+    ));
+    let id = tokio::time::timeout(Duration::from_secs(105), async {
+        loop {
+            let page = h.json(RUNS, &alice).await;
+            if let Some(id) = page["runs"][0]["id"].as_str() {
+                assert_eq!(page["runs"][0]["trigger"], "pull_request");
+                return id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let detail = format!("{RUNS}/{id}");
+    let execution = h.json(&detail, &alice).await;
+    let run = &execution["run"];
+    assert_eq!(run["commit"], captured[0]);
+    assert_ne!(run["commit"], head);
+    assert_ne!(run["commit"], base);
+    assert_eq!(run["reference"], "refs/pull/5/merge");
+    assert_eq!(run["pull"]["head_oid"], head);
+    assert_eq!(run["pull"]["base_oid"], base);
+    assert_eq!(execution["execution_enabled"], true);
+    deliver(Work::Pull(first)).await;
+    let checks = format!("/api/repos/team/private/commits/{head}/check-runs");
+    let check = completed_push_check(&h, &alice, &checks, 3).await;
+    assert_eq!(check["actions_run_id"], id);
+    assert_eq!(check["head_sha"], head);
+    let view = h.json(&detail, &alice).await;
+    let job: String =
+        url::form_urlencoded::byte_serialize(view["jobs"][0]["id"].as_str().unwrap().as_bytes())
+            .collect();
+    let log = h
+        .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+        .await;
+    assert_eq!(
+        log["step"]["stdout"]["lines"],
+        json!(["opened", "verified"])
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !h.json(&detail, &alice).await["source"]["expired"]["transaction"].is_string() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
+        1
+    );
+    let refs = repo.open_view().await.unwrap();
+    assert_eq!(refs.refs()["refs/heads/main"], base);
+    assert_eq!(refs.refs()["refs/heads/feature"], head);
+    assert!(
+        !refs
+            .refs()
+            .keys()
+            .any(|name| crate::git::actions_event_ref(name))
+    );
+    drop(refs);
+    let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions pull trial {costs:?}");
+    assert!(
+        costs.gets + costs.heads <= 6144
+            && costs.lists <= 384
+            && costs.puts <= 1536
+            && costs.deletes <= 576
+    );
+    assert!(costs.read_bytes <= 64 * 1024 * 1024 && costs.written_bytes <= 16 * 1024 * 1024);
+
+    let verify = async |head: &str, base: &str, activity: &str, count: usize, version: u64| {
+        // Git and reopen acknowledge the reservation. The check appears
+        // only when the asynchronous merge planner admits the run.
+        let run_id = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let history = h.json(RUNS, &alice).await;
+                let runs = history["runs"].as_array().unwrap();
+                if runs.len() >= count {
+                    assert_eq!(runs.len(), count);
+                    return runs[0]["id"].clone();
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {activity} run {count}"));
+        let checks = format!("/api/repos/team/private/commits/{head}/check-runs");
+        let check = completed_push_check(&h, &alice, &checks, version).await;
+        assert_eq!(check["actions_run_id"], run_id);
+        let id = check["actions_run_id"].as_str().unwrap();
+        let detail = format!("{RUNS}/{id}");
+        let execution = h.json(&detail, &alice).await;
+        let run = &execution["run"];
+        assert_eq!(run["pull"]["head_oid"], head);
+        assert_eq!(run["pull"]["base_oid"], base);
+        assert_eq!(run["reference"], "refs/pull/5/merge");
+        let job: String = url::form_urlencoded::byte_serialize(
+            execution["jobs"][0]["id"].as_str().unwrap().as_bytes(),
+        )
+        .collect();
+        let log = h
+            .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+            .await;
+        assert_eq!(
+            log["step"]["stdout"]["lines"],
+            json!([activity, "verified"])
+        );
+        assert_eq!(
+            h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
+            count
+        );
+        run.clone()
+    };
+    let push = async |branch: &str| {
+        std::fs::write(path.join("additional"), uuid::Uuid::now_v7().to_string()).unwrap();
+        let oid = commit(branch).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        oid
+    };
+    let advanced = push("feature").await;
+    verify(&advanced, &base, "synchronize", 2, 3).await;
+    change_state(5, 1, "closed").await;
+    let resumed = push("feature").await;
+    change_state(5, 2, "open").await;
+    verify(&resumed, &base, "reopened", 3, 3).await;
+    git::success(path, &["switch", "main"]).await;
+    std::fs::write(path.join("base-change"), "new").unwrap();
+    let updated = commit("update base").await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let advisory = verify(&resumed, &updated, "synchronize", 4, 6).await;
+    let updates = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions pull updates trial {updates:?}");
+    assert!(
+        updates.gets + updates.heads <= 6144
+            && updates.lists <= 384
+            && updates.puts <= 1536
+            && updates.deletes <= 576
+    );
+    assert!(updates.read_bytes <= 64 * 1024 * 1024 && updates.written_bytes <= 16 * 1024 * 1024);
+
+    let pull = "/api/repos/team/private/pulls/5";
+    let listing = h.json(ROUTE, &alice).await;
+    let workflow = &listing["pull_request_workflow"]["id"];
+    assert!(workflow.is_string());
+    assert_eq!(workflow, &advisory["workflow"]);
+    let protect = async |ids: Value| {
+        h.write(
+            Method::PUT,
+            "/api/repos/team/private/settings/branch-protections",
+            &alice,
+            json!({
+                "expected_version":1,"rules":[{"branch":"main","required_workflows":ids}]
+            }),
+        )
+        .await
+    };
+    assert_eq!(
+        protect(json!([workflow, workflow])).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    protect(json!([workflow])).await.error_for_status().unwrap();
+    let merge = async |head: &str| {
+        let detail = h.json(pull, &alice).await;
+        h.write(Method::POST,&format!("{pull}/merge"),&alice,json!({
+            "request_id":uuid::Uuid::now_v7(),"version":detail["version"],"method":"merge_commit","base_oid":updated,"head_oid":head,"message":"Merge tested proposal"
+        })).await
+    };
+    // A new requirement fences the existing success and schedules a fresh
+    // comparison without a browser, a new push or an external webhook.
+    let before = h.json(pull, &alice).await;
+    assert_eq!(before["merge_requirements"]["checks_satisfied"], false);
+    let required = verify(&resumed, &updated, "synchronize", 5, 9).await;
+    let detail = h.json(pull, &alice).await;
+    let checks = &detail["merge_requirements"];
+    assert_eq!(checks["checks_satisfied"], true, "{checks}");
+    assert_eq!(checks["checks"][0]["workflow_id"], *workflow);
+    assert_eq!(checks["checks"][0]["tested_sha"], required["commit"]);
+    assert_eq!(
+        checks["checks"][0]["actions_run_id"],
+        required["key"]["run"]
+    );
+    // A writer's successful status with the exact same name cannot rescue
+    // an edited workflow or reuse the previous proposed head.
+    git::success(path, &["switch", "feature"]).await;
+    std::fs::write(&file, source.replace("echo verified", "exit 1")).unwrap();
+    let untrusted = push("feature").await;
+    h.write(Method::POST,&format!("/api/repos/team/private/statuses/{untrusted}"),&alice,json!({
+        "request_id":uuid::Uuid::now_v7(),"context":checks["checks"][0]["context"],"state":"success"
+    })).await.error_for_status().unwrap();
+    let blocked = merge(&untrusted).await;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "merge_blocked"
+    );
+    assert_eq!(
+        repo.open_view().await.unwrap().refs()["refs/heads/main"],
+        updated
+    );
+    std::fs::write(&file, source).unwrap();
+    let fixed = push("feature").await;
+    verify(&fixed, &updated, "synchronize", 6, 3).await;
+    let result = merge(&fixed)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let published = repo.open_view().await.unwrap().refs()["refs/heads/main"].clone();
+    assert_ne!(published, updated);
+    assert_eq!(
+        h.json(pull, &alice).await["merge"]["commit_oid"],
+        published,
+        "{result}"
+    );
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    let gate = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions required workflow trial {gate:?}");
+    assert!(
+        gate.gets + gate.heads <= 8192
+            && gate.lists <= 512
+            && gate.puts <= 1536
+            && gate.deletes <= 576
+    );
+    assert!(gate.read_bytes <= 64 * 1024 * 1024 && gate.written_bytes <= 16 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn trusted_branch_runs_two_commits_but_refuses_workflow_changes() {
+    trusted_branch(None).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn push_runs_without_dispatch_and_recovers_after_a_lost_notification() {
+    trusted_branch(Some("")).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn push_filters_use_net_changes_even_after_an_intermediate_edit() {
+    for filters in [", paths: [message]", ", paths-ignore: ['docs/**']"] {
+        trusted_branch(Some(filters)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn trusted_branch(push_filters: Option<&str>) {
+    let automatic = push_filters.is_some();
+    let filtered = push_filters.is_some_and(|filters| !filters.is_empty());
+    crate::tests::server::init_test_tracing();
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    let source = r#"on: workflow_dispatch
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+      - run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
+          cat message
+"#;
+    let (source, plan) = if let Some(filters) = push_filters {
+        let source = source.replace(
+            "on: workflow_dispatch",
+            &format!("on: {{push: {{branches: [main]{filters}}}}}"),
+        );
+        let source = if filters.is_empty() {
+            source.replace(
+                "cat message",
+                "if test -f slow; then sleep 65; fi\n          cat message",
+            )
+        } else {
+            source
+        };
+        let plan = crate::actions::plan::fixture_event(
+            &source,
+            crate::actions::plan::Event::Push {
+                branch: "main".into(),
+                changed_paths: filtered.then(|| vec!["message".to_owned()]),
+            },
+        )
+        .unwrap();
+        (source, plan)
+    } else {
+        (
+            source.to_owned(),
+            crate::actions::plan::fixture(source).unwrap(),
+        )
+    };
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let mut h = Harness::with_executor(store, move |repo, epoch| {
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":automatic},
+            "plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["first","second"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let file = path.join(".github/workflows/ci.yml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &source).unwrap();
+    let repo = h.server.repositories.values()[0].clone();
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    let mut worker = None;
+    let mut enrollment = None;
+    for message in ["first", "ignored", "second", "changed"] {
+        if message == "ignored" {
+            if !filtered {
+                continue;
+            }
+            std::fs::write(path.join("message"), "transient").unwrap();
+            git::success(path, &["commit", "-am", "temporary change"]).await;
+            std::fs::create_dir(path.join("docs")).unwrap();
+            std::fs::write(path.join("docs/readme"), "notes").unwrap();
+        }
+        if message == "changed" {
+            std::fs::write(&file, source.replace("cat message", "exit 1")).unwrap();
+        }
+        let content = if message == "ignored" {
+            "first"
+        } else {
+            message
+        };
+        std::fs::write(path.join("message"), format!("{content}\n")).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", message]).await;
+        let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
+        let response: Value = if automatic {
+            let view = repo.open_view().await.unwrap();
+            let tx = &view.visible_ref_transactions()["refs/heads/main"];
+            let roots = view
+                .visible_ref_transactions()
+                .iter()
+                .filter(|(name, id)| crate::git::actions_event_ref(name) && *id == tx)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(roots.len(), if message == "first" { 2 } else { 3 });
+            if message != "first" {
+                let before = roots.iter().find(|r| r.ends_with("/before")).unwrap();
+                let previous = git::success(
+                    path,
+                    &[
+                        "rev-parse",
+                        if message == "ignored" {
+                            "HEAD~2"
+                        } else {
+                            "HEAD^"
+                        },
+                    ],
+                )
+                .await;
+                assert_eq!(view.refs()[before], previous);
+            }
+            if worker.is_none() {
+                // Drop the first wake to prove that progress does not require
+                // an HTTP dispatch or another push after a lost worker hint.
+                let mut work = h.source_work.take().unwrap();
+                let lost = tokio::time::timeout(Duration::from_secs(15), work.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let crate::cells::repository::actions::push::Work::Plan(pending) = lost else {
+                    panic!("expected push planning work");
+                };
+                let conflict = h.write(
+                    Method::POST,
+                    &format!("{ROUTE}/ci.yml/dispatch"),
+                    &alice,
+                    json!({"submission_id": pending.push.binding.submission, "expected_commit":commit}),
+                ).await;
+                assert_eq!(conflict.status(), StatusCode::CONFLICT);
+                drop(pending);
+                worker = Some(tokio::spawn(
+                    crate::server::management::action_sources::run(h.server.clone(), work),
+                ));
+            }
+            if matches!(message, "changed" | "ignored") {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        let view = repo.open_view().await.unwrap();
+                        if roots.iter().all(|r| !view.refs().contains_key(r)) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
+                    if message == "ignored" { 1 } else { 2 }
+                );
+                assert_eq!(h.json(&checks, &alice).await["items"], json!([]));
+                if message == "ignored" {
+                    continue;
+                }
+                break;
+            }
+            let id = tokio::time::timeout(Duration::from_secs(70), async {
+                loop {
+                    let history = h.json(RUNS, &alice).await;
+                    if let Some(row) = history["runs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["commit"] == commit)
+                    {
+                        assert_eq!(row["trigger"], "push");
+                        return row["id"].as_str().unwrap().to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            h.json(&format!("{RUNS}/{id}"), &alice).await
+        } else {
+            h.write(
+                Method::POST,
+                &format!("{ROUTE}/ci.yml/dispatch"),
+                &alice,
+                json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+        };
+        let run = &response["run"];
+        assert_eq!(run["commit"], commit);
+        let detail = format!("{RUNS}/{}", run["key"]["run"].as_str().unwrap());
+        if message == "changed" {
+            assert_eq!(response["execution_enabled"], false);
+            assert!(run["enrollment"].is_null());
+            h.write(Method::POST, &format!("{detail}/cancel"), &alice, json!({}))
+                .await
+                .error_for_status()
+                .unwrap();
+            break;
+        }
+        assert_eq!(response["execution_enabled"], true);
+        let digest = run["enrollment"].as_str().unwrap();
+        assert_eq!(
+            enrollment.get_or_insert_with(|| digest.to_owned()).as_str(),
+            digest
+        );
+        let job = tokio::time::timeout(Duration::from_secs(150), async {
+            loop {
+                let view = h.json(&detail, &alice).await;
+                if view["status"] != "pending" && view["status"] != "queued" {
+                    assert_eq!(view["status"], "success");
+                    return view["jobs"][0]["id"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let job: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+        let log = h
+            .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+            .await;
+        assert_eq!(log["step"]["stdout"]["lines"], json!([message]));
+        if automatic {
+            let check = completed_push_check(&h, &alice, &checks, 3).await;
+            assert_eq!(check["actions_run_id"], run["key"]["run"]);
+            assert_eq!(check["head_sha"], commit);
+            // A native success is never a name-only branch protection proof.
+            use crate::cells::repository::required_checks::{Get, Input};
+            let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+            let request = Input {
+                head: commit,
+                pull: 1,
+                candidate: None,
+                contexts: vec![check["name"].as_str().unwrap().into()],
+                workflows: vec![],
+                comparison: None,
+                connections: vec![],
+                pipelines: vec![],
+            };
+            let reports = crate::app::query_output(
+                cell.client.query::<Get>(cell.target, None, request).await,
+            )
+            .unwrap();
+            assert!(reports.head.runs.is_empty());
+        } else {
+            assert_eq!(h.json(&checks, &alice).await["items"], json!([]));
+        }
+    }
+    if push_filters == Some("") {
+        let branch = calls();
+        check_republication_and_capacity(&h, &alice, path, &token, &remote).await;
+        check_failure_and_cancellation(&h, &alice, path, &token, &remote).await;
+        // Account the extra run and 100 public check writes separately. Keep
+        // teardown in the original branch trial's request budget.
+        let extra = std::mem::replace(&mut *origin.requests.lock().unwrap(), branch);
+        eprintln!("Actions check lifecycle trial {extra:?}");
+        assert!(
+            extra.gets + extra.heads <= 12_288
+                && extra.lists <= 640
+                && extra.puts <= 1536
+                && extra.deletes <= 288
+        );
+        assert!(extra.read_bytes <= 64 * 1024 * 1024 && extra.written_bytes <= 12 * 1024 * 1024);
+    }
+    if let Some(worker) = worker {
+        h.server.cancellation.cancel();
+        worker.await.unwrap().unwrap();
+    }
+    h.close().await;
+    let costs = calls();
+    eprintln!("Actions trusted branch trial (push={push_filters:?}) {costs:?}");
+    // Budget up to four pushes, two executions, polling and cleanup together.
+    assert!(
+        costs.gets + costs.heads <= 3072
+            && costs.lists <= 192
+            && costs.puts <= 768
+            && costs.deletes <= 288
+    );
+    assert!(costs.read_bytes <= 48 * 1024 * 1024 && costs.written_bytes <= 12 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+async fn completed_push_check(h: &Harness, alice: &str, checks: &str, version: u64) -> Value {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(75), async {
+        loop {
+            let page = h.json(checks, alice).await;
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{page}");
+            let check = &items[0];
+            assert_eq!(check["provider"], "crab_actions");
+            assert!(check["integration_id"].is_null());
+            if check["version"] == version {
+                assert_eq!(check["status"], "completed");
+                assert_eq!(check["conclusion"], "success");
+                return check.clone();
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn check_republication_and_capacity(
+    h: &Harness,
+    alice: &str,
+    path: &std::path::Path,
+    token: &str,
+    remote: &str,
+) {
+    use std::time::Duration;
+    // Return to the approved second commit after the rejected definition.
+    // A fresh attempt must take over its slot, not consume another one.
+    let commit = git::success(path, &["rev-parse", "HEAD^"]).await;
+    let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
+    let prior = completed_push_check(h, alice, &checks, 3).await;
+    let tip = git::success(path, &["rev-parse", "HEAD"]).await;
+    let lease = format!("--force-with-lease=refs/heads/main:{tip}");
+    let rewind = async || {
+        git::with_http_token(
+            path,
+            token,
+            &["push", &lease, remote, "HEAD^:refs/heads/main"],
+        )
+        .await
+    };
+    // A signed Actions approval grants no authority to rewrite a Git ref.
+    assert!(!rewind().await);
+    assert_eq!(h.json(&checks, alice).await["items"], json!([prior]));
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/rulesets",
+        alice,
+        json!({"expected_version":0,"rulesets":[{
+            "id":uuid::Uuid::now_v7(), "name":"Allow the test rewind",
+            "target":"branch", "enforcement":"active", "include":["main"], "exclude":[],
+            "restrict_creations":false, "restrict_deletions":false, "require_pull_request":false,
+            "required_approvals":0, "required_code_owner_reviews":false, "required_checks":[],
+            "required_integrations":[], "force_pushes":"allow"
+        }]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert!(rewind().await);
+    let current = completed_push_check(h, alice, &checks, 6).await;
+    assert_eq!(current["id"], prior["id"]);
+    assert_ne!(current["actions_run_id"], prior["actions_run_id"]);
+
+    // Fill a separate commit via the public reporting API before publishing
+    // it to the opted-in branch. Even matching names cannot free a slot.
+    git::success(path, &["revert", "--no-edit", "HEAD"]).await;
+    let full = git::success(path, &["rev-parse", "HEAD"]).await;
+    assert!(git::with_http_token(path, token, &["push", remote, "HEAD:refs/heads/staging"]).await);
+    for _ in 0..100 {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/check-runs",
+            alice,
+            json!({
+                "request_id":uuid::Uuid::now_v7(), "head_sha":full,
+                "name":current["name"], "status":"completed", "conclusion":"success",
+                "output":{"title":"Manual", "summary":"Reported by a user"}
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    let page = format!("/api/repos/team/private/commits/{full}/check-runs");
+    let before = h.json(&page, alice).await;
+    assert_eq!(before["items"][0]["provider"], "crab");
+    assert!(git::with_http_token(path, token, &["push", remote, "main"]).await);
+    tokio::time::timeout(Duration::from_secs(75), async {
+        loop {
+            let history = h.json(RUNS, alice).await;
+            if let Some(run) = history["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["commit"] == full)
+            {
+                assert_eq!(run["status"], "check_limit");
+                assert_eq!(run["execution_enabled"], false);
+                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+                let view = h.json(&detail, alice).await;
+                assert_eq!(view["status"], "check_limit");
+                assert!(view.get("jobs").is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.json(&page, alice).await, before);
+}
+
+#[cfg(target_os = "linux")]
+async fn check_failure_and_cancellation(
+    h: &Harness,
+    alice: &str,
+    path: &std::path::Path,
+    token: &str,
+    remote: &str,
+) {
+    use std::time::Duration;
+    for expected in ["failure", "cancelled"] {
+        if expected == "failure" {
+            git::success(path, &["rm", "message"]).await;
+        } else {
+            std::fs::write(path.join("message"), "first\n").unwrap();
+            std::fs::write(path.join("slow"), "").unwrap();
+            git::success(path, &["add", "."]).await;
+        }
+        git::success(path, &["commit", "-m", expected]).await;
+        let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+        assert!(git::with_http_token(path, token, &["push", remote, "main"]).await);
+        let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
+        let mut cancelled = false;
+        tokio::time::timeout(Duration::from_secs(110), async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let page = h.json(&checks, alice).await;
+                let check = &page["items"][0];
+                if check.is_null() || check["status"] == "queued" {
+                    continue;
+                }
+                assert_eq!(check["provider"], "crab_actions");
+                let id = check["actions_run_id"].as_str().unwrap();
+                let detail = format!("{RUNS}/{id}");
+                if check["status"] == "completed" {
+                    assert_eq!(check["version"], 3);
+                    assert_eq!(check["conclusion"], expected);
+                    let view = h.json(&detail, alice).await;
+                    assert_eq!(view["status"], expected);
+                    assert_eq!(view["executor_jobs"], json!([]));
+                    break;
+                }
+                assert_eq!(check["status"], "in_progress");
+                if expected == "cancelled" && !cancelled {
+                    // Wait for checkout to finish so this tests cancellation
+                    // during execution, not withdrawal from the queue.
+                    let view = h.json(&detail, alice).await;
+                    let job = view["jobs"][0]["id"].as_str().unwrap();
+                    let job: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+                    let logs = h.http.get(format!("{}{detail}/jobs/{job}/logs", h.origin))
+                        .header(header::COOKIE, alice).send().await.unwrap();
+                    if logs.status() == StatusCode::NOT_FOUND {
+                        continue;
+                    }
+                    let logs: Value = logs.error_for_status().unwrap().json().await.unwrap();
+                    if logs["step"].is_null() {
+                        continue;
+                    }
+                    let edit = h.write(Method::PATCH, &format!("{checks}/{}", check["id"]), alice, json!({
+                        "request_id":uuid::Uuid::now_v7(), "version":check["version"], "status":"completed",
+                        "conclusion":"success","output":{"title":"Manual","summary":"Manual result"}
+                    })).await;
+                    assert_eq!(edit.status(), StatusCode::FORBIDDEN);
+                    let response = h.write(Method::POST, &format!("{detail}/cancel"), alice, json!({})).await;
+                    assert_eq!(response.status(), StatusCode::ACCEPTED);
+                    cancelled = true;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(cancelled, expected == "cancelled");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn merge_group_runs_exact_candidates_and_rebuilds_after_removal() {
+    use crate::actions::plan::{Event, fixture_event};
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    crate::tests::server::init_test_tracing();
+    let source = r#"on: [pull_request, merge_group]
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -e
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test -f base
+          echo "${{ github.event_name }}"
+          echo "${{ github.event.action }}"
+"#;
+    let head_plan = fixture_event(
+        source,
+        Event::PullRequest {
+            base: "main".into(),
+            activity: "opened".into(),
+            changed_paths: None,
+        },
+    )
+    .unwrap()
+    .digest()
+    .unwrap();
+    let group_plan = fixture_event(
+        source,
+        Event::MergeGroup {
+            base: "main".into(),
+        },
+    )
+    .unwrap()
+    .digest()
+    .unwrap();
+    assert_ne!(head_plan, group_plan);
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let mut h = Harness::with_executor(crab_storage::Store::new(origin.clone()), move |repo,epoch|{
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml",
+                "on_pull_request":true,"include_updates":true,"merge_group_plan_digest":group_plan},
+            "plan_digest":head_plan,"image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["pull_request","merge_group","checks_requested","opened","synchronize"],
+            "expires_ms":crate::cells::unix_now_ms().unwrap()+600_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let work = h.source_work.take().unwrap();
+    let worker = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        work,
+    ));
+    let repo = h.server.repositories.values()[0].clone();
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    let git = async |args: &[&str]| git::success(path, args).await;
+    let write = async |method, route: &str, body| {
+        h.write(method, route, &alice, body)
+            .await
+            .error_for_status()
+            .unwrap()
+    };
+    let success = async |oid: &str| {
+        write(
+            Method::POST,
+            &format!("/api/repos/team/private/statuses/{oid}"),
+            json!({
+                "request_id":Uuid::now_v7(),"context":"release","state":"success"
+            }),
+        )
+        .await;
+    };
+    let _ = std::mem::take(&mut *origin.requests.lock().unwrap());
+    git(&["init", "--initial-branch=main", "--object-format=sha1", "."]).await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    std::fs::write(path.join("base"), "base").unwrap();
+    git(&["add", "."]).await;
+    git(&["commit", "-m", "root"]).await;
+    let base = git(&["rev-parse", "HEAD"]).await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let open =
+        async |branch: &str| {
+            git(&["switch", "-c", branch, "main"]).await;
+            std::fs::write(path.join(branch), branch).unwrap();
+            git(&["add", branch]).await;
+            git(&["commit", "-m", branch]).await;
+            assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+            let head = git(&["rev-parse", "HEAD"]).await;
+            success(&head).await;
+            write(Method::POST,"/api/repos/team/private/pulls",json!({
+            "request_id":Uuid::now_v7(),"title":branch,"body":"","base_ref":"refs/heads/main",
+            "head_ref":format!("refs/heads/{branch}")
+        })).await;
+            head
+        };
+    let first = open("one").await;
+    let listing = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let listing = h.json(ROUTE, &alice).await;
+            if listing["pull_request_workflow"]["merge_group"] == true
+                && h.json(RUNS, &alice).await["runs"][0]["status"] == "success"
+            {
+                return listing;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let workflow = &listing["pull_request_workflow"]["id"];
+    write(Method::PUT,"/api/repos/team/private/settings/merge-methods",json!({
+        "expected_version":0,"enabled":["merge_commit"],"merge_queue_branches":[{"branch":"main","builds":2}]
+    })).await;
+    write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        json!({
+            "expected_version":1,"rules":[{"branch":"main","require_merge_queue":true,
+                "required_checks":["release"],"required_workflows":[workflow]}]
+        }),
+    )
+    .await;
+    let enqueue = async |number: u64, head: &str| {
+        let route = format!("/api/repos/team/private/pulls/{number}");
+        let detail = tokio::time::timeout(Duration::from_secs(105), async {
+            loop {
+                let detail = h.json(&route, &alice).await;
+                if detail["merge_requirements"]["checks_satisfied"] == true {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = Uuid::now_v7();
+        write(Method::PUT,&format!("{route}/auto-merge"),json!({
+            "request_id":id,"version":detail["version"],"base_oid":base,"head_oid":head,"queue":true,"method":"merge_commit"
+        })).await;
+        id
+    };
+    let id = enqueue(1, &first).await;
+    let second = open("two").await;
+    enqueue(2, &second).await;
+    let preparation = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions queue preparation {preparation:?}");
+    let queue = tokio::spawn(crate::api::auto_merge::run(h.server.clone()));
+    let candidate = async |number: u64, parent: &str| {
+        let route = format!("/api/repos/team/private/pulls/{number}/merge-candidate");
+        let mut last = Value::Null;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                last = h.json(&route, &alice).await["candidate"].clone();
+                let check = &last["required_checks"][1];
+                if last["current"] == true
+                    && last["base_oid"] == parent
+                    && check["state"] == "success"
+                {
+                    assert_eq!(check["provider"], "crab_actions");
+                    assert_eq!(check["workflow_id"], *workflow);
+                    assert_eq!(check["tested_sha"], last["commit"]);
+                    let run_id = check["actions_run_id"].as_str().unwrap();
+                    let detail = format!("{RUNS}/{run_id}");
+                    let run = h.json(&detail, &alice).await;
+                    assert_eq!(run["run"]["commit"], last["commit"]);
+                    assert_eq!(run["run"]["reference"], last["ref_name"]);
+                    let job = run["jobs"][0]["id"].as_str().unwrap();
+                    let log = h
+                        .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+                        .await;
+                    assert_eq!(
+                        log["step"]["stdout"]["lines"],
+                        json!(["merge_group", "checks_requested"])
+                    );
+                    return last["commit"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("queue candidate {number}: {last}"))
+    };
+    let tip = candidate(1, &base).await;
+    let obsolete = candidate(2, &tip).await;
+    success(&obsolete).await;
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    write(
+        Method::DELETE,
+        "/api/repos/team/private/pulls/1/auto-merge",
+        json!({"request_id":id}),
+    )
+    .await;
+    let replacement = candidate(2, &base).await;
+    assert_ne!(replacement, obsolete);
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    let history = h.json(RUNS, &alice).await;
+    assert_eq!(
+        history["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["trigger"] == "merge_group")
+            .count(),
+        3
+    );
+    success(&replacement).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let pull = h.json("/api/repos/team/private/pulls/2", &alice).await;
+            if pull["merge"]["commit_oid"] == replacement {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(git::with_http_token(path, &token, &["fetch", &remote, "refs/heads/main"]).await);
+    assert_eq!(git(&["rev-parse", "FETCH_HEAD"]).await, replacement);
+    assert_eq!(git(&["show", "FETCH_HEAD:two"]).await, "two");
+    assert!(
+        !git(&["ls-tree", "--name-only", "FETCH_HEAD"])
+            .await
+            .lines()
+            .any(|name| name == "one")
+    );
+    h.server.cancellation.cancel();
+    queue.await.unwrap().unwrap();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions queue execution {costs:?}");
+    for sample in [preparation, costs] {
+        assert!(
+            sample.gets + sample.heads <= 32768
+                && sample.puts <= 3072
+                && sample.lists <= 1024
+                && sample.deletes <= 1024
+        );
+        assert!(sample.read_bytes <= 128 * 1024 * 1024 && sample.written_bytes <= 16 * 1024 * 1024);
+    }
 }

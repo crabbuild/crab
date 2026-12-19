@@ -1,0 +1,244 @@
+use super::*;
+use crate::cells::repository::actions as queue;
+use crate::cells::unix_now_ms;
+
+pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>) -> Result<()> {
+    let storage = context.storage().map_err(Error::sdk)?;
+    let now = unix_now_ms()?;
+    if let Some(host) = host
+        && let Some(event) = storage
+            .transaction_sync(|s| {
+                let mut ctx = Transaction::alarm(s, now);
+                Ok(match queue::push::due(&mut ctx)? {
+                    Some(work) => Some(work),
+                    None => match queue::pull::due(&mut ctx)? {
+                        Some(work) => Some(work),
+                        None => queue::refresh::due(&mut ctx)?,
+                    },
+                })
+            })
+            .map_err(Error::sdk)?
+    {
+        storage.sync().await.map_err(Error::sdk)?;
+        if host.source_work.try_send(event).is_err() {
+            tracing::warn!("Actions event planning deferred");
+        }
+    }
+    if let Some(host) = host
+        && let Some(key) = storage
+            .transaction_sync(|s| Ok(queue::retention::due(&mut Transaction::alarm(s, now))?))
+            .map_err(Error::sdk)?
+    {
+        // Never wait for a worker that calls this same Repository. The worker
+        // rechecks eligibility in a fresh command before any Git side effect.
+        storage.sync().await.map_err(Error::sdk)?;
+        if host
+            .source_work
+            .try_send(queue::push::Work::Expire(key))
+            .is_err()
+        {
+            tracing::warn!(run=%key.run,"Actions cleanup deferred");
+        }
+    }
+    let work = storage
+        .transaction_sync(|s| Ok(queue::due(&Transaction::alarm(s, now))?))
+        .map_err(Error::sdk)?;
+    let Some((delivery, retry)) = work else {
+        return Ok(());
+    };
+    // The retry is durable before crossing the native output gate.
+    let (key, delivered, result) = match delivery {
+        queue::Delivery::Grant(grant) => {
+            let key = grant.run.key;
+            let jobs = grant.jobs.clone();
+            let result =
+                command_from_alarm::<actions::Grant>(context, Address::ActionRun(key), grant).await;
+            if !matches!(result, Ok(saved) if saved == key) {
+                tracing::warn!(run=%key.run,"Actions permit delivery pending");
+                return Ok(());
+            }
+            let now = unix_now_ms()?;
+            return storage
+                .transaction_sync(|s| {
+                    Ok(queue::granted(
+                        &Transaction::alarm(s, now),
+                        key,
+                        &jobs,
+                        retry,
+                    )?)
+                })
+                .map_err(Error::sdk);
+        }
+        queue::Delivery::Start(capture) => {
+            let key = capture.run.key;
+            (
+                key,
+                None,
+                command_from_alarm::<actions::Start>(context, Address::ActionRun(key), capture)
+                    .await,
+            )
+        }
+        queue::Delivery::Apply(cancel) => {
+            let key = cancel.run.key;
+            (
+                key,
+                Some(cancel.scope.clone()),
+                command_from_alarm::<actions::Apply>(context, Address::ActionRun(key), cancel)
+                    .await,
+            )
+        }
+    };
+    let Some(demand) = result.ok().filter(|saved| saved.key == key) else {
+        tracing::warn!(run=%key.run,start=delivered.is_none(),"Actions delivery pending");
+        return Ok(());
+    };
+    let now = unix_now_ms()?;
+    storage
+        .transaction_sync(|s| {
+            Ok(queue::acknowledged(
+                &mut Transaction::alarm(s, now),
+                demand,
+                retry,
+                delivered,
+            )?)
+        })
+        .map_err(Error::sdk)
+}
+
+pub(super) async fn run(
+    context: &Context,
+    executor: Option<&crate::cells::enrollment::Enrollment>,
+) -> Result<()> {
+    let storage = context.storage().map_err(Error::sdk)?;
+    let now = unix_now_ms()?;
+    let work = storage
+        .transaction_sync(|s| Ok(actions::due(&Transaction::alarm(s, now))?))
+        .map_err(Error::sdk)?;
+    let Some(work) = work else { return Ok(()) };
+    let (run, jobs) = match &work {
+        actions::Work::Dispatch(run, job) => {
+            storage.sync().await.map_err(Error::sdk)?;
+            if let Some(executor) = executor
+                && let Err(error) = action_dispatch::drive(context, executor, run, *job).await
+            {
+                tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
+            }
+            return Ok(());
+        }
+        actions::Work::Retire(run, jobs) => (run, Some(jobs)),
+        actions::Work::Finish(run, _) => (run, None),
+    };
+    // A local timeout must be durable before crossing the sandbox boundary.
+    storage.sync().await.map_err(Error::sdk)?;
+    if let Err(error) = retire(context, run, jobs).await {
+        tracing::warn!(run=%run.key.run, %error, "Actions executor retirement pending");
+        return Ok(());
+    }
+    if let Some(jobs) = jobs {
+        return storage
+            .transaction_sync(|s| Ok(actions::retired(&Transaction::alarm(s, now), jobs, run)?))
+            .map_err(Error::sdk);
+    }
+    let actions::Work::Finish(run, status) = work else {
+        return Err(Error::RequestConflict);
+    };
+    let key = run.key;
+    let result = command_from_alarm::<queue::Finish>(
+        context,
+        Address::Repository(key.repository),
+        (run, status),
+    )
+    .await;
+    if !matches!(result,Ok(saved) if saved==key) {
+        tracing::warn!(run=%key.run,"Actions result delivery pending");
+        return Ok(());
+    }
+    storage
+        .transaction_sync(|s| Ok(actions::delivered(&Transaction::alarm(s, now))?))
+        .map_err(Error::sdk)
+}
+
+// Only the original ActionRun has provider authority over its catalog.
+// Missing, ambiguous or superseded targets keep the Repository charge.
+async fn retire(
+    context: &Context,
+    run: &actions::Run,
+    jobs: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<()> {
+    use queue::permits::{Active, Evidence, ExecutorPermit};
+    let target = Address::Repository(run.key.repository);
+    let request = Request {
+        target,
+        operation: Active::ID,
+        mutation: None,
+        minimum: None,
+        input: serde_json::to_value(run)?,
+    };
+    let active: Vec<ExecutorPermit> =
+        serde_json::from_value(fetch_cell(context, request).await?.output)?;
+    let mut pending = false;
+    for permit in active {
+        if jobs.is_some_and(|jobs| !jobs.contains(&permit.assignment.job)) {
+            continue;
+        }
+        let original = match permit.evidence {
+            Evidence::Catalog(child) => child,
+            Evidence::Open if run.enrollment.is_some() => {
+                let job = permit.assignment.job;
+                let now = unix_now_ms()?;
+                let opening = context
+                    .storage()
+                    .map_err(Error::sdk)?
+                    .transaction_sync(|s| Ok(actions::opening(&Transaction::alarm(s, now), job)?))
+                    .map_err(Error::sdk)?;
+                let Some(name) = opening else {
+                    let proof = ExecutorPermit {
+                        assignment: permit.assignment,
+                        evidence: Evidence::NotStarted,
+                    };
+                    command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+                    continue;
+                };
+                // A lost open reply can leave a reservation or even a ready
+                // command. Rebind only the original never-reused generation.
+                let catalog =
+                    cellar::sdk::containers::SandboxCatalog::open(context).map_err(Error::sdk)?;
+                let Some(child) = catalog.get(context, &name).map_err(Error::sdk)? else {
+                    pending = true;
+                    continue;
+                };
+                if child.generation != 1 || name != permit.assignment.name()? {
+                    pending = true;
+                    continue;
+                }
+                let proof = ExecutorPermit {
+                    assignment: permit.assignment.clone(),
+                    evidence: Evidence::Catalog(child.clone()),
+                };
+                command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+                child
+            }
+            _ => {
+                pending = true;
+                continue;
+            }
+        };
+        let Some(deleted) =
+            crate::cells::executor::retire(context, original, &permit.assignment.manifest)
+                .await
+                .map_err(Error::sdk)?
+        else {
+            pending = true;
+            continue;
+        };
+        let proof = ExecutorPermit {
+            assignment: permit.assignment,
+            evidence: Evidence::Catalog(deleted),
+        };
+        command_from_alarm::<ExecutorPermit>(context, target, proof).await?;
+    }
+    if pending {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}

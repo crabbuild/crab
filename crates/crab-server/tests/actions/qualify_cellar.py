@@ -51,25 +51,29 @@ def main():
     print(f"Cellar {version} at {revision}, SDK sha256 {checksum}", flush=True)
     scratch = args.scratch.resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=scratch) as temporary:
-        crates = Path(temporary) / "crates"
-        # These four test helpers live outside both published packages.
+        # These test helpers live outside both published packages.
         # Read committed bytes without checking out or rebuilding upstream.
         for path in (
-            "cellar-javascript/tests/support/native.rs",
-            "cellar/tests/support/html.rs",
-            "cellar/tests/support/container_engine.rs",
-            "cellar/tests/support/container_files.rs",
+            "crates/cellar-javascript/tests/support/native.rs",
+            "crates/cellar/tests/support/html.rs",
+            "crates/cellar/tests/support/container_engine.rs",
+            "crates/cellar/tests/support/container_files.rs",
+            "tools/qualification/provider_contract.rs",
         ):
-            target = crates / path
+            target = Path(temporary) / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(subprocess.check_output([
-                "git", "-C", args.cellar, "show", f"{revision}:crates/{path}",
+                "git", "-C", args.cellar, "show", f"{revision}:{path}",
             ]))
-        source = shutil.copytree(adapter, crates / "cellar-container")
+        source = shutil.copytree(adapter, Path(temporary) / "crates/cellar-container")
         if args.linux_target:
             # Register one additional integration test in the temporary test
             # harness. Keep the adapter sources, dependencies and lock unchanged.
             shutil.copytree(Path(__file__).with_name("runsc"), source / "tests/runsc")
+            # Compile the server's real managed execution and observation code.
+            for name in ("executor.rs", "sandbox.rs", "shell.cjs"):
+                shutil.copyfile(root / "crates/crab-server/src/cells" / name,
+                                source / "tests/runsc" / name)
             with (source / "Cargo.toml").open("a") as manifest:
                 manifest.write('\n[[test]]\nname = "runsc"\npath = "tests/runsc/main.rs"\n')
             output = subprocess.check_output([

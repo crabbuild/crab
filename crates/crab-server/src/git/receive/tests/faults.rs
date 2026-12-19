@@ -345,6 +345,14 @@ impl ObjectStore for FaultStore {
 }
 
 async fn body() -> (Vec<u8>, String) {
+    let (wire, mut oids) = publication_body(&["refs/heads/main"]).await;
+    (wire, oids.remove(0))
+}
+
+const DEFINITION: &str =
+    "on: push\njobs: {ci: {runs-on: ubuntu-latest, steps: [{run: echo ok}]}}\n";
+
+async fn publication_body(roots: &[&str]) -> (Vec<u8>, Vec<String>) {
     use crate::tests::git::{git, success};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -356,18 +364,29 @@ async fn body() -> (Vec<u8>, String) {
     std::fs::write(path.join("README.md"), "fault qualification\n").unwrap();
     success(path, &["add", "README.md"]).await;
     success(path, &["commit", "-m", "fault qualification"]).await;
-    let oid = success(path, &["rev-parse", "HEAD"]).await;
+    let mut oids = vec![success(path, &["rev-parse", "HEAD"]).await];
+    if roots.len() == 2 {
+        // Neither root may accidentally retain the other as an ancestor.
+        success(path, &["switch", "--orphan", "definition"]).await;
+        std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+        std::fs::write(path.join(".github/workflows/ci.yml"), DEFINITION).unwrap();
+        success(path, &["add", ".github/workflows/ci.yml"]).await;
+        success(path, &["commit", "-m", "independent workflow"]).await;
+        oids.push(success(path, &["rev-parse", "HEAD"]).await);
+    }
     let pack = git(path, &["pack-objects", "--stdout", "--all"]).await;
     assert!(pack.status.success());
-    let command = format!(
-        "{} {oid} refs/heads/main\0report-status atomic\n",
-        "0".repeat(40)
-    );
-    let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    let mut body = Vec::new();
+    for (i, name) in roots.iter().enumerate() {
+        let caps = if i == 0 { "\0report-status atomic" } else { "" };
+        let command = format!("{} {} {name}{caps}\n", "0".repeat(40), oids[i]);
+        body.extend_from_slice(format!("{:04x}{command}", command.len() + 4).as_bytes());
+    }
+    body.extend_from_slice(b"0000");
     body.extend_from_slice(&pack.stdout);
     // The HTTP publisher sees only the wire request, never the client's Git files.
     directory.close().unwrap();
-    (body, oid)
+    (body, oids)
 }
 
 const FAULTS: [Fault; 7] = [
@@ -382,10 +401,21 @@ const FAULTS: [Fault; 7] = [
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
+    verify_publication(&["refs/heads/main"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_roots_survive_checkpoint_and_gc_preview_without_granting_browse_access() {
+    let event = uuid::Uuid::now_v7();
+    let prefix = format!("refs/crab/actions/events/{event}");
+    verify_publication(&[&format!("{prefix}/source"), &format!("{prefix}/definition")]).await;
+}
+
+async fn verify_publication(roots: &[&str]) {
     use crab_remote::publication::{with_capsule_plan, with_leases};
     type TestError = Box<dyn std::error::Error + Send + Sync>;
 
-    let (wire, oid) = body().await;
+    let (wire, oids) = publication_body(roots).await;
     let server = fixtures::fixture().await;
     let repo = server
         .repositories
@@ -396,11 +426,10 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     std::fs::write(&wire_path, wire).unwrap();
     let mut input = std::io::BufReader::new(std::fs::File::open(wire_path).unwrap());
     let request = crab_git::receive_wire::read_request(&mut input).unwrap();
-    let names: Vec<_> = request
-        .updates
-        .iter()
-        .map(|update| update.name.clone())
-        .collect();
+    // Exercise the shared publication owner below the user-facing receive
+    // policy. For a retained capture these are the only roots of the pack.
+    let names: Vec<_> = roots.iter().map(|name| name.to_string()).collect();
+    let updates = request.updates;
     let plan_id = "d".repeat(64);
     let ttl = Duration::from_secs(60);
     let cancel = CancellationToken::new();
@@ -445,7 +474,7 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
                                 64_u64 * 1024 * 1024,
                             ),
                             Some(input),
-                            request.updates,
+                            updates,
                             BTreeMap::new(),
                             &cancel,
                             crab_remote::prepare::Options {
@@ -506,9 +535,18 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     let crab_remote::prepare::CapsuleCommitOutcome::Committed { transaction_id } = outcome else {
         panic!("successful marker must retain commitment");
     };
+    let checkpoint = crab_remote::checkpoint::publish_capsule_checkpoint(
+        &repo.layout,
+        1,
+        4 * 1024 * 1024,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(checkpoint.published);
     repo.invalidate().await;
-    let repository = repo
-        .open_current(&server, RepositoryOptions::default(), &cancel)
+    let (view, repository) = repo
+        .open_capsule_repository(&server, RepositoryOptions::default(), &cancel)
         .await
         .unwrap();
     let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
@@ -520,26 +558,91 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
     .unwrap()
     .unwrap();
     assert_eq!(receipt.transaction().id().unwrap(), transaction_id);
-    assert_eq!(repository.refs().entries[0].target.to_string(), oid);
+    assert_eq!(repository.refs().entries.len(), roots.len());
+    assert_eq!(receipt.transaction().edits().len(), roots.len());
+    for (name, oid) in roots.iter().zip(&oids) {
+        assert_eq!(
+            repository.refs().find(name).unwrap().target.to_string(),
+            *oid
+        );
+        assert!(
+            receipt
+                .transaction()
+                .edits()
+                .iter()
+                .any(|edit| edit.ref_name() == *name
+                    && edit.expected_old().is_none()
+                    && edit.new_oid() == Some(oid.as_str()))
+        );
+    }
+    let plan = crab_remote::repository_gc::plan(
+        &repo.layout,
+        crab_remote::repository_gc::Snapshot {
+            root: view.root().root(),
+            capsule_runs: view.capsule_run_pointers(),
+            manifest: &view.git_snapshot().unwrap().manifest,
+            protected_keys: &Default::default(),
+            snapshot_at: std::time::SystemTime::now() + Duration::from_secs(7200),
+            grace_period: crab_remote::repository_gc::MINIMUM_GRACE,
+            reader_retirement_time: None,
+            additional_objects: Vec::new(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(plan.source_bytes.active > 0);
+    assert_eq!(plan.source_bytes.collectible, 0);
     let operation = repository
         .operation(crab_remote_git::OperationKind::Repository, &cancel)
         .await
         .unwrap();
-    let snapshot = repository
-        .snapshot(
-            &crab_remote_git::Revision::from_oid_hex(&oid).unwrap(),
-            &operation,
-        )
-        .await
-        .unwrap();
-    let content = snapshot
-        .read_blob(
-            &crab_remote_git::GitPath::new("README.md").unwrap(),
-            &operation,
-        )
-        .await;
-    let content = operation.finish(content).await.unwrap();
-    assert_eq!(content.bytes.as_ref(), b"fault qualification\n");
+    for (oid, (path, expected)) in oids.iter().zip([
+        ("README.md", "fault qualification\n"),
+        (".github/workflows/ci.yml", DEFINITION),
+    ]) {
+        let snapshot = repository
+            .snapshot(
+                &crab_remote_git::Revision::from_oid_hex(oid).unwrap(),
+                &operation,
+            )
+            .await
+            .unwrap();
+        let content = snapshot
+            .read_blob(&crab_remote_git::GitPath::new(path).unwrap(), &operation)
+            .await
+            .unwrap();
+        assert_eq!(content.bytes.as_ref(), expected.as_bytes());
+    }
+    operation.finish(Ok(())).await.unwrap();
+    if roots.iter().all(|name| crate::git::actions_event_ref(name)) {
+        use crab_remote_git::{OperationKind, Revision, RevisionError};
+        for git in [
+            repo.open_current(&server, RepositoryOptions::default(), &cancel)
+                .await
+                .unwrap(),
+            repo.open(&server, &cancel).await.unwrap().git,
+        ] {
+            assert!(git.refs().entries.is_empty());
+            let op = git
+                .operation(OperationKind::Resolve, &cancel)
+                .await
+                .unwrap();
+            for (name, oid) in roots.iter().zip(&oids) {
+                for (revision, expected) in [
+                    (Revision::Reference((*name).into()), RevisionError::NotFound),
+                    (
+                        Revision::from_oid_hex(oid).unwrap(),
+                        RevisionError::NotReachable,
+                    ),
+                ] {
+                    assert!(matches!(git.resolve(&revision, &op).await,
+                        Err(crab_remote_git::Error::Revision {reason}) if reason == expected));
+                }
+            }
+            op.finish(Ok(())).await.unwrap();
+        }
+    }
     let mut replayed = false;
     let blocked = with_capsule_plan(
         &repo.store,

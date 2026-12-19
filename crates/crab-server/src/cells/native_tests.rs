@@ -30,15 +30,7 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
             Ok(output)
         })
     });
-    for class in [
-        repository::CLASS,
-        directory::CLASS,
-        organization::CLASS,
-        catalog::CLASS,
-        xet_index::CLASS,
-        package_registry_catalog::CLASS,
-        package_registry::CLASS,
-    ] {
+    for &(_, class) in runtime::CELL_BINDINGS {
         let cells = cells.clone();
         registry = registry
             .cell(class, move |context, identity| {
@@ -283,4 +275,1003 @@ async fn cloned_clients_share_native_admission_closure() {
         Err(Error::Unavailable)
     ));
     stop(started.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_and_restart() {
+    use crate::cells::actions::Inspect;
+    use crate::cells::repository::actions::{Admit, Binding, Decision, Intent, Lookup, Submission};
+    let local = tempfile::tempdir().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = public.local_addr().unwrap();
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let node = runtime::test_node_with_application(
+        local.path(),
+        address,
+        lose_responses(remaining.clone()),
+    )
+    .await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let binding = Binding {
+        actor: directory::IdentityKey {
+            issuer: "urn:crab:test".into(),
+            subject: "alice".into(),
+        },
+        repository,
+        owner_epoch: 1,
+        submission: Uuid::now_v7(),
+        fingerprint: "a".repeat(64),
+    };
+    let source =
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let intent = || Intent {
+        binding: binding.clone(),
+        generation: 1,
+        head: ("refs/heads/main".into(), "a".repeat(40)),
+        paths: [".github/workflows/ci.yml".into()].into(),
+        reference: "refs/heads/main".into(),
+        path: ".github/workflows/ci.yml".into(),
+        commit: "a".repeat(40),
+        plan: crate::actions::plan::fixture(source).unwrap(),
+    };
+    let proof = || Admit {
+        binding: binding.clone(),
+        commit: "a".repeat(40),
+        transaction: "b".repeat(64),
+    };
+    let reserved = node
+        .client
+        .command::<crate::cells::repository::actions::Reserve>(repository, identity(), intent())
+        .await
+        .unwrap();
+    assert!(matches!(reserved.output, Decision::Reserved(_)));
+    let mut wrong = proof();
+    wrong.commit = "c".repeat(40);
+    assert!(matches!(
+        node.client
+            .command::<Admit>(repository, identity(), wrong)
+            .await
+            .unwrap()
+            .output,
+        Decision::Conflict
+    ));
+    assert!(matches!(
+        node.client
+            .query::<Submission>(repository, None, binding.clone())
+            .await
+            .unwrap()
+            .output,
+        Some(Decision::Reserved(_))
+    ));
+    remaining.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        node.client
+            .command::<Admit>(repository, identity(), proof())
+            .await,
+        Err(Error::Pending { .. })
+    ));
+    let Some(Decision::Accepted(run)) = node
+        .client
+        .query::<Submission>(repository, None, binding.clone())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing submission")
+    };
+    stop(node.node).await;
+    let restored = runtime::test_node(local.path(), address).await;
+    let Decision::Accepted(replayed) = restored
+        .client
+        .command::<Admit>(repository, identity(), proof())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing replay")
+    };
+    assert_eq!(replayed, run);
+    let run = *run;
+    let mut altered = proof();
+    altered.binding.actor.subject = "another".into();
+    assert!(matches!(
+        restored
+            .client
+            .command::<Admit>(repository, identity(), altered)
+            .await
+            .unwrap()
+            .output,
+        Decision::Conflict
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let row = restored
+                .client
+                .query::<Lookup>(repository, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if !row.pending {
+                assert_eq!(row.permitted, [0].into());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = restored
+        .client
+        .query::<Inspect>(Address::ActionRun(run.key), None, run.clone())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(view.jobs[0].state, "queued");
+    // Wait for the Repository's terminal receipt, which commits with the
+    // quota release. Observing a timeout on the run alone would miss lost delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(75), async {
+        loop {
+            let row = restored
+                .client
+                .query::<Lookup>(repository, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if row.finished() {
+                assert!(row.permitted.is_empty());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let expired = restored
+        .client
+        .query::<Inspect>(Address::ActionRun(run.key), None, run)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(expired.status, "timed_out");
+    assert_eq!(expired.jobs[0].state, "timed_out");
+    stop(restored.node).await;
+}
+
+async fn submit(
+    client: &CellClient,
+    repository: Uuid,
+    source: &str,
+) -> crate::cells::repository::actions::Entry {
+    use crate::cells::repository::actions::{Admit, Binding, Decision, Intent, Lookup};
+    use std::time::Duration;
+    let intent = Intent {
+        binding: Binding {
+            actor: directory::IdentityKey {
+                issuer: "urn:crab:test".into(),
+                subject: "alice".into(),
+            },
+            repository,
+            owner_epoch: 1,
+            submission: Uuid::now_v7(),
+            fingerprint: "b".repeat(64),
+        },
+        generation: 1,
+        head: ("refs/heads/main".into(), "a".repeat(40)),
+        paths: [".github/workflows/ci.yml".into()].into(),
+        reference: "refs/heads/main".into(),
+        path: ".github/workflows/ci.yml".into(),
+        commit: "a".repeat(40),
+        plan: crate::actions::plan::fixture(source).unwrap(),
+    };
+    let proof = Admit {
+        binding: intent.binding.clone(),
+        commit: intent.commit.clone(),
+        transaction: "c".repeat(64),
+    };
+    let reserved = client
+        .command::<crate::cells::repository::actions::Reserve>(repository, identity(), intent)
+        .await
+        .unwrap();
+    assert!(matches!(reserved.output, Decision::Reserved(_)));
+    let Decision::Accepted(run) = client
+        .command::<Admit>(repository, identity(), proof)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("admission rejected")
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let row = client
+                .query::<Lookup>(repository, None, run.key.run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if !row.pending {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_permits_survive_restart_and_rotate_after_job_replacement() {
+    use crate::cells::actions::Inspect;
+    use crate::cells::repository::actions::{CancelRun, Lookup};
+    use std::time::Duration;
+    let local = tempfile::tempdir().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = public.local_addr().unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let received = async |client: &CellClient,
+                          entry: &crate::cells::repository::actions::Entry,
+                          job: usize| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view = client
+                    .query::<Inspect>(Address::ActionRun(entry.run.key), None, entry.run.clone())
+                    .await
+                    .unwrap();
+                if view.output.permits.contains(&job) {
+                    return view.receipt.revision;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let single =
+        "on: workflow_dispatch\njobs: {work: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let matrix = submit(
+        &node.client,
+        repository,
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix: {variant: [a, b]}
+    concurrency: 'build-${{ matrix.variant }}'
+    steps: [{run: echo hi}]
+"#,
+    )
+    .await;
+    assert_eq!(matrix.permitted, [0].into());
+    let second = submit(&node.client, repository, single).await;
+    assert_eq!(second.permitted, [0].into());
+    let waiting = submit(&node.client, repository, single).await;
+    assert!(waiting.permitted.is_empty());
+    let revision = received(&node.client, &matrix, 0).await;
+    received(&node.client, &second, 0).await;
+    use crate::cells::repository::actions::permits::{
+        Active, Assignment, Evidence, ExecutorPermit, Receipt,
+    };
+    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState, SandboxFailureKind};
+    let assignment = Assignment {
+        run: matrix.run.clone(),
+        job: 0,
+        executor: "a".repeat(64),
+        manifest: "b".repeat(64),
+    };
+    let update = async |client: &CellClient, assignment: Assignment, evidence| {
+        client
+            .command::<ExecutorPermit>(
+                repository,
+                identity(),
+                ExecutorPermit {
+                    assignment,
+                    evidence,
+                },
+            )
+            .await
+    };
+    let lookup = async |client: &CellClient| {
+        client
+            .query::<Lookup>(repository, None, matrix.run.key.run)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lookup(&node.client).await.grant_at.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let Receipt::Reserve(name) = update(&node.client, assignment.clone(), Evidence::Open)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("missing reservation");
+    };
+    assert_eq!(
+        update(&node.client, assignment.clone(), Evidence::Open)
+            .await
+            .unwrap()
+            .output,
+        Receipt::Reconcile(name.clone())
+    );
+    assert!(matches!(
+        update(
+            &node.client,
+            assignment.clone(),
+            Evidence::OpenRefused(SandboxFailureKind::Unknown)
+        )
+        .await,
+        Err(Error::RequestConflict)
+    ));
+    let mut allocation = SandboxAllocation {
+        name,
+        parent_incarnation: "e".repeat(32),
+        generation: 1,
+        revision: 2,
+        binding: "SANDBOXES".into(),
+        parameters_digest: "c".repeat(64),
+        execution_name: format!("sandbox-{}", "f".repeat(64)),
+        execution_scope: format!("Sandbox:sandbox-{}", "f".repeat(64)),
+        state: SandboxAllocationState::Ready,
+    };
+    update(
+        &node.client,
+        assignment.clone(),
+        Evidence::Catalog(allocation.clone()),
+    )
+    .await
+    .unwrap();
+    stop(node.node).await;
+    let restored = runtime::test_node(local.path(), address).await;
+    let client = &restored.client;
+    let permits = async |id| {
+        client
+            .query::<Lookup>(repository, None, id)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .permitted
+    };
+    assert_eq!(permits(matrix.run.key.run).await, [0].into());
+    assert_eq!(received(client, &matrix, 0).await, revision);
+    let deliver = async |jobs| {
+        client
+            .command::<crate::cells::actions::Grant>(
+                Address::ActionRun(matrix.run.key),
+                identity(),
+                crate::cells::actions::Grant {
+                    run: matrix.run.clone(),
+                    jobs,
+                },
+            )
+            .await
+    };
+    // Domain replay with a fresh transport ID cannot charge twice or
+    // allocate a blocked leg, even after the receiving Cell restarts.
+    assert_eq!(
+        deliver([0].into()).await.unwrap().receipt.revision,
+        revision
+    );
+    assert!(matches!(
+        deliver([0, 1].into()).await,
+        Err(Error::RequestConflict)
+    ));
+    let replace =
+        |group: &str| single.replace("work: {", &format!("work: {{concurrency: {group}, "));
+    let replacement = submit(client, repository, &replace("build-a")).await;
+    // The queue has cancelled the leg but a restarted executor still owns it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !permits(matrix.run.key.run).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lookup(client).await.executing, [0].into());
+    let active = async || {
+        client
+            .query::<Active>(repository, None, matrix.run.clone())
+            .await
+            .unwrap()
+            .output
+    };
+    let targets = active().await;
+    let [target] = targets.as_slice() else {
+        panic!("expected one charged target");
+    };
+    assert!(
+        target.assignment == assignment && target.evidence == Evidence::Catalog(allocation.clone())
+    );
+    let mut stale = matrix.run.clone();
+    stale.key.attempt += 1;
+    assert!(matches!(
+        client.query::<Active>(repository, None, stale).await,
+        Err(Error::RequestConflict)
+    ));
+    allocation.revision += 1;
+    allocation.state = SandboxAllocationState::Deleted;
+    let mut other = allocation.clone();
+    other.generation += 1;
+    for evidence in [
+        Evidence::Catalog(other),
+        Evidence::OpenRefused(SandboxFailureKind::Capacity),
+        Evidence::OpenRefused(SandboxFailureKind::Unknown),
+    ] {
+        assert!(matches!(
+            update(client, assignment.clone(), evidence).await,
+            Err(Error::RequestConflict)
+        ));
+    }
+    let mut changed = assignment.clone();
+    changed.executor = "d".repeat(64);
+    assert!(matches!(
+        update(client, changed, Evidence::Catalog(allocation.clone())).await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(permits(waiting.run.key.run).await.is_empty());
+    let release = async || {
+        update(
+            client,
+            assignment.clone(),
+            Evidence::Catalog(allocation.clone()),
+        )
+        .await
+        .unwrap()
+        .output
+    };
+    for _ in 0..2 {
+        assert_eq!(release().await, Receipt::Recorded);
+    }
+    assert!(matches!(
+        update(client, assignment.clone(), Evidence::Open).await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(lookup(client).await.executing.is_empty());
+    assert!(active().await.is_empty());
+    let wait_permit = async |id| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while permits(id).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait_permit(waiting.run.key.run).await;
+    received(client, &waiting, 0).await;
+    assert!(permits(replacement.run.key.run).await.is_empty());
+    assert!(permits(matrix.run.key.run).await.is_empty());
+    let inspect = async || {
+        client
+            .query::<Inspect>(Address::ActionRun(matrix.run.key), None, matrix.run.clone())
+            .await
+            .unwrap()
+            .output
+    };
+    let view = inspect().await;
+    assert_eq!(view.jobs[0].superseded_by, Some(replacement.run.key.run));
+    assert_eq!(view.jobs[1].state, "queued");
+    assert!(view.permits.is_empty());
+    assert!(matches!(
+        deliver([0].into()).await,
+        Err(Error::RequestConflict)
+    ));
+    for run in [second.run, waiting.run] {
+        client
+            .command::<CancelRun>(
+                repository,
+                identity(),
+                CancelRun {
+                    repository,
+                    owner_epoch: 1,
+                    run: run.key.run,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    wait_permit(matrix.run.key.run).await;
+    wait_permit(replacement.run.key.run).await;
+    assert_eq!(permits(matrix.run.key.run).await, [1].into());
+    received(client, &matrix, 1).await;
+    assert!(matches!(
+        deliver([0].into()).await,
+        Err(Error::RequestConflict)
+    ));
+    let last = submit(client, repository, &replace("build-b")).await;
+    wait_permit(last.run.key.run).await;
+    received(client, &last, 0).await;
+    assert!(inspect().await.permits.is_empty());
+    assert_eq!(
+        inspect().await.jobs[1].superseded_by,
+        Some(last.run.key.run)
+    );
+    // Both slots above are charged. Use another repository so both the
+    // replacement and cleanup can acquire a slot regardless of alarm order.
+    let other = Uuid::now_v7();
+    client.initialize(other).await.unwrap();
+    let cleanup = submit(
+        client,
+        other,
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {variant: [a, b]}}
+    concurrency: 'build-${{ matrix.variant }}'
+    steps: [{run: echo hi}]
+  report:
+    needs: build
+    if: always() && needs.build.result == 'cancelled' && contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps: [{run: echo cleanup}]
+"#,
+    )
+    .await;
+    received(client, &cleanup, 1).await;
+    let prior = submit(client, other, &replace("build-a")).await;
+    received(client, &prior, 0).await;
+    let check = async || {
+        client
+            .query::<Inspect>(
+                Address::ActionRun(cleanup.run.key),
+                None,
+                cleanup.run.clone(),
+            )
+            .await
+            .unwrap()
+            .output
+    };
+    assert_eq!(check().await.jobs[2].state, "blocked");
+    client
+        .command::<CancelRun>(
+            other,
+            identity(),
+            CancelRun {
+                repository: other,
+                owner_epoch: 1,
+                run: prior.run.key.run,
+            },
+        )
+        .await
+        .unwrap();
+    let newer = submit(client, other, &replace("build-b")).await;
+    received(client, &newer, 0).await;
+    received(client, &cleanup, 2).await;
+    let final_view = check().await;
+    assert_eq!(final_view.permits, [2].into());
+    assert_eq!(final_view.jobs[2].state, "queued");
+    assert!(matches!(
+        client
+            .command::<crate::cells::actions::Grant>(
+                Address::ActionRun(cleanup.run.key),
+                identity(),
+                crate::cells::actions::Grant {
+                    run: cleanup.run.clone(),
+                    jobs: [1].into()
+                }
+            )
+            .await,
+        Err(Error::RequestConflict)
+    ));
+    stop(restored.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_results_fence_replay_stop_siblings_and_promote_failure_cleanup() {
+    exercise_signed_executor(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_lease_revokes_steps_and_results_but_holds_capacity_until_deletion() {
+    exercise_signed_executor(true).await;
+}
+
+async fn exercise_signed_executor(expire: bool) {
+    use crate::cells::{
+        actions::{Inspect, PrepareStep},
+        repository::actions::{
+            Lookup,
+            permits::{Assignment, Evidence, ExecutorPermit, Receipt},
+            reports::Report,
+        },
+    };
+    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::time::Duration;
+    let local = tempfile::tempdir().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = public.local_addr().unwrap();
+    let node = runtime::test_node(local.path(), address).await;
+    let repository = Uuid::now_v7();
+    let client = &node.client;
+    client.initialize(repository).await.unwrap();
+    let row = submit(
+        client,
+        repository,
+        r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy: {matrix: {index: [1, 2]}}
+    steps:
+      - run: echo test
+      - if: failure()
+        run: echo ${{ matrix.index }}-${{ runner.os }}
+  cleanup:
+    needs: build
+    if: failure() && needs.build.result == 'failure'
+    runs-on: ubuntu-latest
+    steps: [{run: echo cleanup}]
+"#,
+    )
+    .await;
+    let lookup = async || {
+        client
+            .query::<Lookup>(repository, None, row.run.key.run)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while lookup().await.grant_at.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lookup().await.permitted, [0, 1].into());
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let assignment = Assignment {
+        run: row.run.clone(),
+        job: 0,
+        executor: blake3::Hash::from_bytes(signer.verifying_key().to_bytes()).to_string(),
+        manifest: "e".repeat(64),
+    };
+    let observe = async |evidence| {
+        client
+            .command::<ExecutorPermit>(
+                repository,
+                identity(),
+                ExecutorPermit {
+                    assignment: assignment.clone(),
+                    evidence,
+                },
+            )
+            .await
+            .unwrap()
+            .output
+    };
+    let Receipt::Reserve(name) = observe(Evidence::Open).await else {
+        panic!("missing grant")
+    };
+    let mut allocation = SandboxAllocation {
+        name,
+        parent_incarnation: "b".repeat(32),
+        generation: 1,
+        revision: 2,
+        binding: "SANDBOXES".into(),
+        parameters_digest: "a".repeat(64),
+        execution_name: format!("sandbox-{}", "e".repeat(64)),
+        execution_scope: format!("Sandbox:sandbox-{}", "e".repeat(64)),
+        state: SandboxAllocationState::Ready,
+    };
+    let mut reserved = allocation.clone();
+    reserved.state = SandboxAllocationState::Reserved;
+    reserved.revision = 1;
+    assert_eq!(
+        observe(Evidence::Catalog(reserved)).await,
+        Receipt::Recorded
+    );
+    let evidence = Evidence::Catalog(allocation.clone());
+    assert_eq!(observe(evidence.clone()).await, Receipt::Recorded);
+    let permit = ExecutorPermit {
+        assignment: assignment.clone(),
+        evidence,
+    };
+    let prepare = async || {
+        client
+            .query::<PrepareStep>(
+                Address::ActionRun(row.run.key),
+                None,
+                PrepareStep {
+                    run: row.run.clone(),
+                    job: 0,
+                    step: 1,
+                    observation: crate::actions::plan::Observation {
+                        failed: true,
+                        runner: [("os".into(), "Linux".into())].into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+    };
+    assert_eq!(
+        prepare().await.unwrap().output.unwrap()["run"],
+        "echo 1-Linux"
+    );
+    let signed = |sequence, result| {
+        let mut report = Report {
+            valid_until_ms: unix_now_ms().unwrap()
+                + if expire && sequence == 1 {
+                    2000
+                } else {
+                    60_000
+                },
+            assignment: assignment.clone(),
+            sequence,
+            result,
+            signature: vec![],
+        };
+        report.signature = signer
+            .sign(&report.message(&permit).unwrap())
+            .to_bytes()
+            .to_vec();
+        report
+    };
+    let send = async |report| {
+        client
+            .command::<Report>(repository, identity(), report)
+            .await
+    };
+    let mut altered = signed(1, None);
+    altered.result = Some(Default::default());
+    assert!(matches!(send(altered).await, Err(Error::RequestConflict)));
+    assert!(send(signed(1, None)).await.unwrap().output.is_some());
+    assert!(matches!(
+        send(signed(1, None)).await,
+        Err(Error::RequestConflict)
+    ));
+    if expire {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while lookup().await.permitted.contains(&0) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            send(signed(2, None)).await,
+            Err(Error::RequestConflict)
+        ));
+        assert!(matches!(
+            send(signed(2, Some(Default::default()))).await,
+            Err(Error::RequestConflict)
+        ));
+    } else {
+        let failure = crate::actions::plan::Observation {
+            failed: true,
+            ..Default::default()
+        };
+        assert!(
+            send(signed(2, Some(failure)))
+                .await
+                .unwrap()
+                .output
+                .is_none()
+        );
+        assert!(matches!(
+            send(signed(3, None)).await,
+            Err(Error::RequestConflict)
+        ));
+        let view = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let view = client
+                    .query::<Inspect>(Address::ActionRun(row.run.key), None, row.run.clone())
+                    .await
+                    .unwrap()
+                    .output;
+                if view.permits.contains(&2) {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            view.jobs
+                .iter()
+                .map(|j| j.state.as_str())
+                .collect::<Vec<_>>(),
+            ["failure", "cancelled", "queued"]
+        );
+        assert_eq!(view.permits, [2].into());
+    }
+    assert!(matches!(prepare().await, Err(Error::RequestConflict)));
+    assert_eq!(lookup().await.executing, [0].into());
+    allocation.revision += 1;
+    allocation.state = SandboxAllocationState::Deleted;
+    assert_eq!(
+        observe(Evidence::Catalog(allocation)).await,
+        Receipt::Recorded
+    );
+    assert!(lookup().await.executing.is_empty());
+    stop(node.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
+    use super::repository::actions::permits::{Active, Authority, Evidence};
+    use crate::tests::actions::{public, signed};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::time::Duration;
+
+    let repository = Uuid::now_v7();
+    let source =
+        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let issuer = SigningKey::from_bytes(&[11; 32]);
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let expires = unix_now_ms().unwrap() + 120000;
+    let options = signed(
+        local.path(),
+        &issuer,
+        &key,
+        serde_json::json!({
+            "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),
+            "plan_digest":plan.digest().unwrap(),"image":format!("sha256:{}","5".repeat(64)),
+            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":expires
+        }),
+    );
+    let document = std::fs::read(&options.policy).unwrap();
+    std::fs::write(&options.signature, key.sign(&document).to_bytes()).unwrap();
+    assert!(enrollment::Enrollment::load(&options).await.is_err());
+    std::fs::write(&options.signature, issuer.sign(&document).to_bytes()).unwrap();
+    let mut wrong = options.clone();
+    wrong.release_key = public(&issuer);
+    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
+    let mut wrong = options.clone();
+    wrong.server_source = "0".repeat(40);
+    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
+    let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
+    let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
+    let host = application::RepositoryHost {
+        executor: Some(executor.clone()),
+        node: application::OwnerNode {
+            name: "runner".into(),
+            advertise: "localhost".into(),
+            generation: "1".into(),
+        },
+        source_work,
+    };
+    let application = application::compiled(Some(Arc::new(host))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // The local node has no container service. Stop at the durable open
+    // intent. The Linux probe exercises the actual provider operations.
+    let node = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        application,
+    )
+    .await;
+    let client = &node.client;
+    client.initialize(repository).await.unwrap();
+    let other = submit(client, repository, &source.replace("hi", "different")).await;
+    assert!(other.run.enrollment.is_none());
+    // Planning must not consume the only physical execution slot.
+    assert_eq!(other.permitted, [0].into());
+    let row = submit(client, repository, source).await;
+    assert_eq!(row.permitted, [0].into());
+    assert!(executor.authorizes(&row.run, unix_now_ms().unwrap()));
+    assert!(!executor.authorizes(&row.run, expires));
+    let mut moved = row.run.clone();
+    moved.owner_epoch += 1;
+    assert!(!executor.authorizes(&moved, unix_now_ms().unwrap()));
+    let mut later = row.run.clone();
+    later.commit = "b".repeat(40);
+    assert!(executor.approve(&later, unix_now_ms().unwrap()).is_none());
+
+    // Reusing a plan across commits requires a new, explicitly scoped signature.
+    let mut policy: serde_json::Value = serde_json::from_slice(&document).unwrap();
+    let load = async |document: &serde_json::Value| {
+        let bytes = serde_json::to_vec(document).unwrap();
+        std::fs::write(&options.policy, &bytes).unwrap();
+        std::fs::write(&options.signature, issuer.sign(&bytes).to_bytes()).unwrap();
+        enrollment::Enrollment::load(&options).await
+    };
+    policy["trusted_branch"] =
+        serde_json::json!({"reference":row.run.reference,"path":row.run.path});
+    assert!(load(&policy).await.is_err());
+    policy.as_object_mut().unwrap().remove("commit");
+    let branch = load(&policy).await.unwrap();
+    let now = unix_now_ms().unwrap();
+    assert!(!branch.authorizes(&row.run, now));
+    later.enrollment = Some(branch.approve(&later, now).unwrap().to_owned());
+    assert!(branch.authorizes(&later, now));
+    assert!(!branch.authorizes(&later, expires));
+    assert!(branch.approve(&moved, now).is_none());
+    assert!(branch.approve(&other.run, now).is_none());
+    later.reference.push_str("-fork");
+    assert!(!branch.authorizes(&later, now));
+    later.reference = row.run.reference.clone();
+    later.path.push_str(".yml");
+    assert!(!branch.authorizes(&later, now));
+    policy["trusted_branch"]["include_updates"] = true.into();
+    assert!(load(&policy).await.is_err());
+    policy["trusted_branch"]["include_updates"] = false.into();
+    policy["trusted_branch"]["on_pull_request"] = true.into();
+    let pull = load(&policy).await.unwrap();
+    assert!(pull.approve(&row.run, now).is_none());
+    assert!(!pull.automatic_policy().unwrap().include_updates);
+    policy["trusted_branch"]["include_updates"] = true.into();
+    assert!(
+        load(&policy)
+            .await
+            .unwrap()
+            .automatic_policy()
+            .unwrap()
+            .include_updates
+    );
+    policy["trusted_branch"]["on_push"] = true.into();
+    assert!(load(&policy).await.is_err());
+    for (reference, path) in [
+        ("refs/tags/main", ".github/workflows/ci.yml"),
+        ("refs/heads/*", ".github/workflows/ci.yml"),
+        ("refs/heads/main", ".github/workflows/nested/ci.yml"),
+        ("refs/heads/main", ".github/workflows/ci.txt"),
+    ] {
+        policy["trusted_branch"] = serde_json::json!({"reference":reference,"path":path});
+        assert!(load(&policy).await.is_err());
+    }
+    policy.as_object_mut().unwrap().remove("trusted_branch");
+    assert!(load(&policy).await.is_err());
+    let permit = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut active = client
+                .query::<Active>(repository, None, row.run.clone())
+                .await
+                .unwrap()
+                .output;
+            if let Some(permit) = active.pop() {
+                break permit;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(permit.evidence, Evidence::Open));
+    assert_eq!(permit.assignment.executor, public(&key));
+    let mut assignment = permit.assignment;
+    let (_, lease) = client
+        .query::<Authority>(repository, None, assignment.clone())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(lease.sequence, 0);
+    assert!(lease.until <= expires && lease.until > unix_now_ms().unwrap());
+    assignment.executor = public(&issuer);
+    assert!(matches!(
+        client
+            .query::<Authority>(repository, None, assignment)
+            .await,
+        Err(Error::RequestConflict)
+    ));
+    assert!(
+        client
+            .query::<Active>(repository, None, other.run)
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
+    stop(node.node).await;
 }

@@ -253,6 +253,8 @@ pub(crate) enum Error {
     AttachmentAdmission(#[source] crate::transfer_admission::Error),
     #[error("Release tag publication failed")]
     Release(#[source] Box<crate::git::receive::ReceiveError>),
+    #[error("Actions source publication failed")]
+    ActionSource(#[source] Box<crate::git::receive::ReceiveError>),
     #[error("Pull request merge failed")]
     Merge(#[source] Box<crate::git::receive::ReceiveError>),
     #[error("Pull request merge object construction failed")]
@@ -351,6 +353,7 @@ impl IntoResponse for Error {
                     | Self::MergeObject(_)
                     | Self::InitialCommit(_)
                     | Self::InitialCommitObject(_)
+                    | Self::ActionSource(_)
                     | Self::Release(_)
                     | Self::ReleaseAssetIo(_)
                     | Self::ReleaseAssetCoordination(_)
@@ -993,6 +996,11 @@ impl IntoResponse for Error {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "merge_failed",
                 "The merge may have completed. Reload the pull request before retrying the same submission",
+            ),
+            Self::ActionSource(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "actions_source_pending",
+                "Retry the same request to confirm the workflow source transaction",
             ),
             Self::Release(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,

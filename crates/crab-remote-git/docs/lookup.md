@@ -20,6 +20,11 @@ stored manifest/ref journal or infer current authority from a locator. Product
 callers capture the Capsule view through crab-read and own freshness and remote
 retention. Empty captures open, but selecting a snapshot returns `EmptyRepository`.
 
+Call `RepositoryOptions::without_ref_namespace` before opening to omit a
+reserved ref and its descendants from symbolic HEAD, ref listings and
+ordinary revision resolution. Both indexed and graphless reads use the
+filtered roots. The caller still controls retained reads and pack access.
+
 Snapshot constructors retain explicitly supplied commit-graph/path-state indexes
 only for their exact materialized Git state. Loading a graph shares the normal
 identity, integrity and admission checks; a journal ref change discards stale

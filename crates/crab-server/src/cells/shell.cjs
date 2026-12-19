@@ -1,0 +1,312 @@
+// Runs inside the enrolled image. Only a bounded observation goes to the
+// managed stdout stream. The command never receives the signing key.
+"use strict";
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { createHash } = require("node:crypto");
+const { spawn } = require("node:child_process");
+const { first, runner, until: initial } = JSON.parse(process.argv[1]);
+const started = performance.now();
+const epoch = Date.now();
+let until = initial;
+let stepDeadline = Infinity;
+const ticket = join(process.env.TMPDIR, "lease");
+const root = fs.mkdtempSync(join(process.env.TMPDIR, "crab-"));
+const workspace = join(root, "workspace");
+fs.mkdirSync(workspace);
+function requireValid(condition) {
+    if (!condition) throw new Error("incomplete Actions observation");
+}
+
+let bytes = 0;
+function read(path, limit) {
+    const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+        const stat = fs.fstatSync(fd);
+        requireValid(stat.isFile() && stat.size <= limit);
+        const data = Buffer.alloc(stat.size);
+        requireValid(fs.readSync(fd, data) === data.length && fs.fstatSync(fd).size === data.length);
+        return data;
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function entries(path) {
+    const values = Object.create(null);
+    for (const line of new TextDecoder("utf8", { fatal: true }).decode(read(path, 2048)).split(/\r?\n/)) {
+        if (!line) continue;
+        const i = line.indexOf("=");
+        requireValid(i > 0 && /^[a-zA-Z_][a-zA-Z_0-9-]*$/.test(line.slice(0, i)) && !line.includes("\0"));
+        values[line.slice(0, i)] = line.slice(i + 1);
+    }
+    return values;
+}
+
+// A wall clock rollback must not give a disconnected process extra time.
+// Never revive a missed deadline, even with a valid delayed heartbeat.
+function remaining() {
+    const now = Math.max(Date.now(), epoch + performance.now() - started);
+    requireValid(Number.isSafeInteger(until) && now < until - 5000 && performance.now() < stepDeadline);
+    if (first.guard && fs.existsSync(ticket)) {
+        const [expiry, signature] = JSON.parse(read(ticket, 512));
+        requireValid(Number.isSafeInteger(expiry));
+        if (expiry > until) {
+            const { key, scope } = first.guard;
+            const message = Buffer.from("crab/actions/lease/v1/" + scope + "/" + expiry);
+            const der = Buffer.from("302a300506032b6570032100" + key, "hex");
+            const valid = require("node:crypto").verify(null, message,
+                { key: der, format: "der", type: "spki" }, Buffer.from(signature));
+            requireValid(valid);
+            until = expiry;
+        }
+    }
+    return until - now - 5000;
+}
+
+let files, count, hashed;
+let checkedOut = false;
+function inventory(dir, depth, suffixes) {
+    requireValid(depth <= 16);
+    const stream = fs.opendirSync(join(workspace, dir));
+    try {
+        let entry;
+        while ((entry = stream.readSync())) {
+            const file = join(dir, entry.name);
+            if (checkedOut && file === ".git" && entry.isDirectory()) continue;
+            requireValid(++count <= 2304 && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
+            if (entry.isDirectory()) inventory(file, depth + 1, suffixes);
+            else {
+                requireValid(entry.isFile());
+                const path = join(workspace, file);
+                const limit = 20 * 1024 * 1024 - bytes;
+                // Count every path and byte, even when the next expression
+                // cannot select this file. Never serialize a truncated match.
+                if (suffixes && !suffixes.some(s => file.endsWith(s))) {
+                    const stat = fs.lstatSync(path);
+                    requireValid(stat.isFile() && stat.size <= limit);
+                    bytes += stat.size;
+                    continue;
+                }
+                requireValid(++hashed <= 160);
+                const data = read(path, limit);
+                bytes += data.length;
+                files[file] = [...createHash("sha256").update(data).digest()];
+            }
+        }
+    } finally {
+        stream.closeSync();
+    }
+}
+
+// A slot is written only after the parent persists the previous observation
+// and verifies the lease again. Each rename publishes a complete slot.
+function receive(index) {
+    const slot = join(process.env.TMPDIR, "step-" + index);
+    while (remaining() > 0) {
+        if (fs.existsSync(slot)) {
+            const data = read(slot, 65536);
+            if (data.at(-1) === 10) return JSON.parse(data);
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+    throw new Error("step authorization timed out");
+}
+
+let log, totals;
+let jobBytes = 0;
+function emit(value) {
+    const data = Buffer.from(JSON.stringify(value) + "\n");
+    let offset = 0;
+    while (offset < data.length) {
+        const written = fs.writeSync(1, data, offset, data.length - offset);
+        requireValid(written > 0);
+        offset += written;
+    }
+}
+
+function emptyStream() {
+    return { bytes: 0, lines: [] };
+}
+// Compare complete lines, including partial writes across pipe reads. Only
+// allowlisted indices and redaction markers enter the managed output spool.
+function capture(stream, name, reject) {
+    const channel = log[name];
+    let length = 0;
+    let pending = Buffer.alloc(0);
+    let oversized = false;
+    const finish = () => {
+        channel.bytes += length;
+        length = 0;
+        const index = oversized ? -1 : (first.log_lines ?? []).findIndex(line => pending.equals(Buffer.from(line)));
+        channel.lines.push(index < 0 ? null : index);
+        // Flush one full stream only. The other pipe can still hold an
+        // incomplete line, which must not be matched or counted twice.
+        if (channel.lines.length === 256) {
+            requireValid(log.part < 7);
+            const chunk = { part: log.part++, exit: null, stdout: emptyStream(), stderr: emptyStream() };
+            chunk[name] = channel;
+            emit({ chunk });
+            channel.lines = [];
+            channel.bytes = 0;
+        }
+        pending = Buffer.alloc(0);
+        oversized = false;
+    };
+    function consume(chunk) {
+        totals[name] += chunk.length;
+        jobBytes += chunk.length;
+        requireValid(totals[name] <= 4 * 1024 * 1024 && jobBytes <= 16 * 1024 * 1024);
+        for (let start = 0; start < chunk.length;) {
+            const end = chunk.indexOf(10, start);
+            const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+            length += part.length + Number(end >= 0);
+            oversized ||= pending.length + part.length > 128;
+            if (!oversized) pending = Buffer.concat([pending, part]);
+            if (end < 0) break;
+            finish();
+            start = end + 1;
+        }
+    }
+    stream.on("data", chunk => {
+        try { consume(chunk); } catch (error) { stream.destroy(); reject(error); }
+    });
+    stream.on("error", reject);
+    stream.on("end", () => {
+        try { if (length) finish(); } catch (error) { reject(error); }
+    });
+}
+
+async function run(command, args, env, input) {
+    remaining();
+    // Give each command its own process group. If the parent or Repository
+    // disappears, stop the group locally without waiting for a cancel RPC.
+    const child = spawn(command, args, {
+        cwd: workspace, env, detached: true,
+        stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+    const stop = () => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    let expired = false;
+    const timer = setInterval(() => {
+        try { remaining(); }
+        catch { expired = true; stop(); }
+    }, 200);
+    try {
+        const status = await new Promise((resolve, reject) => {
+            child.on("error", reject);
+            child.on("exit", stop);
+            child.on("close", resolve);
+            capture(child.stdout, "stdout", reject);
+            capture(child.stderr, "stderr", reject);
+            if (input) {
+                child.stdin.on("error", reject);
+                child.stdin.end(input);
+            }
+        });
+        requireValid(status !== null && !expired);
+        remaining();
+        return status;
+    } finally {
+        clearInterval(timer);
+        stop();
+    }
+}
+
+let bin;
+async function execute(step, index, output, environment) {
+    if (step.uses?.startsWith("actions/checkout@")) {
+        // A self-contained shallow pack contains only this approved tree.
+        // Disable templates, local filters and network fallback.
+        const { commit, chunks, sha256 } = first.source;
+        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 64);
+        const pack = Buffer.concat(Array.from({length: chunks}, (_, i) =>
+            read(join(process.env.TMPDIR, "pack-" + i), 128 * 1024)));
+        requireValid(createHash("sha256").update(pack).digest("hex") === sha256);
+        requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
+        const git = async (args, input) => requireValid(await run("/usr/bin/git", args, {
+            ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
+        }, input) === 0);
+        await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
+        await git(["index-pack", "--stdin"], pack);
+        fs.writeFileSync(join(workspace, ".git/shallow"), commit + "\n");
+        await git(["checkout", "--quiet", "--detach", commit]);
+        checkedOut = true;
+        fs.writeFileSync(output, "commit=" + commit + "\n");
+        return 0;
+    }
+    const env = { ...process.env, ...step.env, GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: output, GITHUB_ENV: environment };
+    if (bin) env.PATH = bin + ":" + env.PATH;
+    if (step.uses?.startsWith("actions/setup-node@")) {
+        requireValid(String(step.with["node-version"]) === "22");
+        const path = join(root, "path-" + index);
+        fs.writeFileSync(path, "");
+        const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {
+            ...env, GITHUB_PATH: path, RUNNER_TEMP: root, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
+            "INPUT_NODE-VERSION": "22", INPUT_ARCHITECTURE: process.arch,
+        });
+        if (status === 0) {
+            const tool = "/probe/cache/tool_cache/node/22.24.0/" + process.arch + "/bin";
+            requireValid(read(path, 512).toString().trim() === tool);
+            const value = read(output, 2048).toString();
+            const version = /^node-version<<(ghadelimiter_[a-f0-9-]+)\n(v22\.24\.0)\n\1\n$/.exec(value);
+            requireValid(version);
+            bin = tool;
+            fs.writeFileSync(output, "node-version=" + version[2] + "\n");
+        }
+        return status;
+    }
+    const shell = step.shell || "bash";
+    requireValid(typeof step.run === "string" && (shell === "bash" || shell === "sh"));
+    const args = shell === "bash" ? ["--noprofile", "--norc", "-eo", "pipefail"] : ["-e"];
+    return run("/bin/" + shell, [...args, "-c", step.run], env);
+}
+
+async function collect() {
+    let failed = false;
+    const steps = Object.create(null);
+    const env = Object.create(null);
+    requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
+    for (let index = 0; index < first.count; index++) {
+        const { step, id, file_suffixes } = index === 0 ? first : receive(index);
+        totals = { stdout: 0, stderr: 0 };
+        log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
+        if (!step) {
+            if (id) steps[id] = { outcome: "skipped", conclusion: "skipped", outputs: {} };
+        } else {
+            const output = join(root, "output-" + index);
+            const environment = join(root, "env-" + index);
+            fs.writeFileSync(output, "");
+            fs.writeFileSync(environment, "");
+            const minutes = step["timeout-minutes"] ?? 60;
+            requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
+            stepDeadline = performance.now() + minutes * 60000;
+            const status = await execute(step, index, output, environment);
+            log.exit = status;
+            stepDeadline = Infinity;
+            const outcome = status === 0 ? "success" : "failure";
+            const conclusion = status !== 0 && !step["continue-on-error"] ? "failure" : "success";
+            failed ||= conclusion === "failure";
+            if (id) steps[id] = { outcome, conclusion, outputs: entries(output) };
+            for (const [key, value] of Object.entries(entries(environment))) {
+                requireValid(!/^(GITHUB_|RUNNER_|NODE_OPTIONS$)/i.test(key));
+                env[key] = value;
+            }
+        }
+        files = Object.create(null);
+        count = bytes = hashed = 0;
+        inventory("", 0, file_suffixes);
+        const observation = { failed, steps, env, runner, files, file_suffixes };
+        const body = JSON.stringify(observation);
+        remaining();
+        requireValid(Buffer.byteLength(body) <= 32768 && Buffer.byteLength(JSON.stringify({failed, steps, env, runner, files:null})) <= 2048);
+        requireValid(Buffer.byteLength(JSON.stringify(log)) < 4096);
+        emit({ ...observation, log });
+    }
+}
+collect().catch(() => { process.exitCode = 1; });

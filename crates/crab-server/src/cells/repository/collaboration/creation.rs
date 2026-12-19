@@ -76,11 +76,21 @@ pub(crate) enum Failure {
     ExistingPull(u64),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Comparison {
     pub base_oid: String,
     pub head_oid: String,
+}
+
+#[cfg(test)]
+impl Comparison {
+    pub(crate) fn fixture() -> Self {
+        Self {
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

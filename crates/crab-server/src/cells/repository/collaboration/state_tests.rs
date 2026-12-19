@@ -79,7 +79,8 @@ fn input(kind: SubjectKind) -> Input {
         can_triage: false,
         can_post_locked: false,
         can_mark_duplicate: false,
-        reopen_available: kind == SubjectKind::Pull,
+        reopen_comparison: (kind == SubjectKind::Pull)
+            .then(crate::cells::repository::collaboration::creation::Comparison::fixture),
         version: 1,
         state: State::Closed,
         reason: None,

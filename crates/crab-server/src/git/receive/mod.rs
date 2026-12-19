@@ -20,6 +20,7 @@ use crate::{
     server::Server,
 };
 
+mod action_push;
 pub(crate) mod fence;
 mod fork_lfs;
 mod fork_merge;
@@ -29,7 +30,7 @@ mod push_attribution;
 mod recent_pushes;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
 pub(crate) use publish::file_command_committed;
-pub(crate) use publish::repository_options;
+pub(crate) use publish::{ActionSource, repository_options};
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
@@ -369,6 +370,59 @@ pub(crate) async fn publish_suggestion_objects(
     .await
 }
 
+async fn generated_pack(
+    server: &Server,
+    objects: Vec<(gix_object::Kind, Vec<u8>)>,
+    base_pack: Option<crab_remote_git::GeneratedPack>,
+    cancel: &CancellationToken,
+) -> Result<(crate::local_disk::StagingDirectory, std::fs::File)> {
+    if base_pack
+        .as_ref()
+        .is_some_and(|pack| pack.size() > MAX_BODY)
+    {
+        return Err(ReceiveError::TooLarge);
+    }
+    // The pack holds only these objects and the base pack, so reserve
+    // their size, not the receive limit; capsule scratch grows the
+    // reservation as it needs. An 8 GiB reservation per browser edit
+    // would starve concurrent publications of local staging.
+    let raw = objects
+        .iter()
+        .map(|(_, data)| data.len() as u64)
+        .chain(base_pack.as_ref().map(|pack| pack.size()))
+        .fold(0u64, u64::saturating_add);
+    let reserved = raw
+        .saturating_add(raw / 64)
+        .saturating_add(GENERATED_PACK_OVERHEAD);
+    let directory = server.local_staging.create(reserved, cancel).await?;
+    let path = directory.path().join("generated.pack");
+    let pack_path = path.clone();
+    let packing_cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
+        let inputs = objects
+            .iter()
+            .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
+        let cancelled = || packing_cancel.is_cancelled();
+        if let Some(pack) = base_pack {
+            let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
+            crab_git::pack_writer::append_objects(
+                output,
+                &mut input,
+                pack.size(),
+                inputs,
+                MAX_BODY,
+                cancelled,
+            )
+        } else {
+            crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
+        }
+    })
+    .await??;
+    let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
+    Ok((directory, file))
+}
+
 async fn publish_generated_objects(
     server: Arc<Server>,
     principal: Principal,
@@ -477,53 +531,8 @@ async fn publish_generated_objects(
                     }
                     _ => (objects, None, None),
                 };
-                if base_pack
-                    .as_ref()
-                    .is_some_and(|pack| pack.size() > MAX_BODY)
-                {
-                    return Err(ReceiveError::TooLarge);
-                }
-                // The pack holds only these objects and the base pack, so reserve
-                // their size, not the receive limit; capsule scratch grows the
-                // reservation as it needs. An 8 GiB reservation per browser edit
-                // would starve concurrent publications of local staging.
-                let raw = objects
-                    .iter()
-                    .map(|(_, data)| data.len() as u64)
-                    .chain(base_pack.as_ref().map(|pack| pack.size()))
-                    .fold(0u64, u64::saturating_add);
-                let reserved = raw
-                    .saturating_add(raw / 64)
-                    .saturating_add(GENERATED_PACK_OVERHEAD);
-                let directory = worker_server
-                    .local_staging
-                    .create(reserved, &worker_cancel)
-                    .await?;
-                let path = directory.path().join("generated.pack");
-                let pack_path = path.clone();
-                let packing_cancel = worker_cancel.clone();
-                tokio::task::spawn_blocking(move || {
-                    let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
-                    let inputs = objects
-                        .iter()
-                        .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
-                    let cancelled = || packing_cancel.is_cancelled();
-                    if let Some(pack) = base_pack {
-                        let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
-                        crab_git::pack_writer::append_objects(
-                            output,
-                            &mut input,
-                            pack.size(),
-                            inputs,
-                            MAX_BODY,
-                            cancelled,
-                        )
-                    } else {
-                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
-                    }
-                })
-                .await??;
-                let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
+                let (directory, file) =
+                    generated_pack(&worker_server, objects, base_pack, &worker_cancel).await?;
                 publish::publish_pack(
                     &worker_server,
                     &principal,
@@ -678,6 +687,7 @@ pub(crate) async fn advertise(
     let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
+        .filter(|reference| !super::actions_event_ref(&reference.name))
         .map(|reference| (reference.name, reference.target))
         .collect();
     // Smart HTTP wraps the receive advertisement in a service announcement.

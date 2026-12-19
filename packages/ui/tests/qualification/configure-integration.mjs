@@ -80,7 +80,11 @@ try {
   for (const [provider, name, fields] of providers) {
     await page.getByRole("button", { name: "Add integration" }).click();
     const form = page.getByRole("form", { name: "Add integration" });
-    await form.getByLabel("Provider", { exact: true }).selectOption(provider);
+    await form.getByRole("combobox", { name: "Provider", exact: true }).click();
+    await page
+      .getByRole("listbox")
+      .locator(`[role="option"][data-value="${provider}"]`)
+      .click();
     await form.getByLabel("Check name").fill(name);
     for (const [label, value] of Object.entries(fields)) {
       await form.getByLabel(label, { exact: true }).fill(value);

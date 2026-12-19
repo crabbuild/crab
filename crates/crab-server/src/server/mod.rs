@@ -112,6 +112,7 @@ pub(crate) struct Server {
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) pipelines: crate::api::Pipelines,
+    pub(crate) actions_policy: Option<crate::cells::repository::actions::push::Policy>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) billing: Option<Arc<crate::billing::Billing>>,
@@ -186,6 +187,7 @@ impl Server {
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             pipelines: Default::default(),
+            actions_policy: None,
             webhook_sender: None,
             email: None,
             billing: None,
@@ -731,6 +733,10 @@ pub async fn serve(config: Config) -> Result<()> {
         package_storage,
         oci_token_key,
         pipelines,
+        actions_policy: started
+            .executor
+            .as_ref()
+            .and_then(|host| host.automatic_policy()),
         webhook_sender,
         email,
         billing,
@@ -742,6 +748,12 @@ pub async fn serve(config: Config) -> Result<()> {
         metrics,
         security_audit_scan: Default::default(),
     });
+    if let Some(executor) = started.executor {
+        executor
+            .server
+            .set(Arc::downgrade(&server))
+            .map_err(|_| crate::cells::Error::Invalid("Actions server already installed"))?;
+    }
     let public_app = http::router(server.clone());
     let s3_app = server
         .s3
@@ -804,6 +816,7 @@ pub async fn serve(config: Config) -> Result<()> {
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut source_work = Some(started.source_work);
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
         // node too; readiness probes must not launch maintenance before verification.
@@ -864,6 +877,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   let refresh = server.clone();
                   let (updates, discovery) = tokio::sync::watch::channel(None);
                   background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
+                  if let Some(work) = source_work.take() {
+                      background.spawn(management::action_sources::run(server.clone(), work));
+                  }
                   background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });

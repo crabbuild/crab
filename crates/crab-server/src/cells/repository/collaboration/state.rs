@@ -31,8 +31,8 @@ pub(crate) struct Input {
     pub state: State,
     pub reason: Option<Reason>,
     pub body: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reopen_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_comparison: Option<collaboration::creation::Comparison>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -237,7 +237,7 @@ fn apply(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<O
                 } else {
                     PullState::Closed
                 }),
-                reopen_available: input.reopen_available,
+                reopen_comparison: input.reopen_comparison,
                 title: None,
                 body: None,
                 label_ids: None,

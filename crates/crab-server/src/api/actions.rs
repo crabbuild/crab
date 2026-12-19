@@ -1,14 +1,26 @@
 use std::sync::Arc;
 
+use crate::app::Error;
+use crate::cells::{
+    Address,
+    actions::Inspect,
+    directory::IdentityKey,
+    repository::actions::{self as queue, Decision},
+};
+use crate::git::receive::{ActionSource, ReceiveError, fence::Fence};
+use axum::http::StatusCode;
 use axum::{
     Extension, Json,
     extract::{Path, State},
     response::{IntoResponse, Response},
 };
 use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::read_admission;
+use super::{artifact_content::Capture, read_admission};
+use crate::repository::{Repository, settings};
 use crate::{
     actions,
     app::{self, Result},
@@ -18,6 +30,8 @@ use crate::{
 
 #[derive(Serialize)]
 struct Listing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_request_workflow: Option<queue::gate::Available>,
     commit: Option<String>,
     execution_enabled: bool,
     #[serde(flatten)]
@@ -29,14 +43,32 @@ pub(super) async fn workflows(
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
 ) -> Result<Response> {
-    let repo = app::repository(&server, &principal, &key)?;
-    let Ok(admission) = read_admission::acquire_bulk(&server) else {
+    inspect(&server, &principal, &key, None).await
+}
+
+pub(super) async fn preview(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, filename)): Path<(String, String, String)>,
+    Json(event): Json<actions::plan::Event>,
+) -> Result<Response> {
+    inspect(&server, &principal, &(owner, name), Some((filename, event))).await
+}
+
+async fn inspect(
+    server: &Server,
+    principal: &Principal,
+    key: &(String, String),
+    preview: Option<(String, actions::plan::Event)>,
+) -> Result<Response> {
+    let repo = app::repository(server, principal, key)?;
+    let Ok(admission) = read_admission::acquire_bulk(server) else {
         return Ok(read_admission::busy());
     };
     let cancel = server.cancellation.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let git = repo
-        .open_current(&server, RepositoryOptions::default(), &cancel)
+        .open_current(server, RepositoryOptions::default(), &cancel)
         .await?;
     let (commit, discovery) = if let Some(head) = git.refs().head.as_ref() {
         let revision = Revision::Reference(head.name.clone());
@@ -57,13 +89,569 @@ pub(super) async fn workflows(
     } else {
         (None, actions::Discovery::default())
     };
-    let response = Json(Listing {
-        commit,
-        discovery,
-        execution_enabled: false,
-    })
-    .into_response();
+    let response = if let Some((filename, event)) = preview {
+        let path = format!(".github/workflows/{filename}");
+        if !discovery.contains(&path) {
+            return Err(Error::NotFound);
+        }
+        let reference = git
+            .refs()
+            .head
+            .as_ref()
+            .ok_or(Error::NotFound)?
+            .name
+            .clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            actions::plan::preview(&discovery, &path, event, &reference)
+        })
+        .await
+        .map_err(crate::Error::from)?;
+        match plan {
+            Ok(plan) => {
+                let matched = !plan.jobs.is_empty();
+                let digest = matched
+                    .then(|| plan.digest())
+                    .transpose()
+                    .map_err(Error::Cell)?;
+                Json(json!({
+                    "repository":repo.id, "owner_epoch":repo.ownership_epoch,
+                    "commit":commit, "matched":matched, "plan_digest":digest,
+                    "jobs":plan.jobs, "execution_enabled":false
+                }))
+                .into_response()
+            }
+            Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
+        }
+    } else {
+        let pull_request_workflow = if principal.can_admin(repo.id)
+            && server
+                .actions_policy
+                .as_ref()
+                .is_some_and(|p| p.repository == repo.id && p.include_updates)
+            && let (Some(head), Some(oid)) = (git.refs().head.as_ref(), &commit)
+        {
+            let cell = app::repository_cell(server, &repo)?;
+            let input = (repo.ownership_epoch, head.name.clone(), oid.clone());
+            app::query_output(
+                cell.client
+                    .query::<queue::gate::Available>(repo.id, None, input)
+                    .await,
+            )?
+            .filter(|workflow| discovery.contains(&workflow.path))
+        } else {
+            None
+        };
+        Json(Listing {
+            pull_request_workflow,
+            commit,
+            discovery,
+            execution_enabled: false,
+        })
+        .into_response()
+    };
     Ok(read_admission::retain(response, admission))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Dispatch {
+    submission_id: Uuid,
+    expected_commit: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    #[serde(default)]
+    inputs: serde_json::Map<String, Value>,
+}
+
+fn decision(result: Decision) -> Result<Response> {
+    match result {
+        Decision::Accepted(run) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"run":run,"execution_enabled":run.enrollment.is_some()})),
+        )
+            .into_response()),
+        Decision::Full => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"workflow_queue_full"})),
+        )
+            .into_response()),
+        Decision::Reserved(_) => Err(Error::CellUnavailable),
+        Decision::Conflict => Err(Error::Conflict),
+        Decision::Unprepared => Err(Error::Cell(crate::cells::Error::SchemaUnavailable)),
+    }
+}
+
+pub(super) async fn dispatch(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, filename)): Path<(String, String, String)>,
+    Json(request): Json<Dispatch>,
+) -> Result<Response> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    let actor = app::actor(&member.principal)?;
+    if request.submission_id.is_nil() || !actions::workflow_filename(&filename) {
+        return Err(Error::Invalid("Invalid workflow or submission ID"));
+    }
+    let path = format!(".github/workflows/{filename}");
+    let payload = serde_json::to_vec(&(&path, &request))
+        .map_err(crate::cells::Error::from)
+        .map_err(Error::Cell)?;
+    let binding = queue::Binding {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        actor: IdentityKey {
+            issuer: actor.issuer,
+            subject: actor.subject,
+        },
+        submission: request.submission_id,
+        fingerprint: blake3::hash(&payload).to_string(),
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    // Replay under current authority before resolving a possibly moved ref.
+    if let Some(saved) = app::query_output(
+        cell.client
+            .query::<queue::Submission>(repo.id, None, binding.clone())
+            .await,
+    )? {
+        match saved {
+            Decision::Reserved(commit) => {
+                // A response can disappear after Git commits but before the
+                // Repository schedules the run. Never replan a proven capture.
+                let source = ActionSource::capture(&repo, binding.submission, &commit)
+                    .map_err(source_error)?;
+                if let Some(transaction) = source.receipt(&repo).await.map_err(source_error)? {
+                    let proof = queue::Admit {
+                        binding,
+                        commit,
+                        transaction,
+                    };
+                    let tracker = server.receives.clone();
+                    let result = tracker
+                        .spawn(async move { recover(&server, &principal, &repo, proof).await })
+                        .await
+                        .map_err(|_| Error::CellUnavailable)??;
+                    return decision(result);
+                }
+            }
+            _ => return decision(saved),
+        }
+    }
+    let Ok(_admission) = read_admission::acquire_bulk(&server) else {
+        return Ok(read_admission::busy());
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let capture = Capture::observe(&server, &repo.layout)
+        .await
+        .map_err(crate::Error::from)?;
+    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let (view, git) = repo
+        .open_capsule_repository(&server, options, &cancel)
+        .await?;
+    let head = git.refs().head.as_ref().ok_or(Error::NotFound)?;
+    let selected = request.reference.as_deref().unwrap_or(&head.name);
+    if !selected.starts_with("refs/heads/") {
+        return Err(Error::Invalid("Select a branch with a full reference name"));
+    }
+    let target = git.refs().find(selected).ok_or(Error::NotFound)?;
+    if target.target.to_string() != request.expected_commit {
+        return Err(Error::Conflict);
+    }
+    // The claim and the reader must describe the same Capsule capture.
+    // Observe both GC domains before opening and validate after claiming.
+    let lookup = view
+        .pointer_catalog_lookup(
+            &repo.layout,
+            crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
+        )
+        .map_err(crate::Error::from)?;
+    let retained = capture
+        .retain(&repo.layout, &view, &lookup)
+        .await
+        .map_err(crate::Error::from)?;
+    let pin = retained.pin().map_err(crate::Error::from)?;
+    let operation = git
+        .operation(OperationKind::Tree, &cancel)
+        .await
+        .map_err(crate::Error::from)?;
+    let outcome = async {
+        let snapshot = git
+            .snapshot(&Revision::Reference(head.name.clone()), &operation)
+            .await?;
+        let default = actions::discover(&snapshot, &operation).await?;
+        if !default.contains(&path) {
+            return Ok(None);
+        }
+        let paths = default.paths();
+        if selected == head.name {
+            return Ok(Some((paths, default)));
+        }
+        let selected = git
+            .snapshot(&Revision::Reference(selected.into()), &operation)
+            .await?;
+        Ok(Some((
+            paths,
+            actions::discover(&selected, &operation).await?,
+        )))
+    }
+    .await;
+    let (paths, discovery) = operation
+        .finish(outcome)
+        .await
+        .map_err(crate::Error::from)?
+        .ok_or(Error::NotFound)?;
+    let workflow = path.clone();
+    let reference = selected.to_owned();
+    let plan = match tokio::task::spawn_blocking(move || {
+        actions::plan::manual(&discovery, &workflow, request.inputs, &reference)
+    })
+    .await
+    .map_err(crate::Error::from)?
+    {
+        Ok(plan) => plan,
+        Err(problem) => {
+            return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response());
+        }
+    };
+    pin.ensure_valid().map_err(crate::Error::from)?;
+    let intent = queue::Intent {
+        binding,
+        generation: git.generation(),
+        head: (head.name.clone(), head.target.to_string()),
+        paths,
+        reference: selected.to_owned(),
+        path,
+        commit: request.expected_commit,
+        plan,
+    };
+    let head = head.clone();
+    // A dropped HTTP response cannot abandon ref leases or the claim while
+    // admission is in flight. The server drains this task during shutdown.
+    let tracker = server.receives.clone();
+    let result = tracker
+        .spawn(async move {
+            let result = admit(&server, &principal, &repo, &head, intent, &pin).await;
+            drop(retained);
+            result
+        })
+        .await
+        .map_err(|_| Error::CellUnavailable)??;
+    decision(result)
+}
+
+fn source_error(error: ReceiveError) -> Error {
+    match error {
+        ReceiveError::Settings(error) => *error,
+        ReceiveError::NotFound => Error::NotFound,
+        ReceiveError::BranchChanged => Error::Conflict,
+        error => Error::ActionSource(Box::new(error)),
+    }
+}
+
+async fn authorize(server: &Server, principal: &Principal, repo: &Repository) -> Result<()> {
+    let key = (repo.config.owner.clone(), repo.config.name.clone());
+    let current = app::repository(server, principal, &key)?;
+    if current.id != repo.id
+        || current.ownership_epoch != repo.ownership_epoch
+        || current.identity != repo.identity
+    {
+        return Err(Error::Conflict);
+    }
+    if current.mirror.is_some()
+        || !app::membership(server, principal, &current)
+            .await?
+            .principal
+            .can_write(repo.id)
+        || settings::load_lifecycle(server, &current).await?.archived
+    {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+async fn confirm(server: &Server, repo: &Repository, proof: queue::Admit) -> Result<Decision> {
+    app::command_output(
+        app::repository_cell(server, repo)?
+            .client
+            .command::<queue::Admit>(repo.id, app::mutation_identity()?, proof)
+            .await,
+    )
+}
+
+async fn recover(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    proof: queue::Admit,
+) -> Result<Decision> {
+    settings::with_ruleset_lease::<_, ReceiveError, _, _>(
+        server,
+        settings::RulesetScope::Repository(repo),
+        &server.cancellation,
+        |cancel| async move {
+            authorize(server, principal, repo).await?;
+            if cancel.is_cancelled() {
+                return Err(ReceiveError::Cancelled);
+            }
+            Ok(confirm(server, repo, proof).await?)
+        },
+    )
+    .await
+    .map_err(source_error)
+}
+
+async fn admit(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    head: &crab_remote_git::HeadReference,
+    intent: queue::Intent,
+    pin: &crab_coordination::read_retention_runtime::ReadRetentionPin,
+) -> Result<Decision> {
+    let source = ActionSource::capture(repo, intent.binding.submission, &intent.commit)
+        .map_err(source_error)?;
+    let fence = Fence::start(server, Some(principal), repo, &server.cancellation)
+        .await
+        .map_err(source_error)?;
+    let refs = std::collections::BTreeSet::from([head.name.clone(), intent.reference.clone()]);
+    let binding = intent.binding.clone();
+    let commit = intent.commit.clone();
+    let source = &source;
+    let outcome = source
+        .with_leases(server, repo, refs.clone(), |writers, cancel| async move {
+            authorize(server, principal, repo).await?;
+            let live = repo.ref_view_for_refs(&refs).await?;
+            if live.head() != head.name
+                || live.refs().get(&head.name) != Some(&head.target.to_string())
+                || live.refs().get(&intent.reference) != Some(&intent.commit)
+            {
+                return Err(ReceiveError::BranchChanged);
+            }
+            pin.ensure_valid().map_err(crate::Error::from)?;
+            if cancel.is_cancelled() {
+                return Err(ReceiveError::Cancelled);
+            }
+            let binding = intent.binding.clone();
+            let expected = intent.commit.clone();
+            let reservation = app::command_output(
+                app::repository_cell(server, repo)?
+                    .client
+                    .command::<queue::Reserve>(repo.id, app::mutation_identity()?, intent)
+                    .await,
+            )?;
+            let Decision::Reserved(commit) = reservation else {
+                return Ok(reservation);
+            };
+            if commit != expected {
+                return Err(ReceiveError::BranchChanged);
+            }
+            let transaction = Box::pin(source.publish(
+                server,
+                repo,
+                fence.as_ref(),
+                &writers,
+                &cancel,
+                Vec::new(),
+            ))
+            .await?;
+            let proof = queue::Admit {
+                binding,
+                commit,
+                transaction,
+            };
+            Ok(confirm(server, repo, proof).await?)
+        })
+        .await;
+    // An identical request can win the plan lease after our initial read.
+    // Only the matching committed pair can resolve an attempted marker.
+    if let Err(ReceiveError::Metadata(crab_metadata::error::MetadataError::PlanAlreadyAttempted {
+        ..
+    })) = &outcome
+        && let Some(transaction) = source.receipt(repo).await.map_err(source_error)?
+    {
+        return recover(
+            server,
+            principal,
+            repo,
+            queue::Admit {
+                binding,
+                commit,
+                transaction,
+            },
+        )
+        .await;
+    }
+    outcome.map_err(source_error)
+}
+
+pub(super) async fn cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, run)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    app::actor(&member.principal)?;
+    let request = queue::CancelRun {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        run,
+    };
+    let cell = app::repository_cell(&server, &repo)?;
+    match app::command_output(
+        cell.client
+            .command::<queue::CancelRun>(repo.id, app::mutation_identity()?, request)
+            .await,
+    )? {
+        queue::CancelResult::Missing => Err(Error::NotFound),
+        queue::CancelResult::Accepted => Ok(StatusCode::ACCEPTED),
+        queue::CancelResult::Finished => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LogCursor {
+    #[serde(default)]
+    cursor: usize,
+}
+
+pub(super) async fn logs(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id, job)): Path<(String, String, Uuid, String)>,
+    axum::extract::Query(query): axum::extract::Query<LogCursor>,
+) -> Result<Response> {
+    use crate::cells::action_logs::Page;
+    let path = (owner, name);
+    let repo = app::repository(&server, &principal, &path)?;
+    let member = app::membership(&server, &principal, &repo).await?;
+    if !member.principal.can_write(repo.id) {
+        return Err(Error::Forbidden);
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
+        .filter(|e| {
+            !e.pending
+                && e.run.enrollment.is_some()
+                && e.run.key.repository == repo.id
+                && e.run.owner_epoch == repo.ownership_epoch
+        })
+        .ok_or(Error::NotFound)?;
+    let target = Address::ActionRun(entry.run.key);
+    let page = Page {
+        run: entry.run,
+        job,
+        cursor: query.cursor,
+    };
+    let value = app::query_output(cell.client.query::<Page>(target, None, page).await)?
+        .ok_or(Error::NotFound)?;
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id
+        || current.ownership_epoch != repo.ownership_epoch
+        || !app::membership(&server, &principal, &current)
+            .await?
+            .principal
+            .can_write(repo.id)
+    {
+        return Err(Error::Forbidden);
+    }
+    Ok(Json(value).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoryPage {
+    before: Option<Uuid>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn history(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+    axum::extract::Query(page): axum::extract::Query<HistoryPage>,
+) -> Result<Response> {
+    let repo = app::repository(&server, &principal, &path)?;
+    let limit = page.limit.unwrap_or(20);
+    if !(1..=20).contains(&limit) {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    let request = queue::History {
+        repository: repo.id,
+        epoch: repo.ownership_epoch,
+        before: page.before,
+        limit,
+    };
+    let value = app::query_output(
+        cell.client
+            .query::<queue::History>(repo.id, None, request)
+            .await,
+    )?;
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
+        return Err(Error::NotFound);
+    }
+    Ok(Json(value).into_response())
+}
+
+pub(super) async fn run(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<Json<Value>> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
+        .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
+        .ok_or(Error::NotFound)?;
+    if entry.phase() == "check_limit" {
+        return Ok(Json(json!({
+            "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
+        })));
+    }
+    let superseded_by = entry.superseded_by();
+    if entry.cancelling() {
+        return Ok(Json(
+            json!({"run":entry.run,"status":"cancelling","superseded_by":superseded_by,"execution_enabled":false}),
+        ));
+    }
+    if entry.pending {
+        return Ok(Json(
+            json!({"run":entry.run,"status":"pending","execution_enabled":entry.run.enrollment.is_some()}),
+        ));
+    }
+    let target = Address::ActionRun(entry.run.key);
+    let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
+    let reserved_jobs: Vec<_> = view
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, job)| job.state == "queued" && entry.permitted.contains(i))
+        .map(|(_, job)| &job.id)
+        .collect();
+    let executor_jobs: Vec<_> = view
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| entry.executing.contains(i))
+        .map(|(_, job)| &job.id)
+        .collect();
+    let pending = view.status == "queued" && !entry.permitted.is_subset(&view.permits);
+    Ok(Json(json!({
+        "run":view.run, "status":view.status, "superseded_by":superseded_by,
+        "jobs":view.jobs, "reserved_jobs":reserved_jobs, "permits_pending":pending,
+        "executor_jobs":executor_jobs, "source":entry.source,
+        "execution_enabled":view.run.enrollment.is_some()
+    })))
 }
 
 #[cfg(test)]

@@ -1,0 +1,761 @@
+import { Logs } from "./logs";
+import { useState } from "react";
+import {
+  CheckCircle2,
+  CircleDashed,
+  CircleX,
+  GitBranch,
+  GitCommitHorizontal,
+  Workflow,
+} from "lucide-react";
+import { Link } from "@/components/navigation/link";
+import { Result } from "@/components/request/result";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
+import { useRequestLifetime } from "@/lib/request-lifetime";
+import { repoHref } from "@/lib/repository-route";
+
+interface Props {
+  repo: Repository;
+  csrf: string;
+}
+interface WorkflowFile {
+  path: string;
+  diagnostic: string | null;
+}
+interface Discovery {
+  workflows: WorkflowFile[];
+  diagnostic: string | null;
+  commit: string | null;
+}
+interface Source {
+  path: string;
+  reference: string;
+  commit: string;
+  queued_ms: number;
+}
+interface Summary extends Source {
+  id: string;
+  trigger: "push" | "merge_group" | "pull_request" | "workflow_dispatch";
+  status: string;
+  execution_enabled: boolean;
+}
+interface History {
+  runs: Summary[];
+  next: string | null;
+}
+interface Job {
+  id: string;
+  state: string;
+  runner: string;
+  needs: string[];
+}
+interface Detail {
+  run: Source & {
+    push: { previous: string | null } | null;
+    pull?: {
+      number: number;
+      activity?: string | { merge_group: { publication: { prefix: string } } };
+      base_oid: string;
+      head_oid: string;
+    };
+  };
+  status: string;
+  jobs?: Job[];
+  executor_jobs?: string[];
+  execution_enabled: boolean;
+}
+interface Preview {
+  commit: string;
+  matched: boolean;
+  plan_digest: string | null;
+  jobs: Job[];
+}
+function active(status: string) {
+  return ["queued", "executing", "pending", "cancelling"].includes(status);
+}
+
+function Status({ status }: { status: string }) {
+  const failed = [
+    "failure",
+    "invalid_workflow",
+    "timed_out",
+    "check_limit",
+  ].includes(status);
+  const Icon =
+    status === "success" ? CheckCircle2 : failed ? CircleX : CircleDashed;
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+      <Icon
+        size={15}
+        aria-hidden="true"
+        className={
+          failed
+            ? "text-destructive"
+            : status === "success"
+              ? "text-success"
+              : "text-muted-foreground"
+        }
+      />
+      {status === "executing"
+        ? "executor assigned"
+        : status.replaceAll("_", " ")}
+    </span>
+  );
+}
+
+function Revision({ source }: { source: Source }) {
+  const date = new Date(source.queued_ms);
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      <span className="inline-flex min-w-0 items-center gap-1">
+        <GitBranch size={14} aria-hidden="true" />
+        <span className="truncate">
+          {source.reference.replace(/^refs\/heads\//, "")}
+        </span>
+      </span>
+      <span
+        className="inline-flex items-center gap-1 font-mono"
+        title={source.commit}
+      >
+        <GitCommitHorizontal size={14} aria-hidden="true" />
+        {source.commit.slice(0, 8)}
+      </span>
+      <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
+    </div>
+  );
+}
+
+function headers(repo: Repository, csrf: string) {
+  return {
+    "X-CSRF-Token": csrf,
+    "X-Crab-Repository-Id": repo.id,
+    "Content-Type": "application/json",
+  };
+}
+
+function WorkflowForm({
+  repo,
+  csrf,
+  workflow,
+  commit,
+}: Props & { workflow: WorkflowFile; commit: string }) {
+  const [inputs, setInputs] = useState("{}");
+  const [event, setEvent] = useState("workflow_dispatch");
+  const [branch, setBranch] = useState("");
+  const [activity, setActivity] = useState("opened");
+  const [paths, setPaths] = useState("");
+  const manual = event === "workflow_dispatch";
+  const [pending, setPending] = useState<"plan" | "dispatch">();
+  const [preview, setPreview] = useState<Preview>();
+  const [error, setError] = useState<string>();
+  const [submission, setSubmission] = useState<string>();
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  async function submit(action: "plan" | "dispatch") {
+    let body;
+    if (manual) {
+      let values: unknown;
+      try {
+        values = JSON.parse(inputs);
+      } catch {
+        values = null;
+      }
+      if (!values || typeof values !== "object" || Array.isArray(values)) {
+        setError("Enter workflow inputs as a JSON object.");
+        return;
+      }
+      body =
+        action === "plan"
+          ? { event, inputs: values }
+          : {
+              submission_id: submission ?? crypto.randomUUID(),
+              expected_commit: commit,
+              inputs: values,
+            };
+    } else {
+      if (action !== "plan") return;
+      if (!branch.trim()) {
+        setError("Enter a branch name.");
+        return;
+      }
+      // Spaces can be part of a Git filename. Ignore only blank lines.
+      const names =
+        event === "merge_group" ? [] : paths.split("\n").filter(Boolean);
+      if (names.length > 300) {
+        setError("A preview accepts up to 300 changed paths.");
+        return;
+      }
+      const changed_paths = names.length ? names : undefined;
+      body =
+        event === "push"
+          ? { event, branch, changed_paths }
+          : event === "merge_group"
+            ? { event, base: branch }
+            : { event, base: branch, activity, changed_paths };
+    }
+    const lifetime = capture();
+    setPending(action);
+    setPreview(undefined);
+    setError(undefined);
+    try {
+      // A preview must never allocate a submission or change a retry identity.
+      if (body.submission_id) setSubmission(body.submission_id);
+      const file = encodeURIComponent(
+        workflow.path.slice(".github/workflows/".length),
+      );
+      const response = await lifetime.fetch(
+        endpoint(repo, `actions/workflows/${file}/${action}`),
+        {
+          method: "POST",
+          headers: headers(repo, csrf),
+          body: JSON.stringify(body),
+        },
+      );
+      if (response.status === 422) {
+        const issue: {
+          path: string;
+          line?: number;
+          reason: string;
+          remediation: string;
+        } = await lifetime.read(() => response.json());
+        setSubmission(undefined);
+        setError(
+          `${issue.path}${issue.line ? " line " + issue.line : ""} — ${issue.reason}. ${issue.remediation}`,
+        );
+        return;
+      }
+      if (!response.ok) {
+        if (action === "plan") throw new Error();
+        if (response.status < 500) setSubmission(undefined);
+        setError(
+          response.status === 409
+            ? "The workflow or branch changed. Refresh before dispatching."
+            : response.status === 429
+              ? "The workflow queue is full. Try again later."
+              : `Could not confirm submission (HTTP ${response.status}). Check run history before retrying.`,
+        );
+        return;
+      }
+      if (action === "plan") {
+        const plan: Preview = await lifetime.read(() => response.json());
+        if (plan.commit !== commit) {
+          setError(
+            "The default branch moved. Refresh to preview its latest commit.",
+          );
+          return;
+        }
+        setPreview(plan);
+        return;
+      }
+      const result: { run: { key: { run: string } } } = await lifetime.read(
+        () => response.json(),
+      );
+      navigate(repoHref(repo, { view: "actions", run: result.run.key.run }));
+    } catch {
+      if (lifetime.current())
+        setError(
+          action === "plan"
+            ? "Could not preview this workflow. No run was submitted."
+            : "Submission unconfirmed. Retry this request to recover the same run.",
+        );
+    } finally {
+      if (lifetime.current()) setPending(undefined);
+    }
+  }
+  return (
+    <div className="grid gap-3 border-t p-4">
+      <fieldset
+        className="grid min-w-0 gap-3 text-sm"
+        disabled={!!submission || !!pending}
+        onChange={() => {
+          setPreview(undefined);
+          setError(undefined);
+        }}
+      >
+        <label className="grid gap-1">
+          Workflow event
+          <select
+            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2"
+            value={event}
+            onChange={(e) => setEvent(e.target.value)}
+          >
+            <option value="workflow_dispatch">Manual dispatch</option>
+            <option value="push">Push preview</option>
+            <option value="pull_request">Pull request preview</option>
+            <option value="merge_group">Merge queue preview</option>
+          </select>
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Uses the default branch definition at{" "}
+          <code>{commit.slice(0, 8)}</code>.{" "}
+          {manual
+            ? "Execution requires an approved runner."
+            : "Preview only. This event cannot start a run here."}
+        </p>
+        {manual ? (
+          <label className="grid gap-1">
+            Workflow inputs (JSON)
+            <Textarea
+              className="font-mono"
+              spellCheck={false}
+              value={inputs}
+              onChange={(e) => setInputs(e.target.value)}
+            />
+          </label>
+        ) : (
+          <>
+            <label className="grid gap-1">
+              {event === "push" ? "Pushed branch" : "Base branch"}
+              <Input
+                value={branch}
+                placeholder="main"
+                spellCheck={false}
+                onChange={(e) => setBranch(e.target.value)}
+              />
+            </label>
+            {event === "pull_request" && (
+              <label className="grid gap-1">
+                Pull request activity
+                <select
+                  className="h-8 rounded-md border border-input bg-background px-2"
+                  value={activity}
+                  onChange={(e) => setActivity(e.target.value)}
+                >
+                  <option value="opened">Opened</option>
+                  <option value="reopened">Reopened</option>
+                  <option value="synchronize">New commits</option>
+                </select>
+              </label>
+            )}
+            {event !== "merge_group" && (
+              <label className="grid gap-1">
+                Changed paths
+                <Textarea
+                  value={paths}
+                  className="font-mono"
+                  spellCheck={false}
+                  placeholder="src/main.rs"
+                  onChange={(e) => setPaths(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  For path filters, list every changed file, one per line.
+                </span>
+              </label>
+            )}
+          </>
+        )}
+      </fieldset>
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {manual && (
+          <Button disabled={!!pending} onClick={() => submit("dispatch")}>
+            {pending === "dispatch"
+              ? "Submitting…"
+              : submission
+                ? "Retry submission"
+                : "Run workflow"}
+          </Button>
+        )}
+        {!submission && (
+          <Button
+            variant="outline"
+            disabled={!!pending}
+            onClick={() => submit("plan")}
+          >
+            {pending === "plan" ? "Planning…" : "Preview jobs"}
+          </Button>
+        )}
+      </div>
+      {preview && (
+        <section
+          aria-label="Job preview"
+          className="grid min-w-0 gap-2 border-t pt-3 text-xs"
+        >
+          <p role="status">
+            {preview.matched
+              ? "Preview only. No run was submitted."
+              : "This event does not match the workflow. Check the trigger and filters."}
+          </p>
+          {preview.matched && (
+            <ul className="grid gap-2">
+              {preview.jobs.map((job) => (
+                <li key={job.id} className="grid gap-0.5 wrap-anywhere">
+                  <strong>{job.id}</strong>
+                  <span className="text-muted-foreground">{job.runner}</span>
+                  {job.needs.length > 0 && (
+                    <span>Needs {job.needs.join(", ")}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {preview.plan_digest && (
+            <details>
+              <summary className="cursor-pointer">Plan digest</summary>
+              <code className="mt-1 block break-all select-all">
+                {preview.plan_digest}
+              </code>
+            </details>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Overview({ repo, csrf, before }: Props & { before?: string }) {
+  const files = useRequest<Discovery>(
+    endpoint(repo, "actions/workflows"),
+    repo.id,
+  );
+  const history = useRequest<History>(
+    endpoint(repo, "actions/runs", { before }),
+    repo.id,
+    undefined,
+    {
+      interval: (data) =>
+        data.runs.some((r) => active(r.status)) ? 10000 : null,
+    },
+  );
+  return (
+    <div className="grid items-start gap-6 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
+      <section className="grid min-w-0 gap-3">
+        <h2 className="font-semibold">Workflows</h2>
+        <Result state={files}>
+          {(data) => (
+            <div className="divide-y rounded-lg border">
+              {data.diagnostic ? (
+                <p role="alert" className="p-3">
+                  {data.diagnostic.replaceAll("_", " ")}
+                </p>
+              ) : !data.workflows.length ? (
+                <p className="p-3 text-sm">
+                  Add a YAML workflow to <code>.github/workflows</code> on the
+                  default branch.
+                </p>
+              ) : (
+                data.workflows.map((w) => (
+                  <details key={w.path} className="wrap-anywhere text-sm">
+                    <summary className="cursor-pointer p-3 font-medium">
+                      {w.path.split("/").at(-1)}
+                    </summary>
+                    {w.diagnostic ? (
+                      <p role="alert" className="px-3 pb-3">
+                        {w.diagnostic.replaceAll("_", " ")}
+                      </p>
+                    ) : data.commit &&
+                      repo.access === "write" &&
+                      !repo.archived ? (
+                      <WorkflowForm
+                        key={data.commit}
+                        repo={repo}
+                        csrf={csrf}
+                        workflow={w}
+                        commit={data.commit}
+                      />
+                    ) : (
+                      <p className="px-3 pb-3">
+                        Dispatch requires write access to an active repository.
+                      </p>
+                    )}
+                  </details>
+                ))
+              )}
+            </div>
+          )}
+        </Result>
+      </section>
+      <section className="grid min-w-0 gap-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold">Workflow runs</h2>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              history.retry();
+              files.retry();
+            }}
+          >
+            Refresh
+          </Button>
+        </div>
+        <Result state={history}>
+          {(data) => (
+            <>
+              {data.runs.length ? (
+                <ol className="divide-y rounded-lg border">
+                  {data.runs.map((r) => (
+                    <li key={r.id}>
+                      <Link
+                        className="flex flex-wrap items-center justify-between gap-3 p-4 hover:bg-muted"
+                        href={repoHref(repo, { view: "actions", run: r.id })}
+                      >
+                        <div className="grid min-w-0 gap-1.5">
+                          <strong className="truncate text-sm">
+                            {r.path.split("/").at(-1)}
+                          </strong>
+                          <span className="text-xs text-muted-foreground">
+                            {
+                              {
+                                push: "Push",
+                                pull_request: "Pull request",
+                                merge_group: "Merge queue",
+                                workflow_dispatch: "Manual dispatch",
+                              }[r.trigger]
+                            }
+                          </span>
+                          <Revision source={r} />
+                        </div>
+                        <div className="grid gap-1">
+                          <Status status={r.status} />
+                          {!r.execution_enabled && active(r.status) && (
+                            <span className="text-xs text-muted-foreground">
+                              No approved executor
+                            </span>
+                          )}
+                        </div>
+                      </Link>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p className="rounded-lg border p-6 text-center text-sm text-muted-foreground">
+                  No workflow runs on this page.
+                </p>
+              )}
+              <nav className="flex gap-4 text-sm" aria-label="Run history">
+                {before && (
+                  <Link href={repoHref(repo, { view: "actions" })}>
+                    Latest runs
+                  </Link>
+                )}
+                {data.next && (
+                  <Link
+                    href={repoHref(repo, {
+                      view: "actions",
+                      before: data.next,
+                    })}
+                  >
+                    Older runs →
+                  </Link>
+                )}
+              </nav>
+            </>
+          )}
+        </Result>
+      </section>
+    </div>
+  );
+}
+
+function Run({ repo, csrf, id }: Props & { id: string }) {
+  const [job, setJob] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const detail = useRequest<Detail>(
+    endpoint(repo, `actions/runs/${id}`),
+    repo.id,
+    undefined,
+    { interval: (d) => (active(d.status) ? 3000 : null) },
+  );
+  async function cancel() {
+    const lifetime = capture();
+    setBusy(true);
+    setError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `actions/runs/${id}/cancel`),
+        { method: "POST", headers: headers(repo, csrf) },
+      );
+      if (!response.ok) throw new Error();
+      detail.retry();
+    } catch {
+      if (lifetime.current())
+        setError(
+          "Cancellation unconfirmed. Refresh to check the current run state.",
+        );
+    } finally {
+      if (lifetime.current()) setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Link
+        className="text-sm underline"
+        href={repoHref(repo, { view: "actions" })}
+      >
+        All workflow runs
+      </Link>
+      <Result state={detail}>
+        {(data) => {
+          const selected =
+            data.jobs?.find((j) => j.id === job) ?? data.jobs?.[0];
+          const write = repo.access === "write";
+          return (
+            <div className="grid gap-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="grid gap-2">
+                  <h2 className="wrap-anywhere text-lg font-semibold">
+                    {data.run.path}
+                  </h2>
+                  <span className="text-xs text-muted-foreground">
+                    {data.run.pull ? (
+                      <>
+                        <Link
+                          className="underline"
+                          href={repoHref(repo, {
+                            view: "pulls",
+                            pull: String(data.run.pull.number),
+                          })}
+                        >
+                          Pull request #{data.run.pull.number}
+                        </Link>
+                        {typeof data.run.pull.activity === "object" ? (
+                          <>
+                            {" · Queue candidate on "}
+                            <code
+                              title={
+                                data.run.pull.activity.merge_group.publication
+                                  .prefix
+                              }
+                            >
+                              {data.run.pull.activity.merge_group.publication.prefix.slice(
+                                0,
+                                8,
+                              )}
+                            </code>
+                          </>
+                        ) : (
+                          <>
+                            {" · Merge of base "}
+                            <code title={data.run.pull.base_oid}>
+                              {data.run.pull.base_oid.slice(0, 8)}
+                            </code>
+                          </>
+                        )}
+                        {" and head "}
+                        <code title={data.run.pull.head_oid}>
+                          {data.run.pull.head_oid.slice(0, 8)}
+                        </code>
+                      </>
+                    ) : data.run.push ? (
+                      "Push"
+                    ) : (
+                      "Manual dispatch"
+                    )}
+                  </span>
+                  <Revision source={data.run} />
+                </div>
+                <Status
+                  status={
+                    data.executor_jobs?.length && data.status === "queued"
+                      ? "executing"
+                      : data.status
+                  }
+                />
+                {write &&
+                  active(data.status) &&
+                  data.status !== "cancelling" && (
+                    <Button disabled={busy} variant="outline" onClick={cancel}>
+                      Cancel run
+                    </Button>
+                  )}
+              </div>
+              {error && <p role="alert">{error}</p>}
+              {data.status === "check_limit" && (
+                <p role="alert" className="rounded-md bg-muted p-3 text-sm">
+                  This commit already has 100 checks. No jobs started. Push a
+                  new commit to run the workflow.
+                </p>
+              )}
+              {!data.execution_enabled && data.status === "queued" && (
+                <p className="rounded-md bg-muted p-3 text-sm">
+                  No executor was approved for this commit and plan. This run
+                  cannot start.
+                </p>
+              )}
+              {selected && (
+                <div className="grid items-start gap-5 md:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+                  <section className="grid min-w-0 gap-2">
+                    <h2 className="font-semibold">Jobs</h2>
+                    {data.jobs?.map((j) => (
+                      <button
+                        key={j.id}
+                        className="grid min-w-0 cursor-pointer gap-1 rounded-md border p-3 text-left text-sm hover:bg-muted aria-pressed:bg-secondary"
+                        aria-pressed={selected.id === j.id}
+                        onClick={() => setJob(j.id)}
+                      >
+                        <strong className="wrap-anywhere">{j.id}</strong>
+                        <Status
+                          status={
+                            data.executor_jobs?.includes(j.id)
+                              ? "executing"
+                              : j.state
+                          }
+                        />
+                        {j.needs.length > 0 && (
+                          <span className="wrap-anywhere text-xs text-muted-foreground">
+                            Needs {j.needs.join(", ")}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </section>
+                  <section className="grid min-w-0 gap-3">
+                    <h2 className="wrap-anywhere font-semibold">
+                      {selected.id} · {selected.runner}
+                    </h2>
+                    {!write ? (
+                      <p>Viewing job logs requires write access.</p>
+                    ) : !data.execution_enabled ? (
+                      <p>Execution was disabled for this run.</p>
+                    ) : (
+                      <Logs
+                        key={selected.id}
+                        repo={repo}
+                        id={id}
+                        job={selected.id}
+                        live={
+                          active(data.status) &&
+                          data.executor_jobs?.includes(selected.id) === true
+                        }
+                      />
+                    )}
+                  </section>
+                </div>
+              )}
+            </div>
+          );
+        }}
+      </Result>
+    </>
+  );
+}
+
+export default function Actions({
+  repo,
+  csrf,
+  run,
+  before,
+}: Props & { run?: string; before?: string }) {
+  return (
+    <section className="mx-auto grid max-w-6xl gap-5">
+      <h1 className="flex items-center gap-2 text-xl font-semibold">
+        <Workflow aria-hidden="true" size={20} />
+        Actions
+      </h1>
+      {run ? (
+        <Run repo={repo} csrf={csrf} id={run} />
+      ) : (
+        <Overview repo={repo} csrf={csrf} before={before} />
+      )}
+    </section>
+  );
+}

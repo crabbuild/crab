@@ -353,12 +353,11 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
     }
     {
         use tower::ServiceExt as _;
-        let _busy = h
-            .server
-            .transfer_admission
-            .local
-            .acquire_many(4)
-            .await
+        // Upload-pack takes a discovery permit before polling the body.
+        // Transfer slots apply only once the command is known to be fetch.
+        let discovery = &h.server.git_discovery;
+        let _busy = discovery
+            .try_acquire_many(discovery.available_permits() as u32)
             .unwrap();
         let authorization = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
@@ -375,13 +374,16 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
             )
             .header("git-protocol", "version=2")
             .body(axum::body::Body::from_stream(
-                futures_util::stream::pending::<
+                futures_util::stream::poll_fn::<
                     std::result::Result<axum::body::Bytes, std::io::Error>,
-                >(),
+                    _,
+                >(|_| {
+                    panic!("an overloaded discovery gate must reject before reading the body")
+                }),
             ))
             .unwrap();
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            crate::transfer_admission::INTERACTIVE_WAIT + std::time::Duration::from_secs(1),
             router(Arc::clone(&h.server)).oneshot(request),
         )
         .await

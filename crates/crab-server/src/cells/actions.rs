@@ -1,0 +1,586 @@
+//! Each run attempt owns its immutable inputs, job queue and terminal delivery.
+use super::{
+    Error, Result,
+    application::{
+        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
+    },
+};
+use crate::actions::plan::{Change, Job, Plan};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+pub(in crate::cells) const CLASS: &str = "ActionRun";
+pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
+pub(super) const STATE: &str = "actions/v1/run";
+const RESULT: &str = "actions/v1/result";
+const PLAN: &str = "actions/v1/plan";
+const OBSERVED: &str = "actions/v1/observed";
+const RETIRING: &str = "actions/v1/retiring";
+const PERMITS: &str = "actions/v1/permits";
+pub(super) const JOB_LIMIT: usize = 2;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub repository: Uuid,
+    pub run: Uuid,
+    pub attempt: u32,
+}
+
+impl Key {
+    pub(super) fn name(self) -> String {
+        format!("{}:{}:{}", self.repository, self.run, self.attempt)
+    }
+
+    pub(super) fn parse(name: &str) -> Result<Self> {
+        let invalid = Error::Invalid("Invalid ActionRun identity");
+        let mut parts = name.split(':');
+        let mut uuid = || {
+            parts
+                .next()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or(Error::Invalid("Invalid ActionRun ID"))
+        };
+        let key = Self {
+            repository: uuid()?,
+            run: uuid()?,
+            attempt: parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n > 0)
+                .ok_or(invalid)?,
+        };
+        if key.name() != name {
+            return Err(Error::Invalid("Noncanonical ActionRun identity"));
+        }
+        Ok(key)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub key: Key,
+    pub workflow: Uuid,
+    pub event: Uuid,
+    pub source_transaction: String,
+    pub push: Option<super::repository::actions::push::Origin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<super::repository::actions::pull::Origin>,
+    pub path: String,
+    pub reference: String,
+    pub commit: String,
+    pub owner_epoch: u32,
+    pub plan_digest: String,
+    pub enrollment: Option<String>,
+    pub queued_ms: i64,
+    pub source_expires_ms: i64,
+    pub queue_deadline_ms: i64,
+    pub deadline_ms: i64,
+}
+
+impl Run {
+    pub(crate) fn automatic(&self) -> bool {
+        self.push.is_some() || self.pull.is_some()
+    }
+
+    pub(crate) fn trigger(&self) -> &'static str {
+        if self.pull.as_ref().is_some_and(|p| p.group().is_some()) {
+            "merge_group"
+        } else if self.pull.is_some() {
+            "pull_request"
+        } else if self.push.is_some() {
+            "push"
+        } else {
+            "workflow_dispatch"
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Capture {
+    pub run: Run,
+    pub plan: Plan,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct View {
+    pub run: Run,
+    pub status: String,
+    pub jobs: Vec<Job>,
+    pub permits: BTreeSet<usize>,
+}
+
+pub(super) fn initialize(ctx: &Transaction<'_>, key: Key, create: bool) -> Result<()> {
+    let name = key.name();
+    if ctx
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_run_identity'",
+            &[],
+        )?
+        .rows
+        .is_empty()
+    {
+        // Only delivery from the Repository's durable start record creates a run.
+        if !create {
+            return Err(Error::NotInitialized);
+        }
+        ctx.install_schema(include_str!("actions/schema.sql"))?;
+        ctx.query(
+            "INSERT INTO action_run_identity(singleton,name) VALUES(1,?)",
+            &[SqlValue::Text(name.clone())],
+        )?;
+    }
+    if ctx
+        .query(
+            "SELECT name FROM action_run_identity WHERE singleton=1",
+            &[],
+        )?
+        .rows
+        != [vec![SqlValue::Text(name)]]
+    {
+        return Err(Error::Invalid("ActionRun identity mismatch"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Demand {
+    pub key: Key,
+    pub ready: BTreeSet<usize>,
+}
+
+// A retry must report current demand, including any promotion that
+// committed before the original reply was lost.
+fn demand(ctx: &Transaction<'_>, key: Key) -> Result<MutationResult<Demand>> {
+    let ready = ctx
+        .documents_after::<Job>("actions/v1/jobs/", None, 32)?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, job))| (job.state == "queued").then_some(i))
+        .collect();
+    Ok(MutationResult::Success(Demand { key, ready }))
+}
+
+pub(super) struct Start;
+
+impl Mutation for Start {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 1;
+    type Input = Capture;
+    type Output = Demand;
+
+    fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Demand>> {
+        let Capture { run, plan } = capture;
+        if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > 32 {
+            return Err(Error::Invalid("Invalid ActionRun plan"));
+        }
+        if let Some(prior) = ctx.document::<Run>(STATE)? {
+            if prior != run {
+                return Err(Error::RequestConflict);
+            }
+            return demand(ctx, prior.key);
+        }
+        ctx.put_document(STATE, &run)?;
+        ctx.put_document(PLAN, &plan)?;
+        ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
+        for (i, job) in plan.jobs.iter().enumerate() {
+            ctx.put_document(&format!("actions/v1/jobs/{i:02}"), job)?;
+        }
+        if plan.all_skipped() {
+            finish(ctx, "invalid_workflow")?;
+            ctx.set_alarm(Some(ctx.now_ms()))?;
+        } else {
+            ctx.set_alarm(Some(run.queue_deadline_ms))?;
+        }
+        demand(ctx, run.key)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Terminal {
+    status: String,
+    delivered: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Grant {
+    pub run: Run,
+    pub jobs: BTreeSet<usize>,
+}
+
+fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
+    ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
+}
+
+// An alarm may lose the grant while awaiting the Repository. Persist
+// entry into the provider gate before opening. A revoked job without this
+// marker can release an unbound claim without inferring anything from RPCs.
+pub(super) fn begin_open(ctx: &Transaction<'_>, job: usize, name: &str) -> Result<()> {
+    if !permits(ctx)?.contains(&job) {
+        return Err(Error::RequestConflict);
+    }
+    let key = format!("actions/v1/open/{job:02}");
+    match ctx.document::<String>(&key)? {
+        Some(saved) if saved != name => Err(Error::RequestConflict),
+        Some(_) => Ok(()),
+        None => ctx.put_document(&key, &name),
+    }
+}
+
+pub(super) fn opening(ctx: &Transaction<'_>, job: usize) -> Result<Option<String>> {
+    ctx.document(&format!("actions/v1/open/{job:02}"))
+}
+
+impl Mutation for Grant {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 3;
+    type Input = Self;
+    type Output = Key;
+
+    fn execute(ctx: &mut Transaction<'_>, grant: Self) -> Result<MutationResult<Key>> {
+        let Grant { run, jobs } = grant;
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run)
+            || jobs.is_empty()
+            || jobs.len() > JOB_LIMIT
+        {
+            return Err(Error::RequestConflict);
+        }
+        // The repository may have reassigned a cancelled slot before an old
+        // grant arrives. Only cancellation can shrink the accepted set.
+        let held = permits(ctx)?;
+        if !held.is_subset(&jobs) || ctx.now_ms() >= run.queue_deadline_ms {
+            return Err(Error::RequestConflict);
+        }
+        for job in &jobs {
+            if ctx
+                .document::<Job>(&format!("actions/v1/jobs/{job:02}"))?
+                .is_none_or(|row| row.state != "queued")
+            {
+                return Err(Error::RequestConflict);
+            }
+        }
+        if held != jobs {
+            ctx.put_document(PERMITS, &jobs)?;
+            if run.enrollment.is_some() {
+                ctx.set_alarm(Some(ctx.now_ms()))?;
+            }
+            advance_revision(ctx)?;
+        }
+        Ok(MutationResult::Success(run.key))
+    }
+}
+
+fn finish(ctx: &Transaction<'_>, status: &str) -> Result<()> {
+    for (key, mut job) in ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)? {
+        if matches!(job.state.as_str(), "queued" | "blocked") {
+            job.state = status.into();
+            ctx.put_document(&key, &job)?;
+        }
+    }
+    // The Repository holds active claims until the parent proves retirement.
+    ctx.put_document(PERMITS, &BTreeSet::<usize>::new())?;
+    ctx.put_document(
+        RESULT,
+        &Terminal {
+            status: status.into(),
+            delivered: false,
+        },
+    )?;
+    advance_revision(ctx)
+}
+
+fn advance_revision(ctx: &Transaction<'_>) -> Result<()> {
+    ctx.query(
+        "UPDATE action_run_identity SET app_revision=app_revision+1",
+        &[],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) enum Scope {
+    Workflow,
+    Jobs(BTreeMap<usize, Change>),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Update {
+    pub run: Run,
+    pub scope: Scope,
+}
+
+pub(super) struct Apply;
+
+impl Mutation for Apply {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 2;
+    type Input = Update;
+    type Output = Demand;
+
+    fn execute(ctx: &mut Transaction<'_>, cancel: Update) -> Result<MutationResult<Demand>> {
+        let Update { run, scope } = cancel;
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
+            return Err(Error::RequestConflict);
+        }
+        // A retried cancellation must preserve a committed timeout or receipt.
+        if ctx.document::<Terminal>(RESULT)?.is_some() {
+            return demand(ctx, run.key);
+        }
+        if let Scope::Jobs(targets) = scope {
+            let mut jobs = ctx.documents_after::<Job>("actions/v1/jobs/", None, 32)?;
+            if targets.is_empty() {
+                return Err(Error::Invalid("Invalid cancellation target"));
+            }
+            let mut held = permits(ctx)?;
+            let mut retiring = ctx
+                .document::<BTreeSet<usize>>(RETIRING)?
+                .unwrap_or_default();
+            let mut changes = ctx
+                .document::<BTreeMap<usize, Change>>(OBSERVED)?
+                .unwrap_or_default();
+            let mut changed = false;
+            for (i, observation) in targets {
+                let (_, job) = jobs
+                    .get_mut(i)
+                    .ok_or(Error::Invalid("Invalid job target"))?;
+                if let Some(prior) = changes.get(&i) {
+                    if prior != &observation {
+                        return Err(Error::RequestConflict);
+                    }
+                    continue;
+                }
+                // A previous delivery can fail-fast a sibling before this
+                // merged batch arrives. Never reopen a cancelled sibling.
+                if job.state == "cancelled" {
+                    continue;
+                }
+                if job.state != "queued"
+                    || (matches!(observation, Change::Completed(_)) && !held.contains(&i))
+                {
+                    return Err(Error::RequestConflict);
+                }
+                if let Change::Replaced(by) = &observation {
+                    job.superseded_by = Some(*by);
+                }
+                changes.insert(i, observation);
+                changed = true;
+            }
+            if !changed {
+                return demand(ctx, run.key);
+            }
+            ctx.put_document(OBSERVED, &changes)?;
+            let plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+            let Ok(states) = plan.schedule(&changes) else {
+                // Deferred input can make an expression invalid only once a
+                // dependency settles. Do not retry a deterministic error forever.
+                finish(ctx, "invalid_workflow")?;
+                ctx.set_alarm(Some(ctx.now_ms()))?;
+                return demand(ctx, run.key);
+            };
+            if states.len() != jobs.len() {
+                return Err(Error::Invalid("Missing ActionRun jobs"));
+            }
+            let mut remaining = false;
+            for (i, ((key, job), state)) in jobs.iter_mut().zip(states).enumerate() {
+                if matches!(job.state.as_str(), "queued" | "blocked") && state != job.state {
+                    if held.remove(&i) {
+                        retiring.insert(i);
+                    }
+                    job.state = state.into();
+                    ctx.put_document(key, job)?;
+                }
+                remaining |= matches!(job.state.as_str(), "queued" | "blocked");
+            }
+            if remaining {
+                if !retiring.is_empty() {
+                    ctx.put_document(RETIRING, &retiring)?;
+                    ctx.set_alarm(Some(ctx.now_ms()))?;
+                }
+                ctx.put_document(PERMITS, &held)?;
+                advance_revision(ctx)?;
+                return demand(ctx, run.key);
+            }
+            let status = if jobs.iter().any(|(_, job)| job.state == "failure") {
+                "failure"
+            } else if jobs.iter().any(|(_, job)| job.state == "cancelled") {
+                "cancelled"
+            } else {
+                "success"
+            };
+            finish(ctx, status)?;
+        } else {
+            finish(ctx, "cancelled")?;
+        }
+        ctx.set_alarm(Some(ctx.now_ms()))?;
+        demand(ctx, run.key)
+    }
+}
+
+pub(super) fn write(
+    ctx: &mut Transaction<'_>,
+    key: Key,
+    id: u32,
+    input: Value,
+) -> Result<MutationResult<Value>> {
+    let target = serde_json::to_value(key)?;
+    match id {
+        Start::ID if input["run"]["key"] == target => invoke_mutation::<Start>(ctx, input),
+        Apply::ID if input["run"]["key"] == target => invoke_mutation::<Apply>(ctx, input),
+        Grant::ID if input["run"]["key"] == target => invoke_mutation::<Grant>(ctx, input),
+        _ => Err(Error::Invalid("Invalid ActionRun target")),
+    }
+}
+
+pub(crate) struct Inspect;
+
+impl Read for Inspect {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 1;
+    type Input = Run;
+    type Output = View;
+
+    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<View> {
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&run) {
+            return Err(Error::Invalid("ActionRun receipt mismatch"));
+        }
+        let jobs = ctx
+            .documents_after::<Job>("actions/v1/jobs/", None, 32)?
+            .into_iter()
+            .map(|(_, job)| job)
+            .collect();
+        let status = ctx
+            .document::<Terminal>(RESULT)?
+            .map_or_else(|| "queued".into(), |t| t.status);
+        Ok(View {
+            run,
+            jobs,
+            status,
+            permits: permits(ctx)?,
+        })
+    }
+}
+
+// This read resolves data only. Launch authority and the current lease
+// belong to the Repository and must be checked before dispatch.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrepareStep {
+    pub run: Run,
+    pub job: usize,
+    pub step: usize,
+    pub observation: crate::actions::plan::Observation,
+}
+
+impl Read for PrepareStep {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 2;
+    type Input = Self;
+    type Output = Option<serde_json::Map<String, Value>>;
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<Self::Output> {
+        input.instruction(ctx).map(|instruction| instruction.step)
+    }
+}
+
+impl PrepareStep {
+    pub(super) fn instruction(
+        self,
+        ctx: &mut Transaction<'_>,
+    ) -> Result<crate::actions::plan::Instruction> {
+        let input = self;
+        if ctx.document::<Run>(STATE)?.as_ref() != Some(&input.run)
+            || ctx.now_ms() >= input.run.queue_deadline_ms
+            || !permits(ctx)?.contains(&input.job)
+            || serde_json::to_vec(&input.observation)?.len() > super::executor::OBSERVATION_BYTES
+        {
+            return Err(Error::RequestConflict);
+        }
+        let changes = ctx.document(OBSERVED)?.unwrap_or_default();
+        let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+        if let Some(pull) = &input.run.pull {
+            plan.bind_pull(pull, &input.run.commit);
+        }
+        plan.prepare_step(&changes, input.job, input.step, &input.observation)
+            .map_err(Error::Invalid)
+    }
+}
+
+pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
+    let target = serde_json::to_value(key)?;
+    match id {
+        Inspect::ID if input["key"] == target => invoke_read::<Inspect>(ctx, input),
+        super::action_logs::Page::ID if input["run"]["key"] == target => {
+            invoke_read::<super::action_logs::Page>(ctx, input)
+        }
+        PrepareStep::ID if input["run"]["key"] == target => invoke_read::<PrepareStep>(ctx, input),
+        _ => Err(Error::Invalid("Invalid ActionRun read")),
+    }
+}
+
+pub(super) enum Work {
+    Dispatch(Run, usize),
+    Retire(Run, BTreeSet<usize>),
+    Finish(Run, String),
+}
+
+// All outcomes retain their retry until the Repository releases the slot.
+pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
+    let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
+    let status = match ctx.document::<Terminal>(RESULT)? {
+        Some(result) if result.delivered => {
+            super::action_logs::cleanup(ctx, &run)?;
+            return Ok(None);
+        }
+        Some(result) => result.status,
+        None if ctx.now_ms() < run.queue_deadline_ms => {
+            if let Some(jobs) = ctx.document(RETIRING)? {
+                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 30_000)))?;
+                return Ok(Some(Work::Retire(run, jobs)));
+            }
+            if run.enrollment.is_some()
+                && let Some(job) = permits(ctx)?.first().copied()
+            {
+                // Keep one outstanding execution at a time per parent. The
+                // durable wake also covers a lost start, submit or result reply.
+                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 3000)))?;
+                return Ok(Some(Work::Dispatch(run, job)));
+            }
+            ctx.set_alarm(Some(run.queue_deadline_ms))?;
+            return Ok(None);
+        }
+        None => {
+            finish(ctx, "timed_out")?;
+            "timed_out".into()
+        }
+    };
+    ctx.set_alarm(Some(ctx.now_ms() + 30_000))?;
+    Ok(Some(Work::Finish(run, status)))
+}
+
+pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, run: &Run) -> Result<()> {
+    // A cancellation can add another target or finish the run during the RPC.
+    if ctx.document::<Terminal>(RESULT)?.is_none()
+        && ctx.document::<BTreeSet<usize>>(RETIRING)?.as_ref() == Some(jobs)
+    {
+        ctx.delete_document(RETIRING)?;
+        let wake = if run.enrollment.is_some() {
+            ctx.now_ms()
+        } else {
+            run.queue_deadline_ms
+        };
+        ctx.set_alarm(Some(wake))?;
+    }
+    Ok(())
+}
+
+pub(super) fn delivered(ctx: &Transaction<'_>) -> Result<()> {
+    let mut result = ctx
+        .document::<Terminal>(RESULT)?
+        .ok_or(Error::NotInitialized)?;
+    result.delivered = true;
+    ctx.delete_document(RETIRING)?;
+    ctx.put_document(RESULT, &result)?;
+    super::action_logs::schedule(ctx)
+}

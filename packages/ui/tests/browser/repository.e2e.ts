@@ -904,6 +904,255 @@ test("repository tabs keep data selections separate and skip creation forms", as
   );
 });
 
+test("native Actions retries the same submission and shows job logs and cancellation", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97033";
+  const path = ".github/workflows/build.yml";
+  const run = {
+    path,
+    commit: oid,
+    queued_ms: 1730000000000,
+    trigger: "push",
+    reference: "refs/heads/main",
+  };
+  const base = "**/api/repos/team/project/actions";
+  let cancelled = false;
+  const submissions: string[] = [];
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: { commit: oid, workflows: [{ path, diagnostic: null }] },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({
+      json: {
+        runs: [
+          {
+            ...run,
+            id,
+            status: cancelled ? "cancelled" : "queued",
+            execution_enabled: true,
+          },
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.route(base + "/workflows/build.yml/plan?*", (route) => {
+    const body = route.request().postDataJSON();
+    if (body.event === "push") {
+      expect(body).toEqual({
+        event: "push",
+        branch: "release/v2",
+        changed_paths: ["docs/notes", " docs/space "],
+      });
+      return route.fulfill({
+        json: { commit: oid, matched: false, plan_digest: null, jobs: [] },
+      });
+    }
+    if (body.event === "merge_group") {
+      expect(body).toEqual({ event: "merge_group", base: "main" });
+    } else if (body.event === "pull_request") {
+      expect(body).toEqual({
+        event: "pull_request",
+        base: "main",
+        activity: "synchronize",
+        changed_paths: ["src/main.rs"],
+      });
+    } else {
+      expect(body).toEqual({
+        event: "workflow_dispatch",
+        inputs: { lint: true },
+      });
+    }
+    return route.fulfill({
+      json: {
+        commit: oid,
+        matched: true,
+        plan_digest: "a".repeat(64),
+        jobs: [
+          { id: "build[0]", runner: "ubuntu-24.04", needs: [] },
+          { id: "test", runner: "ubuntu-latest", needs: ["build[0]"] },
+        ],
+      },
+    });
+  });
+  await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
+    const request = route.request();
+    expect(request.method()).toBe("POST");
+    expect(request.headers()["x-crab-repository-id"]).toBe(
+      "00000000-0000-4000-8000-000000000099",
+    );
+    const body = request.postDataJSON();
+    expect(body.expected_commit).toBe(oid);
+    expect(body.inputs).toEqual({ lint: true });
+    submissions.push(body.submission_id);
+    if (submissions.length === 1) return route.abort();
+    return route.fulfill({ status: 202, json: { run: { key: { run: id } } } });
+  });
+  await page.route(base + "/runs/" + id + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run,
+        execution_enabled: true,
+        status: cancelled ? "cancelled" : "queued",
+        executor_jobs: cancelled ? [] : ["build[0]"],
+        jobs: [
+          {
+            id: "build[0]",
+            runner: "ubuntu-24.04",
+            needs: [],
+            state: cancelled ? "cancelled" : "queued",
+          },
+          {
+            id: "test",
+            runner: "ubuntu-latest",
+            needs: ["build[0]"],
+            state: cancelled ? "cancelled" : "blocked",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/runs/" + id + "/jobs/*/logs?*", (route) => {
+    const url = new URL(route.request().url());
+    expect(decodeURIComponent(url.pathname)).toContain("/build[0]/logs");
+    const cursor = Number(url.searchParams.get("cursor"));
+    return route.fulfill({
+      json: {
+        next: cursor + 1,
+        complete: false,
+        eof: false,
+        step: {
+          index: 1,
+          part: cursor,
+          partial: true,
+          stdout: { lines: [cursor ? "build ready" : "[redacted]"] },
+          stderr: { lines: [] },
+        },
+      },
+    });
+  });
+  await page.route(base + "/runs/" + id + "/cancel?*", (route) => {
+    expect(route.request().method()).toBe("POST");
+    cancelled = true;
+    return route.fulfill({ status: 202 });
+  });
+  await page.goto("/team/project");
+  await page.getByRole("link", { name: "Actions", exact: true }).click();
+  await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
+  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await expect(page.getByText("Push", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  const preview = page.getByRole("region", { name: "Job preview" });
+  await expect(
+    preview.getByText("Preview only. No run was submitted."),
+  ).toBeVisible();
+  await expect(preview.getByText("Needs build[0]")).toBeVisible();
+  await preview.getByText("Plan digest").click();
+  await expect(preview.getByText("a".repeat(64))).toBeVisible();
+  await page.getByLabel("Workflow inputs (JSON)").fill("{}");
+  await expect(preview).toHaveCount(0);
+  const event = page.getByLabel("Workflow event");
+  await page.setViewportSize({ width: 320, height: 800 });
+  await event.selectOption("push");
+  await expect(page.getByRole("button", { name: "Run workflow" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(page.getByText("Enter a branch name.")).toBeVisible();
+  await page.getByLabel("Pushed branch").fill("release/v2");
+  const paths = page.getByLabel("Changed paths");
+  await paths.fill("docs/file\n".repeat(301));
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(page.getByText(/up to 300 changed paths/)).toBeVisible();
+  await page.getByLabel("Changed paths").fill("docs/notes\n docs/space \n");
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText(/does not match/)).toBeVisible();
+  await expect(preview.getByText("Plan digest")).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await event.selectOption("pull_request");
+  await expect(preview).toHaveCount(0);
+  await page.getByLabel("Base branch").fill("main");
+  await page.getByLabel("Pull request activity").selectOption("synchronize");
+  await page.getByLabel("Changed paths").fill("src/main.rs");
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText("Needs build[0]")).toBeVisible();
+  await event.selectOption("merge_group");
+  await expect(preview).toHaveCount(0);
+  await expect(page.getByLabel("Changed paths")).toHaveCount(0);
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText("Plan digest")).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await event.selectOption("workflow_dispatch");
+  await expect(preview).toHaveCount(0);
+  expect(submissions).toHaveLength(0);
+  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await page.getByRole("button", { name: "Run workflow" }).click();
+  await expect(event).toBeDisabled();
+  await page.getByRole("button", { name: "Retry submission" }).click();
+  await expect(page).toHaveURL("/team/project/actions/runs/" + id);
+  expect(submissions).toEqual([expect.any(String), submissions[0]]);
+  await expect(page.getByText("Needs build[0]")).toBeVisible();
+  await expect(page.getByText("[redacted]")).toBeVisible();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByText("build ready")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel run" }).click();
+  await expect(
+    page.getByText("cancelled", { exact: true }).first(),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "All workflow runs" }).click();
+  await expect(
+    page.getByRole("link", { name: /build.yml.*cancelled/ }),
+  ).toBeVisible();
+  const refused = "01941d40-a8b2-74ee-b639-8d0671d97034";
+  await page.route(base + "/runs/" + refused + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: { ...run, push: { previous: null } },
+        status: "check_limit",
+        execution_enabled: false,
+      },
+    }),
+  );
+  await page.goto("/team/project/actions/runs/" + refused);
+  await expect(page.getByText(/already has 100 checks/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+  const merge = "01941d40-a8b2-74ee-b639-8d0671d97035";
+  await page.route(base + "/runs/" + merge + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          ...run,
+          reference: "refs/pull/7/merge",
+          push: null,
+          pull: {
+            number: 7,
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+          },
+        },
+        status: "success",
+        execution_enabled: true,
+        jobs: [],
+      },
+    }),
+  );
+  await page.goto("/team/project/actions/runs/" + merge);
+  await expect(
+    page.getByRole("link", { name: "Pull request #7" }),
+  ).toHaveAttribute("href", "/team/project/pull/7");
+  await expect(
+    page.getByText(/Merge of base aaaaaaaa and head bbbbbbbb/),
+  ).toBeVisible();
+  await expect(page.getByText("refs/pull/7/merge")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+});
+
 test("all repository tabs fit a phone and arrow keys only move focus", async ({
   page,
 }) => {

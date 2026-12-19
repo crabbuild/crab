@@ -231,7 +231,7 @@ async fn request_review_cancel_replay_and_refresh_preserve_indexed_participation
             title: Some("Refreshed title".into()),
             body: None,
             state: None,
-            reopen_available: false,
+            reopen_comparison: None,
             label_ids: None,
             assignees: None,
         },

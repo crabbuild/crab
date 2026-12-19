@@ -29,10 +29,12 @@ blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellar = { workspace = true }
+cellar-container = "=0.2.3"
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }
 crab-xet = { workspace = true, features = ["chunker"] }
+github-actions-expressions = "=1.33.1"
 gix-attributes = { workspace = true }
 gix-glob = { workspace = true }
 gix-hash = { workspace = true }
@@ -83,6 +85,7 @@ serde = { workspace = true }
 roaring = "=0.11.5"
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+yaml-rust2 = { version = "=0.13.2", default-features = false }
 tar = { version = "0.4", default-features = false }
 sha2 = "0.10"
 hmac = "0.12.1"
@@ -124,7 +127,7 @@ sha2 = "0.10"
 toml = { workspace = true }
 
 [dev-dependencies]
-cellar-container = "=0.2.2"
+github-actions-models = "=1.33.1"
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }
 async-trait = { workspace = true }

@@ -10,9 +10,11 @@ use std::{
     sync::OnceLock,
 };
 
+mod executor;
 mod host;
 #[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
+mod sandbox;
 use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
@@ -185,7 +187,8 @@ impl Cell for Parent {
                 let storage = ctx.storage()?;
                 let deadline = storage.get_json("deadline")?.unwrap();
                 let catalog = SandboxCatalog::open(&ctx)?;
-                let child = catalog.get(&ctx, "timeout")?.unwrap();
+                let name = deadline["name"].as_str().unwrap();
+                let child = catalog.get(&ctx, name)?.unwrap();
                 if child.state != SandboxAllocationState::Ready
                     || deadline["scope"] != child.execution_scope
                     || scheduled_ms < deadline["at"].as_i64().unwrap()
@@ -196,8 +199,15 @@ impl Cell for Parent {
                     return Ok(Output::Done);
                 }
                 let permits = storage.get_json("permits")?.unwrap();
-                assert_eq!(permits["timeout"]["executor"], self.executor);
-                assert_eq!(permits["timeout"]["target"], allocation_key(&child));
+                assert_eq!(permits[name]["executor"], self.executor);
+                assert_eq!(permits[name]["target"], allocation_key(&child));
+                if name == "lease" {
+                    let manifest = permits[name]["manifest"].as_str().unwrap();
+                    assert_eq!(deadline["input"], executor::execution(manifest));
+                    let deleted = executor::retire(&ctx, child, manifest).await?.unwrap();
+                    assert_eq!(deleted.state, SandboxAllocationState::Deleted);
+                    return Ok(Output::Done);
+                }
                 let input = deadline["input"].clone();
                 let state = catalog
                     .execute_child(&ctx, &child, "container.execution.observe", input.clone())
@@ -234,6 +244,83 @@ impl Cell for Parent {
                         .into_http(&ctx)?,
                 ));
             }
+            if matches!(name, "workspace" | "partition") {
+                let storage = ctx.storage()?;
+                let catalog = SandboxCatalog::open(&ctx)?;
+                let step = json!({"id":"record","env":{"TARGET":"bin"},"run":
+                    "printf locked > Cargo.lock\necho target=$TARGET >> \"$GITHUB_OUTPUT\"\necho VALUE=ok >> \"$GITHUB_ENV\""});
+                let runner = json!({"os":"Linux","arch":"ARM64","environment":"self-hosted"});
+                let step = if name == "partition" {
+                    json!({"step":{"run":"touch /tmp/job/started; (sleep 7; touch /tmp/job/escaped) & wait"},"count":1})
+                } else {
+                    json!({"step":step,"id":"record","count":2})
+                };
+                let template = executor::command(step.clone(), runner.clone(), 0);
+                let manifest = digest(&serde_json::to_vec(&template)?);
+                let result = match action {
+                    "open" => {
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        storage
+                            .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
+                        storage.sync().await?;
+                        let child = executor::open(&ctx, name).await?;
+                        assert_eq!(child.state, SandboxAllocationState::Ready);
+                        assert_eq!(executor::open(&ctx, name).await?, child);
+                        json!(true)
+                    }
+                    "submit" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                        let cmd = executor::command(
+                            step,
+                            runner,
+                            i64::try_from(now.as_millis())? + 10_000,
+                        );
+                        assert!(executor::advance(&ctx, child, &manifest, cmd)
+                            .await?
+                            .is_none());
+                        json!(true)
+                    }
+                    "observe" if name == "partition" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        catalog
+                            .execute_child(
+                                &ctx,
+                                &child,
+                                "container.execution.observe",
+                                executor::execution(&manifest),
+                            )
+                            .await?
+                    }
+                    "advance" if name == "workspace" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        let until = storage.get_json("until")?.unwrap().as_i64().unwrap();
+                        let cmd = executor::command(step, runner, until);
+                        let submitted = executor::submitted(&ctx, &child)?;
+                        match executor::advance(&ctx, child.clone(), &manifest, cmd).await? {
+                            Some(progress) if progress.index == 0 => {
+                                assert!(submitted);
+                                assert!(progress.remainder.is_none());
+                                assert_eq!(progress.observation["env"]["VALUE"], "ok");
+                                executor::resume(&ctx, child, 0, json!({"count":2,"step":{"run":"test -s Cargo.lock && touch next"}})).await?;
+                                Value::Null
+                            }
+                            Some(progress) if progress.terminated => progress.observation,
+                            _ => Value::Null,
+                        }
+                    }
+                    "retire" => {
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        json!(executor::retire(&ctx, child, &manifest).await?.is_some())
+                    }
+                    _ => return Ok(Output::Done),
+                };
+                return Ok(Output::Http(
+                    http::Response::from_json(&result)?.into_http(&ctx)?,
+                ));
+            }
             // Only fixed fixtures can run. The live test never accepts a caller's command.
             let script = match name {
                 "workflow" => WORKFLOW,
@@ -242,7 +329,7 @@ impl Cell for Parent {
                 "node" | "broken" => NODE,
                 "pressure" | "oom" => PRESSURE,
                 "tasks" => TASK_LIMIT,
-                "cancel" => "sleep 120 & echo child-started; wait",
+                "lease" | "cancel" => "sleep 120 & echo child-started; wait",
                 "timeout" => "sleep 120",
                 "lost" => "echo unread; sleep 120",
                 "overflow" => "head -c 9437184 /dev/zero; sleep 120",
@@ -374,9 +461,12 @@ impl Cell for Parent {
                     storage.sync().await?;
                 }
             }
-            let child = if action == "retire" && child.state != SandboxAllocationState::Deleted {
-                let retired = catalog.destroy_child(&ctx, &child).await?;
-                if name == "retired" {
+            let child = if action == "retire" {
+                // Crash at the transition only. A new owner replaying a
+                // tombstone must reach permit reconciliation below.
+                let deleting = child.state != SandboxAllocationState::Deleted;
+                let retired = executor::retire(&ctx, child, &manifest).await?.unwrap();
+                if name == "retired" && deleting {
                     assert_eq!(retired.state, SandboxAllocationState::Deleted);
                     assert_eq!(fs::read_to_string("fault")?, name);
                     let receipt = storage
@@ -419,6 +509,12 @@ impl Cell for Parent {
                 } else {
                     Value::Null
                 }
+            } else if action == "stale" {
+                let mut wrong = child.clone();
+                wrong.generation += 1;
+                assert!(executor::retire(&ctx, wrong, &manifest).await?.is_none());
+                assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
+                json!(true)
             } else if action == "allocation" {
                 serde_json::to_value(&child)?
             } else if action == "inspect" {
@@ -426,14 +522,14 @@ impl Cell for Parent {
             } else if action == "retire" {
                 json!(child.state == SandboxAllocationState::Deleted)
             } else {
-                let mut input = json!({"execution_id":"probe", "manifest_digest":manifest});
+                let mut input = executor::execution(&manifest);
                 let operation = match action {
                     "open" => {
                         input = json!({});
                         "container.capabilities"
                     }
                     "submit" => {
-                        if name == "timeout" {
+                        if matches!(name, "timeout" | "lease") {
                             let storage = ctx.storage()?;
                             // Never commit a deadline without its wake, or
                             // extend it on an identical submit retry.
@@ -449,7 +545,7 @@ impl Cell for Parent {
                                 let at = i64::try_from(now.as_millis())? + 2_000;
                                 tx.put_json(
                                     "deadline",
-                                    &json!({"at":at,"scope":child.execution_scope,"input":input}),
+                                    &json!({"name":name,"at":at,"scope":child.execution_scope,"input":input}),
                                 )?;
                                 tx.set_alarm(at)
                             })?;
@@ -1064,6 +1160,135 @@ fn jobs(image: &str) -> String {
         "--filter",
         "label=cellar.class=Sandbox",
     ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_workspace_observations() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "workspace", action).await;
+    assert_eq!(request("open").await, true);
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    let until = std::time::Instant::now() + Duration::from_secs(40);
+    let observation = loop {
+        let result = request("advance").await;
+        if !result.is_null() || std::time::Instant::now() >= until {
+            break result;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    assert_eq!(request("advance").await, observation);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(observation["failed"], false);
+    assert_eq!(observation["env"]["VALUE"], "ok");
+    assert_eq!(observation["steps"]["record"]["outputs"]["target"], "bin");
+    assert_eq!(
+        observation["files"],
+        json!({"Cargo.lock":Sha256::digest(b"locked").to_vec(), "next":Sha256::digest(b"").to_vec()})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_collector_stops_the_command_group_without_parent_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = host::workspace(directory.path()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let request = async |action: &str| call(&client, &address, "partition", action).await;
+    assert_eq!(request("open").await, true);
+    let id = docker(&[
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        &format!("ancestor={image}"),
+        "--filter",
+        &format!("label=cellar.class={}", sandbox::CLASS),
+    ]);
+    let allocation = profile(&id, &image);
+    assert_eq!(request("submit").await, true);
+    // Withhold all parent operations until the background write would have
+    // completed. Inspect before cancellation or destruction can mask a leak.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let status = request("observe").await;
+    let marker = docker(&[
+        "exec",
+        &id,
+        "/bin/sh",
+        "-c",
+        "test -f /tmp/job/started && echo started; test ! -f /tmp/job/escaped || echo escaped",
+    ]);
+    assert_eq!(request("retire").await, true);
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    stop_local(node, &allocation.host).await;
+    assert_eq!(marker, "started");
+    assert_eq!(status["state"], "terminated");
+    assert_eq!(status["cancel_requested"], false);
+    assert_eq!(status["exit_code"], 1);
+    assert_eq!(status["position"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_lease_retires_running_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    admit(&client, &address, "lease").await;
+    let request = async |action: &str| call(&client, &address, "lease", action).await;
+    let id = jobs(&image);
+    let allocation = profile(&id, &image);
+    let original: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+    assert_eq!(request("stale").await, true);
+    let submitted = request("submit").await;
+    assert_eq!(submitted["target"]["container_id"], id);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = request("observe").await;
+        if state["state"] == "running" && state["position"].as_u64().unwrap() > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No client cancellation or renewal. Only the durable parent wake
+    // can stop the sleeping process and erase this generation.
+    loop {
+        let child: SandboxAllocation = serde_json::from_value(request("allocation").await).unwrap();
+        if child.state == SandboxAllocationState::Deleted {
+            assert!(executor::same_child(original, &child));
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_absent(&id);
+    assert!(!allocation.group.try_exists().unwrap());
+    assert!(request("result").await.is_null());
+    stop_local(node, &allocation.host).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

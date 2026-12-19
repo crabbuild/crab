@@ -11,7 +11,7 @@ use crab_remote_git::{OperationContext, RemoteGitObject, RemoteGitSnapshot, Revi
 
 const MAX_MERGE_BLOB_BYTES: usize = 8 * 1024 * 1024;
 
-pub(in crate::api::pulls) struct Plan {
+pub(crate) struct Plan {
     pub oid: ObjectId,
     pub objects: Vec<(Kind, Vec<u8>)>,
 }
