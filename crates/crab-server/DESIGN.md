@@ -416,12 +416,13 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Stage | Work in order |
 | --- | --- |
 | Admit | Validate Host, repository, token and content headers. Take a local permit, then one of four deployment-wide CAS slots. |
-| Read | Spool up to 2 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
+| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
 | Protect | Take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
 | Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
-| Commit | Recheck authorization, archive state and snapshot. Commit prepared heads and the active journal marker. |
-| Report | Attempt read readiness, then return Git `report-status`. |
+| Commit | Queue final publication. Recheck authorization, archive state and snapshot. Obtain the Repository Cell decision and materialize the refs. |
+| Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
+
 
 All replicas contend for the same fixed slots beneath the deployment root at
 `.crab/http-server/v1/admission`. Each five-minute slot lease renews every
@@ -741,7 +742,15 @@ Four shard scans, four Crab pointer proofs, and four LFS bodies can overlap per 
 
 ## Hold publication authority
 
-`crab_remote::publication::with_leases` acquires the writer authority that spans validation, upload, marker commitment, readiness, and cleanup.
+`crab_remote::publication::with_leases` acquires the writer authority that spans validation, upload, marker commitment, invalidation, and cleanup.
+
+Receive queues recovery and final publication on the loaded repository.
+It releases the local mutex between those phases so disjoint pushes can
+validate and upload concurrently. After upload it takes the mutex before
+the LFS and policy leases, then releases it once the commit attempt returns.
+Each wait is cancellable and bounded to 30 seconds. Reads never take this
+mutex. A catalog replacement or owner handoff can create another queue, so
+every writer still needs the storage leases and the managed Cell decision.
 
 ### Acquire resources in one order
 
@@ -894,9 +903,12 @@ A newer manifest or active journal after publication returns a superseded result
 
 ### Keep readiness separate from acceptance
 
-The HTTP server invalidates its repository cache and attempts an authoritative reopen after a known commit. `finish_committed` logs readiness failure and returns `Pending`; it does not reject or undo accepted refs.
-
-Later API refresh or Git fetch starts an on-demand readiness job under generation-owner election and both GC fences. Requests for one repository share a retained job, and at most two repositories run maintenance concurrently.
+After a known ref commit or a verified receipt, receive invalidates local
+probes before replying. It requests background maintenance unless an import
+defers that work. Maintenance opens its own view, and scheduling failures
+cannot reject or undo accepted refs. A subsequent Git fetch independently
+opens a verified snapshot. The separate default-branch operation still
+attempts a readiness reopen after changing symbolic HEAD.
 
 The three-minute maintenance budget applies only to catalog-only publication.
 When Cell-backed Git browsing is enabled, the worker keeps one immutable

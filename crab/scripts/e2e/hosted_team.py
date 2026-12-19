@@ -72,3 +72,38 @@ def exercise_team(home, run, cli, recover=None):
         assert (root / "log").read_text() == "3"
         assert git("status", "--porcelain", cwd=root) == b""
         git("fsck", "--strict", cwd=root)
+
+    if recover:
+        return
+
+    # Two writers race on separate refs while readers integrate a known main.
+    # A fresh clone must contain both pushes without a retry or an index wait.
+    main = commit(4)
+    git("push")
+    tips = {"main": main}
+    for root in readers[:2]:
+        git("switch", "-c", root.name, cwd=root)
+        (root / root.name).write_text(root.name)
+        git("add", root.name, cwd=root)
+        git("commit", "-m", root.name, cwd=root)
+        tips[root.name] = git("rev-parse", "HEAD", cwd=root)
+
+    def mixed(index):
+        root = readers[index]
+        client = "git" if index % 2 == 0 else "crab"
+        if index < 2:
+            run(client, "push", "origin", root.name, cwd=root)
+            return
+        operation = "fetch" if index < 4 else "pull"
+        run(client, operation, cwd=root)
+        assert git("rev-parse", "origin/main", cwd=root) == main
+        assert git("rev-parse", "HEAD", cwd=root) == (main if operation == "pull" else last)
+
+    with ThreadPoolExecutor(max_workers=len(readers)) as pool:
+        measure("Concurrent Git and Crab pushes, fetches and pulls",
+                lambda: list(pool.map(mixed, range(len(readers)))))
+    verify = home / "verified"
+    git("clone", created["cloneUrl"], verify.name, cwd=home)
+    for branch, oid in tips.items():
+        assert git("rev-parse", f"origin/{branch}", cwd=verify) == oid
+    git("fsck", "--strict", cwd=verify)

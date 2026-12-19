@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -56,6 +56,8 @@ impl BrowseProbes {
     }
 }
 
+type Advertisement = OnceCell<Arc<crab_remote_git::RepositoryRefs>>;
+
 pub(crate) struct Repository {
     pub(crate) id: Uuid,
     pub(crate) created_at_ms: Option<u64>,
@@ -76,6 +78,8 @@ pub(crate) struct Repository {
     pub(crate) layout: StoreLayout<Store>,
     edge_reads: Option<EdgeReads>,
     pub(crate) identity: RepositoryIdentity,
+    pending_advertisement: Mutex<Option<Arc<Advertisement>>>,
+    pub(crate) git_publication: Mutex<()>,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
@@ -254,6 +258,8 @@ impl Repository {
             edge_reads: None,
             layout,
             identity,
+            pending_advertisement: Mutex::new(None),
+            git_publication: Mutex::new(()),
             pinned: Mutex::new(None),
             browse_probes: BrowseProbes::default(),
             projection_source: Mutex::new(None),
@@ -461,13 +467,37 @@ impl Repository {
         )
     }
 
-    pub(crate) async fn advertised_refs(&self) -> Result<crab_remote_git::RepositoryRefs> {
-        let view = self.open_ref_view().await?;
-        Ok(crab_remote_git::RepositoryRefs::from_maps(
-            view.head(),
-            view.refs(),
-            view.peeled_refs(),
-        )?)
+    pub(crate) async fn advertised_refs(&self) -> Result<Arc<crab_remote_git::RepositoryRefs>> {
+        let group = self
+            .pending_advertisement
+            .lock()
+            .await
+            .get_or_insert_with(Arc::default)
+            .clone();
+        group
+            .get_or_try_init(|| async {
+                // Gather ready callers without adding a timer. Close the group before
+                // reading origin so a later request cannot miss a completed push.
+                tokio::task::yield_now().await;
+                {
+                    let mut pending = self.pending_advertisement.lock().await;
+                    // Cancellation may elect a replacement after a newer group formed.
+                    if pending
+                        .as_ref()
+                        .is_some_and(|slot| Arc::ptr_eq(slot, &group))
+                    {
+                        *pending = None;
+                    }
+                }
+                let view = self.open_ref_view().await?;
+                Ok(Arc::new(crab_remote_git::RepositoryRefs::from_maps(
+                    view.head(),
+                    view.refs(),
+                    view.peeled_refs(),
+                )?))
+            })
+            .await
+            .cloned()
     }
 
     pub(crate) async fn open_ref_view(

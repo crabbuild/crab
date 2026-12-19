@@ -357,7 +357,7 @@ pub(crate) async fn upload_pack_read(
         "fetch" => {
             let request = wire::parse_fetch(&request.args)?;
             drop(discovery);
-            let permit = server.acquire_upload_pack(&cancel).await?;
+            let permit = server.acquire_git_transfer(&cancel).await?;
             let (view, repository) = match pinned_import {
                 Some(capture) => capture,
                 None => {

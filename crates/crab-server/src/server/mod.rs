@@ -371,15 +371,15 @@ impl Server {
         result
     }
 
-    pub(crate) async fn acquire_upload_pack(
+    pub(crate) async fn acquire_git_transfer(
         &self,
         cancellation: &CancellationToken,
     ) -> std::result::Result<
         crate::transfer_admission::TransferPermit,
         crate::transfer_admission::Error,
     > {
-        // Negotiation and delivery can use separate HTTP requests. Reuse
-        // a live ticket between rounds without increasing deployment capacity.
+        // Pushes queue alongside fetches and can take a ticket handed off
+        // between negotiation rounds. Both count against the same limit.
         let result = self
             .transfer_admission
             .wait_for_capacity(cancellation)

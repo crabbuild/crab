@@ -44,7 +44,7 @@ fn repository(server: &Server) -> Arc<Repository> {
         .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn git_discovery_reads_only_the_root_and_visible_head() {
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
@@ -54,11 +54,11 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
         }));
     let server = fixture_with_store(store).await;
     let repo = repository(&server);
-    let history = git_history(1);
+    let history = git_history(2);
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();
-    publish_next(
+    let (root, old) = publish_next(
         &repo,
         root,
         None,
@@ -66,6 +66,21 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
         Some(history.pack),
     )
     .await;
+    reads.store(0, Ordering::Relaxed);
+    let (first, second, third, fourth) = tokio::join!(
+        repo.advertised_refs(),
+        repo.advertised_refs(),
+        repo.advertised_refs(),
+        repo.advertised_refs(),
+    );
+    for refs in [first, second, third, fourth] {
+        assert_eq!(refs.unwrap().head.as_ref().unwrap().target.to_string(), old);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    // A new head can become visible without changing the root ETag or
+    // invalidating this process's browse cache.
+    publish_next(&repo, root, Some(old), history.oids[1].clone(), None).await;
     for (method, path, body) in [
         ("GET", "info/refs?service=git-receive-pack", ""),
         ("POST", "git-upload-pack", "0014command=ls-refs\n00010000"),
@@ -85,6 +100,12 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
         // The uncheckpointed fixture has one independent head. LISTs are separate.
         let expected = if body == "0000" { 0 } else { 2 };
         assert_eq!(reads.load(Ordering::Relaxed), expected, "{method} {path}");
+        if body != "0000" {
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(&history.oids[1]));
+        }
     }
     close(&server).await;
 }

@@ -565,6 +565,45 @@ async fn prepared_artifacts_preserve_plan_attribution_through_compaction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn receive_waits_for_fetch_capacity_before_staging_and_publishes_once_admitted() {
+    let (body, oid) = body().await;
+    let server = fixtures::fixture().await;
+    let mut fetches = Vec::new();
+    for _ in 0..server.transfer_admission.local_capacity() {
+        fetches.push(
+            server
+                .transfer_admission
+                .wait_for_capacity(&server.cancellation)
+                .await
+                .unwrap(),
+        );
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/team/repo.git/git-receive-pack")
+        .header("host", "localhost:8788")
+        .header("content-type", "application/x-git-receive-pack-request")
+        .body(Body::from(body))
+        .unwrap();
+    let receive = router(Arc::clone(&server)).oneshot(request);
+    tokio::pin!(receive);
+    assert!(futures_util::poll!(&mut receive).is_pending());
+    assert!(server.receives.is_empty());
+    drop(fetches.pop().unwrap());
+    let response = receive.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    assert_eq!(repo.ref_oid("refs/heads/main").await.unwrap(), Some(oid));
+    for permit in fetches {
+        permit.release().await;
+    }
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_receive_replays_an_identical_wire_request_from_its_receipt() {
     let (body, oid) = body().await;
     let server = fixtures::fixture().await;

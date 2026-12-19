@@ -470,6 +470,22 @@ pub(super) async fn publish_pack(
     .map(drop)
 }
 
+// The Cell has one pending decision. Allow time for the previous ref update
+// to reach storage before competing for LFS and policy leases. Storage leases
+// and the Cell epoch still fence other processes and replaced catalog entries.
+async fn publication_turn<'a>(
+    entry: &'a Repository,
+    cancel: &CancellationToken,
+) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ReceiveError::Cancelled),
+        turn = tokio::time::timeout(super::REF_UPDATE_BUDGET, entry.git_publication.lock()) => {
+            turn.map_err(|_| ReceiveError::Busy)
+        }
+    }
+}
+
 async fn run_request(
     server: &Server,
     principal: &Principal,
@@ -516,6 +532,9 @@ async fn run_request(
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
     } else {
+        // Recovery must not contend with a live local publisher for its plan.
+        // Release the turn before acquiring refs and preparing the pack.
+        let _turn = publication_turn(&entry, cancel).await?;
         Fence::start(server, Some(principal), &entry, cancel).await?
     };
     let stack = if let (Publication::PullBranch(edit), [update]) =
@@ -553,11 +572,7 @@ async fn run_request(
             if consider_repeat {
                 require_fresh_native_attempt(&entry, &request).await?;
             }
-            let mut bytes = Vec::new();
-            if request.report_status {
-                receive_wire::report(&mut bytes, &request.updates, None, None)?;
-            }
-            return Ok(bytes);
+            return report_committed(server, &entry, &request, false).await;
         }
         match crate::api::stacked_pulls::native::plan(server, &entry, &request.updates, plan).await
         {
@@ -756,10 +771,7 @@ async fn run_request(
                     error @ ReceiveError::Metadata(
                         crab_metadata::error::MetadataError::PlanAlreadyAttempted { .. },
                     ),
-                ) => {
-                    recover_native_plan(server, entry, request, &plan_id, recovery, cancel, error)
-                        .await
-                }
+                ) => recover_native_plan(server, entry, request, &plan_id, recovery, error).await,
                 response => response,
             }
         }
@@ -1372,6 +1384,7 @@ async fn publish_attempt(
             .await
     }
     .map_err(validate::map_error)?;
+    let turn = publication_turn(entry, cancel).await?;
     let outcome = if changed_path_hashes.is_empty() {
         commit_prepared(
             server,
@@ -1423,6 +1436,7 @@ async fn publish_attempt(
         )
         .await
     };
+    drop(turn);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(ReceiveError::Locked) if request.report_status => {
@@ -1452,28 +1466,7 @@ async fn publish_attempt(
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(*source));
     }
-    // Acknowledge known ref commitment even if read indexes remain pending.
-    // Imports explicitly defer this expensive rebuild until all refs arrive.
-    if defer_readiness {
-        entry.invalidate().await;
-    } else {
-        let _readiness = crab_remote::publication::finish_committed(async {
-            entry.invalidate().await;
-            let repository = entry
-                .open_current(server, repository_options(server)?, cancel)
-                .await?;
-            entry
-                .schedule_maintenance(server, MaintenanceTrigger::Repair)
-                .await?;
-            Ok::<_, crate::Error>(repository.generation())
-        })
-        .await;
-    }
-    let mut bytes = Vec::new();
-    if request.report_status {
-        receive_wire::report(&mut bytes, &request.updates, None, None)?;
-    }
-    Ok(bytes)
+    report_committed(server, entry, request, defer_readiness).await
 }
 
 async fn recover_native_plan(
@@ -1482,7 +1475,6 @@ async fn recover_native_plan(
     request: &receive_wire::ReceiveRequest,
     plan_id: &str,
     recovery: Recovery,
-    cancel: &CancellationToken,
     original: ReceiveError,
 ) -> Result<Vec<u8>> {
     match committed_plan(entry, &request.updates, plan_id).await {
@@ -1496,20 +1488,26 @@ async fn recover_native_plan(
     if matches!(recovery, Recovery::ConsiderRepeat) {
         require_fresh_native_attempt(entry, request).await?;
     }
-    // The receipt proves the ref visibility boundary. Index readiness remains
-    // best-effort and cannot turn a recovered commit into a rejection.
-    if !matches!(recovery, Recovery::DeferReadiness) {
-        let _readiness = crab_remote::publication::finish_committed(async {
-            entry.invalidate().await;
-            let repository = entry
-                .open_current(server, repository_options(server)?, cancel)
-                .await?;
-            entry
-                .schedule_maintenance(server, MaintenanceTrigger::Repair)
-                .await?;
-            Ok::<_, crate::Error>(repository.generation())
-        })
-        .await;
+    let defer_readiness = matches!(recovery, Recovery::DeferReadiness);
+    report_committed(server, entry, request, defer_readiness).await
+}
+
+async fn report_committed(
+    server: &Server,
+    entry: &Repository,
+    request: &receive_wire::ReceiveRequest,
+    defer_readiness: bool,
+) -> Result<Vec<u8>> {
+    // Every caller has durable visibility proof. Invalidate before replying.
+    // Fresh Git reads verify their own snapshot and the maintenance worker
+    // opens its own view, so reopening here only prolongs the writer leases.
+    entry.invalidate().await;
+    if !defer_readiness
+        && let Err(error) = entry
+            .schedule_maintenance(server, MaintenanceTrigger::Repair)
+            .await
+    {
+        tracing::warn!(repository = %entry.id, ?error, "committed Git maintenance pending");
     }
     let mut bytes = Vec::new();
     if request.report_status {
