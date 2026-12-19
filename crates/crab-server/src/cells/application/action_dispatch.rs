@@ -259,9 +259,9 @@ pub(super) async fn drive(
         {
             return Ok(());
         }
-        // Batch the transfer into at most 16 sandbox calls. Numbered
+        // Batch the transfer into at most 64 sandbox calls. Numbered
         // chunks are replaceable until the single managed command starts.
-        let chunks = pack.chunks(512 * 1024);
+        let chunks = pack.chunks(executor::PACK_CHUNK_BYTES);
         step["source"] = serde_json::json!({"commit":run.commit,"chunks":chunks.len(),"sha256":format!("{:x}",Sha256::digest(&pack))});
         for (index, bytes) in chunks.enumerate() {
             if until <= unix_now_ms()? {

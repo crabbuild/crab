@@ -17,10 +17,11 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
         }
         if (source) {
             const { pack, commit } = source;
-            for (let i = 0; i < pack.length; i += (512 * 1024)) {
-                fs.writeFileSync(join(dir, "pack-" + (i / (512 * 1024))), pack.subarray(i, i + (512 * 1024)));
+            const chunk = 128 * 1024;
+            for (let i = 0; i < pack.length; i += chunk) {
+                fs.writeFileSync(join(dir, "pack-" + (i / chunk)), pack.subarray(i, i + chunk));
             }
-            source = { commit, chunks: Math.ceil(pack.length / (512 * 1024)),
+            source = { commit, chunks: Math.ceil(pack.length / chunk),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
         const first = { step, file_suffixes, id: step?.id, count: following.length + 1, source, log_lines: ["approved"] };
