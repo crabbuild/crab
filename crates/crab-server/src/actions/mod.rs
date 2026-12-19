@@ -1,3 +1,4 @@
+pub(crate) mod changes;
 pub(crate) mod plan;
 
 use crab_remote_git::{

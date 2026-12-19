@@ -610,10 +610,11 @@ async fn run_request(
             plan,
         )?
     {
-        capture = Some(ActionSource::capture(
+        capture = Some(ActionSource::for_event(
             &entry,
             push.binding.submission,
             &push.commit,
+            Some(&push.origin),
         )?);
         fence.push = Some(push);
     }
@@ -843,7 +844,7 @@ fn sends_publication_webhook(
 }
 
 struct RefMutation<'a> {
-    fence: Option<&'a Fence>,
+    fence: Option<Fence>,
     writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -1181,7 +1182,7 @@ async fn publish_attempt(
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();
     let mut mutation = RefMutation {
-        fence: attempt.fence.as_ref(),
+        fence: attempt.fence,
         writers,
         updates: &request.updates,
         previous: &view,
@@ -1231,7 +1232,13 @@ async fn publish_attempt(
     let max_ref_updates = if defer_readiness {
         MAX_IMPORT_REF_UPDATES
     } else {
-        1024
+        // Private roots accompany the public commands. They must not
+        // displace an otherwise valid command from a full atomic push.
+        crab_git::receive_wire::MAX_COMMANDS
+            + attempt
+                .capture
+                .as_ref()
+                .map_or(0, |source| source.updates.len())
     };
     // The pack validator classifies each update independently. Publication
     // rechecks the rules only for refs proved to be non-fast-forward.
@@ -1373,6 +1380,9 @@ async fn publish_attempt(
     };
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
+    if let Some(push) = mutation.fence.as_mut().and_then(|f| f.push.as_deref_mut()) {
+        super::action_push::record_base(push, prepared.plan());
+    }
     let changed_path_hashes = prepared.plan().changed_path_hashes().clone();
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();
@@ -1701,7 +1711,12 @@ async fn committed_transaction(
         .map(|edit| (edit.ref_name(), (edit.expected_old(), edit.new_oid())))
         .collect::<BTreeMap<_, _>>();
     if (updates.len() != receipt_updates.len()
-        && !super::action_push::has_pair(entry.id, plan_id, updates, receipt.transaction().edits()))
+        && !super::action_push::has_capture(
+            entry.id,
+            plan_id,
+            updates,
+            receipt.transaction().edits(),
+        ))
         || updates.iter().any(|update| {
             let expected_old = update.old.map(|oid| oid.to_string());
             let new_oid = update.new.map(|oid| oid.to_string());
@@ -2042,7 +2057,7 @@ async fn commit_authorized(
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
     let lease_ttl = mutation.publication.lease_ttl();
-    let outcome = if let Some(fence) = mutation.fence {
+    let outcome = if let Some(fence) = &mutation.fence {
         let authority = fence.publication_authority(server, entry, mutation.writers);
         let outcome = artifacts
             .commit_authorized(plan_id, lease_ttl, cancel, Some(authority))
@@ -2074,7 +2089,7 @@ async fn commit_authorized(
             && let Err(error) = fence::retarget(
                 server,
                 entry,
-                mutation.fence,
+                mutation.fence.as_ref(),
                 mutation.writers,
                 root,
                 Head {
@@ -2121,21 +2136,39 @@ fn dependency_limits() -> DependencyProofLimits {
 // policy bypasses or a plan ID from the HTTP request.
 pub(crate) struct ActionSource {
     plan: String,
-    updates: [crab_git::receive_plan::RefUpdate; 2],
+    updates: Vec<crab_git::receive_plan::RefUpdate>,
 }
 
 impl ActionSource {
     pub(crate) fn capture(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
-        let target = gix_hash::ObjectId::from_hex(commit.as_bytes())
-            .map_err(|_| ReceiveError::BranchChanged)?;
+        Self::for_event(repo, event, commit, None)
+    }
+
+    fn for_event(
+        repo: &Repository,
+        event: uuid::Uuid,
+        commit: &str,
+        origin: Option<&crate::cells::repository::actions::push::Origin>,
+    ) -> Result<Self> {
+        use crate::cells::repository::actions::push::Comparison;
+        let parse = |oid: &str| {
+            gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(|_| ReceiveError::BranchChanged)
+        };
+        let target = parse(commit)?;
+        // On a force push the previous tree may immediately lose its last
+        // public ref. Retain it in the same transaction until source expiry.
+        let previous = match origin {
+            Some(origin) if matches!(origin.comparison, Some(Comparison::Previous)) => Some(parse(
+                origin
+                    .previous
+                    .as_deref()
+                    .ok_or(ReceiveError::BranchChanged)?,
+            )?),
+            _ => None,
+        };
         let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
         let plan = blake3::hash(format!("{}:{prefix}:{target}", repo.id).as_bytes()).to_string();
-        // Push and manual dispatch read local calls at the selected revision.
-        let updates = ["source", "definition"].map(|kind| crab_git::receive_plan::RefUpdate {
-            name: format!("{prefix}/{kind}"),
-            old: None,
-            new: Some(target),
-        });
+        let updates = super::action_push::roots(event, target, previous);
         Ok(Self { plan, updates })
     }
 
@@ -2143,7 +2176,7 @@ impl ActionSource {
         repo: &Repository,
         run: &crate::cells::actions::Run,
     ) -> Result<Self> {
-        let source = Self::capture(repo, run.event, &run.commit)?;
+        let source = Self::for_event(repo, run.event, &run.commit, run.push.as_ref())?;
         if let Some(origin) = &run.push {
             source
                 .verify_push(repo, &run.reference, origin, &run.source_transaction)
@@ -2159,7 +2192,12 @@ impl ActionSource {
         pending: &crate::cells::repository::actions::push::Pending,
     ) -> Result<Self> {
         let push = &pending.push;
-        let source = Self::capture(repo, push.binding.submission, &push.commit)?;
+        let source = Self::for_event(
+            repo,
+            push.binding.submission,
+            &push.commit,
+            Some(&push.origin),
+        )?;
         source
             .verify_push(repo, &push.reference, &push.origin, &pending.transaction)
             .await?;
@@ -2195,7 +2233,7 @@ impl ActionSource {
                 edits.iter().any(|e| {
                     e.ref_name() == u.name
                         && e.expected_old().is_none()
-                        && e.new_oid() == Some(commit.as_str())
+                        && e.new_oid() == u.new.map(|oid| oid.to_string()).as_deref()
                 })
             })
         {
@@ -2205,7 +2243,7 @@ impl ActionSource {
     }
 
     pub(crate) fn deletion(mut self, transaction: &str) -> Self {
-        // The original publication binds both names and old OIDs. Cleanup
+        // The original publication binds all names and old OIDs. Cleanup
         // has its own stable plan so an unknown marker is never resubmitted.
         self.plan =
             blake3::hash(format!("expire:{}:{transaction}", self.plan).as_bytes()).to_string();
@@ -2287,7 +2325,7 @@ impl ActionSource {
         let options = validate::options(
             repo.layout.clone(),
             None,
-            2,
+            self.updates.len(),
             BTreeSet::new(),
             None,
             BTreeSet::new(),
@@ -2297,7 +2335,7 @@ impl ActionSource {
             visibility,
             scratch,
             None,
-            self.updates.to_vec(),
+            self.updates.clone(),
             BTreeMap::new(),
             cancel,
             options,

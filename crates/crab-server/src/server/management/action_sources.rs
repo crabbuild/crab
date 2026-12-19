@@ -204,8 +204,9 @@ async fn plan_push(
     repo: &Repository,
     push: &crate::cells::repository::actions::push::Push,
 ) -> Result<Option<Box<crate::actions::plan::Plan>>> {
-    use crate::actions::{discover, plan};
-    use crab_remote_git::{OperationKind, RepositoryOptions};
+    use crate::actions::{changes, discover, plan};
+    use crate::cells::repository::actions::push::Comparison;
+    use crab_remote_git::{OperationKind, OperationLimits, RepositoryOptions};
     let commit =
         gix_hash::ObjectId::from_hex(push.commit.as_bytes()).map_err(|_| Error::Conflict)?;
     let branch = push
@@ -226,23 +227,68 @@ async fn plan_push(
     // replaced or deleted this branch. Never substitute the current tip.
     let outcome = async {
         let snapshot = git.snapshot_retained(commit, &operation).await?;
-        discover(&snapshot, &operation).await
+        let discovery = discover(&snapshot, &operation).await?;
+        Ok((snapshot, discovery))
     }
     .await;
-    let discovery = operation
+    let (snapshot, discovery) = operation
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?;
-    let path = push.path.clone();
-    let reference = push.reference.clone();
-    let event = plan::Event::Push {
-        branch,
-        changed_paths: None,
-    };
-    let result =
+    let discovery = Arc::new(discovery);
+    let preview = async |changed_paths| {
+        let discovery = discovery.clone();
+        let reference = push.reference.clone();
+        let path = push.path.clone();
+        let event = plan::Event::Push {
+            branch: branch.clone(),
+            changed_paths,
+        };
         tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
             .await
+            .map_err(crate::Error::from)
+    };
+    // Resolve trigger and branch filters before spending a second Git read
+    // budget. No client-supplied paths participate in this decision.
+    let mut result = preview(None).await?;
+    if result.as_ref().is_err_and(|issue| issue.needs_comparison()) {
+        let base = match &push.origin.comparison {
+            Some(Comparison::Previous) => {
+                Some(push.origin.previous.as_deref().ok_or(Error::Conflict)?)
+            }
+            Some(Comparison::Ancestor(oid)) => Some(oid.as_str()),
+            Some(Comparison::Empty) => None,
+            None => {
+                tracing::warn!(event=%push.binding.submission,"Actions push has no proven comparison base");
+                return Ok(None);
+            }
+        };
+        let base = base
+            .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()))
+            .transpose()
+            .map_err(|_| Error::Conflict)?;
+        let limits = OperationLimits {
+            max_entries: 2048,
+            max_storage_requests: 512,
+            max_fetched_bytes: 64 * 1024 * 1024,
+            max_inflated_bytes: 128 * 1024 * 1024,
+            max_response_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        let op = git
+            .operation_with_limits(OperationKind::Compare, &cancel, limits)
+            .await
             .map_err(crate::Error::from)?;
+        let paths = changes::paths(&git, &snapshot, base, &op).await;
+        match op.finish(paths).await {
+            Ok(Some(paths)) => result = preview(Some(paths)).await?,
+            Ok(None) | Err(crab_remote_git::Error::LimitExceeded { .. }) => {
+                tracing::warn!(event=%push.binding.submission,"Actions push comparison incomplete or over budget");
+                return Ok(None);
+            }
+            Err(error) => return Err(crate::Error::from(error).into()),
+        }
+    }
     match result {
         Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(plan))),
         Ok(_) => Ok(None),

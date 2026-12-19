@@ -11,7 +11,7 @@ mod schedule;
 pub(crate) use runtime::{Instruction, Observation};
 pub(crate) use schedule::Change;
 mod source;
-pub(crate) use event::Event;
+pub(crate) use event::{Event, MAX_CHANGED_PATHS};
 
 use super::Discovery;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,12 @@ pub(crate) struct Diagnostic {
     line: Option<usize>,
     reason: &'static str,
     remediation: &'static str,
+}
+
+impl Diagnostic {
+    pub(crate) fn needs_comparison(&self) -> bool {
+        self.reason == event::PATHS_REQUIRED
+    }
 }
 
 fn identifier(s: &str) -> bool {
@@ -539,6 +545,15 @@ fn build(
             line: builder.line,
             reason,
             remediation: match reason {
+                event::PATHS_REQUIRED => {
+                    "Supply the complete changed_paths list for the captured comparison."
+                }
+                "invalid or excessive event filters" => {
+                    "Use at least one positive pattern, up to 256 patterns per filter, at most 64 with wildcards and up to 300 changed paths."
+                }
+                "unsupported event glob" => {
+                    "Use nonempty literal names, * or ** in patterns of up to 256 bytes."
+                }
                 "unsupported runner label" => {
                     "Select ubuntu-latest or ubuntu-24.04 for every matrix leg."
                 }

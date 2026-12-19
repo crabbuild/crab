@@ -6,7 +6,7 @@ use crate::{
         directory::IdentityKey,
         repository::actions::{
             Binding,
-            push::{Origin, Push},
+            push::{Comparison, Origin, Push},
         },
     },
     repository::Repository,
@@ -71,6 +71,7 @@ pub(super) fn capture(
         origin: Origin {
             plan: plan.into(),
             previous: update.old.map(|oid| oid.to_string()),
+            comparison: update.old.map(|_| Comparison::Previous),
         },
         reference: update.name.clone(),
         commit: target.to_string(),
@@ -78,26 +79,55 @@ pub(super) fn capture(
     })))
 }
 
-// User commands still require an exact receipt. Only a complete, newly
-// created pair derived from a branch in this same plan can accompany them.
-pub(super) fn has_pair(
+// A new branch has no prior ref. Capture the boundary from the original
+// receive before its commits become visible to subsequent pushes.
+pub(super) fn record_base(push: &mut Push, plan: &crab_git::receive_plan::ValidatedRefUpdates) {
+    use crab_git::receive_plan::BranchBase;
+    if push.origin.previous.is_none() {
+        push.origin.comparison = plan.creation_base(&push.reference).map(|base| match base {
+            BranchBase::Empty => Comparison::Empty,
+            BranchBase::Commit(oid) => Comparison::Ancestor(oid.to_string()),
+        });
+    }
+}
+
+pub(super) fn roots(
+    id: Uuid,
+    target: gix_hash::ObjectId,
+    previous: Option<gix_hash::ObjectId>,
+) -> Vec<RefUpdate> {
+    let prefix = format!("{}/{id}", crate::git::ACTIONS_EVENTS);
+    [("source", target), ("definition", target)]
+        .into_iter()
+        .chain(previous.map(|oid| ("before", oid)))
+        .map(|(kind, oid)| RefUpdate {
+            name: format!("{prefix}/{kind}"),
+            old: None,
+            new: Some(oid),
+        })
+        .collect()
+}
+
+// User commands still require an exact receipt. Only the complete set
+// derived from a branch in this same plan can accompany them.
+pub(super) fn has_capture(
     repository: Uuid,
     plan: &str,
     updates: &[RefUpdate],
     edits: &[crab_metadata::capsule_protocol::CapsuleRefEdit],
 ) -> bool {
-    if edits.len() != updates.len() + 2
+    if !(2..=3).contains(&edits.len().saturating_sub(updates.len()))
         || updates
             .iter()
             .any(|u| crate::git::actions_event_ref(&u.name))
     {
         return false;
     }
-    let roots: Vec<_> = edits
+    let hidden: Vec<_> = edits
         .iter()
         .filter(|e| crate::git::actions_event_ref(e.ref_name()))
         .collect();
-    roots.len() == 2
+    hidden.len() + updates.len() == edits.len()
         && updates.iter().any(|u| {
             let Some(target) = u
                 .new
@@ -106,20 +136,21 @@ pub(super) fn has_pair(
                 return false;
             };
             let id = event(repository, plan, &u.name);
-            let oid = target.to_string();
-            ["source", "definition"].iter().all(|kind| {
-                let name = format!("{}/{id}/{kind}", crate::git::ACTIONS_EVENTS);
-                roots.iter().any(|e| {
-                    e.ref_name() == name
-                        && e.expected_old().is_none()
-                        && e.new_oid() == Some(oid.as_str())
+            let expected = roots(id, target, u.old);
+            expected.len() == hidden.len()
+                && expected.iter().all(|root| {
+                    let oid = root.new.map(|id| id.to_string());
+                    hidden.iter().any(|e| {
+                        e.ref_name() == root.name
+                            && e.expected_old().is_none()
+                            && e.new_oid() == oid.as_deref()
+                    })
                 })
-            })
         })
 }
 
 #[test]
-fn only_the_matching_new_immutable_pair_can_accompany_a_public_receipt() {
+fn only_the_matching_new_immutable_roots_can_accompany_a_public_receipt() {
     use crab_metadata::capsule_protocol::CapsuleRefEdit;
     let repository = Uuid::now_v7();
     let plan = "1".repeat(64);
@@ -145,17 +176,25 @@ fn only_the_matching_new_immutable_pair_can_accompany_a_public_receipt() {
         root("source", &after, None),
         root("definition", &after, None),
     ];
-    let updates = [update];
-    assert!(has_pair(repository, &plan, &updates, &edits));
-    assert!(!has_pair(Uuid::now_v7(), &plan, &updates, &edits));
-    assert!(!has_pair(repository, &"2".repeat(64), &updates, &edits));
-    assert!(!has_pair(repository, &plan, &updates, &edits[..2]));
+    let mut updates = [update];
+    assert!(has_capture(repository, &plan, &updates, &edits));
+    assert!(!has_capture(Uuid::now_v7(), &plan, &updates, &edits));
+    assert!(!has_capture(repository, &"2".repeat(64), &updates, &edits));
+    assert!(!has_capture(repository, &plan, &updates, &edits[..2]));
+    let before = "d".repeat(40);
+    updates[0].old = Some(gix_hash::ObjectId::from_hex(before.as_bytes()).unwrap());
+    edits[0] = CapsuleRefEdit::new(reference, Some(before.clone()), Some(after.clone()), None);
+    assert!(!has_capture(repository, &plan, &updates, &edits));
+    edits.push(root("before", &after, None));
+    assert!(!has_capture(repository, &plan, &updates, &edits));
+    edits[3] = root("before", &before, None);
+    assert!(has_capture(repository, &plan, &updates, &edits));
     for other in [
         root("other", &after, None),
         root("definition", &"b".repeat(40), None),
         root("definition", &after, Some("c".repeat(40))),
     ] {
         edits[2] = other;
-        assert!(!has_pair(repository, &plan, &updates, &edits));
+        assert!(!has_capture(repository, &plan, &updates, &edits));
     }
 }
