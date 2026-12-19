@@ -1,18 +1,30 @@
 # Install and verify Git packs
 
+A Git **pack** stores objects together. Its index maps object IDs to
+locations in the pack. Verify the two together before installing a download.
+
+```text
+Full cold install
+  ├─ capture refs and expected objects
+  ├─ download packs and indexes into private files
+  ├─ check sizes, hashes and object coverage
+  └─ install verified files
+```
+
+For a failed fetch, first check whether the replica has the [right view](#replica-readiness).
+For a failed download, check [retry and cleanup](#retry-failed-reads).
+The [installation tests](../src/capsule_protocol/tests.rs) cover missing
+and unauthorized pack members.
+
 ## Replica readiness
 
-Replica readiness compares the exact authenticated capsule view and completes
-catalog conflict/dependency validation before checking any payload. It owns a
-`PointerCatalogInspection` cursor and verifies one shard/xorb descriptor at a
-time. Full probes validate every cataloged body; sampled probes preserve
-canonical shard-before-xorb order and stop at their existing limit.
-
-The complete metadata proof is required even for a zero-object sample.
-
-Every returned path finishes the
-cursor, including missing bodies, errors and early sample limits; abandonment
-retains local cleanup behind blocking workers.
+1. Compare the authenticated Capsule view with the requested view.
+2. Validate the full catalog for conflicts and missing dependencies, even
+   when the sample size is zero.
+3. Use `PointerCatalogInspection` to check one shard or xorb at a time.
+   Full probes verify every body. Samples check shards first, then xorbs.
+4. Finish the cursor on success, error or early exit. If the task is
+   abandoned, blocking workers retain the resources until cleanup.
 
 Large-body hashing and parsing run outside the async executor; worker failures
 remain typed as `ReadError::ReadinessTask`. Streamed recipes move into that worker;

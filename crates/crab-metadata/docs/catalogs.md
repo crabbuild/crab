@@ -1,24 +1,39 @@
 # Inspect and query catalogs
 
-Readers share an aggregate page-byte budget across checkpoint and packed-run
-sources. Logical expansion has a separate allowance of four times the encoded ceiling: shared
-physical pages cannot authorize unbounded recipe/result copies. Cold and warm
-reads consume admission; decoded caches have independent resident limits.
+To open one file, start with a [binding lookup](#look-up-a-binding).
+For garbage collection or a replica check, inspect the complete capture.
+A successful point lookup says nothing about unrelated files.
 
-Physical catalog-object inspection visits authenticated pages once and spills
-bounded relation batches into a private local workspace. Sorted reductions check
-file/shard/xorb dependencies and the lowest-xorb/first-occurrence reverse mapping
-without random origin joins or a complete logical catalog in memory. Shared
-positional pages retain their earliest canonical owner; inconsistent references
-still fail.
+```text
+File hash → catalog binding → shard with reconstruction recipe
+                                   ├─ chunk in xorb A
+                                   ├─ chunk in xorb B
+                                   └─ chunk in xorb A again
+```
 
-The existing temporary-directory setting selects the workspace parent;
-its live disk ceiling is four times the caller's encoded-byte ceiling. Workers
-retain file ownership through cancellation and are drained before normal/error
-cleanup. No authoritative or cache object is written by inspection.
+A **shard** describes how to reconstruct files. A **xorb** stores chunks.
+The recipe must keep repeated chunks in order even when a lookup shares
+the underlying pages.
 
-Explicit full-catalog callers still materialize it; converting remaining maintenance
-consumers is separate work.
+## Budget an inspection
+
+| Resource | Limit |
+| --- | --- |
+| Encoded pages | One byte budget across the checkpoint and all selected runs, including cache hits |
+| Expanded recipes and results | Four times the encoded ceiling |
+| Live scratch files | Four times the encoded ceiling under the configured temporary directory |
+| Decoded cache | Separate resident limit |
+
+[Inspection](../src/capsule_protocol/pointer/inspection/) visits each
+authenticated page once. It sorts batches on local disk to check dependencies
+and reverse mappings without a separate remote query per row.
+
+Reverse mappings choose the lowest xorb and first occurrence. Shared pages
+keep their earliest canonical owner. Inconsistent references fail.
+
+Workers own scratch files through cancellation. Drain them before cleanup
+on success or error. Inspection writes no catalog or cache objects.
+Explicit full-catalog callers still load the entire catalog into memory.
 
 ## Inspect a complete capture
 

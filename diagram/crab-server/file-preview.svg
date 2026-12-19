@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 332" role="img" aria-labelledby="title description">
+  <title id="title">Find the code behind a file preview</title>
+  <desc id="description">The repository file page uses the API client and the server file-preview endpoint. A response selects the available views. Format viewers request content separately.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="332" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Find the code behind a file preview</text>
+  <rect x="28" y="67" width="236" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="146" y="97">File page</text>
+  <text class="note" x="146" y="121">files/index.tsx</text>
+  <path d="M264 103h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="67" width="236" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="430" y="97">HTTP client</text>
+  <text class="note" x="430" y="121">src/lib/api.ts</text>
+  <path d="M548 103h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="596" y="67" width="236" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="714" y="97">Crab Server</text>
+  <text class="note" x="714" y="121">GET file-preview</text>
+  <path d="M714 139V202H146" stroke="#94a3b8" stroke-width="2" fill="none"/>
+  <text class="note" x="430" y="185">FilePreview response</text>
+  <path d="M146 202v25" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="28" y="232" width="236" height="72" rx="9" fill="#1e293b" stroke="#94a3b8"/>
+  <text class="label" x="146" y="262">Inline text</text>
+  <text class="note" x="146" y="286">Code and symbols</text>
+  <path d="M430 202v25" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="232" width="236" height="72" rx="9" fill="#1e293b" stroke="#94a3b8"/>
+  <text class="label" x="430" y="262">No inline text</text>
+  <text class="note" x="430" y="286">Show the reason</text>
+  <path d="M714 202v25" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="596" y="232" width="236" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="714" y="262">Supported asset</text>
+  <text class="note" x="714" y="286">Separate preview read</text>
+</svg>

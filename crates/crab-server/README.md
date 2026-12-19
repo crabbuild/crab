@@ -154,13 +154,32 @@ The [reference index](docs/README.md) lists every page. Common starting points:
 
 ## Work on this crate
 
-Start with [AGENTS.md](AGENTS.md) for entry points, ownership, and invariants.
-The main path is `src/main.rs` → `src/cli/mod.rs` → `src/server/mod.rs` →
-request handlers. Publication continues into `crab-write`. The frontend lives
-in [`packages/ui`](../../packages/ui/README.md). [Source layout](docs/architecture.md#source-layout)
-lists the internal owners.
+Start with [AGENTS.md](AGENTS.md) and the [source layout](docs/architecture.md#source-layout).
+The binary starts in [main.rs](src/main.rs), parses the command in
+[cli](src/cli/mod.rs) and starts [the server](src/server/mod.rs).
 
-Build the frontend before Rust checks. Focused HTTP authentication coverage:
+### Trace a successful issue submission
+
+```mermaid
+sequenceDiagram
+    participant UI as Browser
+    participant HTTP as HTTP boundary
+    participant App as Crab Server
+    participant Cell as Repository Cell
+    UI->>HTTP: POST issues with request ID
+    HTTP->>App: Check session and mutation headers
+    App->>Cell: Submit authorized command
+    Cell->>Cell: Store issue and replay receipt
+    Cell-->>App: Confirm durable result
+    App-->>UI: Return issue number via HTTP
+```
+
+Compare the [request body and handler map](docs/architecture.md#trace-issue-creation)
+with [browser recovery](../../packages/ui/docs/recovery.md#when-the-reply-never-arrives).
+Git pushes follow a [separate publication path](docs/git.md#native-git-push).
+
+Build the [frontend](../../packages/ui/README.md) before running these
+authentication checks from the repository root.
 
 ```sh
 cargo test -p crab-server --locked --lib auth::http::tests

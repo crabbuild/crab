@@ -70,6 +70,24 @@ to restore the former role and eligible team and direct grants on acceptance.
 - Check membership sources in People. Owners can retain a manual membership
   when a provider group drops a member. See [identity group changes](recovery.md#identity-groups).
 
+## Pick a project scope
+
+Suppose two repositories share a release date. Use one organization project
+to track both. Keep a board for a single repository's backlog in that repository.
+
+```text
+Organization: tools
+├─ Release plan (shared project)
+│  ├─ cli issue #12
+│  └─ web pull request #7
+├─ cli repository
+│  └─ CLI backlog (repository project)
+└─ web repository
+```
+
+Linking `cli` to the release plan keeps its backlog in place. A reader with
+project access still needs access to `web` to see the pull request.
+
 ## Plan work
 
 Planning status stays separate from closing an issue or merging a pull request.

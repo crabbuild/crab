@@ -1,34 +1,60 @@
 # crab-remote
 
-`browse_indexes::ensure` is optional background v2 indexing. It captures a
-snapshot under renewed generation ownership and GC fences, reuses the shared
-Git index builders, and publishes `v2/browse-indexes` only after checking a fresh
-root and visible ref positions. Conditional record publication cannot overwrite
-a newer maintenance result; readers independently reject a stale binding.
-Given `FirstPage`, a pass without reusable path state also attributes the
-default branch's first root page under its own 60-second, 50,000-commit budget.
-The walk runs beside path state. Once every row is proven, the pass stores the
-page under its content hash, retains and then publishes a record that names it,
-calls `published` so the caller's readers stop reusing older probes, and hands
-the newer CAS token to the complete publication, whose record names no page. A resumed pass for the same capture keeps the published page;
-completed path state cancels an unfinished walk. A failed or unprovable walk, or a
-failed page publication, only logs; complete attribution proceeds unchanged.
+Crab SDK, CLI, HTTP and managed services share remote operations here.
+Each caller decides who can perform an operation.
 
-Physical OID and pack-offset pages are built from authenticated complete source sidecars,
-verified in full before readiness, and carried through final path publication.
+| [Feature](Cargo.toml) | Where to start |
+| --- | --- |
+| Default | No runtime dependencies |
+| `local` | [Git processes](src/local.rs) and [clone and fetch](src/transfer.rs) |
+| `publication` | [Prepare artifacts](src/prepare/), [publish](src/publication.rs) and [maintain checkpoints](src/checkpoint/) |
 
-The elected owner repairs missing/corrupt derived physical pages; foreground
-reads propagate those failures rather than probing whole pack indexes.
-Ordinary push/clone/fetch do not load this derived record.
+Publication coordinates operation and ref leases, ordered garbage collection
+(GC) fences, journal outcomes and readiness. It also tracks durable plans,
+reconciles history and binds protected pushes to their requests.
 
-Internal orchestration shared by Crab SDK, CLI, HTTP, and managed-service
-callers. Authorization and product policy remain at those caller boundaries.
+## Follow a background index build
 
-The default feature has no runtime dependencies. `publication` owns immutable
-artifact preparation, operation and ref leases, ordered GC fences, journal
-outcome mapping, durable plan attribution, historical reconciliation, readiness,
-and protected-push request binding. CLI and HTTP callers use these mechanics
-without delegating their authorization decisions.
+Suppose a push changes `main` while a worker builds a browse index.
+The worker must check that its captured view still matches the repository.
+Follow [`browse_indexes::ensure`](src/browse_indexes.rs) and the
+[ref-change and expired-builder tests](src/browse_indexes_tests.rs).
+
+```text
+Capture snapshot → build Git indexes → recheck root and refs
+  ├─ View changed → discard stale result
+  └─ Still current → conditionally publish v2/browse-indexes
+                       ↓
+                     Readers verify the binding again
+```
+
+The worker renews generation ownership and holds GC fences. Conditional
+publication protects a newer maintenance result. Ordinary pushes, clones
+and fetches skip this derived record.
+
+### Show the first page early
+
+When path state cannot be reused, `FirstPage` can attribute the default
+branch's first root page alongside the full build. Its separate budget is
+60 seconds and 50,000 commits.
+
+1. Prove every row. Store the page by content hash and retain it.
+2. Publish the record naming the page. Call `published` to refresh readers'
+   cached probes.
+3. Pass the new compare-and-swap (CAS) token to the full build. Its final
+   record omits the temporary page.
+
+A resumed build for the same capture keeps the published page. Finishing
+path state cancels a pending walk. Walk, proof or page publication failures
+are logged and full attribution continues.
+
+### Repair physical pages
+
+Build object ID and pack-offset pages from complete authenticated sidecars.
+Verify all pages before readiness and keep them through path publication.
+
+The elected owner repairs missing or corrupt pages. Foreground reads report
+those errors without scanning whole pack indexes.
 
 ## Checkpoint publication and maintenance
 
@@ -43,26 +69,36 @@ root through the same publication owner, avoiding duplicate delta preparation.
 `checkpoint::upgrade_repository_format` explicitly upgrades a tagged format-1
 repository while all serving/direct/coordinated writers are stopped. It uses the
 existing exclusive GC fence, authenticated capture and checkpoint/history owner;
-one root CAS installs format 2 and a fresh ref epoch. Unborn repositories use the
+one root CAS installs format 2 and a fresh ref epoch.
+
+Unborn repositories use the
 same fenced root transition without manufacturing Git history. Existing refs,
 Git bytes, visibility and catalog bindings remain intact; stale epoch heads are
 ignored. A lost reply can be reconciled or retried without resetting storage.
+
 Ordinary format-1 writes refuse until this operator action completes.
 
 `checkpoint` separates metadata-first logical publication from physical pack
 maintenance using the layered format only. Foreground admission checkpoints the
 authenticated source directory; the hard 64-source or 8 MiB footer limit can
-force a suffix roll-up. Member-heavy runs can exhaust footer bytes before the
+force a suffix roll-up.
+
+Member-heavy runs can exhaust footer bytes before the
 source-count limit. Every publication path admits the required source metadata
 before its root CAS, retaining physical work accounting across consolidation.
+
 When removing the entire singleton tail cannot free enough footer bytes,
 footer admission includes that tail with the newest member-heavy run within the
 existing 512 MiB suffix budget, avoiding repeated small roll-ups and delta-base
-reads. Other candidates retain minimal footer admission; larger
+reads.
+
+Other candidates retain minimal footer admission; larger
 merges remain background work. Source-count admission uses the compressed-byte
 geometric cut to amortize work across later checkpoints. Keeping a fixed
 63-source prefix would repeatedly rewrite the growing tail during continuous
-writes. The existing 512 MiB suffix budget still defers a larger geometric
+writes.
+
+The existing 512 MiB suffix budget still defers a larger geometric
 merge in favor of the minimum consolidation required for format admission.
 
 Background owners then pin the published checkpoint for geometric repacking without folding
@@ -86,7 +122,9 @@ suffix contains identical pack bytes.
 
 Bases already present in the selected pack inventory remain compressed in
 those bodies. Only outside bases and the additional REF bases required by an
-overlapping or cyclic alias rewrite are reconstructed from the pinned view. Replacement
+overlapping or cyclic alias rewrite are reconstructed from the pinned view.
+
+Replacement
 kind metadata comes from the authenticated source sidecars retained by the
 installer. This avoids reinflating historical objects just to query their kinds;
 conflicting kinds fail publication. Temporary external bases never enter the
@@ -119,6 +157,7 @@ later ref-head updates instead of rescanning them for CLI statistics.
 `prepare_capsule` is the incoming-graph preparation entry point. Its Git reader
 and visibility proof must come from the same captured Capsule view; the caller
 retains that capture, scratch space, ref leases and GC fences through completion.
+
 Manifest preparation, `Prepared::upload`, the journal `Artifacts::commit` and its
 protected-plan staging API are removed without wrappers. Current SDK consumers
 use `upload_capsule` and `CapsuleArtifacts` for direct and protected publication.
@@ -152,9 +191,12 @@ all publication and lease cleanup drains.
 New refs and explicit cross-ref visibility bases publish complete replacement
 closures from the captured proof. Only same-ref updates retain additive evidence;
 a different ref's later deletion must not invalidate an acknowledged branch.
+
 A new or rewritten ref whose received commits rest on a proven ref's tip copies
 that ref's captured closure and walks only the received objects. A rewritten ref
-without such a tip keeps its own old tip as the base. Planning reuses a base
+without such a tip keeps its own old tip as the base.
+
+Planning reuses a base
 only after reaching its tip, and otherwise walks the complete new graph.
 
 ## Shared helpers and lifecycle
@@ -184,6 +226,7 @@ Nested Git calls use the compatible Crab executable's `git-forward` capability
 and the launcher's process-scoped `CRAB_INTERNAL_GIT_EXECUTABLE` binding. Git
 runs at its selected installation path; copying a Windows installation wrapper
 loses its relative payload and custom Unix wrappers can require adjacent files.
+
 Forwarding preserves argv and standard streams before CLI configuration loads.
 The launcher owns a Unix process group or Windows kill-on-close job and stops
 the owned tree before draining pipes on explicit cancellation.
@@ -247,11 +290,15 @@ Prepared native content binds exact Git representations. The tagged const
 `ContentFile::new(hash, size, shard)` remains a payload-only descriptor.
 `PreparedContent::new` validates those payloads; `with_pointer_blobs` binds
 actual OID-to-byte-length claims for every file before publication. The native
-factory derives identities from its returned pointer bytes. Local producers
+factory derives identities from its returned pointer bytes.
+
+Local producers
 retain every discovered encoding, including old advisory shard hints.
 `Prepared::attach_content` requires bound claims and verifies exact OID/length
 and native hash/size against its opaque admitted Git plan. Hints remain encoded
-in the OID but do not select canonical shard authority. Unbound descriptors or
+in the OID but do not select canonical shard authority.
+
+Unbound descriptors or
 bare claims cannot exclude dependency proof. Never infer an original Git OID
 from its payload hash or substitute a regenerated canonical encoding.
 
@@ -282,6 +329,8 @@ protocol2 and recovery-token7 boundaries are documented by `crab-types` and
 Shared-source publication compares literal evidence in both captured repositories
 before uploading data. An operation-visible OID that is literal on one side and
 visible without the same exact literal row on the other is refused, including
-symlink-only prior use. Already-visible leaves omitted from graph preparation
+symlink-only prior use.
+
+Already-visible leaves omitted from graph preparation
 remain subject to this check. Unrelated hidden objects do not provide authority;
 ordinary Git wire bytes alone do not carry another repository's metadata intent.

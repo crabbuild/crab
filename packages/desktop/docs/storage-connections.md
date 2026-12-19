@@ -5,8 +5,21 @@
 3. Save and choose **Use connection** for the open repository. Clone and
    setup share this picker.
 
-The test performs one read-only listing with a 30-second deadline and no
-retry. It checks read/list access only. Ordinary operations retain retries.
+**Test connection** makes one read-only listing request with a 30-second
+deadline and no retry. A successful listing proves read/list access only.
+Normal transfers keep their retries.
+
+```text
+Test → list bucket or container once
+Save → encrypt credentials on this device
+Use  → select a connection for this checkout
+         ├─ SDK session
+         └─ isolated CLI environment
+```
+
+If a transfer uses the wrong account, check the selected connection first.
+Saving a connection leaves the global shell environment unchanged.
+See the [connection tests](../tests/storage-connections.spec.ts).
 
 Manage saved connections even during shell discovery or native startup
 failure. Repair the prerequisite and retry in the running app. CLI startup

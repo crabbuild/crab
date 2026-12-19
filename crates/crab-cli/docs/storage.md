@@ -4,24 +4,27 @@
 
 ## Create and ship a repository
 
-Start with a directory, a cloud bucket, and credentials that can write to it:
+Use a bucket you can write to and a new prefix. This example creates
+a local directory and publishes a commit to S3. Replace `my-bucket` first.
 
-```bash
+```sh
 mkdir my-project
 cd my-project
-
+printf '# My project\n' > README.md
 crab configure s3://my-bucket/my-project
 crab ship . -m "Initial commit"
+git remote -v
+git log -1 --oneline
 ```
 
-`crab configure` selects the storage provider, discovers credentials, initializes Git, installs the filter driver, and detects large files. `crab ship` stages, commits, and pushes in one command.
+Look for a `crab://` remote and the commit **Initial commit**.
+`crab configure` discovers credentials, initializes Git, installs the filter
+and detects large files. `crab ship` stages, commits and pushes.
 
-Use the same flow with Google Cloud Storage or Azure Blob Storage:
+For Google Cloud Storage or Azure, substitute the matching
+[provider URL](#supported-storage-backends) in the configure step.
 
-```bash
-crab configure gs://my-bucket/my-project
-crab configure azure://my-container/my-project
-```
+### Choose tracking rules
 
 Pass explicit tracking rules when you do not want automatic detection:
 
@@ -55,18 +58,31 @@ Preview a large operation with `crab ship . --dry-run -m "Preview"`.
 
 ## How the CLI works
 
-Crab integrates with Git at two boundaries:
-
-1. The filter driver converts files selected by `.gitattributes` into small pointer blobs and stages their content locally.
-2. The `git-remote-crab` helper transfers Git objects, refs, and Crab-managed content for `crab://` remotes.
+For a tracked `model.bin`, the Git commit contains a pointer. The local
+staging area holds the bytes until the helper can publish them.
 
 ```text
-working tree ── clean/smudge filter ── pointer blobs ── Git history
-                       │
-                       └── deduplicated chunks ── object storage
+model.bin
+  └─ Git filter (.gitattributes)
+       ├─ pointer → Git commit
+       └─ chunks  → local staging
 ```
 
-When you push, Crab uploads immutable chunks and reconstruction metadata before it publishes mutable ref state. When you hydrate, Crab verifies the chunks and reconstructs the original bytes.
+```mermaid
+sequenceDiagram
+    participant Git
+    participant Helper as git-remote-crab
+    participant Store as Object storage
+    Git->>Helper: Push committed branch
+    Helper->>Store: Upload required chunks and metadata
+    Store-->>Helper: Confirm stored data
+    Helper->>Store: Publish ref update
+    Store-->>Helper: Confirm publication
+    Helper-->>Git: Report push result
+```
+
+A push must leave the remote branch unchanged if required content fails to
+upload. To follow the reverse path, see [hydration](workflows.md#lazy-clone).
 
 ## Supported storage backends
 

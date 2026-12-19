@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 327" role="img" aria-labelledby="title description">
+  <title id="title">Reading a slice of a large file</title>
+  <desc id="description">A range that crosses two chunks needs both chunks verified. Only the requested parts reach the caller. This does not prove the whole file hash.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="327" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Reading a slice of a large file</text>
+  <rect x="30" y="73" width="194" height="58" rx="9" fill="#1e293b" stroke="#94a3b8"/>
+  <text class="label" x="127" y="108">Chunk A</text>
+  <rect x="232" y="73" width="194" height="58" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="329" y="108">Chunk B</text>
+  <rect x="434" y="73" width="194" height="58" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="531" y="108">Chunk C</text>
+  <rect x="636" y="73" width="194" height="58" rx="9" fill="#1e293b" stroke="#94a3b8"/>
+  <text class="label" x="733" y="108">Chunk D</text>
+  <path d="M303 120V260" stroke="#fbbf24" stroke-dasharray="5 5" stroke-width="2"/>
+  <path d="M558 120V260" stroke="#fbbf24" stroke-dasharray="5 5" stroke-width="2"/>
+  <rect x="232" y="164" width="194" height="48" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="329" y="194">Verify all of B</text>
+  <rect x="434" y="164" width="194" height="48" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="531" y="194">Verify all of C</text>
+  <path d="M262 131v28" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M596 131v28" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="303" y="250" width="255" height="52" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="430" y="282">Return requested bytes</text>
+  <path d="M374 212v33" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M490 212v33" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="133" y="191">Outside range</text>
+  <text class="note" x="731" y="191">Outside range</text>
+</svg>

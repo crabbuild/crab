@@ -1,80 +1,33 @@
-# Crab Desktop Documentation
+# Crab Desktop contributor guides
 
-Welcome to the Crab Desktop documentation. This guide covers the
-architecture, design decisions, and user-facing features of the desktop
-client for Crab — serverless git for large files.
+Start with the [build instructions](../README.md#build). They cover the
+native tools, platform requirements and the first development launch.
 
-## Documentation Structure
+![Electron forwards repository operations to the Rust agent. The agent uses the SDK, Git or the bundled CLI.](../../../diagram/crab-desktop/runtime.svg)
 
-```
-docs/
-├── architecture/
-│   ├── overview.md              Three-tier architecture
-│   ├── ipc-protocol.md          JSON-RPC communication
-│   ├── state-management.md      Renderer state & persistence
-│   ├── agent-sidecar.md         Rust agent internals
-│   ├── event-system.md          File watching & event flow
-│   ├── orchestrator-system.md   Agent task orchestration
-│   ├── agent-teams.md           Sub-agent transcripts and mixed provider teams
-│   ├── lsp-integration.md       Language server protocol
-│   ├── terminal-subsystem.md    PTY management & shell integration
-│   └── build-and-packaging.md   Build pipeline & distribution
-├── design/
-│   ├── design-principles.md     UX & engineering principles
-│   ├── security-model.md        Sandboxing, IPC whitelist, credentials
-│   ├── performance.md           Lazy loading, streaming, virtual scroll
-│   ├── error-handling.md        Error strategy across all tiers
-│   ├── theming-and-accessibility.md  Themes, WCAG, keyboard nav
-│   └── data-flow-patterns.md    Common data flow patterns
-├── pty-daemon.md                PTY daemon: per-session model, env vars, quotas, diagnostics
-└── guides/
-    ├── file-explorer.md         Explorer view
-    ├── orchestrator.md          Agent tasks / orchestrator view
-    ├── changes.md               Changes & staging view
-    ├── large-files.md           Large files view
-    ├── branches.md              Branches view
-    ├── worktrees.md             Worktrees view
-    ├── commit-timeline.md       Commit timeline view
-    ├── workflows.md             Workflow editor view
-    ├── terminal.md              Terminal view
-    ├── settings.md              Settings view
-    ├── dashboard.md             Dashboard / overview view
-    ├── search.md                Full-text search & replace
-    ├── conflicts.md             Merge conflict resolution
-    ├── stashes.md               Git stash management
-    ├── pull-requests.md         PR integration (GitHub/GitLab)
-    ├── health-diagnostics.md    System health & troubleshooting
-    ├── command-palette.md       Command palette usage
-    ├── diff-viewer.md           Diff rendering & hunk controls
-    ├── cloning-repositories.md  Clone workflow & authentication
-    └── keyboard-shortcuts.md    Complete shortcut reference
-```
+## Trace a change
 
-## Quick Start
+| Task | Start here | Follow the implementation |
+| --- | --- | --- |
+| Edit and save a file | [Workspace](workspace.md) | [State management](architecture/state-management.md) and [events](architecture/event-system.md) |
+| Open a remote repository | [Storage connections](storage-connections.md) | [IPC protocol](architecture/ipc-protocol.md) and [Rust agent](architecture/agent-sidecar.md) |
+| Run a terminal | [Terminal guide](guides/terminal.md) | [Terminal subsystem](architecture/terminal-subsystem.md) and [PTY daemon](pty-daemon.md) |
+| Work over SSH | [Remote guide](guides/ssh-remote.md) | [SSH subsystem](architecture/ssh-subsystem.md) |
+| Run an agent task | [Orchestrator](guides/orchestrator.md) | [Task orchestration](architecture/orchestrator-system.md) and [teams](architecture/agent-teams.md) |
+| Build an installer | [Native build](native-build.md) | [Packaging](architecture/build-and-packaging.md) |
 
-```bash
-cd crab-desktop
-npm install
-npm run build:agent   # cargo build --release -p crab-desktop-agent
-npm run dev           # vite + electron with hot reload
-```
+## Find a feature
 
-## Architecture at a Glance
+| Area | Guides |
+| --- | --- |
+| Navigation | [Dashboard](guides/dashboard.md), [command palette](guides/command-palette.md), [shortcuts](guides/keyboard-shortcuts.md), [settings](guides/settings.md) |
+| Files | [Explorer](guides/file-explorer.md), [search](guides/search.md), [large files](guides/large-files.md), [language servers](architecture/lsp-integration.md) |
+| Repositories | [Clone](guides/cloning-repositories.md), [branches](guides/branches.md), [worktrees](guides/worktrees.md), [stashes](guides/stashes.md) |
+| Review | [Changes](guides/changes.md), [diffs](guides/diff-viewer.md), [conflicts](guides/conflicts.md), [pull requests](guides/pull-requests.md) |
+| History and automation | [Timeline](guides/commit-timeline.md), [workflows](guides/workflows.md), [diagnostics](guides/health-diagnostics.md) |
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Renderer (React 18 + Tailwind + Vite + TypeScript)     │
-│  Views: Explorer, Changes, Branches, Worktrees,         │
-│         Timeline, Terminal, Orchestrator, Workflows, ...│
-└────────────────────────┬────────────────────────────────┘
-                         │ contextBridge IPC
-┌────────────────────────▼────────────────────────────────┐
-│  Main Process (Electron 45, Node 24)                    │
-│  Agent supervisor, Orchestrator, Terminal pool, LSP     │
-└────────────────────────┬────────────────────────────────┘
-                         │ NDJSON-RPC over stdio
-┌────────────────────────▼────────────────────────────────┐
-│  crab-desktop-agent (Rust, tokio)                     │
-│  100+ RPC verbs, crab-sdk reads, CLI shell-outs       │
-└─────────────────────────────────────────────────────────┘
-```
+## Check a design
+
+- [Architecture](architecture/overview.md), [principles](design/design-principles.md) and [data flow](design/data-flow-patterns.md)
+- [Security](design/security-model.md), [error handling](design/error-handling.md) and [performance](design/performance.md)
+- [Theming and accessibility](design/theming-and-accessibility.md)

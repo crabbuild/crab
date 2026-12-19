@@ -13,33 +13,29 @@ verified bytes for the CLI, server and virtual filesystem.
 
 ## Architecture
 
-```text
-Git fetch wants
-      │ captured refs + admission policy
-      ▼
-fetch admission and hidden-ref filtering
-      │
-      ▼
-replica readiness / routing policy
-      │
-      ▼
-StoreClient + CachingStore
-      │ catalog → file recipe → shard/xorb objects
-      ▼
-ShardHydrator → Xet reconstruction → whole-file BLAKE3 verification
-```
+Start with the question your caller needs to answer.
 
-`FetchAdmissionPolicy` defaults to allowing ref tips while rejecting arbitrary
-object wants. It can also admit reachable objects and hide configured refs.
-Replica selection reports readiness, generations, fallbacks, and routing
-choices so callers can distinguish an unavailable replica from a corrupt
-object.
+| Question | Entry point | Test |
+| --- | --- | --- |
+| May Git fetch this object? | [Fetch admission](src/fetch_admission.rs) | [Hidden refs and non-tip requests](src/fetch_admission_tests.rs) |
+| Which replica can serve this view? | [Replica selection](src/selection.rs) | [Routing](src/selection_tests.rs) |
+| Which bytes make up this file? | [Hydrator](src/hydrator/mod.rs) | [Range reads](src/hydrator/range_tests.rs) |
 
-Replica readiness requires authenticated Capsule roots and matching captured
-views. A manifest-only Crab pack v1 repository cannot supply readiness authority;
-there is no legacy manifest/index probe. An initialized empty Capsule repository
-remains a valid view. Deep checks verify the external payloads named by its
-captured catalog before selecting the replica.
+By default Git can request ref tips. Callers can hide refs or permit other
+reachable objects. Replica selection requires an authenticated Capsule root
+and a matching [capture](docs/capture.md). An initialized empty repository
+is valid. A legacy manifest alone cannot establish readiness.
+
+### Reconstruct a file
+
+A pointer identifies a file. Its recipe lists chunks in order. A full read
+checks the final BLAKE3 file hash. A partial read checks the chunks that
+overlap the requested bytes.
+
+![A request starts inside chunk B and ends inside C. The reader verifies both chunks and returns only the bytes between the dashed lines.](../../diagram/crab-read/range.svg)
+
+See [a byte-by-byte example](docs/hydration.md) and
+[deep replica checks](docs/installation.md#replica-readiness).
 
 ## Usage
 

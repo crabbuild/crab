@@ -8,14 +8,13 @@ detection.
 
 ## System Overview
 
-```mermaid
-flowchart LR
-  View[TerminalView and xterm] -->|terminal IPC| Router[TermRouter]
-  Router -->|explicit daemon or task-owned| Daemon[Detached PTY daemon]
-  Router -->|default Normal terminal| Local[Electron-owned PTY]
-  View -->|SSH terminal IPC| Remote[RemoteTerminalManager]
-  Remote -->|SSH attachment| Tmux[Remote tmux PTY]
-  View -->|layout changes| Store[Profile layout store]
+```text
+TerminalView + xterm
+  ├─ Terminal IPC → TermRouter
+  │    ├─ Normal terminal → Electron-owned PTY
+  │    └─ Daemon or task → detached PTY daemon
+  ├─ SSH IPC → RemoteTerminalManager → remote tmux PTY
+  └─ Layout changes → profile layout store
 ```
 
 Electron owns ordinary Normal terminals, routing, and renderer attachments.
@@ -23,14 +22,19 @@ The daemon owns explicitly durable shells and task/agent sessions.
 Closing an app window, quitting, or
 upgrading disconnects the client without killing daemon PTYs. The next app
 instance discovers live owners and routes each existing session back to its daemon.
+
 New sessions use the current application's runtime, so deleting an older app bundle
 does not block daemon creation. Normal terminals remain ephemeral.
 The packaged daemon launches through its logical
-`app.asar/dist-electron/daemon/daemon-main.cjs` entry. Electron resolves its native
+`app.asar/dist-electron/daemon/daemon-main.cjs` entry.
+
+Electron resolves its native
 modules into the unpacked files; using the physical `.unpacked` entry makes
 node-pty expand its helper path twice and prevents macOS shell creation.
 Live daemon replacement is deferred while PTYs exist: the adopted-fd backend
-cannot resize those PTYs. Application updates retain existing owners and start
+cannot resize those PTYs.
+
+Application updates retain existing owners and start
 a current runtime for new sessions. Owner-specific disconnects only close that
 owner's renderer attachments.
 
@@ -38,22 +42,31 @@ Repository and task surfaces compose `TerminalView`, including its emulator,
 input routing, toolbar, and persistence. The toolbar's Daemon/Normal selection
 applies to subsequent tabs and splits. It does not convert existing processes.
 Normal terminals use the same emulator capabilities with Electron-owned lifetime.
+
 Daemon unavailability disables durable creation and leaves explicit normal creation
 available. Daemon tab close detaches; normal tab close terminates.
-The window loads before terminal initialization. Once both bridges register their
+The window loads before terminal initialization.
+
+Once both bridges register their
 IPC handlers, the main process publishes readiness and configured mode so an
 early failed renderer query cannot leave working daemon controls disabled.
 
 Daemon control files remain home-scoped under `daemon/runtimes/<entry-path-hash>/`.
 The app discovers these owners and the root endpoint shipped in v2.0.0-alpha.1.
 Only existing sessions route to previous owners; they are never killed to make
-room for new terminals. Quota configuration stays at `daemon/quotas.json` and
+room for new terminals.
+
+Quota configuration stays at `daemon/quotas.json` and
 applies to each owner. Histories belong to each runtime, preventing cold restore
 of another owner's live process. On startup, atomic directory moves claim history
 from dead owners (including alpha.1's global history); live histories stay put.
-Unix socket paths that fit retain their filesystem address. Longer paths use a hash of the complete
+
+Unix socket paths that fit retain their filesystem address.
+Longer paths use a hash of the complete
 control path in a private, user-owned directory under `/tmp`; tokens and PID
-metadata stay in the home directory. Startup rejects public or symlinked
+metadata stay in the home directory.
+
+Startup rejects public or symlinked
 socket directories. Clients, stale cleanup and daemon shutdown resolve the
 same address, so long homes do not lose terminals or collide through pathname
 truncation. Windows uses its separate hashed named-pipe namespace.
@@ -65,10 +78,14 @@ surviving session's identity. The same router ID reaches the local bridge.
 `TerminalKeepAlive` keys its bounded renderer cache by repository path. LRU
 eviction disposes xterm, timers and subscriptions, and detaches durable sessions.
 The layout store saves tab identities, pane membership, nested split directions
-and sizes, active tabs and focused pane whenever they change. Writes use atomic
+and sizes, active tabs and focused pane whenever they change.
+
+Writes use atomic
 replacement, independent of window-close and updater event timing. Existing v1
 flat layouts remain readable for the v2.0.0-alpha.1 upgrade boundary.
-Each saved local tab records its resolved session type. Normal tabs restore as
+Each saved local tab records its resolved session type.
+
+Normal tabs restore as
 fresh normal shells without requiring the daemon; a daemon-list failure must
 not block them or change their ownership. Layouts predating this field keep the
 existing live-session discovery and configured-default behavior.
@@ -77,7 +94,9 @@ Warm attach maps saved identities to live sessions before reconstructing the
 split tree. Snapshots enter the alternate screen before painting agent content;
 remaining terminal modes are restored without clearing that screen. Every input
 surface uses the same backend selection, including paste, broadcast and command
-replay. Failed restores keep tab identities and allow Enter to retry. A missing
+replay.
+
+Failed restores keep tab identities and allow Enter to retry. A missing
 local process may reopen as a fresh shell; saved startup commands and credentials
 are not replayed.
 
@@ -122,17 +141,16 @@ terminal subsystem builds an expanded environment:
 
 The terminal view supports multiple panes in a grid layout:
 
-```
-┌─────────────────────────────────────────┐
-│  Terminal 1          │  Terminal 2       │
-│  ~/project (main)   │  ~/project (main) │
-│  $ npm run test     │  $ git log        │
-│  ...                │  ...              │
-├─────────────────────┤                   │
-│  Terminal 3          │                   │
-│  ~/project (main)   │                   │
-│  $ htop             │                   │
-└─────────────────────┴───────────────────┘
+```text
+┌──────────────────────┬──────────────────────┐
+│ Terminal 1           │ Terminal 2           │
+│ ~/project (main)     │ ~/project (main)     │
+│ $ npm run test       │ $ git log            │
+├──────────────────────┤                      │
+│ Terminal 3           │                      │
+│ ~/project (main)     │                      │
+│ $ htop               │                      │
+└──────────────────────┴──────────────────────┘
 ```
 
 Panes are managed using `react-resizable-panels`:
@@ -147,11 +165,14 @@ Repository, SSH, and task terminals share the WebGL eligibility check in
 `src/lib/terminal-font.ts`. Before loading the addon, it checks the canvas font
 syntax xterm uses for upright glyphs. Electron's Chromium parser can silently
 reject that syntax and leave the atlas at `10px sans-serif`
-([upstream report](https://github.com/electron/electron/issues/55616)). In that
+([upstream report](https://github.com/electron/electron/issues/55616)).
+
+In that
 runtime, xterm keeps its built-in DOM renderer and the selected font settings.
 Resetting preferences cannot repair a runtime parser. The check enables WebGL
 automatically once the parser supports that syntax; remove it when the minimum
-runtime and xterm versions no longer need it. Saved log replay already uses DOM
+runtime and xterm versions no longer need it.
+Saved log replay already uses DOM
 rendering.
 
 ## Shell Integration

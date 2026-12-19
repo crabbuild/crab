@@ -7,14 +7,19 @@ metadata. Readers and writers share the same keys, hashes and generation checks.
 
 ### Capsule roots and catalogs
 
-A native Capsule view combines one compacted root with independently updated
-ref heads. Readers resolve the heads in the root's epoch.
+When a reader opens `main`, it needs a consistent answer even if a push
+finishes during the read. A **capture** fixes the repository state for
+that operation.
 
-```text
-Compacted root → checkpoint    ─┐
-                               ├─ captured view → Git visibility
-Ref heads      → immutable runs ┘                → pointer catalog
-```
+![A root selects a checkpoint. Ref heads in the same epoch select newer runs. Together they determine Git visibility and file lookup.](../../diagram/crab-metadata/capture.svg)
+
+| Term | What it tells the reader |
+| --- | --- |
+| Root | Which checkpoint and generation of ref heads (epoch) belong together |
+| Checkpoint | The shared state after combining earlier updates |
+| Ref head | Which updates apply to a branch or tag in this epoch |
+| Run | An immutable group of updates stored together |
+| Pointer catalog | Which stored data can reconstruct a file named by a pointer |
 
 New roots and pointer catalogs use format 2. Readers accept tagged format 1.
 Stop writers before an explicit upgrade. See the

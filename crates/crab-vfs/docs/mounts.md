@@ -1,9 +1,25 @@
 # Mount preparation and publication
 
-`MountPipelineBuilder::execute` runs the preparation pipeline: source clone or
-reuse, selected-ref resolution, snapshot, overlay setup, reconciliation, owned
-index population, hydration construction, resolver creation, and engine wiring. Only
-after those steps succeed does it start workers and return their owning service.
+A local directory and a remote URL take different routes to a Git tree.
+From that point, both use [`MountPipelineBuilder::execute`](../src/pipeline.rs).
+
+Remote URLs can use `crab://`, `s3://`, `gs://` or `az://`.
+
+```text
+Local Git directory ─┐
+                     ├─ Resolve ref → SQLite snapshot + overlay
+Remote Git clone ────┘                       ↓
+                                  Resolver → engine → FUSE or NFS
+```
+
+1. Prepare or reuse a Git source and resolve the selected branch or tag.
+2. Reconcile the overlay with the snapshot. Populate the mount's own index.
+3. Build the hydrator and shared chunk cache for on-demand reads.
+4. Connect the resolver and engine. Start workers only after preparation
+   succeeds and return the service that owns them.
+
+When changing the order, check [pipeline tests](../src/pipeline_tests.rs)
+and [shutdown responsibilities](lifecycle.md).
 
 ## Select the Git source
 

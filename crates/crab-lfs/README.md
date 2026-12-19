@@ -9,23 +9,19 @@ accepting the content. Stream large transfers to bound memory use.
 
 ## Architecture
 
+![A Git pointer supplies the expected SHA-256 and size. The reader compares both against the downloaded LFS object.](../../diagram/crab-lfs/pointer.svg)
+
+The **object ID** (OID) is the hexadecimal SHA-256 digest. The first four
+characters split the storage key into two directories.
+
 ```text
-Git LFS pointer (crab-git)
-          │  SHA-256 OID
-          ▼
-LfsObjectStore(prefix)
-          │
-          ▼
-{prefix}/lfs/objects/{aa}/{bb}/{oid}
-          │
-          ▼
-verified bytes through crab-storage
+OID       abcd…                    (shortened)
+Key       {prefix}/lfs/objects/ab/cd/{full_oid}
 ```
 
-`LfsObjectStore` provides idempotent `put`, bounded-memory `put_stream`,
-`get`, `exists`, and `verify` operations. Its stream APIs let the direct Crab
-CLI transfer path verify immutable objects while keeping file-sized payloads
-out of memory.
+Use [`LfsObjectStore`](src/object_store/mod.rs) for idempotent `put`,
+bounded-memory `put_stream`, `get`, `exists` and `verify`. For a range
+preview, see [why a receipt matters](docs/verification.md#prove-an-interactive-range).
 
 ## Usage
 

@@ -4,9 +4,8 @@
 
 ## Sign in to Crab Server
 
-Run the following commands with your server host. Sign in to Crab in the
-browser, enter the code from your own terminal, review the host and account,
-then approve. The code expires after ten minutes.
+Replace `git.example.com` with your server host. Use the code from your
+own terminal within ten minutes. Check the host and account before approving.
 
 ```sh
 crab auth login --hostname git.example.com --web
@@ -14,10 +13,27 @@ crab auth status --json
 crab api user
 ```
 
-Interactive login defaults to `--web`. Use `--headless` to print the URL and
-code without launching a browser. The server issues a one-day personal
-access token with `repo` and `read:org`. If approval is interrupted, check
-Settings for an unused **Crab CLI** token and revoke it before retrying.
+The last command should show the account you approved.
+[Device login](../src/cmd/hosted/device.rs) uses a browser by default.
+With `--headless`, open the printed URL yourself.
+
+```mermaid
+sequenceDiagram
+    participant CLI as Crab CLI
+    participant Server as Crab Server
+    participant Web as Browser
+    CLI->>Server: Request device code
+    Server-->>CLI: Verification URL and user code
+    CLI->>Web: Open verification page
+    Web->>Server: Sign in, enter code and approve
+    CLI->>Server: Poll for authorization
+    Server-->>CLI: One-day token
+```
+
+The token has `repo` and `read:org` scopes. If approval stops midway,
+check Settings for an unused **Crab CLI** token and revoke it before retrying.
+
+### Use a token or switch accounts
 
 For automation, narrower scopes or servers without browser approval, create a
 personal access token in Settings. Run
@@ -163,14 +179,18 @@ crab ship .gitattributes model.bin -m "Publish model"
 
 On a supporting server, Crab negotiates Xet chunk transfers for eligible
 LFS uploads. An edit can reuse matching chunks from the last uploaded
-object. Git LFS still handles checkout. During a retry, Crab can reuse
+object. Git LFS still handles checkout.
+
+During a retry, Crab can reuse
 verified batches while the server session is live. Local transfer receipts
 in `.git/crab/xet` are scoped to the hosted repository and login.
 A completed transfer does not confirm that the branch was updated.
 
 Hosted ship uses Git's index and commits staged changes. Review the index
 before shipping. A failed push leaves the local commit available for retry.
-Use `crab push` after resolving the failure. Use `crab auth setup-git` for
+Use `crab push` after resolving the failure.
+
+Use `crab auth setup-git` for
 ordinary Git outside the CLI. Direct Crab/Xet pointers depend on their own
 store. Copying a pointer alone cannot migrate a dataset to Crab Server.
 
@@ -189,6 +209,7 @@ crab repo read-file src/lib.rs -R team/tools --ref "$commit" > lib.rs
 
 Omit the path to list the root. For names that cannot be represented as
 UTF-8, pass the entry's `path_hex` to `--path-hex` instead of a path.
+
 `read-file` streams raw bytes to stdout, up to the server's 256 MiB limit.
 It rejects `--json`. Check the exit code before using a redirected file.
 An interrupted download can leave a partial file.
@@ -252,7 +273,9 @@ crab repo unarchive team/experiments --yes
 
 Each edit changes one independently versioned group. Combine homepage and
 template flags or add and remove topics in one call. Use `--template=false`
-to clear the template flag. Edits, renames and archive changes read the
+to clear the template flag.
+
+Edits, renames and archive changes read the
 current version before writing. Pass `--expected-version N` to require a
 particular version. Rename preserves the repository UUID. Update existing
 Git remotes to the new clone URL.
@@ -267,7 +290,9 @@ crab repo sync alice/experiments --branch main
 Fork into your account by default or use `--org TEAM` and `--fork-name NAME`.
 The server checks the upstream default branch and commit when it captures
 the fork. Check the server's import history if the job is still pending
-after five minutes. Sync updates the hosted fork. It never force-pushes or
+after five minutes.
+
+Sync updates the hosted fork. It never force-pushes or
 changes your checkout. Pull locally after a successful sync.
 
 ### Delete an organization repository
@@ -276,15 +301,21 @@ Use `auth login --with-token` with a Settings token scoped for `repo` and
 `delete_repo`. Browser login omits deletion rights. An explicit repository
 name and the current organization's deletion permission are required.
 
+**Deletion can remove private forks.** Preview the impact first. Check
+eligibility, private forks to remove and public forks to detach. Without
+`--confirm`, the command stops after the preview.
+
 ```sh
 crab repo delete team/experiments --preview
+```
+
+Set `CONFIRMATION` to the exact text from the preview (`data.confirmation`
+with `--json`). Review the impact before adding `--include-private-forks`.
+
+```sh
 crab repo delete team/experiments --confirm "$CONFIRMATION"
 ```
 
-The first command prints eligibility, private forks to remove, public forks
-to detach and the exact confirmation for the second command. With `--json`,
-read `data.confirmation`. Without `--confirm`, deletion always stops after
-preview. Review the impact before explicitly adding `--include-private-forks`.
-A rename, name reuse or even an unrelated catalog change can invalidate
-the confirmation. Preview again and review the new result. Restore through
+A rename, name reuse or unrelated catalog change can invalidate the
+confirmation. Preview again and review the new result. Restore through
 **Deleted repositories** in the organization settings.

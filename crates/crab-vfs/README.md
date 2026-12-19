@@ -6,24 +6,15 @@ files on demand.
 
 ## Architecture
 
-```text
-MountSource
-  ├── local .git / bare repository
-  └── remote crab://, s3://, gs://, az:// source
-          │
-          ▼
-blobless Git clone or local Git directory
-          │
-snapshot SQLite + overlay reconciliation + read-tree
-          │
-crab-read hydrator + shared chunk cache
-          │
-resolver (snapshot + overlay) → VFS engine → FUSE or NFS
-```
+A **snapshot** records the Git tree at one commit. The **overlay** records
+local changes. The [resolver](src/resolver.rs) combines them when an
+application opens a path. Try the three cases in the [resolver tests](src/resolver_tests.rs).
 
-`MountPipelineBuilder::execute` resolves the selected ref, prepares the
-snapshot and overlay, then builds the indexes, hydrator, resolver and engine.
-It starts workers only after preparation succeeds.
+![An unchanged README comes from the snapshot, an edited model comes from the overlay, and a deleted CSV disappears from the mounted view.](../../diagram/crab-vfs-architecture/overlay.svg)
+
+Start with [mount preparation](docs/mounts.md) for source selection.
+For unexpected file contents, follow [a read](docs/reads.md) from the
+captured snapshot to the bytes returned to the client.
 
 | Feature | Enables |
 | --- | --- |

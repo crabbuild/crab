@@ -1,26 +1,34 @@
 # Browse indexes and retention
 
-`v2/browse-indexes` is a bounded, mutable derived record, not ref authority. Its
-version 1 record binds a durable immutable commit graph, optional complete
-physical object lookup and optional complete path attribution to the exact
-capsule state, including visible per-ref transactions. Physical lookup readiness
-requires complete verified pack coverage before publication; path completion
-retains that binding.
+Suppose you open a directory after a push. Crab may already know the
+commit history while it is still calculating which commit last changed
+each file. The version 1 record at `v2/browse-indexes` tracks that progress.
 
-Graph publication does not wait for path construction. Before path completion,
-the record may also name a first page: an immutable
-`manifests/first-page-<blake3>` object, at most 1 MiB, holding exact last-change
-attribution for the default branch's first root rows at one commit.
+```text
+Captured ref state → commit graph
+                     ├─ optional object lookup
+                     └─ path history
+                         ├─ first root page only, or
+                         └─ complete path attribution
+```
 
-Readers serve it only when their own listing of that commit has exactly its
-rows. A record never names both a first page and complete path attribution.
+| If the reader finds… | What it can use |
+| --- | --- |
+| A graph for the exact captured state | Commit history, even while path history builds |
+| A verified physical lookup | Object locations after checking full pack coverage |
+| A first page | Last changes for the default branch's root listing only if the commit and every row match |
+| A stale record | Ignore it for this read. Resolve refs from the captured state. |
 
-Unsupported experimental readiness records require republishing. Readers ignore
-stale records; absent indexes remain a readiness state.
+The first page lives at `manifests/first-page-<blake3>` and fits within
+1 MiB. Complete path attribution replaces that page and retains the graph's
+binding to the exact state, including visible per-ref transactions.
 
-GC retains dependencies of the currently
-published readiness record even when newer refs make it unusable for new reads.
-Storage retention does not grant inventory membership or ref visibility.
+Missing indexes mean work remains. Republish unsupported experimental
+records. Garbage collection (GC) keeps the published record's dependencies
+even when newer refs make that record stale for queries.
+
+See the [retention tests](../src/capsule_protocol/browse_retention_tests.rs)
+for replacement, pruning and corruption cases.
 
 ## Retain authenticated history
 

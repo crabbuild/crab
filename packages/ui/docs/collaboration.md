@@ -47,6 +47,30 @@ milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-pari
 [Issue controls](../src/features/issues/) preserve drafts on failure and reject
 stale writes. **Not planned** has distinct list, header and conversation events.
 
+### Retry only the failed step
+
+An issue can exist even when its project assignment fails. Keep the issue
+number visible so the author can open it while deciding whether to retry.
+
+```mermaid
+sequenceDiagram
+    participant UI as New issue
+    participant API as Crab Server
+    UI->>API: Create issue with milestone
+    API-->>UI: Issue 42 created
+    UI->>API: Set type on issue 42
+    API-->>UI: Type saved
+    UI->>API: Add issue 42 to project
+    API-->>UI: Assignment rejected
+    Note over UI: Author chooses retry
+    UI->>API: Add issue 42 to project
+    API-->>UI: Membership saved
+```
+
+The [creation settings tests](../tests/browser/issue-creation-settings.e2e.ts)
+check partial success, reload and transfer. For a missing response, follow
+[submission recovery](recovery.md#when-the-reply-never-arrives).
+
 ## Write a comment
 
 | Type or do this | Result |

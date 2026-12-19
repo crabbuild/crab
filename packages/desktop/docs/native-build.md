@@ -1,8 +1,19 @@
 # Build and qualify the desktop runtime
 
-`build:agent` builds and stages the complete Rust runtime in
-`resources/native/<os>-<arch>/`. `build:renderer` emits `dist/` and
-`build:electron` emits `dist-electron/`. `build` runs all three.
+Run `npm run build` from `packages/desktop/` after [setting up the native toolchain](../README.md#build).
+If packaging fails, check which step produced the missing file.
+
+```text
+npm run build
+  1. build:agent     → resources/native/<os>-<arch>/
+  2. build:renderer  → dist/
+  3. build:electron  → dist-electron/
+```
+
+The platform directory identifies the target operating system and CPU.
+[build-native.mjs](../scripts/build-native.mjs) stages the Rust binaries.
+The [build tests](../scripts/native-build.test.mjs) cover staging checks.
+
 On Linux and macOS, `build:agent` also exports checksummed CLI/agent release
 assets under `release/remote-runtime/`. The release assembler requires every
 supported SSH target and verifies both binaries against their descriptor.

@@ -1,9 +1,12 @@
 # Crab CLI
 
-The `crab-cli` package builds `crab` and its Git remote helper, `git-remote-crab`.
-Use `crab auth`, `crab repo` and `crab api` to access [Crab Server](../crab-server/README.md)
-over HTTPS. Use `crab storage auth` for independent serverless Git remotes
-that read and write object storage directly.
+The `crab-cli` package builds `crab` and the Git helper `git-remote-crab`.
+In an existing checkout, run `git remote -v` and look at the push URL.
+
+![A signed-in HTTPS push goes through Crab Server. A crab:// push uses the local Git helper and provider credentials.](../../diagram/crab-cli/remotes.svg)
+
+For a Crab Server URL, start with `crab auth`. For a `crab://` remote,
+use `crab storage auth`. If both exist, [choose the destination explicitly](docs/repositories.md#publish-through-the-selected-git-remote).
 
 | Goal | Start here |
 | --- | --- |

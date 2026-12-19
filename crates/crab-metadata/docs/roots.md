@@ -1,20 +1,28 @@
 # Capsule roots and catalogs
 
-Capsule protocol v2 uses one compacted root plus independently mutable ref heads
-and immutable capsule runs. Complete capsule reads share storage's bounded
-immutable transfer policy, including concurrent ranges for large seed capsules.
-Full decoding still materializes the body and validates every pointer
-commitment.
+A branch update can change what readers see without rewriting every
+branch. The root points to shared history. Ref heads select newer changes.
 
-Complete runs, run controls, checkpoints and selected bulk visibility decodes
-share four slots on the blocking pool per process. Immutable inputs and
-execution permits stay with the workers after caller cancellation; decoding
-retains no store, publication fence or lookup session. These decoders no longer
-occupy async workers during canonical re-encoding and format validation.
+```text
+Checkpoint         main → A       docs → A
+New run            main → B
+Captured result    main → B       docs → A
+```
 
-Checkpoint history retains immutable runs from independently compacted ref
-heads. A multi-ref publication can appear in more than one retained run. The
-segment preserves each run for recovery and counts shared transactions once.
+If the same transaction updates both refs, checkpoint history may retain
+it in two runs. Recovery keeps both runs and counts the transaction once.
+See [root validation](../src/capsule_protocol/root.rs) and
+[ref capture tests](../src/capsule_protocol/store_ref_capture_tests.rs).
+
+## Bound a full decode
+
+- Storage can transfer a large seed capsule in concurrent ranges. Full
+  decoding still holds the whole body and checks every pointer commitment.
+- Complete runs, run controls, checkpoints and selected bulk visibility
+  decodes share four blocking slots per process.
+- Cancellation leaves immutable inputs and permits with the workers.
+  Workers keep no store, publication fence or lookup session. They perform
+  canonical re-encoding and validation off the async executor.
 
 ## Upgrade a format-1 root
 
