@@ -63,7 +63,7 @@ Status limits include 1,000 submissions per commit, 128 retained contexts, 140 d
 | `GET /api/repos/{owner}/{name}/commits/{sha}/check-runs/{id}` | Read one run |
 | `PATCH /api/repos/{owner}/{name}/commits/{sha}/check-runs/{id}` | Update a run created by the same identity |
 
-Runs progress from `queued` to `in_progress` to `completed`. Completed runs require one conclusion: `success`, `neutral`, `skipped`, `failure`, `cancelled`, `timed_out`, or `action_required`. Completed runs cannot reopen.
+Runs progress from `queued` to `in_progress` to `completed`. Completed runs require one of `success`, `neutral`, `skipped`, `failure`, `cancelled`, `timed_out`, or `action_required`. The reporting API cannot reopen completed runs or update server-owned [Actions checks](#native-push-checks).
 
 Each output can contain:
 
@@ -552,6 +552,29 @@ Workflows without path filters do not require a comparison.
 Automatic capture excludes imports, tags and branch deletion. Pull
 request triggers and native required checks remain unsupported. Direct
 object-store writes bypass the server.
+
+### Native push checks
+
+An approved automatic push reserves a check for the exact commit before
+any jobs start. On a pull request with that head commit, open **Checks**
+and choose **View workflow run** to see the corresponding attempt.
+The check API identifies these reports with `provider: "crab_actions"`
+and `actions_run_id`. The name and author are display labels. Manual
+dispatch, filtered-out pushes and unapproved definitions create no check.
+
+The first executor claim marks the check in progress. The final check
+waits for the Repository to confirm sandbox retirement, so job details
+can finish first. A cancelled run, expired approval or replaced workflow
+identity cannot publish success. Republishing the same commit on the
+same branch under the same workflow identity, plan and approval uses the
+same check number. The Actions tab retains the separate attempts.
+
+If all 100 check slots for a commit are occupied and a new slot is
+needed, the Actions tab shows `check_limit`. No job starts and existing
+checks stay intact. The Git push has already completed.
+
+These checks are advisory. Only an approved branch push can produce one.
+They do not test the prospective pull request merge or enforce a merge gate.
 
 ### Browse native runs
 
@@ -1669,6 +1692,10 @@ API doubles. Run the same flow against the actual provider before enabling it
 for a protected branch.
 
 ## Evaluate required checks
+
+Native Actions checks stay separate from both named contexts and CI
+connections. Adding the workflow's display name as a required context
+would allow a user-reported check with that name to satisfy the rule.
 
 For each named Crab context, the latest commit status and latest Crab check run must
 both pass when both exist. A single existing report can satisfy the rule. The

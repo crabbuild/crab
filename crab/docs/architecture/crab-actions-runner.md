@@ -2593,6 +2593,33 @@ patterns, including up to 64 wildcard patterns. Exact names use string
 comparisons. Passing this filter does not qualify the workflow's actions,
 runner labels or credentials.
 
+#### Advisory checks on branch pushes
+
+The [native check owner](../../../crates/crab-server/src/cells/repository/checks/native.rs)
+reserves the canonical check in the same Repository transaction as the
+approved push run and start outbox. The first executor claim marks the
+check in progress. The Repository retirement receipt publishes the
+terminal version only after all executor claims are gone. Success also
+requires a live approval, a continuous workflow identity and no cancellation.
+The check links to the run. Job details and logs remain in Actions.
+
+One slot binds the repository, owner epoch, workflow UUID, ref, tested
+commit, plan digest and signed enrollment. A fresh admission for the
+same target resets that slot and changes its owning run UUID. Late
+executor and terminal receipts cannot overwrite a newer attempt. The
+100-check limit is shared with ordinary reporters. If no slot remains,
+the Repository records `check_limit`, releases the queue charge and
+schedules source expiry without creating a start outbox.
+
+Each new target adds one lookup key in the Repository and typically three
+check versions. Existing rollups and check webhooks update with those
+versions. No additional Git snapshot or object-store poll is needed.
+The Checks tab links to the owner through `actions_run_id`. A matching
+head SHA can display the result on a pull request. The native issuer
+remains outside name-only and external-provider requirements.
+
+#### Signed branch qualification
+
 On Linux ARM64 with Cellar 0.2.3, signed branch approvals were exercised
 with a real Git client, HTTP server, in-memory Git storage and offline
 gVisor images. The push trial discarded the first worker notification
@@ -2606,17 +2633,38 @@ the first commit's edit to `message` and added `docs/readme`. Both
 The manual trial used a separate signed scope. Two commits ran and the
 changed plan stayed ineligible until cancelled.
 
-The automatic test took 63.42 s, the manual test 31.07 s and the two filtered trials together 134.91 s.
-Each row includes two executions, polling and any rejected-event cleanup.
+For each eligible push the check API reported the tested commit,
+`crab_actions` provider and owning run. Terminal success was version 3.
+The named requirement lookup returned no matching manual check. Neither
+manual runs nor rejected pushes published a check.
+
+The automatic test then attempted to rewind the branch. Git rejected
+the rewrite until the test installed an explicit allow rule in the
+disposable repository. Republishing the old commit produced version 6
+under the same check number with a different run ID. On another commit,
+100 same-name reports submitted by a writer exhausted the slots. The
+Actions API returned `check_limit` with no jobs and the first check page
+stayed unchanged. Removing an input produced `failure`. During a slow job
+after checkout, the writer's attempt to publish success returned HTTP 403.
+Cancellation returned HTTP 202. Both completed runs reported no executor
+claims and the latter check concluded `cancelled`.
+
+The automatic test including the extra cases took 110.92 s, the manual
+test 31.04 s and the two filtered trials together 129.41 s.
+The first four rows include two executions each, polling and any
+rejected-event cleanup. The last row includes the rewrite, 100 public
+reports, saturation and the two unsuccessful executions. The automatic
+row includes teardown.
 
 | Trial | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Automatic, 3 pushes | 1,111 (232) | 115 | 344 | 91 | 12 | 1,340,353 | 172,687 |
-| Manual, 3 pushes | 789 (234) | 80 | 257 | 67 | 0 | 731,358 | 138,338 |
-| `paths`, 4 pushes | 1,528 (358) | 137 | 444 | 114 | 16 | 2,468,084 | 294,904 |
-| `paths-ignore`, 4 pushes | 1,518 (348) | 137 | 444 | 114 | 16 | 2,461,230 | 295,138 |
+| Automatic, 3 pushes | 1,183 (266) | 118 | 343 | 97 | 12 | 1,450,376 | 172,332 |
+| Manual, 3 pushes | 828 (251) | 82 | 258 | 71 | 0 | 772,724 | 138,675 |
+| `paths`, 4 pushes | 1,653 (424) | 141 | 443 | 122 | 16 | 2,700,292 | 295,287 |
+| `paths-ignore`, 4 pushes | 1,601 (372) | 141 | 443 | 122 | 16 | 2,648,663 | 294,979 |
+| Additional check lifecycle trial | 8,155 (3,167) | 265 | 526 | 361 | 18 | 18,149,553 | 330,008 |
 
-All eight sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
+All eleven sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
 `memory.swap.max = 0` and `pids.max = 1024`. Containers and cgroups
 disappeared. Cellar reported missing open Cells during wake observations.
 The operator removed both empty, host-labelled bridges after each trial
@@ -2627,14 +2675,15 @@ output readers on this profile still need qualification.
 - Qualify publication across the hosted writers. Cover
   stock HTTP Git, browser, S3 and hosted SDK publication through their shared owner; PR
   open/reopen/head changes use canonical comparison/activity writers.
-- Add native workflow provenance and required policy references. Publish through
-  permanent Repository receipts and preserve exact-head/candidate read snapshots.
+- Bind required workflow policy to the trusted target definition and
+  comparison. Keep advisory push results out of merge admission. Preserve
+  exact-head and candidate snapshots through final Git publication.
 - Extend the browser with typed inputs, reruns, graph navigation, artifacts
   and durable submission recovery across reloads.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
-- Add settings mutation, policy/definition re-evaluation, expiration/collection,
-  repository deletion/transfer draining and native check-slot accounting.
+- Add settings mutation, policy/definition re-evaluation, expiration/collection
+  and repository deletion/transfer draining.
 
 **First release gate:** pass every first-release case in section 10 on a fresh
 installation. Push the unchanged workflow, open a PR, watch logs and merge

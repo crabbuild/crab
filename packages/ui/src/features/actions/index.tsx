@@ -70,7 +70,12 @@ function active(status: string) {
 }
 
 function Status({ status }: { status: string }) {
-  const failed = ["failure", "invalid_workflow", "timed_out"].includes(status);
+  const failed = [
+    "failure",
+    "invalid_workflow",
+    "timed_out",
+    "check_limit",
+  ].includes(status);
   const Icon =
     status === "success" ? CheckCircle2 : failed ? CircleX : CircleDashed;
   return (
@@ -600,6 +605,12 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   )}
               </div>
               {error && <p role="alert">{error}</p>}
+              {data.status === "check_limit" && (
+                <p role="alert" className="rounded-md bg-muted p-3 text-sm">
+                  This commit already has 100 checks. No jobs started. Push a
+                  new commit to run the workflow.
+                </p>
+              )}
               {!data.execution_enabled && data.status === "queued" && (
                 <p className="rounded-md bg-muted p-3 text-sm">
                   No executor was approved for this commit and plan. This run
