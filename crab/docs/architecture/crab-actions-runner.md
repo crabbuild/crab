@@ -4,7 +4,8 @@ Status: Phases 0–4 are in progress. A Linux Cellar child ran the unchanged Nod
 workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
-exposes discovery, manual dispatch, plan previews and opted-in branch pushes. An opt-in signed
+exposes discovery, manual dispatch and plan previews. Operators can opt in to
+automatic branch pushes or same-repository PR openings. A signed
 [executor profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
 admits only reviewed short shell jobs. General workflow execution remains gated.
 
@@ -558,10 +559,11 @@ namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server publishes
-both roots for manual dispatch and opted-in trusted branch pushes.
+both roots for manual dispatch, opted-in branch pushes and private
+test merges for approved PR openings.
 An update to an opted-in branch also retains its previous tip under
 `before` so a force push cannot lose the comparison to garbage collection.
-PR and merge queue events still need capture.
+PR updates and merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
 and planned object selection. The server's current and cached browse readers
@@ -2035,7 +2037,7 @@ Remaining gates include whole-host and partition recovery, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
-evidence. PR event capture and check selection remain Phase 4 work.
+evidence. PR updates and required check selection remain Phase 4 work.
 
 The full phase requires the following capabilities.
 
@@ -2593,6 +2595,56 @@ patterns, including up to 64 wildcard patterns. Exact names use string
 comparisons. Passing this filter does not qualify the workflow's actions,
 runner labels or credentials.
 
+#### Advisory testing on PR creation
+
+[PR opening approvals](../../../crates/crab-server/docs/checks.md#pull-request-openings)
+are independent of push and manual approvals. The Repository transaction
+reserves one queue slot and records the same-repository comparison on
+creation, including drafts. A duplicate create receipt returns before
+reservation. No browser, external webhook or GitHub request drives
+planning. One alarm per repository retries a lost hint after 30 seconds.
+
+The [worker](../../../crates/crab-server/src/server/management/action_pulls.rs)
+calls the ordinary merge builder with two parents and a deterministic
+message, identity and timestamp. Under the plan and ref leases it rechecks
+both tips and the default branch. The [Repository owner](../../../crates/crab-server/src/cells/repository/actions/pull.rs)
+freezes the generated SHA before the internal Git publication. Recovery
+can resolve the matching receipt after either branch moves. Publication
+retains private source and definition refs. Discovery reads both the
+merge and the target. Every workflow used by the plan must have identical
+bytes on the target and match the signed plan. A path filter adds a
+bounded three-dot comparison. Admission rechecks the open PR version,
+owner approval and default workflow identity. Refusal after capture
+records deletion intent before releasing the reservation through a
+confirmed Git removal. Admitted runs follow ordinary source expiry.
+
+This policy trusts every same-repository branch writer. A check on the
+proposed head identifies the tested merge and both parents. It has no
+merge authority. Reopening, head updates, target movement and policy
+changes still need automatic reevaluation. A full queue skips the PR.
+Conflict, skip and unsupported-plan diagnostics still need a durable
+user-visible record before required checks can rely on this trigger.
+
+The Linux ARM64 trial on Cellar 0.2.3 used disposable signing keys,
+offline gVisor images, real HTTP Git and an in-memory Git provider.
+Five PRs were submitted twice each. A conflict, edited workflow, path
+mismatch and moved head left no runs, pending reservations or private
+refs. The matching PR had diverged from the base. The trial interrupted
+the worker immediately after publishing the private refs and confirmed
+that history was still empty. The alarm recovered the original merge SHA
+and the worker accepted a late replay without duplicating the run.
+
+The single sandbox verified both parent IDs in the shallow commit, a
+base-only file, the proposed file, the logical PR ref and the checkout
+output SHA. The PR head check linked to the run. The client observed the
+redacted log page and an expiry receipt. Both public tips were unchanged.
+The full fixture took 48.43 seconds. It used 3,702 GETs (1,419 ranges),
+272 HEADs, 749 PUTs, 210 LISTs and 26 DELETEs, reading 4,522,810 bytes
+and writing 354,200. The regression budget for this entire fixture is
+6,144 combined GETs and HEADs, 1,536 PUTs, 384 LISTs, 576 DELETEs,
+64 MiB read and 16 MiB written. The interruption covered the worker.
+Host and storage loss remain untested.
+
 #### Advisory checks on branch pushes
 
 The [native check owner](../../../crates/crab-server/src/cells/repository/checks/native.rs)
@@ -2649,8 +2701,8 @@ after checkout, the writer's attempt to publish success returned HTTP 403.
 Cancellation returned HTTP 202. Both completed runs reported no executor
 claims and the latter check concluded `cancelled`.
 
-The automatic test including the extra cases took 110.92 s, the manual
-test 31.04 s and the two filtered trials together 129.41 s.
+The automatic test including the extra cases took 108.04 s, the manual
+test 31.10 s and the two filtered trials together 129.56 s.
 The first four rows include two executions each, polling and any
 rejected-event cleanup. The last row includes the rewrite, 100 public
 reports, saturation and the two unsuccessful executions. The automatic
@@ -2658,13 +2710,13 @@ row includes teardown.
 
 | Trial | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Automatic, 3 pushes | 1,183 (266) | 118 | 343 | 97 | 12 | 1,450,376 | 172,332 |
-| Manual, 3 pushes | 828 (251) | 82 | 258 | 71 | 0 | 772,724 | 138,675 |
-| `paths`, 4 pushes | 1,653 (424) | 141 | 443 | 122 | 16 | 2,700,292 | 295,287 |
-| `paths-ignore`, 4 pushes | 1,601 (372) | 141 | 443 | 122 | 16 | 2,648,663 | 294,979 |
-| Additional check lifecycle trial | 8,155 (3,167) | 265 | 526 | 361 | 18 | 18,149,553 | 330,008 |
+| Automatic, 3 pushes | 1,183 (266) | 118 | 343 | 97 | 12 | 1,453,166 | 172,268 |
+| Manual, 3 pushes | 828 (251) | 82 | 258 | 71 | 0 | 772,588 | 138,406 |
+| `paths`, 4 pushes | 1,592 (362) | 141 | 444 | 122 | 16 | 2,637,032 | 295,034 |
+| `paths-ignore`, 4 pushes | 1,590 (361) | 141 | 443 | 122 | 16 | 2,644,470 | 295,488 |
+| Additional check lifecycle trial | 9,234 (4,246) | 265 | 526 | 361 | 18 | 19,131,499 | 330,065 |
 
-All eleven sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
+Across the branch trials and the PR trial, all twelve sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
 `memory.swap.max = 0` and `pids.max = 1024`. Containers and cgroups
 disappeared. Cellar reported missing open Cells during wake observations.
 The operator removed both empty, host-labelled bridges after each trial
@@ -2674,7 +2726,7 @@ output readers on this profile still need qualification.
 
 - Qualify publication across the hosted writers. Cover
   stock HTTP Git, browser, S3 and hosted SDK publication through their shared owner; PR
-  open/reopen/head changes use canonical comparison/activity writers.
+  reopening and head changes still need canonical event capture.
 - Bind required workflow policy to the trusted target definition and
   comparison. Keep advisory push results out of merge admission. Preserve
   exact-head and candidate snapshots through final Git publication.
