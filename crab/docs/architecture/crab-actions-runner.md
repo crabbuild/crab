@@ -2156,6 +2156,19 @@ reads two MiB of stderr through the collector, rechecks the final digest
 and waits for the independent cleanup receipt. The test build uses a
 12-second log lifetime.
 
+On 2026-12-19 the Linux ARM64 run at `5e7c25760f7` passed with Cellar
+0.2.2 and gVisor in 117.56 seconds. The fixture added 320 nested files,
+768 KiB of random data and 2 MiB of compressible data. An earlier attempt
+with 512 KiB chunks expired before submission. Cellar limits a complete
+sandbox request to 256 KiB. Seven 128 KiB or smaller chunks arrived on
+the retry. The job read the captured revision, renewed its lease across
+a 65-second step and evaluated `hashFiles('build.txt')`. History showed
+success after the log pages expired. The in-memory Git provider counted
+397 GETs (69 ranges), 97 HEADs, 95 PUTs, 26 LISTs and no DELETEs, with
+2,178,826 bytes read and 87,126 written. Four Cellar alarm observations
+reported no open Cell at shutdown. The container and cgroup were absent
+before the operator removed the two empty test bridges.
+
 On 2026-12-17 the ARM64 trial over `171ba4a7cb1` returned the first
 256 redacted lines before completion, preserved the sealed digest across
 repeated reads and returned the purge receipt with the run still successful.
@@ -2172,7 +2185,7 @@ terminal run with the claim released. Check for leftover containers,
 cgroups and test bridges before discarding the guest. This environment
 uses in-memory Git storage and local Cell buckets.
 
-The renewable profile adds 24 files under a directory and a 144 KiB
+The earlier renewable profile added 24 files under a directory and a 144 KiB
 random payload. It verifies the payload size and a nested file, then
 sleeps for 65 seconds within one step. The server must renew the
 60-second lease to complete. A first trial polling every 500 ms exceeded
