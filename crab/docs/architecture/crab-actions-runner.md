@@ -2708,10 +2708,9 @@ itself advances the PR version, so the snapshot verifies the caller's
 current PR record and the event comparison separately. Ordinary merge
 publication repeats the evaluation under the existing leases.
 
-The native PR result has no authority for an exact candidate. Combining
-a native requirement with mandatory queue testing blocks publication
-until candidate execution and proof selection are implemented. The
-current executor permits one signed plan. Additional IDs fail closed.
+The native PR result has no authority for an exact candidate. Phase 5
+requires a distinct signed plan for the same workflow. Additional workflow
+IDs and manually prepared candidates fail closed.
 
 #### Advisory checks on branch pushes
 
@@ -2815,12 +2814,60 @@ publication. Publish the compatibility matrix and evidence with the release.
 
 **Dependencies:** Phase 4. **Owners:** existing candidate/queue and Actions owners.
 
-- Admit native work for the existing verified candidate after its publication
-  receipt; carry candidate, prefix, queue order/settings and comparison identity.
-- Reuse the queue's bounded build window and avoid duplicate native dispatch
-  across worker retries. Retain candidate source independently for the run.
-- Invalidate superseded eligibility immediately, cancel obsolete work and
-  publish only an eligible exact-candidate result through existing merge gates.
+The [queue worker](../../../crates/crab-server/src/api/pulls/auto_merge/queue.rs)
+uses the existing bounded window, verifies the published comparison and
+only dispatches for a required workflow with a signed merge group plan.
+The [Repository](../../../crates/crab-server/src/cells/repository/actions/queue.rs)
+binds the head event, ordered queue identity, test request, settings version,
+prefix, exact commit and candidate ref transaction to one reservation per PR.
+A retry reads the same reservation. The source worker leases the candidate
+and both branches and records private retention roots without rebuilding
+the commit. It checks the workflow and local calls against the real target.
+Candidate runs have independent check ownership and never replace PR checks.
+Removing or replacing an attempt requests cancellation. Launch, renewal and
+terminal checks consult the active attempt. The final merge snapshot checks
+the current ref transactions as well as the existing queue publication proof.
+
+The selected-ref read adds the candidate to the two branch names. The
+Repository looks up a single active job and its settings and order revision.
+It does not load the other queue entries on each runner heartbeat.
+If a predecessor lands, an already testing entry can wait for the fresh
+PR workflow up to its original deadline. Review, method and unrelated
+check requirements still apply.
+
+The first two-PR trial admitted both queue runs but cancelled the second
+before sandbox creation. The Repository offered two planning permits while
+the enrolled host had one `compute-2` slot. The scheduler now shares the
+host's declared slot limit. On capacity pressure it preserves the next
+waiter until the previous run releases its permit and child.
+
+The [HTTP and Git test](../../../crates/crab-server/src/api/actions_tests.rs)
+`merge_group_runs_exact_candidates_and_rebuilds_after_removal` passed
+twice on Linux ARM64 with Cellar 0.2.3 and offline gVisor, in 109.13 and
+108.13 seconds. Each trial ran three PR jobs and three queue jobs. A
+separate status held the first merge so the second candidate included
+its predecessor. Removing the first PR from the queue forced a third
+candidate. The obsolete success could not publish the replacement.
+After its own checks passed, stock Git fetched the exact replacement
+commit and verified that the removed PR's file was absent.
+
+| In-memory Git provider | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PRs and enrollment, first trial | 2,271 (776) | 202 | 475 | 153 | 18 | 2,409,358 | 214,469 |
+| Candidates and publication, first trial | 8,176 (3,890) | 257 | 655 | 245 | 22 | 10,969,422 | 262,563 |
+| PRs and enrollment, repeat | 2,298 (791) | 203 | 472 | 155 | 18 | 2,448,652 | 214,252 |
+| Candidates and publication, repeat | 8,096 (3,852) | 256 | 649 | 242 | 22 | 10,861,532 | 262,003 |
+
+Each portion limits combined GETs and HEADs to 32,768, PUTs to 3,072,
+LISTs and DELETEs to 1,024 each, reads to 128 MiB and writes to 16 MiB.
+All 12 cgroups showed two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
+Each trial reported 16 missing wake-source warnings. Containers and
+observed cgroups disappeared. The operator removed empty test bridges.
+
+Still qualify priority changes and base advances during live native work,
+in-flight cancellation, lost admission replies, host loss, queue-only
+workflows and concurrent runner capacity. The trials used one trusted
+repository, one workflow and a single local executor.
 
 **Exit gate:** two queued PRs execute real candidate tests; moving the base,
 reordering or replacing a candidate cannot merge an untested commit. Stock Git
