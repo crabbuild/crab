@@ -1103,6 +1103,19 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(
     page.getByRole("link", { name: /build.yml.*cancelled/ }),
   ).toBeVisible();
+  const refused = "01941d40-a8b2-74ee-b639-8d0671d97034";
+  await page.route(base + "/runs/" + refused + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: { ...run, push: { previous: null } },
+        status: "check_limit",
+        execution_enabled: false,
+      },
+    }),
+  );
+  await page.goto("/team/project/actions/runs/" + refused);
+  await expect(page.getByText(/already has 100 checks/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
 });
 
 test("all repository tabs fit a phone and arrow keys only move focus", async ({

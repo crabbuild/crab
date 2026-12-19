@@ -1,6 +1,52 @@
 import { expect, test } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
 
+test("a native commit check links to its exact Actions run", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const head = fixture.pull().head_oid;
+  const root = `/api/repos/team/project/commits/${head}/check-runs`;
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97033";
+  const check = {
+    id: 12,
+    head_sha: head,
+    name: "Actions / ci.yml",
+    author: "Crab Actions",
+    provider: "crab_actions",
+    actions_run_id: id,
+    status: "completed",
+    conclusion: "success",
+    version: 3,
+  };
+  await page.route(
+    (url) => url.pathname === root,
+    (route) =>
+      route.fulfill({ json: { sha: head, items: [check], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/12",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...check,
+          output: {
+            title: "Workflow succeeded",
+            summary: "Build and test",
+            steps: [],
+            annotations: [],
+          },
+        },
+      }),
+  );
+  await page.goto("/team/project/pull/1/checks");
+  await expect(page.getByText("Provider · Crab Actions")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "View workflow run" }),
+  ).toHaveAttribute("href", `/team/project/actions/runs/${id}`);
+  await expect(page.getByText("External details")).toHaveCount(0);
+});
+
 test("live head checks retain the selected log and pause in a hidden tab", async ({
   page,
 }) => {
