@@ -12,15 +12,24 @@ meta:
 Use `crab hydrate` when your working tree has Crab pointer files and you need
 the real content on disk.
 
+From the checkout root, replace `models/v2.bin` with one tracked path.
+Check its status before downloading the rest of the dataset.
+
 ```bash
-crab hydrate --all
-crab hydrate 'models/**'
-crab hydrate --manifest .crab/manifests/ci.txt
+crab hydrate models/v2.bin
+crab storage status
 ```
 
-Hydration reads each pointer, resolves its chunk metadata, downloads missing
-chunks from object storage or the local cache, writes the reconstructed file
-atomically, and verifies the result by hash.
+<DocsPathDiagram
+  id="hydrate-file"
+  title="From pointer to usable file"
+  caption="Crab fetches missing chunks from storage and checks the reconstructed file hash."
+  steps={[
+    { label: "Read pointer", detail: "Resolve chunks", tone: "git" },
+    { label: "Reconstruct", detail: "Cache and storage", tone: "store" },
+    { label: "Verify file", detail: "Working tree", tone: "safe" },
+  ]}
+/>
 
 ## Choose What to Hydrate
 
@@ -64,6 +73,8 @@ crab hydrate 'models/**' 'data/eval/**'
 
 ## Verify materialized content
 
+Look for your selected file in the hydration report. A matching size alone cannot establish that file contents are unchanged.
+
 Check the selected path instead of assuming a zero exit status hydrated every
 file in a broad pattern:
 
@@ -74,9 +85,11 @@ test -s models/v2.bin
 ```
 
 `crab storage status` gives the repository summary, while `crab why` explains the
-tracking rule and current representation for one path. The final shell check
-only proves that the file is nonempty; Crab's hydration path separately checks
-the reconstructed content hash before replacing the pointer atomically.
+tracking rule and current representation for one path.
+
+The final shell check only proves that the file is nonempty; Crab's hydration
+path separately checks the reconstructed content hash before replacing the
+pointer atomically.
 
 Hydration changes the working-tree representation but not the committed Git
 blob. A normal Git diff may therefore notice that full content differs from the

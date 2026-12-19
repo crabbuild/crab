@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-## Metadata Compaction
+# Metadata Compaction
 
 A shard records which chunks belong to each file. Repeated pushes can leave
 many small shards. Compaction merges them into fewer, larger shards.
@@ -81,12 +81,15 @@ The supported range is 1 MiB through 512 MiB.
 ## Concurrency Safety
 
 Compaction holds a renewable repository maintenance lease and the GC writer
-fence, and it is safe to retry. Pushes may continue: immutable candidates are
+fence, and it is safe to retry.
+
+Pushes may continue: immutable candidates are
 safe before publication, v2's exact-root compare-and-swap prevents a stale
 checkpoint from replacing root state, and per-ref updates that occur after the
-captured view remain visible as a suffix. Registry union preserves concurrent
-push roots. Cancellation is checked between bounded download, parse, and
-publish units.
+captured view remain visible as a suffix.
+
+Registry union preserves concurrent push roots. Cancellation is checked
+between bounded download, parse, and publish units.
 
 ## Compaction vs. Repacking
 

@@ -9,49 +9,40 @@ meta:
 
 # Creating a Repository
 
-A Crab repository is a standard git repository with a cloud storage backend for large files. Crab handles the wiring between git and your bucket in a short setup flow.
-
-## Create the repository
-
-```bash
-mkdir my-project && cd my-project
-crab configure s3://my-bucket/my-project
-crab ship . -m "initial commit"
-```
-
-`crab configure` selects the cloud provider, checks credential discovery,
-creates the Git and Crab configuration, and detects large-file tracking rules.
-Use the interactive form if you prefer prompts:
-
-```bash
-mkdir my-project && cd my-project
-crab configure
-```
+Use this guide for a direct storage remote. If a teammate gave you a server
+URL, [clone from Crab Server](/docs/server/git) instead.
 
 ## What You Need
 
-Before creating a Crab repository, you need:
+- Install [Crab CLI and Git](/docs/cli/getting-started/installation).
+- Choose an existing S3 or GCS bucket, or an Azure container.
+- Configure provider credentials with write access. Crab creates the
+  repository layout inside the bucket. Your provider manages accounts,
+  buckets, roles and credentials.
 
-1. **A cloud storage bucket** — S3, GCS, or Azure Blob Storage
-2. **Credentials** — Access to write to that bucket (AWS keys, GCP service account, or Azure credentials)
+## Create the repository
 
-You do **not** need to run `git init` separately — `crab configure` handles that automatically.
-
-The bucket/container itself must already exist. Crab creates the repository
-layout inside it, but it does not create cloud accounts, buckets, IAM roles, or
-long-lived credentials. After signing in to the provider, verify the complete
-setup with:
+Replace `my-bucket` with your bucket and `my-project` with an unused prefix.
+Run the preview from an empty directory. Check the provider and remote before
+writing the configuration.
 
 ```bash
-crab doctor
+mkdir my-project && cd my-project
+crab configure s3://my-bucket/my-project --dry-run
 ```
 
 ## Guided configuration
 
+From the same directory, apply the reviewed configuration. For interactive
+prompts, run `crab configure` without a URL instead.
+
 ```bash
-cd my-project
 crab configure s3://my-bucket/my-project
+crab doctor
 ```
+
+Check that the repository and filter checks pass. Fix any reported provider
+access issues before publishing files.
 
 This command:
 
@@ -62,9 +53,8 @@ This command:
 5. Registers the filter and diff drivers in `.git/config`
 6. Scans for large files and writes matching `.gitattributes` rules
 
-Run `crab configure <REMOTE> --dry-run` to preview the setup plan. The lower-level
-`crab init` and `crab setup` commands remain available when you want to perform
-the two phases separately.
+The lower-level `crab init` and `crab setup` commands remain available when
+you want to perform the two phases separately.
 
 ### Example output
 
@@ -133,7 +123,9 @@ services as release-qualified.
 
 For `crab configure` and `crab init`, Crab infers the provider from a provider-prefixed input URL
 (`s3://`, `gs://`/`gcs://`, or `az://`/`azure://`) or uses the explicit
-provider flag (`--provider` for `configure`, `--storage-provider` for `init`). Provider-prefixed inputs are normalized to a
+provider flag (`--provider` for `configure`, `--storage-provider` for `init`).
+
+Provider-prefixed inputs are normalized to a
 canonical `crab://` Git remote. For an unprefixed `crab://` URL, set the
 provider explicitly when it is not S3:
 
@@ -180,9 +172,13 @@ for complete Cloudflare R2 and local MinIO/RustFS examples.
 
 Crab confirms the bytes of each new immutable object before it acknowledges a
 push. On AWS S3, uploads carry a SHA-256 checksum that S3 verifies, so most
-writes need no extra traffic. For Google Cloud Storage, Azure Blob Storage and
+writes need no extra traffic.
+
+For Google Cloud Storage, Azure Blob Storage and
 S3-compatible endpoints, Crab instead reads each new object back and checks its
-BLAKE3 hash. A push to those providers downloads most of what it uploads: a
+BLAKE3 hash.
+
+A push to those providers downloads most of what it uploads: a
 5.09 GiB push to RustFS read back 4.05 GiB. Budget egress and push time for it.
 
 ## After Initialization
@@ -218,7 +214,7 @@ This handles everything: git clone, filter driver, tracking rules, and optional 
 
 ### Option B: Global install + regular git clone
 
-```bash
+```text
 # One-time setup (works for all repos):
 crab install --global
 

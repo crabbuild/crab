@@ -9,11 +9,19 @@ meta:
 
 # crab mirror
 
-Mirror a Git repository into a Crab remote.
+Mirror a Git repository into a Crab remote. **A full mirror deletes
+destination refs missing from the source.** Inspect an initialized destination
+with `--check` before approving changes.
+
+```text
+Source + destination → check refs and file data
+                        ├── uncertain → stop and investigate
+                        └── verified  → review plan → apply with leases
+```
 
 ## Synopsis
 
-```bash
+```text
 crab mirror [OPTIONS] <SOURCE> <DESTINATION>
 ```
 
@@ -22,21 +30,24 @@ Crab remote such as `crab://bucket/path`. The command preserves Git commits and
 refs; it does not rewrite history or convert files into Crab-native pointers.
 
 Full mirroring initializes a genuinely empty destination prefix using the
-source's symbolic HEAD as its initial default branch. It refuses
-nonempty prefixes missing their layout and does not repair existing repository
-metadata in place. Integrity inspection (`--check`) remains read-only; initialize
-the destination before using the plan-first workflow for a first import.
+source's symbolic HEAD as its initial default branch.
+
+It refuses nonempty prefixes missing their layout and does not repair existing
+repository metadata in place. Integrity inspection (`--check`) remains
+read-only; initialize the destination before using the plan-first workflow for
+a first import.
 
 The source namespace is complete, including `refs/remotes/crab/*`. Destination
 tracking is disabled in the mirror cache so pushing cannot overwrite genuine
-source refs. Crab includes these refs alongside branches and tags in drift
+source refs.
+
+Crab includes these refs alongside branches and tags in drift
 checks, pointer discovery, and mirror plans. Deletion approval never applies
 to a ref that still exists at the source.
 
-Without an integrity flag, `crab mirror` preserves its original full-mirror
-behavior: destination refs that no longer exist in the source are deleted.
-Review the destination before the first run. For automation and repair, use
-the plan-first workflow below instead of the legacy full-mirror form.
+For automation and repair, use [plan-first reconciliation](#plan-first-reconciliation).
+Replace `SOURCE` and `DESTINATION` below with the source path or URL and
+the destination Crab URL.
 
 ## Options
 
@@ -64,104 +75,101 @@ Planned reconciliation always pushes its action set atomically.
 
 ## Integrity states
 
-`--check` pins the source into a local bare cache, compares every advertised
-ref, and reports each ref as `equal`, `source_ahead`, `crab_ahead`, `diverged`,
-or `unverifiable`. It also scans Crab pointer blobs reachable from the source
-refs and verifies that each pointer has a committed recipe and a hash-valid
-recipe shard. It reads the recipe's xorbs directly from origin, validates the
-serialized payload and selected chunks, and checks the reconstructed file's
-hash and exact length. Cached bytes do not substitute for origin verification.
-This reads all reachable large-file content; budget time and provider requests
-accordingly.
+### What the check reads
 
-Crab-pointer history inspection is bounded to two million distinct Git objects,
-eight million object header/body lookups across all refs, and Gitoxide's 64 MiB
-single-allocation ceiling for decoded object data. Repeated shared history
-consumes the lookup budget, not additional distinct-object capacity. Annotated
-tags are resolved from captured object IDs; historical pointers remain included
-even when deleted from the latest tree. Missing or corrupt pointer candidates,
-allocation/lookup/object limits, or cancellation prevent a verified result and
-block the plan; partial pointer lists are never accepted as proof.
+**Budget for all reachable file data.** The check reads large Git blobs
+and verifies backing bytes from origin even when cached copies exist.
 
-Cancellation is cooperative between object reads, and the command waits for
-the scan worker before releasing cache ownership. Large Git blobs are then
-streamed through native Git and hashed against their captured object IDs and
-sizes. A plausible oversized header alone cannot hide a corrupt pointer.
-Raw bytes are verified without applying replacement objects, text conversion
-or filters, and without retaining entire blob bodies in Crab's output buffers.
-This adds a complete read of large ordinary Git files during inspection.
-These limits are not a total-memory guarantee or a hard filesystem-I/O deadline;
-native Git's delta reconstruction memory still needs scale qualification.
-LFS discovery now shares the supervised process owner and raw batch verifier,
-with bounded record/pointer inventories and cancellation; see
-[LFS discovery limits](/docs/cli/reference/crab-lfs#discovery-limits-and-cancellation).
-Whole-operation transfer cancellation and maximum-scale qualification remain open.
+1. Pin the source in a local bare cache. Compare each advertised ref.
+2. Find reachable Crab pointers, including files deleted from the latest
+   tree. Resolve annotated tags from the captured object IDs.
+3. Look up committed recipes and verify shard hashes. Read each recipe's
+   xorbs from origin, validate serialized data and selected chunks, then
+   verify the reconstructed file hash and exact length.
 
-Recipe lookup uses the captured canonical shard inventory, including committed
-journal additions; a missing acceleration index alone does not mean file data
-is missing. Pointer verification does not create file-index reader checkpoints
-and preserves scoped storage paths. Ref classification and pointer lookup use
-one captured Crab metadata snapshot. Changed Crab objects are fetched by their
-captured object IDs, not mutable ref names. A manifest or journal change before
-verification finishes makes the result unverifiable and requires a fresh check.
-The result includes `destination_snapshot` and a `recipe_digest` that binds
-file hashes, sizes, selected shards and exact recipes; incomplete verification
-has no recipe digest. These identities do not provide continuous GC protection
-or a reservation through publication; that hardening gate remains open.
-Git subprocesses can still require remote read-admission or derived-metadata
-maintenance writes. Do not assume the whole command works with a strictly
-read-only grant until that path is qualified.
+| Evidence | Possible results | What blocks the plan |
+| --- | --- | --- |
+| Ref | `equal`, `source_ahead`, `crab_ahead`, `diverged`, `unverifiable` | Destination ahead, divergence or uncertainty |
+| Pointer | `verified`, `missing`, `corrupt`, `unverifiable` | Anything except `verified` |
+| Local pre-push hook | Installed, missing or `not_applicable` for URL and bare sources | Missing hook fails CI. Remote evidence still determines integrity. |
 
-Pointer states distinguish `verified`, `missing`, `corrupt`, and
-`unverifiable`. A permission error, expired credential, timeout, or exhausted
-throttle retry is not evidence that an object is missing. Every non-verified
-state blocks planned reconciliation.
+Expired credentials, denied access, timeouts and exhausted retries leave the
+result unverifiable. They cannot establish that data is missing.
 
-The check reports the local pre-push hook separately. A missing local hook is
-a CI failure because hooks are a useful guard, but hooks are not the remote
-integrity authority. A URL or bare source has a `not_applicable` hook state.
-Source, provider, ancestry, or pointer checks that cannot complete are
-`unverifiable`; they are never reported as healthy.
+### Inspection limits
 
-All mirror operations take an exclusive local cache lock before initializing or
-refreshing. New mirror directories and child Git outputs are private to the
-current user; existing cache roots that do not meet that boundary are refused.
-Planned apply retains the lock through the final destination ref check.
-A competing invocation fails promptly: `--check` reports `unverifiable`, and
-legacy mirror/apply refuse to proceed. Retry after the other invocation ends;
-do not delete sibling `.crab-cache-use.lock` or `.crab-cache-clean.lock`
-files to bypass an active owner. `crab storage cache clean` and
-`crab optimize cache clean` refuse overlapping active mirror caches before
-deleting payload data. While cleanup holds ownership, new mirror operations
-refuse to start. Locks also cover nested paths and resolve directory symlinks to
-their physical cache location. Cleanup preserves mirror repositories and only
-removes eligible cache payloads. The next mirror invocation refreshes the
-retained repository. An empty or marker-only cache left by interruption or
-external maintenance is rebuilt through bare Git initialization and a complete
-mirror fetch while nested lock inodes remain intact. An unrelated nonempty
-directory is refused, not overwritten.
-Relative `--cache-dir` paths resolve from your invocation directory. If source
-refresh fails, previously cached refs are not used as a current source snapshot.
-Fetched refs must exactly match the source advertisement. Source movement or
-a fetch that omits refs, including rejected shallow-source refs, makes the
-snapshot unverifiable. Retry from a stable source with complete history;
-Crab does not silently infer source deletions from an incomplete fetch.
+| Resource | Limit |
+| --- | --- |
+| Distinct Git objects in the pointer scan | 2 million |
+| Object header and body lookups across refs | 8 million, including repeated visits to shared history |
+| Single Gitoxide allocation for decoded data | 64 MiB |
+| Captured output from a child | 64 MiB each for stdout and stderr. Overflow stops the child and fails the command. |
 
-While the mirror process is alive, cancellation also supervises its Git/LFS
-subprocesses. Input and output pipes progress concurrently. Captured stdout and
-stderr each have a 64 MiB ceiling; overflow stops the child and fails the command
-instead of accepting truncated output. Raw blob verification streams independently
-of that capture ceiling. On Unix, cancellation
-sends SIGTERM to the child process group, allows up to ten seconds for shutdown,
-then escalates to SIGKILL; on Windows it terminates the associated job. The
-command waits for child cleanup and pipe workers before releasing its cache
-lock. Commands cannot intentionally leave background cache writers behind.
-This does not yet protect against abrupt termination of the mirror parent or
-helpers that escape their Unix process group. Cancellation during publication
-can still leave an uncertain remote outcome; inspect both remotes before retrying.
+Missing or corrupt candidates, cancellation or exhausted budgets block the
+plan. A partial pointer list cannot establish integrity.
 
-JSON uses the versioned `mirror.check` schema. Planned apply uses
-`mirror.apply`, and the plan file uses `mirror.reconciliation_plan`.
+Native Git streams large blobs independently of the output limits. Crab
+checks the captured IDs and sizes without filters, replacement objects or
+text conversion. An oversized header alone cannot hide a corrupt pointer.
+
+The limits give no hard deadline or total memory bound. Native Git delta
+memory, maximum-scale behavior and whole-transfer cancellation still need
+qualification. [LFS discovery](/docs/cli/reference/crab-lfs#discovery-limits-and-cancellation)
+shares the supervised process and raw verifier, with bounded records and pointers.
+
+### What the snapshot proves
+
+Ref classification and recipe lookup use one captured metadata view. Crab
+fetches changed objects by captured ID and uses the canonical shard inventory,
+including journal additions. A missing acceleration index alone does not
+prove file loss.
+
+Pointer checks preserve scoped storage paths and create no file-index reader
+checkpoints. Git subprocesses can still need remote admission or derived
+metadata writes. Verify the grant before relying on read-only access.
+
+| Field | Meaning |
+| --- | --- |
+| `destination_snapshot` | Captured metadata. Repeat the check if the manifest or journal changes during verification. |
+| `recipe_digest` | Binds file hashes, sizes, selected shards and recipes. Absent when verification is incomplete. |
+
+Neither value reserves objects against garbage collection through publication.
+
+### Local cache ownership
+
+Resolve relative `--cache-dir` paths from the invocation directory.
+New directories and Git child outputs are private to the current user.
+Crab refuses unsafe existing roots and unrelated nonempty directories.
+
+| Cache condition | Response |
+| --- | --- |
+| Another mirror or cleanup owns the path | Wait and retry. A check reports `unverifiable`. Mirror and apply stop. |
+| Empty or marker-only cache | Initialize a bare repository and fetch again, preserving nested lock inodes. |
+| Incomplete fetch, moving source or rejected shallow refs | Retry with stable, complete history. Cached refs cannot prove a source deletion. |
+
+Every mirror holds an exclusive lock from initialization or refresh through
+the final destination check for planned apply. Locks cover nested paths and
+resolve directory symlinks. Leave `.crab-cache-use.lock` and
+`.crab-cache-clean.lock` in place.
+
+`crab storage cache clean` and `crab optimize cache clean` refuse overlapping
+active mirrors before deletion. Cleanup removes only eligible payloads and
+preserves mirror repositories. The next invocation refreshes the retained
+repository and checks all fetched refs against the source advertisement.
+
+### Cancellation and retry
+
+Crab checks cancellation between object reads. It services child input and
+output concurrently and waits for the scan, child processes and pipe workers
+before releasing the cache lock.
+
+- Unix sends SIGTERM to the process group, then SIGKILL after ten seconds.
+- Windows terminates the associated job.
+- Abrupt parent termination and escaped Unix helpers remain outside this protection.
+
+**Inspect both remotes before retrying an interrupted publication.**
+The outcome can be uncertain. JSON uses `mirror.check` for inspection,
+`mirror.reconciliation_plan` for the plan file and `mirror.apply` for apply.
 
 ## Plan-first reconciliation
 
@@ -173,51 +181,76 @@ crab mirror SOURCE DESTINATION --check --write-plan mirror-plan.json
 
 The file is created once with an integrity digest, exact source/destination
 ref snapshots, and the captured metadata and recipe digests. Crab refuses to
-overwrite it. Changing metadata or recipes can invalidate a plan even when
+overwrite it.
+
+Changing metadata or recipes can invalidate a plan even when
 Git ref values have not changed. A plan can advance
-Crab refs only from the named source. It is blocked if pointer data is
-incomplete, a ref is truly diverged, a common ref is ahead in Crab, or any
-required observation is unverifiable.
+Crab refs only from the named source.
+
+It is blocked if pointer data is incomplete, a ref is truly diverged, a common
+ref is ahead in Crab, or any required observation is unverifiable.
+
+### When to regenerate a plan
 
 The plan binds `destination_identity` to the resolved storage transport and
 repository scope. Changing the endpoint, account, or addressing context
 requires a new plan even if the bucket name stays the same and the
-destination contains identical refs and metadata. Apply checks this identity
-before accepting an already-converged replay as well as before publication.
-Credential rotation alone does not change that identity; a refresh that
-redirects the target fails before the operation can use it.
+destination contains identical refs and metadata.
+
+Apply checks this identity before accepting an already-converged replay as
+well as before publication. Credential rotation alone does not change that
+identity; a refresh that redirects the target fails before the operation can
+use it.
+
 Both destination and snapshot identities bind the validated canonical layout.
 A missing or invalid layout blocks inspection and apply, including empty plans
-and already-converged replay. Reformatting an otherwise identical descriptor
+and already-converged replay.
+
+Reformatting an otherwise identical descriptor
 does not invalidate a plan. Layout is revalidated during snapshot capture and
 after pointer verification; this does not reserve dependencies against GC.
 
-A destination-only ref is recoverable data, not an implicit deletion. To
-include its deletion, approve it while creating the plan:
+### Approve deletion separately
+
+Deleting a destination-only ref can discard recoverable work. Use a fresh
+plan filename and review every deletion. Approval is required both when
+writing the plan and again at apply time.
 
 ```bash
 crab mirror SOURCE DESTINATION --check \
-  --allow-delete-refs --write-plan mirror-plan.json
+  --allow-delete-refs --write-plan delete-plan.json
 ```
 
 Apply only after review:
 
 ```bash
 crab mirror SOURCE DESTINATION \
-  --apply-plan mirror-plan.json --allow-delete-refs
+  --apply-plan delete-plan.json --allow-delete-refs
 ```
 
 Deletion approval is required again at apply time. Before pushing, Crab
 recomputes pointer integrity and both ref snapshots. A changed plan, changed
-target, blocked plan, or stale snapshot fails closed. Already-converged refs
-produce a successful no-op only if the recipe proof still matches; an empty
-plan also requires its original metadata identity. This is state-based replay,
-not yet a durable receipt proving which invocation committed. Every changed
-ref also carries an explicit Git
-lease for its reviewed old value; the push pipeline checks it again after
-locking, so a concurrent writer cannot turn a reviewed deletion into deletion
-of a newer tip. There is no reverse Crab-to-source update and no
+target, blocked plan, or stale snapshot fails closed.
+
+Already-converged refs produce a successful no-op only if the recipe proof
+still matches; an empty plan also requires its original metadata identity.
+This is state-based replay, not yet a durable receipt proving which invocation
+committed.
+
+Every changed ref also carries an explicit Git lease for its reviewed old
+value; the push pipeline checks it again after locking, so a concurrent writer
+cannot turn a reviewed deletion into deletion of a newer tip.
+
+There is no reverse Crab-to-source update and no
 claim of a distributed transaction across the two remotes.
+
+### Apply a plan without deletions
+
+```sh
+crab mirror SOURCE DESTINATION --apply-plan mirror-plan.json
+```
+
+Run `--check` again and inspect the reported refs and pointer states.
 
 ## Required CI check
 
@@ -231,6 +264,8 @@ installed. Keep the JSON artifact for diagnosis; do not infer health from a
 plain `git ls-remote` result.
 
 ## Examples
+
+**Full mirrors can delete destination refs.** The first three examples are alternatives. Only the last command inspects an existing mirror without publishing refs.
 
 ```bash
 crab mirror https://github.com/org/repo.git crab://my-bucket/mirrors/org/repo

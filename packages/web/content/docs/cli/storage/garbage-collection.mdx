@@ -16,9 +16,11 @@ storage space and reducing cloud costs.
 
 Crab retains immutable manifest history for `crab recover history`. A deleted
 branch, force-push, or repack does not make its old objects collectible while a
-historical root still references them. Crab currently retains those roots
-without a time or count limit by default. To trade older recovery points for
-storage reclamation, preview and apply an explicit generation boundary:
+historical root still references them.
+
+Crab currently retains those roots without a time or count limit by default.
+To trade older recovery points for storage reclamation, preview and apply an
+explicit generation boundary:
 
 ```bash
 crab recover history prune --keep-last 20
@@ -35,6 +37,7 @@ For Git packs, repo-scoped dry-run output separates physical bytes into
 `active`, `retained_history`, `grace_period`, and `collectible` classes.
 Manifest history is the stale-pack inventory: it records immutable
 generation/time evidence without introducing a second mutable liveness index.
+
 GC still recomputes reachability from current, history, workflow, and
 coordinator roots before treating any pack as collectible.
 
@@ -128,6 +131,7 @@ Bucket scope scans every registered repository's current and retained history
 with bounded concurrency. It streams global shard and xorb namespaces into
 durable candidate batches, stores reachability marks in partitioned run-owned
 objects, and consumes strict shard closures without referenced-shard body GETs.
+
 Generation-pinned file-index rows are reconciled before object deletion and the
 completion marker is retried safely after a crash.
 

@@ -51,6 +51,11 @@ for review and commits.
 
 ## Verify both staged layers
 
+```text
+Managed file ──┬── Git index     → pointer to commit
+               └── Crab staging  → chunks to upload
+```
+
 Crab staging and the Git index represent different parts of the same pending
 change. Check both before committing:
 

@@ -7,7 +7,7 @@ meta:
   audience: "Crab operators investigating a failure or unexpected state."
 ---
 
-## Checking Version Information
+# Checking Version Information
 
 Knowing which version of Crab you're running matters for compatibility checks, bug reports, and ensuring you have the latest features. `crab version` gives you the version string, git commit SHA, and build timestamp in one command.
 
@@ -17,7 +17,7 @@ Knowing which version of Crab you're running matters for compatibility checks, b
 crab version
 ```
 
-```bash
+```text
 crab 1.0.15 (<build commit>)
 built at <UTC timestamp>
 ```
@@ -88,7 +88,9 @@ manager that owns the installation.
 
 After upgrading, open a new shell if command hashing or environment activation
 can retain an older path. Run `command -v crab` and `crab version` again before
-rerunning the failed operation. In CI, print version JSON near the start of the
+rerunning the failed operation.
+
+In CI, print version JSON near the start of the
 job so later structured output can be interpreted against the schema registry
 from the same binary.
 
@@ -97,6 +99,7 @@ from the same binary.
 The registry reports the output schemas supported by this installed release.
 An integration can check for the required schema name and version before
 running a command, then reject an incompatible runner with a clear message.
+
 This is safer than parsing human help text or assuming every machine was
 updated at the same time.
 

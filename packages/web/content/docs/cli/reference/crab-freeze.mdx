@@ -13,14 +13,15 @@ Freeze workflow stages so `crab data run` skips them until they are explicitly
 unfrozen.
 
 Freezing changes the selected stage declaration in its workflow YAML. It does
-not delete cached results or edit the stage command. Use it when an output is
-accepted for now and downstream work should continue without executing that
-stage again. Unfreeze the stage when its command or inputs should participate
-in normal invalidation and execution.
+not delete cached results or edit the stage command.
+
+Use it when an output is accepted for now and downstream work should continue
+without executing that stage again. Unfreeze the stage when its command or
+inputs should participate in normal invalidation and execution.
 
 ## Synopsis
 
-```bash
+```text
 crab freeze [OPTIONS] <TARGET>...
 crab unfreeze [OPTIONS] <TARGET>...
 ```
@@ -48,6 +49,8 @@ crab data run prepare-data train
 ```
 
 The diff should show `frozen: true` for frozen stages or remove the frozen state
-after `crab unfreeze`. A subsequent run skips a frozen target but can continue
+after `crab unfreeze`.
+
+A subsequent run skips a frozen target but can continue
 through the rest of the selected graph. Commit the workflow-file change when
 the frozen state should be shared with collaborators and CI.

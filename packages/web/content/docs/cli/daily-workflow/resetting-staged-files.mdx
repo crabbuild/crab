@@ -9,16 +9,21 @@ meta:
 
 # Resetting Staged Files
 
-Sometimes you stage files with `crab add` and then change your mind — maybe you added the wrong files, or you want to re-chunk with different settings. Resetting unstages files from git's index and cleans up the corresponding chunk data from Crab's local staging area.
+Use `crab reset` to undo staging for selected files. Review the patterns
+first so you keep the work you still intend to publish.
 
 ## What Reset Does
 
-When you `crab add` a file, two things happen:
+```text
+crab add ──┬── Git index       → pointer blob
+           └── .crab/staging/  → file chunks
 
-1. The file's chunks are written to `.crab/staging/`
-2. A pointer blob is added to git's index (via `git add`)
+crab reset ┬── Git index       → unstage selected paths
+           └── .crab/staging/  → remove orphaned chunks
+```
 
-Resetting reverses both: it runs `git reset HEAD` on the pointer files and removes the orphaned chunk data from the staging area.
+Reset runs `git reset HEAD` on the selected pointer files. It leaves your
+working files in place.
 
 ## When to Reset
 
@@ -28,16 +33,23 @@ Resetting reverses both: it runs `git reset HEAD` on the pointer files and remov
 
 ## Basic Usage
 
+Preview the paths from the repository root. Check the list against
+`git diff --cached --name-only` before removing any staging data.
+
 ```bash
-# Unstage specific file types
-crab reset '*.safetensors'
-
-# Unstage files from a directory
-crab reset 'models/*'
-
-# Preview what would be unstaged
-crab reset --dry-run '*.bin'
+crab reset --dry-run '*.safetensors'
 ```
+
+If the list matches your intended selection, repeat without `--dry-run`.
+For a directory, substitute `'models/*'` in both commands.
+
+```bash
+crab reset '*.safetensors'
+git diff --cached --name-only
+```
+
+The selected files should disappear from the staged changes while the
+working copies remain on disk.
 
 ## Sync Mode
 
@@ -61,7 +73,9 @@ contain a pointer.
 
 ## Relationship to Git Reset
 
-`crab reset` is a superset of `git reset HEAD -- <paths>`. It does everything git reset does (unstage from the index) plus cleans up Crab's staging data. If you only use `git reset` directly, the staging area retains orphaned chunks until you run `crab reset --sync` or `crab staging clean`.
+`crab reset` is a superset of `git reset HEAD -- <paths>`. It does everything git reset does (unstage from the index) plus cleans up Crab's staging data.
+
+If you only use `git reset` directly, the staging area retains orphaned chunks until you run `crab reset --sync` or `crab staging clean`.
 
 ## CLI Reference
 

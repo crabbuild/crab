@@ -7,11 +7,18 @@ meta:
   audience: "Crab operators investigating a failure or unexpected state."
 ---
 
-## Running Health Checks
+# Running Health Checks
 
 `crab doctor` is the first command to run when something isn't working. It performs a series of diagnostic checks on your installation and repository configuration, reporting exactly what's set up correctly and what needs attention.
 
 ## What Gets Checked
+
+```text
+crab doctor
+  ├── Local checks    → binaries, filters, tracking
+  ├── Remote checks   → credentials and connectivity
+  └── Storage checks  → staging and metadata
+```
 
 | Check | What it verifies |
 |-------|-----------------|
@@ -89,7 +96,9 @@ crab env > env-info.txt
 
 `crab doctor` can probe configuration, credentials, remotes, cache service, and
 repository posture, but a passing check does not reconstruct every referenced
-file. Use the failed check's remediation for the identified boundary, then run
+file.
+
+Use the failed check's remediation for the identified boundary, then run
 the same doctor check again. Continue with `crab fsck` when the symptom involves
 missing or corrupt repository objects.
 

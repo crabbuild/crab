@@ -18,9 +18,11 @@ crab upgrade
 ```
 
 The command reads the bounded `crab-release.json` asset from the latest public
-GitHub release. It does not call the GitHub API. Crab selects the archive for
-the exact build target, verifies its declared size and SHA-256 digest, checks
-the staged executable's version, and only then replaces the installation.
+GitHub release. It does not call the GitHub API.
+
+Crab selects the archive for the exact build target, verifies its declared
+size and SHA-256 digest, checks the staged executable's version, and only then
+replaces the installation.
 
 When the installed release is current, the command exits successfully without
 changing files:

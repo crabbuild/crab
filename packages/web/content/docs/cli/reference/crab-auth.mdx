@@ -11,9 +11,27 @@ meta:
 
 ## Sign in to Crab Server
 
+```mermaid
+sequenceDiagram
+    accTitle: Browser approval for a Crab CLI device code
+    participant C as Crab CLI
+    participant S as Crab Server
+    participant B as Browser
+    C->>S: Request device code
+    S-->>C: URL and user code
+    C->>B: Open sign-in page
+    B->>S: Enter code and approve
+    C->>S: Poll for approval
+    S-->>C: One-day token
+```
+
+Replace `git.example.com` with your HTTPS hostname. Use `crab auth` for the hosted API and [storage credentials](#storage-provider-credentials) for direct access to a bucket.
+
 Interactive login opens Crab Server in your browser. Enter the code from
 your own terminal within ten minutes. Check the host, account and permissions
-before approving. Crab CLI receives a personal access token valid for one day.
+before approving.
+
+Crab CLI receives a personal access token valid for one day.
 The `repo` scope allows private repository access and writes within your role.
 The `read:org` scope allows organization membership queries.
 
@@ -27,33 +45,48 @@ Use `--headless` to print the verification link and code without opening a
 browser. If sign-in is interrupted after approval, check personal access
 tokens in Settings and revoke any unused **Crab CLI** token before retrying.
 
+### Use a personal access token
+
 For narrower access or servers without browser approval, create a personal
 access token in Settings. Use `--with-token` for a hidden prompt. A repository
-Git token cannot sign in to the API. For scripts, pipe a single token
-from your secret manager into `crab auth login --hostname git.example.com --with-token`.
-Keep it out of command arguments and URLs. The host must be an HTTPS hostname
-with an optional port, such as `git.example.com:8443`. Omit the scheme and path.
-With multiple signed-in hosts, pass `--hostname` to select one.
+Git token cannot sign in to the API.
+
+For scripts, pipe a single token from your secret manager into `crab auth
+login --hostname git.example.com --with-token`. Keep it out of command
+arguments and URLs.
+
+The host must be an HTTPS hostname with an optional port, such as
+`git.example.com:8443`. Omit the scheme and path. With multiple signed-in
+hosts, pass `--hostname` to select one.
+
+### Switch accounts or rotate a token
 
 Login checks the account and scopes online before replacing the encrypted
 local login for that account. Use
 `crab auth switch --hostname git.example.com --user alice` to select a saved
-identity for both Git and the API. To rotate a token, repeat login with a new token,
+identity for both Git and the API.
+
+To rotate a token, repeat login with a new token,
 check `crab auth status`, then revoke the old token in Settings. A failed login
 leaves the previous selection intact. Status always checks with the server.
+
+### Remove local logins
+
+This clears **all accounts on the selected host**. Revoke the token in Settings to invalidate it on other machines.
 
 ```bash
 crab auth logout --hostname git.example.com
 ```
 
-Logout clears all saved accounts for that host. Revoke the token in Settings to
-invalidate it on every machine. Server logout leaves storage logins intact.
+Server logout leaves storage logins intact.
 
 ## Call the server API
 
 `crab api` writes the successful response body to standard output. Supply a
 relative REST resource under `/api/v3/`, or `graphql` for `/api/graphql`.
-REST defaults to GET. Use `-X` or `--method` for POST, PUT, PATCH or DELETE.
+REST defaults to GET.
+
+Use `-X` or `--method` for POST, PUT, PATCH or DELETE.
 Use `--input FILE` for a JSON body or `--input -` to read standard input.
 
 ```bash
@@ -71,7 +104,7 @@ Manage cached authentication state for a configured storage provider.
 
 ## Synopsis
 
-```bash
+```text
 crab storage auth <SUBCOMMAND>
 ```
 
@@ -110,6 +143,8 @@ crab storage auth status
 The final status check verifies the new local state. Refresh can still fail if
 the identity-provider session was revoked, the configured service is
 unreachable, or the refresh credential expired. In those cases, use
-`crab storage auth login` to create a new session. Use `crab storage auth logout` when you intend to
+`crab storage auth login` to create a new session.
+
+Use `crab storage auth logout` when you intend to
 remove cached credentials rather than repair them. For scripts, inspect the
 subcommand help for structured-output support instead of parsing terminal text.

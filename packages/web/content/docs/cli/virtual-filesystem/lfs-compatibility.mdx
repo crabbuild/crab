@@ -72,10 +72,12 @@ crab lfs fsck
 ```
 
 An LFS pointer starts with the Git LFS specification URL, while a Crab pointer
-uses the Crab pointer specification. Do not infer the format from a
-`.gitattributes` rule alone; history can contain both formats during a staged
-migration. A fresh clone verifies that filter installation, transfer-agent
-configuration, remote objects, and checkout behavior agree for another client.
+uses the Crab pointer specification.
+
+Do not infer the format from a `.gitattributes` rule alone; history can
+contain both formats during a staged migration. A fresh clone verifies that
+filter installation, transfer-agent configuration, remote objects, and
+checkout behavior agree for another client.
 
 ## Pitfalls
 

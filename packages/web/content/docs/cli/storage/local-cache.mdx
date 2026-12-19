@@ -65,9 +65,10 @@ crab prune
 
 The budget applies to eligible cached payloads. Databases, temporary files,
 and other retained state can use additional space. A zero-byte budget stops
-new payloads from entering the cache. To remove a cap, including an inherited
-one, run `crab config set cache.max_bytes unlimited` or set
-`max_bytes = "unlimited"` in TOML.
+new payloads from entering the cache.
+
+To remove a cap, including an inherited one, run `crab config set
+cache.max_bytes unlimited` or set `max_bytes = "unlimited"` in TOML.
 
 In configurations from v1.0.1 and v1.1.0,
 `chunk_cache_bytes` and `shard_cache_bytes` retain their family-specific caps
@@ -86,7 +87,9 @@ crab storage cache stats
 ```
 
 The report shows the shared budget and each cache family's logical and
-allocated sizes. Add `--json` for machine-readable output. If one family
+allocated sizes. Add `--json` for machine-readable output.
+
+If one family
 cannot be inspected, Crab reports the others and exits with a nonzero status.
 Usage can change during inspection. See [`crab storage cache stats`](/docs/cli/reference/crab-cache#stats)
 for details.
@@ -112,6 +115,7 @@ the shared root and configured range path pass destructive-root validation.
 
 Clean, verify, and prune reject cache roots that resolve to the filesystem root,
 home directory, current directory, or its ancestors, including relative paths.
+
 Their `crab optimize cache` equivalents share the same checks. A missing cache
 is a no-op, not a reason to create directories during maintenance.
 

@@ -7,7 +7,7 @@ meta:
   audience: "Crab operators investigating a failure or unexpected state."
 ---
 
-## Verifying Remote Store Consistency
+# Verifying Remote Store Consistency
 
 `crab fsck` compares repository metadata with objects in S3, GCS or Azure.
 Protocol v2 starts with the checksummed capsule root and its authenticated
@@ -38,10 +38,11 @@ Same cross-reference for shard objects under `.crab/shards/`. Divergence is repo
 For each file-index entry, the verifier confirms the referenced shard exists either in the shard-list or directly in storage. Missing shards are reported as `MissingFileIndex` issues.
 
 For protocol v2, the verifier instead materializes the complete pointer catalog
-from the pinned checkpoint and capsule frontier. It verifies each external xorb
-body digest, logical xorb identity, and chunk descriptor, then parses every
-catalogued shard and checks exact xorb closure plus complete file recipes.
-Missing or corrupt dependencies are hard errors.
+from the pinned checkpoint and capsule frontier.
+
+It verifies each external xorb body digest, logical xorb identity, and chunk
+descriptor, then parses every catalogued shard and checks exact xorb closure
+plus complete file recipes. Missing or corrupt dependencies are hard errors.
 
 ### Push lock expiry
 
@@ -92,10 +93,12 @@ Only specific issue types are auto-repaired:
 Repairs are conservative. Expired lock objects are deleted only after the
 holder-safe expiry check. Multipart repair acquires the expired journal lease
 again and requires the configured provider endpoint, container, and object key
-to match the recorded destination exactly. It also claims the exact journal
-revision observed by the check, so a resumed or replaced session wins a race
-with repair and remains untouched. A changed remote is left untouched and the
-journal row is retained. Committed repository content is not deleted.
+to match the recorded destination exactly.
+
+It also claims the exact journal revision observed by the check, so a resumed
+or replaced session wins a race with repair and remains untouched. A changed
+remote is left untouched and the journal row is retained. Committed repository
+content is not deleted.
 
 ## Current Boundaries
 

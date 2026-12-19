@@ -13,7 +13,7 @@ Optimize Crab storage layout and operational state.
 
 ## Synopsis
 
-```bash
+```text
 crab optimize [OPTIONS] <COMMAND>
 ```
 
@@ -36,7 +36,7 @@ crab optimize [OPTIONS] <COMMAND>
 
 ## Examples
 
-```bash
+```text
 crab optimize plan --include-xorbs --profile ml --json
 crab optimize apply --skip-cache --skip-replicas
 crab optimize xorbs --profile ml --dry-run
@@ -62,10 +62,11 @@ without touching remote storage.
 
 `crab optimize repo` and `crab doctor --cost` require a configured Crab remote
 and currently use live inventory. The explicit provider-report source is
-reserved until report discovery and freshness metadata are wired. Live reports
-cover shared Crab content and the complete configured repository prefix, so v2
-capsules, checkpoints, ref heads, transactions, releases, and workflow objects
-are included while sibling repository prefixes are excluded.
+reserved until report discovery and freshness metadata are wired.
+
+Live reports cover shared Crab content and the complete configured repository
+prefix, so v2 capsules, checkpoints, ref heads, transactions, releases, and
+workflow objects are included while sibling repository prefixes are excluded.
 
 The `tiers` group preserves lifecycle-provider safety: plan and dry-run remain
 available, while apply and rollback require a qualified conditional-write
@@ -80,24 +81,32 @@ are non-mutating, and cache clear preserves the SQLite schema and GC cursor.
 LFS optimization verifies content before deduplication or deletion. Conversion
 streams large objects, preserves index modes, writes an atomic rollback
 manifest, automatically rolls back a failed operation, and scans large Git
-indexes in fixed-size batches. Deduplication and prune stream Git object
+indexes in fixed-size batches.
+
+Deduplication and prune stream Git object
 discovery and reject large non-pointer blobs before reading their contents.
 Prune protects staged pointers and recent or unpushed objects, honors
 `lfs.storage`, and uses bounded remote verification; `--force` skips
-confirmation but does not weaken recent-object protection. Optimize-owned LFS,
-cache-clean, and journal-GC work honors Ctrl-C between bounded scan, verify, and
-mutation units; failed conversions always run their rollback manifest cleanup.
+confirmation but does not weaken recent-object protection.
+
+Optimize-owned LFS, cache-clean, and journal-GC work honors Ctrl-C between
+bounded scan, verify, and mutation units; failed conversions always run their
+rollback manifest cleanup.
 
 For v2 repositories, Xorb planning reads only the authenticated file/shard
 catalog and its reachable Xorbs; it does not scan unrelated objects in the
-shared global namespace. Apply downloads each canonical Xet shard into a
+shared global namespace.
+
+Apply downloads each canonical Xet shard into a
 bounded maintenance workspace, hash-verifies it, and parses its file-info
 stream before the temporary file is removed.
 
 For Xet-backed large files, use both storage layers when needed: `shards`
 compacts the metadata that maps file/chunk identities to storage, while
 `xorbs` rewrites the content-addressed chunk containers to the selected size
-and compression profile. There is no separate whole-file rewrite because a
+and compression profile.
+
+There is no separate whole-file rewrite because a
 file's durable representation is its canonical shard metadata plus the
 referenced xorbs; the same path covers datasets, models, and other large Xet
 objects. `indexes rebuild|compact` repairs or compacts the acceleration layer
@@ -105,9 +114,10 @@ without changing canonical shard or xorb bytes.
 
 `crab optimize workflow-cache push --all` exits nonzero when any local entry
 cannot be validated or uploaded. Journal GC never removes in-flight or
-symlinked run directories and reports partial deletion failures. Combined
-`optimize apply` is serialized per repository, stops at the first failed step,
-and keeps child-process output memory bounded for large reports.
+symlinked run directories and reports partial deletion failures.
+
+Combined `optimize apply` is serialized per repository, stops at the first
+failed step, and keeps child-process output memory bounded for large reports.
 
 ## Related Commands
 

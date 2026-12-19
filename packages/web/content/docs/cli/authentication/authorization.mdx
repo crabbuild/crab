@@ -28,6 +28,12 @@ For most enterprises, the recommended authorization model is:
 
 ## Authorization Options
 
+```text
+Who evaluates repository access?
+  ├── Provider IAM  → static credentials or direct OIDC
+  └── Team policy   → Crab Auth → scoped cloud credentials
+```
+
 | Approach | Best For | How Authorization Works |
 |----------|----------|-------------------------|
 | Static credentials | CI, small teams, break-glass admin use | Cloud IAM or environment credentials decide access |

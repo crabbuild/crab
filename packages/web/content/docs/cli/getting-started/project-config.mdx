@@ -129,6 +129,14 @@ Configuration resolves in this order (highest priority first):
 
 ## `crab.toml` vs `.crab/local.toml`
 
+```text
+repository/
+├── crab.toml          shared policy, commit this
+└── .crab/
+    ├── local.toml     settings for this checkout
+    └── staging/       may hold unpublished bytes
+```
+
 | | `crab.toml` | `.crab/local.toml` |
 |---|---|---|
 | Location | Repo root | `.crab/` directory |

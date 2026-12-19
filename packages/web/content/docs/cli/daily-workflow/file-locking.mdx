@@ -81,6 +81,20 @@ crab locks --path models/character.fbx
 
 ## Lock Conflicts
 
+```mermaid
+sequenceDiagram
+    accTitle: Two editors try to lock the same file
+    participant A as Editor A
+    participant S as Object store
+    participant B as Editor B
+    A->>S: Acquire lock
+    S-->>A: Lock recorded
+    B->>S: Request same lock
+    S-->>B: Report owner A
+    A->>S: Release after push
+    B->>S: Retry acquisition
+```
+
 If you try to lock a file that someone else has locked:
 
 ```text

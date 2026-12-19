@@ -20,7 +20,7 @@ For a conceptual comparison, see [Mount Modes](/docs/cli/virtual-filesystem/moun
 
 ## Synopsis
 
-```bash
+```text
 crab daemon [OPTIONS]
 crab daemon [OPTIONS] add-repo --name <NAME> --remote <URL> [--branch <BRANCH>] --mount-root <PATH> [--backend <BACKEND>]
 crab daemon [OPTIONS] remove-repo --name <NAME>
@@ -216,7 +216,9 @@ crab daemon commit --name ml-models -m "Update generated artifacts" --json
 During commit, Crab freezes overlay writes, checks that the tracked branch has
 not moved since the mounted snapshot, creates a Git commit from the overlay,
 refreshes the live snapshot, and clears the overlay after a successful local
-commit. NFS commits first drain unstable writes through the mount's private
+commit.
+
+NFS commits first drain unstable writes through the mount's private
 control endpoint. If `--push` fails, the local commit is recorded and the
 overlay remains available for recovery.
 

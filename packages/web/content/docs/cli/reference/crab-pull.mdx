@@ -13,7 +13,7 @@ Run `git pull` and optionally hydrate newly fetched Crab pointer files.
 
 ## Synopsis
 
-```bash
+```text
 crab pull [OPTIONS]
 ```
 
@@ -33,6 +33,11 @@ pointer files that match the repository's hydration filter.
 
 ## Examples
 
+```text
+Pull a branch ──┬── default      → hydrate matching paths
+                └── --no-hydrate → skip auto-hydration
+```
+
 ```bash
 crab pull
 crab pull --remote upstream --branch main
@@ -43,10 +48,12 @@ Use [`crab hydrate`](/docs/cli/reference/crab-hydrate) afterward when you skip
 automatic hydration.
 
 The Git pull completes before Crab considers hydration. A merge or rebase
-failure therefore stops the workflow before new pointer materialization. After
-a successful pull, inspect `git status` and `crab storage status` to distinguish Git
-integration state from file hydration state. `--no-hydrate` keeps new files as
-pointers even if they match the configured hydration filter.
+failure therefore stops the workflow before new pointer materialization.
+
+After a successful pull, inspect `git status` and `crab storage status` to
+distinguish Git integration state from file hydration state. `--no-hydrate`
+keeps new files as pointers even if they match the configured hydration
+filter.
 
 Use JSONL when a caller needs progress from both phases and JSON when it needs
 one terminal result. The selected remote and branch are Git names, not Crab

@@ -187,7 +187,9 @@ stored in the macOS Keychain (via the `security` CLI) or falls back to
 
 When a cached access token is within 5 minutes of expiry, crab automatically
 refreshes it using the stored refresh token before the next credential-backed
-object store operation. Credential-managed stores also rebuild cloud clients
+object store operation.
+
+Credential-managed stores also rebuild cloud clients
 from fresh credentials before operations inside the refresh window and retry
 once after stale authentication failures.
 

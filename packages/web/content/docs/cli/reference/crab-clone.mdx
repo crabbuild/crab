@@ -47,11 +47,14 @@ authority with legacy metadata.
 
 ## Progress output
 
-Interactive clones report repository discovery, Git pack download, local
-repository creation, Crab configuration, and checkout as separate steps. Large
-pack downloads include transferred pack-body bytes, total pack-body bytes,
-completed pack count, and transfer rate. `--jsonl` emits the same measurements with the
-`downloading_git_packs` operation; `--json` remains a single terminal result.
+| Output | What to expect |
+| --- | --- |
+| Interactive | Discovery, Git pack transfer, local repository creation, configuration and checkout |
+| `--jsonl` | `downloading_git_packs` events with transferred bytes, total pack-body bytes, completed packs and rate |
+| `--json` | One final result |
+
+Interactive large transfers show the same measurements as the event stream.
+
 For a complete large-repository clone, downloading starts as soon as the compact
 visibility catalog authorizes the full pack inventory. Crab overlaps the full
 catalog/index integrity comparison with transfer instead of completing that
@@ -81,10 +84,11 @@ Crab rejects `crab.build` and authorities reserved by a saved service profile be
 
 Crab installs its filters before the first checkout. Eager Git LFS reads can
 use the selected clone URL before `crab.toml` reaches the working tree; an
-existing project configuration keeps its normal precedence. After native Crab
-hydration, eager clones also pull any detected LFS pointers, including historical
-commits that do not contain matching attribute rules. Lazy clones leave LFS
-pointers for later `crab lfs pull` or explicit smudge.
+existing project configuration keeps its normal precedence.
+
+After native Crab hydration, eager clones also pull any detected LFS pointers,
+including historical commits that do not contain matching attribute rules.
+Lazy clones leave LFS pointers for later `crab lfs pull` or explicit smudge.
 
 A failed Git checkout fails the clone command. Downloaded Git objects and any
 partially checked-out files remain available for diagnosis; they are not

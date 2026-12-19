@@ -21,11 +21,10 @@ service_auth = "psk"
 push_warming = true
 ```
 
-Provide the PSK separately:
-
-```bash
-export CRAB_CACHE_PSK="replace-with-shared-secret"
-```
+Keep the pre-shared key out of the TOML example. Inject `CRAB_CACHE_PSK`
+through your secret manager and run `crab doctor` from the configured
+checkout. Check the cache service URL and authorization results before
+enabling the same settings for CI.
 
 ## Configuration Locations
 
@@ -35,7 +34,7 @@ Crab resolves cache settings from:
 2. Repository config: `.crab/local.toml`
 3. Environment overrides for cache secrets
 
-Use repository config for the cache URL when every checkout of a repository should use the same service. Use user config or environment variables for secrets.
+Settings in `.crab/local.toml` apply to this checkout. Configure each CI runner separately. Use user configuration or environment variables for secrets.
 
 ## Fields
 

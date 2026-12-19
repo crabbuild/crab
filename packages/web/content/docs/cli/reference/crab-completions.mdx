@@ -13,7 +13,7 @@ Generate shell completion scripts for the current Crab command surface.
 
 ## Synopsis
 
-```bash
+```text
 crab completions [OPTIONS] <SHELL>
 ```
 
@@ -34,6 +34,7 @@ path.
 
 Generating a script prints it to standard output unless `--install` is used.
 This lets you inspect or place the file according to your shell configuration.
+
 For zsh, make sure the destination directory is in `fpath` before shell
 completion initialization. For bash, source the generated file from the
 interactive shell startup configuration when your package manager does not
@@ -48,6 +49,8 @@ exec zsh
 
 Then type `crab ` and request completion. The script describes the command
 surface of the installed Crab binary, so regenerate it after an upgrade that
-adds commands or options. `--install` chooses Crab's shell-specific default
+adds commands or options.
+
+`--install` chooses Crab's shell-specific default
 directory; explicit redirection remains the better choice when dotfiles or a
 system package owns completion loading.

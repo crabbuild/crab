@@ -9,17 +9,31 @@ meta:
 
 # How It Works
 
-The cache service sits between Crab clients and the object store. It does not own repository state and does not replace the object store. It caches immutable data and answers dedup queries.
+The service caches immutable data and answers deduplication queries.
+The object store remains the authority for repository state.
+
+![Clients in one trust domain can share immutable objects. On a cold miss the service reads from origin.](./cache-topology.svg)
 
 ## Read Flow
 
-For cacheable data, Crab reads in this order:
+Check the local cache first. On a local miss, the client can ask the shared
+cache for immutable data. Here the second client avoids a provider read.
 
-1. Local machine cache.
-2. Shared cache service.
-3. Origin object store.
+```mermaid
+sequenceDiagram
+    accTitle: Two clients request the same immutable object
+    participant A as Clients
+    participant C as Shared cache
+    participant O as Origin
+    A->>C: First request
+    C->>O: Read missing object
+    O-->>C: Immutable bytes
+    C-->>A: Return bytes
+    A->>C: Second request
+    C-->>A: Serve cached bytes
+```
 
-If the shared cache is unavailable, Crab falls back to origin access.
+Clients fall back to origin if the shared service is unavailable.
 
 ## Push Flow
 
@@ -58,14 +72,21 @@ Before uploading new chunks, Crab can also ask the cache service which chunks ar
 | `{repo}/file_index_db/manifest/current` | No |
 | `.crab/chunk_index_db/manifest/current` | No |
 
-Mutable repository state is never cached. This prevents stale refs and stale metadata from breaking clone, fetch, and push behavior.
-Generated response bodies and request descriptors are immutable and content- or request-addressed. Ref-journal transaction bodies are immutable and verified against the plain BLAKE3 hash in their key; caching them avoids rereading the complete uncompacted journal from the origin on each push. Production uses the existing mutable internal-lock namespace, which already bypasses the cache.
-Only versioned SlateDB metadata objects are cached. Discovery pointers such as `manifest/current` stay mutable, and file-index lookups go through Crab's metadata databases rather than standalone file-index object routes.
-The same taxonomy is exposed from `/v1/capabilities.routes` so `crab doctor`
-and onboarding probes can verify that a client and cache server agree before
-traffic starts.
+### Why mutable keys bypass the cache
+
+A cached branch tip or lock can make a clone or push act on stale state.
+Use the `routes` field from `/v1/capabilities` to check the server's rules
+against `crab doctor` before enabling traffic.
+
+- Generated bodies and request descriptors have immutable content or request keys.
+- Ref-journal transactions use the BLAKE3 hash in their key. Reusing verified
+  bodies avoids reading the entire uncompacted journal from origin on each push.
+- SlateDB caches versioned metadata. Mutable pointers such as `manifest/current`
+  and internal locks bypass the cache. File-index lookups use the metadata databases.
 
 ## Trace one repeated read
+
+**Use a disposable checkout with a clean, recoverable file.** Cache cleanup evicts other local payloads too. Replace the path and host below and load `CRAB_CACHE_PSK` from your secret manager.
 
 Clear only the local client cache, read the same managed file twice, then
 inspect shared-cache counters:
@@ -83,7 +104,9 @@ curl -fsS -H "X-Cache-PSK: $CRAB_CACHE_PSK" \
 The first hydration may fetch immutable objects from origin and store them in
 the shared cache. After local eviction or dehydration, a matching later read
 should increase shared cache hits without increasing origin fetches for those
-objects. The exact counters are stronger evidence than timing alone because
+objects.
+
+The exact counters are stronger evidence than timing alone because
 local disk and network conditions can change between reads.
 
 ## Availability Model

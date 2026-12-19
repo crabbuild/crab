@@ -13,7 +13,7 @@ Release an advisory lock on one or more files.
 
 ## Synopsis
 
-```bash
+```text
 crab unlock [OPTIONS] <PATHS>...
 ```
 
@@ -41,9 +41,10 @@ crab locks --owner self
 ```
 
 The second command verifies that the current owner no longer holds the selected
-locks. A normal unlock refuses to break a lock owned by someone else. Use
-`--force` only after confirming that the recorded owner is no longer working on
-the file, because another writer may still rely on that lock.
+locks. A normal unlock refuses to break a lock owned by someone else.
+
+Use `--force` only after confirming that the recorded owner is no longer
+working on the file, because another writer may still rely on that lock.
 
 For automation, `--json` provides a machine-readable result while command
 failure still uses a nonzero exit status. Filter the lock list by exact path

@@ -13,7 +13,7 @@ Read or compare metrics files across Git refs or the workspace.
 
 ## Synopsis
 
-```bash
+```text
 crab metrics <COMMAND>
 ```
 
@@ -46,7 +46,9 @@ crab metrics diff HEAD~1 HEAD
 ```
 
 If a key is absent, verify that its metrics file exists at the selected ref and
-is declared in the workflow. Keep machine-readable output for automation that
+is declared in the workflow.
+
+Keep machine-readable output for automation that
 must distinguish numeric changes, additions, and removals. Use
 [`crab plots`](/docs/cli/reference/crab-plots) for plot templates and overlays
 that go beyond the metrics subcommand.

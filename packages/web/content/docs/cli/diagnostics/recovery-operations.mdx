@@ -90,6 +90,8 @@ the installed release.
 
 ## Distinguish interrupted pushes
 
+![After an interrupted push, inspect the last log, verify local staging and check remote integrity.](./recovery-flow.svg)
+
 Push and upload commands can also resume or clean operation-specific staging
 state. Diagnose those failures first with `crab logs last`, `crab staging
 verify`, and `crab fsck`. Do not create a repository recovery plan merely to

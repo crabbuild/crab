@@ -27,6 +27,12 @@ If hit rate is low and eviction is frequent, increase cache size before scaling 
 
 ## Eviction
 
+```text
+Disk use rises → high watermark → evict older data
+                                          │
+                         stop at low watermark
+```
+
 The service evicts old data when it approaches the configured size budget.
 
 Defaults:

@@ -13,12 +13,18 @@ Register file patterns for Crab tracking.
 
 ## Synopsis
 
-```bash
+```text
 crab track [OPTIONS] [<GLOB>]
 crab untrack <GLOB>
 ```
 
 ## Description
+
+```text
+Glob rule → .gitattributes → commit with your project
+                                  │
+                   other clones use the same filters
+```
 
 `crab track` manages which files are processed by Crab's filter driver. When
 you track a glob pattern, Crab adds a line to `.gitattributes` that routes

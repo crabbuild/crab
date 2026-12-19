@@ -13,23 +13,26 @@ Manage storage tier assignments.
 
 ## Synopsis
 
-```bash
+```text
 crab tier [OPTIONS] <COMMAND>
 ```
 
 ## Description
 
-`crab tier` manages bucket lifecycle rules. `plan` produces a human summary or
-explicit XML, JSON, or YAML output; `--apply --dry-run` remains read-only.
-Lifecycle mutation requires a provider conditional-write guard and verified
-read-back. The S3 lifecycle API has no conditional write, so the CLI fails
-closed before an S3 mutation; GCS and Azure also fail closed until their safe
-prefix-preserving adapters are wired. `rollback` rejects provider or policy
-drift, restores the previous configuration, and deletes the lifecycle when
-none existed before apply. The prior policy backup is stored in the
-repository's shared `.crab/tier/backups` directory and synced before provider
-mutation, including when the command starts in a subdirectory. Invalid Crab
-configuration fails closed.
+Start with `plan`. Review the human summary or export XML, JSON or YAML.
+Even with `--apply`, a dry run makes no changes.
+
+| Provider | Can the CLI change lifecycle rules? |
+| --- | --- |
+| S3 | No. The lifecycle API lacks the required conditional write. |
+| GCS and Azure | No. Mutation requires a prefix-preserving adapter and verified read-back. |
+
+Invalid configuration blocks changes. The mutation protocol requires
+a synced backup under `.crab/tier/backups` in the shared repository,
+even when invoked from a subdirectory.
+
+Rollback rejects provider or policy drift. It restores the previous
+configuration or deletes the lifecycle if there was none.
 
 For conceptual background, see [Storage Tiers](/docs/cli/storage/storage-tiers).
 
@@ -44,15 +47,12 @@ crab tier plan --help
 crab tier rollback --help
 ```
 
-`plan` generates lifecycle rules without applying them unless `--apply` is
-present. Review XML, JSON, or YAML output first, then use `--apply` only for the
-intended bucket configuration. `--merge` preserves existing non-Crab rules
-instead of rejecting a conflict. Before applying, retain the backup needed by
-`rollback`; rollback accepts that backup file as a positional path.
+`--merge` preserves non-Crab rules in the proposed policy. Review the
+target prefix and future transitions. Keep the plan with your maintenance
+record. A generated policy alone does not change the provider.
 
-Lifecycle rules change future provider transitions rather than rewriting every
-object during the command. Verify the active provider configuration after
-application and keep the plan with the maintenance record.
+Rollback takes a backup file as a positional argument. Check provider
+support and the active configuration before planning a change.
 
 ## Related commands
 

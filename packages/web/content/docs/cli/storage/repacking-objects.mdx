@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-## Optimizing Remote Storage Layout
+# Optimizing Remote Storage Layout
 
 Every push creates a new pack file in the remote store. Over time, dozens or hundreds of small packs accumulate. This increases S3 listing latency, adds per-object overhead costs, and slows down clone and fetch operations.
 
@@ -49,7 +49,9 @@ storage, preview and apply a retained-history boundary before repository GC.
 ### Atomicity and Safety
 
 Publication stays bound to the captured root and preserves concurrent ref updates
-as an authenticated suffix. A competing root replacement leaves the pass
+as an authenticated suffix.
+
+A competing root replacement leaves the pass
 unpublished; its summary retains the input inventory and actual body work rather
 than attributing another writer's result to this command. GC-fence conflicts
 remain retryable; uncertain publication retains evidence for reconciliation.

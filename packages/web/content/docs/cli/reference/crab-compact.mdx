@@ -13,24 +13,35 @@ Compact small remote shards into larger shards.
 
 ## Synopsis
 
-```bash
+```text
 crab compact [OPTIONS] --repo <REPO> --bucket <BUCKET>
 ```
 
 ## Description
 
+```text
+Pin root → merge shards → verify coverage
+                                │
+                                ▼
+                    Publish against pinned root
+```
+
 `crab compact` is the top-level entry used by `crab optimize shards`. For a
 capsule-v2 repository, it pins one authenticated repository view, merges every
 shard named by that view's file catalog, verifies the complete replacement
-shard/Xorb closure, and publishes the replacement catalog in a checkpoint. The
-checkpoint is accepted only by compare-and-swap against the exact root that was
-read; concurrent ref updates remain as a suffix after the captured positions.
+shard/Xorb closure, and publishes the replacement catalog in a checkpoint.
+
+The checkpoint is accepted only by compare-and-swap against the exact root
+that was read; concurrent ref updates remain as a suffix after the captured
+positions.
 
 The command requires Capsule authority. Missing or corrupt roots fail closed;
-there is no standalone manifest-v1 shard-list fallback. Source and replacement
-shards are hash-checked, the replacement file/Xorb closure is verified before
-publication, and old source shards remain available for later garbage collection.
-Use `crab metadb owner` or `crab metadb rebuild` for checkpoint maintenance.
+there is no standalone manifest-v1 shard-list fallback.
+
+Source and replacement shards are hash-checked, the replacement file/Xorb
+closure is verified before publication, and old source shards remain available
+for later garbage collection. Use `crab metadb owner` or `crab metadb rebuild`
+for checkpoint maintenance.
 
 For conceptual background, see [Compacting Data](/docs/cli/storage/compacting-data).
 
@@ -54,7 +65,9 @@ crab optimize shards --repo org/models --bucket my-bucket --max-shard-size 50MiB
 Start with `--dry-run` and record the selected source-shard count. Dry-run pins
 and authenticates v2 metadata but does not download shard bodies. Apply the same
 repository prefix, bucket, and maximum shard size only after the plan matches
-the intended remote. Compaction changes shard layout while preserving byte-
+the intended remote.
+
+Compaction changes shard layout while preserving byte-
 identical file reconstruction. Run the repository integrity checks after a
 maintenance window if compaction is part of a larger storage operation.
 

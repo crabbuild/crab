@@ -11,13 +11,15 @@ meta:
 
 Sign in to a storage provider using OpenID Connect.
 
-```bash
+```text
 crab storage auth login [--provider NAME] [--headless]
 ```
 
 Crab uses `[auth].provider` by default. The `--provider` option selects the provider for this invocation. Set `auth.issuer_url` and `auth.client_id` before signing in.
 
-An interactive login opens a browser for authorization. Use `--headless` for a device code on a machine without a browser. Crab also chooses device authorization when standard error is not a terminal. The identity provider must support the chosen flow. Crab stores the resulting tokens in its encrypted cache.
+An interactive login opens a browser for authorization. Use `--headless` for a device code on a machine without a browser.
+
+Crab also chooses device authorization when standard error is not a terminal. The identity provider must support the chosen flow. Crab stores the resulting tokens in its encrypted cache.
 
 ## Verify the selected account
 

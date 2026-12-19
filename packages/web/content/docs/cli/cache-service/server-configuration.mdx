@@ -17,7 +17,11 @@ Validate a config and its startup dependencies before serving traffic:
 crab-cache-server --config /etc/crab-cache-server/config.toml check --json
 ```
 
-The check opens the same cache metadata stack used by the server, validates listen bind and TLS files, probes origin reachability, and reports auth/policy warnings with redacted origin URLs. It warns when TLS is not configured, when PSK would travel over plain HTTP, and when no authorization policy is configured. Add `--fail-on-warn` in rollout gates when warnings should block deployment. When a policy is configured, JSON output includes rule count, repo-pattern count, and the covered action set without printing principals.
+The check opens the same cache metadata stack used by the server, validates listen bind and TLS files, probes origin reachability, and reports auth/policy warnings with redacted origin URLs.
+
+It warns when TLS is not configured, when PSK would travel over plain HTTP, and when no authorization policy is configured.
+
+Add `--fail-on-warn` in rollout gates when warnings should block deployment. When a policy is configured, JSON output includes rule count, repo-pattern count, and the covered action set without printing principals.
 
 For enterprise rollouts, use the named profile:
 
@@ -26,7 +30,9 @@ crab-cache-server --config /etc/crab-cache-server/config.toml check \
   --json --profile enterprise
 ```
 
-The enterprise profile requires an authorization policy, enforced auth, `mutable_path_mode = "strict"`, and native TLS/mTLS. If TLS termination or mTLS identity happens at a trusted load balancer, ingress, or service mesh, add `--trusted-proxy-boundary` after verifying that only that boundary can reach the cache service and that client-supplied identity headers are stripped.
+The enterprise profile requires an authorization policy, enforced auth, `mutable_path_mode = "strict"`, and native TLS/mTLS.
+
+If TLS termination or mTLS identity happens at a trusted load balancer, ingress, or service mesh, add `--trusted-proxy-boundary` after verifying that only that boundary can reach the cache service and that client-supplied identity headers are stripped.
 
 Non-ok JSON checks include stable issue metadata:
 

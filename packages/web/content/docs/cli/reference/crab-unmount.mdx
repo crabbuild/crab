@@ -13,7 +13,7 @@ Unmount a Crab virtual filesystem mount.
 
 ## Synopsis
 
-```bash
+```text
 crab unmount [OPTIONS]
 ```
 
@@ -50,9 +50,10 @@ crab mount status
 
 The final status must no longer report the selected active mount. If a process
 still has files open, the operating system or mount backend can delay or reject
-shutdown; close readers and retry the same explicit path. Use `--all` only
-after reviewing the mount list, because it can interrupt unrelated repository
-views owned by the same Crab installation.
+shutdown; close readers and retry the same explicit path.
+
+Use `--all` only after reviewing the mount list, because it can interrupt
+unrelated repository views owned by the same Crab installation.
 
 Unmounting removes the filesystem view. It does not delete repository objects,
 working-tree files outside the mount, or cached data.

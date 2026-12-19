@@ -13,7 +13,7 @@ Look up error codes and explanations.
 
 ## Synopsis
 
-```bash
+```text
 crab errors [OPTIONS] [CODE]
 ```
 
@@ -54,7 +54,9 @@ crab errors
 Copy the complete `CRAB-E####` value from the original failure. The lookup
 explains the stable error category and suggested response, while the original
 message and logs retain operation-specific details such as paths or provider
-responses. Looking up a code is read-only and does not retry or repair the
+responses.
+
+Looking up a code is read-only and does not retry or repair the
 failed operation. Use `--json` when an incident tool needs the explanation in a
 structured envelope.
 

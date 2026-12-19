@@ -85,7 +85,9 @@ crab-cache-server --config ./cache-server.toml check --json
 
 For production rollout gates, use `--profile enterprise`. Add `--fail-on-warn` after native TLS and policy are configured, or use `--trusted-proxy-boundary` when TLS and identity are enforced by a trusted proxy or service mesh.
 
-The preflight opens the cache database, cache store, chunk index, and origin client; validates listen bind and TLS files; probes origin reachability; and reports auth/policy warnings without printing secrets. This local sample returns warnings for missing TLS and missing policy; before production rollout, either enable TLS on the server or terminate TLS before it, and add a `policy_path`.
+The preflight opens the cache database, cache store, chunk index, and origin client; validates listen bind and TLS files; probes origin reachability; and reports auth/policy warnings without printing secrets.
+
+This local sample returns warnings for missing TLS and missing policy; before production rollout, either enable TLS on the server or terminate TLS before it, and add a `policy_path`.
 
 ## 4. Start The Server
 
@@ -144,7 +146,9 @@ Then clear only the local client cache and run a hydrate or fetch. The cache-ser
 
 Capture the stats response before and after the repeated read. A valid result
 shows cache hits increasing while origin fetches remain unchanged for objects
-that were already warmed. If origin fetches also increase, keep the service in
+that were already warmed.
+
+If origin fetches also increase, keep the service in
 the path but continue with [Troubleshooting](/docs/cli/cache-service/troubleshooting);
 the fallback preserves correctness while you inspect routing, eviction, and
 object classification.

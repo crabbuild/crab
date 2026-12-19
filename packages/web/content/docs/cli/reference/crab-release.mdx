@@ -14,7 +14,7 @@ Crab pointer inventory.
 
 ## Synopsis
 
-```bash
+```text
 crab data release <SUBCOMMAND> [OPTIONS]
 ```
 
@@ -56,8 +56,11 @@ crab data release export --name model-v1 --output portable-release.json
 
 Treat creation and verification as separate evidence boundaries. Record the Git
 revision and output manifest, then verify that exact manifest before publishing
-or distributing it. `--allow-dirty` weakens the connection between a release
+or distributing it.
+
+`--allow-dirty` weakens the connection between a release
 and committed repository state, so use it only when the uncommitted state is an
-explicit part of the release record. Deep verification can require remote
-object reads and should run with the same repository identity used to create
-the manifest.
+explicit part of the release record.
+
+Deep verification can require remote object reads and should run with the same
+repository identity used to create the manifest.

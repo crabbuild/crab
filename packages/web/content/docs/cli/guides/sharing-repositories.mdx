@@ -30,10 +30,11 @@ back. If you are setting up a repository for the first time, see
 ## Overview
 
 Crab repositories use lazy checkout by default. When you clone, the working
-tree contains lightweight pointer stubs instead of full file content. Clone
-time depends on Git history and metadata rather than the total managed-file
-bytes. You then
-selectively hydrate only the files you need to work with.
+tree contains lightweight pointer stubs instead of full file content.
+
+Clone time depends on Git history and metadata rather than the total
+managed-file bytes. You then selectively hydrate only the files you need to
+work with.
 
 The typical collaborator workflow looks like this:
 

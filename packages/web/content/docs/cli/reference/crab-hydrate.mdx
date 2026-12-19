@@ -13,7 +13,7 @@ Materialize pointer files into full content.
 
 ## Synopsis
 
-```bash
+```text
 crab hydrate [OPTIONS] [GLOBS]...
 ```
 
@@ -26,7 +26,9 @@ switching branches.
 
 Hydration is selective: you can hydrate specific files by glob pattern, or use
 `--all` to hydrate everything. Files already replaced with full content are not
-selected again. If a selected pointer is hydrated concurrently, Crab skips it
+selected again.
+
+If a selected pointer is hydrated concurrently, Crab skips it
 only after its size and full BLAKE3 hash match the pointer.
 
 For conceptual background on hydration and lazy checkout, see [Hydrating Files](/docs/cli/daily-workflow/hydrating-files).

@@ -26,16 +26,19 @@ Use liveness for restarts. Use readiness for load-balancer rotation.
 
 An enabled cache client shares availability state with its clones. A transport
 failure or HTTP 429, 502, or 503 defers new service requests for 30 seconds;
-reads can still use local cache and authoritative origin. After that interval,
-one logical request probes recovery. A streamed probe owns that admission until its
-body completes; dropping or cancelling it schedules another probe rather than
-leaving the client stuck. The existing request timeout remains 30 seconds,
-including connection and body transfer.
+reads can still use local cache and authoritative origin.
+
+After that interval, one logical request probes recovery. A streamed probe
+owns that admission until its body completes; dropping or cancelling it
+schedules another probe rather than leaving the client stuck. The existing
+request timeout remains 30 seconds, including connection and body transfer.
 
 Not every error disables the service. A missing object, caller/auth error,
 batch-local HTTP 500, origin-failure HTTP 504, or write-admission HTTP 507 can
 coexist with readable cached objects. Their normal error handling remains in
-place. This state is per configured client, not a machine-wide ban: new
+place.
+
+This state is per configured client, not a machine-wide ban: new
 commands may construct new clients, and already-admitted requests can finish.
 These limits are not a whole-command latency guarantee. Health-gated client
 construction may also omit an unhealthy service for that operation.
@@ -95,32 +98,35 @@ curl -fsS -H "X-Cache-PSK: $CRAB_CACHE_PSK" \
   https://crab-cache.example.com:8443/v1/admin/stats
 ```
 
-The top-level fields report cache size and object counts. The nested `limits`
-object reports `max_cache_bytes` and `max_object_bytes`, which clients and
-operators can use to avoid or diagnose oversized push-warming requests. The
-nested `traffic` object reports `cache_hits`, `cache_misses`, `origin_avoided_reads`,
-`origin_fetches`, `origin_fetch_bytes`, `coalesced_misses`,
-`bytes_served_from_cache`, `bytes_served_from_origin`, `inflight_misses`,
-`mutable_read_rejections`, `mutable_write_rejections`, and
-`mutable_proxy_reads`. Transparent-mode proxy traffic is further split into
-`mutable_proxy_gets`, `mutable_proxy_heads`, `mutable_proxy_bytes`, and
-`mutable_proxy_stream_errors` so it can be monitored separately from immutable
-cache traffic. `/v1/metrics` exports the same origin-avoidance count through
-`origin_avoided_reads_total` with `object_type` labels, so dashboards can show
-S3/object-store requests avoided without deriving that value from cache hits.
-The `startup_integrity` object reports cache-store open-time
-repairs: `metadata_entries_removed`, `metadata_size_corrections`,
-`unindexed_objects_indexed`, and `unindexed_paths_removed`. The
-`runtime_integrity` object reports repairs since startup:
-`missing_files_repaired`, `invalid_objects_evicted`, and
-`metadata_entries_recreated`. These repair events are also exported through
-`cache_integrity_repair_total` with matching `phase` and `event` labels.
-The `eviction` object reports process-lifetime LRU, emergency, startup, and
-admin eviction counts split by object type. `/v1/metrics` exports the same
-counts through `cache_eviction_total`, and the RustFS smoke checks that both
-surfaces agree after cache-pressure eviction.
-Use `traffic.by_object_type` to confirm whether `xorb`, `shard`, `pack`,
-`pack_index`, or `metadata` reads are still falling through to origin.
+Start with the top-level cache size and object counts. Look under `limits`
+for `max_cache_bytes` and `max_object_bytes` when a warming request fails.
+
+### Follow the traffic counters
+
+| Question | Fields within `traffic` |
+| --- | --- |
+| Is the cache serving requests? | `cache_hits`, `cache_misses`, `bytes_served_from_cache` |
+| What reached the provider? | `origin_fetches`, `origin_fetch_bytes`, `bytes_served_from_origin` |
+| How many reads did we avoid? | `origin_avoided_reads`, `coalesced_misses`, `inflight_misses` |
+| Is a client sending mutable paths? | `mutable_read_rejections`, `mutable_write_rejections` |
+| What did the transparent proxy read? | `mutable_proxy_reads`, `mutable_proxy_gets`, `mutable_proxy_heads` |
+| Did the proxy finish serving data? | `mutable_proxy_bytes`, `mutable_proxy_stream_errors` |
+
+Use `traffic.by_object_type` to isolate misses for `xorb`, `shard`, `pack`,
+`pack_index` or `metadata`. For dashboards, graph `origin_avoided_reads_total`
+by `object_type` from `/v1/metrics`.
+
+### Investigate repairs and evictions
+
+| Object | Events |
+| --- | --- |
+| `startup_integrity` | `metadata_entries_removed`, `metadata_size_corrections`, `unindexed_objects_indexed`, `unindexed_paths_removed` |
+| `runtime_integrity` | `missing_files_repaired`, `invalid_objects_evicted`, `metadata_entries_recreated` |
+| `eviction` | LRU, emergency, startup and admin evictions by object type since process start |
+
+Match `cache_integrity_repair_total` by `phase` and `event`. Compare
+`cache_eviction_total` with the eviction counts after cache pressure.
+The RustFS smoke test checks that both surfaces agree.
 
 The nested `dedup_index` object reports `indexed_chunks`, configured `scope`,
 whether restricted scopes require repo context, startup rebuild status, and the
@@ -142,10 +148,11 @@ preserving the origin upload path.
 
 `routes` is the machine-readable cacheability contract. It lists the
 immutable patterns the cache server may retain without invalidation and the
-mutable patterns it must proxy or reject. `crab doctor` and the
-enterprise onboarding active probe compare this route contract with the local
-CLI build so a mismatched cache server is caught before repository traffic is
-wired through it.
+mutable patterns it must proxy or reject.
+
+`crab doctor` and the enterprise onboarding active probe compare this route
+contract with the local CLI build so a mismatched cache server is caught
+before repository traffic is wired through it.
 
 ## Authorization Check
 
@@ -161,6 +168,7 @@ curl -fsS -H "X-Cache-PSK: $CRAB_CACHE_PSK" \
 
 The response reports the normalized `repo_path`, whether a policy is
 configured, and boolean decisions for `read`, `write`, `dedup`, and `admin`.
+
 Crab uses `read` for cached fetch/hydrate traffic, `write` for push warming,
 `dedup` for dedup queries, and `admin` for support bundles, manual eviction,
 and the active doctor probe.
@@ -172,11 +180,15 @@ RustFS smoke before rollout:
 
 Use a new dedicated disposable bucket, never a production or shared repository
 bucket. Existing owned buckets are rejected before writes; bucket-listing
-permission is required. Real push operations update the bucket-global chunk
+permission is required.
+
+Real push operations update the bucket-global chunk
 index. Synthetic origin fixtures are create-only and restricted to each run's prefixes; global
-metadata route probes reuse real objects written by that run. Choose a fresh
-`--run-id` when specifying one: an existing run directory is rejected to retain
-its evidence. The harness does not delete the bucket after completion.
+metadata route probes reuse real objects written by that run.
+
+Choose a fresh `--run-id` when specifying one: an existing run directory is
+rejected to retain its evidence. The harness does not delete the bucket after
+completion.
 
 ```bash
 cd crab
@@ -201,40 +213,39 @@ python3 scripts/e2e/run_cache_service_rustfs_smoke.py \
   --bucket crab
 ```
 
-The smoke starts a real `crab-cache-server`, places a counting proxy between
-the server and object storage, and drives both direct immutable-object reads
-and Crab CLI push/hydrate flows. Passing output proves repeated reads hit the
-cache service while origin GET counts and `traffic.origin_fetches` stay flat.
-The CLI dedup section also splits proxy-observed origin GETs into cacheable
-immutable data and mutable control-plane reads. Its passing gate requires
-`cacheable_origin_gets_delta = 0`; the remaining `{repo}/manifest` GET is the
-mutable CAS base read that must stay outside immutable object caching.
-CLI hydrate and dedup sections also require strict-mode
-`mutable_read_rejections` and `mutable_write_rejections` to stay flat, proving
-real CLI traffic is not accidentally using the cache-service immutable-object
-route for mutable repository state.
-It also runs `crab-cache-server check --profile enterprise` with a generated
-policy and explicit trusted-proxy-boundary assertion, so the same smoke gates
-cache effectiveness and production posture. A secondary transparent-mode
-server verifies policy-authorized mutable reads proxy to object storage while
-out-of-scope and ambiguous mutable paths are rejected before origin. The smoke
-also drives a cache-pressure sequence that crosses the configured cache budget
-and proves a recently touched hot object remains served from cache without
-another origin GET. The smoke report includes a post-traffic
-`crab doctor --support-bundle`
-artifact; use it as the redacted evidence bundle when comparing cache hit
-rate, origin fallback rate, push warming, pressure behavior, and admin/metrics
-probes during rollout.
+### Read the smoke report
+
+A counting proxy sits between `crab-cache-server` and object storage.
+The test exercises immutable reads and real CLI push and hydrate operations.
+
+| Probe | Expected result |
+| --- | --- |
+| Repeat an immutable read | Hits increase while origin GETs and `traffic.origin_fetches` stay flat. |
+| Deduplicate a push | `cacheable_origin_gets_delta = 0`. A mutable `{repo}/manifest` base read stays outside the cache. |
+| Hydrate and deduplicate in strict mode | Neither `mutable_read_rejections` nor `mutable_write_rejections` increases. |
+| Check enterprise settings | `crab-cache-server check --profile enterprise` accepts the generated policy and trusted proxy boundary. |
+| Test transparent mode | Allowed mutable reads reach origin. Ambiguous and out-of-scope requests stop before origin. |
+| Exceed the cache budget | The recently used object still hits without another origin GET. |
+
+Keep the post-traffic `crab doctor --support-bundle` artifact. It records
+redacted evidence for hit rate, origin fallback, push warming, pressure
+behavior and admin and metrics probes.
+
+### Check recovery after a failed write
 
 A `cache-recovery-*` stage exercises failure after successful negotiation in
 one push process. It injects one metadata PUT failure, holds two immutable
 origin publications across the client's 30-second cooldown, and requires
-warming to resume without renegotiation. A recovered cache HIT must match
-origin without another origin GET; a fresh clone must hydrate the edited
-version byte-identically and have clean Git status. The report retains the
-HTTP timeline, gate timings, and hashes, including command failure evidence.
-The deliberate holds are not a normal-latency benchmark. This stage does not
-qualify recovery in mounts or every fetch/hydrate cancellation path.
+warming to resume without renegotiation.
+
+A recovered cache HIT must match origin without another origin GET; a fresh
+clone must hydrate the edited version byte-identically and have clean Git
+status.
+
+The report retains the HTTP timeline, gate timings, and hashes, including
+command failure evidence. The deliberate holds are not a normal-latency
+benchmark. This stage does not qualify recovery in mounts or every
+fetch/hydrate cancellation path.
 
 ## Release Evidence Gate
 
@@ -260,7 +271,7 @@ non-manual workflow event, a different commit SHA, or a different workflow run
 attempt. To reproduce the same product gate locally after downloading the
 retained artifact:
 
-```bash
+```text
 cd crab
 make cache-service-release-gate \
   CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \
@@ -269,7 +280,7 @@ make cache-service-release-gate \
 
 The target builds `crab-cache-server` and runs:
 
-```bash
+```text
 crab-cache-server evidence gate \
   --evidence-dir ../cache-service-release-evidence \
   --expected-run-id gha-<run-id>-<attempt> \
@@ -291,11 +302,14 @@ crab-cache-server evidence doctor \
 ```
 
 Use the same gate command locally when auditing a downloaded smoke artifact.
+
 The verifier recursively finds exactly one `report.json`, verifies the evidence
 manifest and retained artifacts, requires zero cacheable origin reads in the
 dedup push proof, checks that the only origin read is the mutable manifest CAS
 base read, and writes a compact summary for release notes or customer audit
-handoff. If the gate fails, start with the doctor output, then use the
+handoff.
+
+If the gate fails, start with the doctor output, then use the
 [release evidence gate runbook](/docs/cli/cache-service/runbooks#cache-service-release-evidence-gate-failed).
 
 ## Useful Dashboard Panels

@@ -13,7 +13,7 @@ Run from a repository to inspect the storage provider selected for that checkout
 
 ## Synopsis
 
-```bash
+```text
 crab storage auth status [OPTIONS]
 ```
 
@@ -39,10 +39,11 @@ crab storage auth status --json
 ```
 
 The command reads local authentication state and does not prove that the remote
-provider will accept the next request. Use a
-read-only provider operation when the incident requires an end-to-end access
-check. JSON output is appropriate for diagnostics that need stable token-state
-fields without exposing the credential itself.
+provider will accept the next request.
+
+Use a read-only provider operation when the incident requires an end-to-end
+access check. JSON output is appropriate for diagnostics that need stable
+token-state fields without exposing the credential itself.
 
 ## Related commands
 

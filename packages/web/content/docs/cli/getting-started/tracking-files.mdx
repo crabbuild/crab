@@ -9,7 +9,9 @@ meta:
 
 # Tracking Files
 
-Tracking tells Crab which files to manage. When you track a pattern like `*.safetensors`, Crab registers it in `.gitattributes` so that git routes matching files through Crab's filter driver. From that point on, those files are chunked, deduplicated, and stored in cloud storage instead of bloating your git history.
+Tracking tells Crab which files to manage. When you track a pattern like `*.safetensors`, Crab registers it in `.gitattributes` so that git routes matching files through Crab's filter driver.
+
+From that point on, those files are chunked, deduplicated, and stored in cloud storage instead of bloating your git history.
 
 ## How Tracking Works
 

@@ -9,9 +9,18 @@ meta:
 
 # Comparing Changes
 
-Traditional `git diff` needs full file content to show byte-level differences. For a 10 GB model file, that can require reconstructing both versions before comparison. Crab instead compares tracked files at the chunk level from metadata, so the file payloads do not need to be downloaded for the summary.
+Traditional `git diff` needs full file content to show byte-level differences. For a 10 GB model file, that can require reconstructing both versions before comparison.
+
+Crab instead compares tracked files at the chunk level from metadata, so the file payloads do not need to be downloaded for the summary.
 
 ## Why Chunk-Level Diffs?
+
+```text
+Earlier version     [A] [B] [C] [D]
+New version         [A] [X] [C] [D]
+                         ^
+                  Compare B with X
+```
 
 When Crab stores a file, it splits it into content-defined chunks. Each chunk has a hash. To compare two versions of a file, Crab only needs to compare their chunk lists — no need to download the actual data.
 
