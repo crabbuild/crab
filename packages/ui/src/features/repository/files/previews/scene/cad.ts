@@ -1,6 +1,6 @@
 import ifcWasm from "web-ifc/web-ifc.wasm?url";
-import { previewChunks } from "../bytes";
-import { draftPoints } from "./draft";
+import { previewBytes, previewChunks } from "../bytes";
+import { draftPoints, sampleBytes, surfaceLimitMiB } from "./draft";
 import type { MeshData } from "./mesh";
 
 const MIB = 1024 ** 2;
@@ -182,6 +182,10 @@ async function readMechanical(bytes: Uint8Array, step: boolean) {
     maxFaceVertices: 20000,
   });
   const result = new Assembly();
+  // A unique body can release its temporary positions, normals and face
+  // table as soon as the viewer geometry has been assembled.
+  const remaining = new Uint32Array(model.bodies.length);
+  for (const instance of model.instances) remaining[instance.body]++;
   const meshes = new Map<number, ReturnType<typeof kernel.body>>();
   let missing = 0,
     percent = -1;
@@ -193,7 +197,8 @@ async function readMechanical(bytes: Uint8Array, step: boolean) {
     }
     const body = model.bodies[instance.body];
     const mesh = meshes.get(instance.body) ?? kernel.body(body);
-    meshes.set(instance.body, mesh);
+    if (--remaining[instance.body]) meshes.set(instance.body, mesh);
+    else meshes.delete(instance.body);
     missing += mesh.failures.length;
     const start = result.count;
     const first = result.vertices * 3;
@@ -231,29 +236,43 @@ export async function loadCad({
   url: string;
   size: number;
   format: string;
-}) {
+}): Promise<MeshData> {
   const ifc = format === "ifc";
-  const limit = ifc ? 96 : 40;
-  if (size > limit * MIB)
-    throw new Error(
-      `CAD previews up to ${limit} MiB are supported. Export a smaller assembly or download the original.`,
-    );
+  const step = format === "step" || format === "stp";
+  const limit = surfaceLimitMiB(format);
+  if (!limit) throw new Error("Unsupported CAD format.");
+  // IGES places its parameter records after the directory. STEP and IFC
+  // typically start listing coordinates near the beginning of the file.
+  const start = ifc || step ? 0 : size - sampleBytes;
+  if (size > limit * MIB) {
+    const sample = await previewBytes(url, size, start, sampleBytes);
+    const positions = draftPoints(sample, format);
+    if (!positions)
+      throw new Error(
+        "No usable 3D coordinates in the sampled range. Export a smaller assembly or download the original.",
+      );
+    return {
+      positions,
+      points: true,
+      sample: `${start ? "Last" : "First"} 4 MiB · Source points only · Assembly placements not applied`,
+    };
+  }
   const bytes = new Uint8Array(size);
   let offset = 0,
     percent = -1;
   for await (const chunk of previewChunks(url, size, 0, size)) {
     bytes.set(chunk, offset);
+    const end = start + sampleBytes;
+    if (size >= sampleBytes && offset < end && offset + chunk.length >= end) {
+      const draft = draftPoints(bytes.subarray(start, end), format);
+      if (draft) self.postMessage({ draft }, { transfer: [draft.buffer] });
+    }
     offset += chunk.length;
     const next = Math.floor((offset * 100) / size);
     if (next > percent) {
       percent = next;
       self.postMessage(`Loading ${format.toUpperCase()} · ${next}%`);
     }
-  }
-  const step = format === "step" || format === "stp";
-  if (!ifc && size >= 4 * MIB) {
-    const draft = draftPoints(bytes, step);
-    if (draft) self.postMessage({ draft }, { transfer: [draft.buffer] });
   }
   self.postMessage(`Converting ${format.toUpperCase()} surfaces…`);
   return ifc ? readIfc(bytes) : readMechanical(bytes, step);

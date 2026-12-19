@@ -410,15 +410,28 @@ name, number or IFC type and entity ID to isolate it. **Show all** restores
 the assembly. Files imported as one body have no parts menu.
 
 **Measure** shows the approximate straight-line distance between two surface
-picks. Pick a third point to start again. XYZ gives the uncut selection's
+picks. Use Shift + arrow keys to move the crosshair, Enter or Space to mark
+a point and Escape to exit. Arrow keys alone still orbit the camera.
+Pick a third point to start again. XYZ gives the uncut selection's
 axis-aligned dimensions in millimetres for STEP and IGES or metres for IFC.
 Both readouts use triangles, so verify tolerances in the authoring tool.
 
 The worker reads the complete file once, up to 40 MiB for STEP and IGES and
-96 MiB for IFC. At 4 MiB and above, STEP and IGES can show an interactive
-sample of source points during conversion. These points can overlap or
-appear displaced before assembly transforms are applied. **Cancel** stops
-work and retains an available sample. **Retry** starts a new read.
+96 MiB for IFC. From 4 MiB, the viewer can show source points from the same
+read while converting the surfaces. **Cancel** stops work and retains an
+available sample. **Retry** starts a new read.
+
+Above those limits, **Preview points** reads only the first 4 MiB of STEP
+or IFC, or the last 4 MiB of IGES. It can show up to 120,000 source points.
+The sampled region can miss geometry or contain no usable coordinates.
+Points can overlap because placements are omitted. Sectioning, dimensions
+and measurement require converted surfaces.
+
+Switching repository tabs keeps completed models, camera and section
+settings, and texture edits. Returning to a completed preview uses the
+decoded data. Leaving during loading or conversion can interrupt that work
+and require a new read on return.
+
 Conversion uses [Margo](https://www.npmjs.com/package/@margoengine/brep)
 and [web-ifc](https://github.com/ThatOpen/engine_web-ifc) locally. The
 production build includes their notices under `assets/cad/`.

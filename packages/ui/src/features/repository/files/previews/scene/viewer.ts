@@ -107,7 +107,6 @@ function dispose(root: T.Object3D) {
     for (const material of [node.material].flat()) {
       for (const value of Object.values(material)) {
         if (value instanceof T.Texture) {
-          value.source.data?.close?.();
           value.dispose();
         }
       }
@@ -117,7 +116,6 @@ function dispose(root: T.Object3D) {
 }
 
 export async function openScene(
-  canvas: HTMLCanvasElement,
   input: ModelSource,
   signal: AbortSignal,
   scanned?: MeshData,
@@ -154,23 +152,9 @@ export async function openScene(
       "No visible geometry. Check the model dimensions and format.",
     );
   }
-  const context = canvas.getContext("webgl2", { alpha: true, antialias: true });
-  if (!context) {
-    dispose(scene);
-    throw new Error(
-      "Enable WebGL 2 to view this model, or download the original.",
-    );
-  }
-  const renderer = new T.WebGLRenderer({
-    canvas,
-    context,
-    alpha: true,
-    antialias: true,
-  });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
-  renderer.toneMapping = T.ACESFilmicToneMapping;
+  let renderer: T.WebGLRenderer | undefined;
   const camera = new T.PerspectiveCamera(38, 1, radius / 1000, radius * 150);
-  const controls = new OrbitControls(camera, canvas);
+  const controls = new OrbitControls(camera);
   controls.minDistance = radius / 50;
   controls.maxDistance = radius * 60;
   const grid = new T.GridHelper(radius * 6, 36, 0x7597b7, 0x8b9bae);
@@ -181,7 +165,7 @@ export async function openScene(
   grid.material.fog = false;
   grid.material.allowOverride = false;
   grid.material.transparent = true;
-  grid.material.opacity = 0.35;
+  const rulerColor = new T.Color();
   const key = new T.DirectionalLight(0xfff5e8, 2.5);
   key.position.set(3, 5, 4);
   const rim = new T.DirectionalLight(0xaccfff, 2);
@@ -193,15 +177,15 @@ export async function openScene(
     side: T.DoubleSide,
     roughness: 0.85,
   });
-  const wire = new T.MeshBasicMaterial({ color: 0x3283d3, wireframe: true });
+  const wire = new T.MeshBasicMaterial({ wireframe: true, toneMapped: false });
   const mixer = new T.AnimationMixer(object);
   let action: T.AnimationAction | undefined;
   let raf = 0;
   let previous = 0;
-  let visible = true;
+  let visible = false;
   function draw(time: number) {
     raf = 0;
-    if (!visible || signal.aborted) return;
+    if (!visible || !renderer) return;
     if (action && !action.paused) {
       mixer.update(Math.min((time - previous) / 1000, 0.1));
       previous = time;
@@ -215,7 +199,7 @@ export async function openScene(
     renderer.render(scene, camera);
   }
   function invalidate() {
-    if (!raf && visible && !signal.aborted) raf = requestAnimationFrame(draw);
+    if (!raf && visible) raf = requestAnimationFrame(draw);
   }
   function fitDistance() {
     const half = Math.atan(
@@ -237,7 +221,7 @@ export async function openScene(
     controls.update();
     invalidate();
   }
-  function resize() {
+  function resize(canvas: HTMLCanvasElement) {
     const { clientWidth: w, clientHeight: h } = canvas;
     if (!w || !h) return;
     // Preserve relative zoom when changing orientation or entering fullscreen.
@@ -249,7 +233,7 @@ export async function openScene(
       .add(controls.target);
     controls.update();
     camera.updateProjectionMatrix();
-    renderer.setSize(w, h, false);
+    renderer?.setSize(w, h, false);
     invalidate();
   }
   function cadTools(
@@ -261,7 +245,7 @@ export async function openScene(
     const positions = shape.getAttribute("position");
     const selection = bounds.clone();
     const plane = new T.Plane();
-    renderer.localClippingEnabled = true;
+
     // Leave the floor and measurement markers intact when cutting the part.
     const surfaces = [mesh.material, clay, wire].flat();
     function clip(enabled: boolean) {
@@ -273,7 +257,6 @@ export async function openScene(
     segment.setAttribute("position", ends);
     segment.setDrawRange(0, 0);
     const pen = {
-      color: 0xe55112,
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
@@ -284,6 +267,7 @@ export async function openScene(
       new T.PointsMaterial({ ...pen, size: 8, sizeAttenuation: false }),
     );
     for (const item of [line, markers]) {
+      item.material.color = rulerColor;
       item.material.allowOverride = false;
       item.frustumCulled = false;
       item.renderOrder = 1;
@@ -379,34 +363,68 @@ export async function openScene(
     }
     return { parts, dimensions, isolate, section, pick, measure, resetRuler };
   }
-  const observer = new ResizeObserver(resize);
-  observer.observe(canvas);
-  const viewport = new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
-    invalidate();
-  });
-  viewport.observe(canvas);
   controls.addEventListener("change", invalidate);
-  resize();
   view();
-  signal.addEventListener(
-    "abort",
-    () => {
+
+  // Activity keeps the scene and camera but detaches the canvas. A renderer
+  // owns GPU resources only while visible. Forcing context loss here would
+  // also invalidate the same canvas when React reattaches it.
+  function attach(canvas: HTMLCanvasElement) {
+    const context = canvas.getContext("webgl2", {
+      alpha: true,
+      antialias: true,
+    });
+    if (!context)
+      throw new Error(
+        "Enable WebGL 2 to view this model, or download the original.",
+      );
+    renderer = new T.WebGLRenderer({
+      canvas,
+      context,
+      alpha: true,
+      antialias: true,
+    });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.localClippingEnabled = !!scanned?.cad;
+    controls.connect(canvas);
+    function updateContrast() {
+      const dark = document.documentElement.classList.contains("dark");
+      grid.material.opacity = dark ? 0.4 : 0.3;
+      wire.color.setHex(dark ? 0x79c4ff : 0x1764aa);
+      rulerColor.setHex(dark ? 0xffab5c : 0xc64008);
+      invalidate();
+    }
+    updateContrast();
+    const theme = new MutationObserver(updateContrast);
+    theme.observe(document.documentElement, { attributeFilter: ["class"] });
+    const observer = new ResizeObserver(() => resize(canvas));
+    observer.observe(canvas);
+    const viewport = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      invalidate();
+    });
+    viewport.observe(canvas);
+    visible = true;
+    previous = performance.now();
+    resize(canvas);
+    return () => {
+      visible = false;
       cancelAnimationFrame(raf);
+      raf = 0;
+      theme.disconnect();
       viewport.disconnect();
       observer.disconnect();
-      mixer.stopAllAction();
-      mixer.uncacheRoot(object);
-      controls.dispose();
+      controls.disconnect();
       dispose(scene);
       clay.dispose();
       wire.dispose();
-      renderer.dispose();
-      renderer.forceContextLoss();
-    },
-    { once: true },
-  );
+      renderer?.dispose();
+      renderer = undefined;
+    };
+  }
   return {
+    attach,
     cad:
       scanned?.cad && object instanceof T.Mesh
         ? cadTools(scanned.cad, object)

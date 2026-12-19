@@ -1887,8 +1887,8 @@ size. Native media playback depends on the browser, codec and seek pattern.
 | --- | --- | --- |
 | GLB and glTF 2.0 | WebGL 2 orbit, front, top and right cameras, material, solid and wireframe views, animation clips | Full scene up to 32 MiB including linked bytes. JSON up to 8 MiB. One scene GET and at most eight linked files, each with one metadata GET and one content GET |
 | Large GLB or external glTF buffer | Point sample from the first primitive in local coordinates, using uncompressed float positions | GLB over 32 MiB starts with 1 MiB for LFS or Git and 4 MiB for native Crab. Larger manifests add one GET through 8 MiB plus chunk headers. Position samples use at most 4 MiB and reuse the prefix where possible. External buffers add a metadata GET |
-| STEP/STP and IGES/IGS | Triangulated solids and surfaces, part isolation where available, section cuts and distance in millimetres | One full GET through 40 MiB. From 4 MiB the worker also samples up to 120,000 raw points when available from the same bytes |
-| IFC | Placed surfaces, product types and entity IDs, section cuts and distance in metres | One full GET through 96 MiB |
+| STEP/STP and IGES/IGS | Triangulated solids and surfaces, part isolation where available, section cuts and distance in millimetres | One full GET through 40 MiB. Above that, opt in to one 4 MiB range at the start of STEP or end of IGES |
+| IFC | Placed surfaces, product types and entity IDs, section cuts and distance in metres | One full GET through 96 MiB. Above that, opt in to one 4 MiB prefix GET |
 | OBJ and ASCII STL | Geometry only, up to 400,000 triangles. OBJ can show points before faces appear | Up to 12 MiB total. One GET for OBJ and up to two for ASCII STL, including format detection |
 | Binary STL | Full geometry through 400,000 triangles. Above that, a sample of 131,072 triangles | One GET through 12 MiB. Larger complete files use a header and one geometry GET. Samples use 6.25 MiB plus 84 bytes in one native range or four LFS or Git ranges |
 | OpenEXR, Radiance HDR, TIFF | Single-part scanline EXR, -Y +X HDR and first TIFF image with unsigned 8- or 16-bit samples. Exposure on floating-point images | One GET up to 50 MiB, up to 8,388,608 decoded pixels and 16,384 per side |
@@ -1913,7 +1913,12 @@ GPU instancing and required Basis material textures need an external viewer.
 OBJ material libraries are ignored. A sample banner identifies partial data.
 The viewer stops drawing when idle and pauses rendering offscreen.
 
-The CAD worker rejects larger files before reading the payload. Conversion
+Above the surface limits, the CAD worker reads no payload until **Preview
+points** is selected. It looks for STEP or IFC Cartesian points or IGES line
+and point records in that range. The sample holds at most 120,000 positions.
+If the range lacks usable coordinates the viewer reports this and stops.
+Within the limits, files of at least 4 MiB can show a provisional sample
+from the same region of the full GET without another request. Conversion
 can use considerably more memory than the file. The viewer admits up to
 50,000 parts, 2 million vertices and 1.5 million triangles. STEP and IGES
 also have a 250,000 source face limit. Models containing only curves or
@@ -1921,8 +1926,10 @@ annotations have no surface preview. Unsupported elements and styles may
 be absent. STEP and IGES report import warnings and skipped faces when
 available. Raw point samples omit assembly placement and have no dimension
 readout. Measurements and XYZ extents are approximate mesh values. Section
-cuts clip surfaces without filling the cut. Controls run locally. Retrying
-or reopening a preview starts another read.
+cuts clip surfaces without filling the cut. Controls run locally. Returning
+to a completed model or texture in another repository tab reuses decoded
+data. Retrying, reopening a closed preview or resuming an interrupted load
+can start another read.
 
 For large meshes, adjacent native reads can each fetch and verify a complete
 storage block. The viewer takes one contiguous sample where possible. Git

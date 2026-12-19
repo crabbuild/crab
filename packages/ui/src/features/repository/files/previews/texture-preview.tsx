@@ -3,6 +3,7 @@ import { FlipHorizontal2, RotateCw, Undo2, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { FieldSelect } from "@/components/ui/field-select";
+import type { TextureSource } from "./texture.worker";
 import { MAX_PREVIEW_BYTES, type TextureKind } from "./model";
 
 const original = { channel: "RGBA", rotation: 0, flipped: false, exposure: 0 };
@@ -28,6 +29,7 @@ export function TexturePreview({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const worker = useRef<Worker | null>(null);
+  const source = useRef<TextureSource | undefined>(undefined);
   const [edit, setEdit] = useState(original);
   const [zoom, setZoom] = useState("fit");
   const [mip, setMip] = useState<number>();
@@ -59,21 +61,16 @@ export function TexturePreview({
     decoder.onmessage = ({
       data,
     }: MessageEvent<
-      | { error: string }
-      | {
-          frame: ImageData;
-          label: string;
-          mip?: number;
-          firstMip?: number;
-          levels?: number;
-        }
+      { error: string } | { frame: ImageData; source: TextureSource }
     >) => {
       if ("error" in data) return setError(data.error);
       const target = canvas.current;
       const context = target?.getContext("2d");
       if (!target || !context)
         return setError("Canvas rendering is unavailable.");
-      const { frame, label } = data;
+      const { frame } = data;
+      source.current = data.source;
+      const { label, mip, levels, firstMip } = data.source;
       target.width = frame.width;
       target.height = frame.height;
       context.putImageData(frame, 0, 0);
@@ -81,35 +78,44 @@ export function TexturePreview({
         label,
         width: frame.width,
         height: frame.height,
-        mip: data.mip,
-        levels: data.levels,
-        firstMip: data.firstMip,
+        mip,
+        levels,
+        firstMip,
       });
       setBusy(false);
     };
-    const timeout = setTimeout(() => {
-      decoder.terminate();
-      setError(
-        "Texture preview timed out. Download the original to inspect it.",
-      );
-    }, 60000);
-    decoder.addEventListener("message", () => clearTimeout(timeout), {
-      once: true,
-    });
-    decoder.postMessage({ url, size, kind, mip });
     return () => {
-      clearTimeout(timeout);
+      worker.current = null;
       decoder.onmessage = null;
       decoder.onerror = null;
       decoder.terminate();
     };
   }, [url, size, kind, mip]);
 
+  useEffect(() => {
+    const decoder = worker.current;
+    if (!busy || !decoder) return;
+    // The tab owns the source pixels between edits. Transfer ownership
+    // during rendering so worker teardown never leaves a second copy.
+    const cached = source.current;
+    source.current = undefined;
+    decoder.postMessage(
+      { input: cached ?? { url, size, kind, mip }, edit },
+      cached ? [cached.pixels.buffer] : [],
+    );
+    const timeout = setTimeout(() => {
+      decoder.terminate();
+      setError(
+        "Texture preview timed out. Download the original to inspect it.",
+      );
+    }, 60000);
+    return () => clearTimeout(timeout);
+  }, [url, size, kind, mip, edit, busy]);
+
   function apply(next: typeof original) {
     if (busy) return;
     setBusy(true);
     setEdit(next);
-    worker.current?.postMessage(next);
   }
 
   function rotate() {
@@ -210,6 +216,7 @@ export function TexturePreview({
                 };
               })}
               onValueChange={(value) => {
+                source.current = undefined;
                 setBusy(true);
                 setEdit(original);
                 setZoom("fit");

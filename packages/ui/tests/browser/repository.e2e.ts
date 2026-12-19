@@ -3578,6 +3578,17 @@ function sampleGlb(count = 3) {
   return { bin, json, positions, base: len + 28 };
 }
 
+async function resumeFile(page: Page, name: string) {
+  await page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Issues" })
+    .click();
+  await expect(page).toHaveURL("/team/project/issues");
+  await page
+    .getByRole("link", { name: "Switch to " + name, exact: true })
+    .click();
+}
+
 test("3D previews render GLB animation, linked glTF, OBJ and STL with local camera controls", async ({
   page,
 }, info) => {
@@ -3647,6 +3658,16 @@ test("3D previews render GLB animation, linked glTF, OBJ and STL with local came
   await expect
     .poll(async () => solid.equals(await canvas.screenshot()))
     .toBe(false);
+  await resumeFile(page, "part.obj");
+  await expect(viewer.getByText("Wireframe")).toHaveAttribute(
+    "data-state",
+    "on",
+  );
+  const resumed = await canvas.screenshot();
+  await viewer.getByText("Solid").click();
+  await expect
+    .poll(async () => resumed.equals(await canvas.screenshot()))
+    .toBe(false);
   await page.setViewportSize({ width: 390, height: 844 });
   await viewer.screenshot({ path: info.outputPath("mesh-mobile.png") });
   expect(
@@ -3695,6 +3716,12 @@ test("CAD preview sections and isolates STEP parts without fetching again", asyn
   await expect
     .poll(async () => before.equals(await canvas.screenshot()))
     .toBe(false);
+  const cut = await canvas.screenshot();
+  await resumeFile(page, "case.STP");
+  await expect(viewer.getByRole("slider")).toHaveValue("51");
+  await expect
+    .poll(async () => cut.equals(await canvas.screenshot()))
+    .toBe(true);
   await viewer.getByRole("button", { name: /Isolate part/ }).click();
   await page.getByRole("searchbox", { name: "Find a part" }).fill("Pin");
   await page.getByRole("button", { name: /Part 2 · Pin/ }).click();
@@ -3738,6 +3765,20 @@ test("CAD preview preserves IGES dimensions and IFC placements and units", async
   const viewer = page.locator(".model-viewer");
   await page.goto("/team/project/blob/main/panel.igs");
   await expect(viewer).toContainText("200 × 150 × 0 mm", { timeout: 15000 });
+  await resumeFile(page, "panel.igs");
+  const ruler = viewer.getByRole("button", { name: "Measure" });
+  await ruler.click();
+  const canvas = viewer.locator("canvas");
+  await expect(canvas).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(viewer).toContainText("Pick end point");
+  await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Space");
+  await expect(viewer.getByRole("status").filter({ hasText: /^≈/ })).toHaveText(
+    /≈ [1-9][0-9.]* mm/,
+  );
+  await page.keyboard.press("Escape");
+  await expect(ruler).toHaveAttribute("aria-pressed", "false");
   await page.goto("/team/project/blob/main/bay.ifc");
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   await expect(viewer).toContainText("20 × 16 × 3.5 m", { timeout: 15000 });
@@ -3745,6 +3786,104 @@ test("CAD preview preserves IGES dimensions and IFC placements and units", async
   await page.getByRole("button", { name: /IFCCOLUMN #29/i }).click();
   await expect(viewer).toContainText("0.55 × 0.55 × 3.2 m");
 });
+
+test.describe("CAD preview on touch screens", () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 800 } });
+  test("fits section and measurement controls at narrow widths", async ({
+    page,
+  }) => {
+    await routePreviewFiles(page, {
+      "panel.igs": {
+        text: null,
+        bytes: await readFile("tests/fixtures/panel.igs"),
+      },
+    });
+    await page.goto("/team/project/blob/main/panel.igs");
+    const tools = page.locator(".cad-tools");
+    await tools.getByRole("button", { name: "Section X" }).tap();
+    await tools.getByRole("button", { name: "Measure" }).tap();
+    await expect(tools).toContainText("200 × 150 × 0 mm");
+    const sizes = await tools
+      .locator("button,input")
+      .evaluateAll((items) =>
+        items.map((el) =>
+          Math.min(
+            el.getBoundingClientRect().width,
+            el.getBoundingClientRect().height,
+          ),
+        ),
+      );
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(44);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(320);
+  });
+});
+
+for (const [file, source] of [
+  ["plant.step", "#1=CARTESIAN_POINT('',(1.,2.,3.));"],
+  ["district.ifc", "#1=IFCCARTESIANPOINT((1.,2.,3.));"],
+  ["empty.stp", ""],
+  [
+    "plant.iges",
+    "110,1.,2.,3.,4.,5.,6.;                                       1P      1",
+  ],
+]) {
+  test(
+    "CAD preview samples a single range on request for " + file,
+    async ({ page }) => {
+      const size = 128 * 1024 ** 2;
+      await routePreviewFiles(page, {
+        [file]: {
+          text: null,
+          bytes: new Uint8Array(),
+          size,
+          storage: "CrabPointer",
+        },
+      });
+      const ranges: string[] = [];
+      const length = 4 * 1024 ** 2;
+      const start = file.endsWith(".iges") ? size - length : 0;
+      await page.route("**/crab-content?*", (route) => {
+        ranges.push(route.request().headers().range);
+        const body = Buffer.alloc(length);
+        body.write([source, source.replace("1.", "8."), source, ""].join("\n"));
+        return route.fulfill({
+          status: 206,
+          body,
+          headers: {
+            "content-range": `bytes ${start}-${start + length - 1}/${size}`,
+          },
+        });
+      });
+      await page.goto("/team/project/blob/main/" + file);
+      await page.getByRole("button", { name: "Preview", exact: true }).click();
+      const points = page.getByRole("button", {
+        name: "Preview points · read 4 MiB",
+      });
+      await expect(points).toBeVisible();
+      expect(ranges).toEqual([]);
+      await points.click();
+      if (!source) {
+        await expect(page.getByRole("alert")).toContainText(
+          "No usable 3D coordinates",
+        );
+        await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+        expect(ranges).toEqual([`bytes=0-${length - 1}`]);
+        return;
+      }
+      const viewer = page.locator(".model-viewer");
+      await expect(viewer).toContainText(
+        "Source points only · Assembly placements not applied",
+      );
+      await expect(viewer.getByRole("button", { name: "Measure" })).toHaveCount(
+        0,
+      );
+      await viewer.getByRole("button", { name: "Fit", exact: true }).click();
+      expect(ranges).toEqual([`bytes=${start}-${start + length - 1}`]);
+    },
+  );
+}
 
 test("large stored models sample bounded geometry and reject remote glTF links", async ({
   page,
@@ -3968,6 +4107,12 @@ test("texture edits preserve hidden masks and export the selected channel as PNG
   await page.getByTitle("Red", { exact: true }).click();
   await page.getByRole("button", { name: "Flip horizontally" }).click();
   await page.getByRole("button", { name: "Rotate clockwise" }).click();
+  await expect(page.getByText("TGA · 32-bit · 1 × 2 px")).toBeVisible();
+  await resumeFile(page, "mask.tga");
+  await expect(page.getByTitle("Red", { exact: true })).toHaveAttribute(
+    "data-state",
+    "on",
+  );
   await expect(page.getByText("TGA · 32-bit · 1 × 2 px")).toBeVisible();
   const downloaded = page.waitForEvent("download");
   await page.getByRole("button", { name: "Export PNG" }).click();

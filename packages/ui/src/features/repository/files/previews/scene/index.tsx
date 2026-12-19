@@ -9,6 +9,7 @@ import {
   Play,
   Pause,
 } from "lucide-react";
+import { surfaceLimitMiB } from "./draft";
 import { CadTools } from "./cad-tools";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
@@ -28,9 +29,13 @@ export default function ScenePreview(props: Props) {
   const [status, setStatus] = useState("Loading geometry…");
   const [attempt, retry] = useState(0);
   const active = useRef<AbortController | null>(null);
+  const [pointsRequested, setPointsRequested] = useState(false);
+  const limit = surfaceLimitMiB(props.format);
+  const offerPoints =
+    !!limit && props.size > limit * 1024 ** 2 && !pointsRequested;
   const gltf = props.format === "glb" || props.format === "gltf";
   useEffect(() => {
-    if (gltf) return;
+    if (gltf || mesh || error || offerPoints) return;
     const controller = new AbortController();
     active.current = controller;
     const { signal } = controller;
@@ -52,7 +57,33 @@ export default function ScenePreview(props: Props) {
         });
     });
     return () => controller.abort();
-  }, [attempt, gltf, props.url, props.size, props.format, props.native]);
+  }, [
+    attempt,
+    gltf,
+    mesh,
+    error,
+    offerPoints,
+    props.url,
+    props.size,
+    props.format,
+    props.native,
+  ]);
+  if (offerPoints)
+    return (
+      <div className="flex flex-col items-center gap-2 p-4 text-center text-sm">
+        <span role="alert">
+          Surface previews support files up to {limit} MiB. Sample source points
+          without assembly placement or measurements.
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setPointsRequested(true)}
+        >
+          Preview points · read 4 MiB
+        </Button>
+      </div>
+    );
   const ready = gltf || !!mesh;
   return (
     <>
@@ -120,7 +151,13 @@ function ScanButton({
   const active = useRef<AbortController | null>(null);
   const [percent, setPercent] = useState<number>();
   const [error, setError] = useState("");
-  useEffect(() => () => active.current?.abort(), []);
+  useEffect(() => {
+    return () => {
+      active.current?.abort();
+      active.current = null;
+      setPercent(undefined);
+    };
+  }, []);
   function start() {
     if (active.current) {
       active.current.abort();
@@ -185,29 +222,15 @@ function ModelPanel({
   const [playing, setPlaying] = useState(false);
   const { url, size, format, repo, rev, directory, native } = input;
   const geometryOnly = format === "obj" || format === "stl";
+  // The file view keys this panel by pinned URL and preview stage. A tab
+  // resume may reconnect effects without changing either decoded input.
   useEffect(() => {
+    if (viewer || error) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const target = canvas.current!;
-    const fail = (reason: unknown) => {
-      if (signal.aborted) return;
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Could not display this model.",
-      );
-      controller.abort();
-    };
-    target.addEventListener(
-      "webglcontextlost",
-      () => fail(new Error("Graphics context lost. Reopen Preview to retry.")),
-      { signal },
-    );
-    // Defer network reads until a replayed or cancelled effect has retired.
     queueMicrotask(() => {
       if (signal.aborted) return;
       openScene(
-        target,
         { url, size, format, repo, rev, directory, native },
         signal,
         scanned,
@@ -215,10 +238,48 @@ function ModelPanel({
         .then((scene) => {
           if (!signal.aborted) setViewer(scene);
         })
-        .catch(fail);
+        .catch((reason: unknown) => {
+          if (!signal.aborted)
+            setError(
+              reason instanceof Error
+                ? reason.message
+                : "Could not display this model.",
+            );
+        });
     });
     return () => controller.abort();
-  }, [url, size, format, repo.id, rev, directory, native, scanned]);
+  }, [
+    url,
+    size,
+    format,
+    repo.id,
+    rev,
+    directory,
+    native,
+    scanned,
+    viewer,
+    error,
+  ]);
+  useEffect(() => {
+    const target = canvas.current;
+    if (!target || !viewer || error) return;
+    const lost = () =>
+      setError("Graphics context lost. Reopen Preview to retry.");
+    try {
+      const detach = viewer.attach(target);
+      target.addEventListener("webglcontextlost", lost);
+      return () => {
+        target.removeEventListener("webglcontextlost", lost);
+        detach();
+      };
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "Could not start the model viewer.",
+      );
+    }
+  }, [viewer, error]);
   if (error)
     return (
       <div role="alert" className="file-preview-notice error">
@@ -331,11 +392,7 @@ function ModelPanel({
         </div>
       )}
       {viewer?.cad && (
-        <CadTools
-          cad={viewer.cad}
-          panel={panel.current!}
-          canvas={canvas.current!}
-        />
+        <CadTools cad={viewer.cad} panel={panel} canvasRef={canvas} />
       )}
       {fullscreenError && (
         <span role="status" className="px-3 text-xs">

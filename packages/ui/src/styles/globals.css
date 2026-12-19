@@ -8493,6 +8493,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
   background: var(--background);
 }
 .model-stage {
+  overflow: clip;
   position: relative;
   flex: 1 1 auto;
   height: clamp(330px, 56vh, 800px);
@@ -8503,6 +8504,23 @@ html:has(.mobile-file-tree[data-state="open"]) {
     var(--muted) 62%,
     color-mix(in srgb, var(--border) 65%, var(--muted))
   );
+}
+.cad-aim {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  width: 15px;
+  height: 15px;
+  background:
+    linear-gradient(white, white) center / 1px 100% no-repeat,
+    linear-gradient(white, white) center / 100% 1px no-repeat;
+  filter: drop-shadow(0 0 1px black) drop-shadow(0 0 1px black);
+}
+@media (pointer: coarse) {
+  .cad-tools :is(button, input[type="range"]) {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 .model-stage canvas {
   width: 100%;

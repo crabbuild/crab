@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { Box, Ruler } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { openScene } from "./viewer";
@@ -14,19 +15,28 @@ type Cad = NonNullable<Viewer["cad"]>;
 
 export function CadTools({
   cad,
-  canvas,
+  canvasRef,
   panel,
 }: {
   cad: Cad;
-  canvas: HTMLCanvasElement;
-  panel: HTMLDivElement;
+  canvasRef: RefObject<HTMLCanvasElement | null>;
+  panel: RefObject<HTMLDivElement | null>;
 }) {
   const [axis, setAxis] = useState("");
   const [position, setPosition] = useState(50);
   const [ruler, setRuler] = useState("");
   const measuring = !!ruler;
+  const instructions = useId();
+  const [aim, setAim] = useState({ x: 50, y: 50 });
+  const [miss, setMiss] = useState(false);
+  const [stage, setStage] = useState<HTMLElement | null>(null);
   function toggleRuler(enabled: boolean) {
     cad.resetRuler();
+    setAim({ x: 50, y: 50 });
+    setMiss(false);
+    const canvas = canvasRef.current;
+    setStage(enabled ? (canvas?.parentElement ?? null) : null);
+    if (enabled) canvas?.focus({ preventScroll: true });
     setRuler(enabled ? "Pick start point" : "");
   }
   const [part, setPart] = useState(-1);
@@ -47,11 +57,51 @@ export function CadTools({
     setPosition(50);
   }
   useEffect(() => {
-    if (!measuring && (selected || parts.length < 2)) return;
+    const canvas = canvasRef.current;
+    if (!canvas || (!measuring && (selected || parts.length < 2))) return;
+    function pick(x: number, y: number) {
+      const hit = cad.pick(x * 2 - 1, 1 - y * 2);
+      if (measuring) {
+        setMiss(!hit);
+        if (hit) setRuler(cad.measure(hit.point));
+      } else if (hit && hit.index >= 0) isolate(hit.index);
+    }
     canvas.style.cursor = measuring ? "crosshair" : "";
     let start: PointerEvent | undefined;
     const controller = new AbortController();
     const { signal } = controller;
+    if (measuring) {
+      canvas.setAttribute("aria-describedby", instructions);
+      canvas.addEventListener(
+        "keydown",
+        (event) => {
+          if (event.key === "Escape") toggleRuler(false);
+          else if (event.key === "Enter" || event.key === " ") {
+            if (!event.repeat) pick(aim.x / 100, aim.y / 100);
+          } else if (
+            event.shiftKey &&
+            ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(
+              event.key,
+            )
+          ) {
+            const dx =
+              Number(event.key === "ArrowRight") -
+              Number(event.key === "ArrowLeft");
+            const dy =
+              Number(event.key === "ArrowDown") -
+              Number(event.key === "ArrowUp");
+            setAim(({ x, y }) => ({
+              x: Math.min(100, Math.max(0, x + dx)),
+              y: Math.min(100, Math.max(0, y + dy)),
+            }));
+            setMiss(false);
+          } else return;
+          event.preventDefault();
+          event.stopPropagation();
+        },
+        { signal },
+      );
+    }
     canvas.addEventListener(
       "pointerdown",
       (event) => {
@@ -72,21 +122,19 @@ export function CadTools({
         )
           return;
         const rect = canvas.getBoundingClientRect();
-        const hit = cad.pick(
-          ((event.clientX - rect.left) * 2) / rect.width - 1,
-          1 - ((event.clientY - rect.top) * 2) / rect.height,
+        pick(
+          (event.clientX - rect.left) / rect.width,
+          (event.clientY - rect.top) / rect.height,
         );
-        if (!hit) return;
-        if (measuring) setRuler(cad.measure(hit.point));
-        else if (hit.index >= 0) isolate(hit.index);
       },
       { signal },
     );
     return () => {
       canvas.style.cursor = "";
+      canvas.removeAttribute("aria-describedby");
       controller.abort();
     };
-  }, [cad, canvas, selected, parts, measuring]);
+  }, [cad, canvasRef, selected, parts, measuring, aim, instructions]);
   const matches = [];
   if (open) {
     const term = query.trim().toLowerCase();
@@ -95,7 +143,7 @@ export function CadTools({
     }
   }
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs">
+    <div className="cad-tools flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs">
       {parts.length > 1 && (
         <>
           <Popover open={open} onOpenChange={setOpen}>
@@ -116,7 +164,7 @@ export function CadTools({
                 </span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="start" container={panel}>
+            <PopoverContent align="start" container={panel.current}>
               <Input
                 type="search"
                 aria-label="Find a part"
@@ -200,9 +248,18 @@ export function CadTools({
       </Button>
       {measuring && (
         <span role="status" className="font-mono">
-          {ruler}
+          {miss ? "No surface here. Move the crosshair." : ruler}
         </span>
       )}
+      {stage &&
+        createPortal(
+          <span
+            aria-hidden
+            className="cad-aim"
+            style={{ left: aim.x + "%", top: aim.y + "%" }}
+          />,
+          stage,
+        )}
       <span
         className="ml-auto font-mono"
         role="status"
@@ -210,6 +267,12 @@ export function CadTools({
       >
         XYZ ≈ {dimensions}
       </span>
+      {measuring && (
+        <span id={instructions} className="basis-full text-muted-foreground">
+          Pick two surface points or use Shift + arrows to aim, Enter to mark
+          and Esc to exit.
+        </span>
+      )}
     </div>
   );
 }

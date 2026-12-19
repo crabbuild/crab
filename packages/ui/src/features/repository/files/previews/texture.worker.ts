@@ -1,21 +1,27 @@
 import type { TextureKind } from "./model";
 import { loadTexture } from "./texture";
 
-type Request =
-  | { url: string; size: number; kind: TextureKind; mip?: number }
-  | { channel: string; rotation: number; flipped: boolean; exposure: number };
+export type TextureSource = Awaited<ReturnType<typeof loadTexture>>;
+type Request = {
+  input:
+    | { url: string; size: number; kind: TextureKind; mip?: number }
+    | TextureSource;
+  edit: {
+    channel: string;
+    rotation: number;
+    flipped: boolean;
+    exposure: number;
+  };
+};
 
-let source: Awaited<ReturnType<typeof loadTexture>>;
-
-self.onmessage = async ({ data }: MessageEvent<Request>) => {
+self.onmessage = async ({ data: { input, edit } }: MessageEvent<Request>) => {
   try {
-    if ("url" in data)
-      source = await loadTexture(data.url, data.size, data.kind, data.mip);
-    const { channel, rotation, flipped, exposure } =
-      "url" in data
-        ? { channel: "RGBA", rotation: 0, flipped: false, exposure: 0 }
-        : data;
-    const { width, height, label, mip, levels, firstMip } = source;
+    const source =
+      "pixels" in input
+        ? input
+        : await loadTexture(input.url, input.size, input.kind, input.mip);
+    const { channel, rotation, flipped, exposure } = edit;
+    const { width, height } = source;
     const pixels =
       source.pixels instanceof Float32Array
         ? toneMap(source.pixels, width, height, exposure, !!source.inverted)
@@ -57,8 +63,8 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
       }
     }
     self.postMessage(
-      { frame, label, mip, levels, firstMip },
-      { transfer: [frame.data.buffer] },
+      { frame, source },
+      { transfer: [frame.data.buffer, source.pixels.buffer] },
     );
   } catch (error) {
     self.postMessage({
