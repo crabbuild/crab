@@ -38,7 +38,7 @@ interface Source {
 }
 interface Summary extends Source {
   id: string;
-  trigger: "push" | "workflow_dispatch";
+  trigger: "push" | "pull_request" | "workflow_dispatch";
   status: string;
   execution_enabled: boolean;
 }
@@ -53,7 +53,10 @@ interface Job {
   needs: string[];
 }
 interface Detail {
-  run: Source & { push: { previous: string | null } | null };
+  run: Source & {
+    push: { previous: string | null } | null;
+    pull?: { number: number; base_oid: string; head_oid: string };
+  };
   status: string;
   jobs?: Job[];
   executor_jobs?: string[];
@@ -487,7 +490,13 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                             {r.path.split("/").at(-1)}
                           </strong>
                           <span className="text-xs text-muted-foreground">
-                            {r.trigger === "push" ? "Push" : "Manual dispatch"}
+                            {
+                              {
+                                push: "Push",
+                                pull_request: "Pull request",
+                                workflow_dispatch: "Manual dispatch",
+                              }[r.trigger]
+                            }
                           </span>
                           <Revision source={r} />
                         </div>
@@ -585,7 +594,31 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                     {data.run.path}
                   </h2>
                   <span className="text-xs text-muted-foreground">
-                    {data.run.push ? "Push" : "Manual dispatch"}
+                    {data.run.pull ? (
+                      <>
+                        <Link
+                          className="underline"
+                          href={repoHref(repo, {
+                            view: "pulls",
+                            pull: String(data.run.pull.number),
+                          })}
+                        >
+                          Pull request #{data.run.pull.number}
+                        </Link>
+                        {" · Merge of base "}
+                        <code title={data.run.pull.base_oid}>
+                          {data.run.pull.base_oid.slice(0, 8)}
+                        </code>
+                        {" and head "}
+                        <code title={data.run.pull.head_oid}>
+                          {data.run.pull.head_oid.slice(0, 8)}
+                        </code>
+                      </>
+                    ) : data.run.push ? (
+                      "Push"
+                    ) : (
+                      "Manual dispatch"
+                    )}
                   </span>
                   <Revision source={data.run} />
                 </div>

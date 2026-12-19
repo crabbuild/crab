@@ -1115,6 +1115,35 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.goto("/team/project/actions/runs/" + refused);
   await expect(page.getByText(/already has 100 checks/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+  const merge = "01941d40-a8b2-74ee-b639-8d0671d97035";
+  await page.route(base + "/runs/" + merge + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          ...run,
+          reference: "refs/pull/7/merge",
+          push: null,
+          pull: {
+            number: 7,
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+          },
+        },
+        status: "success",
+        execution_enabled: true,
+        jobs: [],
+      },
+    }),
+  );
+  await page.goto("/team/project/actions/runs/" + merge);
+  await expect(
+    page.getByRole("link", { name: "Pull request #7" }),
+  ).toHaveAttribute("href", "/team/project/pull/7");
+  await expect(
+    page.getByText(/Merge of base aaaaaaaa and head bbbbbbbb/),
+  ).toBeVisible();
+  await expect(page.getByText("refs/pull/7/merge")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
 });
 
 test("all repository tabs fit a phone and arrow keys only move focus", async ({
