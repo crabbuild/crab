@@ -4,9 +4,10 @@ Cellar is the Cell runtime embedded in `crab-server`. The server uses the
 published [`cellar-main = 0.2.4`](https://crates.io/crates/cellar-main/0.2.4)
 SDK, imported as `cellar`.
 
-The matching `cellar-container` adapter is a dev dependency for
-[native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification).
-The serving node has no container engine or execution class. The CLI and
+The matching `cellar-container` adapter supports
+[native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
+and signed executor enrollment. By default the serving node installs
+no container engine or execution class. The CLI and
 management route report the SDK version selected in the workspace lockfile.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -184,7 +185,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v4` |
+   | `profile` | `crab-steps-v5` |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
@@ -224,10 +225,17 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v4` profile runs up to eight steps in a shared workspace.
+The `crab-steps-v5` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. The repository ledger now records the
 terminal status in place of a boolean. Review and sign a new approval
-before enabling the larger checkout and scoped inventory limits. The parent evaluates each step with the latest
+before enabling the new resource profile. Provision capacity for one
+`compute-2` sandbox (2 vCPUs, 4 GiB) plus the host, daemon and server.
+Cellar reserves one output spool per host slot. Unread output can
+therefore block another command even after container exit. The enrolled
+engine has one slot. The standalone `basic` pressure probe has its own
+smaller limits. This profile still needs disk and PID qualification.
+
+The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
 A skipped named step records a skipped outcome. A later successful cleanup
