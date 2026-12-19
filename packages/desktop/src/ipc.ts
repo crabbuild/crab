@@ -653,6 +653,7 @@ export interface LspInstallProgress {
 
 declare global {
   interface Window {
+    nsh?: { postMessage(message: string): void };
     crab: {
       updater: {
         state: () => Promise<import("../services/updater").UpdateState>;

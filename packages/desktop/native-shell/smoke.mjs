@@ -57,6 +57,11 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   browser = await webkit.launch();
   const page = await browser.newPage();
   page.on("pageerror", error => console.error(error.message));
+  await page.addInitScript(() => {
+    window.nsh = { postMessage(message) {
+      if (message.startsWith("titlebar:")) window.dragEdges = message.slice(9).split(",").map(Number);
+    } };
+  });
   await page.goto(url.trim());
   await page.getByRole("button", { name: "Skip", exact: true }).click();
   await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -74,7 +79,23 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   assert.deepEqual(result, [206, "RIFF", 410]);
   await page.locator('[role="treeitem"][data-item-path="example.txt"]').first().click();
   await expect(page.getByText("Hello Crab", { exact: false }).first()).toBeVisible();
-  await page.evaluate(() => window.dispatchEvent(new Event("crab:open-terminal")));
+  // Exercise left and right window controls, then full screen with no insets.
+  for (const [width, left, right] of [[1024, 84, 0], [540, 0, 144], [1280, 0, 0]]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.evaluate(([left, right]) => {
+      document.documentElement.style.setProperty("--caption-left", left + "px");
+      document.documentElement.style.setProperty("--caption-right", right + "px");
+    }, [left, right]);
+    await expect.poll(() => page.evaluate(([left, right]) => {
+      const rect = label => document.querySelector(`header [aria-label="${label}"]`).getBoundingClientRect();
+      const repo = rect("Repository overview");
+      const [a, b, c, d] = window.dragEdges;
+      return rect("Go back").left >= left && rect("Go forward").right <= a && a < b &&
+        Math.round(repo.left) === b && Math.round(repo.right) === c && c < d &&
+        d <= rect("Activity").left && rect("Terminal options").right <= innerWidth - right;
+    }, [left, right])).toBe(true);
+  }
+  await page.getByRole("banner").getByRole("button", { name: "Terminal", exact: true }).click();
   const terminalPage = page.getByLabel("Terminal page", { exact: true });
   await expect(terminalPage).toBeVisible();
   const screen = terminalPage.locator("canvas").first();

@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nsh_core::element::desktop::{on_quit_request, quit, window as app_window};
+use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::desktop::{on_quit_request, quit, title_bar, window as app_window};
 use nsh_core::prelude::*;
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -22,6 +23,19 @@ use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 static INSTALL: AtomicBool = AtomicBool::new(false);
 static PAGE: OnceLock<String> = OnceLock::new();
 
+const TITLE_HEIGHT: f32 = 44.0;
+
+// The WebView owns its pointer events. Only the two gaps between toolbar
+// controls should hit Native Shell's draggable views.
+fn drag_edges(message: &str) -> Option<[u16; 4]> {
+    let mut fields = message.strip_prefix("titlebar:")?.split(',');
+    let mut edges = [0; 4];
+    for edge in &mut edges {
+        *edge = fields.next()?.parse().ok()?;
+    }
+    (fields.next().is_none() && edges.is_sorted()).then_some(edges)
+}
+
 #[component]
 fn Desktop() -> impl IntoElement {
     let web = element_ref();
@@ -32,18 +46,55 @@ fn Desktop() -> impl IntoElement {
         );
     };
     on_quit_request(request);
-    let mut attributes = nsh_core::desktop::WindowAttributes::default();
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(TITLE_HEIGHT));
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(bar);
     attributes.close_on_press = Some(false);
     app_window()
         .id("main")
         .attributes(attributes)
         .on_close_press(move |_| request())
         .content(move || {
-            web_view(PAGE.get().cloned().unwrap_or_default())
+            let edges = signal([0u16; 4]);
+            let drag = move |i: usize| {
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(move || Length::from(px(f32::from(edges.get()[i]))))
+                    .w(move || {
+                        let bounds = edges.get();
+                        Length::from(px(f32::from(bounds[i + 1] - bounds[i])))
+                    })
+                    .h(px(TITLE_HEIGHT))
+                    .window_drag(true)
+            };
+            let loaded = signal(false);
+            effect(move || {
+                if loaded.get() {
+                    let area = title_bar();
+                    web.inject_java_script(format!(
+                        "document.documentElement.style.setProperty('--caption-left','{}px');\
+                         document.documentElement.style.setProperty('--caption-right','{}px')",
+                        area.left.0, area.right.0
+                    ));
+                }
+            });
+            let page = web_view(PAGE.get().cloned().unwrap_or_default())
                 .allow_navigation(["127.0.0.1"])
                 .incognito(true)
                 .element_ref(&web)
-                .on_message(|message: &str| {
+                .on_load_start(move |_: &WebNavigation| {
+                    loaded.set(false);
+                    edges.set([0; 4]);
+                })
+                .on_load(move |_: &WebNavigation| loaded.set(true))
+                .on_message(move |message: &str| {
+                    if let Some(bounds) = drag_edges(message) {
+                        edges.set(bounds);
+                        return;
+                    }
                     let install = message.starts_with("install:");
                     let message = message.strip_prefix("install:").unwrap_or(message);
                     if message == "close"
@@ -57,7 +108,8 @@ fn Desktop() -> impl IntoElement {
                         quit();
                     }
                 })
-                .flex_1()
+                .flex_1();
+            view().flex_1().child(page).child(drag(0)).child(drag(2))
         })
 }
 
@@ -266,6 +318,28 @@ fn main() -> ExitCode {
                     .show();
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drag_edges;
+
+    #[test]
+    fn title_bar_accepts_only_ordered_drag_regions() {
+        assert_eq!(
+            drag_edges("titlebar:120,460,524,800"),
+            Some([120, 460, 524, 800])
+        );
+        for message in [
+            "close",
+            "titlebar:8,4,10,14",
+            "titlebar:0,1,2",
+            "titlebar:0,1,2,3,4",
+            "titlebar:-1,0,1,2",
+        ] {
+            assert_eq!(drag_edges(message), None, "{message}");
         }
     }
 }

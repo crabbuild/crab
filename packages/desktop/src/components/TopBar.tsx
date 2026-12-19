@@ -75,7 +75,23 @@ export function TopBar({
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Close workspace dropdown on outside click.
+  const titleBar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const bar = titleBar.current;
+    const shell = window.nsh;
+    if (!bar || !shell) return;
+    // Only the spaces between these groups can receive native window drags.
+    // Observe the groups too, since labels and control insets can change without a resize.
+    const groups = Array.from(bar.children);
+    const observer = new ResizeObserver(() => {
+      const [navigation, repository, actions] = groups.map(group => group.getBoundingClientRect());
+      const edges = [navigation.right, repository.left, repository.right, actions.left];
+      shell.postMessage("titlebar:" + edges.map(Math.round).join(","));
+    });
+    observer.observe(bar);
+    for (const group of groups) observer.observe(group, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
 
   // Update the window title to reflect the active repo/worktree context.
   useEffect(() => {
@@ -96,10 +112,11 @@ export function TopBar({
 
   return (
     <header
-      className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card px-3"
+      ref={titleBar}
+      className="grid h-[44px] shrink-0 select-none grid-cols-[minmax(max-content,1fr)_minmax(0,max-content)_minmax(max-content,1fr)] items-center gap-3 border-b border-border bg-card px-3"
     >
       <div
-        className="flex shrink-0 items-center gap-1"
+        className="flex items-center gap-1 justify-self-start pl-[var(--caption-left,0px)]"
       >
         {!repoSidebarOpen && (
           <Button
@@ -141,11 +158,11 @@ export function TopBar({
       </div>
 
       {/* Dropdown list of workspace repos */}
-      <div className="flex min-w-0 flex-1 items-center justify-center">
+      <div className="flex min-w-0 max-w-[40vw] items-center justify-center">
         {workspaceName && workspaceRepos && workspaceRepos.length > 0 && activeWorkspaceRelativePath && onWorkspaceRepoSelect ? (
           /* Workspace mode: active repo belongs to a workspace — show workspace icon + name + repo dropdown */
           <div
-            className="relative"
+            className="relative min-w-0"
             ref={wsDropdownRef}
           >
             <DropdownMenu
@@ -280,7 +297,7 @@ export function TopBar({
           </Button>
         ) : (
           <div
-            className="select-none text-[11px] text-muted-foreground"
+            className="truncate text-[11px] text-muted-foreground"
           >
             No repository open
           </div>
@@ -288,7 +305,7 @@ export function TopBar({
       </div>
 
       <div
-        className="flex shrink-0 items-center gap-2"
+        className="flex items-center gap-2 justify-self-end pr-[var(--caption-right,0px)]"
       >
         <Button
           variant="ghost"
@@ -306,7 +323,7 @@ export function TopBar({
           aria-controls="activity-drawer"
         >
           <Activity size={14} />
-          Activity
+          <span className="max-sm:sr-only">Activity</span>
           {running > 0 && (
             <span className="rounded bg-warning/20 px-1 tabular-nums text-warning">
               {running}
@@ -349,7 +366,7 @@ function TerminalSplitButton({
         title="Open Terminal (⌃`)"
       >
         <Terminal size={14} />
-        Terminal
+        <span className="max-sm:sr-only">Terminal</span>
       </Button>
       {onSpawnAgentTerminal && <TerminalPresetMenu
         onSpawnPlain={onOpenTerminal}
