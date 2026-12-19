@@ -972,6 +972,14 @@ jobs:
             "on: workflow_dispatch",
             &format!("on: {{push: {{branches: [main]{filters}}}}}"),
         );
+        let source = if filters.is_empty() {
+            source.replace(
+                "cat message",
+                "if test -f slow; then sleep 65; fi\n          cat message",
+            )
+        } else {
+            source
+        };
         let plan = crate::actions::plan::fixture_event(
             &source,
             crate::actions::plan::Event::Push {
@@ -1043,6 +1051,7 @@ jobs:
         git::success(path, &["commit", "-m", message]).await;
         let commit = git::success(path, &["rev-parse", "HEAD"]).await;
         assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
         let response: Value = if automatic {
             let view = repo.open_view().await.unwrap();
             let tx = &view.visible_ref_transactions()["refs/heads/main"];
@@ -1108,6 +1117,7 @@ jobs:
                     h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
                     if message == "ignored" { 1 } else { 2 }
                 );
+                assert_eq!(h.json(&checks, &alice).await["items"], json!([]));
                 if message == "ignored" {
                     continue;
                 }
@@ -1180,6 +1190,45 @@ jobs:
             .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
             .await;
         assert_eq!(log["step"]["stdout"]["lines"], json!([message]));
+        if automatic {
+            let check = completed_push_check(&h, &alice, &checks, 3).await;
+            assert_eq!(check["actions_run_id"], run["key"]["run"]);
+            assert_eq!(check["head_sha"], commit);
+            // A native success is never a name-only branch protection proof.
+            use crate::cells::repository::required_checks::{Get, Input};
+            let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+            let request = Input {
+                head: commit,
+                pull: 1,
+                candidate: None,
+                contexts: vec![check["name"].as_str().unwrap().into()],
+                connections: vec![],
+                pipelines: vec![],
+            };
+            let reports = crate::app::query_output(
+                cell.client.query::<Get>(cell.target, None, request).await,
+            )
+            .unwrap();
+            assert!(reports.head.runs.is_empty());
+        } else {
+            assert_eq!(h.json(&checks, &alice).await["items"], json!([]));
+        }
+    }
+    if push_filters == Some("") {
+        let branch = calls();
+        check_republication_and_capacity(&h, &alice, path, &token, &remote).await;
+        check_failure_and_cancellation(&h, &alice, path, &token, &remote).await;
+        // Account the extra run and 100 public check writes separately. Keep
+        // teardown in the original branch trial's request budget.
+        let extra = std::mem::replace(&mut *origin.requests.lock().unwrap(), branch);
+        eprintln!("Actions check lifecycle trial {extra:?}");
+        assert!(
+            extra.gets + extra.heads <= 12_288
+                && extra.lists <= 640
+                && extra.puts <= 1536
+                && extra.deletes <= 288
+        );
+        assert!(extra.read_bytes <= 64 * 1024 * 1024 && extra.written_bytes <= 12 * 1024 * 1024);
     }
     if let Some(worker) = worker {
         h.server.cancellation.cancel();
@@ -1196,4 +1245,195 @@ jobs:
             && costs.deletes <= 288
     );
     assert!(costs.read_bytes <= 48 * 1024 * 1024 && costs.written_bytes <= 12 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+async fn completed_push_check(h: &Harness, alice: &str, checks: &str, version: u64) -> Value {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(75), async {
+        loop {
+            let page = h.json(checks, alice).await;
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{page}");
+            let check = &items[0];
+            assert_eq!(check["provider"], "crab_actions");
+            assert!(check["integration_id"].is_null());
+            if check["version"] == version {
+                assert_eq!(check["status"], "completed");
+                assert_eq!(check["conclusion"], "success");
+                return check.clone();
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn check_republication_and_capacity(
+    h: &Harness,
+    alice: &str,
+    path: &std::path::Path,
+    token: &str,
+    remote: &str,
+) {
+    use std::time::Duration;
+    // Return to the approved second commit after the rejected definition.
+    // A fresh attempt must take over its slot, not consume another one.
+    let commit = git::success(path, &["rev-parse", "HEAD^"]).await;
+    let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
+    let prior = completed_push_check(h, alice, &checks, 3).await;
+    let tip = git::success(path, &["rev-parse", "HEAD"]).await;
+    let lease = format!("--force-with-lease=refs/heads/main:{tip}");
+    let rewind = async || {
+        git::with_http_token(
+            path,
+            token,
+            &["push", &lease, remote, "HEAD^:refs/heads/main"],
+        )
+        .await
+    };
+    // A signed Actions approval grants no authority to rewrite a Git ref.
+    assert!(!rewind().await);
+    assert_eq!(h.json(&checks, alice).await["items"], json!([prior]));
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/rulesets",
+        alice,
+        json!({"expected_version":0,"rulesets":[{
+            "id":uuid::Uuid::now_v7(), "name":"Allow the test rewind",
+            "target":"branch", "enforcement":"active", "include":["main"], "exclude":[],
+            "restrict_creations":false, "restrict_deletions":false, "require_pull_request":false,
+            "required_approvals":0, "required_code_owner_reviews":false, "required_checks":[],
+            "required_integrations":[], "force_pushes":"allow"
+        }]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert!(rewind().await);
+    let current = completed_push_check(h, alice, &checks, 6).await;
+    assert_eq!(current["id"], prior["id"]);
+    assert_ne!(current["actions_run_id"], prior["actions_run_id"]);
+
+    // Fill a separate commit via the public reporting API before publishing
+    // it to the opted-in branch. Even matching names cannot free a slot.
+    git::success(path, &["revert", "--no-edit", "HEAD"]).await;
+    let full = git::success(path, &["rev-parse", "HEAD"]).await;
+    assert!(git::with_http_token(path, token, &["push", remote, "HEAD:refs/heads/staging"]).await);
+    for _ in 0..100 {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/check-runs",
+            alice,
+            json!({
+                "request_id":uuid::Uuid::now_v7(), "head_sha":full,
+                "name":current["name"], "status":"completed", "conclusion":"success",
+                "output":{"title":"Manual", "summary":"Reported by a user"}
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    let page = format!("/api/repos/team/private/commits/{full}/check-runs");
+    let before = h.json(&page, alice).await;
+    assert_eq!(before["items"][0]["provider"], "crab");
+    assert!(git::with_http_token(path, token, &["push", remote, "main"]).await);
+    tokio::time::timeout(Duration::from_secs(75), async {
+        loop {
+            let history = h.json(RUNS, alice).await;
+            if let Some(run) = history["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["commit"] == full)
+            {
+                assert_eq!(run["status"], "check_limit");
+                assert_eq!(run["execution_enabled"], false);
+                let detail = format!("{RUNS}/{}", run["id"].as_str().unwrap());
+                let view = h.json(&detail, alice).await;
+                assert_eq!(view["status"], "check_limit");
+                assert!(view.get("jobs").is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.json(&page, alice).await, before);
+}
+
+#[cfg(target_os = "linux")]
+async fn check_failure_and_cancellation(
+    h: &Harness,
+    alice: &str,
+    path: &std::path::Path,
+    token: &str,
+    remote: &str,
+) {
+    use std::time::Duration;
+    for expected in ["failure", "cancelled"] {
+        if expected == "failure" {
+            git::success(path, &["rm", "message"]).await;
+        } else {
+            std::fs::write(path.join("message"), "first\n").unwrap();
+            std::fs::write(path.join("slow"), "").unwrap();
+            git::success(path, &["add", "."]).await;
+        }
+        git::success(path, &["commit", "-m", expected]).await;
+        let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+        assert!(git::with_http_token(path, token, &["push", remote, "main"]).await);
+        let checks = format!("/api/repos/team/private/commits/{commit}/check-runs");
+        let mut cancelled = false;
+        tokio::time::timeout(Duration::from_secs(110), async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let page = h.json(&checks, alice).await;
+                let check = &page["items"][0];
+                if check.is_null() || check["status"] == "queued" {
+                    continue;
+                }
+                assert_eq!(check["provider"], "crab_actions");
+                let id = check["actions_run_id"].as_str().unwrap();
+                let detail = format!("{RUNS}/{id}");
+                if check["status"] == "completed" {
+                    assert_eq!(check["version"], 3);
+                    assert_eq!(check["conclusion"], expected);
+                    let view = h.json(&detail, alice).await;
+                    assert_eq!(view["status"], expected);
+                    assert_eq!(view["executor_jobs"], json!([]));
+                    break;
+                }
+                assert_eq!(check["status"], "in_progress");
+                if expected == "cancelled" && !cancelled {
+                    // Wait for checkout to finish so this tests cancellation
+                    // during execution, not withdrawal from the queue.
+                    let view = h.json(&detail, alice).await;
+                    let job = view["jobs"][0]["id"].as_str().unwrap();
+                    let job: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+                    let logs = h.http.get(format!("{}{detail}/jobs/{job}/logs", h.origin))
+                        .header(header::COOKIE, alice).send().await.unwrap();
+                    if logs.status() == StatusCode::NOT_FOUND {
+                        continue;
+                    }
+                    let logs: Value = logs.error_for_status().unwrap().json().await.unwrap();
+                    if logs["step"].is_null() {
+                        continue;
+                    }
+                    let edit = h.write(Method::PATCH, &format!("{checks}/{}", check["id"]), alice, json!({
+                        "request_id":uuid::Uuid::now_v7(), "version":check["version"], "status":"completed",
+                        "conclusion":"success","output":{"title":"Manual","summary":"Manual result"}
+                    })).await;
+                    assert_eq!(edit.status(), StatusCode::FORBIDDEN);
+                    let response = h.write(Method::POST, &format!("{detail}/cancel"), alice, json!({})).await;
+                    assert_eq!(response.status(), StatusCode::ACCEPTED);
+                    cancelled = true;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(cancelled, expected == "cancelled");
+    }
 }

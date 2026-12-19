@@ -585,6 +585,11 @@ pub(super) async fn run(
     let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
         .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
         .ok_or(Error::NotFound)?;
+    if entry.phase() == "check_limit" {
+        return Ok(Json(json!({
+            "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
+        })));
+    }
     let superseded_by = entry.superseded_by();
     if entry.cancelling() {
         return Ok(Json(

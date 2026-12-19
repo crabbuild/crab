@@ -518,6 +518,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Settings revisions bind queue entries to their effective merge method, including after removal of an exact branch override.
 - Linear candidates carry source comparison metadata on their tip. Git receive owns the reserved ref and leases the target, prospective parent, and PR head.
 - Merge admission reads active providers and their exact-commit results from one snapshot.
+- `cells/repository/checks/native.rs` owns native Actions check versions. Keep them separate from name-only requirements and external connections. Only the attempt holding the slot can update it.
 - A pipeline result passes only after the trusted step confirms the run target's exact SHA through `/ci/runs/`. The pipeline engine, not an adapter, decides outcomes and never starts a second build after a lost create reply.
 - Required checks evaluate a SARIF upload's conclusion through the existing provider policy.
 - Code-scanning evidence and its pointer commit with the immutable check. Scan comparisons are read-only and bind two exact SHAs.

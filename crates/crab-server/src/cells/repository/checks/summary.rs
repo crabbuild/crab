@@ -162,7 +162,11 @@ fn reports(context: &mut Transaction<'_>, oid: &str) -> crate::cells::Result<Che
     for run in runs.runs {
         // Runs are newest first. Updating an older run cannot replace a rerun.
         let provider = integrations::check_connection(&run.author.issuer, &run.author.subject);
-        if !names.insert((provider, run.name.to_lowercase())) {
+        // Native attempts share a canonical slot. Distinct workflow identities
+        // and ordinary checks can have identical display names.
+        if run.author.issuer != super::native::ISSUER
+            && !names.insert((provider, run.name.to_lowercase()))
+        {
             continue;
         }
         match (run.status, run.conclusion) {
