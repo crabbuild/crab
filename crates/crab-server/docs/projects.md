@@ -1,5 +1,13 @@
 # Projects
 
+| Repository task | Access |
+| --- | --- |
+| View projects | Read |
+| Manage projects | Write |
+| Organize sub-issues | Triage |
+
+See [shared projects](#shared-projects) for work spanning repositories.
+
 ## Repository projects
 
 Open `/{owner}/{name}/projects` to create a project from Team planning, Kanban,
@@ -11,8 +19,9 @@ Projects support saved table/board/roadmap views, validated custom fields,
 workflow status/priority/dates, draft notes, current issue/PR references and links,
 settings/README, archival and reusable repository templates. Repository Triage
 access allows creating and linking sub-issues, changing or removing their parent,
-and reordering siblings with the issue page's move buttons. Completion progress
-updates as children close or reopen.
+and reordering siblings with the issue page's move buttons.
+
+Completion progress updates as children close or reopen.
 Creating/converting a project draft into an issue and assigning a parent are
 atomic. Workflow status does not close issues or merge PRs automatically.
 
@@ -40,6 +49,7 @@ overview contains a project brief, lead, delivery status/health and timeframe.
 Repository permissions remain independent. Shared readers without source access
 see redacted items; linking a repository grants no access to it and never moves
 or copies its issues. Existing repository projects retain their own ACL/model.
+
 Fresh organization bootstrap prepares shared projects. Existing organizations
 require `cells prepare-organization-projects --organization UUID --actor OWNER_UUID`
 through the private mTLS listener after updating all peers; prepare teams first
@@ -65,7 +75,9 @@ Unconfirmed submissions are checkpointed before sending in account-bound,
 per-tab session storage. Reload offers recovery with the original UUID, route
 and payload; another account cannot replay it. Storage failure prevents a new
 write. Closing the tab clears this browser checkpoint; permanent server decisions
-remain available to an identical request. Unsubmitted item, creation, settings
+remain available to an identical request.
+
+Unsubmitted item, creation, settings
 and planning-property drafts retain their fields and captured revisions in the
 same account's tab session. Resume, export or discard them from the project
 workspace. A confirmed applied result clears only its matching draft; a rejected

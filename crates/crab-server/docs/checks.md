@@ -5,6 +5,13 @@ direct reporting API requires a reachable commit and repository write access.
 Crab can also start a connected pipeline and record its result, as described in
 [Connect a CI pipeline](#connect-a-ci-pipeline).
 
+| CI task | API |
+| --- | --- |
+| Report a single result for a commit | [Commit status](#report-a-commit-status) |
+| Track a run as it progresses | [Check run](#create-and-update-a-check-run) |
+| Publish code scanning results | [SARIF findings](#publish-sarif-findings) |
+| Explain a blocked merge | [Required checks](#evaluate-required-checks) |
+
 ## Report a commit status
 
 Use Basic authentication with a scoped write token:
@@ -23,6 +30,18 @@ Authorization: Basic base64_encoded_crab_and_token
   "description": "All checks passed",
   "target_url": "https://ci.example.com/runs/1234567890123"
 }
+```
+
+```mermaid
+sequenceDiagram
+    participant CI as CI worker
+    participant C as Crab Server
+    CI->>C: Report ci/test pending, request A
+    CI->>C: Report ci/test success, request B
+    CI->>C: Retry request A unchanged
+    C-->>CI: Original pending record
+    CI->>C: Read latest status
+    C-->>CI: ci/test is still successful
 ```
 
 State is `pending`, `success`, `failure`, or `error`. Context matching is case-insensitive. The newest report replaces the visible result for that context; replaying an older request returns its original record without replacing newer state.
@@ -77,6 +96,7 @@ The normal check-output size limits apply. Successful runs include an explicit
 results array, including an empty array for a clean scan. Report findings with
 inline text or Markdown messages. Emit explicit severity when a finding uses
 external rule components or the run supplies invocation-level rule overrides.
+
 Crab counts current findings and uses the first resolvable file and line per
 finding. For absolute file URIs, supply `checkout_uri` or a `%SRCROOT%`
 mapping. Unmapped or unlocated findings still count and appear in the check
@@ -85,7 +105,9 @@ the reported commit and line.
 
 PR **Checks** also compares a head or tested merge report to the exact base
 shown in that view. The details API accepts `baseline=<sha>` for any readable
-base commit in the repository. Crab uses the latest SARIF upload for that
+base commit in the repository.
+
+Crab uses the latest SARIF upload for that
 commit from the same reporting identity and category. Scanner execution must
 have completed on both commits with the same tool set. Findings can still
 cause either check to fail.
@@ -109,7 +131,9 @@ membership. It defaults to the default branch and accepts `branch` as a full
 `refs/heads/...` name. The server examines up to 30 first-parent commits
 by default (`limit` accepts 1–50). Each page includes the exact branch tip,
 its report count, scanned commits in that window, and a `next` cursor when
-more commits exist. A page can have zero reports and still have older commits.
+more commits exist.
+
+A page can have zero reports and still have older commits.
 The cursor binds to the repository, branch, and tip. A branch move invalidates
 the cursor. Start at the latest commits to refresh the view.
 
@@ -156,7 +180,9 @@ url = "https://audit.example.test/events"
 The sender verifies TLS and does not follow redirects. Each webhook has its own
 subscriptions, signing secret, and delivery history. Saving an operator
 receiver or rotating a managed webhook's secret replaces the signing secret and
-cancels outstanding deliveries for that subscription. Deleting a managed webhook
+cancels outstanding deliveries for that subscription.
+
+Deleting a managed webhook
 stops new deliveries and removes it from the repository's webhook list. Removing
 an operator endpoint from `server.toml` stops delivery to it as peers take up
 the new configuration.
@@ -166,7 +192,9 @@ configured destinations with opaque IDs (`managed: true` for repository-managed
 webhooks, `managed: false` for operator receivers) and includes the selected
 destination's subscription, `event_types` (the canonical IDs, labels, descriptions
 and supported operations used by the UI), `failed_deliveries` dead-letter count, optional
-`circuit_cooldown_seconds`, and recent deliveries. Use `?destination=<id>` with
+`circuit_cooldown_seconds`, and recent deliveries.
+
+Use `?destination=<id>` with
 reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
 `kind` of `create`, `update`, `delete`, `configure`, `disable`, `redeliver`, or
 `redeliver_failed` (with optional `since_hours` in `1..=168`).
@@ -174,7 +202,9 @@ reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
 Each event type keeps its machine-readable `operations` ID list and also includes
 `operation_details`, with an `id`, readable `label`, and short `description` for
 each operation. The UI uses these labels and explanations in the change picker,
-saved selections, and delivery history. For example, `demilestoned` appears as
+saved selections, and delivery history.
+
+For example, `demilestoned` appears as
 **Removed from milestone**, and `synchronize` as **Commits updated**. Choose
 **Choose specific changes** to show the checklist; **All changes** accepts every
 supported operation for that event type. Subscriptions and deliveries still use
@@ -183,7 +213,9 @@ the original operation IDs.
 Use the family's ID as its boolean subscription field. `push` and `pull_request`
 are required fields; other event flags default to `false`. An omitted family in
 `operations` accepts all its supported operations. An explicit entry must be a
-nonempty subset for an enabled family. Unknown families, unknown operations,
+nonempty subset for an enabled family.
+
+Unknown families, unknown operations,
 empty sets, and filters on disabled families are rejected. `push` has no operation
 filter; `create` and `delete` filter by `branch` or `tag`. Filters apply equally
 to managed and operator receivers, including push-driven PR synchronization.
@@ -305,7 +337,9 @@ Discussion metadata emits one event per changed category (`labeled`, `unlabeled`
 `assigned`, `unassigned`) in the same transaction as the change. A change that
 adds several labels emits one `labeled` event, not one per label. Collaboration
 operations include an `activity` number for authorized timeline reconciliation;
-metadata operations use the discussion's `version`. Read the current discussion
+metadata operations use the discussion's `version`.
+
+Read the current discussion
 and, when present, its activity through the authorized API to obtain affected
 labels, assignees, related issues, reviewers, or projects. Bodies, private draft
 text, and provider account identifiers are excluded from these event payloads.
@@ -317,7 +351,9 @@ Upgrade all server replicas before enabling a newly supported event or operation
 A branch update emits one synchronization event per subscribed receiver for
 each open PR already tracking that repository and branch when publication
 reserves delivery. A private fork's update uses the upstream PR repository's subscriptions
-even when the fork has no webhook. The worker skips a PR closed, reopened,
+even when the fork has no webhook.
+
+The worker skips a PR closed, reopened,
 or rerouted before it expands the publication into deliveries. Deleting a
 branch emits a push event when subscribed. Delivery is asynchronous, so check the current PR
 head before scheduling work that would supersede a newer run.
@@ -363,13 +399,18 @@ A `2xx` response confirms delivery.
 Crab can start a configured CI pipeline for each ready pull request,
 including open PRs when a connection is first enabled. It also tests a merge
 candidate when the target branch requires the connection, both in the merge
-queue and when a writer prepares the candidate. Crab starts a build of a pinned
+queue and when a writer prepares the candidate.
+
+Crab starts a build of a pinned
 control revision, and the trusted steps fetch the exact Crab SHA over Git HTTP. A
 private PR or a PR from a private organization fork needs no copy on another
-Git host. For fork PRs, connect the pipeline to the upstream repository. Each
+Git host.
+
+For fork PRs, connect the pipeline to the upstream repository. Each
 result can link to its provider build on the PR **Checks** tab. **Settings →
-Integrations → Recent runs** shows dispatch IDs and results. Crab supports
-Buildkite, GitHub Actions, GitLab CI/CD, Azure Pipelines, and [external CI connectors](#external-ci-connectors)
+Integrations → Recent runs** shows dispatch IDs and results.
+
+Crab supports Buildkite, GitHub Actions, GitLab CI/CD, Azure Pipelines, and [external CI connectors](#external-ci-connectors)
 for pipelines. CodeRabbit, Clippy and reviewdog publish advisory reviews.
 [Read-only connections](#import-existing-check-results) can also bring in existing
 security, deployment and coverage results, including [deployment checks](#check-deployments-and-previews). Each repository can have up to
@@ -379,7 +420,9 @@ CI platforms that already schedule their own jobs can subscribe to signed
 [`pull_request` webhooks](#send-repository-webhooks), fetch the reported head
 through ordinary Git with repository-scoped read credentials, and use the
 [status](#report-a-commit-status) or [check run](#create-and-update-a-check-run)
-API to report the exact SHA. Configure a required check by name for this path.
+API to report the exact SHA.
+
+Configure a required check by name for this path.
 Use a connected pipeline for **Required CI connections** and automatic
 testing of merge candidates. To report a fork head, pass `?pull={number}` and
 use the current fork-head SHA.
@@ -400,7 +443,9 @@ Choose **Save integration**, then copy the issued Crab CI token into the trusted
 provider job as `CRAB_CI_TOKEN`. Set `CRAB_ORIGIN` to Crab's canonical HTTPS
 origin. The Repository Cell stores the job and its credential in separate encrypted
 documents. Each uses a different key derived from the shared state key.
-Repository credentials belong to a single job. Use an organization provider
+Repository credentials belong to a single job.
+
+Use an organization provider
 account to share access. All serving replicas read the same connection. The running worker picks
 it up without a server configuration change or restart. Disconnecting removes
 the active configuration and revokes the job's access to Crab. To replace a
@@ -411,7 +456,9 @@ Operators can also preconfigure pipelines for a repository. Add the same
 `[[pipelines]]` entries to every serving replica and configure the same shared
 `auth.state_key_file` used for the other integrations. Each entry names its
 `provider`, a unique `id`, the `crab_repository`, and the provider settings
-shown below. Buildkite and GitHub Actions pin a control `branch` and `commit`.
+shown below.
+
+Buildkite and GitHub Actions pin a control `branch` and `commit`.
 External connectors pin a `job` and `revision`. Changing the pipeline
 identity or control revision requires reconnecting it before new results can
 satisfy policy. When using it as a required check, update the branch rule to
@@ -500,6 +547,7 @@ All repository admins in the organization can opt in to any shared job.
 Grant only the permissions needed for CI. Treat the control job and its
 maintainers as trusted for every attached repository. The shared token
 can fetch and confirm current runs for that connection across those repositories.
+
 Keep it in a trusted step separate from PR code. Repository admins receive
 the job name, provider and label. Provider credentials stay encrypted in the
 Organization Cell. A transfer invalidates the attachment, even after transfer
@@ -510,7 +558,9 @@ all kinds per repository.
 
 In **Organization settings → Integrations → Available**, choose a provider.
 Select a saved **Provider account**, or choose **Use a new credential**
-and follow the provider link to create a scoped token. Choose **Continue**. For Azure, also enter the organization
+and follow the provider link to create a scoped token. Choose **Continue**.
+
+For Azure, also enter the organization
 name from `dev.azure.com/{organization}`. Crab discovers resources using read-only
 requests. Complete each selection within ten minutes. **Change credential**
 clears all choices. Changing a project, branch or pipeline clears its dependent
@@ -547,6 +597,7 @@ GitHub Checks and policy integrations with GitHub Checks as the result source.
 If you already have a saved installation with the required permissions, choose
 it and select **Use GitHub App**. Otherwise register a private
 [GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
+
 For an App you already manage, use **Set up manually** and supply its PEM.
 Crab checks the App installation before saving. To use a GitHub token for
 Checks, select manual setup and choose a saved token or enter a new one.
@@ -681,7 +732,9 @@ Run `python3 crab_ci.py confirm --results results.json` in place of plain
 confirmation. The helper sends only this aggregate document (up to 4096
 bytes). A successful command means Crab accepted the decisions. A green
 build still requires every decision to be `success`. The other allowed
-states are `failure`, `error` and `skipped`. Each appears as a step in the
+states are `failure`, `error` and `skipped`.
+
+Each appears as a step in the
 check details. Missing, extra or duplicate policies fail confirmation. A
 retry may repeat the same set in any order. A different decision requires
 a new run. Verify both PR heads and synthetic merge candidates before
@@ -722,7 +775,9 @@ to replace a grant. The provider access token stays on the server.
 
 Crab requests up to 50 deployments per lookup (10 for Cloudflare Pages).
 It waits when the requested commit is absent from that page. Multiple
-matches require attention. Once a deployment ID is recorded, the same
+matches require attention.
+
+Once a deployment ID is recorded, the same
 attempt cannot switch to a new one.
 Results are snapshots. A later rollback does not change a completed check.
 If the service deploys only after merge, leave the check optional.
@@ -751,7 +806,9 @@ An organization owner saves the source once. Repository admins attach it with
 For CircleCI, the sample pipeline only supplies workflow choices. For each
 check Crab looks at the first page of project pipelines and requires a complete
 workflow list for the matching pipeline. Bitrise checks up to 50 recent builds
-of the selected workflow. If the commit falls outside these windows the check
+of the selected workflow.
+
+If the commit falls outside these windows the check
 stays pending. Duplicate matches on the returned page require attention.
 Use **Test connection** with a known commit SHA to verify the saved target.
 Only require workflows whose definition and results you trust.
@@ -786,8 +843,9 @@ analyses absent from the branch history, use a published check or CI job.
 
 For example, use the exact name and publisher of an existing security policy
 check or a staging deployment status. Verify who can publish under that name.
-An App shared by multiple workflows identifies the publisher only. Restrict who
-can change the workflow and avoid duplicate check names. Crab imports the
+An App shared by multiple workflows identifies the publisher only.
+
+Restrict who can change the workflow and avoid duplicate check names. Crab imports the
 outcome and eligible links. It does not execute the job or import individual
 security findings.
 
@@ -801,7 +859,9 @@ Check **Recent runs** on a PR before requiring a result. Missing results stay
 pending until the run expires after 24 hours. A mismatched publisher or
 ambiguous result requires attention. Once Crab observes an ID it will not
 switch to another result in the same attempt. **Rerun check** on a completed
-PR head reads the provider again. It never starts a new provider job.
+PR head reads the provider again.
+
+It never starts a new provider job.
 A completed result is a snapshot. Require a result in branch protection only
 if the provider also receives and reports on the synthetic merge candidate SHA.
 Without that mirror, use a dispatched CI job for the merge requirement.
@@ -812,7 +872,9 @@ Use a private GitLab.com control project and a protected branch. Give the
 token's role permission to run the pipeline on that branch and supply
 [pipeline variables](https://docs.gitlab.com/ci/variables/#restrict-pipeline-variables).
 Keep `CRAB_CI_TOKEN` masked and protected. Restrict pipeline creation to
-trusted callers. Crab checks the branch tip before using the
+trusted callers.
+
+Crab checks the branch tip before using the
 [GitLab pipelines API](https://docs.gitlab.com/api/pipelines/#create-a-new-pipeline)
 and checks the returned project, source, branch, commit and pipeline ID.
 GitLab queues by ref, so keep the control branch fixed during dispatch.
@@ -883,7 +945,9 @@ token_file = "/run/secrets/crab-buildkite-token"
 
 Crab passes the run variables as build environment and records the dispatch ID
 in the build's `crab-dispatch` meta-data. It accepts only API builds of the
-pinned pipeline, branch, and commit that carry it. Builds waiting at an approval
+pinned pipeline, branch, and commit that carry it.
+
+Builds waiting at an approval
 step stay pending even when Buildkite reports a passed state. In the trusted
 test step, replace `./test-in-isolation` with your runner for project tests.
 It must keep the CI token and agent credentials outside the test environment.
@@ -901,8 +965,11 @@ python3 crab_ci.py confirm
 
 Use a private GitHub.com repository as the control repository, and let only trusted
 maintainers push to it. For manual setup, register a private GitHub App with the **Actions: Read
-and write** repository permission and no webhook. Install it only on the
-control repository. Enter its private key in **Add integration**. For operator provisioning, mount the key on each replica and configure the binding in TOML.
+and write** repository permission and no webhook.
+
+Install it only on the control repository. Enter its private key in **Add
+integration**. For operator provisioning, mount the key on each replica and
+configure the binding in TOML.
 
 ```toml
 [[pipelines]]
@@ -930,14 +997,18 @@ gh api repos/example/crab-ci/actions/workflows --jq '.workflows[] | [.id, .path]
 Crab dispatches the workflow on `branch` with an installation token limited to
 Actions in the control repository. It accepts only runs that the App
 dispatched from the pinned `commit` with the dispatch ID in the run name.
+
 GitHub runs a dispatched workflow from the branch tip, and only when the
 workflow file exists on the default branch. Bind the default branch and keep it
-at the pinned commit. To change the workflow, push the new commit, connect the new pinned revision and update the required connection in branch rules.
+at the pinned commit. To change the workflow, push the new commit, connect the
+new pinned revision and update the required connection in branch rules.
 
 Store `CRAB_ORIGIN` as an Actions variable and `CRAB_CI_TOKEN` as an Actions
 secret of the control repository. Commit `crab_ci.py` and a workflow like the
 following. Keep its `run-name` and declare exactly these inputs, because GitHub
-rejects a dispatch with undeclared inputs. Any step can read every secret its
+rejects a dispatch with undeclared inputs.
+
+Any step can read every secret its
 job receives, so project code runs in a job without Crab secrets. Replace
 `make test` with your tests. The example pins each action to a full commit SHA.
 Anyone who can read the control repository can download the source artifact
@@ -1049,10 +1120,14 @@ Select CodeRabbit under **Advisory review** to receive a separate reporting
 token. Save it as `CRAB_REVIEW_TOKEN` and an Agentic API key as
 `CODERABBIT_API_KEY` for a separate trusted review step that also has
 `CRAB_CI_TOKEN`. Install a CodeRabbit CLI release with agent mode line ranges
-(0.9.0 or later). Set `CODERABBIT_REGION=eu` for an EU account. Run
+(0.9.0 or later).
+
+Set `CODERABBIT_REGION=eu` for an EU account. Run
 `python3 crab_ci.py review` in the control repository, as the GitHub Actions
 `review` job above does. The helper fetches the comparison, runs the CLI, and
-posts a bounded summary and file annotations. Set the review step to soft fail
+posts a bounded summary and file annotations.
+
+Set the review step to soft fail
 so an unavailable review does not change the required pipeline result. The
 review runs on PR heads, and candidate builds skip it. Enabling the review
 sends the selected source changes to CodeRabbit.
@@ -1062,7 +1137,9 @@ sends the selected source changes to CodeRabbit.
 
 An external connector is an HTTP service you run alongside your CI platform.
 It translates Crab's versioned dispatch and lookup requests into that
-platform's jobs. To connect an existing service, select **External CI** in
+platform's jobs.
+
+To connect an existing service, select **External CI** in
 **Add integration** and enter its public HTTPS endpoint, job, revision and
 Bearer token. Crab applies its public outbound destination policy when it
 connects. Operators can also provision a trusted endpoint using TOML.
@@ -1180,11 +1257,14 @@ and merge candidate. The test checks that Crab publishes the tested candidate.
 To require CI, select the connection under **Required CI connections** in the
 branch rule. For a dispatched job, a pass needs the expected pipeline, control revision,
 dispatch ID, and confirmed SHA. A manual or differently scoped check with the
-same name cannot stand in for it. The review result is advisory. Crab polls
-active builds through the provider API. Crab does not rely on an idempotent
+same name cannot stand in for it. The review result is advisory.
+
+Crab polls active builds through the provider API. Crab does not rely on an idempotent
 create: after a lost create reply it looks up the dispatch ID and never starts
 a second build. If the build cannot be recovered, the check requires attention
-and links its dispatch ID in the check details. Use **Rerun check** from
+and links its dispatch ID in the check details.
+
+Use **Rerun check** from
 **Recent runs** for a completed PR head that still matches its comparison.
 Rotating the connection credentials revokes older checkout and reporting access
 and starts fresh checks on the current targets. Disconnecting stops new runs
@@ -1216,8 +1296,9 @@ for a protected branch.
 
 For each named Crab context, the latest commit status and latest Crab check run must
 both pass when both exist. A single existing report can satisfy the rule. The
-merge panel shows both reports, their source, reporter and outcome. The panel
-identifies the exact PR head or merge candidate that must pass, including while
+merge panel shows both reports, their source, reporter and outcome.
+
+The panel identifies the exact PR head or merge candidate that must pass, including while
 results are missing. On fork PRs the head link opens the fork's commit. A
 required CI connection needs a completed successful result from that active
 connection for the exact same head. Neutral, skipped, pending, disconnected,

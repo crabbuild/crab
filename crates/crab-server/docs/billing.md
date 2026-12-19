@@ -1,5 +1,15 @@
 # Stripe test billing
 
+| I need to | Start here |
+| --- | --- |
+| Investigate a charge | [Invoice history](#review-invoices) and [current usage](#reading-current-usage) |
+| Prepare a deployment | [Enrollment checks](#qualify-a-deployment-for-enrollment) and [Stripe test mode](#verify-against-stripe-test-mode) |
+| Set an organization limit | [Outgoing traffic](#limit-outgoing-traffic-for-an-organization), [storage](#limit-stored-payloads-for-an-organization) or [uploads](#limit-uploads-for-an-organization) |
+| Investigate an interruption | [Upload worker](#recover-a-stopped-upload-worker) or [delivery](#review-an-interrupted-delivery) |
+| Recover billing records | [Ledger restore](#restore-the-billing-ledger) and [monitoring](#monitor-the-billing-ledger) |
+
+## Review invoices
+
 Organization owners open **Settings → Billing overview** for payment setup,
 observed usage and issued invoices. **Plan** uses the server's hosted test
 terms when billing is configured. Unconfigured instances show the plan preview.
@@ -18,10 +28,28 @@ details. Use **Manage payment details** for the default method on future
 invoices. Neither a failed payment nor opening a payment page changes
 repository access.
 
+```mermaid
+sequenceDiagram
+    participant U as Owner
+    participant C as Crab Server
+    participant S as Stripe
+    U->>C: Resolve payment for a UTC month
+    C->>S: Fetch the current invoice
+    S-->>C: Invoice and payment state
+    alt Already settled
+        C-->>U: 409, reload the invoice list
+    else Open and verified
+        C-->>U: Private payment link
+        U->>S: Open hosted invoice
+    end
+```
+
 Both invoice lists call `POST /api/organizations/{id}/billing/invoices/payment`
 with the UTC `period_start` in seconds and the normal owner session and CSRF
 token. Crab checks the stored customer, invoice ID, intent, currency, total
-and Stripe mode against a fresh invoice. A settled invoice returns HTTP 409
+and Stripe mode against a fresh invoice.
+
+A settled invoice returns HTTP 409
 and the UI reloads the list. The link is private and uncacheable. It never
 appears in invoice history or the ledger. See the
 [Stripe hosted invoice page](https://docs.stripe.com/invoicing/hosted-invoice-page).
@@ -36,7 +64,9 @@ that period. A deployment-wide collection hold appears separately.
 For a new hosted v2 release, start with an empty, dedicated PostgreSQL
 database. The server installs [the billing schema](../src/billing/schema.sql)
 on first startup. Use the same ledger on every replica and restart. The
-unreleased development schemas have no upgrade path. Keep sandbox and live
+unreleased development schemas have no upgrade path.
+
+Keep sandbox and live
 ledgers separate and retain backups once the service accepts writes. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
 account and a snapshot webhook destination
 for `/api/billing/stripe/webhook`. Use a separate database and secrets for
@@ -67,6 +97,8 @@ reinstatements. The public webhook verifies the raw body signature
 and stores accepted event IDs before acknowledging. Owner API sessions
 require the normal organization authority and browser mutation protection.
 
+## Operate the billing service
+
 ### Qualify a deployment for enrollment
 
 Payment setup starts shadow metering. Qualify the dedicated AWS S3 placement,
@@ -83,12 +115,15 @@ crab-server --config server.toml billing deployment \
 Build from a clean checkout with `GIT_SHA` set to the full commit ID.
 Compare `crab-server --config server.toml cells runtime` on each replica
 with the audited build. A missing or malformed revision yields `unknown`
-and prevents hosted enrollment approval. The fingerprint binds the source
+and prevents hosted enrollment approval.
+
+The fingerprint binds the source
 revision, target, profile, features, embedded UI manifest digest, meter
 revision, public origin, storage root and catalog S3 listener. Keep the exact
 image digest with the independent audit. A changed fingerprint
-requires fresh approval before new enrollments can activate. Before setting
-the Stripe customer's default payment method and again before activation,
+requires fresh approval before new enrollments can activate.
+
+Before setting the Stripe customer's default payment method and again before activation,
 the worker checks the original owner's role, account suspension and active
 membership in an enabled tenant when the organization is bound to one.
 Lost eligibility blocks pending enrollment. The worker retries after access
@@ -112,7 +147,11 @@ Crab verifies each refund and dispute against the Stripe charge and a single
 paid invoice payment. The invoice view shows standalone refunds separately
 from amounts already included in credit notes. Dispute status and Stripe
 balance movements are independent of the original invoice and service
-access. Billing shows the most recent open dispute, or the most recent closed
+access.
+
+#### Disputes and usage
+
+Billing shows the most recent open dispute, or the most recent closed
 dispute when no dispute is open. Invoice polling also recovers missed
 adjustment notifications. Ambiguous payment allocations stay in
 reconciliation for review.
@@ -122,11 +161,14 @@ inline images, dataset downloads, archives, release assets, attachments and
 catalog S3 deliveries. Billing overview shows current-month usage, remaining
 allowances, a provisional subtotal, and the latest verified month's rated
 subtotal. Repository storage columns show the
-latest native integrity scan in the selected period. These point-in-time Git,
+latest native integrity scan in the selected period.
+
+These point-in-time Git,
 Xet and LFS values are separate from verified period totals. Continuous retained
 storage producers and complete protocol coverage remain release gates. Owners
 can schedule cancellation for the current UTC month's cutoff.
 The test plan provides 30 days of free read-only export after cancellation.
+
 Billing and Plan show the saved cutoff and export deadline. Ordinary
 repository grants still apply to HTTP and catalog S3 export requests. At the
 deadline, repository access closes and Billing stays available to owners.
@@ -136,10 +178,13 @@ Crab records export bytes in separate delivery attempts. An open transfer
 seals its active segment at the cutoff and continues as export while access
 is available. Usage shows free export totals separately, and those attempts
 contribute no bytes or completeness holds to a paid invoice.
+
 In test mode, private repositories can transfer between active billing
 organizations on the same managed placement. Managed forks stay within the
 same organization payer. Run this pilot without the Hugging Face listener,
-separate S3 gateway, or either CDN data path. Billing deployments do not expose
+separate S3 gateway, or either CDN data path.
+
+Billing deployments do not expose
 the package registry management API, OCI, package-manager protocol routes,
 or the Iceberg catalog and browser table API. The `[s3]` listener serves
 repository files. Iceberg table buckets remain unavailable during the pilot.
@@ -148,22 +193,31 @@ Release asset attachment and deletion, release deletion, and discussion
 attachment publication emit ordered native receipts. The worker mirrors them
 for repositories in organizations with billing accounts. The receipt chain
 exposes a missing or divergent position during replay. The worker also pages
-through assets already retained in the repository. Each page shares a native
+through assets already retained in the repository.
+
+Each page shares a native
 asset head and catalog placement. The baseline records the canonical object
 key, expected digest, and provider size, version, ETag, and last-modified
 metadata. Multiple release references share one object record when their
 physical key matches. A missing object, size mismatch, or conflicting
 provider observation leaves the baseline incomplete.
+
+#### Which assets count
+
 Draft discussion uploads and assets in deleted releases are excluded. A
 completed baseline initializes the asset reference intervals. Attachments
 open a reference and removal closes it in the native receipt sequence.
 Multiple open references to the same physical key retain one object. The
-cursor and reference updates commit together. Missing provider evidence
+cursor and reference updates commit together.
+
+Missing provider evidence
 leaves a publication pending for replay. Managed repository deletion and
 restoration also record the affected ownership epochs in the organization
 audit chain. The follower retires old asset and Git/Xet/LFS baselines and can
 follow the new ownership epoch, even when both operations occur between
-scans. While a repository is tombstoned, the retention worker can resume both
+scans.
+
+While a repository is tombstoned, the retention worker can resume both
 retired projections through the native Git and asset heads. It records a
 terminal witness after the projections and the tombstone are rechecked. The
 audit still supplies qualified commit clocks before billing can use those
@@ -173,12 +227,15 @@ intervals.
 The Git shadow ledger records the actual committed activation and the object
 version, ETag and timestamp returned with the transaction record. It also
 verifies the matching committed marker before releasing the recovery pin.
+
 On a managed write, the provider's visibility change waits for one database
 transaction to save the prepared checkpoint and the before and after states
 of every affected ref. The numbered receipt selects the capture belonging to
 the activation that actually committed.
 Recovering pin cleanup uses the durable observation, even if reclamation has
-since removed the source objects. A failed observation keeps the publication
+since removed the source objects.
+
+A failed observation keeps the publication
 pinned for recovery. If a restore removed the source before the observation,
 reconcile the publication against the original provider version. Before using
 these observations for charges, qualify the provider's timestamps and versions,
@@ -188,38 +245,51 @@ The billing worker also builds an initial Git, Xet and LFS object inventory
 for enrolled repositories. It records the current committed view and each
 retained checkpoint from one root, and resumes at the next source in
 PostgreSQL. The baseline preserves the canonical root and the committed side
-of each ref head. It uses the Repository Cell's publication sequence only
+of each ref head.
+
+It uses the Repository Cell's publication sequence only
 while the Cell has no pending write and the matching provider observation is
 durable. A changed sequence, root or physical ref frontier defers completion.
 Older inventories without a source position stay available for audit while
 the worker captures an anchored replacement. Git entries store compressed
 pack bytes and full container size.
+
 Xet entries come from authenticated catalog descriptors. LFS entries come
 from reachable Git pointers, including pointers retained only by history,
 and are verified at origin. Physical keys are counted once within the
 capture. Root, ref, or catalog placement changes prevent completion of stale
 evidence. The worker follows committed Git publications in sequence at an
-unchanged checkpoint root. It verifies the recorded predecessor of each
+unchanged checkpoint root.
+
+It verifies the recorded predecessor of each
 edited ref and reads the immutable payloads for that activation without using
 the current ref tips. The complete capture opens or closes physical-object
 intervals and advances the replay cursor in one database transaction. An
 unchanged object keeps its original interval. A missing source or conflicting
 origin identity defers replay.
 
+#### Checkpoint the ledger
+
 Foreground checkpointing and background checkpointing and repack stage both
 root records before reserving the Repository Cell's Git publication position.
 The reservation and a pending Git publication exclude each other. After a
 successful CAS, the server reads the exact committed root within the root
-size limit and checks the returned provider version. It records the version,
+size limit and checks the returned provider version.
+
+It records the version,
 ETag and last-modified time before releasing the reservation. The billing
 sweep and Git write entry point recover
 an interrupted reservation with either the same conditional root write or
 verified readback. Recovery supersedes a candidate only after every supplied
-conditional-write identifier has changed. Receipts mark recovered observations
+conditional-write identifier has changed.
+
+Receipts mark recovered observations
 explicitly.
 The worker can replay a checkpoint when the recorded positions agree and
 both roots resolve to the same refs. It reads immutable sources under the captured root so a later checkpoint
-cannot erase the earlier step. A Git publication advances the native cursor.
+cannot erase the earlier step.
+
+A Git publication advances the native cursor.
 A checkpoint advances the interval cursor while keeping the native position.
 A receipt from before native reservation with different positions requires
 ordering evidence before replay. Keep billing configured while its native root
@@ -240,12 +310,16 @@ crab-server --config server.toml repository retire-history --repository "$reposi
 A repository needs a completed billing baseline projected through the selected
 root. The worker records entry into the GC fence, replacement of the retained
 history, and release of the fence. The status becomes `applied` when billing
-replays the release receipt. `superseded` means the requested root or ownership
+replays the release receipt.
+
+`superseded` means the requested root or ownership
 changed before the operation could finish. Repeat the status command to inspect
 progress. After replay commits, the worker uses exclusive repository admission
 to trim obsolete browse and ref-capture retention records. `captures_pruned`
 shows when this step completes. An active writer defers the trim until a later
-pass. After a 24-hour grace period, the worker queues a repository-local
+pass.
+
+After a 24-hour grace period, the worker queues a repository-local
 sweep. It records the exact root fence before publishing it. A replacement
 worker resumes the saved sweep after it obtains exclusive storage and ownership
 admission, including the normal quarantine for an expired storage lease.
@@ -254,7 +328,9 @@ Before deleting objects the worker marks matching storage claims with the
 fenced root digest. If a batch stops or its database acknowledgement is lost,
 the next worker checks those keys under exclusive admission, even if the
 native fence has already been released. It checks 64 keys per page with at
-most 16 concurrent requests. Only a confirmed missing object frees capacity.
+most 16 concurrent requests.
+
+Only a confirmed missing object frees capacity.
 An existing object keeps its reservation and needs a new sweep decision.
 Other storage errors leave the page pending. A writer reusing a key clears
 the old marker so a delayed acknowledgement cannot release its reservation.
@@ -267,8 +343,9 @@ before any bytes are removed from current reads.
 Xet shards and xorbs are shared across the storage root. The sweep can
 release the retiring repository's claim once the applied retirement closes
 the key's interval, no later interval references it, grace has elapsed and
-readers have drained. A branch rewrite can leave the catalog intact. In
-that case the key remains reserved. A sibling's claim keeps the key in the
+readers have drained. A branch rewrite can leave the catalog intact.
+
+In that case the key remains reserved. A sibling's claim keeps the key in the
 payer's balance. Other organizations keep independent balances. A completed
 sweep says nothing about physical deletion of global Xet objects. Keep
 their provider footprint in the capacity forecast.
@@ -294,7 +371,9 @@ plus overages so far. Free export traffic is shown separately.
 The storage estimate reads the payer's current and retired projection
 scopes. It uses provider observations for Git and root changes, the first
 durable observation for asset receipts, and recorded catalog cutovers
-until an independently verified cutover is available. It unions overlapping
+until an independently verified cutover is available.
+
+It unions overlapping
 lifetimes for the same physical object. Pending coverage and failed
 metering attempts leave the affected estimate fields empty. The owner
 view is read-only. Period certification and Stripe collection use their
@@ -335,7 +414,9 @@ crab-server --config server.toml billing egress --organization "$organization" \
 
 All replicas using this ledger share one allocation per payer per PostgreSQL
 UTC second. Git pack responses, LFS downloads, browser payloads and catalog
-S3 downloads consume it together, including free exports. A fixed window can
+S3 downloads consume it together, including free exports.
+
+A fixed window can
 allow two bursts on opposite sides of a second boundary. The rate measures
 payload leaving Crab, excluding protocol overhead and internal origin reads.
 It does not impose a monthly spend cap.
@@ -343,7 +424,9 @@ It does not impose a monthly spend cap.
 The response waits for the next window after exhausting capacity. Reservations
 are bounded by the next 8 MiB checkpoint and expire at the second boundary.
 A rate change preserves existing reservations. Allow one window for it to
-take full effect. A dropped stream can waste capacity until the next second,
+take full effect.
+
+A dropped stream can waste capacity until the next second,
 but its invoice only counts confirmed output. If the ledger is unavailable,
 Crab cannot grant more capacity. A client may need to resume a partial download.
 
@@ -351,6 +434,7 @@ On a disposable ledger with the Stripe test setup below, run the shared
 rate tests. They use an authenticated browser API download and signed S3
 range read through local listeners, plus a Git data stream at the common
 delivery boundary on a second PostgreSQL pool.
+
 Another test holds the payer row across cancellation and verifies that
 traffic resumes as free export and ends at expiry. Repeat the exercise
 through the deployed listeners on separate replicas.
@@ -375,7 +459,9 @@ crab-server --config server.toml billing storage --organization "$organization" 
 The response reports `max_bytes` and `reserved_bytes`. An unset limit is
 `null`. Reservations start with the billing account, even without a limit.
 Replicas lock the account and reserve each distinct encoded object key once.
-A retry must agree on size. A shared Xet key counts once per payer while
+A retry must agree on size.
+
+A shared Xet key counts once per payer while
 any repository in that payer holds it. Lowering the limit preserves existing
 claims. Reads, same-key retries and cleanup remain available. A larger
 limit allows new writes immediately.
@@ -436,7 +522,9 @@ The read reports `max_concurrent`, `staging_bytes`, `active` and
 `reserved_bytes`, plus `stored_part_bytes` already included in that total.
 All replicas share one PostgreSQL budget per organization.
 Keep the database at Read Committed. A policy change preserves active
-reservations. Lowering a limit can temporarily leave usage above the new
+reservations.
+
+Lowering a limit can temporarily leave usage above the new
 limit. Existing requests can shrink or finish. New reservations require
 room under both limits. A full budget or unavailable ledger refuses intake.
 These reservations never contribute to invoice quantities.
@@ -452,7 +540,9 @@ Size the budget for the largest supported operation and its temporary
 copies. Local disk and service-wide transfer admission still apply.
 Each multipart part consumes an active slot during upload. Its bytes stay
 reserved while the part sits in storage. An identical retry needs temporary
-headroom, then shares the original reservation. A replacement with a new
+headroom, then shares the original reservation.
+
+A replacement with a new
 digest leaves both objects reserved. Allow room for both staged parts and
 the assembled upload. If the budget fills, abort abandoned sessions to
 recover capacity. Completion, abort and expiry fence new part writers
@@ -462,7 +552,9 @@ cleanup.
 The hourly S3 worker reads up to 64 upload records at a time. It retries
 interrupted managed aborts and completed uploads with outstanding claims
 as soon as writers drain. A busy upload or unreadable record defers that
-session while the worker continues with the others. A provider listing
+session while the worker continues with the others.
+
+A provider listing
 failure or ledger outage can still interrupt a pass. Recheck the balance
 after retries. The worker keeps the published ETag for completion retries
 until the upload expires seven days after creation.
@@ -515,7 +607,9 @@ Recovery commits the original reservation and audit digest to
 `crab_billing_upload_recoveries` with the capacity change. An ordinary
 attempt returns its slot and bytes. A bound part returns only its slot.
 Its bytes stay reserved until normal part reconciliation or provider
-cleanup. Abort the abandoned session or allow its expiry sweep to run.
+cleanup.
+
+Abort the abandoned session or allow its expiry sweep to run.
 An identical retry returns the same review after cleanup. A conflict
 requires fresh inspection. Never use age alone to reclaim a slot.
 
@@ -572,7 +666,9 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
 
 Keep the external coverage audit for the completed service window. It must
 identify every relevant placement and qualify the version and clock used for
-each provider publication. It must also supply the durable commit time for
+each provider publication.
+
+It must also supply the durable commit time for
 each asset receipt in the captured suffix and the terminal cut of any retired
 scope. Certification also requires the retired projections to match the
 native terminal witness. Record the audit inputs through private management.
@@ -581,7 +677,9 @@ Crab keeps the database time when it first stores an asset or catalog receipt.
 An audit timestamp must fall between the native recorded time and that
 observation. It must also match any transfer cutoff already certified for the
 other payer. For imports, completion of the pinned inventory provides the
-upper bound. The bounds rule out impossible timestamps while the external
+upper bound.
+
+The bounds rule out impossible timestamps while the external
 audit supplies the exact commit time. An operator can correct a rejected
 manifest and submit it again. An already saved manifest can be replaced only
 while it is uncertified and fails these source clock checks.
@@ -604,7 +702,9 @@ and a `scopes` array. For each scope record `repository`, `ownership_epoch`,
 `placement_generation`, `payload_baseline`, and `asset_baseline`. Set
 `payload_step` to the captured projection position and `payload_digest` to
 its evidence digest, or the baseline's root digest when the cut is at the
-baseline. Use the captured `asset_sequence` and `asset_digest` for the asset
+baseline.
+
+Use the captured `asset_sequence` and `asset_digest` for the asset
 head. A zero asset head has a null digest. Each `asset_clocks` entry binds
 `sequence`, `receipt_digest`, and `committed_at_ms`. A retired scope carries
 `retirement` with its catalog `event` and independently proved
@@ -614,12 +714,14 @@ For a restoration during the service window, include the retired and restored
 epochs in the same manifest. On the restored epoch, set `restoration` with
 its catalog `event`, `previous_epoch`, and independently proved
 `committed_at_ms`. Leave it absent for ordinary scopes. Crab checks that the
-restoration follows the matching deletion in the native catalog. It compares
-the retired epoch's final Git and asset positions and inventory with the
+restoration follows the matching deletion in the native catalog.
+
+It compares the retired epoch's final Git and asset positions and inventory with the
 restored epoch's initial baselines. Matching evidence resumes storage charges
 at the restoration time. A missing cut, changed ref, or different object
 identity holds certification. The restore request saves the tombstoned Git
 root, ref heads, and asset position before publishing the new catalog epoch.
+
 The worker finishes the retired projections through that saved cut and
 rechecks custody before completing the restored baselines together. It
 replays writes that happened after restoration in the new epoch. Missing
@@ -630,14 +732,18 @@ For an enrolled organization's managed Git import, use
 `import_committed_at_ms` on the initial scope to supply the independently
 qualified time when the catalog made the repository available. Approval
 requires that time to be consistent with the catalog publication record and
-any subsequent Git or asset events. Billing scans the Git/LFS/Xet inventory
+any subsequent Git or asset events.
+
+Billing scans the Git/LFS/Xet inventory
 pinned by the import worker before publication and starts its retained
 intervals at the approved cut. Quarantine and pack staging stay outside
 invoice usage.
 
 For transfers on the same managed placement, both organizations need
 active billing and the repository must be private. Use `retirement` on
-the outgoing scope and `transfer` on the incoming scope. Each carries the
+the outgoing scope and `transfer` on the incoming scope.
+
+Each carries the
 same native event and independently established `committed_at_ms`. The
 first successful certificate saves the shared boundary. The second must
 use that exact time. A repository whose original inventory is incomplete
@@ -645,7 +751,9 @@ must finish capture before it can transfer.
 
 Acceptance reserves the receiver's storage while the sender still owns the
 repository. Preparation locks both balances in organization ID order and
-waits for admitted changes before copying the claims. Requests that reach
+waits for admitted changes before copying the claims.
+
+Requests that reach
 the ledger later cannot reserve or release bytes against the sending
 ownership epoch. This includes Git, checkpoint, LFS and asset reservations.
 Reads keep their normal access checks. A second acceptance cannot replace
@@ -655,10 +763,13 @@ After a timeout, allow the asset worker to replay the sender's catalog audit.
 It checks up to 64 pending transfers per pass. If the catalog has advanced
 without an outgoing transfer for that ownership epoch, the worker discards
 the preparation and releases the receiver's claims in one transaction.
+
 On an unchanged catalog, it takes the ownership lease and conditionally
 updates the pending offer to invalidate the delayed request. The same offer
 can then be accepted again. Discarding a preparation also reopens the
-sender's storage admission. A committed transfer keeps both reservations
+sender's storage admission.
+
+A committed transfer keeps both reservations
 until the worker verifies custody and releases the sender's claims.
 Later transfers back use a new ownership epoch.
 Never remove transfer records based on elapsed time.
@@ -667,8 +778,9 @@ The worker checks the audit against the durable source evidence and clips the
 physical lifetimes to the paid window. It counts shared keys once within the
 same provider placement. An incomplete baseline, unknown event clock, or
 conflicting object generation keeps certification pending. Baselines must
-cover the start of the service window or carry verified empty inception. Crab
-saves that evidence before publishing a newly created managed browser
+cover the start of the service window or carry verified empty inception.
+
+Crab saves that evidence before publishing a newly created managed browser
 repository to the catalog. An initial README is published afterward and
 contributes storage from its verified publication time. Use the same audit
 manifest fields for an inception-linked scope. Imported and adopted data need
@@ -702,7 +814,9 @@ The invoice journal commits before each Stripe draft, line, and finalization
 request. It preserves the first-attempt time and exact request digest while
 the worker verifies the result in Stripe. A verified Stripe draft ID stays
 in the journal until all expected lines and totals match and the invoice is
-finalized. If an ambiguous operation reaches 23 hours and Stripe has no
+finalized.
+
+If an ambiguous operation reaches 23 hours and Stripe has no
 matching result, collection holds the affected period for reconciliation.
 Preserve the journal with the billing database backups.
 [Stripe idempotency](https://docs.stripe.com/api/idempotent_requests)
@@ -738,8 +852,9 @@ The command uses read-only Stripe calls and requires a single matching
 invoice intent for the restored payer. It verifies a finalized invoice's
 lines and total, then refreshes credits, refunds and disputes through the
 normal reconciliation path. For a draft, it verifies automatic advancement
-is disabled and that each existing line matches the sealed period. It
-records the draft and the original Stripe invoice item IDs while collection
+is disabled and that each existing line matches the sealed period.
+
+It records the draft and the original Stripe invoice item IDs while collection
 stays paused. After resume, collection can finish the same draft. A
 disappearing, replaced, or changed recovered item holds collection for
 review. Resolve missing periods and ambiguous Stripe evidence before resuming.
@@ -749,7 +864,9 @@ Run the ledger backup fixtures with PostgreSQL client tools
 Each fixture takes a backup before any Stripe invoice mutation and restores
 the whole ledger into a second database on the same PostgreSQL 17 instance.
 The paid fixture recovers the original $39.00 sandbox invoice and $1.00
-credit. The draft fixture loses the base-item acknowledgement, restores
+credit.
+
+The draft fixture loses the base-item acknowledgement, restores
 the ledger, and recovers the original draft and base item. It verifies
 that changing the item in Stripe holds collection after resume. Once the
 original line is restored in Stripe, Crab adds the $0.08 usage line and
@@ -798,6 +915,7 @@ image, RustFS with the `server` subcommand, AWS CLI, OpenSSL with Ed25519,
 Prometheus and Alertmanager on PATH. Build Crab with `GIT_SHA` set to the
 checked-out commit. Follow the [Helm rule test](../deploy/helm/crab-server/README.md#install-baseline-alert-rules)
 to produce `billing.rules.yaml` for release `billing` in `billing-test`.
+
 Set `CRAB_BILLING_TEST_ACCOUNT` and provide `stripe-key` in
 `CRAB_BILLING_TEST_SECRETS`. The server verifies the Stripe test account.
 The drill generates its own signing key and starts a disposable PostgreSQL
@@ -812,11 +930,15 @@ python3 crates/crab-server/tests/qualify_billing_alerts.py \
 The drill pauses collection through management, submits a locally signed
 Checkout event for an unrelated session and kills the server after HTTP 204.
 It restores a PostgreSQL backup into a second database, checks the hold and
-redelivers the same event. The fixture delays processing and sets the receipt
+redelivers the same event.
+
+The fixture delays processing and sets the receipt
 age to 20 minutes. Prometheus scrapes the restarted server over mutual TLS
 with a separate client identity. After the chart's five-minute hold,
 Alertmanager sends a firing notification to a loopback receiver. The worker
-then drains the event. A passing run requires a zero backlog sample and a
+then drains the event.
+
+A passing run requires a zero backlog sample and a
 matching resolved notification before collection resumes. Keep `result.json`
 with the build and rendered rules. Repeat the exercise through the target
 cluster's discovery, ingress, real test webhook and on-call route before cutover.
@@ -850,7 +972,9 @@ For the hosted activation fixture, put the native Stripe CLI on PATH
 forwarding. The fixture starts a listener scoped to that test account
 and `checkout.session.completed`. It captures the CLI signing secret in a
 private temporary file. The owner opens Billing and completes Stripe's
-hosted form. The test requires the matching event in the ledger and the
+hosted form.
+
+The test requires the matching event in the ledger and the
 payment method saved before replaying the event to check deduplication.
 It verifies the automatic service start after
 deployment approval, both native baselines, and a drained shadow transfer.
@@ -859,11 +983,14 @@ The owner sees the active state after returning to Billing.
 Use a fresh database for each payment recovery fixture. The first uses the
 same CLI and browser as the activation test. It forwards the failed and
 paid events and pays the original sandbox invoice with a Stripe test card.
+
 It checks the warning before consuming the failure event and verifies
 the paid result in invoice history. The second opens the invoice from
 Billing and completes the [Stripe test 3D Secure challenge](https://docs.stripe.com/testing).
 It withholds the specific action event until after payment and checks
-that a stale payment request refreshes the ledger. The third uses the
+that a stale payment request refreshes the ledger.
+
+The third uses the
 [customer portal](https://docs.stripe.com/customer-management) to replace a
 declined default method, retries the invoice without specifying a card and
 checks the payment intent against the new default. Both need agent-browser.
@@ -889,8 +1016,9 @@ the real encoded Git pack size.
 The transfer fixture uses two organizations with the same owner and separate
 Stripe customers. It reads the same blob before and after transfer, publishes
 a new Git file and attachment under the receiver, and checks the actual
-download bytes and certified storage byte-seconds for each payer. It settles
-two Stripe test invoices for the closed storage period and checks their status
+download bytes and certified storage byte-seconds for each payer.
+
+It settles two Stripe test invoices for the closed storage period and checks their status
 through each organization's billing API.
 
 The restoration fixture deletes and restores a repository with a native Git
@@ -898,10 +1026,13 @@ pack and attached discussion bytes. It publishes a file and another
 attachment immediately after restoration and proves that both followers replay
 the writes. The fixture moves the catalog cutover times into a completed
 period and verifies that storage charges exclude the deleted interval.
+
 The import fixture rejects a clock after inventory completion and corrects a
 pending audit through private management before verifying exact byte-seconds.
 The retirement fixture deletes a repository before either follower has seen
-its first file or attachment. It verifies that both followers finish the
+its first file or attachment.
+
+It verifies that both followers finish the
 retired scope even if a restore attempt saved the anchor and then hit a
 catalog name conflict. A second fixture restores immediately, writes a new Git file and attachment
 before the workers run, and verifies the retired and restored positions
@@ -911,41 +1042,54 @@ The billing fixture creates and expires a real Checkout setup session, resumes s
 and uses Stripe's sandbox card to collect a test invoice. It sends a body
 through the shadow meter, seeds earlier storage observations and delivery
 attempts, and creates both certificates for the exact `$371.50` invoice.
+
 An authenticated browser verifies the storage total and paid invoice on
 Billing and the accepted rate revision on Plan.
 It verifies the test-mode Portal session and submits a
-Stripe payment event to the inbox twice with a local test signature. The HTTP
-fixture drives a native owner session through Checkout and checks the ledger
+Stripe payment event to the inbox twice with a local test signature.
+
+The HTTP fixture drives a native owner session through Checkout and checks the ledger
 against exact archive, raw blob, range, inline image, dataset and signed
 catalog S3 bytes. HEAD and preparation responses contribute zero. It also
 checks the Iceberg table bucket gate, mirrors a published discussion
 attachment, and verifies baseline recovery after its object becomes
-available again. It exercises two release references sharing one
+available again.
+
+It exercises two release references sharing one
 object, retries projection after lost origin evidence, and checks that
 the object remains retained until its last reference is removed. A signed S3
 write publishes a numbered Git receipt. The test verifies that the payload
-baseline preserves the matching root and committed ref head. Two later S3
+baseline preserves the matching root and committed ref head.
+
+Two later S3
 writes use the same LFS payload before the worker runs. The test checks that
 the replay opens one interval at the first write and keeps the earlier
 reachable payload retained. It deletes and
 restores the repository between two capture passes, then checks that both
 inventories keep the old retired baseline and capture the new epoch.
+
 It then checks that a pending Git publication prevents a checkpoint from
 writing its root. After the gate clears, the fixture verifies the checkpoint
 receipt against the provider. It discards the acknowledgement for the next
 checkpoint and checks that the worker recovers and replays it after the
-intervening Git publication. A second sweep leaves the replay cursor and
+intervening Git publication.
+
+A second sweep leaves the replay cursor and
 interval evidence unchanged. The fixture also interrupts a checkpoint before
 the root write and checks that recovery completes the reserved conditional
 write before admitting another Git publication. The historical payload fixture
 queues a retirement through private management, interrupts it after the fence
-write, and verifies that the worker resumes it. The LFS interval closes at the
+write, and verifies that the worker resumes it.
+
+The LFS interval closes at the
 replacement step and the origin object remains readable.
 It also verifies that cancellation preserves
 downloads during export, rejects writes and repository creation, and closes
 repository access at the deadline while keeping Billing available. The invoice
 fixture crosses the cancellation and export deadlines in one response and
-checks both terminal byte counts. During collection, it discards successful
+checks both terminal byte counts.
+
+During collection, it discards successful
 Stripe replies for the draft, all three lines, and finalization. A fresh
 worker checks Stripe after each simulated expiry and recovers the same
 invoice, which settles for $371.50 and appears in the owner's Billing page.
@@ -955,7 +1099,9 @@ a matching Stripe invoice stays on hold.
 The invoice fixture also repairs a Git publication
 on an in-memory object store, verifies that PostgreSQL holds the prepared
 checkpoint and ref frontier, and replays the committed activation after
-removing the provider records. It verifies issued and
+removing the provider records.
+
+It verifies issued and
 voided credit notes, a refund linked to a credit note, a standalone refund
 and a disputed payment for a second organization. It covers missed webhook
 reconciliation, duplicate delivery and separate invoice history for both
@@ -964,8 +1110,9 @@ payers. Continuous retained-storage coverage requires separate qualification.
 The payload baseline fixture retains a Git LFS object only through a
 historical checkpoint. It interrupts capture by removing that object from
 the test store, then restores it and verifies cursor recovery, exact LFS
-and Xet totals, and exclusion of an unreferenced LFS upload. The companion
-`retiring_xet_claim_preserves_sibling_capacity_and_download` fixture replaces
+and Xet totals, and exclusion of an unreferenced LFS upload.
+
+The companion `retiring_xet_claim_preserves_sibling_capacity_and_download` fixture replaces
 the catalog before capture, retires its historical reference, then verifies
 the sibling's claim, payer balance and byte-identical HTTP download. Run each
 fixture with a fresh database.
@@ -991,7 +1138,9 @@ python3 crates/crab-server/tests/qualify_billing_s3.py --profile "$aws_profile" 
 The runner builds the test binaries before provisioning the private,
 versioned bucket or exporting temporary AWS credentials. It verifies two
 distinct versions of a disposable object, runs the prebuilt tests, then
-removes the bucket and its object versions. It keeps the build log, test
+removes the bucket and its object versions.
+
+It keeps the build log, test
 output, and resource receipt. If cleanup is interrupted, repeat the command
 with `--cleanup` and the same evidence directory.
 [Nextest build reuse](https://nexte.st/docs/ci-features/archiving/)
@@ -1001,33 +1150,46 @@ The fixture checks the actual S3 versions for three Git activations, three
 checkpoints, and the three root changes in one managed history retirement.
 Independent S3 writes bracket the measured changes on the provider clock.
 The fixture drops one checkpoint acknowledgement and verifies that recovery
-retains the original commit time. Billing must replay all nine steps in
+retains the original commit time.
+
+Billing must replay all nine steps in
 native order and persist the capture retention floor. The fixture ages the
 retirement and interrupts the managed sweep after fence publication. The
 replacement waits for exclusive admission, resumes the saved sweep, and
-releases that fence. The fixture checks that a retired history key disappears
+releases that fence.
+
+The fixture checks that a retired history key disappears
 from current reads, its recovery version remains readable, and a retained
 repository file still opens.
 The LFS fixture negotiates a previously retired object's reuse and confirms
-that the active upload claim defers reclamation. After the fixture ages that
+that the active upload claim defers reclamation.
+
+After the fixture ages that
 claim, the sweep removes the retired LFS object from current reads and opens
 its original recovery version. The current LFS object stays readable.
 Managed Git LFS and catalog S3 uploads record their claims before writing to
-the bucket. The repository worker handles abandoned uploads independently of
+the bucket.
+
+The repository worker handles abandoned uploads independently of
 history retirement. After both the claim and the current object are 24 hours
 old, it checks the current Git root and publication sequence against the
 completed billing projection. It checks for a retained interval in every
-payer epoch at that placement. It rechecks the object under exclusive
+payer epoch at that placement.
+
+It rechecks the object under exclusive
 repository admission before removing it from current reads. An already
 missing object clears the claim, and an object that is still too fresh is
 retried later. Abandoned uploads do not enter billable retained storage.
-The versioned S3 test uploads through the native Git LFS endpoint. It
-verifies that a fresh object, an active writer, and a stale projection each
+The versioned S3 test uploads through the native Git LFS endpoint.
+
+It verifies that a fresh object, an active writer, and a stale projection each
 defer expiry. An aged unlinked upload disappears from current reads while
 its original S3 version remains readable. The fixture changes neither the
 native Git root nor the retained LFS inventory.
 The two-payer fixture transfers a repository between private organizations
-with the same owner. It reads back the exact catalog version that published
+with the same owner.
+
+It reads back the exact catalog version that published
 the transfer and the exact version of a discussion attachment. An unsigned
 request for that existing attachment returns HTTP 403. The fixture derives
 Git storage from native inventory and S3 object lengths, and delivery from
@@ -1035,7 +1197,9 @@ the actual HTTP response bodies before and after the transfer.
 
 The fixture replays those measured delivery receipts and Git lifetimes into
 a closed test calendar. It preserves the original terminal delivery rows and
-keeps the attachment's real retention clock. It verifies both sealed totals
+keeps the attachment's real retention clock.
+
+It verifies both sealed totals
 while Stripe collection is paused, then collects two distinct sandbox
 invoices and checks the amounts in the owner API. The deployed service still
 requires a full calendar cycle, independent asset and Cellar catalog commit

@@ -1,5 +1,9 @@
 # Verification and completion status
 
+For a change to issue creation, start with the HTTP tests. Follow with
+[the process smoke test](../tests/qualify_cellar_process.py) to check
+that the recorded issue survives a restart.
+
 ## Current verification
 
 | Proof | Executable surface |

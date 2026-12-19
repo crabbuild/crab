@@ -1,5 +1,13 @@
 # Architecture and ownership
 
+Start with a repository URL such as `/team/models`. The name can change
+or be reused. The repository UUID identifies the original destination.
+
+![The catalog maps a public name to a Git storage prefix and a stable Repository Cell address.](../../../diagram/crab-server/cellar-repository-architecture.svg)
+
+Follow [one issue write](#trace-issue-creation) or inspect the
+[HTTP boundary](../src/server/http/boundary.rs) before changing a route.
+
 ## Bind browser mutations to repository identity
 
 Repository catalog responses expose an immutable `id` UUID. Session-authenticated
@@ -8,22 +16,25 @@ one `X-Crab-Repository-Id` header containing the UUID captured when the reposito
 was opened. Keep it with the original intent through retries; do not resolve a
 new UUID just to make an old action pass.
 
-The shared HTTP boundary compares the header with the decoded route's current
-repository after authentication, CSRF and durable membership checks. On resolved,
-authorized routes, missing, malformed, duplicate or different UUIDs return
-409 `repository_changed` before
-Cell, Git, upload or catalog mutation effects. The admitted principal retains an
-immutable repository constraint through routing and grant refreshes, including
-local trust. Case-insensitive membership resolution also requires that constraint;
-unresolved or unauthorized targets retain a hidden 404. This error has no proven-rejection
-marker: an earlier attempt may have committed in the original repository. Resolve
-the original outcome before starting another action. An unknown repository or
-revoked membership retains the usual hidden/not-found behavior.
+After authentication, CSRF and durable membership checks, the HTTP
+boundary compares the header with the repository at the decoded route.
+
+| Request | Result |
+| --- | --- |
+| Unresolved route or revoked access | Hidden 404 |
+| Authorized route, missing, malformed, repeated or mismatched UUID | 409 `repository_changed` before any mutation |
+| Matching UUID | Keep the constraint through routing, grant refresh and case-insensitive membership resolution, including local trust |
+
+**After a 409**, check the original outcome before retrying. The response
+has no proven-rejection marker. An earlier attempt may have committed in
+the original repository.
 
 The embedded UI and browser clients send this precondition for discussion edits,
 reviews/merge, metadata catalogs, settings, files, branches, uploads and releases.
 Repository component state is keyed by UUID; a replacement cannot inherit the old
-repository's draft or pending controller. Account/organization APIs do not address
+repository's draft or pending controller.
+
+Account/organization APIs do not address
 repositories by these routes. Native Git and status/check integration tokens
 already bind their authenticated scope to a repository UUID and do not use this
 browser header. This updates the unreleased browser/API contract; no name-only
@@ -238,7 +249,9 @@ Authentication always uses shared durable state, including in-memory object-stor
 test fixtures. A cached session supplies the marker and account addresses so all
 three durable reads can overlap. The current session selects and validates its
 marker and account revision. Git tokens also require attachment to the current
-session. See [account suspension](../deploy/operations.md#manage-membership-and-sessions).
+session.
+
+See [account suspension](../deploy/operations.md#manage-membership-and-sessions).
 Repository construction initializes private cache and maintenance state. Settings
 policy stays in `repository/settings.rs`; repository reads do not forward HTTP
 settings operations. HTTP mutation families share one request identity policy in

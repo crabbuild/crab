@@ -1,5 +1,13 @@
 # Provider connections and credential storage
 
+```text
+Organization account → integration for one target
+                                  ↓
+                        attach to a repository
+
+Repository-only job → isolated credential
+```
+
 ## Decision
 
 Use one organization credential per explicitly saved account. Each integration
@@ -58,7 +66,9 @@ job and credential encryption. XChaCha20-Poly1305 binds each organization
 credential to its organization, account identity and version. Repository
 credentials bind to the repository, job ID and credential reference.
 The first save derives a retry-stable reference from the scope, job ID and
-submitted credential using a keyed hash. Equal tokens on independent jobs
+submitted credential using a keyed hash.
+
+Equal tokens on independent jobs
 are never automatically shared. Linked job revisions exclude rotating secrets.
 Anyone with the shared state key and stored data can decrypt these records.
 This is application encryption within Cellar. External KMS is outside this design.
