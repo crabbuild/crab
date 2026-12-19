@@ -922,7 +922,9 @@ test("native Actions retries the same submission and shows job logs and cancella
   const submissions: string[] = [];
   await page.route(base + "/workflows?*", (route) =>
     route.fulfill({
-      json: { commit: oid, workflows: [{ path, diagnostic: null }] },
+      json: submissions.length
+        ? { commit: pathOid, workflows: [] }
+        : { commit: oid, workflows: [{ path, diagnostic: null }] },
     }),
   );
   await page.route(base + "/runs?*", (route) =>
@@ -990,7 +992,20 @@ test("native Actions retries the same submission and shows job logs and cancella
     expect(body.inputs).toEqual({ lint: true });
     submissions.push(body.submission_id);
     if (submissions.length === 1) return route.abort();
-    return route.fulfill({ status: 202, json: { run: { key: { run: id } } } });
+    return route.fulfill({
+      status: 202,
+      json: {
+        run: {
+          ...run,
+          event: submissions.length === 2 ? id : body.submission_id,
+          key: {
+            repository: "00000000-0000-4000-8000-000000000099",
+            run: id,
+            attempt: 1,
+          },
+        },
+      },
+    });
   });
   await page.route(base + "/runs/" + id + "?*", (route) =>
     route.fulfill({
@@ -1101,9 +1116,24 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
   await page.getByRole("button", { name: "Run workflow" }).click();
   await expect(event).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Retry submission" }),
+  ).toBeEnabled();
+  await page.reload();
+  await expect(page.getByLabel("Workflow inputs (JSON)")).toHaveValue(
+    '{"lint":true}',
+  );
+  await expect(event).toBeDisabled();
+  expect(submissions).toHaveLength(1);
+  await page.getByRole("button", { name: "Retry submission" }).click();
+  await expect(page.getByRole("alert")).toContainText("Submission unconfirmed");
   await page.getByRole("button", { name: "Retry submission" }).click();
   await expect(page).toHaveURL("/team/project/actions/runs/" + id);
-  expect(submissions).toEqual([expect.any(String), submissions[0]]);
+  expect(submissions).toEqual([
+    expect.any(String),
+    submissions[0],
+    submissions[0],
+  ]);
   await expect(page.getByText("Needs build[0]")).toBeVisible();
   await expect(page.getByText("[redacted]")).toBeVisible();
   await page.getByRole("button", { name: "Next", exact: true }).click();
@@ -1116,6 +1146,12 @@ test("native Actions retries the same submission and shows job logs and cancella
     page.getByText("cancelled", { exact: true }).first(),
   ).toBeVisible();
   await page.getByRole("link", { name: "All workflow runs" }).click();
+  await expect(
+    page.getByText("Add a YAML workflow", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Retry submission" }),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: /build.yml.*cancelled/ }),
   ).toBeVisible();
@@ -1161,6 +1197,69 @@ test("native Actions retries the same submission and shows job logs and cancella
   ).toBeVisible();
   await expect(page.getByText("refs/pull/7/merge")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+});
+
+test("native Actions requires a saved request and explicit confirmation to forget an uncertain reply", async ({
+  page,
+}) => {
+  const base = "**/api/repos/team/project/actions";
+  const path = ".github/workflows/build.yml";
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: { commit: oid, workflows: [{ path, diagnostic: null }] },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({ json: { runs: [], next: null } }),
+  );
+  const submissions: string[] = [];
+  await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
+    submissions.push(route.request().postDataJSON().submission_id);
+    if (submissions.length === 1) return route.fulfill({ status: 503 });
+    if (submissions.length === 2) return route.fulfill({ status: 409 });
+    return route.fulfill({
+      status: 422,
+      json: {
+        path,
+        reason: "Missing input",
+        remediation: "Enter a branch name.",
+      },
+    });
+  });
+  await page.goto("/team/project/actions");
+  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab.actions.submissions")) {
+        Storage.prototype.setItem = original;
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      return original.call(this, key, value);
+    };
+  });
+  const start = page.getByRole("button", { name: "Run workflow" });
+  await start.click();
+  await expect(page.getByRole("alert")).toContainText("No request sent");
+  expect(submissions).toHaveLength(0);
+  await start.click();
+  await expect(page.getByRole("alert")).toContainText("HTTP 503");
+  await page.getByRole("button", { name: "Retry submission" }).click();
+  await expect(page.getByRole("alert")).toContainText("branch changed");
+  const forget = page.getByRole("button", { name: "Forget submission" });
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await forget.click();
+  await expect(forget).toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await forget.click();
+  await start.click();
+  await expect(page.getByRole("alert")).toContainText("Missing input");
+  await expect(start).toBeEnabled();
+  expect(submissions).toEqual([
+    expect.any(String),
+    submissions[0],
+    expect.not.stringMatching(submissions[0]),
+  ]);
 });
 
 test("native Actions waits for the first log, follows new parts and stops at expiry", async ({

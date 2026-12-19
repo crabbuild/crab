@@ -628,9 +628,20 @@ default-branch definition and shows either a mismatch or the jobs,
 dependencies and plan digest. Changing the event or fields clears the
 preview. Neither preview event can create a run.
 
-Only writers can dispatch. After a network error, use **Retry
-submission** in the same form to recover the original request. Changing
-pages discards the form. Check run history before submitting again.
+Only writers can dispatch. Keep secrets out of workflow inputs. This tab
+saves the submitted JSON, commit, workflow path and submission ID in
+session storage before sending the request. If storage fails, the browser
+does not send the request.
+
+After a lost reply, return to **Actions** in the same tab and account.
+Check run history, then use **Retry submission** to send the original
+request. Reloading never starts a run. Even if the file disappeared,
+Crab can return a run it already accepted. A confirmed run opens its
+detail page and clears the saved request.
+
+**Forget submission** removes the saved request without cancelling a run.
+Closing the tab can also lose this record. Check history before submitting
+again to avoid starting a duplicate.
 
 Open a run to inspect its jobs, prerequisites and assigned executors.
 Writers can page through redacted output and request cancellation.

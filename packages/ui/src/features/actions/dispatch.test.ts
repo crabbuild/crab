@@ -1,0 +1,99 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { confirmedRun, dispatchJournal } from "./dispatch";
+
+const request = {
+  path: ".github/workflows/build.yml",
+  body: {
+    submission_id: "00000000-0000-4000-8000-000000000010",
+    expected_commit: "a".repeat(40),
+    inputs: { lint: true },
+  },
+};
+const journal = dispatchJournal("alice", "project");
+let records: Map<string, string>;
+beforeEach(() => {
+  records = new Map();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => records.get(key) ?? null,
+    setItem: (key: string, value: string) => records.set(key, value),
+    removeItem: (key: string) => records.delete(key),
+  });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+it("recovers only the exact workflow request for this account and repository", () => {
+  const other = {
+    path: ".github/workflows/check.yaml",
+    body: {
+      ...request.body,
+      submission_id: "00000000-0000-4000-8000-000000000011",
+    },
+  };
+  journal.change(request, "save");
+  journal.change(other, "save");
+  expect(dispatchJournal("bob", "project").read()).toEqual([]);
+  expect(dispatchJournal("alice", "other").read()).toEqual([]);
+  const changed = {
+    ...request,
+    body: { ...request.body, inputs: { lint: false } },
+  };
+  for (const operation of ["save", "retry", "remove"] as const) {
+    expect(() => journal.change(changed, operation)).toThrow();
+  }
+  journal.change(other, "remove");
+  expect(journal.change(request, "retry")).toEqual([request]);
+  journal.change(request, "remove");
+  expect(records.size).toBe(0);
+  expect(() => journal.change(request, "retry")).toThrow();
+});
+
+it.each([
+  { ...request, path: ".github/workflows/sub/build.yml" },
+  { ...request, path: ".github/workflows/" + "é".repeat(126) + ".yml" },
+  { ...request, body: { ...request.body, ref: "other" } },
+  { ...request, body: { ...request.body, inputs: [] } },
+  { ...request, body: { ...request.body, inputs: { name: "é".repeat(8192) } } },
+  { ...request, body: { ...request.body, expected_commit: "main" } },
+  { ...request, body: { ...request.body, submission_id: "" } },
+])(
+  "retains invalid saved records without sending or replacing them (%#)",
+  (bad) => {
+    journal.change(request, "save");
+    const [key] = records.keys();
+    const raw = JSON.stringify({
+      scope: JSON.stringify(["alice", "project"]),
+      entries: [bad],
+    });
+    records.set(key, raw);
+    expect(() => journal.read()).toThrow();
+    expect(() => journal.change(request, "save")).toThrow();
+    expect(records.get(key)).toBe(raw);
+  },
+);
+
+it("rejects a receipt for a different repository, run format, submission, file or revision", () => {
+  const key = {
+    repository: "project",
+    attempt: 1,
+    run: "01941d40-a8b2-74ee-b639-8d0671d97033",
+  };
+  const run = {
+    key,
+    event: request.body.submission_id,
+    path: request.path,
+    commit: request.body.expected_commit,
+  };
+  expect(confirmedRun({ run }, "project", request)).toBe(key.run);
+  for (const change of [
+    { key: { ...key, repository: "other" } },
+    { key: { ...key, run: "wrong" } },
+    { key: { ...key, attempt: 2 } },
+    { event: key.run },
+    { path: "other.yml" },
+    { commit: "b".repeat(40) },
+  ]) {
+    expect(
+      confirmedRun({ run: { ...run, ...change } }, "project", request),
+    ).toBeUndefined();
+  }
+});

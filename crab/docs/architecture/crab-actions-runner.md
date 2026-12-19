@@ -2612,7 +2612,18 @@ supports default-branch submissions, trigger history, dependency lists,
 writer log pages and cancellation. Writers can preview a manual dispatch,
 push or pull request against the displayed default-branch definition.
 Changing the event or its inputs invalidates the preview. Only manual
-dispatch creates a submission from the browser. History reads up to 21 ledger records
+dispatch creates a submission from the browser.
+
+The [dispatch journal](../../../packages/ui/src/features/actions/dispatch.ts)
+keeps one unresolved request per account, repository ID and workflow path
+in tab session storage. It stores the original request body (up to 16 KiB)
+before dispatch. A reload restores the form even when discovery no longer
+lists the file. Recovery adds no polling or object-store requests. Each
+explicit retry sends one dispatch with current credentials and the original
+submission ID. The browser checks repository, event, path, commit and run
+ID before accepting a receipt. A refusal on retry leaves the request intact.
+
+History reads up to 21 ledger records
 in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
 needed to list history. The browser refreshes active history every ten
@@ -2875,7 +2886,7 @@ output readers on this profile still need qualification.
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
 - Extend the browser with typed inputs, reruns, graph navigation, artifacts
-  and durable submission recovery across reloads.
+  and submission recovery after losing the browser session.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection

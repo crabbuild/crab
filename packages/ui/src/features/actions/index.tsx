@@ -1,5 +1,11 @@
 import { Logs } from "./logs";
-import { useState } from "react";
+import {
+  confirmedRun,
+  dispatchJournal,
+  fitsDispatchLimit,
+  type Submission,
+} from "./dispatch";
+import { useContext, useState } from "react";
 import {
   CheckCircle2,
   CircleDashed,
@@ -14,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
-import { useRequestLifetime } from "@/lib/request-lifetime";
+import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 
 interface Props {
@@ -139,10 +145,19 @@ function headers(repo: Repository, csrf: string) {
 function WorkflowForm({
   repo,
   csrf,
-  workflow,
+  path,
   commit,
-}: Props & { workflow: WorkflowFile; commit: string }) {
-  const [inputs, setInputs] = useState("{}");
+  submission,
+  change,
+}: Props & {
+  path: string;
+  commit: string;
+  submission?: Submission;
+  change: ReturnType<typeof dispatchJournal>["change"];
+}) {
+  const [inputs, setInputs] = useState(() =>
+    submission ? JSON.stringify(submission.body.inputs) : "{}",
+  );
   const [event, setEvent] = useState("workflow_dispatch");
   const [branch, setBranch] = useState("");
   const [activity, setActivity] = useState("opened");
@@ -151,11 +166,31 @@ function WorkflowForm({
   const [pending, setPending] = useState<"plan" | "dispatch">();
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState<string>();
-  const [submission, setSubmission] = useState<string>();
-  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => setPending(undefined),
+  });
+  function clear(request: Submission) {
+    try {
+      change(request, "remove");
+      setError(undefined);
+      return true;
+    } catch {
+      setError(
+        "Could not clear the saved request. Reload this tab and check run history.",
+      );
+      return false;
+    }
+  }
   async function submit(action: "plan" | "dispatch") {
     let body;
-    if (manual) {
+    let request: Submission | undefined;
+    if (submission) {
+      if (action !== "dispatch") return;
+      request = submission;
+      body = submission.body;
+    } else if (manual) {
       let values: unknown;
       try {
         values = JSON.parse(inputs);
@@ -166,14 +201,26 @@ function WorkflowForm({
         setError("Enter workflow inputs as a JSON object.");
         return;
       }
-      body =
-        action === "plan"
-          ? { event, inputs: values }
-          : {
-              submission_id: submission ?? crypto.randomUUID(),
-              expected_commit: commit,
-              inputs: values,
-            };
+      if (action === "plan") {
+        body = { event, inputs: values };
+      } else {
+        if (!crypto.randomUUID) {
+          setError("Use HTTPS or localhost to submit a workflow.");
+          return;
+        }
+        body = {
+          submission_id: crypto.randomUUID(),
+          expected_commit: commit,
+          inputs: values,
+        };
+        if (!fitsDispatchLimit(body)) {
+          setError(
+            "Reduce the inputs. The complete request must fit in 16 KiB.",
+          );
+          return;
+        }
+        request = { path, body };
+      }
     } else {
       if (action !== "plan") return;
       if (!branch.trim()) {
@@ -196,15 +243,21 @@ function WorkflowForm({
             : { event, base: branch, activity, changed_paths };
     }
     const lifetime = capture();
+    if (request) {
+      try {
+        change(request, submission ? "retry" : "save");
+      } catch {
+        setError(
+          "No request sent. Check tab storage and reload before trying again.",
+        );
+        return;
+      }
+    }
     setPending(action);
     setPreview(undefined);
     setError(undefined);
     try {
-      // A preview must never allocate a submission or change a retry identity.
-      if (body.submission_id) setSubmission(body.submission_id);
-      const file = encodeURIComponent(
-        workflow.path.slice(".github/workflows/".length),
-      );
+      const file = encodeURIComponent(path.slice(".github/workflows/".length));
       const response = await lifetime.fetch(
         endpoint(repo, `actions/workflows/${file}/${action}`),
         {
@@ -220,20 +273,23 @@ function WorkflowForm({
           reason: string;
           remediation: string;
         } = await lifetime.read(() => response.json());
-        setSubmission(undefined);
+        if (request && !submission && !clear(request)) return;
         setError(
           `${issue.path}${issue.line ? " line " + issue.line : ""} — ${issue.reason}. ${issue.remediation}`,
         );
         return;
       }
       if (!response.ok) {
-        if (action === "plan") throw new Error();
-        if (response.status < 500) setSubmission(undefined);
+        if (!request) throw new Error();
+        // A rejection on retry does not resolve the original lost response.
+        if (!submission && response.status === 409 && !clear(request)) return;
         setError(
           response.status === 409
-            ? "The workflow or branch changed. Refresh before dispatching."
+            ? submission
+              ? "The workflow or branch changed. Check run history before forgetting this request."
+              : "The workflow or branch changed. Refresh before dispatching."
             : response.status === 429
-              ? "The workflow queue is full. Try again later."
+              ? "The server is busy or the workflow queue is full. Try again later."
               : `Could not confirm submission (HTTP ${response.status}). Check run history before retrying.`,
         );
         return;
@@ -249,10 +305,11 @@ function WorkflowForm({
         setPreview(plan);
         return;
       }
-      const result: { run: { key: { run: string } } } = await lifetime.read(
-        () => response.json(),
-      );
-      navigate(repoHref(repo, { view: "actions", run: result.run.key.run }));
+      if (!request || response.status !== 202) throw new Error();
+      const result: unknown = await lifetime.read(() => response.json());
+      const run = confirmedRun(result, repo.id, request);
+      if (!run) throw new Error();
+      if (clear(request)) navigate(repoHref(repo, { view: "actions", run }));
     } catch {
       if (lifetime.current())
         setError(
@@ -288,10 +345,12 @@ function WorkflowForm({
           </select>
         </label>
         <p className="text-xs text-muted-foreground">
-          Uses the default branch definition at{" "}
-          <code>{commit.slice(0, 8)}</code>.{" "}
+          {submission
+            ? "Submitted at "
+            : "Uses the default branch definition at "}
+          <code title={commit}>{commit.slice(0, 8)}</code>.{" "}
           {manual
-            ? "Execution requires an approved runner."
+            ? "Execution requires an approved runner. This tab saves submitted inputs until confirmation. Keep secrets out of inputs."
             : "Preview only. This event cannot start a run here."}
         </p>
         {manual ? (
@@ -347,6 +406,12 @@ function WorkflowForm({
           </>
         )}
       </fieldset>
+      {submission && !pending && !error && (
+        <p role="status" className="text-sm">
+          Submission unconfirmed. Retry uses the original commit and inputs.
+          Check run history before starting a new run.
+        </p>
+      )}
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -362,7 +427,22 @@ function WorkflowForm({
                 : "Run workflow"}
           </Button>
         )}
-        {!submission && (
+        {submission ? (
+          <Button
+            variant="outline"
+            disabled={!!pending}
+            onClick={() => {
+              if (
+                window.confirm(
+                  "Forget this request? This does not cancel a run. Submitting again may start a duplicate.",
+                )
+              )
+                clear(submission);
+            }}
+          >
+            Forget submission
+          </Button>
+        ) : (
           <Button
             variant="outline"
             disabled={!!pending}
@@ -423,53 +503,98 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
         data.runs.some((r) => active(r.status)) ? 10000 : null,
     },
   );
+  const account = useContext(RequestIdentity);
+  const journal = dispatchJournal(account, repo.id);
+  const [records, setRecords] = useState(() => {
+    try {
+      return journal.read();
+    } catch {
+      return null;
+    }
+  });
+  const change: typeof journal.change = (request, operation) => {
+    const next = journal.change(request, operation);
+    setRecords(next);
+    return next;
+  };
+  const writer = repo.access === "write" && !repo.archived;
+  const saved = new Map(
+    (writer && records ? records : []).map((entry) => [entry.path, entry]),
+  );
+  // Keep the form open when a rejected request returns to editing.
+  const [expanded] = useState(() => new Set(saved.keys()));
+  const discovery = files.loading || files.error ? undefined : files.data;
+  const workflows = new Map(
+    (discovery?.diagnostic ? [] : discovery?.workflows)?.map((w) => [
+      w.path,
+      w.diagnostic,
+    ]),
+  );
+  // Recovery uses the captured revision even if discovery fails or the file disappears.
+  for (const path of saved.keys()) workflows.set(path, null);
   return (
     <div className="grid items-start gap-6 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
       <section className="grid min-w-0 gap-3">
         <h2 className="font-semibold">Workflows</h2>
+        {writer && !records && (
+          <p role="alert" className="text-sm">
+            Could not read saved submissions. Check tab storage and run history
+            before dispatching again.
+          </p>
+        )}
         <Result state={files}>
-          {(data) => (
-            <div className="divide-y rounded-lg border">
-              {data.diagnostic ? (
-                <p role="alert" className="p-3">
-                  {data.diagnostic.replaceAll("_", " ")}
-                </p>
-              ) : !data.workflows.length ? (
-                <p className="p-3 text-sm">
-                  Add a YAML workflow to <code>.github/workflows</code> on the
-                  default branch.
-                </p>
-              ) : (
-                data.workflows.map((w) => (
-                  <details key={w.path} className="wrap-anywhere text-sm">
-                    <summary className="cursor-pointer p-3 font-medium">
-                      {w.path.split("/").at(-1)}
-                    </summary>
-                    {w.diagnostic ? (
-                      <p role="alert" className="px-3 pb-3">
-                        {w.diagnostic.replaceAll("_", " ")}
-                      </p>
-                    ) : data.commit &&
-                      repo.access === "write" &&
-                      !repo.archived ? (
-                      <WorkflowForm
-                        key={data.commit}
-                        repo={repo}
-                        csrf={csrf}
-                        workflow={w}
-                        commit={data.commit}
-                      />
-                    ) : (
-                      <p className="px-3 pb-3">
-                        Dispatch requires write access to an active repository.
-                      </p>
-                    )}
-                  </details>
-                ))
-              )}
-            </div>
-          )}
+          {(data) =>
+            data.diagnostic ? (
+              <p role="alert" className="p-3">
+                {data.diagnostic.replaceAll("_", " ")}
+              </p>
+            ) : !data.workflows.length && !saved.size ? (
+              <p className="p-3 text-sm">
+                Add a YAML workflow to <code>.github/workflows</code> on the
+                default branch.
+              </p>
+            ) : null
+          }
         </Result>
+        {!!workflows.size && (
+          <div className="divide-y rounded-lg border">
+            {Array.from(workflows, ([path, diagnostic]) => {
+              const submission = saved.get(path);
+              const commit =
+                submission?.body.expected_commit ?? discovery?.commit;
+              return (
+                <details
+                  key={path}
+                  open={expanded.has(path)}
+                  className="wrap-anywhere text-sm"
+                >
+                  <summary className="cursor-pointer p-3 font-medium">
+                    {path.split("/").at(-1)}
+                  </summary>
+                  {diagnostic ? (
+                    <p role="alert" className="px-3 pb-3">
+                      {diagnostic.replaceAll("_", " ")}
+                    </p>
+                  ) : commit && writer ? (
+                    <WorkflowForm
+                      key={commit}
+                      repo={repo}
+                      csrf={csrf}
+                      path={path}
+                      commit={commit}
+                      submission={submission}
+                      change={change}
+                    />
+                  ) : (
+                    <p className="px-3 pb-3">
+                      Dispatch requires write access to an active repository.
+                    </p>
+                  )}
+                </details>
+              );
+            })}
+          </div>
+        )}
       </section>
       <section className="grid min-w-0 gap-3">
         <div className="flex items-center justify-between">
