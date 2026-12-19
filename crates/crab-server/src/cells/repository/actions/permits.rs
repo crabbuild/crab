@@ -253,7 +253,7 @@ impl Mutation for ExecutorPermit {
         // first because refill can choose another job in the same attempt.
         if released && !row.permitted.contains(&job) {
             let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-            ledger.release(1)?;
+            ledger.release(&row.run, 1)?;
             ledger.refill(ctx)?;
             schedule(ctx)?;
         }

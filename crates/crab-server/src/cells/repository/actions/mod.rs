@@ -40,6 +40,7 @@ struct State {
     format: u8,
     queued: u32,
     occupied: usize,
+    enrolled: usize,
     waiters: VecDeque<Key>,
     registry: Option<Registry>,
 }
@@ -101,6 +102,7 @@ pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
             format: 1,
             queued: 0,
             occupied: 0,
+            enrolled: 0,
             waiters: VecDeque::new(),
             registry: None,
         },
@@ -837,7 +839,13 @@ impl State {
                 .is_some_and(|r| r.epoch == row.run.owner_epoch)
     }
 
-    fn release(&mut self, count: usize) -> Result<()> {
+    fn release(&mut self, run: &Run, count: usize) -> Result<()> {
+        if run.enrollment.is_some() {
+            self.enrolled = self
+                .enrolled
+                .checked_sub(count)
+                .ok_or(Error::Invalid("Actions executor slot underflow"))?;
+        }
         self.occupied = self
             .occupied
             .checked_sub(count)
@@ -880,7 +888,8 @@ impl State {
             .retain(|_, job| job.is_none_or(|i| ready.contains(&i)));
         let previous = row.permitted.union(&row.executing).count();
         row.permitted.retain(|job| ready.remove(job));
-        self.release(previous - row.permitted.union(&row.executing).count())?;
+        let retained = row.permitted.union(&row.executing).count();
+        self.release(&row.run, previous - retained)?;
         row.waiting = ready;
         let eligible = self.eligible(&row, ctx.now_ms());
         // An update may have preempted delivery of surviving reservations.
@@ -910,14 +919,14 @@ impl State {
             if !self.eligible(&candidate, ctx.now_ms()) {
                 continue;
             }
-            // The planning quota can exceed the installed host capacity.
-            // Keep the waiter in place until the previous child retires. A
-            // Cellar refusal after a durable open would terminate this job.
-            if candidate.run.enrollment.is_some()
-                && self.occupied >= crate::cells::enrollment::EXECUTOR_SLOTS
-            {
-                self.waiters.push_front(next);
-                break;
+            // Planning-only grants consume queue capacity but never open a
+            // sandbox. Charge enrolled grants until both owners release them.
+            if candidate.run.enrollment.is_some() {
+                if self.enrolled >= crate::cells::enrollment::EXECUTOR_SLOTS {
+                    self.waiters.push_front(next);
+                    break;
+                }
+                self.enrolled += 1;
             }
             let job = candidate
                 .waiting
