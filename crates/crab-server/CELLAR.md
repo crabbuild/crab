@@ -55,7 +55,7 @@ The compiled application binds these Cell classes:
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
-| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual or push plan, job states, cancellation and queue expiry |
+| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual, push or pull request plan, job states, cancellation and queue expiry |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -202,11 +202,23 @@ or removing the profile. Never give a job the Docker socket or host keys.
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
    Only use this for a workflow present on the default branch. It selects
    one workflow and one branch. It cannot approve manual submissions.
-   Omitting `on_push` leaves the branch policy manual. For a workflow
+   Omitting both automatic triggers leaves the branch policy manual. For a workflow
    with `paths` or `paths-ignore`, include a matching `changed_paths`
    list in the preview. Automatic runs derive the actual paths from Git.
    See
    [trusted branch pushes](docs/checks.md#trusted-branch-pushes).
+
+   To test newly opened same-repository pull requests, preview
+   `{"event":"pull_request","base":"main","activity":"opened"}`
+   and sign its digest with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true}`.
+   Include matching paths in the preview when required. Choose one
+   automatic trigger per approval. A document enabling both is invalid.
+   **This allows arbitrary code from every same-repository PR head.**
+   Enable only where all branch writers are trusted to execute code.
+   The selected workflow and called workflows must match the default
+   branch. See [pull request openings](docs/checks.md#pull-request-openings).
+
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`
    to the detached 64-byte signature file path and `signing_key` to the

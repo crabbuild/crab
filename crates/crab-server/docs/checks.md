@@ -549,9 +549,36 @@ comparison exceeds its read budget, a path is not UTF-8 or more than
 300 file names changed. It never runs against a truncated list.
 Workflows without path filters do not require a comparison.
 
-Automatic capture excludes imports, tags and branch deletion. Pull
-request triggers and native required checks remain unsupported. Direct
-object-store writes bypass the server.
+Automatic push capture excludes imports, tags and branch deletion.
+Direct object-store writes bypass the server.
+
+### Pull request openings
+
+A separate [signed approval](../CELLAR.md#actions-executor-enrollment)
+with `trusted_branch.on_pull_request` enables the `opened` activity,
+including draft PRs. Use only in repositories where **all branch writers
+are trusted to run code**. The base must be the approved default branch.
+Forks, reopened PRs, subsequent pushes and retargeting do not trigger
+this policy. An operator must opt in separately from push execution.
+
+Crab records the PR version and both tips when creating the PR. A worker
+builds a private two-parent merge and checks the current PR and branch
+tips before admission. Conflicts, stale comparisons and a changed
+workflow or called workflow cannot start a job. A full Actions queue
+skips admission without blocking PR creation. A run requires a matching
+signed plan. Path filters use the common ancestor and proposed head with
+the same 300-path limit as push filters.
+
+The checkout and `github.sha` use the tested merge commit. Step expressions
+also support `github.ref` (`refs/pull/<number>/merge`), `github.ref_name`,
+`github.event.action`, `github.event.number`, `github.event.pull_request.base.sha`
+and `github.event.pull_request.head.sha`. The ref is a workflow context
+value. Git clients cannot fetch a public branch with that name.
+
+Open the PR’s **Checks** tab to follow the run on the proposed head.
+The check summary names the tested merge and both parents. The run links
+back to the PR. A later base change can make this comparison stale.
+These checks are advisory and cannot authorize a merge.
 
 ### Native push checks
 
@@ -573,8 +600,8 @@ If all 100 check slots for a commit are occupied and a new slot is
 needed, the Actions tab shows `check_limit`. No job starts and existing
 checks stay intact. The Git push has already completed.
 
-These checks are advisory. Only an approved branch push can produce one.
-They do not test the prospective pull request merge or enforce a merge gate.
+Push checks are advisory. They cover the pushed branch tip only.
+Neither push nor PR runs satisfy a required check.
 
 ### Browse native runs
 
@@ -602,7 +629,7 @@ automatic push or pull request execution or publish a required check.
 run UUID order and `next`. Pass the last page's non-null `next` as
 `before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
 The response excludes prior ownership epochs. Each summary includes
-the trigger (`push` or `workflow_dispatch`), workflow path, ref, exact commit, admission time, attempt, status
+the trigger (`push`, `pull_request` or `workflow_dispatch`), workflow path, ref, exact commit, admission time, attempt, status
 and execution eligibility. `executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
