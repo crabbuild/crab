@@ -951,7 +951,9 @@ test("native Actions retries the same submission and shows job logs and cancella
         json: { commit: oid, matched: false, plan_digest: null, jobs: [] },
       });
     }
-    if (body.event === "pull_request") {
+    if (body.event === "merge_group") {
+      expect(body).toEqual({ event: "merge_group", base: "main" });
+    } else if (body.event === "pull_request") {
       expect(body).toEqual({
         event: "pull_request",
         base: "main",
@@ -1080,6 +1082,11 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.getByLabel("Changed paths").fill("src/main.rs");
   await page.getByRole("button", { name: "Preview jobs" }).click();
   await expect(preview.getByText("Needs build[0]")).toBeVisible();
+  await event.selectOption("merge_group");
+  await expect(preview).toHaveCount(0);
+  await expect(page.getByLabel("Changed paths")).toHaveCount(0);
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText("Plan digest")).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 720 });
   await event.selectOption("workflow_dispatch");
   await expect(preview).toHaveCount(0);

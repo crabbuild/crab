@@ -38,7 +38,7 @@ interface Source {
 }
 interface Summary extends Source {
   id: string;
-  trigger: "push" | "pull_request" | "workflow_dispatch";
+  trigger: "push" | "merge_group" | "pull_request" | "workflow_dispatch";
   status: string;
   execution_enabled: boolean;
 }
@@ -55,7 +55,12 @@ interface Job {
 interface Detail {
   run: Source & {
     push: { previous: string | null } | null;
-    pull?: { number: number; base_oid: string; head_oid: string };
+    pull?: {
+      number: number;
+      activity?: string | { merge_group: { publication: { prefix: string } } };
+      base_oid: string;
+      head_oid: string;
+    };
   };
   status: string;
   jobs?: Job[];
@@ -176,7 +181,8 @@ function WorkflowForm({
         return;
       }
       // Spaces can be part of a Git filename. Ignore only blank lines.
-      const names = paths.split("\n").filter(Boolean);
+      const names =
+        event === "merge_group" ? [] : paths.split("\n").filter(Boolean);
       if (names.length > 300) {
         setError("A preview accepts up to 300 changed paths.");
         return;
@@ -185,7 +191,9 @@ function WorkflowForm({
       body =
         event === "push"
           ? { event, branch, changed_paths }
-          : { event, base: branch, activity, changed_paths };
+          : event === "merge_group"
+            ? { event, base: branch }
+            : { event, base: branch, activity, changed_paths };
     }
     const lifetime = capture();
     setPending(action);
@@ -276,6 +284,7 @@ function WorkflowForm({
             <option value="workflow_dispatch">Manual dispatch</option>
             <option value="push">Push preview</option>
             <option value="pull_request">Pull request preview</option>
+            <option value="merge_group">Merge queue preview</option>
           </select>
         </label>
         <p className="text-xs text-muted-foreground">
@@ -320,19 +329,21 @@ function WorkflowForm({
                 </select>
               </label>
             )}
-            <label className="grid gap-1">
-              Changed paths
-              <Textarea
-                value={paths}
-                className="font-mono"
-                spellCheck={false}
-                placeholder="src/main.rs"
-                onChange={(e) => setPaths(e.target.value)}
-              />
-              <span className="text-xs text-muted-foreground">
-                For path filters, list every changed file, one per line.
-              </span>
-            </label>
+            {event !== "merge_group" && (
+              <label className="grid gap-1">
+                Changed paths
+                <Textarea
+                  value={paths}
+                  className="font-mono"
+                  spellCheck={false}
+                  placeholder="src/main.rs"
+                  onChange={(e) => setPaths(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  For path filters, list every changed file, one per line.
+                </span>
+              </label>
+            )}
           </>
         )}
       </fieldset>
@@ -494,6 +505,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                               {
                                 push: "Push",
                                 pull_request: "Pull request",
+                                merge_group: "Merge queue",
                                 workflow_dispatch: "Manual dispatch",
                               }[r.trigger]
                             }
@@ -605,10 +617,29 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                         >
                           Pull request #{data.run.pull.number}
                         </Link>
-                        {" · Merge of base "}
-                        <code title={data.run.pull.base_oid}>
-                          {data.run.pull.base_oid.slice(0, 8)}
-                        </code>
+                        {typeof data.run.pull.activity === "object" ? (
+                          <>
+                            {" · Queue candidate on "}
+                            <code
+                              title={
+                                data.run.pull.activity.merge_group.publication
+                                  .prefix
+                              }
+                            >
+                              {data.run.pull.activity.merge_group.publication.prefix.slice(
+                                0,
+                                8,
+                              )}
+                            </code>
+                          </>
+                        ) : (
+                          <>
+                            {" · Merge of base "}
+                            <code title={data.run.pull.base_oid}>
+                              {data.run.pull.base_oid.slice(0, 8)}
+                            </code>
+                          </>
+                        )}
                         {" and head "}
                         <code title={data.run.pull.head_oid}>
                           {data.run.pull.head_oid.slice(0, 8)}
