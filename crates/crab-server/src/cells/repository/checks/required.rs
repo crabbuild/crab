@@ -156,7 +156,10 @@ fn reports(
         .into_iter()
         .filter(|run| {
             let name = run.name.to_lowercase();
-            integrations::check_connection(&run.author.issuer, &run.author.subject).is_none()
+            // Native checks cannot satisfy a name-only requirement, even when
+            // a user deliberately picks the same context as the workflow.
+            run.author.issuer != super::native::ISSUER
+                && integrations::check_connection(&run.author.issuer, &run.author.subject).is_none()
                 && names.contains(&name)
                 && seen.insert(name)
         })

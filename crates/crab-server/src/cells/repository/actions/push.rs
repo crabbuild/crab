@@ -56,7 +56,7 @@ fn wake(at: i64, id: Uuid) -> String {
 }
 
 // Decide persists the event and charges capacity before exposing either the
-// user's ref or the two internal roots. A retry of Decide skips this step.
+// user's ref or the internal roots. A retry of Decide skips this step.
 pub(in crate::cells::repository) fn reserve(ctx: &mut Transaction<'_>, push: &Push) -> Result<()> {
     let binding = &push.binding;
     if !ctx

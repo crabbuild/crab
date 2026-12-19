@@ -193,6 +193,9 @@ impl Mutation for ExecutorPermit {
                     .executor
                     .map_or(run.deadline_ms, |host| host.expires_ms());
                 row.renew(ctx, job, 0, expiry)?;
+                if let Some(number) = row.check {
+                    native::publish(ctx, run, number, native::Phase::Running)?;
+                }
                 schedule(ctx)?;
             }
             (

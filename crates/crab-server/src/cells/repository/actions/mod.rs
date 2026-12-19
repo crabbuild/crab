@@ -7,6 +7,7 @@ pub(crate) mod retention;
 
 use crate::actions::plan::Change;
 
+use super::checks::native;
 use super::collaboration::lifecycle::{
     LifecycleStatus, PrepareLifecycleInput, PrepareLifecycleOutcome,
 };
@@ -199,6 +200,7 @@ struct Saved {
 pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
+    check: Option<u64>,
     status: String,
     pub source: retention::Source,
     source_wake: Option<i64>,
@@ -227,7 +229,7 @@ impl Entry {
         self.status != "queued"
     }
 
-    fn phase(&self) -> &str {
+    pub(crate) fn phase(&self) -> &str {
         if self.finished() {
             &self.status
         } else if self.cancelling() {
@@ -618,8 +620,16 @@ impl Admit {
         if run.enrollment.is_none() {
             run.queue_deadline_ms = now + 45_000;
         }
+        let mut check = None;
+        if run.push.is_some() {
+            check = native::reserve(ctx, &run)?;
+            if check.is_none() {
+                run.enrollment = None;
+            }
+        }
         let mut entry = Entry {
             run: run.clone(),
+            check,
             pending: true,
             status: "queued".into(),
             source: retention::Source::Retained,
@@ -635,6 +645,32 @@ impl Admit {
             stop: None,
             update: None,
         };
+        let receipt = if run.push.is_some() {
+            format!("actions/v1/push-receipts/{}", binding.submission)
+        } else {
+            binding.key()
+        };
+        ctx.put_document(
+            &receipt,
+            &Saved {
+                binding,
+                run: run.clone(),
+            },
+        )?;
+        if run.push.is_some() && check.is_none() {
+            // Preserve a visible admission failure without displacing another
+            // group owner, delivering work or leaving the push charged.
+            let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+            ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
+            entry.pending = false;
+            entry.status = "check_limit".into();
+            entry.schedule_source(ctx, Some(run.source_expires_ms))?;
+            ctx.put_document(STATE, &ledger)?;
+            ctx.put_document(&index(id), &entry)?;
+            super::advance_revision(ctx)?;
+            schedule(ctx)?;
+            return Ok(MutationResult::Success(Decision::Accepted(Box::new(run))));
+        }
         // A terminal capture has no pending work to replace a group owner.
         if let Some(policy) = &plan.concurrency
             && !plan.all_skipped()
@@ -654,18 +690,6 @@ impl Admit {
                 entry.unclaimed.insert(i, policy.group.clone());
             }
         }
-        let receipt = if run.push.is_some() {
-            format!("actions/v1/push-receipts/{}", binding.submission)
-        } else {
-            binding.key()
-        };
-        ctx.put_document(
-            &receipt,
-            &Saved {
-                binding,
-                run: run.clone(),
-            },
-        )?;
         ctx.put_document(&index(id), &entry)?;
         ctx.put_document(
             &outbox(id),
@@ -999,6 +1023,24 @@ impl Mutation for Finish {
                 ctx.delete_document(slot)?;
             }
             entry.groups.clear();
+            if let Some(number) = entry.check {
+                // An old run can finish after cancellation, grant expiry or
+                // path reuse. Preserve its outcome without publishing success.
+                let eligible = entry.stop.is_none()
+                    && ledger.registry.as_ref().is_some_and(|registry| {
+                        registry.epoch == run.owner_epoch
+                            && registry.workflows.get(&run.path) == Some(&run.workflow)
+                    })
+                    && ctx
+                        .executor
+                        .is_some_and(|host| host.authorizes(&run, ctx.now_ms()));
+                let conclusion = if status == "success" && !eligible {
+                    "ineligible"
+                } else {
+                    status.as_str()
+                };
+                native::publish(ctx, &run, number, native::Phase::Finished(conclusion))?;
+            }
             entry.status = status;
             let expires = entry.run.source_expires_ms;
             entry.schedule_source(ctx, Some(expires))?;
