@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { stageGitLfs } from "./git-lfs.mjs";
 import verifyNative from "./verify-native.cjs";
 import configureUpdater from "./configure-updater.cjs";
 import { createRequire } from "node:module";
@@ -22,19 +23,35 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     await mkdir(directory, { recursive: true });
     const extension = platform === "win32" ? ".exe" : "";
     const hashes = {};
-    for (const name of ["crab", "crab-desktop-agent", "crab-nfs-mount"]) {
+    for (const name of ["crab", "crab-desktop-agent", "crab-nfs-mount", "git-lfs"]) {
       const bytes = Buffer.from(`${name} ${platform} ${arch}`);
-      await writeFile(path.join(directory, `${name}${extension}`), bytes);
+      await writeFile(path.join(directory, `${name}${extension}`), bytes, { mode: 0o755 });
       hashes[`${name}${extension}`] = createHash("sha256").update(bytes).digest("hex");
     }
     await writeFile(path.join(directory, `git-remote-crab${extension}`), `crab ${platform} ${arch}`);
+    const license = "fixture license";
+    await writeFile(path.join(directory, "git-lfs-LICENSE.md"), license);
+    hashes["git-lfs-LICENSE.md"] = createHash("sha256").update(license).digest("hex");
     await writeFile(path.join(directory, "runtime.json"), JSON.stringify({ version: "2.0.0", platform, arch, hashes }));
     const context = { arch: index, electronPlatformName: platform, packager: { projectDir: root, appInfo: { version: "2.0.0" } } };
     await verifyNative(context);
+    for (const file of [`git-lfs${extension}`, "git-lfs-LICENSE.md"]) {
+      const original = await readFile(path.join(directory, file));
+      await writeFile(path.join(directory, file), "stale");
+      await assert.rejects(verifyNative(context), /checksum mismatch: git-lfs/);
+      await writeFile(path.join(directory, file), original);
+    }
     await writeFile(path.join(directory, `crab${extension}`), "stale CLI");
     await assert.rejects(verifyNative(context), /checksum mismatch/);
   });
 }
+
+test("rejects a mismatched Git LFS archive before extraction", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "crab-lfs-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.mock.method(globalThis, "fetch", async () => new Response("unexpected archive"));
+  await assert.rejects(stageGitLfs(directory), /Git LFS checksum mismatch/);
+});
 
 for (const platform of [Platform.MAC, Platform.WINDOWS, Platform.LINUX]) {
   for (const channel of ["latest", "alpha"]) {

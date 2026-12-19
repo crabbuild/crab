@@ -1,4 +1,4 @@
-const { readFileSync } = require("node:fs");
+const { accessSync, constants, readFileSync } = require("node:fs");
 const { createHash } = require("node:crypto");
 const path = require("node:path");
 const { Arch } = require("builder-util");
@@ -14,9 +14,10 @@ module.exports = async context => {
     throw new Error("Desktop runtime does not match the package version, OS and architecture. Run build:agent on the target runner.");
   }
   const extension = platform === "win32" ? ".exe" : "";
-  for (const name of ["crab", "crab-nfs-mount", "crab-desktop-agent", "git-remote-crab"]) {
-    const file = `${name}${extension}`;
-    const expected = runtime.hashes[name === "git-remote-crab" ? `crab${extension}` : file];
+  const binaries = ["crab", "crab-nfs-mount", "crab-desktop-agent", "git-remote-crab", "git-lfs"].map(name => name + extension);
+  if (platform !== "win32") accessSync(path.join(directory, "git-lfs"), constants.X_OK);
+  for (const file of [...binaries, "git-lfs-LICENSE.md"]) {
+    const expected = runtime.hashes[file === `git-remote-crab${extension}` ? `crab${extension}` : file];
     const actual = createHash("sha256").update(readFileSync(path.join(directory, file))).digest("hex");
     if (!expected || actual !== expected) throw new Error(`Desktop runtime checksum mismatch: ${file}`);
   }

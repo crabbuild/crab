@@ -4,7 +4,7 @@ Electron desktop application in the Crab monorepo. The React renderer talks to
 Electron over context-isolated IPC. Electron supervises `crab-desktop-agent`,
 which uses native v2 SDK snapshots for remote reads, Git for local browsing, and
 the matching Crab CLI for writes, hydration, and workflow runs.
-The package includes the CLI, Git remote helper, NFS helper, and agent. An older
+The package includes the CLI, Git LFS, Git remote helper, NFS helper, and agent. An older
 CLI on the user's PATH cannot override the bundled runtime.
 
 ## Crab Server as a Git remote
@@ -22,8 +22,12 @@ Crab Server** to sign in for an existing checkout or check the active
 Desktop supplies credentials per Git command for matching HTTPS hosts.
 Signing out removes local CLI accounts and the CLI’s Git helper for that host.
 
-For large files install Git LFS and run `git lfs install`. With an active
-account, choose the pointer option at clone time to defer downloads. Use
+Desktop includes Git LFS. Install Git 2.31 or newer to use it. Desktop supplies
+the clean and smudge filters to its Git processes without changing your global
+Git configuration. Git LFS can install hooks in a checkout. If you also use
+that checkout outside Desktop, your external Git client needs Git LFS on its PATH.
+
+With an active account, choose the pointer option at clone time to defer downloads. Use
 **Hydrate** on selected files or **Crab: Hydrate All** in the command palette.
 Desktop downloads missing LFS objects from the signed-in HTTPS `origin` and
 verifies the bytes before replacing pointers. **Dehydrate** restores a
@@ -163,7 +167,10 @@ an in-checkout Cargo `target/` directory. Hosted CI uses its isolated runner
 scratch directory instead of the developer's Workspace volume.
 
 `build:agent` builds and stages the complete Rust runtime in
-`resources/native/<os>-<arch>/`. `build:renderer` emits `dist/` and
+`resources/native/<os>-<arch>/`. The native build also downloads the pinned
+[Git LFS release](https://github.com/git-lfs/git-lfs/releases/tag/v3.8.1) and
+its license, verifies their SHA-256 hashes, and stages both in that directory.
+`build:renderer` emits `dist/` and
 `build:electron` emits `dist-electron/`. `build` runs all three.
 On Linux and macOS, `build:agent` also exports checksummed CLI/agent release
 assets under `release/remote-runtime/`. The release assembler requires every

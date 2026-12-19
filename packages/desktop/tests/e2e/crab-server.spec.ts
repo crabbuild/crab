@@ -1,10 +1,11 @@
 import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { packagedExecutable } from "./packaged-app";
+import { call, packagedExecutable } from "./packaged-app";
 
 test("Crab Server clones into Files and syncs the local checkout from Git", async () => {
   test.setTimeout(120_000);
@@ -31,11 +32,17 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     git(source, "commit", "-m", "Initial");
     git(root, "clone", "--bare", source, bare);
 
-    app = await electron.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + join(root, "profile")], env });
+    writeFileSync(join(root, "git-lfs"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    app = await electron.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + join(root, "profile")], env: { ...env, PATH: root + delimiter + process.env.PATH } });
     const page = await app.firstWindow();
     const button = (name: string) => page.getByRole("button", { name, exact: true });
     await button("Skip").click();
     await button("No thanks").click();
+    // The window opens before the native sidecar. Wait for Git operations
+    // to be available before checking the signed-out clone error.
+    await expect.poll(async () => {
+      try { return (await call(page, "ping", {})).pong; } catch { return undefined; }
+    }, { timeout: 40_000 }).toBeTruthy();
     await expect(button("Crab Server")).toHaveCount(0);
     await button("Clone Repository").click();
     await button("Crab Server").click();
@@ -72,6 +79,19 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     await sync("Git: Push");
     await expect.poll(() => git(bare, "rev-parse", "main")).toBe(git(checkout, "rev-parse", "HEAD"));
     expect(app.windows()).toHaveLength(1);
+
+    // An empty global LFS configuration must still stage a pointer. A failing
+    // PATH entry makes accidental reliance on the host's git-lfs visible.
+    const globalBefore = readFileSync(env.GIT_CONFIG_GLOBAL);
+    const payload = Buffer.alloc(4096, 42);
+    const oid = createHash("sha256").update(payload).digest("hex");
+    writeFileSync(join(checkout, ".gitattributes"), "*.bin filter=lfs -text\n");
+    writeFileSync(join(checkout, "model.bin"), payload);
+    await call(page, "open_local", { repo_id: "lfs-stage", path: checkout });
+    await call(page, "git_add_paths", { repo_id: "lfs-stage", paths: ["model.bin"] });
+    expect(git(checkout, "show", ":model.bin")).toContain("oid sha256:" + oid);
+    expect(readFileSync(join(checkout, ".git", "lfs", "objects", oid.slice(0, 2), oid.slice(2, 4), oid))).toEqual(payload);
+    expect(readFileSync(env.GIT_CONFIG_GLOBAL)).toEqual(globalBefore);
   } finally {
     await app?.close();
     rmSync(root, { recursive: true, force: true });

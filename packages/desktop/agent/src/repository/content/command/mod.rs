@@ -126,7 +126,7 @@ pub(super) async fn fetch_server_lfs(root: &Path, pointer: &[u8], scope: &ReadSc
     .await?;
     if !result.status.success() {
         return Err(AgentError::Other(
-            "Unable to download this object. Check Git LFS installation and Crab Server access."
+            "Unable to download this Git LFS object. Check your connection and Crab Server access."
                 .into(),
         ));
     }

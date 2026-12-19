@@ -17,7 +17,7 @@ import { FileTransfers, isFileTransfer } from "./file-transfers";
 import { MediaResources } from "./media";
 import { registerAppShutdown } from "./app-shutdown";
 import { StorageConnections } from "./storage-connections";
-import { nativeBinaries } from "./native-binaries";
+import { nativeBinaries, withGitLfs } from "./native-binaries";
 import { loadEnvGlobal,loadEnvLayered } from "./env-loader";
 import { getUserShellBaseEnv } from "./env/userShellEnv";
 import { SidecarManager,registerSidecarIpc } from "./sidecars";
@@ -253,7 +253,7 @@ function agentEnvFor(level: MainSettings["agentLogLevel"]): NodeJS.ProcessEnv {
   }
   env.PATH = [...pathSet].join(path.delimiter);
 
-  return env;
+  return withGitLfs(env);
 }
 
 async function createWindow() {

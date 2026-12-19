@@ -12,10 +12,16 @@ pub(super) async fn prepare_transfer(root: &Path, scope: &ReadScope, hydrate: bo
         if filter.status.success() && filter.stdout.starts_with(b"git-lfs filter-process") {
             return Ok(());
         }
+        if !filter.status.success() {
+            let clean = git_output(root, &["config", "--get", "filter.lfs.clean"], scope).await?;
+            if clean.status.success() && clean.stdout.starts_with(b"git-lfs clean") {
+                return Ok(());
+            }
+        }
         if shellout::signed_in(String::from_utf8(origin.stdout)?.trim()).await? {
             if hydrate {
                 return Err(AgentError::Other(
-                    "Run git lfs install before hydrating Crab Server files.".into(),
+                    "The configured Git LFS filter is incompatible with Crab Server.".into(),
                 ));
             }
             return Ok(());

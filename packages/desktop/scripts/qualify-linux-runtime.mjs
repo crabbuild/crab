@@ -32,6 +32,7 @@ ${install} </dev/null >&2
 printf '%s\\n' 'Checking runtime versions and initializing the repository' >&2
 test "$(/runtime/crab --version)" = "crab $CRAB_RUNTIME_VERSION"
 test "$(/runtime/crab-desktop-agent --version)" = "crab-desktop-agent $CRAB_RUNTIME_VERSION"
+/runtime/git-lfs version >&2
 mkdir /proof
 git init --quiet --template= --initial-branch=main /proof
 printf '%s\\n' 'Starting the sidecar' >&2

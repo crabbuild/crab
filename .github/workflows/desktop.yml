@@ -220,7 +220,7 @@ jobs:
           path: packages/desktop/release/remote-runtime/
       - name: Restore native executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x resources/native/${{ matrix.target }}/{crab,crab-nfs-mount,crab-desktop-agent,git-remote-crab}
+        run: chmod +x resources/native/${{ matrix.target }}/{crab,crab-nfs-mount,crab-desktop-agent,git-remote-crab,git-lfs}
       - name: Validate release version
         if: ${{ inputs.release }}
         env:
