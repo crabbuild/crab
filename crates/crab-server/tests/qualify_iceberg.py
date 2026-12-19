@@ -1447,6 +1447,21 @@ def native_scale(tables):
         assert scan["selected_files"] == 1025 and scan["remote_tasks"] == 2
         assert scan["manifests"] == 2 and scan["reads"] < 2200 and scan["task_replays"] == 0, scan
 
+        result, scan = query("SELECT id, COUNT(*) AS n FROM a GROUP BY id", "fragmented")
+        assert sorted((r["id"], r["n"]) for r in result) == [(i, 1) for i in range(1, 1025, 2)]
+        assert scan["manifests"] == 2 and scan["reads"] < 2200 and scan["task_replays"] == 0, scan
+        assert scan["remote_tasks"] == scan["remote_reducers"] == 2, scan
+
+        # A remainder-only partitioner routes all 9,600 partial groups to
+        # one reducer, exceeding the 256 KiB terminal checkpoint.
+        strided = tables.create_table("qualification.strided", schema=SCHEMA)
+        ids = range(0, 9600 * 12, 12)
+        for _ in range(3):
+            strided.append(pa.table({"id": ids}))
+        result, scan = query("SELECT id, COUNT(*) AS n, SUM(id) AS s FROM a GROUP BY id", "strided")
+        assert sorted((r["id"], r["n"], r["s"]) for r in result) == [(i, 3, i * 3) for i in ids]
+        assert scan["remote_tasks"] == scan["remote_reducers"] == 2 and scan["task_replays"] == 0, scan
+
         # One hot key appears in every mapper. Long independent keys force
         # external blocks even after compression. A local fallback cannot pass.
         schema = pa.schema([("k", pa.string())])
@@ -1460,6 +1475,17 @@ def native_scale(tables):
         sql = "SELECT COUNT(*) AS n FROM a JOIN b ON a.k = b.k"
         result, scan = query(sql, *sides)
         assert result == [{"n": 3 * 29500 + 1500 ** 2}], result
+        assert scan["remote_tasks"] == scan["remote_reducers"] == 2, scan
+        assert scan["checkpoint_bytes"] > 9 * 256 * 1024 and scan["task_replays"] == 0, scan
+
+        # Concentrate 84,000 of 90,000 probe rows on one dimension key.
+        # Only one build row matches, so skew dominates the shuffle cost.
+        skew = tables.create_table("qualification.skew", schema=schema)
+        hot = hashlib.sha512(b"0/0").hexdigest()
+        for _ in range(3):
+            skew.append(pa.table({"k": [hot] * 28000 + ["missing"] * 2000}, schema=schema))
+        result, scan = query(sql, "skew", "right_keys")
+        assert result == [{"n": 84000}], result
         assert scan["remote_tasks"] == scan["remote_reducers"] == 2, scan
         assert scan["checkpoint_bytes"] > 9 * 256 * 1024 and scan["task_replays"] == 0, scan
 

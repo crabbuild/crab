@@ -77,10 +77,45 @@ buffer in memory. Each task fetches and decodes its assigned columns. The
 reported bytes measure logical reads and exclude manifest I/O. They do not
 measure cold storage throughput or the size of a unique resident dataset.
 
-Distributed scalar tasks now admit 2 GiB each, up to 32 GiB for 16 slots
-before retries. The 45-second job deadline still applies. Map-side grouping
-reduces low-cardinality exchange but leaves a four-way, bounded Cell shuffle
-for raw joins and high-cardinality keys. Duplicate delete reads remain costly.
+## External exchange, assignment reuse and background execution
+
+The following checks used the authenticated endpoint, real worker processes
+and local test stores on the same Mac. The tests check remote acknowledgements
+and reject local fallback or replay. The bytes below exclude Cell replication.
+
+| Trial | Observation |
+| --- | --- |
+| Two hosts, filtered background count and sum | HTTP 202, followed by completed history and a successful Arrow download in 115.67 seconds. The scan read 40,954,920,000 bytes (38.14 GiB) in 3,600 reads across 600 keys and 2,400 groups. The peer processed 1,200 groups. Excluding zero left 5,033,162,400 rows with sum 5,277,653,296,742,400. |
+| Three hosts, same 100,001 equality keys over 1,025 files | The coordinator planned two manifests once. Total reads fell from 4,109 to 2,053 and bytes from 4,456,589 to 1,894,163. The count and sum remained 512 and 262,144. Grouping returned each surviving odd ID exactly once with the same read counts. |
+| Three hosts, 88,500 unique strings and one key repeated 1,500 times per side | The join counted 2,338,500 pairs. Two peer scans and two peer reducers acknowledged work. The maps checkpointed 23,404,084 bytes, exceeding the 2,359,296-byte Cell-only limit for three slots. |
+
+The strided integer case returned 9,600 distinct groups with exact counts
+and sums. Every ID was divisible by 12. Both peer reducers acknowledged
+work. With 84,000 of 90,000 probe rows on one dimension key, the skewed
+join returned exactly 84,000 matches with 22,860,368 raw shuffle bytes and
+12,117,798 checkpoint bytes. Both queries completed without a replay.
+
+During a concurrent build, one 1.2 GiB foreground checksum returned the
+correct result in 36.37 seconds but failed the distribution check. Neither
+peer acknowledged and the coordinator replayed both tasks. Repeating
+against the same committed files took 4.83 seconds with both peers and no
+replays. A fresh full run after the build also passed, with both peers and
+no replays in 2.76 seconds. The metrics do not distinguish admission refusal from timeout
+or another peer failure. Count retries in any capacity or cost trial.
+
+The two-host scan shares immutable backing bytes like the ten-host fixture.
+It crosses the original 45-second deadline and the 90-second lease boundary.
+It provides no evidence of cold throughput or sustained multi-tenant capacity.
+The map barrier test checks one verification GET per private PUT and one
+range GET with zero HEADs for a reducer. It rejects a wrong range and checks
+that a stale owner cannot remove a successor's blocks.
+
+Background scalar tasks divide 128 GiB before retries with at most 24 GiB
+per task. Foreground scalar tasks retain 2 GiB each. The four-way exchange
+still caps a map bucket at 8 MiB and a terminal reducer at 256 KiB. A single
+hot key cannot span reducers. Joins, split files and oversized or unbound
+assignments can still repeat delete verification.
+
 V2 history receipts avoid merging the unchanged prefix again, while the
 number of HEADs and the inventory still grow with history. The current
 compactor can fall behind continuous writes and GC still requires table
@@ -146,11 +181,10 @@ and stale attempts without partial output.
 
 ## 2. Make long jobs fair, recoverable and pageable
 
-**Baseline.** [Both request modes](../../../crates/crab-server/src/iceberg/query/mod.rs)
-share a 45-second planning and execution deadline. The 15-second Unix worker
-CPU limit, 10-second peer RPC timeout, [90-second attempt lease and 15-minute
-retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
-need separate review. The local queue admits two
+**Current limits.** [Foreground and background jobs](../../../crates/crab-server/src/iceberg/query/mod.rs)
+have 45 and 300 seconds respectively. Background jobs have 210 seconds of
+Unix worker CPU and 240 seconds per peer RPC. The owner renews a
+[90-second lease within the 15-minute retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs). The local queue admits two
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
