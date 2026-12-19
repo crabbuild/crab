@@ -99,6 +99,7 @@ const PullRequests = lazy(() =>
     default: module.PullRequests,
   })),
 );
+const Actions = lazy(() => import("@/features/actions"));
 const ProjectsPage = lazy(() => import("@/features/projects"));
 const MilestonesPage = lazy(() => import("@/features/milestones"));
 const LabelsPage = lazy(() =>
@@ -770,6 +771,27 @@ function RepositoryPane({
             <h2>Repository access required</h2>
             <Link href={repoHref(repo)}>Browse the public code</Link>
           </div>
+        ) : view === "actions" ? (
+          <Suspense
+            fallback={
+              <div role="status" className="notice">
+                Loading actions…
+              </div>
+            }
+          >
+            <Actions
+              key={JSON.stringify([
+                repo.id,
+                route?.run,
+                identity?.issuer,
+                identity?.subject,
+              ])}
+              repo={repo}
+              csrf={csrf}
+              run={route?.run}
+              before={url.searchParams.get("before") ?? undefined}
+            />
+          </Suspense>
         ) : view === "forks" ? (
           <section
             aria-labelledby="repository-forks"
