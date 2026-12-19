@@ -49,19 +49,24 @@ pub(crate) fn signed(
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../../tests/actions/runsc/cleanup.rs"]
+mod cleanup;
+
+#[cfg(target_os = "linux")]
+pub(crate) use cleanup::docker;
+
+#[cfg(target_os = "linux")]
 pub(crate) fn image(tag: &str) -> String {
-    let result = std::process::Command::new("docker")
-        .args([
-            "--host",
-            "unix:///var/run/docker.sock",
-            "image",
-            "inspect",
-            "--format",
-            "{{.Id}}",
-            tag,
-        ])
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    docker(&["image", "inspect", "--format", "{{.Id}}", tag])
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn finish_host(info: cellar::sdk::NodeInfo) {
+    // Cellar 0.2.3 ResourceNames::new with no explicit namespace. The
+    // test node has a private state path, even when node names are reused.
+    let mut key = Sha256::new();
+    key.update(info.node.as_bytes());
+    key.update(b"\0state:");
+    key.update(info.data_dir.as_os_str().as_encoded_bytes());
+    cleanup::finish_test_host(&format!("{:x}", key.finalize())).await;
 }

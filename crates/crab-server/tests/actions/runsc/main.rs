@@ -10,11 +10,13 @@ use std::{
     sync::OnceLock,
 };
 
+mod cleanup;
 mod executor;
 mod host;
 #[path = "../../../cellar-javascript/tests/support/native.rs"]
 mod native;
 mod sandbox;
+use cleanup::{docker, finish_test_host};
 use host::start;
 
 struct App(Arc<dyn SandboxExecutor>);
@@ -653,22 +655,6 @@ impl Cell for Parent {
     }
 }
 
-// Cellar owns child lifecycle. Only disposable host networks are removed by
-// the fixture, after shutdown and the late-helper observation window.
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker")
-        .args(["--host", "unix:///var/run/docker.sock"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Allocation {
     group: std::path::PathBuf,
@@ -1145,8 +1131,8 @@ async fn stop_local(node: Node, host: &str) {
     // Local SQLite has no replica or fleet wake index. Preserve drains the
     // local owner. The two-node fleet test separately proves real handoff.
     let result = node.shutdown(ShutdownMode::Preserve).await;
-    finish_test_host(host).await;
     assert_stopped(result.unwrap(), ShutdownMode::Preserve, false);
+    finish_test_host(host).await;
 }
 
 fn jobs(image: &str) -> String {
@@ -1388,53 +1374,6 @@ async fn retire(
         result["outcome"]
     );
     stop_local(node, &allocation.host).await;
-}
-
-async fn finish_test_host(host: &str) {
-    assert!(host.len() == 64 && host.bytes().all(|c| c.is_ascii_hexdigit()));
-    // The daemon can finish an in-flight create after the first empty list.
-    // Watch for late helpers through Cellar's ten-second cleanup budget.
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let remaining = docker(&[
-            "ps",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            &format!("label=cellar.host={host}"),
-            "--format",
-            "{{.ID}} {{.State}} {{.Image}}",
-        ]);
-        assert!(
-            remaining.is_empty(),
-            "Cellar resources after shutdown: {remaining}"
-        );
-        if std::time::Instant::now() >= until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    // Cellar retains the two bridges for a restart. These test hosts have
-    // unique temporary state directories and will never reopen after this point.
-    let filter = format!("label=cellar.host={host}");
-    let networks = || docker(&["network", "ls", "--no-trunc", "-q", "--filter", &filter]);
-    let prefix = format!("cellar-{}", &host[..24]);
-    for id in networks().lines() {
-        let data: Vec<Value> = serde_json::from_str(&docker(&["network", "inspect", id])).unwrap();
-        let network = &data[0];
-        assert_eq!(network["Id"], id);
-        assert_eq!(network["Labels"]["cellar.host"], host);
-        assert_eq!(network["Containers"], json!({}));
-        let suffix = if network["Internal"].as_bool().unwrap() {
-            "-internal"
-        } else {
-            ""
-        };
-        assert_eq!(network["Name"], format!("{prefix}{suffix}"));
-        assert_eq!(docker(&["network", "rm", id]), id);
-    }
-    assert!(networks().is_empty());
 }
 
 // Only the subprocess can reach these fault points. Exit without running

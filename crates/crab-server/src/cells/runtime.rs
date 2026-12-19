@@ -522,11 +522,19 @@ impl TestRuntime {
         let Some(node) = self.node.lock().await.take() else {
             return Ok(());
         };
+        #[cfg(target_os = "linux")]
+        let host = self.executor.as_ref().map(|_| node.info().clone());
         let outcome = node
             .shutdown(cellar::sdk::ShutdownMode::Preserve)
             .await
             .map_err(Error::sdk)?;
         finish_shutdown(outcome)?;
+        // Only this disposable host has no restart. Keep its recovery
+        // directory until the SDK drain and container checks both succeed.
+        #[cfg(target_os = "linux")]
+        if let Some(info) = host {
+            crate::tests::actions::finish_host(info).await;
+        }
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())

@@ -430,10 +430,10 @@ fn api_routes_to_runner_and_retires_at_capacity() {
             Err(error) => Err(error),
         };
         let runner_stop = runner.shutdown(ShutdownMode::Preserve).await;
-        finish_test_host(&allocation.host).await;
         assert_stopped(api_stop.unwrap(), ShutdownMode::Handoff, true);
-        assert_eq!(retired["state"], "deleted");
         assert_stopped(runner_stop.unwrap(), ShutdownMode::Preserve, true);
+        finish_test_host(&allocation.host).await;
+        assert_eq!(retired["state"], "deleted");
         assert_eq!(
             serde_json::from_slice::<Value>(&recovered.unwrap()).unwrap(),
             retired
@@ -585,8 +585,8 @@ fn handoff(cancel: bool) {
         assert_absent(&id);
         assert!(!original.group.try_exists().unwrap());
         let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();
-        finish_test_host(&original.host).await;
         assert_stopped(stopped, ShutdownMode::Preserve, true);
+        finish_test_host(&original.host).await;
         let expected: Value = serde_json::from_slice(&fs::read("witness").unwrap()).unwrap();
         assert_eq!(owner, "runner");
         assert_eq!(live, id);
