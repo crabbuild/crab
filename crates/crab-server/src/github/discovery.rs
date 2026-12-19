@@ -75,6 +75,9 @@ async fn browse(
     let allowed: &[&str] = match resource.as_str() {
         "tree" => &["rev", "path", "path_hex", "cursor", "limit"],
         "blob" => &["rev", "path", "path_hex"],
+        // Use the native commit-pinned stream. Browser CDN redirects and
+        // arbitrary object IDs must remain unavailable to bearer clients.
+        "crab-content" | "lfs-content" => &["rev", "path_hex"],
         "code-search" => &[
             "q",
             "kind",

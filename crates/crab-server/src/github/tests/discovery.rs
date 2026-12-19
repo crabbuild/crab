@@ -41,6 +41,8 @@ async fn discovery_requires_repo_scope_and_keeps_work_cursors_bound_to_the_query
         "/crab/search/code?q=report",
         "/crab/status",
         "/crab/repos/alice/project/browse/tree",
+        "/crab/repos/alice/project/browse/crab-content",
+        "/crab/repos/alice/project/browse/lfs-content",
     ] {
         assert_eq!(
             rest(&h, &limited, Method::GET, path, None).await.status(),
@@ -89,6 +91,8 @@ async fn discovery_requires_repo_scope_and_keeps_work_cursors_bound_to_the_query
     for path in [
         "/crab/search/secrets",
         "/crab/repos/alice/project/browse/settings",
+        "/crab/repos/alice/project/browse/crab-content?download=true",
+        "/crab/repos/alice/project/browse/lfs-content?oid=abc",
     ] {
         assert_eq!(
             rest(&h, &key, Method::GET, path, None).await.status(),

@@ -129,7 +129,7 @@ no retargeting instructions. A cleanup failure leaves the merge in place.
 These GET routes require the `repo` scope. They delegate to the
 [native read APIs](repository-apis.md) and preserve their page boundaries,
 access checks, indexing responses and cursor validation.
-The three repository browse routes use the exact repository authorized
+The repository browse routes use the exact repository authorized
 at ingress.
 
 They bind the delegated read to its UUID and recheck current
@@ -140,6 +140,8 @@ or load branch settings to resolve an address.
 | --- | --- |
 | `repos/{owner}/{repo}/browse/tree` | Optional `rev`, `path` or `path_hex`, `limit` and `cursor`. Returns commit, directory OID, entries and `next`. |
 | `repos/{owner}/{repo}/browse/blob` | Supply the file path and use the directory's commit for `rev` to pin the download. Returns `application/octet-stream`. |
+| `repos/{owner}/{repo}/browse/crab-content` | Supply a full commit ID in `rev` and the Git path in `path_hex` to stream the file behind a native Crab/Xet pointer. |
+| `repos/{owner}/{repo}/browse/lfs-content` | Supply a full commit ID in `rev` and `path_hex` to stream the file behind a Git LFS pointer. |
 | `repos/{owner}/{repo}/browse/code-search` | Search a repository with `q`, optional `rev`, `path`, `kind`, `case_sensitive`, `limit` and `cursor`. |
 | `search/code` | Search default branches with `q`, optional `directory`, `kind`, `case_sensitive`, `organization` and `cursor`. Groups carry pinned commits. |
 | `search/repos` | Paged catalog search with `q`, `limit` and `after`. |
