@@ -7,7 +7,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -16,8 +16,10 @@ pub(crate) struct Observation {
     pub steps: BTreeMap<String, Step>,
     pub env: BTreeMap<String, String>,
     pub runner: BTreeMap<String, String>,
-    // None means the executor supplied no inventory. An empty complete
-    // inventory is the only evidence that no workspace files exist.
+    // No files means no evidence. A scope restricts which absent files
+    // the evaluator can prove missing from this observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_suffixes: Option<BTreeSet<String>>,
     pub files: Option<BTreeMap<String, [u8; 32]>>,
 }
 
@@ -83,6 +85,12 @@ impl Observation {
             if !super::checkout_path(pattern) {
                 return Err("invalid hashFiles pattern");
             }
+            if include
+                && let Some(scope) = &self.file_suffixes
+                && !condition::hash_suffix(pattern).is_some_and(|s| scope.contains(s))
+            {
+                return Err("incomplete workspace inventory");
+            }
             let glob = event::compile(pattern)?;
             for (flag, path) in selected.iter_mut().zip(files.keys()) {
                 if !super::checkout_path(path) {
@@ -111,6 +119,7 @@ pub(crate) struct Instruction {
     pub step: Option<Fields>,
     id: Option<String>,
     pub count: usize,
+    file_suffixes: Option<BTreeSet<String>>,
     #[serde(skip)]
     pub output_files: bool,
 }
@@ -173,7 +182,10 @@ impl Plan {
                 {
                     return Err("checkout requires contents read permission");
                 }
+                let steps = job["steps"].as_array().ok_or("missing steps")?;
+                let consumer = steps.get(index + 1).unwrap_or(&job["outputs"]);
                 prepared = Some(Instruction {
+                    file_suffixes: condition::hash_suffixes(consumer),
                     step,
                     id: job["steps"][index]["id"].as_str().map(str::to_owned),
                     output_files: job["outputs"].as_object().is_some_and(|outputs| {
@@ -182,7 +194,7 @@ impl Plan {
                             .filter_map(Value::as_str)
                             .any(|s| s.to_ascii_lowercase().contains("hashfiles"))
                     }),
-                    count: job["steps"].as_array().ok_or("missing steps")?.len(),
+                    count: steps.len(),
                 });
             }
             Ok(())

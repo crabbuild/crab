@@ -8,9 +8,10 @@ use crab_remote_git::{
 use gix_hash::ObjectId;
 use std::collections::BTreeSet;
 
-const ENTRY_LIMIT: usize = 128;
-const BLOB_LIMIT: u64 = 2 * 1024 * 1024;
-const PACK_LIMIT: u64 = 512 * 1024;
+const ENTRY_LIMIT: usize = 2048;
+const DIRECTORY_LIMIT: usize = 128;
+const BLOB_LIMIT: u64 = 16 * 1024 * 1024;
+const PACK_LIMIT: u64 = 8 * 1024 * 1024;
 
 async fn select(
     git: &RemoteGitRepository,
@@ -21,34 +22,51 @@ async fn select(
     let mut objects = BTreeSet::from([commit, snapshot.root_tree_oid()]);
     let mut directories = vec![GitPath::root()];
     let mut entries = 0;
+    let mut trees = 0;
     let mut bytes = 0_u64;
     // Reject a large tree at the first overflowing page. Never enumerate
     // history or pull in blobs from another commit for a shallow checkout.
     while let Some(path) = directories.pop() {
-        let page = snapshot
-            .list_directory_with_metadata(
-                &path,
-                &PageRequest::new(ENTRY_LIMIT, None)?,
-                DirectoryMetadata::BlobSizes,
-                operation,
-            )
-            .await?;
-        entries += page.items.len();
-        if page.next.is_some() || entries > ENTRY_LIMIT {
-            return Ok(None);
-        }
-        for entry in page.items {
-            match entry.kind {
-                EntryKind::Tree => directories.push(entry.path),
-                EntryKind::Blob => {
-                    bytes = bytes.saturating_add(entry.size.unwrap_or(u64::MAX));
-                    if bytes > BLOB_LIMIT {
-                        return Ok(None);
-                    }
-                }
-                _ => return Ok(None),
+        let mut after = None;
+        loop {
+            // BlobSizes reads the bodies in a batch. Bound each batch even
+            // when a single directory fills the entire checkout allowance.
+            let page = snapshot
+                .list_directory_with_metadata(
+                    &path,
+                    &PageRequest::new(128, after)?,
+                    DirectoryMetadata::BlobSizes,
+                    operation,
+                )
+                .await?;
+            entries += page.items.len();
+            if entries > ENTRY_LIMIT || (entries == ENTRY_LIMIT && page.next.is_some()) {
+                return Ok(None);
             }
-            objects.insert(entry.oid);
+            for entry in page.items {
+                match entry.kind {
+                    EntryKind::Tree => {
+                        trees += 1;
+                        if trees > DIRECTORY_LIMIT || entry.path.components().count() > 16 {
+                            return Ok(None);
+                        }
+                        directories.push(entry.path);
+                    }
+                    EntryKind::Blob => {
+                        // Repeated blobs occupy space at every checked-out path.
+                        bytes = bytes.saturating_add(entry.size.unwrap_or(u64::MAX));
+                        if bytes > BLOB_LIMIT {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                objects.insert(entry.oid);
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
         }
     }
     Ok(Some(objects.into_iter().collect()))
@@ -65,8 +83,18 @@ pub(super) async fn pack(server: &Server, run: &Run) -> Result<Vec<u8>> {
     let _guard = cancel.clone().drop_guard();
     let permit = server.acquire_transfer(&cancel).await.map_err(Error::sdk)?;
     let result = async {
+        let options = RepositoryOptions::new(
+            Default::default(),
+            crab_remote_git::OperationLimits {
+                max_storage_requests: 512,
+                max_fetched_bytes: 64 * 1024 * 1024,
+                max_inflated_bytes: 128 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .map_err(Error::sdk)?;
         let (_view, git) = repo
-            .open_capsule_repository(server, RepositoryOptions::default(), &cancel)
+            .open_capsule_repository(server, options, &cancel)
             .await
             .map_err(Error::sdk)?;
         let operation = git

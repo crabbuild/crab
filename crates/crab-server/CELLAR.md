@@ -181,7 +181,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v3` |
+   | `profile` | `crab-steps-v4` |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
@@ -209,9 +209,10 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v3` profile runs up to eight steps in a shared workspace.
-It replaces the unreleased v2 profile. Review and sign the new profile
-before enabling it. The parent evaluates each step with the latest
+The `crab-steps-v4` profile runs up to eight steps in a shared workspace.
+Use fresh development Cells. The repository ledger now records the
+terminal status in place of a boolean. Review and sign a new approval
+before enabling the larger checkout and scoped inventory limits. The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
 A skipped named step records a skipped outcome. A later successful cleanup
@@ -224,8 +225,9 @@ against an adversarial workflow.
   the approved commit as a detached, shallow Git checkout. The server
   produces a pack from the retained commit and its tree. No remote,
   credentials or other history are installed. The native checkout
-  supports at most 128 tree entries including directories, 2 MiB of
-  Git blob data and a 512 KiB pack. The sandbox verifies the SHA-256
+  supports 2,048 tree entries including up to 128 directories, 16
+  directory levels, 16 MiB of blob content and an 8 MiB pack. Repeated
+  files count at every path. The sandbox verifies the SHA-256
   of the reassembled chunks before Git indexes the pack. Only regular
   files and directories qualify. It does not hydrate LFS or Xet pointers.
 - `actions/setup-node@v4` with `node-version: 22` runs the installed
@@ -273,15 +275,22 @@ still decide the job outcome. No command is resubmitted.
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining
 streams. Each step allows seven intermediate pages and a final page,
-with at most 4 MiB of input on each pipe. Crossing a limit fails
+with at most 4 MiB of input on each pipe. The job shares 16 MiB across
+all steps and both pipes. Managed evidence has a separate 512 KiB and
+256 frame ceiling per job, counted before acknowledgement. These
+limits do not bound Cellar's host-wide spool. Crossing a limit fails
 collection. Earlier pages stay available as incomplete evidence.
 The collector sends only byte counts and indexes into the approved lines.
 Other lines become `[redacted]`. Keep secrets out of the job, including
 approved literals. The observed line order and counts remain visible.
 Use only non-secret single-line
 `NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
-accepts up to 160 entries, eight directory levels, 4 MiB of regular file
-content and 32 KiB of serialized observations per step. Step outcomes,
+counts up to 2,304 workspace entries, 16 directory levels and 20 MiB
+of regular files, including generated files. For each observation it
+hashes up to 160 files and sends at most 32 KiB. Static `hashFiles`
+patterns narrow hashing to possible filename suffixes. Dynamic patterns
+and globs without a literal suffix need the full inventory. A step with
+no downstream file query still checks paths and sizes. Step outcomes,
 environment, runner and outputs together must fit 2 KiB. Job outputs
 using `hashFiles` require the final inventory to fit that same durable
 result budget. Other jobs drop file digests at completion. The inventory

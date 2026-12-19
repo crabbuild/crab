@@ -1911,7 +1911,12 @@ reads those observations to resolve job outputs, including step outputs,
 runner fields and `hashFiles`. An inventory contains only relative names
 and SHA-256 values from the executor. The server hashes the selected
 digests in lexical path order. No matches yield an empty string. Missing
-inventory fails evaluation. The supported patterns are the same bounded
+inventory fails evaluation. A static file query requests up to 32 literal
+suffixes from the following step or job outputs. The collector checks
+all file types and sizes, then sends only candidate hashes. The server
+rejects a query outside the reported scope and applies all glob and
+exclusion rules to the candidates. Dynamic or unbounded queries require
+all hashes. The supported patterns are the same bounded
 subset as path filters. Matrix outputs merge in frozen leg order. Local
 calls expose only their declared links.
 
@@ -1966,7 +1971,13 @@ The collector encodes only approved line indexes and redaction markers.
 [Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
 as commands run. ActionRun stores a checksummed manifest per job and
 at most 64 immutable pages. Each step allows 4 MiB per stream, seven
-256-line pages and one final page. A managed frame can contain multiple
+256-line pages and one final page. Raw output shares a 16 MiB limit
+across both streams and all steps. The collector charges incoming bytes
+and ActionRun checks cumulative receipts, counting each completed step
+once. The frame checkpoint charges up to 512 KiB for all observations
+and log pages in a job, with no additional charge on ack replay. This
+does not qualify aggregate spool space across jobs on Cellar 0.2.2.
+A managed frame can contain multiple
 pages or part of a page. Checkpoint it before provider acknowledgement.
 Consume one complete page and advance the saved byte position atomically.
 Only the final observation can release a new instruction. Stream drain
@@ -2390,11 +2401,13 @@ authority before launch. Only the approved tree reaches the sandbox.
 No repository credential crosses that boundary. Larger trees, nested
 checkouts, machine grants and their revocation remain open.
 
-Bound the transfer to 128 entries and 2 MiB of blob content. A directory
-lookup batches sizes for one page of at most 128 entries. A truncated
-page stops traversal. A successful capture generates a pack of at most
-130 unique objects and 512 KiB. Recheck authority before staging up to
-eight 64 KiB chunks and again before submission. The collector verifies
+Bound the transfer to 2,048 entries, 128 directories, 16 directory levels
+and 16 MiB of blobs counted by path. Follow directory cursors in batches
+of 128. Limit each remote Git operation to 512 storage requests, 64 MiB
+fetched and 128 MiB inflated. A successful capture generates at most
+2,050 unique objects and an 8 MiB pack. Check authority before staging
+up to 16 chunks of 512 KiB and again before submission. Each delivery
+splits its base64 input across arguments. The collector verifies
 the complete pack digest before indexing. After recording submit intent,
 later observations do no Git work. Measure provider requests and replay
 costs before rollout.

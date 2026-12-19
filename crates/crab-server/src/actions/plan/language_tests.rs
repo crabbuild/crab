@@ -361,6 +361,50 @@ fn failure_only_stops_the_remaining_matrix_when_required() {
 }
 
 #[test]
+fn only_complete_hash_queries_can_use_a_filtered_observation() {
+    let plan = fixture(MATRIX).unwrap();
+    let first = plan
+        .prepare_step(&BTreeMap::new(), 1, 0, &Observation::default())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(first).unwrap()["file_suffixes"],
+        json!(["Cargo.lock"])
+    );
+    let mut obs = Observation {
+        file_suffixes: Some(["Cargo.lock".to_owned()].into()),
+        files: Some(BTreeMap::new()),
+        ..Default::default()
+    };
+    assert_eq!(obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap(), "");
+    obs.files
+        .as_mut()
+        .unwrap()
+        .insert("src/Cargo.lock".into(), [1; 32]);
+    assert_ne!(obs.hash_files(&[Some(json!("**/Cargo.lock"))]).unwrap(), "");
+    assert!(obs.hash_files(&[Some(json!("**/*.lock"))]).is_err());
+    assert!(obs.hash_files(&[Some(json!("**"))]).is_err());
+}
+
+#[test]
+fn inventory_covers_nested_expressions_and_falls_back_for_dynamic_patterns() {
+    let request = json!({
+        "env": {"KEY":"${{ format('{0}', hashFiles('**/*.lock', '!vendor/**')) }}"},
+        "run": "echo ${{ hashFiles('a/b.txt') }} ${{ hashFiles('Cargo.lock') }}"
+    });
+    assert_eq!(
+        condition::hash_suffixes(&request).unwrap(),
+        [".lock".into(), "b.txt".into(), "Cargo.lock".into()].into()
+    );
+    for value in [
+        "hashFiles(env.PATH)",
+        "hashFiles('**/*')",
+        "hashFiles('src/**')",
+    ] {
+        assert!(condition::hash_suffixes(&json!({"if":value})).is_none());
+    }
+}
+
+#[test]
 fn step_preparation_uses_workspace_and_frozen_dependency_outputs() {
     let plan = fixture(MATRIX).unwrap();
     let mut observation = Observation::default();

@@ -64,21 +64,32 @@ function remaining() {
     return until - now - 5000;
 }
 
-let files, count;
+let files, count, hashed;
 let checkedOut = false;
-function inventory(dir, depth) {
-    requireValid(depth <= 8);
+function inventory(dir, depth, suffixes) {
+    requireValid(depth <= 16);
     const stream = fs.opendirSync(join(workspace, dir));
     try {
         let entry;
         while ((entry = stream.readSync())) {
             const file = join(dir, entry.name);
             if (checkedOut && file === ".git" && entry.isDirectory()) continue;
-            requireValid(++count <= 160 && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
-            if (entry.isDirectory()) inventory(file, depth + 1);
+            requireValid(++count <= 2304 && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
+            if (entry.isDirectory()) inventory(file, depth + 1, suffixes);
             else {
                 requireValid(entry.isFile());
-                const data = read(join(workspace, file), 4 * 1024 * 1024 - bytes);
+                const path = join(workspace, file);
+                const limit = 20 * 1024 * 1024 - bytes;
+                // Count every path and byte, even when the next expression
+                // cannot select this file. Never serialize a truncated match.
+                if (suffixes && !suffixes.some(s => file.endsWith(s))) {
+                    const stat = fs.lstatSync(path);
+                    requireValid(stat.isFile() && stat.size <= limit);
+                    bytes += stat.size;
+                    continue;
+                }
+                requireValid(++hashed <= 160);
+                const data = read(path, limit);
                 bytes += data.length;
                 files[file] = [...createHash("sha256").update(data).digest()];
             }
@@ -103,6 +114,7 @@ function receive(index) {
 }
 
 let log, totals;
+let jobBytes = 0;
 function emit(value) {
     const data = Buffer.from(JSON.stringify(value) + "\n");
     let offset = 0;
@@ -143,7 +155,8 @@ function capture(stream, name, reject) {
     };
     function consume(chunk) {
         totals[name] += chunk.length;
-        requireValid(totals[name] <= 4 * 1024 * 1024);
+        jobBytes += chunk.length;
+        requireValid(totals[name] <= 4 * 1024 * 1024 && jobBytes <= 16 * 1024 * 1024);
         for (let start = 0; start < chunk.length;) {
             const end = chunk.indexOf(10, start);
             const part = chunk.subarray(start, end < 0 ? chunk.length : end);
@@ -209,9 +222,9 @@ async function execute(step, index, output, environment) {
         // A self-contained shallow pack contains only this approved tree.
         // Disable templates, local filters and network fallback.
         const { commit, chunks, sha256 } = first.source;
-        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 8);
+        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 16);
         const pack = Buffer.concat(Array.from({length: chunks}, (_, i) =>
-            read(join(process.env.TMPDIR, "pack-" + i), 65536)));
+            read(join(process.env.TMPDIR, "pack-" + i), 512 * 1024)));
         requireValid(createHash("sha256").update(pack).digest("hex") === sha256);
         requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
         const git = async (args, input) => requireValid(await run("/usr/bin/git", args, {
@@ -260,7 +273,7 @@ async function collect() {
     const env = Object.create(null);
     requireValid(Number.isInteger(first.count) && first.count >= 1 && first.count <= 8);
     for (let index = 0; index < first.count; index++) {
-        const { step, id } = index === 0 ? first : receive(index);
+        const { step, id, file_suffixes } = index === 0 ? first : receive(index);
         totals = { stdout: 0, stderr: 0 };
         log = { part: 0, exit: null, stdout: emptyStream(), stderr: emptyStream() };
         if (!step) {
@@ -286,9 +299,9 @@ async function collect() {
             }
         }
         files = Object.create(null);
-        count = bytes = 0;
-        inventory("", 0);
-        const observation = { failed, steps, env, runner, files };
+        count = bytes = hashed = 0;
+        inventory("", 0, file_suffixes);
+        const observation = { failed, steps, env, runner, files, file_suffixes };
         const body = JSON.stringify(observation);
         remaining();
         requireValid(Buffer.byteLength(body) <= 32768 && Buffer.byteLength(JSON.stringify({failed, steps, env, runner, files:null})) <= 2048);
