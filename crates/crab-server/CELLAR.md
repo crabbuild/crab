@@ -162,11 +162,14 @@ Use identical policies, credentials, architecture
 and image IDs on every participating peer. Drain claims before rotating
 or removing the profile. Never give a job the Docker socket or host keys.
 
-1. With execution disabled, submit the intended workflow through the
-   [manual API](docs/checks.md#queue-a-manual-run-for-planning). Review the exact YAML,
-   commit, inputs and expanded jobs. Record `run.key.repository`,
-   `run.owner_epoch`, `run.commit` and `run.plan_digest`. Cancel this
-   planning run. A replay keeps its original approval decision.
+1. [Preview the manual workflow](docs/checks.md#preview-a-push-or-pull-request)
+   on the default branch. Review the exact YAML, local calls, commit,
+   inputs and jobs. Record `repository`, `owner_epoch`, `commit` and
+   `plan_digest`. Preview does not reserve a run or publish Git roots.
+   For a nondefault branch, submit through the
+   [manual API](docs/checks.md#queue-a-manual-run-for-planning)
+   with execution disabled, record the corresponding run fields and
+   cancel the planning run.
 2. The deployment authority signs the exact bytes of a UTF-8 JSON object
    with Ed25519. Use only these fields.
 
@@ -176,11 +179,21 @@ or removing the profile. Never give a job the Docker socket or host keys.
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
-   | `commit`, `plan_digest` | Reviewed 40-digit Git ID and 64-digit plan digest |
+   | `plan_digest` | Reviewed 64-digit plan digest |
+   | `commit` or `trusted_branch` | Exactly one source scope. Use the reviewed 40-digit lowercase Git ID for a single commit. |
    | `executor` | Lowercase hex Ed25519 public key for the runner, distinct from the issuer |
    | `image`, `fence_image` | Distinct immutable Docker image IDs, each `sha256:` plus 64 hex digits |
    | `expires_ms` | Absolute expiry in Unix milliseconds, no later than the catalog expiry |
 
+   To authorize successive commits on a trusted branch, replace the
+   `commit` field with an explicit scope such as
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml"}`.
+   This trusts **all code pushed to that branch**, including changes to
+   scripts and dependencies that the workflow runs. Use only with trusted
+   writers. The grant follows the exact ref name even after branch
+   recreation. It never grants a required check. No globs or tags are
+   accepted. The signed plan still binds workflow contents, local calls,
+   inputs, ref, event, matrix and action pins.
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`
    to the detached 64-byte signature file path and `signing_key` to the
@@ -195,8 +208,10 @@ or removing the profile. Never give a job the Docker socket or host keys.
    Expired approvals cannot admit new work.
 4. Submit with a new submission ID. Check `run.enrollment` for the SHA-256
    of the signed document and `executor_jobs` for active claims. Approval
-   applies to every matching submission until expiry. A branch move or
-   changed plan requires fresh review.
+   applies to every matching submission until expiry. A changed plan or
+   ownership epoch requires fresh review. Commit-scoped approvals also
+   require a new signature for each new commit. Replaying a submission
+   keeps the original captured commit and approval decision.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.

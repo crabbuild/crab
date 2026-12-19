@@ -1928,8 +1928,12 @@ The signed heartbeat now caps renewal at its own absolute expiry. When
 the Repository revokes an assignment the original parent requests managed
 cancellation for the bound manifest before destroying the generation.
 
-The operator can pin one repository, ownership epoch, commit, expanded
-plan and executor identity to two immutable image IDs using a signed policy.
+The operator pins one repository, ownership epoch, expanded plan and
+executor identity to two immutable image IDs using a signed policy.
+The source scope selects one commit or one exact trusted branch and workflow
+path. The latter trusts scripts and other source changes across commits.
+Each run still uses the immutable commit captured at admission. A manual
+preview on the default branch returns the plan digest without queueing work.
 A grant wakes the parent. The Repository acknowledges the claim before the
 parent opens an isolated child. A fresh authority read gates submission.
 One managed command runs up to eight steps in a shared workspace.

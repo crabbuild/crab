@@ -10,6 +10,12 @@ pub(crate) const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
 
+pub(crate) fn workflow_filename(filename: &str) -> bool {
+    filename.len() <= 255
+        && !filename.contains(['/', '\\', '\0'])
+        && matches!(filename.rsplit_once('.'), Some((_, "yml" | "yaml")))
+}
+
 #[derive(Serialize)]
 struct Workflow {
     path: String,
