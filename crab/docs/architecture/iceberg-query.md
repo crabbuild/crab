@@ -236,6 +236,11 @@ final access check. Repeated intervals accumulate. Parallel reads
 contribute elapsed wall time once. No statement text, paths or identities
 are included.
 
+Successful history and saved-result GETs report the same HTTP intervals.
+Their handler reports `admit` for the history queue, `access` for the
+initial grant check, `history` for the Repository Cell read including
+any retry, and `authorize` for the final ownership and permission checks.
+
 | Metric | Work included |
 | --- | --- |
 | `http_auth` | Principal authentication |
@@ -400,6 +405,11 @@ has applied deletes and filters. Sorting may still require the entire scan.
 The server overlaps up to four column range reads in projection order.
 A cursor schedules up to four groups from one file, capped at 2 MiB of
 framed data or a single larger demand group within the transfer budget.
+For demand groups above 2 MiB, all workers in one server process share
+a FIFO budget of 32 MiB of framed reads in flight. The server reserves
+each window before issuing ranges and releases it when the reads finish
+or the request is dropped. This protects Cell writes on shared storage
+without splitting ranges or reducing the number of replicas.
 
 During assembly, fetched chunks and output frames can coexist. The window
 limit excludes decoder buffers, the footer probe and storage client overhead.
@@ -492,7 +502,9 @@ memory for server work. Each slot reserves 512 MiB for the worker and decode buf
 One quarter of the remaining per-slot allowance must cover the task
 frame, capped at 32 MiB. A 1 GiB profile declines delegated tasks.
 Foreground RPCs time out after ten seconds, or 35 seconds for assignment
-pages describing more than 1 GiB. Background RPCs have 660 seconds.
+pages describing more than 32 MiB of source files. The latter may need
+multiple turns at the shared read budget. The request body still has ten
+seconds to arrive. Background RPCs have 660 seconds.
 A peer can use up to 600 CPU seconds within that window. The coordinator
 has 720 seconds including planning, dispatch and final reduction. Each
 background participant sets the pinned Git operation's wall time to the
@@ -1829,7 +1841,7 @@ test leaves per-query storage routing and cancellation inside Crab unproven.
 Reconsider the choice if the Rust provider cannot pass the projection and
 delete tests without a second Iceberg implementation.
 
-## Where Cellar 0.2.2 fits
+## Where Cellar fits
 
 [Crab's host](../../../crates/crab-server/src/cells/runtime.rs) starts
 `Node::start_external`, installs a deployment graph with Repository and
@@ -1843,7 +1855,7 @@ limits a request to 4 MiB, a result to 2 MiB and a document to 128 KiB.
 The usual [client call](../../../crates/crab-server/src/cells/client.rs)
 has a 30-second budget. These are constraints on control messages.
 
-Cellar 0.2.2 adds [adaptive routing][routing] for registered queries on
+Cellar supports [adaptive routing][routing] for registered queries on
 opt-in Raft Cell groups. Its default routing remains automatic. A consistency
 requirement and the choice of replica are separate decisions.
 

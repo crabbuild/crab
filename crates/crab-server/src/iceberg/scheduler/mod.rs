@@ -50,7 +50,7 @@ fn remote_time(page: Option<&Page>, background: bool) -> Duration {
     if background {
         return Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS - 60);
     }
-    if page.is_some_and(Page::large) {
+    if page.is_some_and(Page::exceeds_read_window) {
         Duration::from_secs(35)
     } else {
         REMOTE_TIME

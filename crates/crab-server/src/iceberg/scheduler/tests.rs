@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn peer_deadline_counts_all_files_in_a_scan_assignment() {
+    let file = serde_json::json!({
+        "path": "data",
+        "size": crate::iceberg::scan_plan::MAX_TRANSFER,
+        "rows": 1
+    });
+    let small = serde_json::from_value(serde_json::json!([file])).unwrap();
+    let large = serde_json::from_value(serde_json::json!([file, file])).unwrap();
+    assert_eq!(remote_time(Some(&small), false), REMOTE_TIME);
+    assert_eq!(remote_time(Some(&large), false), Duration::from_secs(35));
+    assert_eq!(remote_time(Some(&large), true), remote_time(None, true));
+}
+
 #[cfg(unix)]
 pub(in crate::iceberg) async fn interrupt_after_one_partition(
     server: &Arc<Server>,

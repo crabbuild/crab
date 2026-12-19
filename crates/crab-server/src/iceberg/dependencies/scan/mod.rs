@@ -19,6 +19,7 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 use parquet::file::metadata::ParquetMetaDataReader;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::{
@@ -507,6 +508,26 @@ pub(in crate::iceberg) async fn plan_scan(
 const WINDOW: usize = 2 << 20;
 const PARALLEL: usize = 4;
 
+// Each cursor can demand one oversized group. Bound their aggregate I/O
+// across workers sharing a process so range bursts leave room for Cell
+// commits and lease renewals. Ordinary prefetch windows stay independent.
+static LARGE_READS: Semaphore = Semaphore::const_new(MAX_TRANSFER);
+
+async fn reserve_window(
+    pool: &Semaphore,
+    size: usize,
+) -> Result<Option<SemaphorePermit<'_>>, CatalogError> {
+    if size <= WINDOW {
+        return Ok(None);
+    }
+    // The frame check in next bounds this reservation by MAX_TRANSFER.
+    let permit = pool
+        .acquire_many(size as u32)
+        .await
+        .map_err(|_| CatalogError::Unavailable("Scan read admission closed".into()))?;
+    Ok(Some(permit))
+}
+
 pub(in crate::iceberg) const PAGE_BYTES: usize = 1 << 20;
 
 #[derive(Serialize, Deserialize)]
@@ -524,11 +545,13 @@ struct Assignment {
 pub(in crate::iceberg) struct Page(Vec<Assignment>);
 
 impl Page {
-    pub(in crate::iceberg) fn large(&self) -> bool {
+    // A peer may queue for the process read budget on every demand.
+    // Allow multi-window assignments time to finish before replaying them.
+    pub(in crate::iceberg) fn exceeds_read_window(&self) -> bool {
         self.0
             .iter()
             .fold(0u64, |sum, f| sum.saturating_add(f.size))
-            > MAX_READ
+            > MAX_TRANSFER as u64
     }
 }
 
@@ -852,6 +875,7 @@ impl Scan {
             }
             self.metrics.prefetched_groups += window.len() - 1;
             self.metrics.peak_window_bytes = self.metrics.peak_window_bytes.max(size);
+            let reservation = reserve_window(&LARGE_READS, size).await?;
             let tail = &open.tail;
             // One bounded queue for both cross-group and cross-column reads.
             // Futures live inside the request so cancellation drops all I/O.
@@ -878,6 +902,8 @@ impl Scan {
             while let Some(chunk) = pending.next().await {
                 chunks.push(chunk?);
             }
+            // No permit crosses a worker handoff or another cursor demand.
+            drop(reservation);
             let mut chunks = chunks.into_iter();
             for (group, deleted, footer, length) in window {
                 let mut bytes = Vec::with_capacity(length);
@@ -915,6 +941,25 @@ impl Scan {
         }
         Ok(Vec::new())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn large_reads_queue_by_bytes_and_release_on_cancellation() {
+    let pool = Semaphore::new(MAX_TRANSFER);
+    let first = reserve_window(&pool, MAX_TRANSFER / 2).await.unwrap();
+    let second = reserve_window(&pool, WINDOW + 1).await.unwrap();
+    {
+        let mut waiting = std::pin::pin!(reserve_window(&pool, MAX_TRANSFER));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(reserve_window(&pool, WINDOW).await.unwrap().is_none());
+    }
+    assert_eq!(pool.available_permits(), MAX_TRANSFER / 2 - WINDOW - 1);
+    drop(second);
+    let next = reserve_window(&pool, MAX_TRANSFER / 2).await.unwrap();
+    assert_eq!(pool.available_permits(), 0);
+    drop((first, next));
+    assert_eq!(pool.available_permits(), MAX_TRANSFER);
 }
 
 #[cfg(test)]
