@@ -1876,6 +1876,98 @@ Preview parsers are loaded only for the selected format and run in the signed-in
 
 Relative links stay inside the selected repository revision. Relative raster images load through the signature-checked `asset` endpoint. SVG, other local formats, and external images remain links. This prevents repository content from becoming same-origin active content or forcing signed-in browsers to contact third-party hosts.
 
+### Asset previews
+
+Open **Preview** on a Git LFS or native Crab file to inspect its stored
+content at the displayed commit. Opening the pointer alone fetches no payload.
+These budgets apply per preview or mip selection, regardless of repository
+size. Native media playback depends on the browser, codec and seek pattern.
+
+| Format | Available in the file view | Browser payload budget |
+| --- | --- | --- |
+| GLB and glTF 2.0 | WebGL 2 orbit, front, top and right cameras, material, solid and wireframe views, animation clips | Full scene up to 32 MiB including linked bytes. JSON up to 8 MiB. One scene GET and at most eight linked files, each with one metadata GET and one content GET |
+| Large GLB or external glTF buffer | Point sample from the first primitive in local coordinates, using uncompressed float positions | GLB over 32 MiB starts with 1 MiB for LFS or Git and 4 MiB for native Crab. Larger manifests add one GET through 8 MiB plus chunk headers. Position samples use at most 4 MiB and reuse the prefix where possible. External buffers add a metadata GET |
+| STEP/STP and IGES/IGS | Triangulated solids and surfaces, part isolation where available, section cuts and distance in millimetres | One full GET through 40 MiB. From 4 MiB the worker also samples up to 120,000 raw points when available from the same bytes |
+| IFC | Placed surfaces, product types and entity IDs, section cuts and distance in metres | One full GET through 96 MiB |
+| OBJ and ASCII STL | Geometry only, up to 400,000 triangles. OBJ can show points before faces appear | Up to 12 MiB total. One GET for OBJ and up to two for ASCII STL, including format detection |
+| Binary STL | Full geometry through 400,000 triangles. Above that, a sample of 131,072 triangles | One GET through 12 MiB. Larger complete files use a header and one geometry GET. Samples use 6.25 MiB plus 84 bytes in one native range or four LFS or Git ranges |
+| OpenEXR, Radiance HDR, TIFF | Single-part scanline EXR, -Y +X HDR and first TIFF image with unsigned 8- or 16-bit samples. Exposure on floating-point images | One GET up to 50 MiB, up to 8,388,608 decoded pixels and 16,384 per side |
+| KTX2 | Single 2D RGBA8 or Basis texture, selectable mip | One GET through 4 MiB. Above that, an 848-byte header GET and one RGBA8 mip up to 32 MiB or a complete Basis file up to 50 MiB and 16,777,216 source pixels |
+| Audio and video | Timestamp links and issue drafts, audio waveforms and video stepping at the selected frame rate | Audio through 8 MiB uses one GET and clips up to 180 seconds can show a full waveform. Larger audio and all video use native metadata preload and streaming, which can transfer the entire file |
+| [DDS](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) | 2D DXT1, DXT3 and DXT5 textures with a legacy DDS header | One GET through 4 MiB. Above that, a 128-byte header GET and at most one mip GET up to 16 MiB |
+| [TGA](https://www.opennet.ru/docs/formats/targa.pdf) | 8-bit grayscale or 24/32-bit true color, raw or RLE, without a color map or interleaving | One GET through 50 MiB. Decoding allows 16,777,216 pixels with at most 8192 per side |
+| [PSD and PSB](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) | Canvas dimensions, channel count, color mode, depth and an embedded RGB JPEG thumbnail (resource 1036) when present in the prefix | One GET up to 1 MiB |
+| FBX | Binary or ASCII object hierarchy, geometry and material names, animation stacks, layers and curve count | One GET up to 32 MiB. A prefix can omit later connections |
+| USD, USDA and USDC | Authored primitive paths, face counts, material bindings and animation time samples | One GET up to 32 MiB |
+| USDZ | Stored USD layers in small archives. Root layer only above 4 MiB | One GET through 4 MiB. Larger archives use a 64 KiB prefix and at most one additional range for an uncompressed root up to 32 MiB |
+| [Blender](https://developer.blender.org/docs/features/core/dna/) | Little-endian project blocks, object parents, meshes, materials, collections and actions. Accepts gzip and Zstandard | One GET up to 32 MiB. Expansion limited to 64 MiB |
+| Illustrator AI | PDF-compatible pages. Toggle and reset saved PDF optional content groups | One GET up to 50 MiB. A flattened PDF has no layer switches |
+| [Unreal UAsset and UMap](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/CoreUObject/UObject/FPackageFileSummary?application_version=5.5) | Classic package summary, identified imports, soft references and first available PNG or JPEG thumbnail | One GET up to 64 KiB and at most one more range for recognized packages, 4 MiB total |
+| [Unity Prefab](https://docs.unity.com/en-us/engine/6000.3/manual/working-with-scenes/text-scene-format/yaml-prefab-serialization) | Text serialization, object hierarchy, component counts and external GUIDs | One GET up to 8 MiB and at most 10,000 serialized records |
+| Other binary assets | Format hint, signature, optional text sample and first 512 bytes in hex and ASCII | One GET up to 64 KiB |
+
+glTF scenes accept relative links inside the same repository at the displayed
+commit. The viewer limits scene complexity and combined texture size to
+16,777,216 pixels. Sparse accessors, required Draco or Meshopt compression,
+GPU instancing and required Basis material textures need an external viewer.
+OBJ material libraries are ignored. A sample banner identifies partial data.
+The viewer stops drawing when idle and pauses rendering offscreen.
+
+The CAD worker rejects larger files before reading the payload. Conversion
+can use considerably more memory than the file. The viewer admits up to
+50,000 parts, 2 million vertices and 1.5 million triangles. STEP and IGES
+also have a 250,000 source face limit. Models containing only curves or
+annotations have no surface preview. Unsupported elements and styles may
+be absent. STEP and IGES report import warnings and skipped faces when
+available. Raw point samples omit assembly placement and have no dimension
+readout. Measurements and XYZ extents are approximate mesh values. Section
+cuts clip surfaces without filling the cut. Controls run locally. Retrying
+or reopening a preview starts another read.
+
+For large meshes, adjacent native reads can each fetch and verify a complete
+storage block. The viewer takes one contiguous sample where possible. Git
+LFS uses up to four bands to show more of a spatially ordered model.
+**Scan shape** is a separate user action. It requests the entire OBJ or
+ASCII STL, all binary STL records or the first glTF position span in one
+GET. A worker keeps at most 300,000 points. Canceling terminates the worker
+and preserves the previous view. The scan can transfer gigabytes and the
+button shows the expected size before the request.
+
+DDS chooses the largest available mip up to 2048 pixels per side. If the
+smallest available level is larger, it can display up to 4096 pixels per side.
+The status line gives the decoded resolution and identifies a reduced mip.
+**Export PNG** saves the selected channel and orientation of that preview at
+its decoded resolution. Channel inspection, rotation, flipping and zooming
+require no more reads. They leave the repository and original file unchanged.
+For PSD and PSB, **Inspect layers** loads the remaining bytes through the
+layer section in one range when its end is known. Otherwise it loads through
+the end of the file. This is a separate action with a 32 MiB total budget,
+including the initial prefix. Compositing supports 8-bit RGB or grayscale
+up to 8,388,608 pixels, 16,384 per side, 512 layers and a 96 MiB decoder
+budget. The browser draws saved raster layers with opacity and supported
+blend modes. Masks, clipping, adjustments, effects and isolated groups can
+differ from Photoshop. Layer switches and reset are local to the preview.
+
+Scene and engine inspectors are searchable inventories of saved data. They
+display up to 5,000 entries and never run project scripts, resolve external
+references or scan the repository for companion files. Unversioned Unreal
+packages can show candidate paths from their name table. They do not provide
+a verified dependency graph. Unity GUIDs remain unresolved and a text prefab
+does not supply a rendered thumbnail.
+
+These are browser GETs. Origin reads also cover authorization, Git and storage
+metadata. For each LFS range with a matching receipt, the default origin reader
+uses one object HEAD, one receipt GET and one range GET. Missing proof can add
+a full verification GET per range. Native Crab verifies the underlying chunks
+and cold packed Git can reconstruct the whole object. Previews perform no idle
+polling and store no derived thumbnails in object storage. For example, a
+sampled LFS STL with receipts costs four object HEADs, four receipt GETs and
+four data GETs in addition to repository metadata. Payload reads do not list
+or write objects. Server coordination and background work can issue additional
+LISTs and writes. See the [RustFS measurements](../../../crab/docs/benchmarks/asset-previews-rustfs.md).
+
+### File downloads
+
 Directory rows show logical file sizes, LFS or Crab/Xet badges and download
 actions pinned to that directory page's commit. Metadata reads inspect only the
 bounded page and never hydrate pointer payloads. Packed Git metadata retains its

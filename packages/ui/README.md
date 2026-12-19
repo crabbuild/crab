@@ -389,8 +389,75 @@ the old endpoint after a preview request fails.
 Git LFS object. The toolbar offers its download and the raw pointer at the
 displayed commit. The browser streams downloads using the signed-in repository
 session. Selecting **Preview** loads a recognized format from the same commit.
-Parquet uses HTTP ranges. Whole-file previews enforce the format's size limit
-before requesting the payload.
+Parquet, models, textures, media, Photoshop documents and the generic file
+inspector can use HTTP ranges. Whole-file previews enforce the format's size
+limit before requesting the payload.
+
+**GLB, glTF, OBJ and STL** open in a WebGL 2 viewer. Drag to orbit, shift-drag
+to pan and scroll to zoom. Focus the model to orbit with arrow keys, zoom
+with + or − and fit with Home. Use the front, top and right cameras to check
+alignment. Toggle the grid, inspect the wireframe or play a glTF animation.
+A banner identifies partial geometry. For more coverage, **Scan shape**
+streams the displayed byte count once and samples up to 300,000 points.
+Cancel to keep the initial preview. For glTF the scan covers positions in
+the first primitive in local coordinates. OBJ and STL show geometry only.
+glTF links resolve within the repository at the displayed commit.
+
+**STEP/STP, IGES/IGS and IFC** share the 3D camera controls. Choose a
+section axis and move the slider to expose the interior. Select the same
+axis to restore the full surface. Click a part or search the parts menu by
+name, number or IFC type and entity ID to isolate it. **Show all** restores
+the assembly. Files imported as one body have no parts menu.
+
+**Measure** shows the approximate straight-line distance between two surface
+picks. Pick a third point to start again. XYZ gives the uncut selection's
+axis-aligned dimensions in millimetres for STEP and IGES or metres for IFC.
+Both readouts use triangles, so verify tolerances in the authoring tool.
+
+The worker reads the complete file once, up to 40 MiB for STEP and IGES and
+96 MiB for IFC. At 4 MiB and above, STEP and IGES can show an interactive
+sample of source points during conversion. These points can overlap or
+appear displaced before assembly transforms are applied. **Cancel** stops
+work and retains an available sample. **Retry** starts a new read.
+Conversion uses [Margo](https://www.npmjs.com/package/@margoengine/brep)
+and [web-ifc](https://github.com/ThatOpen/engine_web-ifc) locally. The
+production build includes their notices under `assets/cad/`.
+
+**WAV, FLAC, MP4 and MOV** use the browser's available codecs. Click a short
+clip's waveform to seek. Long or streamed audio shows the live signal during
+playback. Select the video's frame rate for fixed-interval steps. **Copy
+timestamp** links to the displayed commit. **New issue at time** opens an
+issue draft with the link. For stored files, select **Preview** to seek to
+the linked moment.
+
+For **EXR, HDR, TIFF, KTX2, DDS and TGA**, choose RGBA, RGB or a single
+channel to inspect a mask. Fit shows the entire preview. 1:1, 2× and 4× use
+the decoded pixels. Rotate, flip and **Export PNG** act on the displayed
+channel at the decoded resolution. Zoom only changes the view. Reset restores
+the initial view. Changes stay local and closing the preview discards them.
+
+Use exposure controls on EXR and Radiance HDR. TIFF shows the first image.
+Choose a mip level on DDS and KTX2. Changing levels reloads the preview and
+resets the edits. The texture worker also decodes 2D DXT1/3/5 and grayscale
+or true-color TGA.
+For DDS over 4 MiB it requests the 128-byte header and one mip level.
+The Photoshop inspector reads up to 1 MiB for PSD/PSB metadata and an embedded
+JPEG thumbnail. Choose **Inspect layers** on eligible documents to composite
+saved raster layers, change visibility and reset. For Illustrator, save a
+PDF-compatible AI with optional layers to use visibility controls. Only the
+composite is available if those layers were flattened. Changes stay in the
+browser and can differ from the authoring application.
+
+**FBX, USD, USDA, USDC, USDZ and Blender** open a searchable inventory of
+hierarchy paths, meshes, materials and animations. **UAsset, UMap and Unity
+Prefab** expose package or component details and dependencies, including
+embedded Unreal thumbnails when available. The inspector never opens linked
+projects. Use **Filter entries** and the section buttons to narrow the list.
+
+Unknown binary files, including stored assets, use at most
+64 KiB for signature, text and hex inspection. These budgets measure the
+browser transfer. See the [server preview limits](../../crates/crab-server/docs/repository-apis.md#asset-previews)
+for storage verification costs and supported variants.
 
 Directory pages show logical sizes, LFS/Crab storage badges, and per-file
 download links pinned to the returned page commit. These links and the file

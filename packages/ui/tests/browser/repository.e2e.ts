@@ -98,6 +98,10 @@ function pdfBytes(text: string) {
     `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
   ];
+  return pdfObjects(objects);
+}
+
+function pdfObjects(objects: string[]) {
   let value = "%PDF-1.4\n";
   const offsets = [0];
   for (const [index, object] of objects.entries()) {
@@ -3508,6 +3512,708 @@ test("delimited workbenches preserve encoded text and align their headers", asyn
   expect(rangeRequests.some((value) => value.startsWith("bytes="))).toBe(true);
 });
 
+function sampleGlb(count = 3) {
+  const positionSize = count * 12;
+  const bufferSize = positionSize + 32;
+  const json = JSON.stringify({
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+    materials: [
+      {
+        doubleSided: true,
+        pbrMetallicRoughness: {
+          baseColorFactor: [1, 0.3, 0.1, 1],
+          metallicFactor: 0,
+        },
+      },
+    ],
+    buffers: [{ byteLength: bufferSize }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: positionSize },
+      { buffer: 0, byteOffset: positionSize, byteLength: 8 },
+      { buffer: 0, byteOffset: positionSize + 8, byteLength: 24 },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        type: "VEC3",
+        count,
+        min: [-1, -1, 0],
+        max: [1, 1, 0],
+      },
+      {
+        bufferView: 1,
+        componentType: 5126,
+        type: "SCALAR",
+        count: 2,
+        min: [0],
+        max: [1],
+      },
+      { bufferView: 2, componentType: 5126, type: "VEC3", count: 2 },
+    ],
+    animations: [
+      {
+        name: "Slide",
+        channels: [{ sampler: 0, target: { node: 0, path: "translation" } }],
+        samplers: [{ input: 1, output: 2 }],
+      },
+    ],
+  });
+  const len = Math.ceil(json.length / 4) * 4;
+  const bin = new Uint8Array(28 + len + bufferSize);
+  const view = new DataView(bin.buffer);
+  [0x46546c67, 2, bin.length, len, 0x4e4f534a].forEach((n, i) =>
+    view.setUint32(i * 4, n, true),
+  );
+  bin.set(strToU8(json.padEnd(len)), 20);
+  view.setUint32(len + 20, bufferSize, true);
+  view.setUint32(len + 24, 0x004e4942, true);
+  const positions = new Float32Array(bin.buffer, len + 28);
+  positions.set([-1, -1, 0, 1, -1, 0, 0, 1, 0]);
+  positions.set([0, 1, 0, 0, 0, 1, 0, 0], count * 3);
+  return { bin, json, positions, base: len + 28 };
+}
+
+test("3D previews render GLB animation, linked glTF, OBJ and STL with local camera controls", async ({
+  page,
+}, info) => {
+  const { bin, json, positions } = sampleGlb();
+  const gltf = JSON.parse(json);
+  gltf.buffers[0].uri = "./mesh.bin";
+  gltf.images = [
+    {
+      uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    },
+  ];
+  gltf.textures = [{ source: 0 }];
+  gltf.materials[0].pbrMetallicRoughness.baseColorTexture = { index: 0 };
+  await page.addInitScript(() => {
+    document.addEventListener("DOMContentLoaded", () => {
+      const policy = document.createElement("meta");
+      policy.httpEquiv = "Content-Security-Policy";
+      policy.content =
+        "connect-src 'self' https://extensions.duckdb.org; img-src 'self' data: blob:";
+      document.head.append(policy);
+    });
+  });
+  const violations: string[] = [];
+  page.on("console", (msg) => {
+    if (/Content Security Policy|Couldn't load texture/i.test(msg.text()))
+      violations.push(msg.text());
+  });
+  const obj =
+    "v 0 1 0\nv -1 -1 -1\nv 1 -1 -1\nv 1 -1 1\nv -1 -1 1\nf 1 2 3\nf 1 3 4\nf 1 4 5\nf 1 5 2\nf -1 -2 -3 -4";
+  const stl =
+    "solid x\nfacet normal 0 0 1\n outer loop\n vertex 0 0 0\n vertex 1 0 0\n vertex 0 1 0\n endloop\nendfacet\nendsolid";
+  await routePreviewFiles(page, {
+    "part.glb": { text: null, bytes: bin, storage: "LfsPointer" },
+    "part.gltf": { text: null, bytes: strToU8(JSON.stringify(gltf)) },
+    "mesh.bin": {
+      text: null,
+      bytes: new Uint8Array(
+        positions.buffer,
+        positions.byteOffset,
+        positions.byteLength,
+      ),
+      storage: "CrabPointer",
+    },
+    "part.obj": { text: obj, bytes: strToU8(obj) },
+    "part.stl": { text: stl, bytes: strToU8(stl) },
+  });
+  await page.goto("/team/project/blob/main/part.glb");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  const viewer = page.locator(".model-viewer");
+  await expect(viewer).toContainText("1 triangle", { timeout: 15000 });
+  const canvas = viewer.locator("canvas");
+  const before = await canvas.screenshot();
+  await viewer.getByRole("button", { name: "Play animation" }).click();
+  await expect
+    .poll(async () => before.equals(await canvas.screenshot()))
+    .toBe(false);
+  await viewer.getByRole("button", { name: "Pause animation" }).click();
+  await page.goto("/team/project/blob/main/part.gltf");
+  await expect(viewer).toContainText("1 triangle");
+  expect(violations).toEqual([]);
+  await page.goto("/team/project/blob/main/part.obj");
+  await expect(viewer).toContainText("6 triangles");
+  await viewer.screenshot({ path: info.outputPath("mesh.png") });
+  const solid = await canvas.screenshot();
+  await viewer.getByText("Wireframe").click();
+  await canvas.press("ArrowRight");
+  await expect
+    .poll(async () => solid.equals(await canvas.screenshot()))
+    .toBe(false);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await viewer.screenshot({ path: info.outputPath("mesh-mobile.png") });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await expectNoAccessibilityViolations(page);
+  await page.goto("/team/project/blob/main/part.stl");
+  await expect(viewer).toContainText("1 triangle");
+});
+
+test("CAD preview sections and isolates STEP parts without fetching again", async ({
+  page,
+}) => {
+  const { model } = await import("@margoengine/brep");
+  const step = model.bodiesToSTEP([
+    model.box("Case", [0.05, 0.024, 0.01]),
+    model.box("Pin", [0.014, 0.01, 0.02]),
+  ]);
+  await routePreviewFiles(page, {
+    "case.STP": { bytes: strToU8(step), text: null, storage: "LfsPointer" },
+    "huge.igs": {
+      bytes: new Uint8Array(),
+      text: null,
+      size: 100 * 1024 ** 2,
+      storage: "CrabPointer",
+    },
+  });
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (/\/(lfs|crab)-content\?/.test(request.url())) reads.push(request.url());
+  });
+  const preview = page.getByRole("button", { name: "Preview", exact: true });
+  await page.goto("/team/project/blob/main/case.STP");
+  await preview.waitFor();
+  expect(reads).toHaveLength(0);
+  await preview.click();
+  const viewer = page.locator(".model-viewer");
+  await expect(viewer).toContainText("2 parts", { timeout: 15000 });
+  const canvas = viewer.locator("canvas");
+  const before = await canvas.screenshot();
+  await viewer.getByRole("button", { name: "Section X" }).click();
+  await viewer
+    .getByRole("slider", { name: "Section position" })
+    .press("ArrowRight");
+  await expect(viewer).toContainText("51%");
+  await expect
+    .poll(async () => before.equals(await canvas.screenshot()))
+    .toBe(false);
+  await viewer.getByRole("button", { name: /Isolate part/ }).click();
+  await page.getByRole("searchbox", { name: "Find a part" }).fill("Pin");
+  await page.getByRole("button", { name: /Part 2 · Pin/ }).click();
+  await expect(viewer).toContainText("14 × 10 × 20 mm");
+  await expect(viewer.getByRole("slider")).toHaveCount(0);
+  await viewer.getByRole("button", { name: "Measure" }).click();
+  const center = await canvas.evaluate((el) => ({
+    x: el.clientWidth / 2,
+    y: el.clientHeight / 2,
+  }));
+  await canvas.click({ position: center });
+  await expect(viewer).toContainText("Pick end point");
+  await canvas.click({ position: { ...center, x: center.x + 15 } });
+  await expect(viewer.getByRole("status").filter({ hasText: /^≈/ })).toHaveText(
+    /≈ [0-9.]+ mm/,
+  );
+  await viewer.getByRole("button", { name: "Show all" }).click();
+  await expect(viewer).toContainText("2 parts");
+  await expectNoAccessibilityViolations(page);
+  expect(reads).toHaveLength(1);
+  await page.goto("/team/project/blob/main/huge.igs");
+  await preview.click();
+  await expect(page.getByRole("alert")).toContainText("up to 40 MiB");
+  expect(reads).toHaveLength(1);
+});
+
+test("CAD preview preserves IGES dimensions and IFC placements and units", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "panel.igs": {
+      text: null,
+      bytes: await readFile("tests/fixtures/panel.igs"),
+    },
+    "bay.ifc": {
+      text: null,
+      bytes: await readFile("tests/fixtures/bay.ifc"),
+      storage: "CrabPointer",
+    },
+  });
+  const viewer = page.locator(".model-viewer");
+  await page.goto("/team/project/blob/main/panel.igs");
+  await expect(viewer).toContainText("200 × 150 × 0 mm", { timeout: 15000 });
+  await page.goto("/team/project/blob/main/bay.ifc");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(viewer).toContainText("20 × 16 × 3.5 m", { timeout: 15000 });
+  await viewer.getByRole("button", { name: /Isolate part/ }).click();
+  await page.getByRole("button", { name: /IFCCOLUMN #29/i }).click();
+  await expect(viewer).toContainText("0.55 × 0.55 × 3.2 m");
+});
+
+test("large stored models sample bounded geometry and reject remote glTF links", async ({
+  page,
+}) => {
+  const count = 1_500_000;
+  const size = 84 + count * 50;
+  const stl = new Uint8Array(size);
+  const view = new DataView(stl.buffer);
+  view.setUint32(80, count, true);
+  for (const first of [0, count - 32768]) {
+    view.setFloat32(84 + first * 50 + 24, 1, true);
+    view.setFloat32(84 + first * 50 + 40, 1, true);
+  }
+  const { json } = sampleGlb();
+  const remote = JSON.parse(json);
+  remote.buffers[0].uri = "https://example.invalid/remote.bin";
+  const vertices = 4_500_000;
+  const { bin: big, base } = sampleGlb(vertices);
+  const positions = new Float32Array(big.buffer, base, vertices * 3);
+  for (let i = 9; i < positions.length; i += 9)
+    positions.set(positions.subarray(0, 9), i);
+  await routePreviewFiles(page, {
+    "large.stl": { text: null, bytes: stl, storage: "LfsPointer" },
+    "native.stl": { text: null, bytes: stl, storage: "CrabPointer" },
+    "native.glb": { text: null, bytes: big, storage: "CrabPointer" },
+    "large.glb": { text: null, bytes: big, storage: "LfsPointer" },
+    "remote.gltf": { text: null, bytes: strToU8(JSON.stringify(remote)) },
+  });
+  const reads: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("example.invalid")) reads.push("remote");
+    if (/\/(crab|lfs)-content\?/.test(req.url()))
+      reads.push(req.headers()["range"]);
+  });
+  for (const [file, bytes] of [
+    ["native.glb", 4 * 1024 ** 2],
+    ["native.stl", 84 + 131072 * 50],
+  ] as const) {
+    await page.goto("/team/project/blob/main/" + file);
+    await page.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: /Scan shape/ }),
+    ).toBeVisible();
+    expect(reads).toEqual([`bytes=0-${bytes - 1}`]);
+    reads.length = 0;
+  }
+  await page.goto("/team/project/blob/main/large.stl");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.getByText(/Sample of 1,500,000 triangles/)).toBeVisible();
+  expect(reads).toHaveLength(4);
+  expect(reads[0]).toBe(`bytes=0-${83 + 32768 * 50}`);
+  for (const range of reads.slice(1)) {
+    const [start, end] = range.slice(6).split("-").map(Number);
+    expect(end - start + 1).toBe(32768 * 50);
+  }
+  reads.length = 0;
+  await page.goto("/team/project/blob/main/large.glb");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.getByText(/Position sample/)).toBeVisible();
+  expect(reads).toHaveLength(4);
+  const bands = reads.map((range) => range.slice(6).split("-").map(Number));
+  expect(bands[0]).toEqual([0, 1024 * 1024 - 1]);
+  expect(bands[3][1]).toBe(base + vertices * 12 - 1);
+  for (const [start, end] of bands)
+    expect(end - start + 1).toBeLessThanOrEqual(1024 * 1024);
+  await page.getByRole("button", { name: /Scan shape/ }).click();
+  await expect(page.getByText(/Scanned positions/)).toBeVisible({
+    timeout: 30000,
+  });
+  expect(reads.slice(4)).toEqual([`bytes=${base}-${base + vertices * 12 - 1}`]);
+  await page.goto("/team/project/blob/main/remote.gltf");
+  await expect(
+    page.getByText("Only relative repository resources can be previewed."),
+  ).toBeVisible();
+  expect(reads).not.toContain("remote");
+});
+
+test("HDR exposure and KTX2 mip selection update actual preview pixels", async ({
+  page,
+}) => {
+  const hdr = Buffer.concat([
+    Buffer.from("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n"),
+    Buffer.from([128, 0, 0, 128, 255, 255, 255, 128]),
+  ]);
+  const ktx = new Uint8Array(152);
+  ktx.set([171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10]);
+  ktx[12] = 37;
+  ktx[16] = 1;
+  ktx[20] = ktx[24] = 2;
+  ktx[36] = 1;
+  ktx[40] = 2;
+  ktx[80] = 136;
+  ktx[88] = ktx[96] = 16;
+  ktx[104] = 128;
+  ktx[112] = ktx[120] = 4;
+  ktx.set([0, 255, 0, 255], 128);
+  ktx.set([255, 0, 0, 255], 136);
+  await routePreviewFiles(page, {
+    "map.hdr": { text: null, bytes: hdr },
+    "tile.ktx2": { text: null, bytes: ktx },
+  });
+  const pixel = () =>
+    page
+      .locator(".image-stage canvas")
+      .evaluate((node: HTMLCanvasElement) => [
+        ...node.getContext("2d")!.getImageData(0, 0, 1, 1).data,
+      ]);
+  await page.goto("/team/project/blob/main/map.hdr");
+  await expect(page.getByText("Radiance HDR · 2 × 1 px")).toBeVisible();
+  const original = await pixel();
+  await page.getByRole("button", { name: "Increase exposure" }).click();
+  await expect
+    .poll(async () => (await pixel())[0])
+    .toBeGreaterThan(original[0]);
+  await page.goto("/team/project/blob/main/tile.ktx2");
+  await expect(
+    page.getByText("KTX2 · RGBA8 · Mip 0 of 2 × 2 · 2 × 2 px"),
+  ).toBeVisible();
+  expect(await pixel()).toEqual([255, 0, 0, 255]);
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Mip level" }),
+    "1",
+  );
+  await expect(
+    page.getByText("KTX2 · RGBA8 · Mip 1 of 2 × 2 · 1 × 1 px"),
+  ).toBeVisible();
+  expect(await pixel()).toEqual([0, 255, 0, 255]);
+});
+
+test("streamed audio renders a live waveform without a separate analysis request", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "long.wav": { text: null, bytes: sampleWav(1200), storage: "CrabPointer" },
+  });
+  const ranges: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("/crab-content?"))
+      ranges.push(req.headers()["range"]);
+  });
+  await page.goto("/team/project/blob/main/long.wav");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await expect(page.getByText("Live waveform", { exact: true })).toBeVisible();
+  await expect
+    .poll(() =>
+      page
+        .locator("audio")
+        .evaluate((node: HTMLAudioElement) => node.currentTime),
+    )
+    .toBeGreaterThan(0);
+  expect(ranges.length).toBeGreaterThan(0);
+  for (const range of ranges) expect(range).toMatch(/^bytes=/);
+});
+
+test("media review opens a pinned timestamp issue and streams large video", async ({
+  page,
+}) => {
+  const video = await readFile("../desktop/tests/fixtures/media/seek.webm");
+  await routePreviewFiles(page, {
+    "voice.wav": { text: null, bytes: sampleWav() },
+    "review.webm": {
+      text: null,
+      bytes: video,
+      storage: "LfsPointer",
+      size: 3 * 1024 ** 3,
+    },
+  });
+  await page.goto("/team/project/blob/main/voice.wav#t=1.5");
+  const waveform = page.getByRole("slider", { name: "Seek on waveform" });
+  await expect(waveform).toBeVisible();
+  await expect(page.locator("audio")).toHaveJSProperty("currentTime", 1.5);
+  await waveform.click();
+  await expect(page.locator("audio")).toHaveJSProperty("currentTime", 2);
+  await page.getByRole("button", { name: "New issue at time" }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Add a description" }),
+  ).toHaveValue(new RegExp("/blob/" + oid + "/voice.wav#t=2.000"));
+  await page.goto("/team/project/blob/main/review.webm");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  const next = page.getByRole("button", { name: "Next frame" });
+  await expect(next).toBeEnabled();
+  await expect(page.locator("video")).toHaveAttribute(
+    "src",
+    new RegExp("lfs-content\\?rev=" + oid),
+  );
+  await next.click();
+  await expect
+    .poll(() =>
+      page
+        .locator("video")
+        .evaluate((node: HTMLVideoElement) => node.currentTime),
+    )
+    .toBeCloseTo(1 / 30, 3);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
+
+test("texture edits preserve hidden masks and export the selected channel as PNG", async ({
+  page,
+}, info) => {
+  const bytes = new Uint8Array(18 + 8);
+  bytes[2] = 2;
+  bytes.set([2, 0, 1, 0, 32, 40, 0, 0, 85, 0, 0, 0, 170, 255], 12);
+  await routePreviewFiles(page, {
+    "mask.tga": { text: null, bytes, storage: "LfsPointer" },
+  });
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/lfs-content?")) requests.push(request.url());
+  });
+  await page.goto("/team/project/blob/main/mask.tga");
+  await expect(
+    page.getByRole("button", { name: "Pointer", exact: true }),
+  ).toBeVisible();
+  expect(requests).toEqual([]);
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.getByText("TGA · 32-bit · 2 × 1 px")).toBeVisible();
+  await page.getByTitle("Red", { exact: true }).click();
+  await page.getByRole("button", { name: "Flip horizontally" }).click();
+  await page.getByRole("button", { name: "Rotate clockwise" }).click();
+  await expect(page.getByText("TGA · 32-bit · 1 × 2 px")).toBeVisible();
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export PNG" }).click();
+  const png = await downloaded;
+  expect(png.suggestedFilename()).toBe("mask-r.png");
+  const payload = await readFile(await png.path());
+  expect(
+    await page.evaluate(
+      async (data) => {
+        const image = await createImageBitmap(
+          new Blob([new Uint8Array(data)], { type: "image/png" }),
+        );
+        const ctx = new OffscreenCanvas(image.width, image.height).getContext(
+          "2d",
+        )!;
+        ctx.drawImage(image, 0, 0);
+        return [
+          image.width,
+          image.height,
+          ...ctx.getImageData(0, 0, 1, 2).data,
+        ];
+      },
+      [...payload],
+    ),
+  ).toEqual([1, 2, 170, 170, 170, 255, 85, 85, 85, 255]);
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(page.getByText("TGA · 32-bit · 2 × 1 px")).toBeVisible();
+  expect(requests).toEqual([
+    expect.stringContaining(
+      `/lfs-content?rev=${oid}&path_hex=${pathHex("mask.tga")}`,
+    ),
+  ]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: info.outputPath("mobile-texture.png") });
+  await expectNoAccessibilityViolations(page);
+});
+
+test("large Crab DDS reads only the header and selected mip at the pinned commit", async ({
+  page,
+}, info) => {
+  const offset = 128 + 8192 ** 2 + 4096 ** 2;
+  const bytes = new Uint8Array(offset + 2048 ** 2);
+  const header = new DataView(bytes.buffer);
+  bytes.set(strToU8("DDS "));
+  for (const [at, value] of [
+    [4, 124],
+    [8, 0xa1007],
+    [12, 8192],
+    [16, 8192],
+    [28, 3],
+    [76, 32],
+    [80, 4],
+  ])
+    header.setUint32(at, value, true);
+  bytes.set(strToU8("DXT5"), 84);
+  for (let at = offset; at < bytes.length; at += 16) {
+    bytes[at] = 255;
+    header.setUint16(at + 8, 0x349c, true);
+  }
+  await routePreviewFiles(page, {
+    "rock.dds": { text: null, bytes, storage: "CrabPointer" },
+  });
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/crab-content?")) {
+      expect(request.url()).toContain(
+        `/crab-content?rev=${oid}&path_hex=${pathHex("rock.dds")}`,
+      );
+      reads.push(request.headers()["range"]);
+    }
+  });
+  await page.goto("/team/project/blob/main/rock.dds");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(
+    page.getByText("DDS · DXT5 · Mip 2 of 8192 × 8192 · 2048 × 2048 px"),
+  ).toBeVisible();
+  expect(reads).toEqual(["bytes=0-127", `bytes=${offset}-${bytes.length - 1}`]);
+  const stage = page.locator(".image-stage");
+  expect(
+    await stage.evaluate((node) => node.scrollHeight <= node.clientHeight),
+  ).toBe(true);
+  await page.screenshot({ path: info.outputPath("dds.png"), fullPage: true });
+  await page.getByText("1:1", { exact: true }).click();
+  await expect(stage.locator("canvas")).toHaveCSS("width", "2048px");
+});
+
+test("saved layers composite locally in PSD, PSB and PDF-compatible Illustrator files", async ({
+  page,
+}) => {
+  const { writePsdUint8Array } = await import("ag-psd");
+  const layer = (name: string, red: number) => ({
+    name,
+    imageData: {
+      width: 1,
+      height: 1,
+      data: new Uint8ClampedArray([red, 20, 30, 255]),
+    },
+  });
+  const doc = {
+    width: 1,
+    height: 1,
+    children: [layer("Base", 10), layer("Signal", 240)],
+  };
+  const stream = "/OC /L1 BDC 1 0 0 rg 0 0 32 32 re f EMC";
+  const ai = pdfObjects([
+    "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /Order [5 0 R] /ON [5 0 R] >> >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 32 32] /Resources << /Properties << /L1 5 0 R >> >> /Contents 4 0 R >>",
+    "<< /Length " + stream.length + " >>\nstream\n" + stream + "\nendstream",
+    "<< /Type /OCG /Name (Signal) >>",
+  ]);
+  const stored = (bytes: Uint8Array) => ({
+    bytes,
+    text: null,
+    storage: "LfsPointer" as const,
+  });
+  await routePreviewFiles(page, {
+    "design.psd": stored(writePsdUint8Array(doc)),
+    "design.psb": stored(writePsdUint8Array(doc, { psb: true })),
+    "design.ai": stored(ai),
+  });
+  let reads = 0;
+  page.on("request", (request) => {
+    if (request.url().includes("/lfs-content?")) reads++;
+  });
+  for (const ext of ["psd", "psb", "ai"]) {
+    await page.goto("/team/project/blob/main/design." + ext);
+    await page.getByRole("button", { name: "Preview", exact: true }).click();
+    if (ext !== "ai")
+      await page.getByRole("button", { name: "Inspect layers" }).click();
+    const box = page.getByRole("checkbox", { name: "Signal" });
+    await expect(box).toBeChecked();
+    const pixel = () =>
+      page
+        .locator(".asset-composite canvas,.pdf-page-stage canvas")
+        .evaluate((el) => [
+          ...(el as HTMLCanvasElement)
+            .getContext("2d")!
+            .getImageData(0, 0, 1, 1).data,
+        ]);
+    const shown = ext === "ai" ? [255, 0, 0, 255] : [240, 20, 30, 255];
+    await expect.poll(pixel).toEqual(shown);
+    await box.uncheck();
+    await expect
+      .poll(pixel)
+      .toEqual(ext === "ai" ? [255, 255, 255, 255] : [10, 20, 30, 255]);
+    await page.getByRole("button", { name: "Reset visibility" }).click();
+    await expect.poll(pixel).toEqual(shown);
+  }
+  expect(reads).toBe(3);
+});
+
+test("large USDZ reads only the first range for a small root layer", async ({
+  page,
+}) => {
+  const root = strToU8(
+    '#usda 1.0\ndef Xform "Assembly"\n{\n def Mesh "Panel"\n {\n int[] faceVertexCounts = [3, 4]\n }\n}',
+  );
+  const bytes = zipSync(
+    { "main.usda": root, "texture.png": new Uint8Array(5 * 1024 ** 2) },
+    { level: 0 },
+  );
+  await routePreviewFiles(page, {
+    "part.usdz": { bytes, text: null, storage: "CrabPointer" },
+  });
+  const ranges: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/crab-content?")) ranges.push(r.headers().range);
+  });
+  await page.goto("/team/project/blob/main/part.usdz");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await page.getByRole("button", { name: "Meshes 1" }).click();
+  await expect(page.getByText("/Assembly/Panel")).toBeVisible();
+  await page
+    .getByRole("searchbox", { name: "Filter entries" })
+    .fill("no match");
+  await expect(page.getByText("No matching entries.")).toBeVisible();
+  expect(ranges).toEqual(["bytes=0-65535"]);
+});
+
+test("large Photoshop and unknown assets inspect only a bounded prefix on demand", async ({
+  page,
+}) => {
+  const bytes = new Uint8Array(60 * 1024 ** 2);
+  bytes.set(strToU8("8BPS"));
+  bytes.set([0, 2], 4);
+  bytes.set([0, 4, 0, 0, 16, 0, 0, 0, 32, 0, 0, 16, 0, 3], 12);
+  const jpeg = await page.evaluate(async () => {
+    const canvas = new OffscreenCanvas(12, 8);
+    canvas.getContext("2d")!.fillRect(0, 0, 12, 8);
+    const blob = await canvas.convertToBlob({ type: "image/jpeg" });
+    return [...new Uint8Array(await blob.arrayBuffer())];
+  });
+  const data = new DataView(bytes.buffer);
+  data.setUint32(30, 40 + jpeg.length + (jpeg.length % 2));
+  bytes.set(strToU8("8BIM"), 34);
+  data.setUint16(38, 1036);
+  data.setUint32(42, 28 + jpeg.length);
+  data.setUint32(46, 1);
+  data.setUint32(50, 12);
+  data.setUint32(54, 8);
+  data.setUint32(66, jpeg.length);
+  data.setUint16(70, 24);
+  data.setUint16(72, 1);
+  bytes.set(jpeg, 74);
+  await routePreviewFiles(page, {
+    "atlas.psb": { text: null, bytes, storage: "LfsPointer" },
+    "level.umap": { text: null, bytes, storage: "CrabPointer" },
+  });
+  const reads: string[] = [];
+  page.on("requestfinished", (request) => {
+    if (/\/(?:crab|lfs)-content\?/.test(request.url()))
+      reads.push(request.headers()["range"]);
+  });
+  await page.goto("/team/project/blob/main/atlas.psb");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.getByText("8192 × 4096 px")).toBeVisible();
+  await expect(page.getByText("RGB · 16-bit")).toBeVisible();
+  const image = page.getByRole("img", { name: "Thumbnail of atlas.psb" });
+  await expect(image).toHaveJSProperty("naturalWidth", 12);
+  await page.goto("/team/project/blob/main/level.umap");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await expect(page.getByText("Unreal Engine map")).toBeVisible();
+  await expect(page.locator(".file-facts")).toContainText("60 MB");
+  expect(reads).toEqual(["bytes=0-1048575", "bytes=0-65535"]);
+});
+
+test("unsupported DDS keeps the original download available", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "bad.dds": { text: null, bytes: new Uint8Array(128) },
+  });
+  await page.goto("/team/project/blob/main/bad.dds");
+  await expect(
+    page.getByRole("alert").filter({ hasText: "Invalid DDS header." }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Download raw file" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Export PNG" })).toHaveCount(0);
+});
+
 test("Git LFS previews load on request and respect the stored file size", async ({
   page,
 }) => {
@@ -5624,9 +6330,9 @@ test("format-aware previews explore data, office files, media, and databases loc
   await expect(page.getByText(/00000000\s+08 03 12 00 ff 00/)).toBeVisible();
 });
 
-function sampleWav() {
+function sampleWav(seconds = 4) {
   const rate = 8000;
-  const audio = Buffer.alloc(44 + 4 * rate, 128);
+  const audio = Buffer.alloc(44 + seconds * rate, 128);
   audio.write("RIFF", 0);
   audio.writeUInt32LE(audio.length - 8, 4);
   audio.write("WAVEfmt ", 8);
