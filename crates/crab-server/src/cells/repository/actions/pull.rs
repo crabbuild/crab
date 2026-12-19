@@ -27,6 +27,8 @@ const WAKE: &str = "actions/v1/pull-wake/";
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Origin {
     pub activity: Activity,
+    pub policy_revision: Option<Uuid>,
+    pub parents: Option<gate::Parents>,
     pub transaction: Option<String>,
     pub number: u64,
     pub version: u64,
@@ -93,6 +95,11 @@ pub(in crate::cells::repository) fn changed(
     base: &str,
     head: &str,
 ) -> Result<()> {
+    // Even a full queue or disabled executor must invalidate the old
+    // comparison on a reopen or route change back to the same tips.
+    if activity != Activity::Opened {
+        ctx.delete_document(&latest(pull.number))?;
+    }
     let Some(policy) =
         policy(ctx)?.filter(|policy| activity == Activity::Opened || policy.include_updates)
     else {
@@ -111,6 +118,8 @@ pub(in crate::cells::repository) fn changed(
     };
     let origin = Origin {
         activity,
+        policy_revision: gate::revision(ctx)?,
+        parents: None,
         transaction: None,
         number: pull.number,
         version: pull.version,
@@ -207,6 +216,7 @@ pub(crate) enum Step {
     Published {
         commit: String,
         transaction: String,
+        parents: Option<gate::Parents>,
         plan: Option<Box<crate::actions::plan::Plan>>,
     },
     Removed {
@@ -233,6 +243,7 @@ impl Pending {
                     && p.enrollment == self.binding.fingerprint
                     && p.expires_ms > ctx.now_ms()
             })
+            && origin.policy_revision == gate::revision(ctx)?
             && !super::super::settings::archived(ctx)?
             && ctx
                 .document::<(Uuid, Option<Uuid>)>(&latest(origin.number))?
@@ -282,6 +293,7 @@ impl Mutation for Resolve {
             Step::Published {
                 commit,
                 transaction,
+                parents,
                 plan,
             } => {
                 if pending.commit.as_ref() != Some(&commit)
@@ -292,6 +304,7 @@ impl Mutation for Resolve {
                 if let Some(deleting) = pending.deleting {
                     return Ok(MutationResult::Success(deleting == transaction));
                 }
+                pending.origin.parents = parents;
                 let origin = &pending.origin;
                 if let Some(plan) = plan
                     && !plan.jobs.is_empty()

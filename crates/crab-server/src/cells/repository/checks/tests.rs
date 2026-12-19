@@ -46,7 +46,15 @@ fn maximum_check_results_fit_their_registered_output_bounds() {
         target_url: escaped.details_url.clone(),
         created_at_ms: 1,
     };
-    let reports = |include_evidence| required::Reports {
+    let reports = |include_evidence: bool| required::Reports {
+        workflow: (!include_evidence).then(|| {
+            crate::cells::repository::actions::gate::Evidence::Current {
+                workflow: uuid::Uuid::now_v7(),
+                run: uuid::Uuid::now_v7(),
+                merge: escaped.oid.clone(),
+                check: required::Run::from_record(escaped.clone(), true),
+            }
+        }),
         statuses: (0..MAX_STATUS_CONTEXTS)
             .map(|_| required::Status::from_record(status.clone(), include_evidence))
             .collect(),

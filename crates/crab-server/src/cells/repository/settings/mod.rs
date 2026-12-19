@@ -38,6 +38,8 @@ pub(crate) struct BranchProtectionRecord {
     pub required_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_integrations: Vec<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_workflows: Vec<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,17 +93,22 @@ impl Mutation for ReplaceBranchProtections {
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         validate_settings_version(input.expected_version, true)?;
         validate_protections(&input.rules)?;
-        let current = context.sql(&SqlBatch {
-            statements: vec![statement(
-                "SELECT protections_version FROM repository_settings WHERE singleton = 1",
-                vec![],
-            )],
-        })?;
-        let version = result_u64(&current, 0, 0)?;
+        let previous = load_branch_protections(context)?;
+        let version = previous.as_ref().map_or(0, |p| p.version);
         if version != input.expected_version || version >= MAX_NUMBER - 1 {
             return Ok(MutationResult::Rejected(
                 ReplaceBranchProtectionsOutcome::Conflict,
             ));
+        }
+        let native = |rules: &[BranchProtectionRecord]| {
+            rules
+                .iter()
+                .filter(|r| !r.required_workflows.is_empty())
+                .map(|r| (r.branch.clone(), r.required_workflows.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        if native(previous.as_ref().map_or(&[], |p| p.rules.as_slice())) != native(&input.rules) {
+            super::actions::refresh::requirements_changed(context)?;
         }
         let settings = BranchProtectionSettings {
             version: version + 1,
@@ -287,6 +294,7 @@ pub(in crate::cells::repository) fn validate_protections(
             allow_deletions: rule.allow_deletions,
             required_checks: rule.required_checks.clone(),
             required_integrations: rule.required_integrations.clone(),
+            required_workflows: rule.required_workflows.clone(),
         })
         .collect::<Vec<_>>();
     if !crate::config::valid_branch_protections(&rules) {

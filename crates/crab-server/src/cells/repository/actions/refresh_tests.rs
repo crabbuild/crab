@@ -61,7 +61,7 @@ impl Mutation for Exercise {
             enrollment: "test".into(),
             reference,
             base: "c".repeat(40),
-            transaction: "d".repeat(64),
+            transaction: Some("d".repeat(64)),
             cursor: 0,
             through: 17,
             at: ctx.now_ms(),

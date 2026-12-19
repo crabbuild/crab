@@ -615,6 +615,7 @@ async fn pull_request_merge_methods_use_canonical_ref_publication() {
         allow_deletions: false,
         required_checks: vec![],
         required_integrations: vec![],
+        required_workflows: Vec::new(),
     }];
     let stop = CancellationToken::new();
     let stopped = stop.clone();

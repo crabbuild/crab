@@ -623,7 +623,7 @@ async fn requirements(
     let protection = policy.protection.as_ref();
     let outcomes = match protection {
         Some(rule) => tokio::try_join!(
-            required_checks::load(server, repo, rule, pull.number, head_oid, tested_oid),
+            required_checks::load(server, repo, rule, pull, base_oid, head_oid, tested_oid),
             async {
                 if rule.require_conversation_resolution {
                     review_threads::storage::unresolved_conversations(server, repo, pull.number)

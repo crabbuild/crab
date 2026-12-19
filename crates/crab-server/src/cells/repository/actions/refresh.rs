@@ -53,6 +53,18 @@ fn policy(ctx: &Transaction<'_>, enrollment: &str) -> Result<Option<push::Policy
     Ok(pull::policy(ctx)?.filter(|p| p.include_updates && p.enrollment == enrollment))
 }
 
+fn high_water(ctx: &Transaction<'_>, reference: SqlValue) -> Result<u64> {
+    let rows = ctx.query(
+            "SELECT number FROM repository_pulls WHERE state=0 AND base_ref=? ORDER BY number DESC LIMIT 1",
+            &[reference],
+        )?.rows;
+    Ok(rows
+        .first()
+        .map(|row| result_u64_from_row(row, 0))
+        .transpose()?
+        .unwrap_or(0))
+}
+
 pub(in crate::cells::repository) fn capture(
     ctx: &Transaction<'_>,
     id: Uuid,
@@ -66,16 +78,7 @@ pub(in crate::cells::repository) fn capture(
     }
     let reference = SqlValue::Text(branch.reference);
     let targets = if changes.heads.is_empty() {
-        let rows = ctx.query(
-            "SELECT number FROM repository_pulls WHERE state=0 AND base_ref=? ORDER BY number DESC LIMIT 1",
-            &[reference],
-        )?.rows;
-        Targets::Base(
-            rows.first()
-                .map(|row| result_u64_from_row(row, 0))
-                .transpose()?
-                .unwrap_or(0),
-        )
+        Targets::Base(high_water(ctx, reference)?)
     } else {
         // The publication receipt has a fixed byte budget. Only keep matching
         // local PR numbers up to the repository's advisory queue limit.
@@ -139,33 +142,74 @@ pub(in crate::cells::repository) fn published(
                     hit,
                     Activity::Synchronize,
                     &saved.base,
-                    transaction,
+                    Some(transaction),
                 )?;
             }
         }
-        Targets::Base(0) => {
-            ctx.delete_document(SWEEP)?;
-        }
-        Targets::Base(through) => {
-            // A newer public base supersedes every unplanned comparison.
-            ctx.put_document(
-                SWEEP,
-                &Sweep {
-                    id,
-                    repository: branch.repository,
-                    epoch: branch.epoch,
-                    enrollment: saved.enrollment,
-                    reference: branch.reference,
-                    base: saved.base,
-                    transaction: transaction.into(),
-                    cursor: 0,
-                    through,
-                    at: ctx.now_ms(),
-                },
-            )?;
-        }
+        Targets::Base(through) => start(
+            ctx,
+            id,
+            branch,
+            saved.base,
+            Some(transaction.to_owned()),
+            through,
+        )?,
     }
     schedule(ctx)
+}
+
+pub(in crate::cells::repository) fn requirements_changed(ctx: &Transaction<'_>) -> Result<()> {
+    let id = Uuid::now_v7();
+    ctx.put_document(gate::REVISION, &id)?;
+    let Some(branch) = pull::policy(ctx)?.filter(|p| p.include_updates) else {
+        return Ok(());
+    };
+    let Some(registry) = state(ctx)?
+        .and_then(|s| s.registry)
+        .filter(|r| r.epoch == branch.epoch)
+    else {
+        return Ok(());
+    };
+    let Some((reference, base)) = registry.head.filter(|(name, _)| *name == branch.reference)
+    else {
+        return Ok(());
+    };
+    if !installed(ctx)? {
+        return Ok(());
+    }
+    let through = high_water(ctx, SqlValue::Text(reference))?;
+    start(ctx, id, branch, base, None, through)?;
+    schedule(ctx)
+}
+
+fn start(
+    ctx: &Transaction<'_>,
+    id: Uuid,
+    branch: push::Policy,
+    base: String,
+    transaction: Option<String>,
+    through: u64,
+) -> Result<()> {
+    if through == 0 {
+        ctx.delete_document(SWEEP)?;
+        return Ok(());
+    }
+    // A newer base or policy supersedes every unplanned comparison.
+    ctx.put_document(
+        SWEEP,
+        &Sweep {
+            id,
+            repository: branch.repository,
+            epoch: branch.epoch,
+            enrollment: branch.enrollment,
+            reference: branch.reference,
+            base,
+            transaction,
+            cursor: 0,
+            through,
+            at: ctx.now_ms(),
+        },
+    )
 }
 
 fn reserve(
@@ -174,7 +218,7 @@ fn reserve(
     hit: Candidate,
     activity: Activity,
     base: &str,
-    transaction: &str,
+    transaction: Option<&str>,
 ) -> Result<()> {
     // Recheck the current route without loading titles, bodies or reviews.
     let rows = ctx.query(
@@ -192,7 +236,9 @@ fn reserve(
         activity,
         number: hit.number,
         version: hit.version,
-        transaction: Some(transaction.into()),
+        transaction: transaction.map(str::to_owned),
+        policy_revision: gate::revision(ctx)?,
+        parents: None,
         head_ref: result_text(row, 2)?,
         head_oid: hit.oid,
         base_ref: branch.reference.clone(),
@@ -208,7 +254,7 @@ pub(crate) struct Sweep {
     pub epoch: u32,
     pub reference: String,
     pub base: String,
-    pub transaction: String,
+    pub transaction: Option<String>,
     pub cursor: u64,
     enrollment: String,
     through: u64,
@@ -338,7 +384,7 @@ impl Mutation for Advance {
                     hit,
                     Activity::BaseRefresh,
                     &sweep.base,
-                    &sweep.transaction,
+                    sweep.transaction.as_deref(),
                 )?;
             }
             sweep.cursor = input.last;

@@ -704,6 +704,7 @@ impl Harness {
             allow_deletions: false,
             required_checks: vec!["ci/test".into()],
             required_integrations: vec![],
+            required_workflows: Vec::new(),
         }];
         let admission_store = store.clone();
         // Most fixtures place their seed repo at the bucket root. Exercise

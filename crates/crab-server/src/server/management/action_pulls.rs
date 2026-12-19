@@ -4,6 +4,7 @@ use crate::{
     actions::{self, plan},
     app::{self, Error, Result},
     cells::repository::actions::{
+        gate::Parents,
         pull::{Activity, Pending, Resolve, Step},
         refresh::{Advance, Page},
     },
@@ -46,7 +47,10 @@ pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
     let live = repo.ref_view_for_refs(&names).await?;
     let current = live.head() == sweep.reference
         && live.refs().get(&sweep.reference) == Some(&sweep.base)
-        && live.visible_ref_transactions().get(&sweep.reference) == Some(&sweep.transaction);
+        && sweep
+            .transaction
+            .as_ref()
+            .is_none_or(|tx| live.visible_ref_transactions().get(&sweep.reference) == Some(tx));
     let input = page.resolve(current.then(|| live.refs()));
     app::command_output(
         cell.client
@@ -163,7 +167,9 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
             if cancel.is_cancelled() {
                 return Err(ReceiveError::Cancelled);
             }
+            let parents = Parents::capture(&live, &origin.base_ref, &origin.head_ref);
             let step = Step::Published {
+                parents,
                 commit,
                 transaction: transaction.clone(),
                 plan,

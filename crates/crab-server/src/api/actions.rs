@@ -30,6 +30,8 @@ use crate::{
 
 #[derive(Serialize)]
 struct Listing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_request_workflow: Option<queue::gate::Available>,
     commit: Option<String>,
     execution_enabled: bool,
     #[serde(flatten)]
@@ -121,7 +123,26 @@ async fn inspect(
             Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
         }
     } else {
+        let pull_request_workflow = if principal.can_admin(repo.id)
+            && server
+                .actions_policy
+                .as_ref()
+                .is_some_and(|p| p.repository == repo.id && p.include_updates)
+            && let (Some(head), Some(oid)) = (git.refs().head.as_ref(), &commit)
+        {
+            let cell = app::repository_cell(server, &repo)?;
+            let input = (repo.ownership_epoch, head.name.clone(), oid.clone());
+            app::query_output(
+                cell.client
+                    .query::<queue::gate::Available>(repo.id, None, input)
+                    .await,
+            )?
+            .filter(|workflow| discovery.contains(&workflow.path))
+        } else {
+            None
+        };
         Json(Listing {
+            pull_request_workflow,
             commit,
             discovery,
             execution_enabled: false,

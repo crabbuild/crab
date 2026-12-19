@@ -10,6 +10,20 @@ fn target(run: &Run) -> &str {
     run.pull.as_ref().map_or(&run.commit, |pull| &pull.head_oid)
 }
 
+pub(in crate::cells::repository) const SUCCESS: u8 = 5;
+
+pub(in crate::cells::repository) fn owned(
+    ctx: &Transaction<'_>,
+    run: &Run,
+    number: u64,
+) -> Result<Option<CheckRunRecord>> {
+    Ok(load_current_check(ctx, target(run), number)?
+        .map(|c| c.run)
+        .filter(|check| {
+            check.author.issuer == ISSUER && check.author.subject == run.key.run.to_string()
+        }))
+}
+
 fn output(run: &Run, title: &str) -> CheckOutputRecord {
     CheckOutputRecord {
         title: title.into(),
@@ -125,7 +139,7 @@ pub(in crate::cells::repository) fn publish(
         }
         Phase::Finished(status) => {
             let (conclusion, title) = match status {
-                "success" if check.status == 1 => (5, "Workflow succeeded"),
+                "success" if check.status == 1 => (SUCCESS, "Workflow succeeded"),
                 "cancelled" => (1, "Workflow cancelled"),
                 "timed_out" => (6, "Workflow timed out"),
                 "invalid_workflow" => (2, "Invalid workflow"),
