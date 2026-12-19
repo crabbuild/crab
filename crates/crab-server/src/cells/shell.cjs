@@ -222,9 +222,9 @@ async function execute(step, index, output, environment) {
         // A self-contained shallow pack contains only this approved tree.
         // Disable templates, local filters and network fallback.
         const { commit, chunks, sha256 } = first.source;
-        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 16);
+        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 64);
         const pack = Buffer.concat(Array.from({length: chunks}, (_, i) =>
-            read(join(process.env.TMPDIR, "pack-" + i), 512 * 1024)));
+            read(join(process.env.TMPDIR, "pack-" + i), 128 * 1024)));
         requireValid(createHash("sha256").update(pack).digest("hex") === sha256);
         requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
         const git = async (args, input) => requireValid(await run("/usr/bin/git", args, {

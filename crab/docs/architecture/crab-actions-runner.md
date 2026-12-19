@@ -2406,8 +2406,9 @@ and 16 MiB of blobs counted by path. Follow directory cursors in batches
 of 128. Limit each remote Git operation to 512 storage requests, 64 MiB
 fetched and 128 MiB inflated. A successful capture generates at most
 2,050 unique objects and an 8 MiB pack. Check authority before staging
-up to 16 chunks of 512 KiB and again before submission. Each delivery
-splits its base64 input across arguments. The collector verifies
+up to 64 chunks of 128 KiB and again before submission. Each delivery
+fits Cellar's 256 KiB message limit after base64 encoding and splits
+the input across arguments below Linux's per-argument limit. The collector verifies
 the complete pack digest before indexing. After recording submit intent,
 later observations do no Git work. Measure provider requests and replay
 costs before rollout.
