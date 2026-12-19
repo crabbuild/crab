@@ -116,10 +116,14 @@ impl Launcher {
     fn run(&self, id: &str) {
         if id == "mini" {
             let owner = self.clone();
+            // The rounded panel leaves its corners unpainted. Let the desktop show through.
+            let mut attrs = WindowAttributes::default();
+            attrs.transparent = Some(true);
             open_window(
                 window()
                     .id("mini")
                     .kind(WindowKind::Popup)
+                    .attributes(attrs)
                     .title("Crab Mini")
                     .default_size(size(px(564.), px(464.)))
                     .default_position(WindowPosition::Center)
