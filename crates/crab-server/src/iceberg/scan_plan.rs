@@ -46,6 +46,10 @@ pub(crate) struct ScanPlan {
     pub additive: bool,
     pub reductions: Vec<(String, Reduction)>,
     pub exchange: Option<String>,
+    // The partial IPC schema differs from raw rows. Include the key index
+    // in the persisted plan fingerprint so attempts cannot mix encodings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_key: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

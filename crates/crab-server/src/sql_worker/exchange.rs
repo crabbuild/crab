@@ -69,7 +69,10 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
         other => other,
     };
     match (scans, input, group) {
-        ([scan], LogicalPlan::TableScan(_), Some(c)) => scan.exchange = Some(c.name.clone()),
+        ([scan], LogicalPlan::TableScan(_), Some(c)) => {
+            scan.exchange = Some(c.name.clone());
+            scan.grouped_key = partial::grouped_key(plan);
+        }
         ([a, b], LogicalPlan::Join(_), key) => {
             // The optimizer proves a direct same-type equijoin. For a grouped
             // join the grouping column must be one of those exact keys.
@@ -121,16 +124,26 @@ pub(super) async fn run(
         }
         return concatenate(parts, next);
     }
+    let grouped = query.plans.first().and_then(|scan| scan.grouped_key);
     if let Operation::Reduce { .. } = operation {
         let mut maps = (0..parts)
             .map(|_| unpack(next()?).map(Cursor::new))
             .collect::<Result<Vec<_>>>()?;
         for name in aliases {
-            let schema = query
-                .ctx
-                .deregister_table(name.as_str())?
-                .ok_or("input")?
-                .schema();
+            let schema = if grouped.is_some() {
+                Arc::new(
+                    super::widen_sums(query.plan.clone())?
+                        .schema()
+                        .as_arrow()
+                        .clone(),
+                )
+            } else {
+                query
+                    .ctx
+                    .deregister_table(name.as_str())?
+                    .ok_or("input")?
+                    .schema()
+            };
             let mut batches = Vec::new();
             for map in &mut maps {
                 let stream = StreamReader::try_new(map, None)?;
@@ -140,6 +153,47 @@ pub(super) async fn run(
                 for batch in stream {
                     batches.push(batch?);
                 }
+            }
+            if let Some(key) = grouped {
+                if maps
+                    .iter()
+                    .any(|m| m.position() != m.get_ref().len() as u64)
+                {
+                    return Err("trailing exchange data".into());
+                }
+                // The mapper already evaluated filters and widened integer
+                // sums. Replaying the SQL here would count partial rows.
+                batches.push(RecordBatch::new_empty(schema.clone()));
+                let column = |i| {
+                    Expr::Column(datafusion::common::Column::new_unqualified(
+                        schema.field(i).name(),
+                    ))
+                };
+                let sums = (0..schema.fields().len())
+                    .filter(|&i| i != key)
+                    .map(|i| datafusion::functions_aggregate::expr_fn::sum(column(i)))
+                    .collect();
+                let stream = query
+                    .ctx
+                    .read_batches(batches)?
+                    .aggregate(vec![column(key)], sums)?
+                    .execute_stream()
+                    .await?;
+                let result = schema.clone();
+                let reordered = stream.and_then(move |batch| {
+                    let mut columns = batch.columns().to_vec();
+                    let group = columns.remove(0);
+                    columns.insert(key, group);
+                    futures_util::future::ready(
+                        RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
+                    )
+                });
+                return super::encode(Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema, reordered,
+                    ),
+                ))
+                .await;
             }
             let table = MemTable::try_new(schema, vec![batches])?;
             query.ctx.register_table(name.as_str(), Arc::new(table))?;
@@ -166,14 +220,20 @@ pub(super) async fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     for (name, plan) in aliases.iter().zip(&query.plans) {
-        let mut stream = query
-            .ctx
-            .table(name.as_str())
-            .await?
-            .execute_stream()
-            .await?;
+        let frame = if grouped.is_some() {
+            query
+                .ctx
+                .execute_logical_plan(super::widen_sums(query.plan.clone())?)
+                .await?
+        } else {
+            query.ctx.table(name.as_str()).await?
+        };
+        let mut stream = frame.execute_stream().await?;
         let schema = stream.schema();
-        let index = schema.index_of(plan.exchange.as_deref().ok_or("missing key")?)?;
+        let index = match grouped {
+            Some(index) => index,
+            None => schema.index_of(plan.exchange.as_deref().ok_or("missing key")?)?,
+        };
         let mut writers = buckets
             .iter_mut()
             .map(|bucket| StreamWriter::try_new(bucket, &schema))
