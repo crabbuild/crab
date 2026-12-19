@@ -15,6 +15,12 @@ The SDK exposes one client, one repository facade, and task-specific namespaces.
 
 ## Repository lifecycle
 
+```text
+Client::open(options)
+    ├── Remote  → repository.remote()? → snapshot
+    └── Local   → repository.local()?  → worktree
+```
+
 `Client::open(OpenOptions)` opens every existing repository and returns
 `Repository`. Use `OpenOptions::remote(locator)` for an object-store or
 managed remote. Use `OpenOptions::local(path)` for an existing Git worktree.
@@ -45,11 +51,10 @@ SDK operations return awaitable `operation::Request` values. Apply
 `operation::Options` with `with_options`. Remote reads that support ranges and
 read limits use `operation::ReadOptions`.
 
-Remote mutations return
-`remote::write::MutationOutcome::{Committed, Rejected, Indeterminate}`. Local
-push uses `local::PushOutcome`, including dry-run and transport outcomes.
-Local pull distinguishes updated, current, conflict, and pending-hydration
-states.
+Remote mutations return `remote::write::MutationOutcome::{Committed, Rejected,
+Indeterminate}`. Local push uses `local::PushOutcome`, including dry-run and
+transport outcomes. Local pull distinguishes updated, current, conflict, and
+pending-hydration states.
 
 Use generated rustdoc for constructor, error, and enum matching details.
 
@@ -80,7 +85,9 @@ async fn print_report(repository: &Repository, id: String) -> crab_sdk::Result<(
 
 Use `ResultsRead::List` for query-driven run tables and `ResultsRead::Compare`
 for shared comparison and plot semantics. `RunSelection` pins an experiment ID
-and result digest. Report IDs select immutable comparisons; their values and
+and result digest.
+
+Report IDs select immutable comparisons; their values and
 selected evidence survive source experiment changes. `Results::blob(hash)` reads
 and verifies retained attachment bytes. Preserve availability and provenance
 states when presenting missing, excluded, or unavailable evidence.

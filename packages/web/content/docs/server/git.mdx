@@ -25,6 +25,20 @@ When Git prompts, use `crab` as the username and the token as the password. Save
 
 ## Push a large file
 
+```mermaid
+sequenceDiagram
+    accTitle: Git and Git LFS publish a checkpoint to Crab Server
+    participant G as Git
+    participant L as Git LFS
+    participant S as Crab Server
+    G->>L: Run pre-push hook
+    L->>S: Check required objects
+    S-->>L: Request missing files
+    L->>S: Upload missing bytes
+    L-->>G: Upload complete
+    G->>S: Push commit with pointer
+```
+
 Install Git LFS and place a checkpoint named `model.safetensors` in the repository root. With write access, publish it on a branch for review.
 
 ```sh

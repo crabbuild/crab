@@ -9,12 +9,19 @@ Crab Server implements a subset of the GitHub Enterprise API. Use the GitHub CLI
 
 ## Sign in to your host
 
-In Crab Server, open **Settings → Personal access tokens**. Create a token for `gh` with the scopes `repo`, `read:org` and `gist`. The last scope satisfies the CLI's scope check and grants no additional access. A repository-scoped Git token only works for [Git transport](/docs/server/git).
+In **Settings → Personal access tokens**, create a personal access token
+for `gh`. A repository token works only for [Git transport](/docs/server/git).
 
-Replace `git.example.com` with your host. Supply the personal access token through standard input from your secret manager or a protected local file. Keep the file outside the repository.
+| Scope | Why `gh` needs it |
+| --- | --- |
+| `repo` | Access repositories within your role |
+| `read:org` | Read organization membership |
+| `gist` | Satisfy the CLI scope check. This adds no access on Crab Server. |
+
+Replace `git.example.com` with your host. Supply the personal access token through standard input from your secret manager or a protected local file. The example reads `$HOME/token.txt`. Keep it outside the repository.
 
 ```sh
-gh auth login --hostname git.example.com --with-token < token.txt
+gh auth login --hostname git.example.com --with-token < "$HOME/token.txt"
 gh auth status --hostname git.example.com
 gh auth setup-git --hostname git.example.com
 ```

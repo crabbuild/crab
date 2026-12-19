@@ -11,7 +11,20 @@ You need Git with a configured author identity and Docker Compose v2. The demo i
 
 ## Start the demo
 
+<DocsPathDiagram
+  id="local-demo"
+  title="Where to check your first commit"
+  caption="The browser and Git use the same local server. Leave Compose running through the push."
+  steps={[
+    { label: "Start Compose", detail: "crab/hello", tone: "control" },
+    { label: "Push with Git", detail: "main branch", tone: "git" },
+    { label: "Refresh the browser", detail: "Open README.md", tone: "safe" },
+  ]}
+/>
+
 Run these commands in a new working directory. If you already have the source, run just the Compose command from the repository root.
+
+**If port 8788 is busy**, set `CRAB_SERVER_PORT` to a free port before starting Compose and substitute it in both URLs.
 
 ```sh
 git clone https://github.com/crabbuild/crab.git
@@ -19,7 +32,7 @@ cd crab
 docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
 ```
 
-The first run builds the server from source, starts storage and creates the `crab/hello` repository. Open [crab/hello](http://127.0.0.1:8788/crab/hello) to see the repository. If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting Compose and substitute it in both URLs.
+The first run builds the server from source, starts storage and creates the `crab/hello` repository. Open [crab/hello](http://127.0.0.1:8788/crab/hello) to see the repository.
 
 ## Publish your first commit
 
