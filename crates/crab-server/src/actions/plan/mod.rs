@@ -471,17 +471,19 @@ pub(crate) fn manual(
 pub(crate) fn preview(
     discovery: &Discovery,
     path: &str,
-    event: &Event,
-) -> Result<Vec<Job>, Diagnostic> {
+    event: Event,
+    default_ref: &str,
+) -> Result<Plan, Diagnostic> {
     let github = match event {
-        Event::Push { branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
+        Event::WorkflowDispatch { inputs } => return manual(discovery, path, inputs, default_ref),
+        Event::Push { ref branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
         // A preview supplies the base but no verified pull number or merge ref.
-        Event::PullRequest { base, .. } => Fields::from_iter([
+        Event::PullRequest { ref base, .. } => Fields::from_iter([
             ("event_name".into(), Value::from("pull_request")),
             ("base_ref".into(), Value::from(base.clone())),
         ]),
     };
-    build(discovery, path, Fields::new(), Some(event), github).map(|plan| plan.jobs)
+    build(discovery, path, Fields::new(), Some(&event), github)
 }
 
 fn branch_context(event: &str, reference: &str) -> Fields {

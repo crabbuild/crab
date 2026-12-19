@@ -92,14 +92,32 @@ async fn inspect(
         if !discovery.contains(&path) {
             return Err(Error::NotFound);
         }
-        let plan =
-            tokio::task::spawn_blocking(move || actions::plan::preview(&discovery, &path, &event))
-                .await
-                .map_err(crate::Error::from)?;
+        let reference = git
+            .refs()
+            .head
+            .as_ref()
+            .ok_or(Error::NotFound)?
+            .name
+            .clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            actions::plan::preview(&discovery, &path, event, &reference)
+        })
+        .await
+        .map_err(crate::Error::from)?;
         match plan {
-            Ok(jobs) => Json(json!({
-                "commit": commit, "matched": !jobs.is_empty(), "jobs": jobs, "execution_enabled": false
-            })).into_response(),
+            Ok(plan) => {
+                let matched = !plan.jobs.is_empty();
+                let digest = matched
+                    .then(|| plan.digest())
+                    .transpose()
+                    .map_err(Error::Cell)?;
+                Json(json!({
+                    "repository":repo.id, "owner_epoch":repo.ownership_epoch,
+                    "commit":commit, "matched":matched, "plan_digest":digest,
+                    "jobs":plan.jobs, "execution_enabled":false
+                }))
+                .into_response()
+            }
             Err(problem) => (StatusCode::UNPROCESSABLE_ENTITY, Json(problem)).into_response(),
         }
     } else {
@@ -154,11 +172,7 @@ pub(super) async fn dispatch(
         return Err(Error::Forbidden);
     }
     let actor = app::actor(&member.principal)?;
-    if request.submission_id.is_nil()
-        || filename.len() > 255
-        || filename.contains(['/', '\\'])
-        || !matches!(filename.rsplit_once('.'), Some((_, "yml" | "yaml")))
-    {
+    if request.submission_id.is_nil() || !actions::workflow_filename(&filename) {
         return Err(Error::Invalid("Invalid workflow or submission ID"));
     }
     let path = format!(".github/workflows/{filename}");

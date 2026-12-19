@@ -428,8 +428,17 @@ For a push use `"event":"push"` and `"branch":"main"` in place of the
 pull request event, base and activity. Supply the complete changed-path
 list when the workflow filters paths. The preview accepts up to 300 paths
 and supports literal names, `*`, `**` and ordered `!` exclusions.
-The response includes the definition commit, whether it matched and the
-planned jobs. A supported event with no match returns an empty job list.
+To review a manual dispatch on the default branch, send
+`{"event":"workflow_dispatch","inputs":{"lane":"blue"}}`. Omit `inputs`
+when the workflow needs none. This uses the same input validation,
+defaults and plan digest as manual dispatch. No run, queue slot or
+source refs are created.
+
+The response includes `repository`, `owner_epoch`, the definition
+`commit`, `matched`, the planned `jobs` and `plan_digest`. A supported
+event with no match returns an empty job list and a null digest.
+Preview always reports `execution_enabled: false`. Review the source
+and the [signed approval scope](../CELLAR.md) before enabling execution.
 Unsupported patterns or a missing comparison return 422.
 
 ### Planning conditions

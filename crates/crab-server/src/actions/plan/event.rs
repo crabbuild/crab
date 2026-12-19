@@ -7,6 +7,10 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
+    WorkflowDispatch {
+        #[serde(default)]
+        inputs: super::Fields,
+    },
     Push {
         branch: String,
         changed_paths: Option<Vec<String>>,
@@ -21,6 +25,9 @@ pub(crate) enum Event {
 impl Event {
     pub(super) fn matches(&self, on: &Value) -> Check<bool> {
         let (name, branch, changed, activity) = match self {
+            Self::WorkflowDispatch { .. } => {
+                return Err("manual dispatch requires input validation");
+            }
             Self::Push {
                 branch,
                 changed_paths,

@@ -1171,6 +1171,46 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     let mut moved = row.run.clone();
     moved.owner_epoch += 1;
     assert!(!executor.authorizes(&moved, unix_now_ms().unwrap()));
+    let mut later = row.run.clone();
+    later.commit = "b".repeat(40);
+    assert!(executor.approve(&later, unix_now_ms().unwrap()).is_none());
+
+    // Reusing a plan across commits requires a new, explicitly scoped signature.
+    let mut policy: serde_json::Value = serde_json::from_slice(&document).unwrap();
+    let load = async |document: &serde_json::Value| {
+        let bytes = serde_json::to_vec(document).unwrap();
+        std::fs::write(&options.policy, &bytes).unwrap();
+        std::fs::write(&options.signature, issuer.sign(&bytes).to_bytes()).unwrap();
+        enrollment::Enrollment::load(&options).await
+    };
+    policy["trusted_branch"] =
+        serde_json::json!({"reference":row.run.reference,"path":row.run.path});
+    assert!(load(&policy).await.is_err());
+    policy.as_object_mut().unwrap().remove("commit");
+    let branch = load(&policy).await.unwrap();
+    let now = unix_now_ms().unwrap();
+    assert!(!branch.authorizes(&row.run, now));
+    later.enrollment = Some(branch.approve(&later, now).unwrap().to_owned());
+    assert!(branch.authorizes(&later, now));
+    assert!(!branch.authorizes(&later, expires));
+    assert!(branch.approve(&moved, now).is_none());
+    assert!(branch.approve(&other.run, now).is_none());
+    later.reference.push_str("-fork");
+    assert!(!branch.authorizes(&later, now));
+    later.reference = row.run.reference.clone();
+    later.path.push_str(".yml");
+    assert!(!branch.authorizes(&later, now));
+    for (reference, path) in [
+        ("refs/tags/main", ".github/workflows/ci.yml"),
+        ("refs/heads/*", ".github/workflows/ci.yml"),
+        ("refs/heads/main", ".github/workflows/nested/ci.yml"),
+        ("refs/heads/main", ".github/workflows/ci.txt"),
+    ] {
+        policy["trusted_branch"] = serde_json::json!({"reference":reference,"path":path});
+        assert!(load(&policy).await.is_err());
+    }
+    policy.as_object_mut().unwrap().remove("trusted_branch");
+    assert!(load(&policy).await.is_err());
     let permit = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let mut active = client

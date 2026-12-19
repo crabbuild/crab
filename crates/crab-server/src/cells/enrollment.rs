@@ -16,12 +16,49 @@ struct Approval {
     log_lines: Vec<String>,
     repository: uuid::Uuid,
     owner_epoch: u32,
-    commit: String,
+    commit: Option<String>,
+    trusted_branch: Option<TrustedBranch>,
     plan_digest: String,
     executor: String,
     image: String,
     fence_image: String,
     expires_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedBranch {
+    reference: String,
+    path: String,
+}
+
+impl Approval {
+    fn valid_source(&self) -> bool {
+        match (&self.commit, &self.trusted_branch) {
+            (Some(commit), None) => hex(commit, 40),
+            (None, Some(branch)) => {
+                branch.reference.starts_with("refs/heads/")
+                    && crab_git::validate_push_refname(&branch.reference).is_ok()
+                    && branch
+                        .path
+                        .strip_prefix(".github/workflows/")
+                        .is_some_and(crate::actions::workflow_filename)
+            }
+            _ => false,
+        }
+    }
+
+    fn covers(&self, run: &Run) -> bool {
+        // A branch grant deliberately trusts the code at successive tips.
+        // Match the captured full ref, never a prefix or a live branch lookup.
+        match (&self.commit, &self.trusted_branch) {
+            (Some(commit), None) => run.commit == *commit,
+            (None, Some(branch)) => {
+                run.reference == branch.reference && run.path == branch.path && hex(&run.commit, 40)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,8 +195,7 @@ impl Enrollment {
             || !image(&approval.fence_image)
             || approval.image == approval.fence_image
             || blake3::Hash::from_hex(&approval.plan_digest).is_err()
-            || approval.commit.len() != 40
-            || !approval.commit.bytes().all(|b| b.is_ascii_hexdigit())
+            || !approval.valid_source()
         {
             return Err(Error::Invalid("Invalid Actions executor approval"));
         }
@@ -175,7 +211,7 @@ impl Enrollment {
         let policy = &self.approval;
         (run.key.repository == policy.repository
             && run.owner_epoch == policy.owner_epoch
-            && run.commit == policy.commit
+            && policy.covers(run)
             && run.plan_digest == policy.plan_digest
             && policy.expires_ms > now)
             .then_some(&self.digest)

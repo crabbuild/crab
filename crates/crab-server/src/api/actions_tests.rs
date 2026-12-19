@@ -5,6 +5,32 @@ use serde_json::{Value, json};
 const RUNS: &str = "/api/repos/team/private/actions/runs";
 const ROUTE: &str = "/api/repos/team/private/actions/workflows";
 
+async fn enable_pushes(h: &Harness, alice: &str) -> String {
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        alice,
+        json!({"expected_version":0,"rules":[]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            alice,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    token["token"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_follows_the_authorized_default_branch_without_running_jobs() {
     let h = Harness::new(false).await;
@@ -22,28 +48,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     }
     let initial = h.json(ROUTE, &alice).await;
     assert_eq!(initial["workflows"], json!([]));
-    h.write(
-        Method::PUT,
-        "/api/repos/team/private/settings/branch-protections",
-        &alice,
-        json!({"expected_version":0,"rules":[]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    let token: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            &alice,
-            json!({"owner":"team","repository":"private","access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -63,14 +68,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     git::success(path, &["commit", "-m", "workflows"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
     let blob = git::success(path, &["rev-parse", "HEAD:.github/workflows/node.yml"]).await;
-    let push = async || {
-        git::with_http_token(
-            path,
-            token["token"].as_str().unwrap(),
-            &["push", &remote, "main"],
-        )
-        .await
-    };
+    let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
     assert!(push().await);
     let result = h.json(ROUTE, &alice).await;
     assert_eq!(result["commit"], commit);
@@ -88,6 +86,7 @@ async fn discovery_follows_the_authorized_default_branch_without_running_jobs() 
     assert_eq!(plan["matched"], true);
     assert_eq!(plan["jobs"][0]["runner"], "ubuntu-latest");
     assert_eq!(plan["commit"], commit);
+    assert_eq!(plan["plan_digest"].as_str().unwrap().len(), 64);
     assert_eq!(result["workflows"].as_array().unwrap().len(), 2);
     assert_eq!(result["workflows"][0]["diagnostic"], "workflow_too_large");
     assert_eq!(
@@ -153,28 +152,7 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
         Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
     let mut work = h.expirations.take().unwrap();
     let alice = h.login().await;
-    h.write(
-        Method::PUT,
-        "/api/repos/team/private/settings/branch-protections",
-        &alice,
-        json!({"expected_version":0,"rules":[]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    let token: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            &alice,
-            json!({"owner":"team","repository":"private","access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -188,14 +166,7 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
     let push = async || {
         git::success(path, &["add", "."]).await;
         git::success(path, &["commit", "-m", "capture"]).await;
-        assert!(
-            git::with_http_token(
-                path,
-                token["token"].as_str().unwrap(),
-                &["push", &remote, "main"]
-            )
-            .await
-        );
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
         git::success(path, &["rev-parse", "HEAD"]).await
     };
     std::fs::write(
@@ -247,6 +218,23 @@ jobs:
     );
     body["inputs"]["linux"] = json!("ubuntu-24.04");
     let repo = h.server.repositories.values()[0].clone();
+    let preview = async |inputs: Value| {
+        h.write(
+            Method::POST,
+            &format!("{ROUTE}/ci.yml/plan"),
+            &alice,
+            json!({"event":"workflow_dispatch","inputs":inputs}),
+        )
+        .await
+    };
+    assert_eq!(
+        preview(json!({})).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let reviewed: Value = preview(body["inputs"].clone()).await.json().await.unwrap();
+    assert_eq!(reviewed["commit"], commit);
+    assert_eq!(reviewed["execution_enabled"], false);
+    assert_eq!(h.json(RUNS, &alice).await["runs"], json!([]));
     let pause_capture = async |request: Value| {
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (resume, release) = tokio::sync::oneshot::channel();
@@ -269,6 +257,9 @@ jobs:
     let first = dispatch(body.clone()).await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
     let accepted: Value = first.json().await.unwrap();
+    assert_eq!(reviewed["repository"], accepted["run"]["key"]["repository"]);
+    assert_eq!(reviewed["owner_epoch"], accepted["run"]["owner_epoch"]);
+    assert_eq!(reviewed["plan_digest"], accepted["run"]["plan_digest"]);
     resume.send(()).unwrap();
     let replay = attempt.await;
     assert_eq!(replay.status(), StatusCode::ACCEPTED);
@@ -736,37 +727,9 @@ jobs:
         }))
     }).await;
     let alice = h.login().await;
-    h.write(
-        Method::PUT,
-        "/api/repos/team/private/settings/branch-protections",
-        &alice,
-        json!({"expected_version":0,"rules":[]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    let token: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            &alice,
-            json!({"owner":"team","repository":"private","access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
-    let push = async || {
-        git::with_http_token(
-            path,
-            token["token"].as_str().unwrap(),
-            &["push", &remote, "main"],
-        )
-        .await
-    };
+    let push = async || git::with_http_token(path, &token, &["push", &remote, "main"]).await;
     assert!(push().await);
     let body = json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit});
     let dispatch = async || {
@@ -897,4 +860,115 @@ jobs:
             && costs.deletes <= 96
     );
     assert!(costs.read_bytes <= 16 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn trusted_branch_runs_two_commits_but_refuses_workflow_changes() {
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+
+    let source = r#"on: workflow_dispatch
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        id: source
+      - run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
+          cat message
+"#;
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let h = Harness::with_executor(store, move |repo, epoch| {
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml"},
+            "plan_digest":plan.digest().unwrap(),
+            "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["first","second"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let file = path.join(".github/workflows/ci.yml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, source).unwrap();
+    let mut enrollment = None;
+    for message in ["first", "second", "changed"] {
+        if message == "changed" {
+            std::fs::write(&file, source.replace("cat message", "exit 1")).unwrap();
+        }
+        std::fs::write(path.join("message"), format!("{message}\n")).unwrap();
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", message]).await;
+        let commit = git::success(path, &["rev-parse", "HEAD"]).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+        let response: Value = h
+            .write(
+                Method::POST,
+                &format!("{ROUTE}/ci.yml/dispatch"),
+                &alice,
+                json!({"submission_id":uuid::Uuid::now_v7(),"expected_commit":commit}),
+            )
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let run = &response["run"];
+        assert_eq!(run["commit"], commit);
+        let detail = format!("{RUNS}/{}", run["key"]["run"].as_str().unwrap());
+        if message == "changed" {
+            assert_eq!(response["execution_enabled"], false);
+            assert!(run["enrollment"].is_null());
+            h.write(Method::POST, &format!("{detail}/cancel"), &alice, json!({}))
+                .await
+                .error_for_status()
+                .unwrap();
+            break;
+        }
+        assert_eq!(response["execution_enabled"], true);
+        let digest = run["enrollment"].as_str().unwrap();
+        assert_eq!(
+            enrollment.get_or_insert_with(|| digest.to_owned()).as_str(),
+            digest
+        );
+        let job = tokio::time::timeout(Duration::from_secs(150), async {
+            loop {
+                let view = h.json(&detail, &alice).await;
+                if view["status"] != "pending" && view["status"] != "queued" {
+                    assert_eq!(view["status"], "success");
+                    return view["jobs"][0]["id"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let job: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
+        let log = h
+            .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+            .await;
+        assert_eq!(log["step"]["stdout"]["lines"], json!([message]));
+    }
+    h.close().await;
 }
