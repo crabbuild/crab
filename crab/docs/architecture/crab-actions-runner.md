@@ -9,8 +9,9 @@ exposes read-only workflow discovery. Production execution remains disabled.
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
 Crab pins the published `cellar-main` SDK and the test-only `cellar-container`
-adapter at 0.2.2, built from
-`f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
+adapter at [0.2.4](https://crates.io/crates/cellar-main/0.2.4), built from
+`ad6ec5a6cdc722787bc792cfb21d255d854ac790`. Earlier results for 0.2.2
+refer to `f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
 
 See [Phase 0 results and remaining gates](#phase-0-results-and-remaining-gates).
 
@@ -1148,10 +1149,10 @@ checkout SHA and both upload and download artifact actions.
 
 #### Cellar qualification
 
-Crab's lockfile resolves the same 0.2.2 SDK artifact as the published
+Crab's lockfile resolves the same 0.2.4 SDK artifact as the published
 adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites.
-Four support files live outside the published packages. The script reads
+Five support files live outside the published packages. The script reads
 their committed bytes from a local Cellar checkout using the revision recorded
 by both crates. It leaves the checkout and registry untouched.
 
@@ -1162,7 +1163,7 @@ to repeat the tests without network access.
 
 ```sh
 scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/ac.XXXXXX") || exit
-export TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/target" CARGO_BUILD_BUILD_DIR="$scratch/build"
+export TMPDIR="$scratch"
 python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch"
 ```
 
