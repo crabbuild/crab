@@ -82,7 +82,6 @@ export const shell = {
     return action("open", url);
   },
   openPath: (file: string) => action("open", file),
-  showItemInFolder: (file: string) => action("open", path.dirname(file)),
   trashItem: (file: string) => action("trash", file),
 };
 

@@ -309,6 +309,7 @@ dependencies = [
  "nsh-platform-windows",
  "open",
  "rfd",
+ "serde_json",
  "trash",
 ]
 

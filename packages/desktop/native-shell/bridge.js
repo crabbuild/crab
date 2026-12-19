@@ -55,6 +55,11 @@ export const ipcRenderer = {
   removeAllListeners(channel) { listeners.delete(channel); },
 };
 
+window.addEventListener("crab:wake", () => {
+  void ipcRenderer.invoke("crab:wake").catch(console.error);
+});
+ipcRenderer.on("native:activate", () => window.nsh?.postMessage("focus"));
+
 let last = JSON.stringify(saved);
 async function persist() {
   const next = JSON.stringify(localStorage);

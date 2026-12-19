@@ -45,7 +45,7 @@ const api = {
   getNoTelemetryFlag: () => ipcRenderer.invoke("crab:no-telemetry-flag") as Promise<boolean>,
   openLogsFolder: () => ipcRenderer.invoke("crab:open-logs-folder"),
   // File system operations
-  fsReveal: (fullPath: string) => ipcRenderer.invoke("crab:fs-reveal", fullPath),
+  fsReveal: async (fullPath: string) => window.nsh?.postMessage("reveal:" + fullPath),
   // Overloaded: fsCreate(fullPath, kind) or fsCreate(repoId, fullPath, kind)
   fsCreate: (...args: [string, "file" | "directory"] | [string, string, "file" | "directory"]) => {
     if (args.length === 3) {
@@ -145,7 +145,8 @@ const api = {
     ipcRenderer.invoke("crab:term-save-state", state) as Promise<{ success: boolean; error?: string }>,
   termRestoreState: (persistenceKey: string) =>
     ipcRenderer.invoke("crab:term-restore-state", persistenceKey) as Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>,
-  termNotify: (req: { title: string; body: string }) => { if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(req.title, { body: req.body }); return Promise.resolve(); },
+  termNotify: (req: { terminalId: string; title: string; body: string }) =>
+    window.nsh?.postMessage("notify:" + JSON.stringify([req.terminalId, req.title, req.body])),
   termLogPath: (sessionId: string) =>
     ipcRenderer.invoke("crab:term-log-path", sessionId) as Promise<{ path: string; exists: boolean; sizeBytes: number }>,
   termLogRead: (sessionId: string) =>
@@ -225,11 +226,6 @@ const api = {
     const handler = (_e: unknown, payload: { sessionId: string; error: string }) => listener(payload);
     ipcRenderer.on("crab:term-log-error", handler);
     return () => { ipcRenderer.removeListener("crab:term-log-error", handler); };
-  },
-  onTermActivateTab: (listener: (evt: { terminalId: string; tabIndex: number }) => void) => {
-    const handler = (_e: unknown, payload: { terminalId: string; tabIndex: number }) => listener(payload);
-    ipcRenderer.on("crab:term-activate-tab", handler);
-    return () => { ipcRenderer.removeListener("crab:term-activate-tab", handler); };
   },
   onTermData: (listener: (evt: { id: string; data: string }) => void) => {
     const handler = (_e: unknown, payload: { id: string; data: string }) => listener(payload);

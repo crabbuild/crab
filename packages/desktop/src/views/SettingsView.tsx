@@ -1943,6 +1943,9 @@ function DiagnosticsSection() {
             ]}
           />
         </Row>
+        <Row label="Open DevTools on launch" hint="Inspect the app console, elements and network requests inside the window.">
+          <Toggle checked={settings.openDevtoolsOnLaunch} onChange={v => update("openDevtoolsOnLaunch", v)} />
+        </Row>
       </SubSection>
 
       {/* PTY Daemon */}

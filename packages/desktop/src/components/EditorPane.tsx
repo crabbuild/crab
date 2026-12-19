@@ -151,7 +151,7 @@ export function EditorPane({
             totalTabs={totalTabs}
             isLastTab={idx === allKeys.length - 1}
             filePath={t.path}
-            repoPath={repo.path ?? null}
+            repoPath={repo.is_remote ? null : repo.path ?? null}
           />
         ))}
         {diffTabs.map((t, idx) => (
@@ -174,7 +174,7 @@ export function EditorPane({
             totalTabs={totalTabs}
             isLastTab={tabs.length + idx === allKeys.length - 1}
             filePath={t.path}
-            repoPath={repo.path ?? null}
+            repoPath={repo.is_remote ? null : repo.path ?? null}
           />
         ))}
       </div>
@@ -377,9 +377,9 @@ function TabPillContextMenu({
     onDismiss();
   }, [filePath, onDismiss]);
 
-  const handleRevealInFinder = useCallback(() => {
+  const handleReveal = useCallback(() => {
     if (repoPath) {
-      void mainProcess.fsOpenExternal(absolutePath);
+      void mainProcess.fsReveal(absolutePath);
     }
     onDismiss();
   }, [repoPath, absolutePath, onDismiss]);
@@ -415,7 +415,7 @@ function TabPillContextMenu({
 
       {/* --- Close group --- */}
       {repoPath && (
-        <ContextMenuItemPane label="Reveal in Finder" shortcut="⌥⌘R" onClick={handleRevealInFinder} />
+        <ContextMenuItemPane label="Reveal in File Manager" onClick={handleReveal} />
       )}
 
       {/* --- Close group --- */}

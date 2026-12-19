@@ -83,7 +83,7 @@ if (mac) chmodSync(path.join(resources, "node_modules/node-pty/prebuilds", abi, 
 
 execFileSync(path.join(resources, "node" + extension), ["-e", `
   new (require('better-sqlite3'))(':memory:').close();
-  for (const id of ['node-pty', 'zstd-napi', 'ssh2', 'blake3', '@napi-rs/keyring', 'ws']) require(id);
+  for (const id of ['classic-level', 'node-pty', 'zstd-napi', 'ssh2', 'blake3', '@napi-rs/keyring', 'ws']) require(id);
 `], { cwd: services, stdio: "inherit" });
 if (mac) execFileSync("codesign", ["--force", "--sign", "-", path.join(output, "Crab.app")]);
 console.log(executable);

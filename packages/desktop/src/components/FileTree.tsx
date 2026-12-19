@@ -490,13 +490,13 @@ export const FileTree = memo(function FileTree({
             </>
           )}
 
-          {/* Reveal */}
-          {fullPath && (
+          {/* An SSH workspace path belongs to the remote filesystem. */}
+          {fullPath && !repoId?.startsWith("ssh://") && (
             <>
               <Divider />
               <MenuItem
                 icon={<FolderOpen size={12} />}
-                label="Reveal in Finder"
+                label="Reveal in File Manager"
                 onClick={() => {
                   context.close();
                   void mainProcess.fsReveal(fullPath);

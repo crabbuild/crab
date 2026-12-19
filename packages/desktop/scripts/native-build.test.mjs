@@ -102,6 +102,9 @@ test("packaging keeps native prebuilds only for the target and omits build input
       assert.equal(includes(`better-sqlite3/prebuilds/${candidate}.node`), target === candidate, target);
       assert.equal(includes(`node-pty/prebuilds/${candidate}/pty.node`), target === candidate, target);
     }
+    assert.equal(includes("classic-level/prebuilds/darwin-x64+arm64/classic-level.node"), target.startsWith("darwin-"));
+    assert.equal(includes("classic-level/prebuilds/linux-x64/classic-level.node"), target === "linux-x64");
+    assert.ok(!includes("classic-level/deps/leveldb/db/db_impl.cc"));
     assert.ok(includes("node-pty/build/Release/pty.node"));
     assert.ok(includes("better-sqlite3/lib/binding.js"));
     assert.ok(!includes("better-sqlite3/deps/sqlite3/sqlite3.c"));

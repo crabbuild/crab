@@ -488,6 +488,31 @@ function Shell() {
     };
   }, [openTerminal]);
 
+  const [notificationRepo, setNotificationRepo] = useState<string | null>(null);
+  useEffect(() => {
+    const activate = (event: Event) => {
+      const repo_id = (event as CustomEvent<string>).detail;
+      if (!state.repos.some(repo => repo.repo_id === repo_id)) return;
+      dispatch({ type: "set-active", repo_id });
+      setNotificationRepo(repo_id);
+    };
+    const failed = () => publishToast({ kind: "error", title: "Could not reveal the selected file" });
+    window.addEventListener("crab:show-terminal-repo", activate);
+    window.addEventListener("crab:reveal-failed", failed);
+    return () => {
+      window.removeEventListener("crab:show-terminal-repo", activate);
+      window.removeEventListener("crab:reveal-failed", failed);
+    };
+  }, [dispatch, state.repos]);
+
+  // Wait for the target RepoDetail to mount its terminal listener.
+  useEffect(() => {
+    if (notificationRepo && notificationRepo === active?.repo_id) {
+      openTerminal();
+      setNotificationRepo(null);
+    }
+  }, [active, notificationRepo, openTerminal]);
+
   // Evict repos from terminal keep-alive when they're removed from the store.
   // Skip eviction during workspace switches — the suspend/resume flow handles that.
   const prevRepoIdsRef = useRef<string[]>(state.repos.map((r) => r.repo_id));

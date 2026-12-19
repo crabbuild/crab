@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { createReadStream, readFileSync, statSync, writeFileSync, renameSync } from "node:fs";
+import { createReadStream, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { WebSocketServer } from "ws";
 
 const types = {
-  ".js": "text/javascript", ".css": "text/css", ".json": "application/json",
+  ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json",
   ".svg": "image/svg+xml", ".png": "image/png", ".wasm": "application/wasm",
   ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
 };
@@ -86,6 +86,20 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     }
   });
 
+  // Consume a single coalesced request only once a WebView can take focus.
+  function activate() {
+    if (client?.readyState !== 1) return;
+    try { unlinkSync(path.join(profile, "activate")); }
+    catch (error) {
+      if (error.code !== "ENOENT") console.error("Cannot consume activation request", error);
+      return;
+    }
+    client.send(JSON.stringify({ channel: "native:activate", args: [] }));
+  }
+  const watcher = watch(profile, (_, name) => {
+    if (!name || name === "activate") activate();
+  });
+
   server.on("upgrade", (request, socket, head) => {
     if (!socketKey || client || request.headers.host !== origin.host || request.headers.origin !== origin.origin ||
         request.url !== "/ipc" || request.headers["sec-websocket-protocol"] !== socketKey) {
@@ -93,6 +107,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     }
     sockets.handleUpgrade(request, socket, head, ws => {
       client = ws;
+      activate();
       ws.on("error", () => ws.terminate());
       ws.on("close", disconnected);
       ws.on("message", async data => {
@@ -129,6 +144,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     url: origin.href + entry,
     send(channel, ...args) { client?.send(JSON.stringify({ channel, args })); },
     close() {
+      watcher.close();
       server.close();
       client?.terminate();
       sockets.close();

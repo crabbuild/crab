@@ -730,7 +730,7 @@ declare global {
       termPoolHint: (cwd: string) => Promise<void>;
       termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) => Promise<{ success: boolean; error?: string }>;
       termRestoreState: (persistenceKey: string) => Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>;
-      termNotify: (req: { title: string; body: string; icon: "success" | "error"; terminalId: string; tabIndex: number }) => Promise<void>;
+      termNotify: (req: { title: string; body: string; terminalId: string }) => void;
       termLogPath: (sessionId: string) => Promise<{ path: string; exists: boolean; sizeBytes: number }>;
       termLogRead: (sessionId: string) => Promise<{ content: string | null; error: string | null }>;
       termLogList: () => Promise<Array<{ sessionId: string; path: string; sizeBytes: number; mtimeMs: number }>>;
@@ -786,7 +786,6 @@ declare global {
       // Subscribe to live PTY mode updates pushed from the main process.
       onPtyMode: (listener: (mode: { daemonReady: boolean; breakerOpen: boolean; configuredMode: "auto" | "daemon" | "in-process" }) => void) => () => void;
       onTermLogError: (listener: (evt: { sessionId: string; error: string }) => void) => () => void;
-      onTermActivateTab: (listener: (evt: { terminalId: string; tabIndex: number }) => void) => () => void;
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
       onTermSaveRequest: (listener: () => Promise<void>) => () => void;
