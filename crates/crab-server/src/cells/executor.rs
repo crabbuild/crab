@@ -127,16 +127,21 @@ pub(super) async fn publish(
     // Docker archive writes land below runsc's private root overlay.
     // Publish inside that overlay with fixed code. Workflow data is a
     // separate argument, never executable text in the delivery helper.
-    let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.from(process.argv[2],"base64"),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
-    let cmd = json!([
+    let writer = r#"const fs=require("node:fs"); const slot=process.argv[1]; const tmp=slot+"."+process.pid; fs.writeFileSync(tmp,Buffer.concat(process.argv.slice(2).map(s=>Buffer.from(s,"base64"))),{flag:"wx"}); fs.renameSync(tmp,slot)"#;
+    // Split before encoding to keep each argument below MAX_ARG_STRLEN.
+    // A lease ticket always fits one argument, inspected by the host guard.
+    let mut cmd = vec![
         "/usr/bin/env",
         "-i",
         "/probe/runtime/bin/node",
         "-e",
         writer,
         path,
-        STANDARD.encode(bytes)
-    ]);
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    cmd.extend(bytes.chunks(64 * 1024).map(|part| STANDARD.encode(part)));
     let request = json!({"options":{"cmd":cmd},"max_bytes":1024});
     let delivery = SandboxCatalog::open(ctx)?
         .execute_child(ctx, child, "container.exec_output", request)
@@ -193,7 +198,10 @@ pub(super) fn advance(
         let catalog = SandboxCatalog::open(&ctx)?;
         let key = format!("actions/v1/command/{}", child.execution_scope);
         let Some(mut saved) = storage.get_json(&key)? else {
-            storage.put_json(&key, &json!({"input":input,"cursor":0,"data":"","index":0}))?;
+            storage.put_json(
+                &key,
+                &json!({"input":input,"cursor":0,"data":"","index":0,"bytes":0}),
+            )?;
             storage.sync().await?;
             let mut request = input;
             request["cmd"] = cmd;
@@ -275,6 +283,14 @@ pub(super) fn advance(
             {
                 return Err(invalid().into());
             }
+            // Eight observations and 64 redacted pages share a checkpoint
+            // budget. Only a new frame is charged, including on lost ack.
+            let total = saved["bytes"]
+                .as_u64()
+                .and_then(|n| n.checked_add(bytes.len() as u64))
+                .filter(|n| *n <= 512 * 1024)
+                .ok_or_else(invalid)?;
+            saved["bytes"] = json!(total);
             data.extend(bytes);
             saved["data"] = json!(STANDARD.encode(&data));
             saved["cursor"] = json!(sequence);

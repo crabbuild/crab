@@ -68,18 +68,9 @@ impl Context<'_> {
         let mut out = String::new();
         let mut deferred = false;
         while let Some((literal, body)) = rest.split_once("${{") {
-            let mut quoted = false;
-            let end = body
-                .char_indices()
-                .find_map(|(i, ch)| {
-                    if ch == '\'' {
-                        quoted = !quoted;
-                    }
-                    (!quoted && ch == '}' && body[i..].starts_with("}}")).then_some(i)
-                })
-                .ok_or("unterminated expression")?;
-            let result = eval.expression(&body[..end])?;
-            rest = &body[end + 2..];
+            let (source, tail) = template_expression(body)?;
+            let result = eval.expression(source)?;
+            rest = tail;
             if literal.is_empty() && eval.expressions == 1 && rest.is_empty() {
                 return Ok(result);
             }
@@ -251,6 +242,112 @@ pub(super) fn text(value: &Value) -> Check<String> {
     }
 }
 
+fn template_expression(body: &str) -> Check<(&str, &str)> {
+    let mut quoted = false;
+    let end = body
+        .char_indices()
+        .find_map(|(i, ch)| {
+            if ch == '\'' {
+                quoted = !quoted;
+            }
+            (!quoted && ch == '}' && body[i..].starts_with("}}")).then_some(i)
+        })
+        .ok_or("unterminated expression")?;
+    Ok((&body[..end], &body[end + 2..]))
+}
+
+fn parse(source: &str) -> Check<SpannedExpr<'_>> {
+    // The AST elides parentheses and can contain arbitrarily long
+    // left-associative chains. Bound both before allocating the tree.
+    let mut depth = 0usize;
+    let mut operators = 0;
+    let mut quoted = false;
+    for ch in source.chars() {
+        match ch {
+            '\'' => quoted = !quoted,
+            _ if quoted => continue,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '&' | '|' | '=' | '!' | '<' | '>' => operators += 1,
+            _ => {}
+        }
+        if depth > 24 || operators > 512 {
+            return Err("expression too complex");
+        }
+    }
+    Expr::parse(source).map_err(|_| "invalid Actions expression or function arguments")
+}
+
+// Only positive patterns add files. A literal suffix is a superset filter,
+// never a substitute for ordered glob evaluation on the server. Dynamic
+// patterns and unrestricted wildcards require a full inventory.
+pub(super) fn hash_suffixes(value: &Value) -> Option<BTreeSet<String>> {
+    fn visit(node: &SpannedExpr<'_>, out: &mut BTreeSet<String>) -> Option<()> {
+        match &node.inner {
+            Expr::Call(call) if matches!(call.func, Function::HashFiles) => {
+                for arg in &call.args {
+                    let Expr::Literal(Literal::String(raw)) = &arg.inner else {
+                        return None;
+                    };
+                    if !raw.starts_with('!') {
+                        let suffix = hash_suffix(raw)?;
+                        out.insert(suffix.to_owned());
+                        if out.len() > 32 {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    visit(arg, out)?;
+                }
+            }
+            Expr::UnExpr { expr, .. } => visit(expr, out)?,
+            Expr::BinExpr(binary) => {
+                visit(&binary.lhs, out)?;
+                visit(&binary.rhs, out)?;
+            }
+            Expr::Context(_) | Expr::Literal(_) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+    fn collect(value: &Value, out: &mut BTreeSet<String>) -> Option<()> {
+        match value {
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect(v, out)?;
+                }
+            }
+            Value::String(text) if text.to_ascii_lowercase().contains("hashfiles") => {
+                if !text.contains("${{") {
+                    visit(&parse(text.trim()).ok()?, out)?;
+                }
+                let mut rest = text.as_str();
+                while let Some((_, body)) = rest.split_once("${{") {
+                    let (source, tail) = template_expression(body).ok()?;
+                    visit(&parse(source).ok()?, out)?;
+                    rest = tail;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut out = BTreeSet::new();
+    collect(value, &mut out)?;
+    Some(out)
+}
+
+pub(super) fn hash_suffix(pattern: &str) -> Option<&str> {
+    // A leading **/ also matches the workspace root.
+    pattern
+        .rsplit(['*', '/'])
+        .next()
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+}
+
 struct Evaluation<'a> {
     context: &'a Context<'a>,
     remaining: usize,
@@ -271,27 +368,8 @@ impl<'a> Evaluation<'a> {
     }
 
     fn expression(&mut self, source: &str) -> Check<Operand> {
-        // The AST elides parentheses and can contain arbitrarily long
-        // left-associative chains. Bound both before allocating the tree.
-        let mut depth = 0usize;
-        let mut operators = 0;
-        let mut quoted = false;
-        for ch in source.chars() {
-            match ch {
-                '\'' => quoted = !quoted,
-                _ if quoted => continue,
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth = depth.saturating_sub(1),
-                '&' | '|' | '=' | '!' | '<' | '>' => operators += 1,
-                _ => {}
-            }
-            if depth > 24 || operators > 512 {
-                return Err("expression too complex");
-            }
-        }
         self.expressions += 1;
-        let expr =
-            Expr::parse(source).map_err(|_| "invalid Actions expression or function arguments")?;
+        let expr = parse(source)?;
         self.eval(&expr, 0)
     }
 

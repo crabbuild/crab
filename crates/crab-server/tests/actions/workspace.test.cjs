@@ -9,7 +9,7 @@ const test = require("node:test");
 
 const collector = fs.readFileSync(join(__dirname, "../../src/cells/shell.cjs"), "utf8");
 
-function collect(step, ttl = 60000, following = [], source) {
+function collect(step, ttl = 60000, following = [], source, file_suffixes) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
     try {
         for (const [i, instruction] of following.entries()) {
@@ -17,13 +17,13 @@ function collect(step, ttl = 60000, following = [], source) {
         }
         if (source) {
             const { pack, commit } = source;
-            for (let i = 0; i < pack.length; i += 65536) {
-                fs.writeFileSync(join(dir, "pack-" + (i / 65536)), pack.subarray(i, i + 65536));
+            for (let i = 0; i < pack.length; i += (512 * 1024)) {
+                fs.writeFileSync(join(dir, "pack-" + (i / (512 * 1024))), pack.subarray(i, i + (512 * 1024)));
             }
-            source = { commit, chunks: Math.ceil(pack.length / 65536),
+            source = { commit, chunks: Math.ceil(pack.length / (512 * 1024)),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
-        const first = { step, id: step?.id, count: following.length + 1, source, log_lines: ["approved"] };
+        const first = { step, file_suffixes, id: step?.id, count: following.length + 1, source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
         return spawnSync(process.execPath, ["-e", collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -83,6 +83,18 @@ test("overflow stops collection without publishing a terminal result", () => {
     assert.ok(!result.stdout.includes("private"));
 });
 
+test("the job output budget spans streams and step boundaries", () => {
+    const step = {run: "head -c 4194304 /dev/zero; head -c 4194304 /dev/zero >&2"};
+    const result = collect(step, 60000, [{step}, {step:{run:"printf x >&2"}}]);
+    assert.equal(result.status, 1);
+    const pages = result.stdout.trim().split("\n").map(JSON.parse);
+    assert.equal(pages.length, 2);
+    for (const page of pages) {
+        assert.equal(page.log.stdout.bytes, 4194304);
+        assert.equal(page.log.stderr.bytes, 4194304);
+    }
+});
+
 test("a skipped step observes an empty workspace", () => {
     const result = collect(null);
     assert.equal(result.status, 0);
@@ -94,7 +106,7 @@ for (const [reason, run, ttl] of [
     ["expired lease", "echo too-late", 0],
     ["symlink", "ln -s source link"],
     ["incomplete output", 'echo malformed > "$GITHUB_OUTPUT"'],
-    ["oversized file", "dd if=/dev/zero of=large bs=1048576 count=5"],
+    ["oversized file", "dd if=/dev/zero of=large bs=1048576 count=21"],
     ["log byte quota", "head -c 4194305 /dev/zero"],
     ["oversized output", 'printf "key=%02000d\\n" 1 >> "$GITHUB_OUTPUT"'],
     ["oversized inventory", 'for i in {1..161}; do touch "file$i"; done'],
@@ -125,19 +137,32 @@ test("a failed step, a skip and cleanup share one workspace and preserve the fai
     assert.deepEqual(last.env, { V: "1" });
 });
 
+test("a hash filter cannot bypass workspace bounds", () => {
+    for (const run of [
+        "ln -s source link",
+        "dd if=/dev/zero of=large bs=1048576 count=21",
+        "for i in {1..2305}; do : > file$i; done",
+        "for i in {1..161}; do : > file$i.lock; done",
+    ]) {
+        const result = collect({ run }, 60000, [], undefined, [".lock"]);
+        assert.equal(result.status, 1, run);
+        assert.equal(result.stdout, "");
+    }
+});
+
 test("checkout is shallow, detached and bound to the supplied commit", () => {
     const cwd = fs.mkdtempSync(join(tmpdir(), "checkout-"));
     try {
         function git(...args) {
             const result = spawnSync("/usr/bin/git", args, {
-                cwd, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+                cwd, maxBuffer: 10 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
             });
             assert.equal(result.status, 0, result.stderr.toString());
             return result.stdout;
         }
         git("init", "--object-format=sha1", "--template=", ".");
-        fs.writeFileSync(join(cwd, "payload"), randomBytes(150000));
-        for (let i = 0; i < 90; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
+        fs.writeFileSync(join(cwd, "payload"), randomBytes(3 * 1024 * 1024));
+        for (let i = 0; i < 1000; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
         for (const value of ["before", "captured"]) {
             fs.writeFileSync(join(cwd, "message"), value);
             git("add", ".");
@@ -146,18 +171,20 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         const commit = git("rev-parse", "HEAD").toString().trim();
         const pack = git("pack-objects", "--stdout", "--all");
         const checkout = { id: "source", uses: "actions/checkout@v4" };
-        const verify = { id: "verify", step: { run: [
+        const verify = { id: "verify", file_suffixes: ["payload"], step: { run: [
             'test "$(cat message)" = captured',
+            'test "$(cat file-999)" = 999',
             'test "$(git rev-list --count HEAD)" = 1',
             'test -z "$(git remote)"',
             '! git symbolic-ref -q HEAD',
         ].join("\n") } };
-        const result = collect(checkout, 60000, [verify], { commit, pack });
+        const result = collect(checkout, 60000, [verify], { commit, pack }, []);
         assert.equal(result.status, 0, result.stderr);
         const last = JSON.parse(result.stdout.trim().split("\n").at(-1));
         assert.equal(last.steps.source.outputs.commit, commit);
         assert.equal(last.steps.verify.conclusion, "success");
-        assert.equal(Object.keys(last.files).length, 92);
+        assert.deepEqual(Object.keys(last.files), ["payload"]);
+        assert.deepEqual(last.file_suffixes, ["payload"]);
         assert.deepEqual(last.files.payload, [...createHash("sha256").update(fs.readFileSync(join(cwd, "payload"))).digest()]);
         const corrupt = collect(checkout, 60000, [], { commit, pack, sha256: "0".repeat(64) });
         assert.equal(corrupt.status, 1);

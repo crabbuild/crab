@@ -629,8 +629,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           test "$(cat message)" = captured
-          test "$(wc -c < payload)" -eq 147456
-          test "$(cat src/sample-24)" = 24
+          test "$(wc -c < payload)" -eq 786432
+          test "$(cat src/sample-320)" = 320
           for i in {1..512}; do echo private; done
           printf "build ready\n"
           printf "hidden"; printf " diagnostic\n"
@@ -662,11 +662,12 @@ jobs:
     std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
     std::fs::write(path.join("message"), "captured").unwrap();
     // Incompressible data crosses multiple bounded sandbox messages.
-    let mut payload = vec![0; 144 * 1024];
+    let mut payload = vec![0; 768 * 1024];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut payload);
     std::fs::write(path.join("payload"), payload).unwrap();
+    std::fs::write(path.join("compressible"), vec![0; 2 * 1024 * 1024]).unwrap();
     std::fs::create_dir(path.join("src")).unwrap();
-    for i in 1..=24 {
+    for i in 1..=320 {
         std::fs::write(path.join(format!("src/sample-{i}")), i.to_string()).unwrap();
     }
     git::success(path, &["add", "."]).await;

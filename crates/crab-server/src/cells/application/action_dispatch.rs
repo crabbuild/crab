@@ -259,9 +259,9 @@ pub(super) async fn drive(
         {
             return Ok(());
         }
-        // Keep each base64 argument below Linux MAX_ARG_STRLEN. Numbered
+        // Batch the transfer into at most 16 sandbox calls. Numbered
         // chunks are replaceable until the single managed command starts.
-        let chunks = pack.chunks(64 * 1024);
+        let chunks = pack.chunks(512 * 1024);
         step["source"] = serde_json::json!({"commit":run.commit,"chunks":chunks.len(),"sha256":format!("{:x}",Sha256::digest(&pack))});
         for (index, bytes) in chunks.enumerate() {
             if until <= unix_now_ms()? {
@@ -358,6 +358,7 @@ pub(super) async fn drive(
     // job output needs them for hashFiles.
     if !output_files {
         result.files = None;
+        result.file_suffixes = None;
     }
     report(context, host, &permit, lease, Some(result)).await?;
     Ok(())

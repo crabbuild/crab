@@ -144,7 +144,7 @@ impl Enrollment {
         {
             return Err(Error::Invalid("Invalid Actions release catalog"));
         }
-        if approval.profile != "crab-steps-v3"
+        if approval.profile != "crab-steps-v4"
             || approval.log_lines.len() > 16
             || approval
                 .log_lines

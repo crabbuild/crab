@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const EXPIRY: &str = "actions/v1/log-expiry";
+const JOB_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_BYTES: u32 = 4 * 1024 * 1024;
 #[cfg(not(test))]
 const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -98,6 +99,24 @@ fn checksum(step: &Step) -> Result<String> {
 }
 
 impl Log {
+    // Each step's final chunk includes its earlier partial counts. Use
+    // only those totals and the current cumulative pair, never page sums.
+    fn check_bytes(&self, stdout: u32, stderr: u32) -> Result<()> {
+        if stdout > STREAM_BYTES || stderr > STREAM_BYTES {
+            return Err(Error::Invalid("Actions log stream limit"));
+        }
+        let prior: u64 = self
+            .pages
+            .iter()
+            .filter(|page| !page.partial)
+            .map(|page| u64::from(page.stdout) + u64::from(page.stderr))
+            .sum();
+        if prior + u64::from(stdout) + u64::from(stderr) > JOB_BYTES {
+            return Err(Error::Invalid("Actions job output limit"));
+        }
+        Ok(())
+    }
+
     fn digest(&self, run: &Run, job: usize) -> Result<String> {
         let data = serde_json::to_vec(&(
             run.key,
@@ -182,9 +201,7 @@ impl Record<'_> {
                 stdout += p.stdout;
                 stderr += p.stderr;
             }
-            if stdout > STREAM_BYTES || stderr > STREAM_BYTES {
-                return Err(Error::Invalid("Actions log stream limit"));
-            }
+            log.check_bytes(stdout, stderr)?;
             ctx.put_document(&chunk_key(self.job, log.pages.len()), &step)?;
             log.pages.push(Chunk {
                 index: self.index,
@@ -316,6 +333,29 @@ pub(super) fn cleanup(ctx: &Transaction<'_>, run: &Run) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_budget_counts_completed_steps_and_each_partial_byte_once() {
+        let page = |index, part, partial| Chunk {
+            index,
+            part,
+            partial,
+            digest: String::new(),
+            stdout: STREAM_BYTES,
+            stderr: if partial { 0 } else { STREAM_BYTES },
+        };
+        let mut log = Log {
+            approved: vec![],
+            sealed: false,
+            digest: String::new(),
+            pages: vec![page(0, 0, true), page(0, 1, false), page(1, 0, true)],
+        };
+        log.check_bytes(STREAM_BYTES, STREAM_BYTES).unwrap();
+        log.pages.push(page(1, 1, false));
+        log.check_bytes(0, 0).unwrap();
+        assert!(log.check_bytes(0, 1).is_err());
+        assert!(log.check_bytes(1, 0).is_err());
+    }
 
     #[test]
     fn unapproved_text_cannot_enter_a_log_page() {
