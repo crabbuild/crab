@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 366" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 392" role="img" aria-labelledby="title description">
   <title id="title">What a repository read sees</title>
   <desc id="description">The compacted checkpoint and the selected immutable runs form a captured view. It answers visibility and content questions separately.</desc>
   <defs>
@@ -12,7 +12,7 @@
       <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
     </marker>
   </defs>
-  <rect width="860" height="366" rx="16" fill="#0f172a"/>
+  <rect width="860" height="392" rx="16" fill="#0f172a"/>
   <text class="heading" x="28" y="40">What a repository read sees</text>
   <rect x="28" y="69" width="200" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
   <text class="label" x="128" y="99">Compacted root</text>
@@ -33,10 +33,10 @@
   <rect x="603" y="124" width="228" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
   <text class="label" x="717" y="154">Captured view</text>
   <text class="note" x="717" y="178">Fixed for this read</text>
-  <path d="M717 196V280H233V297" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
-  <path d="M717 280H627V297" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
-  <rect x="40" y="302" width="386" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
-  <text class="label" x="233" y="330">Which Git objects are visible?</text>
-  <rect x="442" y="302" width="370" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
-  <text class="label" x="627" y="330">Where are the file bytes?</text>
+  <path d="M717 196V280H233V319" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M627 280V319" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="326" width="386" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="233" y="354">Which Git objects are visible?</text>
+  <rect x="442" y="326" width="370" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="627" y="354">Where are the file bytes?</text>
 </svg>
