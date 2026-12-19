@@ -1169,6 +1169,16 @@ and `s3-gateway.yml` (101,621 bytes). The remaining files reference
 20 distinct step actions by name and revision, including an unbundled
 checkout SHA and both upload and download artifact actions.
 
+At Crab `4d17b575299fdf4f198df57f52ccbfce517e0bee` the scanner found
+20 workflows. It rejected the same two oversized files and a YAML alias
+in `desktop.yml` at line 180. Of the 17 inventoried files, 13 directly
+reference `actions/upload-artifact`, five reference
+`actions/download-artifact` and ten reference `Swatinem/rust-cache`
+across all revisions. These groups overlap. Only `rust.yml` declares
+`merge_group`. Its first checkout requests full history with
+`fetch-depth: 0`. The bounded queue trial below uses a different workflow
+and does not qualify Crab's own CI.
+
 #### Cellar qualification
 
 Crab's lockfile resolves the same 0.2.4 SDK artifact as the published
@@ -2184,6 +2194,8 @@ cargo test --locked -p crab-server --lib -- --ignored --exact \
   api::actions::tests::trusted_branch_runs_two_commits_but_refuses_workflow_changes \
   api::actions::tests::push_runs_without_dispatch_and_recovers_after_a_lost_notification \
   api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit \
+  api::actions::tests::pull_open_runs_only_the_approved_two_parent_merge \
+  api::actions::tests::merge_group_runs_exact_candidates_and_rebuilds_after_removal \
   --test-threads=1 --nocapture
 ```
 
@@ -2838,8 +2850,10 @@ check requirements still apply.
 The first two-PR trial admitted both queue runs but cancelled the second
 before sandbox creation. The Repository offered two planning permits while
 the enrolled host had one `compute-2` slot. The scheduler now shares the
-host's declared slot limit. On capacity pressure it preserves the next
-waiter until the previous run releases its permit and child.
+host's declared slot limit. Only enrolled jobs consume a physical slot.
+Planning jobs still count toward the repository limit. When the host
+fills, the next enrolled job waits until the previous job has released
+its permit and the executor has confirmed that its child retired.
 
 The [HTTP and Git test](../../../crates/crab-server/src/api/actions_tests.rs)
 `merge_group_runs_exact_candidates_and_rebuilds_after_removal` passed
