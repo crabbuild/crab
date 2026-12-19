@@ -1,70 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 450" width="680" height="450">
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 324" width="680" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">From a local file to a second clone</title>
+  <desc id="desc">A commit records pointers. Push publishes file data and refs. The next checkout can hydrate the file.</desc>
   <defs>
-    <marker id="arrowhead" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
-      <polygon points="0 0, 7 2.5, 0 5" fill="#64748B"/>
+    <style>
+      text { font-family: Inter, system-ui, sans-serif; text-anchor: middle; }
+    </style>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 11 6 0 12 2 6Z" fill="#475569"/>
     </marker>
   </defs>
-
-  <g id="background">
-    <rect x="0" y="0" width="680" height="450" fill="#FFFFFF"/>
+  <rect width="680" height="324" fill="#fff" rx="14"/>
+  <text x="340" y="36" font-size="19" fill="#0f172a" font-weight="700">From a local file to a second clone</text>
+  <g fill="none" stroke="#475569" stroke-width="2" stroke-linejoin="round">
+    <path d="M204 100 H244" marker-end="url(#tip)"/>
+    <path d="M436 100 H476" marker-end="url(#tip)"/>
+    <path d="M572 144 V220" marker-end="url(#tip)"/>
+    <path d="M476 264 H436" marker-end="url(#tip)"/>
+    <path d="M244 264 H204" marker-end="url(#tip)"/>
   </g>
-
-  <g id="containers">
-    <!-- Push phase background -->
-    <rect x="30" y="30" width="620" height="100" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
-    <!-- Pull phase background -->
-    <rect x="30" y="200" width="620" height="220" rx="12" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1"/>
+  <g fill="#0f172a">
+    <g transform="translate(108 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">crab add</text>
+      <text y="53" font-size="14" fill="#334155">Stage bytes</text>
+    </g>
+    <g transform="translate(340 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">git commit</text>
+      <text y="53" font-size="14" fill="#334155">Record pointers</text>
+    </g>
+    <g transform="translate(572 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">crab push</text>
+      <text y="53" font-size="14" fill="#334155">Publish the ref</text>
+    </g>
+    <g transform="translate(108 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Check bytes</text>
+      <text y="53" font-size="14" fill="#334155">Compare content</text>
+    </g>
+    <g transform="translate(340 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">crab hydrate</text>
+      <text y="53" font-size="14" fill="#334155">Select the file</text>
+    </g>
+    <g transform="translate(572 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">crab clone</text>
+      <text y="53" font-size="14" fill="#334155">Get the pointers</text>
+    </g>
   </g>
-
-  <g id="nodes">
-    <!-- Row 1: Push flow (horizontal) -->
-    <rect x="60" y="55" width="150" height="50" rx="8" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.5"/>
-    <rect x="270" y="55" width="150" height="50" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
-    <rect x="480" y="55" width="150" height="50" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
-
-    <!-- Row 2: Clone -->
-    <rect x="430" y="250" width="190" height="56" rx="8" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.5"/>
-
-    <!-- Row 3: Hydrate -->
-    <rect x="430" y="340" width="190" height="56" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
-  </g>
-
-  <g id="labels">
-    <!-- Phase labels -->
-    <text x="50" y="48" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#64748B" letter-spacing="0.5">PUSH</text>
-    <text x="50" y="218" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#0284C7" letter-spacing="0.5">PULL (NEW MACHINE)</text>
-
-    <!-- Row 1 labels -->
-    <text x="135" y="85" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">crab add</text>
-    <text x="345" y="85" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">git commit</text>
-    <text x="555" y="85" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">git push</text>
-
-    <!-- Annotation between push and clone -->
-    <text x="525" y="160" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">uploads xorbs to</text>
-    <text x="525" y="175" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">S3 / GCS / Azure</text>
-
-    <!-- Row 2 label -->
-    <text x="525" y="273" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0F172A">crab clone</text>
-    <text x="525" y="291" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(new machine)</text>
-
-    <!-- Row 3 label -->
-    <text x="525" y="363" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0F172A">crab hydrate</text>
-    <text x="525" y="381" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(restore files)</text>
-  </g>
-
-  <g id="connections">
-    <!-- crab add → git commit -->
-    <line x1="210" y1="80" x2="270" y2="80" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- git commit → git push -->
-    <line x1="420" y1="80" x2="480" y2="80" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- git push → crab clone (vertical with offset) -->
-    <line x1="555" y1="105" x2="555" y2="250" stroke="#64748B" stroke-width="1.5" stroke-dasharray="6,4" marker-end="url(#arrowhead)"/>
-
-    <!-- crab clone → crab hydrate -->
-    <line x1="525" y1="306" x2="525" y2="340" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-  </g>
-
 </svg>

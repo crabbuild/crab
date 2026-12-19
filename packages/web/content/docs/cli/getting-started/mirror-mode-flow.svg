@@ -1,76 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 520" width="680" height="520">
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 324" width="680" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">Which remote receives a push first?</title>
+  <desc id="desc">The pre-push hook publishes to the Crab remote before Git updates the collaboration remote.</desc>
   <defs>
-    <marker id="arrowhead" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
-      <polygon points="0 0, 7 2.5, 0 5" fill="#64748B"/>
+    <style>
+      text { font-family: Inter, system-ui, sans-serif; text-anchor: middle; }
+    </style>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 11 6 0 12 2 6Z" fill="#475569"/>
     </marker>
   </defs>
-
-  <g id="background">
-    <rect x="0" y="0" width="680" height="520" fill="#FFFFFF"/>
+  <rect width="680" height="324" fill="#fff" rx="14"/>
+  <text x="340" y="36" font-size="19" fill="#0f172a" font-weight="700">Which remote receives a push first?</text>
+  <g fill="none" stroke="#475569" stroke-width="2" stroke-linejoin="round">
+    <path d="M204 100 H244" marker-end="url(#tip)"/>
+    <path d="M436 100 H476" marker-end="url(#tip)"/>
+    <path d="M572 144 V220" marker-end="url(#tip)"/>
+    <path d="M476 264 H436" marker-end="url(#tip)"/>
+    <path d="M244 264 H204" marker-end="url(#tip)"/>
   </g>
-
-  <g id="containers">
-    <!-- Developer Workstation container -->
-    <rect x="40" y="40" width="600" height="440" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+  <g fill="#0f172a">
+    <g transform="translate(108 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">git push origin</text>
+      <text y="53" font-size="14" fill="#334155">Start the push</text>
+    </g>
+    <g transform="translate(340 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Pre-push hook</text>
+      <text y="53" font-size="14" fill="#334155">Push to Crab</text>
+    </g>
+    <g transform="translate(572 64)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Crab remote</text>
+      <text y="53" font-size="14" fill="#334155">Git and file data</text>
+    </g>
+    <g transform="translate(108 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Review</text>
+      <text y="53" font-size="14" fill="#334155">Open a PR</text>
+    </g>
+    <g transform="translate(340 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Git host</text>
+      <text y="53" font-size="14" fill="#334155">Git and pointers</text>
+    </g>
+    <g transform="translate(572 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">Hook succeeds</text>
+      <text y="53" font-size="14" fill="#334155">Continue push</text>
+    </g>
   </g>
-
-  <g id="nodes">
-    <!-- Working Tree indicator (subtle pill) -->
-    <rect x="80" y="80" width="280" height="44" rx="22" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1"/>
-
-    <!-- crab push box -->
-    <rect x="120" y="230" width="160" height="56" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
-
-    <!-- S3 Bucket box -->
-    <rect x="420" y="230" width="160" height="56" rx="8" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.5"/>
-
-    <!-- GitHub box -->
-    <rect x="120" y="380" width="160" height="56" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
-  </g>
-
-  <g id="labels">
-    <!-- Container title -->
-    <text x="60" y="62" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="bold" fill="#64748B" letter-spacing="0.5">DEVELOPER WORKSTATION</text>
-
-    <!-- Working Tree label -->
-    <text x="220" y="107" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0284C7">Working Tree: real files (hydrated)</text>
-
-    <!-- Flow annotation: git push origin -->
-    <text x="112" y="155" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">git push origin</text>
-    <text x="112" y="170" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(pre-push hook fires first)</text>
-
-    <!-- crab push label -->
-    <text x="200" y="254" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0F172A">crab push</text>
-    <text x="200" y="272" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(hook)</text>
-
-    <!-- S3 Bucket label -->
-    <text x="500" y="254" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0F172A">S3 Bucket</text>
-    <text x="500" y="272" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(Crab)</text>
-
-    <!-- S3 annotation -->
-    <text x="500" y="304" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">large file xorbs</text>
-
-    <!-- Flow annotation: then git push proceeds -->
-    <text x="112" y="330" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">then git push proceeds</text>
-
-    <!-- GitHub label -->
-    <text x="200" y="404" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="bold" fill="#0F172A">GitHub</text>
-    <text x="200" y="422" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(origin)</text>
-
-    <!-- GitHub annotation -->
-    <text x="310" y="412" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">pointer blobs only (~128 bytes each)</text>
-  </g>
-
-  <g id="connections">
-    <!-- Working Tree → crab push -->
-    <line x1="200" y1="124" x2="200" y2="230" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- crab push → S3 Bucket (horizontal) -->
-    <line x1="280" y1="258" x2="420" y2="258" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- crab push → GitHub (vertical) -->
-    <line x1="200" y1="286" x2="200" y2="380" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-  </g>
-
 </svg>

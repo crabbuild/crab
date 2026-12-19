@@ -403,6 +403,39 @@ details.faq-item[open] .faq-chevron {
 
 /* ─── Mermaid Diagram Styling ─────────────────────────────── */
 
+/* Keep diagram labels readable when the article is narrower than the drawing. */
+#main-content p:has(> img[src$=".svg"]) {
+  overflow-x: auto;
+}
+
+#main-content p > img[src$=".svg"] {
+  min-width: 36rem;
+  margin-inline: auto;
+}
+
+#main-content [role="img"] svg[aria-roledescription="sequence"] {
+  max-width: none;
+}
+
+/* A message can cross a participant lifeline. Keep the dashes out of the label. */
+#main-content [role="img"] svg .messageText {
+  paint-order: stroke;
+  stroke: var(--card);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+@media (max-width: 38rem) {
+  #main-content p:has(> img[src$=".svg"])::before,
+  #main-content [role="img"]:has(svg[aria-roledescription="sequence"])::before {
+    content: "Scroll horizontally to explore the diagram →";
+    display: block;
+    margin-bottom: 0.75rem;
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+  }
+}
+
 /* Node shapes — rounded corners and subtle fill */
 [role="img"] .node rect,
 [role="img"] .node polygon,

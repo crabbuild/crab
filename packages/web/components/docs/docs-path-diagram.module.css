@@ -1,0 +1,51 @@
+.path {
+  display: grid;
+  /* A 36px shaft and tip leave 8px of clear space at each end. */
+  gap: 52px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.path svg {
+  left: 50%;
+  top: calc(100% + 27px);
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+
+/* Use the article width after the sidebar and table of contents take space. */
+@container (min-width: 30rem) {
+  .path:not(:has(li:nth-child(4))) {
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+  }
+  .path:not(:has(li:nth-child(4))) svg {
+    left: calc(100% + 27px);
+    top: 50%;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@container (min-width: 39rem) {
+  .path:not(:has(li:nth-child(5))) {
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+  }
+  .path:not(:has(li:nth-child(5))) svg {
+    left: calc(100% + 27px);
+    top: 50%;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@container (min-width: 48rem) {
+  .path {
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+  }
+  .path svg {
+    left: calc(100% + 27px);
+    top: 50%;
+    transform: translate(-50%, -50%);
+  }
+}
