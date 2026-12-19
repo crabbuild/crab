@@ -773,6 +773,51 @@ fn overlay_remote_section() {
 }
 
 #[test]
+fn relocated_direct_clone_uses_only_a_local_setting_matching_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(run_git(root, ["init", "-q"]).unwrap().status.success());
+    let old = "crab://original/team/project";
+    let new = "crab://restored/team/project";
+    let tracked = format!("[remote]\nurl = \"{old}\"\n");
+    std::fs::write(root.join("crab.toml"), &tracked).unwrap();
+    std::fs::create_dir(root.join(".crab")).unwrap();
+    std::fs::write(
+        root.join(REPO_CONFIG_REL),
+        format!("[remote]\nurl = \"{new}\"\n"),
+    )
+    .unwrap();
+    for (origin, expected) in [
+        (new, new),
+        ("https://example.test/team/project.git", old),
+        (old, old),
+    ] {
+        assert!(
+            run_git(root, ["config", "remote.origin.url", origin])
+                .unwrap()
+                .status
+                .success()
+        );
+        let config = Config::resolve_for_repo(root).unwrap();
+        assert_eq!(config.remote_url.as_deref(), Some(expected));
+        assert_eq!(
+            crate::core::project_config::ProjectConfig::remote_url(root).unwrap(),
+            expected
+        );
+        assert_eq!(
+            Config::sdk_worktree_content_source(root)
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("crab.toml")).unwrap(),
+        tracked
+    );
+}
+
+#[test]
 fn resolve_for_repo_uses_shared_config_for_no_checkout_linked_worktree() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");

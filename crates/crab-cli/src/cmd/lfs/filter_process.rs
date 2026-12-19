@@ -14,9 +14,8 @@ use super::store_setup::resolve_lfs_remote_for_operation_with_remote_sync;
 /// Build the lazy direct-storage resolver used by the LFS filter process.
 pub fn lazy_lfs_store_loader() -> crate::git::filter_process::LfsStoreLoader {
     Arc::new(|| {
-        // First checkout may smudge LFS before crab.toml exists. Use the
-        // canonical config's clone-time URL, while a present project file
-        // retains its normal precedence over that temporary selection.
+        // First checkout may smudge LFS before or after crab.toml appears.
+        // Use the same checkout location as native pointer hydration.
         crate::core::config::Config::resolve_local()
             .and_then(|config| {
                 resolve_lfs_remote_for_operation_with_remote_sync(

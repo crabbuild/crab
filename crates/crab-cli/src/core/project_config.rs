@@ -164,7 +164,7 @@ impl ProjectConfig {
         }
     }
 
-    /// Resolve the canonical repository URL from the committed project file.
+    /// Resolve the project URL including a direct clone's local storage location.
     pub fn remote_url(start: &Path) -> Result<String> {
         let config = Self::load_for_repo(start)?.ok_or_else(|| CrabError::Configuration {
             key: "remote.url".to_owned(),
@@ -176,7 +176,7 @@ impl ProjectConfig {
                 origin: format!("{CONFIG_FILE_NAME} must declare a non-empty [remote].url"),
             });
         }
-        Ok(config.remote.url)
+        super::config::project_remote(start, config.remote.url)
     }
 
     /// Serialize `config` to TOML and write it to `path` with a header comment.
