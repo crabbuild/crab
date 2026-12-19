@@ -5,7 +5,7 @@ pub(super) async fn open_for_writer(
     path: &str,
     domain: &str,
 ) -> Result<Control> {
-    for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
+    for attempt in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
         let (mut control, version) = ready_control(store, path).await?;
         if control.epoch == u64::MAX || control.slot_limit() < 2 {
             return Err(malformed(path, "fence history exhausted"));
@@ -13,15 +13,27 @@ pub(super) async fn open_for_writer(
         let Some(sweep) = &control.sweep else {
             return Ok(control);
         };
-        let now = backend_unix_time(store, &Path::from(path)).await?;
-        if sweep.blocks(now) {
-            return Err(held(domain, sweep, true, control.epoch));
+        let handoff = handoff::is_gate(&sweep.holder);
+        if handoff && attempt < 6 {
+            // A normal switch should finish in a few reads. Avoid a clock
+            // PUT and HEAD per waiter on every poll while the gate is live.
+            tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            continue;
         }
-        // Ordinary writers never mutate control on the hot path. Only an
-        // expired sweep past its uncertainty window needs gate retirement.
+        let now = backend_unix_time(store, &Path::from(path)).await?;
+        if handoff {
+            if sweep.expires_at_backend > now {
+                return Err(held(domain, sweep, true, control.epoch));
+            }
+        } else {
+            if sweep.blocks(now) {
+                return Err(held(domain, sweep, true, control.epoch));
+            }
+            // Only destructive sweeps require quarantine and invalidate reads.
+            control.epoch = next_epoch(path, control.epoch)?;
+        }
         control.sweep = None;
         control.acquisition = None;
-        control.epoch = next_epoch(path, control.epoch)?;
         match update(store, &Path::from(path), encode(path, &control)?, version).await {
             Ok(_) => {}
             Err(error) if conditional_conflict(&error) => {}
@@ -55,7 +67,8 @@ pub(super) async fn acquire(
                 .is_some_and(|sweep| sweep.holder == holder && sweep.expires_at_backend > now);
         if let Some(sweep) = &control.sweep {
             let own_expired = recover && sweep.holder == holder && sweep.expires_at_backend <= now;
-            if !retrying && !own_expired && sweep.blocks(now) {
+            let expired_gate = handoff::is_gate(&sweep.holder) && sweep.expires_at_backend <= now;
+            if !retrying && !own_expired && !expired_gate && sweep.blocks(now) {
                 return Err(held(domain, sweep, true, control.epoch));
             }
         }
@@ -65,7 +78,16 @@ pub(super) async fn acquire(
             if control.epoch > u64::MAX - 2 {
                 return Err(malformed(&path, "sweep history exhausted"));
             }
-            control.epoch += 1;
+            // A handoff cannot delete data. Preserve read barriers across it.
+            // Retiring a previous destructive sweep still advances history.
+            if !handoff::is_gate(&holder)
+                || control
+                    .sweep
+                    .as_ref()
+                    .is_some_and(|s| !handoff::is_gate(&s.holder))
+            {
+                control.epoch += 1;
+            }
         }
         pending = Some((control.incarnation.clone(), control.epoch));
         control.sweep = Some(Holder::new(&holder, now, ttl)?);
@@ -231,7 +253,11 @@ pub(super) async fn validate(inner: &LeaseInner) -> Result<i64> {
     Ok(now)
 }
 
-pub(super) async fn mutate(inner: &LeaseInner, renew: bool) -> Result<()> {
+pub(super) async fn mutate(
+    inner: &LeaseInner,
+    renew: bool,
+    publication: Option<&PublicationRoot>,
+) -> Result<()> {
     let Claim::Sweep {
         epoch,
         ref acquisition,
@@ -244,13 +270,21 @@ pub(super) async fn mutate(inner: &LeaseInner, renew: bool) -> Result<()> {
         let now = backend_unix_time(&inner.store, &Path::from(inner.path.as_str())).await?;
         let (mut control, version) = inner.control().await?;
         let Some(sweep) = &control.sweep else {
-            return if renew { Err(inner.lost()) } else { Ok(()) };
+            return if renew || publication.is_some() {
+                Err(inner.lost())
+            } else {
+                Ok(())
+            };
         };
         if control.epoch != epoch || control.acquisition.as_ref() != Some(acquisition) {
             return Err(inner.lost());
         }
         if sweep.holder != inner.holder {
-            return if renew { Err(inner.lost()) } else { Ok(()) };
+            return if renew || publication.is_some() {
+                Err(inner.lost())
+            } else {
+                Ok(())
+            };
         }
         if sweep.expires_at_backend <= now {
             return Err(inner.lost());
@@ -260,7 +294,12 @@ pub(super) async fn mutate(inner: &LeaseInner, renew: bool) -> Result<()> {
         } else {
             control.sweep = None;
             control.acquisition = None;
-            control.epoch = next_epoch(&inner.path, control.epoch)?;
+            if let Some(root) = publication {
+                control.publication = Some(root.clone());
+            }
+            if !handoff::is_gate(&inner.holder) {
+                control.epoch = next_epoch(&inner.path, control.epoch)?;
+            }
         }
         let expiry = control.sweep.as_ref().map(|sweep| sweep.expires_at_backend);
         match update(

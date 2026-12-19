@@ -81,6 +81,7 @@ pub async fn upgrade_gc_fence(
         ready: true,
         sweep: None,
         acquisition: None,
+        publication: None,
     };
     control.validate(&path)?;
     if control.slot_limit() < 2 || control.epoch > u64::MAX - 2 {

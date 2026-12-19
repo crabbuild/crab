@@ -713,18 +713,19 @@ async fn run_inner(
         pointers = prepared.pointers.len(),
         "prepared capsule-protocol Git payload"
     );
-    let gc_writer = if prepared.pointers.is_empty() || config.protected_push.is_some() {
+    // Even a plain Git push can race an online handoff. Its ref must stay
+    // under the same writer admission as Xet and LFS until visibility.
+    let gc_writer = if config.protected_push.is_some() {
         None
     } else {
-        Some(
-            crate::maintenance::GcWriterLeases::acquire(
-                store,
-                router.global_prefix(),
-                router.repo_prefix(),
-                cancel,
-            )
-            .await?,
-        )
+        use crate::maintenance::GcWriterLeases;
+        let global = router.global_prefix();
+        let repo = router.repo_prefix();
+        Some(if prepared.pointers.is_empty() {
+            GcWriterLeases::acquire_git(store, global, repo, cancel).await?
+        } else {
+            GcWriterLeases::acquire(store, global, repo, cancel).await?
+        })
     };
     let ref_names = edits
         .iter()

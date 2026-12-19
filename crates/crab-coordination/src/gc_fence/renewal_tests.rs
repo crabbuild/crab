@@ -130,6 +130,12 @@ async fn paired_admission_shares_clock_samples_and_rooted_release_skips_reads() 
         .unwrap();
     global.release_committed_writer().await.unwrap();
     repo.release_committed_writer().await.unwrap();
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(None, "global")
+        .await
+        .unwrap();
     backend.requests.lock().unwrap().clear();
 
     let [global, repo] = GcFenceLease::acquire_writers(&store, domains, TTL)
@@ -624,4 +630,75 @@ async fn expired_slot_retirement_cannot_erase_a_racing_live_claim() {
             .unwrap(),
         expected
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writer_opened_before_cutover_must_confirm_against_new_root() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let path = gc_fence_path("repo").unwrap();
+    let (control, _) = ready_control(&store, &path).await.unwrap();
+    let holder = "delayed".to_owned();
+    *backend.pause_get_path.lock().await =
+        Some(control.ledger_path(&path, writer::first_slot(&holder)));
+    let contender = store.clone();
+    let task = tokio::spawn(async move {
+        writer::acquire(&contender, [("repo", holder)], TTL, Some(".crab")).await
+    });
+    backend.entered.notified().await;
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(None, "host/.crab")
+        .await
+        .unwrap();
+    backend.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(CoordinationError::Configuration { .. })
+    ));
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn plain_git_admission_only_claims_repository_storage() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(None, "global")
+        .await
+        .unwrap();
+    backend.requests.lock().unwrap().clear();
+    let repo = GcFenceLease::acquire_git_writer(&store, "global", "repo", TTL)
+        .await
+        .unwrap();
+    repo.release_committed_writer().await.unwrap();
+    let requests = backend.requests.lock().unwrap().clone();
+    let count = |verb| requests.iter().filter(|request| **request == verb).count();
+    assert_eq!([count("GET"), count("HEAD"), count("PUT")], [4, 2, 4]);
+}
+
+#[tokio::test]
+async fn lost_activation_response_leaves_the_committed_generation_readable() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let gate = PublicationHandoff::acquire(&store, "repo").await.unwrap();
+    backend.lose_response.store(true, Ordering::SeqCst);
+    assert!(gate.commit(None, "managed/.crab").await.is_err());
+    let active = PublicationRoot::load(&store, "repo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.global(), "managed/.crab");
+    let admitted = GcFenceLease::acquire_git_writer(&store, active.global(), "repo", TTL)
+        .await
+        .unwrap();
+    admitted.release().await.unwrap();
 }

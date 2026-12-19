@@ -18,6 +18,7 @@ pub(super) async fn acquire<const N: usize>(
     store: &Arc<dyn ObjectStore>,
     holders: [(&str, String); N],
     ttl: Duration,
+    publisher: Option<&str>,
 ) -> Result<[GcFenceLease; N]> {
     let opened = try_join_all(holders.into_iter().map(|(domain, holder)| async move {
         let path = gc_fence_path(domain)?;
@@ -47,7 +48,7 @@ pub(super) async fn acquire<const N: usize>(
         }
     }
     if failure.is_none() {
-        failure = confirm(store, &claims).await.err();
+        failure = confirm(store, &claims, publisher).await.err();
     }
     if let Some(error) = failure {
         join_all(claims.iter().map(|claimed| claimed.lease.release())).await;
@@ -66,7 +67,11 @@ fn admitted<const N: usize>(leases: Vec<GcFenceLease>) -> Result<[GcFenceLease; 
 }
 
 /// Recheck every gate, then prove every claim outlived its own admission.
-async fn confirm(store: &Arc<dyn ObjectStore>, claims: &[Claimed]) -> Result<()> {
+async fn confirm(
+    store: &Arc<dyn ObjectStore>,
+    claims: &[Claimed],
+    publisher: Option<&str>,
+) -> Result<()> {
     // A stale contender may fill a slot after GC closed its gate and scanned
     // that slot. It must never start uploads.
     for (claimed, checked) in claims
@@ -74,6 +79,16 @@ async fn confirm(store: &Arc<dyn ObjectStore>, claims: &[Claimed]) -> Result<()>
         .zip(join_all(claims.iter().map(|claimed| claimed.lease.inner.control())).await)
     {
         let (fresh, _) = checked?;
+        // A handoff can finish between opening a gate and claiming a slot.
+        // Only the post-claim control is authoritative for publication.
+        if let Some(global) = publisher
+            && claims
+                .last()
+                .is_some_and(|repo| repo.lease.domain() == claimed.lease.domain())
+            && let Some(root) = &fresh.publication
+        {
+            root.require(global)?;
+        }
         if fresh.epoch != claimed.gate_epoch || fresh.sweep.is_some() {
             return Err(conflict(&claimed.lease.inner.path));
         }
@@ -93,7 +108,7 @@ async fn confirm(store: &Arc<dyn ObjectStore>, claims: &[Claimed]) -> Result<()>
     }
 }
 
-fn first_slot(holder: &str) -> usize {
+pub(super) fn first_slot(holder: &str) -> usize {
     // The holder's random suffix distributes private slots. Colliding owners
     // probe the remaining slots, preserving all 64 concurrent admissions.
     usize::from(blake3::hash(holder.as_bytes()).as_bytes()[0]) % GC_FENCE_MAX_WRITERS

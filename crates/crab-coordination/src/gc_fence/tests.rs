@@ -17,7 +17,7 @@ fn writer_key(lease: &GcFenceLease) -> &str {
 #[tokio::test]
 async fn compact_ledger_release_preserves_a_sibling_claim() {
     let store = memory_store();
-    let [first] = writer::acquire(&store, [("repo", "first".into())], TTL)
+    let [first] = writer::acquire(&store, [("repo", "first".into())], TTL, None)
         .await
         .unwrap();
     let slot = |holder: &str| usize::from(blake3::hash(holder.as_bytes()).as_bytes()[0]) % 64;
@@ -25,7 +25,7 @@ async fn compact_ledger_release_preserves_a_sibling_claim() {
         .map(|index| format!("sibling-{index}"))
         .find(|holder| slot(holder) != slot("first") && slot(holder) / 8 == slot("first") / 8)
         .unwrap();
-    let [second] = writer::acquire(&store, [("repo", sibling)], TTL)
+    let [second] = writer::acquire(&store, [("repo", sibling)], TTL, None)
         .await
         .unwrap();
     assert_eq!(writer_key(&first), writer_key(&second));
@@ -605,4 +605,99 @@ async fn sweep_preserves_duplicate_expired_claims_as_corruption() {
             body
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_preserves_reads_blocks_stale_writers_and_rejects_replay() {
+    let store = memory_store();
+    ready_control(&store, &gc_fence_path("repo").unwrap())
+        .await
+        .unwrap();
+    let reader = GcReadBarrier::observe(store.clone(), "repo").await.unwrap();
+    let gate = PublicationHandoff::acquire(&store, "repo").await.unwrap();
+    let during = GcReadBarrier::observe(store.clone(), "repo").await.unwrap();
+    let first = gate.commit(None, ".crab").await.unwrap();
+    let [global, repo] = GcFenceLease::acquire_writers(&store, [".crab", "repo"], TTL)
+        .await
+        .unwrap();
+    assert!(PublicationHandoff::acquire(&store, "repo").await.is_err());
+    global.release_committed_writer().await.unwrap();
+    repo.release_committed_writer().await.unwrap();
+    let second = PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(Some(&first), "host/.crab")
+        .await
+        .unwrap();
+    reader.validate().await.unwrap();
+    during.validate().await.unwrap();
+    assert!(
+        GcFenceLease::acquire_writers(&store, [".crab", "repo"], TTL)
+            .await
+            .is_err()
+    );
+    let third = PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(Some(&second), ".crab")
+        .await
+        .unwrap();
+    assert!(
+        PublicationHandoff::acquire(&store, "repo")
+            .await
+            .unwrap()
+            .commit(Some(&first), "host/.crab")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        PublicationRoot::load(&store, "repo").await.unwrap(),
+        Some(third)
+    );
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    sweep.release().await.unwrap();
+    assert!(reader.validate().await.is_err());
+}
+
+#[tokio::test]
+async fn pending_decision_blocks_handoff_until_pin_retires() {
+    let store = memory_store();
+    let lease = GcFenceLease::acquire_writer(&store, "repo", TTL)
+        .await
+        .unwrap();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    lease.pin_publication(pin).await.unwrap();
+    lease.release().await.unwrap();
+    assert!(PublicationHandoff::acquire(&store, "repo").await.is_err());
+    pin.retire(&store, "repo").await.unwrap();
+    PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expired_handoff_cannot_commit_after_another_owner_takes_over() {
+    let store = memory_store();
+    let stale = PublicationHandoff::acquire(&store, "repo").await.unwrap();
+    expire(&store, &stale.0, 1).await;
+    let current = PublicationHandoff::acquire(&store, "repo")
+        .await
+        .unwrap()
+        .commit(None, "current")
+        .await
+        .unwrap();
+    assert!(stale.commit(None, "stale").await.is_err());
+    assert_eq!(
+        PublicationRoot::load(&store, "repo").await.unwrap(),
+        Some(current)
+    );
 }

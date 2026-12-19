@@ -1514,7 +1514,10 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     let first = commit(source.path(), "first");
 
     let observer = Arc::new(RecordingObserver::default());
-    let storage = crab_storage::Store::new(Arc::new(InMemory::new()))
+    let backend = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+    ));
+    let storage = crab_storage::Store::new(backend.clone())
         .with_storage_observer(Arc::clone(&observer) as Arc<dyn StorageObserver>);
     let store = crate::storage::store::Store::from_storage(storage);
     let router = crate::storage::StoreLayout::new(store.clone(), "repos/test".to_owned());
@@ -1541,6 +1544,25 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
         dst: "refs/heads/main".to_owned(),
     };
 
+    // Keep the Git budget independent of the repository claim. The coordination
+    // tests measure its 4 GETs, 2 HEADs and 4 PUTs. First use also creates
+    // control, eight ledgers and publishes readiness.
+    const CLAIM: usize = 4 + 2 + 4;
+    const INITIALIZE: usize = 1 + 8 + 1;
+    let check_claim = || {
+        let reads = backend
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request
+                    .location
+                    .starts_with("repos/test/locks/internal/gc-fence/")
+            })
+            .count();
+        assert_eq!(reads, 6);
+        backend.reset();
+    };
+    backend.reset();
     let before_first = observer.count();
     let (result, committed) = run(
         &config,
@@ -1558,7 +1580,8 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     .expect("first push");
     assert!(result.all_ok());
     assert!(committed.is_none());
-    let first_requests = observer.count() - before_first;
+    check_claim();
+    let first_requests = observer.count() - before_first - CLAIM - INITIALIZE;
     assert!(
         first_requests <= 20,
         "first push used {first_requests} requests"
@@ -1602,7 +1625,8 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     .expect("incremental push");
     assert!(result.all_ok());
     assert!(committed.is_none());
-    let second_requests = observer.count() - before_second;
+    check_claim();
+    let second_requests = observer.count() - before_second - CLAIM;
     assert_eq!(
         second_requests, 6,
         "incremental push should reuse the admitted ref-head snapshot"
