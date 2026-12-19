@@ -426,8 +426,10 @@ check. For example, a pull request preview can send
 
 For a push use `"event":"push"` and `"branch":"main"` in place of the
 pull request event, base and activity. Supply the complete changed-path
-list when the workflow filters paths. The preview accepts up to 300 paths
-and supports literal names, `*`, `**` and ordered `!` exclusions.
+list when the workflow filters paths. The preview accepts up to 300 paths.
+Each branch or path filter accepts up to 256 patterns, including up to
+64 with wildcards. Use literal names, `*`, `**` and ordered `!` exclusions.
+Each pattern is limited to 256 bytes after removing the exclusion prefix.
 To review a manual dispatch on the default branch, send
 `{"event":"workflow_dispatch","inputs":{"lane":"blue"}}`. Omit `inputs`
 when the workflow needs none. This uses the same input validation,
@@ -527,24 +529,44 @@ webhook subscription or GitHub access is required.
 
 For a matching Git push or browser file publication, Crab reserves
 capacity and commits private source and definition refs alongside the
-branch. A full queue can block the publication. After publication, Crab
+branch. Updates also retain the previous tip, even after a force push.
+A full queue can block the publication. After publication, Crab
 plans from that exact commit even if another push has moved the branch.
 If the definition has changed, the plan cannot be approved or the event
 does not match, Crab releases those refs without starting a job. Look
 for admitted runs under **Actions**. Use the push preview above to
 diagnose a missing match or a changed digest.
 
-Automatic capture excludes imports, tags and branch deletion.
-Path-filtered push workflows, pull request triggers and native required
-checks remain unsupported. Direct object-store writes bypass the server.
+For `paths` and `paths-ignore`, Crab compares the two published trees.
+An edit reverted in the same push does not count. Moving a file counts
+both names. For a new branch, Crab compares against the parent of the
+oldest newly introduced commit, or an empty tree for a new root history.
+The preview's `changed_paths` list never supplies evidence for execution.
+
+Crab skips a filtered run if the new history has no proven boundary
+(for example, a merge or a branch pointing at an existing commit), the
+comparison exceeds its read budget, a path is not UTF-8 or more than
+300 file names changed. It never runs against a truncated list.
+Workflows without path filters do not require a comparison.
+
+Automatic capture excludes imports, tags and branch deletion. Pull
+request triggers and native required checks remain unsupported. Direct
+object-store writes bypass the server.
 
 ### Browse native runs
 
 Open **Actions** in a signed-in repository. Expand a workflow to see
 discovery errors or submit JSON inputs for the displayed default-branch
-commit. Writers can use **Preview jobs** to review the manual plan,
-dependencies and digest without submitting. Editing inputs clears the
-preview. Only writers can dispatch. After a network error, use **Retry
+commit. Writers can choose **Manual dispatch**, **Push preview** or
+**Pull request preview** under **Workflow event**. For a push enter the
+branch name. For a pull request enter the base branch and select the
+activity. For path filters list all changed paths, one per line, relative
+to the repository root. **Preview jobs** evaluates the displayed
+default-branch definition and shows either a mismatch or the jobs,
+dependencies and plan digest. Changing the event or fields clears the
+preview. Neither preview event can create a run.
+
+Only writers can dispatch. After a network error, use **Retry
 submission** in the same form to recover the original request. Changing
 pages discards the form. Check run history before submitting again.
 

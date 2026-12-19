@@ -941,13 +941,34 @@ test("native Actions retries the same submission and shows job logs and cancella
     }),
   );
   await page.route(base + "/workflows/build.yml/plan?*", (route) => {
-    expect(route.request().postDataJSON()).toEqual({
-      event: "workflow_dispatch",
-      inputs: { lint: true },
-    });
+    const body = route.request().postDataJSON();
+    if (body.event === "push") {
+      expect(body).toEqual({
+        event: "push",
+        branch: "release/v2",
+        changed_paths: ["docs/notes", " docs/space "],
+      });
+      return route.fulfill({
+        json: { commit: oid, matched: false, plan_digest: null, jobs: [] },
+      });
+    }
+    if (body.event === "pull_request") {
+      expect(body).toEqual({
+        event: "pull_request",
+        base: "main",
+        activity: "synchronize",
+        changed_paths: ["src/main.rs"],
+      });
+    } else {
+      expect(body).toEqual({
+        event: "workflow_dispatch",
+        inputs: { lint: true },
+      });
+    }
     return route.fulfill({
       json: {
         commit: oid,
+        matched: true,
         plan_digest: "a".repeat(64),
         jobs: [
           { id: "build[0]", runner: "ubuntu-24.04", needs: [] },
@@ -1033,9 +1054,40 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(preview.getByText("a".repeat(64))).toBeVisible();
   await page.getByLabel("Workflow inputs (JSON)").fill("{}");
   await expect(preview).toHaveCount(0);
+  const event = page.getByLabel("Workflow event");
+  await page.setViewportSize({ width: 320, height: 800 });
+  await event.selectOption("push");
+  await expect(page.getByRole("button", { name: "Run workflow" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(page.getByText("Enter a branch name.")).toBeVisible();
+  await page.getByLabel("Pushed branch").fill("release/v2");
+  const paths = page.getByLabel("Changed paths");
+  await paths.fill("docs/file\n".repeat(301));
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(page.getByText(/up to 300 changed paths/)).toBeVisible();
+  await page.getByLabel("Changed paths").fill("docs/notes\n docs/space \n");
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText(/does not match/)).toBeVisible();
+  await expect(preview.getByText("Plan digest")).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await event.selectOption("pull_request");
+  await expect(preview).toHaveCount(0);
+  await page.getByLabel("Base branch").fill("main");
+  await page.getByLabel("Pull request activity").selectOption("synchronize");
+  await page.getByLabel("Changed paths").fill("src/main.rs");
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  await expect(preview.getByText("Needs build[0]")).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await event.selectOption("workflow_dispatch");
+  await expect(preview).toHaveCount(0);
   expect(submissions).toHaveLength(0);
   await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
   await page.getByRole("button", { name: "Run workflow" }).click();
+  await expect(event).toBeDisabled();
   await page.getByRole("button", { name: "Retry submission" }).click();
   await expect(page).toHaveURL("/team/project/actions/runs/" + id);
   expect(submissions).toEqual([expect.any(String), submissions[0]]);
