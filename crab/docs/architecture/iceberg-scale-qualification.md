@@ -277,8 +277,8 @@ cancellation before its own abort and panic. This is a shutdown race. It
 does not establish why a specific node closed. A closed or fenced node
 must still refuse history requests. The fixture drains tracked scans on
 assertion failure and reports the Cellar shutdown outcome. The companion
-change removes the second task in production. Crab needs a published
-release with that fix before it can ship the cancellation change.
+change removes the second task in production. Crab now pins the published
+[Cellar 0.2.4](https://crates.io/crates/cellar-main/0.2.4) with that fix.
 
 #### Ten-minute local runs
 
@@ -319,6 +319,102 @@ All nodes returned successful shutdown proofs. No task cancellation panic
 was logged. These runs do not prove an availability or latency objective
 under sustained storage loss. The host also ran unrelated builds.
 
+#### Shared storage and lease renewals
+
+Two fleets shared one local volume. One served separate accounts and
+private repositories on three nodes. The other ran full checksums on
+16 nodes. Each pass read 17,604,339,968 bytes in 2,176 ranges from the
+same 64 files. The 16.39 GiB corpus is the distinct data size.
+Both clients failed on the first unexpected HTTP response.
+
+On 0.2.2, 107 queries and 576 additional polls finished in the 210-second
+test. Of 657 complete history timing records including background polls,
+98 exceeded 500 ms. All 98 spent over 500 ms in the Repository Cell read.
+The slowest read took 2,964 ms. The separate fleet completed seven passes
+but logged two internal header timeouts and ten ambiguous renewals.
+All ten conditional writes committed. Eight committed after the caller
+dropped. One spent 2,272 ms waiting for SQLite writer admission alone.
+
+The development bucket serializes writers to one SQLite file. The
+2.5-second renewal bound includes queuing, transaction, commit and delivery.
+A delayed commit can outlive the caller. Never infer failure or extend
+authority from a timeout. A timed-out internal HTTP header read has a
+different cause. The pool could retain idle loopback connections for
+90 seconds while Cellar waited 30 seconds for the next request. Crab
+now retires them on a 10-second idle timer.
+
+With 0.2.4, an intermediate 64 MiB read budget still allowed three
+16.4 MiB windows per process. The wide fleet passed 20 checksums with
+144 ambiguous renewals and no header timeouts. Some renewals stalled
+during startup before the first wide scan. The account run failed after
+567.55 seconds including setup and teardown. Background submission
+returned 503 after 12 seconds of admission pressure. Two worker slots
+were free. This was a SQL POST failure, distinct from a history GET.
+Concurrent builds also used the volume.
+
+The final process budget is one maximum frame (32 MiB) in flight for
+groups over 2 MiB. It changes neither the range layout nor the number of
+replicas. With the original 10-second RPC cutoff for assignments up to
+1 GiB, peers processing 262 MiB files missed 29 acknowledgements that
+required replay. Assignments larger than the shared window now use the
+existing 35-second peer budget inside the 45-second foreground limit.
+
+| Development bucket, 210 seconds | Exact queries | History polls | History p99 by account (ms) | Replays | Tenant ranges | Tenant bytes |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 0.2.2 baseline | 107 | 576 | 2,047 / 1,962 | 0 | 5,879 | 44,585,307,350 |
+| 0.2.4, 32 MiB with old RPC cutoff | 51 | 811 | 256 / 246 | 29 | 3,583 | 27,467,084,064 |
+| 0.2.4, 32 MiB with revised RPC cutoff | 47 | 784 | 728 / 561 | 0 | 2,609 | 19,815,437,210 |
+
+All three account tests passed. The final paired checksum fleet completed
+three passes in 124.368–190.577 seconds each. It logged 17 ambiguous
+renewals and no internal header timeouts. The earlier 32 MiB run had
+zero ambiguous renewals over five passes. Both 32 MiB runs traded
+throughput for shorter history tails. The baseline checksums took
+32.007–38.196 seconds. Other work shared this volume and changed between
+runs. These measurements cannot isolate the effect of one change or
+establish an availability objective for the development bucket.
+A subsequent ten-minute control on three nodes alone also failed during
+competing builds. Two peer tasks hit their 35-second deadline and a
+foreground scan reached its 45-second limit, returning 503.
+
+#### Fleet durability on local RustFS
+
+**Failed qualification.** Each node opened independent ordinary and
+lease clients against an isolated RustFS 1.0.0-rc.1 instance. Both
+fleets used the same volume as Parquet and other host work. The host
+ran a debug build with the published Cellar 0.2.4.
+
+- The 16-node fleet returned five exact checksums in 95.742–184.171
+  seconds each, with 88,021,699,840 bytes in 10,880 range reads and
+  no replays. It logged 69 ambiguous renewals. The three-node account
+  fleet logged four. A slow log follower was evicted. The next background
+  submission to hit the queue deadline returned 503 after 12 seconds,
+  with two free worker slots. The ten-minute trial ended early.
+- A repeat after this checkout's builds finished logged 35 and six
+  ambiguous renewals respectively. Two wide workers hit the lease
+  watchdog and another fenced on a lease mismatch. The background
+  checksum failed. The account owner fenced on a mismatch and a
+  foreground submission returned 503. Shutdown correctly failed the
+  drain assertions. No internal header timeout appeared in either run.
+  Incomplete HTTP messages and unreachable peers were still logged.
+- On the account owner, two submitted renewals timed out. Readbacks
+  returned the same generation. Two retries were rejected. The second
+  retry reported the first candidate's expiry as its prior authority.
+  The final stored record had the second candidate's expiry and an open
+  log. This is consistent with observing two candidates in succession.
+  The trace does not prove their write order or a provider defect.
+  In 40 separate races of four conditional PUTs against the same ETag,
+  exactly one writer succeeded each time.
+- Even without the checksum fleet, one control run lost all three
+  leases before publishing the account tables. The signed setup PUT
+  returned 500. A second control run fenced a worker and later returned
+  503 on a foreground query. Read concurrency alone cannot guarantee
+  timely control writes on this host.
+
+Do not treat a passing checksum as a lease or availability pass. Repeat
+with the coordination store on independent storage, record each lease
+readback and run the full mixed workload before promotion.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
@@ -349,6 +445,17 @@ flags for the injected admission stall. For the 16.39 GiB variant, generate
 64 files with `--files 64`, select `CRAB_ICEBERG_FILES=64` and keep 16
 hosts. Run `CRAB_ICEBERG_RUNS=8` then `CRAB_ICEBERG_RUNS=12` on the
 checksum command while the two-account test runs.
+
+By default the tests use Cellar’s development bucket and object durability.
+For fleet durability, use a dedicated local RustFS bucket with at least
+three replicas in the test. Set `CRAB_HTTP_CELL_TEST_BUCKET`,
+`CRAB_HTTP_CELL_TEST_ENDPOINT` and a nonempty `CRAB_HTTP_CELL_TEST_PREFIX`
+in both shells. Supply credentials in the environment. Each fixture writes
+under a fresh `cellar-<UUID>` prefix. These objects remain in the bucket
+after shutdown. Parquet data still comes from the physical directory.
+Run one test per process to capture `store` debug events. Count ambiguous
+node lease attempts separately from readbacks and compare the
+`local_store_put_phase` marks by operation for the development bucket.
 
 Use `--files 4096` and `CRAB_ICEBERG_FILES=4096` on a sufficiently large
 volume for a 1 TiB input. `CRAB_ICEBERG_RUNS` repeats the query against the

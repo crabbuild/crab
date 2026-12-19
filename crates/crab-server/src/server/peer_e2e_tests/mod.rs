@@ -273,12 +273,20 @@ async fn cellar_routes_repository_commands_over_mutual_tls_and_restores_after_ow
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated RustFS test bucket and CRAB_HTTP_CELL_TEST_* settings"]
 async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
+    let local = tempfile::TempDir::new().unwrap();
+    let buckets = rustfs_buckets();
+    qualify_handoff(local.path(), buckets(), crate::CellDurabilityMode::Fleet).await;
+}
+
+// Give each load fixture a unique namespace and each node independent
+// data and lease clients, matching the server's fleet transport pools.
+fn rustfs_buckets() -> impl Fn() -> (Bucket, Bucket) {
     let bucket = std::env::var("CRAB_HTTP_CELL_TEST_BUCKET").unwrap();
     let endpoint = std::env::var("CRAB_HTTP_CELL_TEST_ENDPOINT").unwrap();
     let prefix = std::env::var("CRAB_HTTP_CELL_TEST_PREFIX").unwrap();
     assert!(!prefix.trim_matches('/').is_empty());
     let specification = format!("s3://{bucket}/{prefix}/cellar-{}", Uuid::now_v7());
-    let open = || {
+    let open = move || {
         Bucket::open(
             &specification,
             Some(&endpoint),
@@ -288,9 +296,7 @@ async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
         )
         .unwrap()
     };
-    let buckets = (open(), open());
-    let local = tempfile::TempDir::new().unwrap();
-    qualify_handoff(local.path(), buckets, crate::CellDurabilityMode::Fleet).await;
+    move || (open(), open())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,26 +551,29 @@ pub(crate) async fn query_cluster(
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-    query_cluster_on(peer_memory, store, run).await;
+    query_cluster_on(peer_memory, store, false, run).await;
 }
 
 pub(crate) async fn query_cluster_on(
     peer_memory: &[u64],
     store: crab_storage::Store,
+    rustfs: bool,
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
     let local = tempfile::tempdir().unwrap();
-    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+    let buckets: Box<dyn Fn() -> (Bucket, Bucket) + Send + Sync> = if rustfs {
+        Box::new(rustfs_buckets())
+    } else {
+        let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+        Box::new(move || (bucket.clone(), bucket.clone()))
+    };
     let files = crate::tests::tls::IdentityFiles::generate();
-    let mode = crate::CellDurabilityMode::Object;
-    let first = Host::start(
-        local.path(),
-        "query-owner",
-        &files,
-        (bucket.clone(), bucket.clone()),
-        mode,
-    )
-    .await;
+    let mode = if rustfs {
+        crate::CellDurabilityMode::Fleet
+    } else {
+        crate::CellDurabilityMode::Object
+    };
+    let first = Host::start(local.path(), "query-owner", &files, buckets(), mode).await;
     let fleet = crate::iceberg::scheduler::Fleet::new(
         first.cells.fleet.clone(),
         first.cells.owner.clone(),
@@ -580,7 +589,7 @@ pub(crate) async fn query_cluster_on(
                 local.path(),
                 &format!("query-worker-{i}"),
                 &files,
-                (bucket.clone(), bucket.clone()),
+                buckets(),
                 mode,
                 Some((
                     harness.server.catalog.as_ref().unwrap().root().clone(),

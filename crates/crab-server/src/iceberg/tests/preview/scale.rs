@@ -17,6 +17,15 @@ fn setting(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+// Capture development-store queue, commit and delivery latency only in
+// opt-in load runs. Cellar emits these phases on a separate tracing target.
+fn trace_load() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cellar=warn,crab_server=warn,store=debug")
+        .with_test_writer()
+        .try_init();
+}
+
 async fn history_page(h: &Harness, history: &str, cookie: &str) -> Value {
     let response = h
         .http
@@ -32,7 +41,13 @@ async fn history_page(h: &Harness, history: &str, cookie: &str) -> Value {
         response.text().await.unwrap()
     );
     assert_eq!(response.headers()["cache-control"], "no-store");
-    response.json().await.unwrap()
+    let timing = response.headers()["server-timing"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let page = response.json().await.unwrap();
+    eprintln!("history_timing {timing}");
+    page
 }
 
 async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwest::Response {
@@ -245,7 +260,7 @@ impl Corpus {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs tests/iceberg_physical.py corpus, native worker and local disk"]
 async fn physical_checksum() {
-    crate::tests::server::init_test_tracing();
+    trace_load();
     let corpus = Corpus::open().unwrap();
     let files = setting("CRAB_ICEBERG_FILES", 400);
     let hosts = setting("CRAB_ICEBERG_HOSTS", 8);
@@ -259,7 +274,8 @@ async fn physical_checksum() {
     let delay = Duration::from_millis(setting("CRAB_ICEBERG_RANGE_DELAY_MS", 0) as u64);
     let store = corpus.store(delay);
     let counter = &corpus.counter;
-    query_cluster_on(&vec![4 << 30; hosts - 1], store, async |h, _| {
+    let rustfs = std::env::var_os("CRAB_HTTP_CELL_TEST_BUCKET").is_some();
+    query_cluster_on(&vec![4 << 30; hosts - 1], store, rustfs, async |h, _| {
         let (h, _s3, key, cookie, path) = query::tables(h).await;
         let url = format!("{path}/first");
         let size = corpus.publish(&h, &key, "team", &url, 0..files).await;
@@ -337,7 +353,7 @@ async fn physical_checksum() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts three hosts and sustained concurrent query clients"]
 async fn two_repository_load() {
-    crate::tests::server::init_test_tracing();
+    trace_load();
     let duration = Duration::from_secs(setting("CRAB_ICEBERG_LOAD_SECONDS", 180) as u64);
     assert!(!duration.is_zero());
     let corpus = Corpus::open();
@@ -345,7 +361,8 @@ async fn two_repository_load() {
         Some(corpus) => corpus.store(Duration::ZERO),
         None => Store::new(Arc::new(object_store::memory::InMemory::new())),
     };
-    query_cluster_on(&[4 << 30; 2], store, async |h, hosts| {
+    let rustfs = std::env::var_os("CRAB_HTTP_CELL_TEST_BUCKET").is_some();
+    query_cluster_on(&[4 << 30; 2], store, rustfs, async |h, hosts| {
         // Seed a second private namespace before either client publishes.
         let catalog = h.server.catalog.as_ref().unwrap();
         let prefix = catalog.root().repository_prefix("other").unwrap();
