@@ -2,6 +2,10 @@
 
 [End-to-end fixture](../../scripts/e2e/benchmark_hosted_transfers.py) · [Measurements](hosted-push.json) · [Initial investigation](hosted-transfers.md)
 
+For the follow-up on small edits, see [one-byte pushes](hosted-tiny-push.md).
+It compares main, paired pin checks and committed writer cleanup at
+matching history depths.
+
 ## What changed
 
 Crab Server still waits for storage publication before reporting a
