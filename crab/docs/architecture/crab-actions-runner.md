@@ -1752,6 +1752,13 @@ streamed the next job, sealed both logs and verified the deleted generation
 after handoff. No containers or custom bridges remained. These were two
 nodes on one host using a local SQLite bucket.
 
+The 0.2.3 ARM64 probe with the shared
+[disposable host cleanup](../../../crates/crab-server/tests/actions/runsc/cleanup.rs)
+passed on one three-CPU VM in 104.76 seconds. Both nodes sealed their logs.
+Linux recorded 44.99 seconds of I/O stalls during the trial with concurrent
+host compilation. There was no synthetic writer. No containers remained
+and the Docker network IDs matched the starting set.
+
 A three-trial repeat with the existing ARM64 Cellar 0.2.2 fleet fixture
 completed in 79.61, 91.28 and 88.34 seconds including the pressure
 writer. Guest I/O stalls occupied 28.8%, 14.0% and 17.2% of those
@@ -2014,8 +2021,12 @@ routes cancellation and records deletion intent before asking the child
 host to destroy the generation. The worker fences renewals and signals
 the bound ID at this boundary. A separate process watches for worker
 death via a private pipe. It can signal only the original ID. It runs
-without server configuration and cannot release capacity. The surviving
-guard still needs the local engine. Host failure or simultaneous loss of
+without server configuration and cannot release capacity. The worker
+also watches that guard. An exit while armed prevents renewal and
+triggers an immediate stop for the original container ID. Normal disarm
+removes the timer first. The monitor identity fences delayed exits and
+late engine replies across replacement. The surviving guard still needs
+the local engine. Host failure or simultaneous loss of
 the worker and guard remains outside this protection.
 
 The collector encodes only approved line indexes and redaction markers.
@@ -2196,15 +2207,28 @@ cargo test --locked -p crab-server --lib -- --ignored --exact \
   api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit \
   api::actions::tests::pull_open_runs_only_the_approved_two_parent_merge \
   api::actions::tests::merge_group_runs_exact_candidates_and_rebuilds_after_removal \
+  api::actions::tests::priority_change_cancels_a_live_group_and_tests_the_promoted_commit \
   --test-threads=1 --nocapture
 ```
 
 The first test launches a runsc sleep process without a collector.
 It rejects a ticket for another scope, extends the deadline and
 checks that the process survives the initial deadline, then exits
-with status 137 after the worker signals the container. It restarts
-the test container, kills a second worker process with SIGKILL and
-requires the surviving guard to stop the container before cleanup.
+with status 137 after the worker signals the container. A second sandbox
+loses its guard while the lease still has almost a minute left. The worker
+must stop it before the deadline. A third loses the worker to SIGKILL.
+The surviving guard must stop it before cleanup. Each case uses a distinct
+container ID so a delayed stop cannot affect the next case. One earlier
+attempt hit a conflict after restarting the same ID. Three fresh-ID trials
+passed in 27.34, 16.57 and 17.90 seconds, with no remaining containers.
+
+The [HTTP test runtime](../../../crates/crab-server/src/cells/runtime.rs)
+owns a temporary state directory. After a complete shutdown it derives the
+host label from the node ID and absolute state path, matching Cellar 0.2.3.
+The standalone probe reads the same label from the observed container.
+Both check for late containers for ten seconds, validate both empty bridges
+and remove them by immutable ID. A missing bridge, wrong owner or attached
+container fails the test. Production nodes retain their bridges for restart.
 
 The HTTP fixture signs a test catalog and approval using disposable keys
 and the actual image IDs. Its synthetic archive descriptors exercise
@@ -2214,6 +2238,21 @@ the public run. It checks a redacted page during the long command,
 reads two MiB of stderr through the collector, rechecks the final digest
 and waits for the independent cleanup receipt. The test build uses a
 12-second log lifetime.
+
+An ARM64 trial on Cellar 0.2.3 under I/O pressure returned a successful
+run and a redacted live page but the final page lacked the job ID. It
+did not establish whether the short retention interval had elapsed.
+A second trial cancelled when the guard exited. An isolated reproduction
+showed parallel Rust test execution writing to the closed readiness pipe
+at 60 seconds and exiting with code 101. The test helper now uses one
+test thread. The deployed guard runs outside the test harness.
+
+With that change the full signed HTTP trial passed in 146.37 seconds
+with 25.86 seconds of guest I/O stalls and four missing wake-source
+warnings. Live redaction, repeated final page reads, independent expiry
+and retained history passed. Git recorded 417 GETs (64 ranges), 111 HEADs,
+96 PUTs, 24 LISTs and no DELETEs. It read 2,160,428 bytes and wrote 86,954.
+The observed cgroup disappeared and the original network IDs matched.
 
 On 2026-12-19 the Linux ARM64 run at `5e7c25760f7` passed with Cellar
 0.2.2 and gVisor in 117.56 seconds. The fixture added 320 nested files,
@@ -2840,6 +2879,13 @@ Removing or replacing an attempt requests cancellation. Launch, renewal and
 terminal checks consult the active attempt. The final merge snapshot checks
 the current ref transactions as well as the existing queue publication proof.
 
+A priority move reads the old build window, bounded by the branch's build
+limit. It invalidates those native reservations and records stop requests
+in the same transaction as the new order. Looking at the new window instead
+would skip any displaced job. Replaying the same request reads its receipt
+before touching the window. Lease and result checks still compare the order
+revision even if the worker has yet to deliver cancellation.
+
 The selected-ref read adds the candidate to the two branch names. The
 Repository looks up a single active job and its settings and order revision.
 It does not load the other queue entries on each runner heartbeat.
@@ -2873,6 +2919,10 @@ commit and verified that the removed PR's file was absent.
 | Candidates and publication, repeat | 8,096 (3,852) | 256 | 649 | 242 | 22 | 10,861,532 | 262,003 |
 | PRs and enrollment, separate slot counts | 2,226 (753) | 201 | 473 | 147 | 18 | 2,357,649 | 214,412 |
 | Candidates and publication, separate slot counts | 8,845 (4,178) | 284 | 669 | 260 | 22 | 11,827,349 | 263,811 |
+| PRs and enrollment, priority move | 2,589 (896) | 237 | 487 | 171 | 18 | 2,760,806 | 215,115 |
+| Candidates and publication, priority move | 7,954 (3,735) | 289 | 652 | 236 | 22 | 10,577,281 | 262,209 |
+| PRs and enrollment, removal with guard monitoring | 2,753 (968) | 248 | 478 | 179 | 16 | 2,972,564 | 212,824 |
+| Candidates and publication, removal with guard monitoring | 9,906 (4,672) | 312 | 702 | 288 | 24 | 13,203,839 | 268,297 |
 
 Each portion limits combined GETs and HEADs to 32,768, PUTs to 3,072,
 LISTs and DELETEs to 1,024 each, reads to 128 MiB and writes to 16 MiB.
@@ -2886,9 +2936,24 @@ wake-source warnings. Across all three trials, the 18 observed cgroups
 showed two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs. Containers and
 observed cgroups disappeared. The operator removed empty test bridges.
 
-Still qualify priority changes and base advances during live native work,
-in-flight cancellation, lost admission replies, host loss, queue-only
-workflows and concurrent runner capacity. The trials used one trusted
+The priority trial promoted the second PR after observing its first 256
+redacted lines during a 90-second command. Replaying the promotion with
+the same request ID produced one replacement. The previous run cancelled
+and released its slot within 45 seconds. Stock Git fetched the tested
+replacement without the predecessor's file. This took 155.69 seconds,
+with 15 missing wake-source warnings. The six observed cgroups had the
+same limits. Automatic cleanup restored the original network IDs.
+
+With guard monitoring the removal trial passed in 198.66 seconds with
+15 missing wake-source warnings. A second promotion trial confirmed
+cancellation but hit HTTP 429 removing the other PR. The queue worker
+and removal endpoint take the same PR lease. The fixture now retries
+that DELETE up to five times only on HTTP 429 with code `busy`, keeping
+the same request ID and counting those reads in the execution budget.
+
+Still qualify base advances during execution, displacement beyond a full
+build window, lost admission replies, host loss, queue-only workflows
+and concurrent runner capacity. The trials used one trusted
 repository, one workflow and a single local executor.
 
 **Exit gate:** two queued PRs execute real candidate tests; moving the base,

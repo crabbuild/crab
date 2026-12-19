@@ -511,7 +511,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - A merge-when-ready request waits outside the queue index. The worker rechecks its exact head and current eligibility under the ref and ruleset leases.
 - The Cell allocates the queue position and transitions the active request together.
 - The discussion index captures queue membership in the same admission or removal transaction. Format 18 preparation backfills from active jobs.
-- An administrator priority change advances the branch queue's order revision in the same Cell transaction as the move.
+- An administrator priority change advances the branch queue's order revision and cancels obsolete native runs in the same Cell transaction. Read the old build window before the move so the displaced candidate cannot escape cancellation.
 - Candidate sources, CI admission, and begin-merge compare the order revision. A stale worker cannot publish or remove an entry for a superseded order.
 - A pending publication prevents reordering until it settles.
 - The CI build prefix must connect current candidate refs to the live base.

@@ -1801,6 +1801,13 @@ attempt or workflow policy requires fresh evidence. A missing queue
 approval leaves the required candidate check waiting. A successful head
 check alone cannot authorize publication.
 
+When an administrator moves a PR to the front, Crab requests cancellation
+of the previous order's native queue runs, including work pushed outside
+the build window. An active job retains its executor slot until the
+sandbox retires. The promoted PR needs a new successful check on its
+replacement commit. Repeating the same priority request does not cancel
+the new run.
+
 ## Evaluate required checks
 
 Native Actions checks stay separate from both named contexts and CI

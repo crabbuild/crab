@@ -858,9 +858,16 @@ jobs:
         }
     })
     .await;
-    let view = result.unwrap();
-    assert!(claimed);
-    assert_eq!(view["status"], "success");
+    let view = match result {
+        Ok(view) if view["status"] == "success" => view,
+        other => {
+            h.close().await;
+            panic!(
+                "dispatch did not succeed: {:?}",
+                other.map(|view| view["status"].clone())
+            );
+        }
+    };
     let job = view["jobs"][0]["id"].as_str().unwrap();
     let encoded: String = url::form_urlencoded::byte_serialize(job.as_bytes()).collect();
     let logs = format!("{detail}/jobs/{encoded}/logs");
@@ -884,6 +891,7 @@ jobs:
     h.close().await;
     let costs = calls();
     eprintln!("Actions HTTP to sandbox including branch push {costs:?}");
+    assert!(claimed);
     let live = live.unwrap();
     assert_eq!(
         live["step"]["stdout"]["lines"],
@@ -1890,6 +1898,24 @@ async fn check_failure_and_cancellation(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn merge_group_runs_exact_candidates_and_rebuilds_after_removal() {
+    queue_candidates(QueueChange::Remove).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn priority_change_cancels_a_live_group_and_tests_the_promoted_commit() {
+    queue_candidates(QueueChange::Promote).await;
+}
+
+#[cfg(target_os = "linux")]
+enum QueueChange {
+    Remove,
+    Promote,
+}
+
+#[cfg(target_os = "linux")]
+async fn queue_candidates(change: QueueChange) {
     use crate::actions::plan::{Event, fixture_event};
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
@@ -1897,7 +1923,8 @@ async fn merge_group_runs_exact_candidates_and_rebuilds_after_removal() {
     use uuid::Uuid;
 
     crate::tests::server::init_test_tracing();
-    let source = r#"on: [pull_request, merge_group]
+    let mut source = String::from(
+        r#"on: [pull_request, merge_group]
 permissions: {contents: read}
 jobs:
   verify:
@@ -1910,7 +1937,21 @@ jobs:
           test -f base
           echo "${{ github.event_name }}"
           echo "${{ github.event.action }}"
-"#;
+"#,
+    );
+    let promote = matches!(change, QueueChange::Promote);
+    if promote {
+        // Only the speculative second job sees both files. A full log
+        // page proves its shell is running before changing the order.
+        source.push_str(
+            r#"          if [ -f one ] && [ -f two ]; then
+            for i in {1..256}; do echo waiting; done
+            sleep 90
+          fi
+"#,
+        );
+    }
+    let source = source.as_str();
     let head_plan = fixture_event(
         source,
         Event::PullRequest {
@@ -2047,11 +2088,11 @@ jobs:
     };
     let id = enqueue(1, &first).await;
     let second = open("two").await;
-    enqueue(2, &second).await;
+    let second_id = enqueue(2, &second).await;
     let preparation = std::mem::take(&mut *origin.requests.lock().unwrap());
     eprintln!("Actions queue preparation {preparation:?}");
     let queue = tokio::spawn(crate::api::auto_merge::run(h.server.clone()));
-    let candidate = async |number: u64, parent: &str| {
+    let candidate = async |number: u64, parent: &str, live: bool| {
         let route = format!("/api/repos/team/private/pulls/{number}/merge-candidate");
         let mut last = Value::Null;
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -2060,25 +2101,41 @@ jobs:
                 let check = &last["required_checks"][1];
                 if last["current"] == true
                     && last["base_oid"] == parent
-                    && check["state"] == "success"
+                    && (live || check["state"] == "success")
+                    && let Some(run_id) = check["actions_run_id"].as_str()
                 {
                     assert_eq!(check["provider"], "crab_actions");
                     assert_eq!(check["workflow_id"], *workflow);
                     assert_eq!(check["tested_sha"], last["commit"]);
-                    let run_id = check["actions_run_id"].as_str().unwrap();
                     let detail = format!("{RUNS}/{run_id}");
                     let run = h.json(&detail, &alice).await;
                     assert_eq!(run["run"]["commit"], last["commit"]);
                     assert_eq!(run["run"]["reference"], last["ref_name"]);
-                    let job = run["jobs"][0]["id"].as_str().unwrap();
-                    let log = h
-                        .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
-                        .await;
-                    assert_eq!(
-                        log["step"]["stdout"]["lines"],
-                        json!(["merge_group", "checks_requested"])
-                    );
-                    return last["commit"].as_str().unwrap().to_owned();
+                    if let Some(job) = run["jobs"][0]["id"].as_str() {
+                        let response = h
+                            .http
+                            .get(format!("{}{detail}/jobs/{job}/logs?cursor=1", h.origin))
+                            .header(header::COOKIE, &alice)
+                            .send()
+                            .await
+                            .unwrap();
+                        if response.status() == StatusCode::OK {
+                            let log: Value = response.json().await.unwrap();
+                            let lines = &log["step"]["stdout"]["lines"];
+                            if live && log["step"]["partial"] == true {
+                                assert_eq!(run["executor_jobs"], json!([job]));
+                                assert_eq!(lines[0], "merge_group");
+                                assert_eq!(lines[1], "checks_requested");
+                                return (last["commit"].as_str().unwrap().to_owned(), detail);
+                            }
+                            if !live {
+                                assert_eq!(lines, &json!(["merge_group", "checks_requested"]));
+                                return (last["commit"].as_str().unwrap().to_owned(), detail);
+                            }
+                        } else {
+                            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -2086,20 +2143,61 @@ jobs:
         .await
         .unwrap_or_else(|_| panic!("queue candidate {number}: {last}"))
     };
-    let tip = candidate(1, &base).await;
-    let obsolete = candidate(2, &tip).await;
+    let (tip, _) = candidate(1, &base, false).await;
+    let (obsolete, detail) = candidate(2, &tip, promote).await;
     success(&obsolete).await;
+    if promote {
+        let request = Uuid::now_v7();
+        for _ in 0..2 {
+            write(
+                Method::PUT,
+                "/api/repos/team/private/pulls/2/merge-queue/priority",
+                json!({"request_id":request,"queue_id":second_id}),
+            )
+            .await;
+        }
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let prior = h.json(&detail, &alice).await;
+                if prior["status"] == "cancelled" && prior["executor_jobs"] == json!([]) {
+                    break;
+                }
+                assert!(matches!(
+                    prior["status"].as_str(),
+                    Some("cancelling" | "cancelled")
+                ));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     assert_eq!(
         repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
         Some(base.as_str())
     );
-    write(
-        Method::DELETE,
-        "/api/repos/team/private/pulls/1/auto-merge",
-        json!({"request_id":id}),
-    )
-    .await;
-    let replacement = candidate(2, &base).await;
+    // Reconciliation and removal contend for the same PR lease. Only
+    // retry an explicit busy refusal, always for the original queue ID.
+    let remove = || {
+        h.write(
+            Method::DELETE,
+            "/api/repos/team/private/pulls/1/auto-merge",
+            &alice,
+            json!({"request_id":id}),
+        )
+    };
+    let mut response = remove().await;
+    for _ in 0..5 {
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            break;
+        }
+        let refusal = response.json::<Value>().await.unwrap();
+        assert_eq!(refusal["error"]["code"], "busy");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        response = remove().await;
+    }
+    response.error_for_status().unwrap();
+    let (replacement, _) = candidate(2, &base, false).await;
     assert_ne!(replacement, obsolete);
     assert_eq!(
         repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
@@ -2111,9 +2209,10 @@ jobs:
             .as_array()
             .unwrap()
             .iter()
-            .filter(|r| r["trigger"] == "merge_group")
+            .filter(|r| r["trigger"] == "merge_group"
+                && (!promote || r["reference"] == "refs/crab/merge-queue/2"))
             .count(),
-        3
+        if promote { 2 } else { 3 }
     );
     success(&replacement).await;
     tokio::time::timeout(Duration::from_secs(60), async {
