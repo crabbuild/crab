@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { download } from "./download.mjs";
 
 // Official release archives and LICENSE.md from the same tag. Never resolve
 // "latest" during a build or depend on an LFS installation on the runner.
@@ -16,14 +17,6 @@ const archives = {
 };
 const licenseHash = "4fae9062ab5cdd5fb15486b728534d8aded8b4ae9d84b6d66a956f5162c366b6";
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
-
-async function download(url, expected) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-  if (!response.ok) throw new Error(`Git LFS download failed: ${response.status} ${url}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (sha256(bytes) !== expected) throw new Error(`Git LFS checksum mismatch: ${url}`);
-  return bytes;
-}
 
 export async function stageGitLfs(directory) {
   const windows = process.platform === "win32";

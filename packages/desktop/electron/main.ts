@@ -247,7 +247,8 @@ function agentEnvFor(level: MainSettings["agentLogLevel"]): NodeJS.ProcessEnv {
     "/opt/homebrew/bin",
     path.join(home, ".local", "bin"),
   ];
-  const currentPath = env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin";
+  // Windows exposes Path case-insensitively only on process.env itself.
+  const currentPath = process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin";
   const pathSet = new Set(currentPath.split(path.delimiter));
   for (const p of extraPaths) {
     if (!pathSet.has(p)) pathSet.add(p);
@@ -895,6 +896,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
 
     const env: Record<string, string> = {
       ...baseEnv,
+      // Keep user-installed commands first in interactive terminals.
+      PATH: [baseEnv.PATH, path.dirname(crab), path.join(path.dirname(crab), "git", "bin")].filter(Boolean).join(path.delimiter),
       TERM_PROGRAM: "crab",
       TERM_PROGRAM_VERSION: app.getVersion(),
       CRAB_SHELL_INTEGRATION: "1",
@@ -2046,7 +2049,11 @@ app.whenReady().then(async () => {
 
     // Main-process worktrees, Git helpers and the sidecar must use the same release.
     process.env.CRAB_BIN = runtime.crab;
-    process.env.PATH = `${path.dirname(runtime.crab)}${path.delimiter}${process.env.PATH ?? ""}`;
+    const native = path.dirname(runtime.crab);
+    process.env.PATH = [native, path.join(native, "git", "bin"), process.env.PATH].filter(Boolean).join(path.delimiter);
+    // A parent Git process can point children at a different installation.
+    delete process.env.GIT_EXEC_PATH;
+    delete process.env.GIT_TEMPLATE_DIR;
     // The native process owns and retires its private metadata index.
     const next = new Agent(runtime, agentEnvFor(mainSettings.agentLogLevel), [], storageConnections, admitFileTransfer);
     if (logsDir) next.on("stderr", (line: string) => {

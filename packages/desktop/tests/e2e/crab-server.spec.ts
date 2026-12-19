@@ -32,7 +32,9 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     git(source, "commit", "-m", "Initial");
     git(root, "clone", "--bare", source, bare);
 
-    writeFileSync(join(root, "git-lfs"), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    for (const tool of ["git", "git-lfs"]) {
+      writeFileSync(join(root, tool), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    }
     app = await electron.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + join(root, "profile")], env: { ...env, PATH: root + delimiter + process.env.PATH } });
     const page = await app.firstWindow();
     const button = (name: string) => page.getByRole("button", { name, exact: true });
@@ -43,6 +45,9 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     await expect.poll(async () => {
       try { return (await call(page, "ping", {})).pong; } catch { return undefined; }
     }, { timeout: 40_000 }).toBeTruthy();
+    const runtime = await app.evaluate(() => ({ resources: process.resourcesPath, path: process.env.PATH }));
+    const bin = join(runtime.resources, "agent", "git", "bin");
+    expect(runtime.path?.split(delimiter).slice(0, 2)).toEqual([join(runtime.resources, "agent"), bin]);
     await expect(button("Crab Server")).toHaveCount(0);
     await button("Clone Repository").click();
     await button("Crab Server").click();

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stageGit } from "./git.mjs";
 import { stageGitLfs } from "./git-lfs.mjs";
 import { stageRemoteRuntime, verifyLinuxAbi } from "./remote-runtime.mjs";
 
@@ -112,6 +113,7 @@ await mkdir(destination, { recursive: true });
 const extension = process.platform === "win32" ? ".exe" : "";
 const binaries = ["crab", "crab-nfs-mount", "crab-desktop-agent"];
 const hashes = await stageGitLfs(destination);
+hashes.git = await stageGit(destination);
 for (const name of binaries) {
   const filename = `${name}${extension}`;
   const source = path.join(target, "release", filename);

@@ -13,6 +13,10 @@ module.exports = async context => {
   if (runtime.version !== version || runtime.platform !== platform || runtime.arch !== arch) {
     throw new Error("Desktop runtime does not match the package version, OS and architecture. Run build:agent on the target runner.");
   }
+  const { gitDigest } = await import("./git.mjs");
+  if (gitDigest(path.join(directory, "git"), platform) !== runtime.hashes.git) {
+    throw new Error("Desktop runtime checksum mismatch: git");
+  }
   const extension = platform === "win32" ? ".exe" : "";
   const binaries = ["crab", "crab-nfs-mount", "crab-desktop-agent", "git-remote-crab", "git-lfs"].map(name => name + extension);
   if (platform !== "win32") accessSync(path.join(directory, "git-lfs"), constants.X_OK);

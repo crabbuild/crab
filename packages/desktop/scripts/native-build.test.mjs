@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { gitDigest, stageGit } from "./git.mjs";
 import { stageGitLfs } from "./git-lfs.mjs";
 import verifyNative from "./verify-native.cjs";
 import configureUpdater from "./configure-updater.cjs";
@@ -32,9 +33,33 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     const license = "fixture license";
     await writeFile(path.join(directory, "git-lfs-LICENSE.md"), license);
     hashes["git-lfs-LICENSE.md"] = createHash("sha256").update(license).digest("hex");
+    const git = path.join(directory, "git");
+    const archive = "source/git-2.56.1.tar.xz";
+    const tools = ["bin/git", "bin/git-upload-pack", "bin/git-receive-pack", "libexec/git-core/git-remote-http", "libexec/git-core/git-remote-https"];
+    const files = [
+      ...tools.map(name => name + extension), "libexec/git-core/git-submodule", "share/git-core/templates/info/exclude",
+      archive, "COPYING", "README.md", "source/Apache-2.0.txt", "source/build-git.sh",
+    ];
+    if (platform === "darwin") files.push("libexec/git-core/git-credential-osxkeychain");
+    if (platform === "win32") files.push(
+      "libexec/git-core/git-credential-wincred.exe", "bin/sh.exe", "busybox-LICENSE", "zlib-LICENSE", "curl-COPYING",
+      "source/busybox-w32-FRP-6354-g5f09fb446.tgz", "source/zlib-1.4.tar.gz", "source/curl-8.24.0.tar.xz",
+    );
+    for (const file of files) {
+      await mkdir(path.dirname(path.join(git, file)), { recursive: true });
+      await writeFile(path.join(git, file), file, { mode: 0o755 });
+    }
+    hashes.git = gitDigest(git, platform);
     await writeFile(path.join(directory, "runtime.json"), JSON.stringify({ version: "2.0.0", platform, arch, hashes }));
     const context = { arch: index, electronPlatformName: platform, packager: { projectDir: root, appInfo: { version: "2.0.0" } } };
     await verifyNative(context);
+    for (const file of [archive, "COPYING", "source/build-git.sh", `bin/git${extension}`]) {
+      await rm(path.join(git, file));
+      await assert.rejects(verifyNative(context), /Missing Git runtime file/);
+      await writeFile(path.join(git, file), "changed", { mode: 0o755 });
+      await assert.rejects(verifyNative(context), /checksum mismatch: git/);
+      await writeFile(path.join(git, file), file, { mode: 0o755 });
+    }
     for (const file of [`git-lfs${extension}`, "git-lfs-LICENSE.md"]) {
       const original = await readFile(path.join(directory, file));
       await writeFile(path.join(directory, file), "stale");
@@ -46,11 +71,12 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
   });
 }
 
-test("rejects a mismatched Git LFS archive before extraction", async t => {
+test("rejects mismatched Git and Git LFS archives before extraction", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "crab-lfs-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   t.mock.method(globalThis, "fetch", async () => new Response("unexpected archive"));
-  await assert.rejects(stageGitLfs(directory), /Git LFS checksum mismatch/);
+  await assert.rejects(stageGit(directory), /checksum mismatch: .*git-2/);
+  await assert.rejects(stageGitLfs(directory), /checksum mismatch: .*git-lfs/);
 });
 
 for (const platform of [Platform.MAC, Platform.WINDOWS, Platform.LINUX]) {

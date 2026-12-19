@@ -63,6 +63,9 @@ linux:
     - deb
   category: Development
   executableName: crab
+deb:
+  # Extend the default Electron dependencies with Git's HTTPS transport.
+  fpm: ["--depends", "libcurl4 | libcurl4t64", "--depends", "ca-certificates"]
 win:
   icon: build/icon.png
   target:

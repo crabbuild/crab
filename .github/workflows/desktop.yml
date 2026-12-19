@@ -76,7 +76,17 @@ jobs:
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Build the matching native CLI and sidecar
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: >-
+            make tar xz gzip diffutils mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Build the matching native CLI, sidecar and Git
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: node scripts/build-native.mjs
       - name: Test native desktop integration
         # One full integration suite per OS in routine CI. Every target still
@@ -220,7 +230,10 @@ jobs:
           path: packages/desktop/release/remote-runtime/
       - name: Restore native executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x resources/native/${{ matrix.target }}/{crab,crab-nfs-mount,crab-desktop-agent,git-remote-crab,git-lfs}
+        run: |
+          cd resources/native/${{ matrix.target }}
+          chmod +x crab crab-nfs-mount crab-desktop-agent git-remote-crab git-lfs
+          chmod +x git/bin/* git/libexec/git-core/git-* git/share/git-core/templates/hooks/*
       - name: Validate release version
         if: ${{ inputs.release }}
         env:
@@ -295,6 +308,18 @@ jobs:
             # Installer tools are downloaded separately from the npm dependencies.
             node scripts/package.mjs || node scripts/package.mjs
           fi
+      - name: Verify packaged Git sources and notices
+        run: |
+          staged=resources/native/${{ matrix.target }}/git
+          case "$RUNNER_OS" in
+            macOS) packaged=(release/mac*/Crab.app/Contents/Resources/agent/git) ;;
+            *) packaged=(release/*-unpacked/resources/agent/git) ;;
+          esac
+          # Signing can change executables. The source and notices must stay byte-identical.
+          diff -r "$staged/source" "$packaged/source"
+          for notice in "$staged"/*COPYING "$staged"/*LICENSE "$staged"/README.md; do
+            if [ -f "$notice" ]; then cmp "$notice" "$packaged/${notice##*/}"; fi
+          done
       - name: Verify signed and notarized macOS application
         if: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' }}
         run: |

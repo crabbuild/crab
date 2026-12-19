@@ -4,8 +4,9 @@ Electron desktop application in the Crab monorepo. The React renderer talks to
 Electron over context-isolated IPC. Electron supervises `crab-desktop-agent`,
 which uses native v2 SDK snapshots for remote reads, Git for local browsing, and
 the matching Crab CLI for writes, hydration, and workflow runs.
-The package includes the CLI, Git LFS, Git remote helper, NFS helper, and agent. An older
-CLI on the user's PATH cannot override the bundled runtime.
+Desktop includes Git, Git LFS, the Crab CLI, Git remote helper, NFS helper and
+agent. Local repository operations use these tools even if another Git is on
+your PATH. Desktop does not install them system-wide.
 
 ## Terminal shortcuts
 
@@ -28,9 +29,9 @@ Crab Server** to sign in for an existing checkout or check the active
 Desktop supplies credentials per Git command for matching HTTPS hosts.
 Signing out removes local CLI accounts and the CLI’s Git helper for that host.
 
-Desktop includes Git LFS. Install Git 2.31 or newer to use it. Desktop supplies
-the clean and smudge filters to its Git processes without changing your global
-Git configuration. Git LFS can install hooks in a checkout. If you also use
+No separate Git or Git LFS install is needed. Desktop supplies the clean
+and smudge filters to its Git processes without changing your global Git
+configuration. Git LFS can install hooks in a checkout. If you also use
 that checkout outside Desktop, your external Git client needs Git LFS on its PATH.
 
 With an active account, choose the pointer option at clone time to defer downloads. Use
@@ -137,13 +138,33 @@ error instead of comparing truncated content. Open or materialize the files to
 inspect their complete content. Other format and transfer qualification remains
 tracked in [the large-file acceptance matrix](docs/large-file-support.md).
 
+## Bundled Git and licenses
+
+Git 2.56.1 runs as a separate executable under [GPLv2](https://github.com/git/git/blob/v2.56.1/COPYING).
+Crab remains Apache-2.0. Each distribution contains Git's license, the complete
+upstream source archive, and the script that compiles and installs it. On
+Windows the same directory contains the notices and sources for BusyBox,
+zlib and libcurl. See the [rebuild instructions](scripts/git-runtime.md).
+
+- On macOS, choose **Show Package Contents** on Crab.app and open
+  `Contents/Resources/agent/git/`.
+- On Windows and Linux, open `resources/agent/git/` inside the installation.
+  For an AppImage, use `--appimage-extract` and open the extracted directory.
+
+Git LFS has its own `git-lfs-LICENSE.md` beside its executable. SSH remotes
+use the host SSH client. The AppImage needs system libcurl, zlib and trusted
+CA certificates. SSH workspaces continue to use Git on the remote host.
+
 ## Build
 
 Requirements: Node 22.12+ within 22.x, npm, Rust 1.97+, Git, and the native C/C++ toolchain used
 by Cargo and Electron native modules. Build each OS and architecture on its
 native runner. The desktop CLI enables NFS and the release provider/workflow
 features; it does not require a FUSE driver.
-Windows CI uses Visual Studio 2022 with the C++ desktop workload.
+Build in a path without spaces for upstream Git's Makefile. Windows CI uses
+Visual Studio 2022 with the C++ desktop workload and MSYS2 UCRT64 for Git.
+Install the MSYS2 packages listed in the [native workflow](../../.github/workflows/desktop.yml).
+Set `MSYS2_LOCATION` if MSYS2 is installed outside its default location.
 Native installation rebuilds node-pty from source on macOS because its prebuilt
 spawn helper lacks executable permissions. The matching helper must be executable
 in development and in the packaged application.
@@ -173,7 +194,10 @@ an in-checkout Cargo `target/` directory. Hosted CI uses its isolated runner
 scratch directory instead of the developer's Workspace volume.
 
 `build:agent` builds and stages the complete Rust runtime in
-`resources/native/<os>-<arch>/`. The native build also downloads the pinned
+`resources/native/<os>-<arch>/`. The build verifies the pinned source archives before
+compiling Git, then checks the HTTPS helper, shell and local cloning in
+isolation. Packaging verifies the Git tree including the sources, build
+script and notices against the staged manifest. The build also downloads the pinned
 [Git LFS release](https://github.com/git-lfs/git-lfs/releases/tag/v3.8.1) and
 its license, verifies their SHA-256 hashes, and stages both in that directory.
 `build:renderer` emits `dist/` and

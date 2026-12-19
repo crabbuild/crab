@@ -22,9 +22,9 @@ const requests = [
 ];
 
 for (const [image, install] of [
-  ["almalinux:8", "dnf -q install -y git libstdc++ ca-certificates"],
-  ["debian:12-slim", "apt-get -qq update && apt-get -qq install -y git libstdc++6 ca-certificates"],
-  ["amazonlinux:2023", "dnf -q install -y git libstdc++ ca-certificates"],
+  ["almalinux:8", "dnf -q install -y libcurl-minimal zlib libstdc++ ca-certificates"],
+  ["debian:12-slim", "apt-get -qq update && apt-get -qq install -y libcurl4 zlib1g libstdc++6 ca-certificates"],
+  ["amazonlinux:2023", "dnf -q install -y libcurl-minimal zlib libstdc++ ca-certificates"],
 ]) {
   const name = `crab-runtime-${randomUUID()}`;
   const script = `printf '%s\\n' 'Installing runtime dependencies' >&2
@@ -32,9 +32,13 @@ ${install} </dev/null >&2
 printf '%s\\n' 'Checking runtime versions and initializing the repository' >&2
 test "$(/runtime/crab --version)" = "crab $CRAB_RUNTIME_VERSION"
 test "$(/runtime/crab-desktop-agent --version)" = "crab-desktop-agent $CRAB_RUNTIME_VERSION"
-/runtime/git-lfs version >&2
+export PATH=/runtime:/runtime/git/bin:$PATH
+test "$(command -v git)" = /runtime/git/bin/git
+git --version >&2
+printf 'capabilities\\n\\n' | git remote-https origin https://example.invalid | grep -q fetch
+git-lfs version >&2
 mkdir /proof
-git init --quiet --template= --initial-branch=main /proof
+git init --quiet --initial-branch=main /proof
 printf '%s\\n' 'Starting the sidecar' >&2
 exec /runtime/crab-desktop-agent --log-json`;
   const args = ["run", "--init", "--platform", platform, "--name", name, "--interactive",
