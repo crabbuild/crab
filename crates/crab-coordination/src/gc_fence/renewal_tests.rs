@@ -169,6 +169,37 @@ async fn paired_pins_check_both_holders_with_one_clock_and_no_ledger_writes() {
 }
 
 #[tokio::test]
+async fn paired_pin_retirement_preserves_conditional_release_without_clock_probes() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    for (committed, expected) in [(false, [6, 2, 4]), (true, [2, 0, 2])] {
+        let [global, repo] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+            .await
+            .unwrap();
+        let pin = PublicationPin {
+            repository: uuid::Uuid::now_v7(),
+            epoch: 1,
+            attempt: uuid::Uuid::now_v7(),
+        };
+        global.pin_publication_pair(&repo, pin).await.unwrap();
+        for lease in [&global, &repo] {
+            pin.retire(&store, lease.domain()).await.unwrap();
+        }
+        backend.requests.lock().unwrap().clear();
+        for lease in [global, repo] {
+            if committed {
+                lease.release_committed_writer().await.unwrap();
+            } else {
+                lease.release().await.unwrap();
+            }
+        }
+        let requests = backend.requests.lock().unwrap();
+        let count = |verb| requests.iter().filter(|request| **request == verb).count();
+        assert_eq!([count("GET"), count("HEAD"), count("PUT")], expected);
+    }
+}
+
+#[tokio::test]
 async fn paired_pins_reject_either_stale_claim_and_delayed_clock() {
     for loss in ["global", "repo", "clock", "released"] {
         let backend = Arc::new(PausedUpdateStore::default());
