@@ -1,6 +1,6 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: Phases 0–4 are in progress. A Linux Cellar child ran the unchanged Node
+Status: Phases 0–5 are in progress. A Linux Cellar child ran the unchanged Node
 workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
@@ -1188,6 +1188,10 @@ Five support files live outside the published packages. The script reads
 their committed bytes from a local Cellar checkout using the revision recorded
 by both crates. It leaves the checkout and registry untouched.
 
+On macOS the published 0.2.4 adapter passed all seven child execution
+tests and the named allocation recovery test. The adapter and Crab
+resolved the same SDK checksum.
+
 From the repository root, use Python 3.11 or newer and a short scratch path
 for the Unix socket. Set `cellar` to a local checkout containing the release
 commit. Once the locked dependencies are cached, set `CARGO_NET_OFFLINE=true`
@@ -1846,7 +1850,7 @@ The old target replayed, the original frame remained readable and a new
 command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
-Crab now uses the published 0.2.3 SDK and adapter. The enrolled
+Crab now uses the published 0.2.4 SDK and adapter. The enrolled
 `crab-steps-v5` profile selects one `compute-2` instance with 4 GiB
 of capacity. The SDK charges a retained spool against that one slot
 through the last reader. Its encrypted payload is limited to 8 MiB
@@ -1854,6 +1858,12 @@ and 4,096 frames. Reissue approvals and drain peers before changing
 the runtime. Repeat the pressure and partition trials on this release,
 including competing collectors, before production deployment. The
 standalone `basic` qualification fixture keeps its original limits.
+
+The 0.2.4 split-role trial passed in 66.26 seconds on one Linux ARM64 VM.
+The API node routed to the runner, observed refusal at capacity and
+confirmed retirement. After handoff, the surviving peer returned the
+same deletion receipt. Both node logs sealed. Guest I/O stalls totalled
+17.39 seconds. Docker returned to its original inventory.
 
 On Linux ARM64 the 0.2.3 split-role fixture completed three consecutive
 `basic` trials on one 3-vCPU, 6 GiB VM. The API peer routed to the
@@ -2224,7 +2234,7 @@ passed in 27.34, 16.57 and 17.90 seconds, with no remaining containers.
 
 The [HTTP test runtime](../../../crates/crab-server/src/cells/runtime.rs)
 owns a temporary state directory. After a complete shutdown it derives the
-host label from the node ID and absolute state path, matching Cellar 0.2.3.
+host label from the node ID and absolute state path, matching Cellar 0.2.4.
 The standalone probe reads the same label from the observed container.
 Both check for late containers for ten seconds, validate both empty bridges
 and remove them by immutable ID. A missing bridge, wrong owner or attached
@@ -2253,6 +2263,12 @@ warnings. Live redaction, repeated final page reads, independent expiry
 and retained history passed. Git recorded 417 GETs (64 ranges), 111 HEADs,
 96 PUTs, 24 LISTs and no DELETEs. It read 2,160,428 bytes and wrote 86,954.
 The observed cgroup disappeared and the original network IDs matched.
+
+The 0.2.4 repeat passed in 121.44 seconds with four missing wake-source
+warnings. The in-memory Git provider counted 379 GETs (60 ranges),
+97 HEADs, 95 PUTs, 24 LISTs and no DELETEs. It read 2,169,789 bytes
+and wrote 87,064. The guard and language comparison tests passed
+separately on the same Linux ARM64 binary.
 
 On 2026-12-19 the Linux ARM64 run at `5e7c25760f7` passed with Cellar
 0.2.2 and gVisor in 117.56 seconds. The fixture added 320 nested files,
@@ -2923,6 +2939,10 @@ commit and verified that the removed PR's file was absent.
 | Candidates and publication, priority move | 7,954 (3,735) | 289 | 652 | 236 | 22 | 10,577,281 | 262,209 |
 | PRs and enrollment, removal with guard monitoring | 2,753 (968) | 248 | 478 | 179 | 16 | 2,972,564 | 212,824 |
 | Candidates and publication, removal with guard monitoring | 9,906 (4,672) | 312 | 702 | 288 | 24 | 13,203,839 | 268,297 |
+| PRs and enrollment, 0.2.4 promotion | 2,735 (957) | 252 | 488 | 175 | 16 | 2,965,951 | 213,563 |
+| Candidates and publication, 0.2.4 promotion | 8,301 (3,873) | 299 | 670 | 244 | 24 | 10,976,697 | 265,202 |
+| PRs and enrollment, 0.2.4 removal | 2,473 (847) | 223 | 472 | 163 | 18 | 2,638,409 | 214,214 |
+| Candidates and publication, 0.2.4 removal | 7,650 (3,618) | 249 | 646 | 228 | 22 | 10,224,235 | 261,747 |
 
 Each portion limits combined GETs and HEADs to 32,768, PUTs to 3,072,
 LISTs and DELETEs to 1,024 each, reads to 128 MiB and writes to 16 MiB.
@@ -2950,6 +2970,15 @@ cancellation but hit HTTP 429 removing the other PR. The queue worker
 and removal endpoint take the same PR lease. The fixture now retries
 that DELETE up to five times only on HTTP 429 with code `busy`, keeping
 the same request ID and counting those reads in the execution budget.
+
+On Cellar 0.2.4 both trials fetched the exact tested replacement. Every
+observed cgroup enforced two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
+All disappeared and Docker returned to its initial inventory.
+
+| Trial | Elapsed | Sandboxes | Missing wake sources | Open observation |
+| --- | ---: | ---: | ---: | --- |
+| Promotion and replay | 195.81 s | 6 | 15 | Ambiguous node renewal followed by rejection |
+| Removal | 129.57 s | 7 | 16 | One more allocation than earlier trials, cause unverified |
 
 Still qualify base advances during execution, displacement beyond a full
 build window, lost admission replies, host loss, queue-only workflows
