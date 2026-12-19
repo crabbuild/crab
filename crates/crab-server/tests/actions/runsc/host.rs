@@ -1,0 +1,550 @@
+//! Disposable node configuration shared by the local and split-role probes.
+use super::*;
+
+struct Profile {
+    image: String,
+    fence: String,
+}
+
+// The pinned base image and Cellar both set environment variables. Reject
+// unexpected names without writing any of the inspected values to the log.
+pub(super) fn check_environment(env: &Value) {
+    for entry in env.as_array().unwrap() {
+        let (key, _) = entry.as_str().unwrap().split_once('=').unwrap();
+        assert!(
+            matches!(
+                key,
+                "PATH"
+                    | "APP_UID"
+                    | "ASPNETCORE_HTTP_PORTS"
+                    | "DOTNET_RUNNING_IN_CONTAINER"
+                    | "DEBIAN_FRONTEND"
+                    | "RUNNER_MANUALLY_TRAP_SIG"
+                    | "ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT"
+                    | "ImageOS"
+                    | "CLOUDFLARE_COUNTRY_A2"
+                    | "CLOUDFLARE_DEPLOYMENT_ID"
+                    | "CLOUDFLARE_LOCATION"
+                    | "CLOUDFLARE_REGION"
+                    | "CLOUDFLARE_APPLICATION_ID"
+                    | "CLOUDFLARE_DURABLE_OBJECT_ID"
+                    | "CELLAR_CELL_ID"
+                    | "CELLAR_CELL_CLASS"
+                    | "CELLAR_NODE_ID"
+            ),
+            "unexpected job environment"
+        );
+    }
+}
+
+impl Profile {
+    fn load() -> Self {
+        assert!(cfg!(target_os = "linux"));
+        let runtimes: Value =
+            serde_json::from_str(&docker(&["info", "--format", "{{json .Runtimes}}"])).unwrap();
+        assert!(
+            runtimes.get("runsc").is_some(),
+            "runsc registration required"
+        );
+        assert_eq!(
+            runtimes["runsc"]["runtimeArgs"],
+            json!(["--overlay2=root:self,size=134217728"]),
+            "a dedicated runsc root overlay quota is required"
+        );
+        let image = docker(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "crab-runsc-probe",
+        ]);
+        let env = docker(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{json .Config.Env}}",
+            &image,
+        ]);
+        check_environment(&serde_json::from_str(&env).unwrap());
+        let fence = docker(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "crab-probe-fence",
+        ]);
+        Self { image, fence }
+    }
+
+    async fn prepare(&self, path: &Path, name: &str, stall_start: bool) -> native::Prepared {
+        let Self { image, fence } = self;
+        let configuration = format!(
+            "native_with_executions|{image}|{fence}|runsc|basic|internal|2|1073741824|root:self,size=134217728"
+        );
+        let configuration_digest = digest(configuration.as_bytes());
+        let executor =
+            Arc::new(ChildExecutor::native_with_executions(configuration_digest).unwrap());
+        let app = Arc::new(App(if stall_start {
+            Arc::new(StalledStart(executor))
+        } else {
+            executor
+        }));
+        let mut host = native::prepare_named(
+            path,
+            app,
+            name,
+            vec!["Parent".into(), "Sandbox".into()],
+            vec![
+                ("PARENTS".into(), "Parent".into()),
+                ("SANDBOXES".into(), "Sandbox".into()),
+            ],
+        )
+        .await
+        .unwrap();
+        // Use Cellar's normal transport deadline on both single and fleet
+        // hosts. Only the stalled provider needs an RPC timeout inside the
+        // handler budget to observe the ambiguous delivery before owner loss.
+        host.config.actor.core.operation_deadline_ms = Some(if stall_start {
+            native::OPERATION_DEADLINE_MS
+        } else {
+            15_000
+        });
+        host.config.runtime.handler_budget = Duration::from_secs(10);
+        host
+    }
+
+    fn attach_engine(&self, host: &mut native::Prepared) {
+        let Self { image, fence } = self;
+        let native::Prepared {
+            services, graph, ..
+        } = host;
+        services.containers = Some(cellar::container::EngineOptions {
+            // Two class slots allow the host memory reservation alone to refuse a second job.
+            capacity: Some(cellar::container::CapacityLimits::new(2, 1 << 30).unwrap()),
+            socket: "/var/run/docker.sock".into(),
+            namespace: None,
+            runtime: None,
+            dns: Vec::new(),
+            network_helper: None,
+        });
+        graph.primary.containers = vec![cellar::container::ContainerSpec {
+            class_name: "Sandbox".into(),
+            image: image.clone(),
+            instance_type: Some("basic".into()),
+            max_instances: Some(2),
+            runtime: Some("runsc".into()),
+            exposed_ports: Vec::new(),
+        }];
+        graph.primary.fence_image = Some(fence.clone());
+    }
+}
+
+// The SDK's handoff event includes a full actor snapshot. Limit output to
+// counts and known categories so failures cannot copy actor data into logs.
+struct DrainCounters;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DrainCounters {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().fields().field("drain_state").is_some() {
+            event.record(&mut DrainCounters);
+        }
+    }
+}
+
+impl tracing::field::Visit for DrainCounters {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() != "drain_state" {
+            return;
+        }
+        let Ok(snapshot) = serde_json::from_str::<Value>(value) else {
+            return;
+        };
+        if let Some(pins) = snapshot["drainPins"].as_array() {
+            for pin in pins {
+                // Never print a scope or request identity from a stalled node.
+                let class = match pin["cell"].as_str().and_then(|s| s.split_once(':')) {
+                    Some(("Parent", _)) => "parent",
+                    Some(("Sandbox", _)) => "sandbox",
+                    _ => "other",
+                };
+                let refusal = match pin["evictionRefusal"].as_str() {
+                    Some(
+                        reason @ ("alarm_uncovered" | "eviction_limit" | "cell_active"
+                        | "cell_transitioning" | "alarm_imminent"),
+                    ) => reason,
+                    _ => "unknown",
+                };
+                eprintln!(
+                    "Cellar drain class={class} refusal={refusal} firing={:?}",
+                    pin["alarmFiring"].as_bool()
+                );
+                for key in [
+                    "ageMs",
+                    "activeRequestCount",
+                    "outputGateCount",
+                    "regularWebsocketCount",
+                    "outboundWebsocketCount",
+                ] {
+                    if let Some(count) = pin[key].as_u64() {
+                        eprintln!("Cellar drain pin {key}={count}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if matches!(
+            field.name(),
+            "occupied"
+                | "activating"
+                | "quiescing"
+                | "evicting"
+                | "releasing"
+                | "adopting"
+                | "handed_off"
+                | "settled_handoffs"
+                | "drain_ms"
+        ) {
+            eprintln!("Cellar handoff {}={value}", field.name());
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+async fn launch(host: native::Prepared) -> (Node, String) {
+    use tracing_subscriber::prelude::*;
+    static LOG: std::sync::Once = std::sync::Once::new();
+    LOG.call_once(|| tracing_subscriber::registry().with(DrainCounters).init());
+    let node = Node::start(host.config, host.services, host.graph, host.applications)
+        .await
+        .unwrap();
+    (node, host.url)
+}
+
+pub(super) async fn start(path: &Path, stall_start: bool) -> (Node, String, String) {
+    let profile = Profile::load();
+    let mut host = profile.prepare(path, native::SCRIPT, stall_start).await;
+    profile.attach_engine(&mut host);
+    if stall_start && fs::read_to_string("fault").unwrap() == "created" {
+        let engine = host.services.containers.as_mut().unwrap();
+        let socket = path.join("engine.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let upstream = std::mem::replace(&mut engine.socket, socket);
+        let image = profile.image.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(hold_sandbox_start(client, upstream.clone(), image.clone()));
+            }
+        });
+    }
+    let (node, address) = launch(host).await;
+    (node, address, profile.image)
+}
+
+// Cellar opens one Unix connection per Engine request. In the fault
+// subprocess only, withhold the exact sandbox start after Docker created it.
+// Startup of the host's fence helper must still complete normally.
+async fn hold_sandbox_start(
+    client: tokio::net::UnixStream,
+    upstream: std::path::PathBuf,
+    image: String,
+) -> std::io::Result<()> {
+    use tokio::io::{copy_bidirectional, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Ok(());
+    }
+    if let Some(id) = line
+        .strip_prefix("POST /containers/")
+        .and_then(|s| s.strip_suffix("/start HTTP/1.1\r\n"))
+        .filter(|id| id.len() == 64 && *id == jobs(&image))
+    {
+        fs::File::create_new("created")?.write_all(id.as_bytes())?;
+        return std::future::pending().await;
+    }
+    let mut daemon = tokio::net::UnixStream::connect(upstream).await?;
+    daemon.write_all(line.as_bytes()).await?;
+    daemon.write_all(reader.buffer()).await?;
+    copy_bidirectional(&mut reader.into_inner(), &mut daemon).await?;
+    Ok(())
+}
+
+fn fleet(
+    host: &mut native::Prepared,
+    bucket: &cellar::bucket::Bucket,
+    core: &tokio::runtime::Runtime,
+) {
+    let native::Prepared {
+        config, services, ..
+    } = host;
+    // Use Crab's serving lease, log publication and replica proof budgets.
+    config.actor.lease_ttl_ms = 10_000;
+    config.startup.recovery_retry_backoff = Duration::from_millis(config.actor.lease_ttl_ms);
+    // A cold refresh without a previous sample can block placement for
+    // three intervals. Allow takeover inside the 10s admission window
+    // without forcing a scan every 50ms on the same disk as the leases.
+    config.maintenance.fleet_sample_period = Duration::from_secs(1);
+    config.startup.bootstrap_timeout = Duration::from_secs(20);
+    services.core_executor = core.handle().clone();
+    services.fleet = Some(NodeFleet {
+        replica_storage: ReplicaStorage::new(
+            bucket.store.clone(),
+            ReplicaStorageOptions {
+                prefix: bucket.prefix.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        lease_bucket: bucket.clone(),
+        bucket: bucket.clone(),
+        replication: ReplicationOptions {
+            // Match Crab's on-demand paging and normal batched replication.
+            hydrate_bytes_per_second: 0,
+            durability_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+        log_transport: Arc::new(SignedPeerTransport::from_clients(
+            services.peer_http.clone(),
+            services.peer_http.clone(),
+            services.peer_auth.clone(),
+        )),
+        log: LogOptions::default(),
+        fleet_durability: true,
+    });
+}
+
+#[test]
+fn api_routes_to_runner_and_retires_at_capacity() {
+    let runtime = |threads| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    // Keep the core executor independent of peer requests, as in Cellar's fleet tests.
+    let core = runtime(2);
+    runtime(4).block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let profile = Profile::load();
+        let bucket = cellar::bucket::Bucket::open_dev(&root.join("fleet.sqlite")).unwrap();
+        let mut runner = profile.prepare(&root.join("runner"), "runner", false).await;
+        let mut api = profile.prepare(&root.join("api"), "api", false).await;
+        fleet(&mut runner, &bucket, &core);
+        fleet(&mut api, &bucket, &core);
+        profile.attach_engine(&mut runner);
+        assert!(api.services.containers.is_none());
+        assert!(api.graph.primary.containers.is_empty());
+        let (runner, successor) = launch(runner).await;
+        let (api, address) = launch(api).await;
+        let client = reqwest::Client::new();
+        admit(&client, &address, "lost").await;
+        let id = jobs(&profile.image);
+        assert_eq!(id.len(), 64);
+        let allocation = super::profile(&id, &profile.image);
+        assert_eq!(
+            docker(&[
+                "inspect",
+                "--format",
+                r#"{{index .Config.Labels "cellar.node"}}"#,
+                &id
+            ]),
+            "runner"
+        );
+        assert_eq!(
+            call(&client, &address, "node", "open").await,
+            json!(SandboxFailureKind::Capacity)
+        );
+        assert_eq!(jobs(&profile.image), id);
+        assert_eq!(call(&client, &address, "lost", "retire").await, true);
+        assert_absent(&id);
+        assert!(!allocation.group.try_exists().unwrap());
+        println!("API routed {id} to runner and retired it at capacity");
+        let logs = tempfile::tempdir().unwrap();
+        let result = exercise(&client, &address, "node", &profile.image, logs.path()).await;
+        // Only the replicated fleet can cover pending wakes on another node.
+        // Read the same retired generation through the surviving peer.
+        let retired = call(&client, &address, "lost", "allocation").await;
+        let api_stop = api.shutdown(ShutdownMode::Handoff).await;
+        // A fenced peer can close the read in flight. Defer its assertion so
+        // both nodes still shut down and the original host gets cleaned up.
+        let recovered = client
+            .get(format!("{successor}/lost/allocation"))
+            .send()
+            .await;
+        let recovered = match recovered.and_then(reqwest::Response::error_for_status) {
+            Ok(response) => response.bytes().await,
+            Err(error) => Err(error),
+        };
+        let runner_stop = runner.shutdown(ShutdownMode::Preserve).await;
+        finish_test_host(&allocation.host).await;
+        assert_stopped(api_stop.unwrap(), ShutdownMode::Handoff, true);
+        assert_eq!(retired["state"], "deleted");
+        assert_stopped(runner_stop.unwrap(), ShutdownMode::Preserve, true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&recovered.unwrap()).unwrap(),
+            retired
+        );
+        result.expect("node: expected output before exit");
+    });
+}
+
+// Each half runs on its own disposable Linux host. Only the loopback peer
+// forwards and the S3 emulator are shared. The expected observations are
+// passed to the verifier after takeover, never to Cellar's recovery path.
+#[test]
+#[ignore = "requires two isolated hosts and an empty local S3 emulator"]
+fn live_parent_handoff_between_hosts() {
+    handoff(false);
+}
+
+#[test]
+#[ignore = "requires two isolated hosts and an empty local S3 emulator"]
+fn live_cancellation_between_hosts() {
+    handoff(true);
+}
+
+fn handoff(cancel: bool) {
+    let runtime = |threads| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let core = runtime(2);
+    runtime(4).block_on(async {
+        let role = fs::read_to_string("role").unwrap();
+        let name = role.trim();
+        let runner = name == "runner";
+        let profile = if runner {
+            Profile::load()
+        } else {
+            assert_eq!(name, "api");
+            let ids = fs::read_to_string("images").unwrap();
+            let mut ids = ids.split_whitespace();
+            Profile {
+                image: ids.next().unwrap().into(),
+                fence: ids.next().unwrap().into(),
+            }
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut host = profile.prepare(directory.path(), name, false).await;
+        let peer = if runner {
+            "127.0.0.1:19881"
+        } else {
+            "127.0.0.1:19882"
+        };
+        host.services.internal_listener = tokio::net::TcpListener::bind(peer).await.unwrap();
+        host.config.identity.advertise = peer.into();
+        let bucket = cellar::bucket::Bucket::open(
+            "s3://actions-fleet/probe",
+            Some("http://127.0.0.1:19880"),
+            "us-east-1",
+            Some(cellar::bucket::StaticCredentials {
+                access_key_id: "fixture".into(),
+                secret_access_key: "fixture".into(),
+                session_token: None,
+            }),
+            None,
+        )
+        .unwrap();
+        fleet(&mut host, &bucket, &core);
+        if runner {
+            profile.attach_engine(&mut host);
+        } else {
+            assert!(host.services.containers.is_none());
+        }
+        let (node, address) = launch(host).await;
+        let client = reqwest::Client::new();
+        let wait = async |path: &str| {
+            tokio::time::timeout(Duration::from_secs(100), async {
+                while !Path::new(path).try_exists().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        fs::File::create_new("ready").unwrap();
+        if !runner {
+            wait("begin").await;
+            assert_eq!(call(&client, &address, "lost", "owner").await, "api");
+            let first = unread(&client, &address).await;
+            let allocation = call(&client, &address, "lost", "allocation").await;
+            let frame = call(&client, &address, "lost", "read/0").await;
+            fs::write(
+                "witness",
+                serde_json::to_vec(&(allocation, first["target"].clone(), frame)).unwrap(),
+            )
+            .unwrap();
+            wait("release").await;
+            if cancel {
+                // This parent has no engine. Require a reply for exactly the
+                // runner's live execution before transferring the parent.
+                let stopped = call(&client, &address, "lost", "cancel").await;
+                assert_eq!(stopped["target"], first["target"]);
+                assert_eq!(stopped["cancel_requested"], true);
+            }
+            assert_stopped(
+                node.shutdown(ShutdownMode::Handoff).await.unwrap(),
+                ShutdownMode::Handoff,
+                true,
+            );
+            return;
+        }
+        wait("running").await;
+        let id = jobs(&profile.image);
+        let original = super::profile(&id, &profile.image);
+        assert_eq!(
+            docker(&[
+                "inspect",
+                "--format",
+                r#"{{index .Config.Labels "cellar.node"}}"#,
+                &id
+            ]),
+            "runner"
+        );
+        fs::File::create_new("checked").unwrap();
+        wait("recover").await;
+        let owner = call(&client, &address, "lost", "owner").await;
+        let allocation = call(&client, &address, "lost", "allocation").await;
+        let observed = call(&client, &address, "lost", "observe").await;
+        let frame = call(&client, &address, "lost", "read/0").await;
+        let live = jobs(&profile.image);
+        if cancel {
+            // Verify the remote effect before a retry or deletion can mask
+            // a lost stop. The new parent must recover the same revocation.
+            assert_eq!(observed["cancel_requested"], true);
+            assert_eq!(
+                docker(&["inspect", "--format", "{{.State.Running}}", &id]),
+                "false"
+            );
+            let replay = call(&client, &address, "lost", "cancel").await;
+            assert_eq!(replay["target"], observed["target"]);
+            assert_eq!(replay["cancel_requested"], true);
+        }
+        assert_eq!(call(&client, &address, "lost", "retire").await, true);
+        let retired = call(&client, &address, "lost", "allocation").await;
+        assert_absent(&id);
+        assert!(!original.group.try_exists().unwrap());
+        let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();
+        finish_test_host(&original.host).await;
+        assert_stopped(stopped, ShutdownMode::Preserve, true);
+        let expected: Value = serde_json::from_slice(&fs::read("witness").unwrap()).unwrap();
+        assert_eq!(owner, "runner");
+        assert_eq!(live, id);
+        if !cancel {
+            assert_eq!(observed["state"], "running");
+        }
+        assert!(!observed["target"].is_null() && !frame.is_null());
+        assert_eq!(expected, json!([allocation, observed["target"], frame]));
+        assert_eq!(retired["state"], "deleted");
+        assert_eq!(retired["generation"], allocation["generation"]);
+    });
+}

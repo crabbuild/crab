@@ -1,58 +1,61 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: proposed; implementation and qualification have not started.
-Baseline: `origin/crab-v2`, `395a4487745`, inspected 2026-11-28.
-Dependency baseline: published `cellar-main = 0.1.2`, source
-`db71523cbd22ad5c71d09dce97029b07d90abcef`.
+Status: Phase 0 in progress. A Linux Cellar child ran the unchanged Node
+workflow with local checkout and setup-node actions under `runsc`.
+[Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
+the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
+exposes read-only workflow discovery. Production execution remains disabled.
 
-This is the proposed plan of record for native Crab Actions. The existing GitHub Actions
-integration remains an independently identified execution provider. No new
-dependencies, runtime configuration, APIs, or compatibility claims are introduced
-by this document.
+The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
+qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
+Crab pins the published `cellar-main` SDK and the test-only `cellar-container`
+adapter at 0.2.2, built from
+`f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
+
+See [Phase 0 results and remaining gates](#phase-0-results-and-remaining-gates).
 
 ## 1. Outcome and delivery scope
 
-A contributor pushes to Crab, sees a durable workflow run, watches its jobs and
-logs, and merges only after the required workflow passes for the exact selected
-commit. Cellar allocates, owns, fences, and retires the execution sandboxes.
-Crab owns workflow interpretation, admission, credentials, check provenance,
-retention, and the browser experience.
+Push an existing repository to Crab Server and run its original `.yml` and
+`.yaml` files in `.github/workflows/` without changing a byte or using GitHub.
+The contributor sees live logs, can cancel or rerun a workflow, and sees a required
+check for the exact tested revision before merging. The existing external
+GitHub Actions integration remains optional and has a separate check identity.
 
-Build one canonical native execution path on Cellar. Do not create a second
-runner-registration service, container ownership lease, placement database, or
-Docker controller in Crab. Reuse native Git, checks, storage, and authorization
-owners rather than teaching an Actions adapter to publish directly.
+On a server with native Actions enabled and a qualified runner pool, discovery
+and execution of supported workflows are automatic. Require no file conversion,
+Crab-specific lockfile, special runner label, replacement `uses:`, per-workflow
+registration, GitHub account, App, token, mirror or hosted runner. Ship the
+standard images, tools and action catalog through a distribution channel
+independent of GitHub. A fresh install, upgrade, cold run and retained rerun
+must work with GitHub services unreachable.
 
-The first useful release targets private, same-repository Linux CI. It supports
-shell jobs and dependencies, push/PR/manual events, live logs, cancellation,
-reruns, and workflow-bound required checks. Merge-queue candidate execution is a
-required subsequent slice before claiming merge-queue support.
+The first release must pass the unchanged Linux CI corpus in section 10.
+A shell-only demo is an internal milestone. Publish compatibility by workflow
+feature, action revision and inputs, runner image and service API. Show gaps
+before execution wherever they can be determined. An arbitrary script that
+requires a live GitHub resource cannot run independently until that dependency
+is available elsewhere. Never silently skip it, rewrite source or dispatch
+to GitHub. Ordinary project dependencies such as npm still need an allowed
+registry or local mirror.
 
-Actions-compatible `uses:` execution is a separate milestone above the same
-sandbox path. Existing complex `.github/workflows` files will need changes until
-their features enter the supported matrix. Unsupported keys fail visibly.
-
-### Scope by milestone
-
-| Capability | First release | Later, independently qualified |
+| Capability | First release, private same-repository CI | Subsequent qualification |
 | --- | --- | --- |
-| Runtime | Operator-approved Linux image and explicit isolation runtime | Additional image profiles, architectures and OSes |
-| Jobs | Shell steps, `needs`, job deadline, literal environment | Expressions, matrix, conditional jobs and reusable workflows |
-| Triggers | Push, same-repository PR and manual dispatch | Merge queue in the next slice; schedules and other events later |
-| Source | Exact Git commit; bounded read-only checkout | LFS and Xet hydration through existing owners |
-| Output | Ordered log chunks and final step/job results | User artifacts, downloadable archives and caches |
-| Credentials | Per-attempt checkout grant; trusted-host output collection | Reviewed secrets, deployment approvals and cloud OIDC |
-| Third-party actions | Refused | Qualified JavaScript/composite actions, then Docker/service support |
-| Collaboration | Private same-repository changes | Fork approval, public repositories and multi-tenant abuse controls |
+| Runner | Standard Ubuntu labels on isolated Linux images | Additional images, macOS, Windows and operator-defined labels |
+| Workflows | Shell, JavaScript and composite steps, expressions, matrices, dependencies, local reusable workflows | Cross-repository reusable workflows, Docker actions and services |
+| Events | Branch push, pull request and manual dispatch with filters and inputs | Merge queue next, then schedules, tags, forks and public repositories |
+| Source | Native Git checkout at the event revision | Additional repositories, submodules and LFS/Xet hydration |
+| Services | Live logs, outputs, artifact transfer, dependency caches and read-only job identity | User secrets, approvals, write permissions, deployments and cloud OIDC |
 
-No first-release user secret injection, repository write token, arbitrary image,
-privileged job, host filesystem mount, or Docker socket exposure is permitted.
-These exclusions define the initial product scope, rather than optional modes.
+Cellar allocates, fences and retires sandboxes. Crab owns workflow interpretation,
+admission, credentials, check provenance, retention and the browser experience.
+Keep one native execution path. No job receives an operator credential, host
+mount, Docker socket or privileged access. This document proposes changes only.
 
 ## 2. Evidence and existing owner boundaries
 
-The following code was read at the baseline. Existing tests identify reusable
-fixtures; none were rerun for this design.
+The original audit identified the following owners. The CI connection boundary
+reflects the provider-neutral pipeline API on the qualification revision.
 
 | Surface | Existing behavior and source | Reuse or change |
 | --- | --- | --- |
@@ -60,7 +63,7 @@ fixtures; none were rerun for this design.
 | Cell dispatch | `crates/crab-server/src/cells/address.rs`, `application.rs`: Repository/Directory/Organization addresses; synchronous transactional commands and bounded replies | Add the run authority and asynchronous orchestration outside SQL callbacks |
 | Durable recovery | `crates/crab-server/src/cells/application/issue_transfer_recovery.rs`: alarm-driven cross-Cell delivery and acknowledgement | Follow its transactional outbox pattern; coordinate the single alarm deadline |
 | Publication events | `crates/crab-server/src/git/receive/publish.rs`, `server/webhooks.rs`: reserve before publication; require exact immutable publication receipt | Native trigger reservation must not depend on a webhook subscription |
-| GitHub execution | `crates/crab-server/src/api/integrations/{dispatch,github,webhook}.rs` and `cells/repository/integrations.rs` | Retain its provider identity and signed-result contract |
+| Connected CI | `crates/crab-server/src/api/integrations/pipelines/mod.rs` and `crates/crab-server/src/cells/repository/integrations/pipelines.rs` | Preserve dispatch identity, provider build binding and exact-SHA confirmation. Native workflows require no connection. |
 | Required checks | `crates/crab-server/src/cells/repository/checks/required.rs`: one Repository snapshot for head/candidate reports | Add native workflow provenance; preserve the final publication check |
 | Queue candidates | `crates/crab-server/src/api/pulls/candidate.rs`, `auto_merge/queue.rs` | Reuse the exact prepared candidate and its live prefix/order proof |
 | Machine identity | `crates/crab-server/src/auth/git_tokens.rs`: deploy/automation credentials deliberately Git-only | Add narrow attempt grants; do not widen existing tokens |
@@ -71,12 +74,12 @@ fixtures; none were rerun for this design.
 
 Primary sources, pinned to the dependency source revision:
 
-- [Named allocation and cleanup contract](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar-container/allocations.md).
-- [Bounded child executor](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar-container/child_executor.rs).
-- [Native container and process API](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/application/containers.rs).
-- [Native engine and isolation configuration](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/containers/mod.rs).
-- [Provider capability and qualification matrix](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar-container/compatibility.md).
-- [Sandbox execution authority tests](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/sandbox_execution_tests.rs).
+- [Named allocation and cleanup contract](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/allocations.md).
+- [Bounded child executor](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/child_executor.rs).
+- [Native container and process API](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/application/containers/mod.rs).
+- [Native engine and isolation configuration](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs).
+- [Provider capability and qualification matrix](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/compatibility.md).
+- [Sandbox execution authority tests](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/sandbox_execution_tests.rs).
 
 Those contracts establish the following boundaries:
 
@@ -103,28 +106,15 @@ Those contracts establish the following boundaries:
    fails when the daemon lacks it. Linux resource and network guarantees must be
    qualified on the actual deployment. Development on macOS is insufficient.
 
-### Blocking dependency proof
+### Managed execution contract
 
-The pinned bounded child API is not yet proven to deliver a long-running CI job,
-host-observed exit status, and incremental durable logs together. Do not describe
-that combination as implemented or silently replace it with an unbounded
-`exec_output` request.
-
-Phase 0 must establish a single execution contract for this combination. Prefer
-the existing native engine and named-child lifecycle. If a generic bounded
-process-observation or output-cursor operation is missing, implement and release
-it in Cellar, then consume that published release.
-
-Do not add a Crab fork,
-dependency patch, fabricated operation name, polling shell shim, or direct Docker
-fallback. Subsequent execution phases depend on this gate.
-
-### Required execution interface: proposed Cellar extension
-
-The selected design requires a host-managed execution record below the
-named-child boundary. The rows below specify new dependency requirements, not
-functions available in 0.1.2. Implement them in Cellar's generic execution owner
-and consume a published release; the standard child lifecycle remains canonical.
+[Cellar PR #389](https://github.com/crabbuild/cellar/pull/389) shipped in
+[0.2.1](https://github.com/crabbuild/cellar/releases/tag/v0.2.1).
+`ChildExecutor::native_with_executions` opts a dedicated native class into
+the following operations through `SandboxCatalog::execute_child`. The ordinary
+constructor keeps its original permissions. Crab's serving deployment still
+has no Engine or execution class. Do not enable one before the Linux profile,
+routing and retirement gates pass.
 
 | Operation | Required contract |
 | --- | --- |
@@ -147,11 +137,10 @@ output sink stops the workload and produces an unsuccessful result. The first
 release collects output on the trusted host and redacts before immutable upload.
 Job code has no log-upload credential, host spool path or object-store key.
 
-The dependency release must add authenticated bounded operations to the actual
-child allowlist, include configuration/profile identity and terminal tombstones,
-and test output/exit/cancel races. Raising handler budgets or wrapping an HTTP
-self-report from the sandbox does not meet this interface. Phase 0 verifies
-delivery of this specification and records the consumed release and evidence.
+Require a configuration digest that covers the execution permission and
+isolation profile. Keep the terminal record until confirmed child retirement.
+The Linux probe must test output, exit and cancellation races within ordinary
+handler budgets. A sandbox self-report cannot prove success.
 
 ## 3. Architecture and ownership
 
@@ -182,8 +171,8 @@ ActionRun Cell → durable result outbox → Repository Cell → check
 | ActionRun Cell | Immutable captured execution plan, job states, attempts, acquired permit receipts, sandbox catalog, deadlines, cancellation and durable result-publication outbox |
 | Cellar | Sandbox allocation, authenticated child dispatch, activation authority, capacity placement, resource lifecycle and cleanup |
 | Trusted runner host | Engine-backed job observation, bounded log transport, checkout admission and correlation to the assigned attempt |
-| In-sandbox step executor | Sequential shell commands, working directory, environment, step progress and stdout/stderr |
-| Object storage | Immutable plan/output bodies, log chunks, sealed manifests and later artifacts |
+| In-sandbox step executor | One assigned job, action lifecycle, shell steps, environment files, outputs and progress |
+| Object storage | Verified catalog content, plans, log chunks, artifact manifests and scoped cache entries |
 
 Repository and run Cells exchange idempotent messages. There is no transaction
 spanning those Cells. Every source-side decision and pending delivery commit
@@ -241,68 +230,120 @@ before the first vertical slice. Export cross-crate types only for real consumer
 
 ## 4. Workflow definition and trust
 
-Discover YAML under `.github/workflows/` in one captured Git tree. Use a strict
-parser with duplicate-key rejection, bounded expansion, safe path validation
-and source-located errors. Store the exact original bytes and normalized plan
-digest. Do not translate this grammar into `crab.yaml` or change local pipelines.
+Discover both YAML extensions directly under `.github/workflows/` in the
+captured Git tree. Index paths on import or enablement without replaying
+history. Reconcile additions and removals on each event. Preserve original
+bytes and source locations alongside the normalized plan digest. Leave local
+`crab.yaml` workflows with their existing owner.
 
-The registry gives each configured path a stable repository-scoped workflow UUID.
-Renaming requires an explicit registry edit; deleting or disabling a required
-workflow leaves an explainable blocking requirement. A display name is not an
-identity, and a new file at an old path cannot inherit a different workflow's
-authority without the registry decision.
+Assign each discovered path a repository-scoped workflow UUID automatically.
+Protect required identities separately. Deleting, disabling or renaming a
+required workflow blocks its gate until an administrator updates the rule.
+Reusing the path or display name cannot inherit a retired gate.
 
-### Initial grammar
+### First-release compatibility contract
 
-Support `name`; `on` with the events below; `jobs.<id>` containing `name`,
-`runs-on`, `needs`, `timeout-minutes`, `env`, and `steps`; and steps containing
-`name`, `run`, `shell`, `working-directory`, and `env`.
-
-Require the operator-defined `crab-linux` profile initially. Shell is explicitly
-`bash`; literal environment values are strings. Reject expressions, `uses`,
-`permissions`, secrets, matrix, `if`, services, containers, reusable workflows,
-event filters and all other keys until their semantics are implemented.
-Checkout occurs before project steps through the trusted driver.
+This file must run unchanged with an ordinary Node project and lockfile.
 
 ```yaml
-name: Tests
-on: [push, pull_request, workflow_dispatch]
+name: CI
+on: [push, pull_request]
 jobs:
   test:
-    runs-on: crab-linux
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
     steps:
-      - name: Run tests
-        shell: bash
-        run: cargo test --locked
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
 ```
 
-This is a documented subset with deliberate PR semantics, not a claim that an
-unchanged GitHub workflow executes equivalently. The parser must preserve `on`
-as a string key and test it against the selected YAML library's actual behavior.
+Implement the [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+and [context evaluation rules](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts)
+for the following cases. Freeze reference versions and expected behavior in
+the release corpus. Reject duplicate keys, cycles, invalid paths and unbounded
+expansion. Preserve `on` as a key and accept scalar inputs such as the numeric
+Node version above.
+
+- Parse scalar, list and map triggers, branch/path filters and exclusions,
+  PR activity types and typed `workflow_dispatch` inputs. Evaluate filters
+  against the captured event and changed paths. Incomplete comparisons must
+  never be interpreted as an empty change set.
+- Honor `name`, `run-name`, `defaults.run`, `env`, `permissions`, `concurrency`,
+  `runs-on`, `needs`, `if`, timeouts, `continue-on-error`, IDs, inputs and outputs.
+  Evaluate expressions at the correct workflow, job or step boundary. Cover
+  `github`, `runner`, `env`, `inputs`, `matrix`, `strategy`, `job`, `steps` and
+  `needs`, status functions and workspace-dependent functions such as `hashFiles`.
+- Expand static matrices including `include` and `exclude`. Apply `max-parallel`,
+  `fail-fast` and concurrency group cancellation through the existing scheduling
+  owners. Resolve local `workflow_call` files at the caller revision with typed
+  inputs, outputs and non-escalating permissions. Bound nesting and fan-out.
+- Resolve `ubuntu-latest` and `ubuntu-24.04` to published, tested image digests.
+  List each image's tools and runtime versions. Missing labels, unsupported
+  inputs, permissions or syntax produce a file, line, reason and remediation.
+  Reject the affected workflow as a whole, including unsupported matrix legs.
+  An unrelated valid workflow can still run.
+
+### Resolve actions without GitHub
+
+Ship a signed, versioned catalog with the server release. It maps
+`owner/repo[/path]@ref` (including tags and full commit SHAs) to immutable
+content, metadata, runtime, dependencies, license and provenance. The operator
+can install the complete bundle from Crab distribution or offline media.
+Include images, JavaScript runtimes, tool distributions and nested actions.
+Verify signatures and every digest before activation. Record redistribution
+rights or provide a separately tested compatible implementation with explicit
+provenance. Full SHA pins require the original verified action tree. If it
+cannot be distributed or run independently, reject that pin. Never substitute
+another implementation under a commit identity.
+
+1. Resolve every external reference against one local catalog snapshot. Bind
+   the selected revision, bytes, transitive dependencies, tool versions and
+   image digest into the plan before allocation. Resolve local actions at
+   `./path` from the captured repository and verify their metadata at use in
+   the checked-out workspace. Reject recursive references and path escapes.
+2. Qualify `actions/checkout@v4`, `actions/setup-node@v4` with Node 22 and npm
+   caching, `actions/cache@v4` and `actions/upload-artifact@v4` /
+   `actions/download-artifact@v4` first. Exercise both tags and full SHAs.
+   A copy of the action source alone is insufficient. For example,
+   [setup-node v4](https://github.com/actions/setup-node/blob/v4/README.md)
+   can fetch Node from GitHub on a tool-cache miss. Supply the tool locally
+   and test from empty mutable caches.
+3. Preserve tag resolutions across a retained rerun. New runs use the active
+   signed snapshot. Retain referenced content through cleanup and rerun expiry.
+   A revoked revision blocks execution with a reason. Never silently repin it.
+4. Allow administrators to import reviewed additional action bundles through
+   the same verification path. A missing revision fails locally with its exact
+   reference. No runtime Marketplace lookup, GitHub download, registry proxy
+   to GitHub or external-provider retry is allowed.
 
 ### Event and definition selection
 
 | Event | Definition bytes | Tested source | Admission |
 | --- | --- | --- | --- |
 | Push | Captured pushed commit for ordinary runs | Exact committed new ref tip | Verified publication receipt; initial scope is branches |
-| Pull request | Captured base-branch tip | Captured PR head | Current base/head/comparison revision; same repository only initially |
-| Manual dispatch | Captured default-branch tip | User-selected authorized ref resolved once to a SHA | Current Write grant and versioned workflow selection |
+| Pull request | Workflow in the captured PR merge tree | Synthetic merge of captured base and head | Current base/head/comparison revision, same repository |
+| Manual dispatch | Selected authorized ref, with workflow present on default branch | Selected ref resolved once to a SHA | Current Write grant and validated inputs |
 | Merge queue, later slice | Captured target-branch tip | Existing verified queue candidate | Live queue prefix, order/settings revision and candidate identity |
 
-PR runs in the first release explicitly test the head commit. GitHub's synthetic
-PR merge behavior is not implied. The UI labels head and candidate results
-separately. Unsupported cross-repository/public events refuse before checkout
-and display the scope restriction; they cannot generate a green requirement.
+Follow [pull request event semantics](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).
+Use the existing Git merge owner to prepare and retain a two-parent test commit
+for the comparison. Expose `refs/pull/<number>/merge` in the event and scoped
+checkout, with the merge SHA in `github.sha` and the original head SHA in
+`github.event.pull_request.head.sha`. A conflict blocks that run. Never replace
+a failed merge with a head checkout. Keep this event distinct from a prepared
+squash, rebase or queue candidate. Record explicit checkout overrides separately
+and never credit a head-only checkout as testing the merge.
 
-PR-supplied workflow edits cannot redefine their own required gate. Bind each
-required result to the policy-authorized definition captured from the target
-branch. A changed target definition makes an old result ineligible and schedules
-the new requirement.
-
-Push/manual runs qualify only if their captured definition
-and target match the same requirement contract. Run admission includes a
-definition digest and policy revision, rather than only the workflow UUID.
+Show PR edits to workflows as untrusted runs. A required result must match the
+authorized target-branch definition including referenced local workflows and
+actions. If those bytes differ, run the authorized definition separately against
+the same captured test commit for the gate, or block if it cannot be resolved
+safely. Never promote the edited run. Include definition, resolved dependency
+digests, event, tested SHA and policy revision in the result identity. Push and
+manual results cannot satisfy a PR requirement by sharing a commit.
 
 Target-branch/default-definition changes and required-policy edits reserve a
 bounded re-evaluation sweep over affected open PRs. Advance the sweep cursor
@@ -331,21 +372,19 @@ writer/metadata owners, with their own consumers and GC proof.
 
 ### Step semantics
 
-The sandbox agent launches each `run` step as a fresh noninteractive Bash process
-with `--noprofile --norc -e -o pipefail`. It sets a clean explicit environment,
-merges job and then step literals, and refuses overrides of runner-reserved
-variables.
+Run one admitted job per sandbox. Start with an empty workspace. Materialize
+source only at the declared checkout step. Respect step order, `with` inputs,
+action pre/main/post hooks, composite steps and cleanup after failure. Launch
+each `run` in a fresh process. On the Ubuntu image use `bash -e {0}` by default
+and `bash --noprofile --norc -eo pipefail {0}` for explicit `shell: bash`.
+Apply workflow, job and step environment precedence and working-directory
+defaults. Preserve workspace files between steps.
 
-The working tree persists between steps; shell variables and process
-state do not. Standard input is closed. Job timeout includes checkout and all
-steps; cleanup has a separate recovery deadline and can continue afterward.
-
-Reject empty commands/jobs, duplicate IDs, unknown dependencies, cycles,
-non-string environment values and unsupported `on` shapes before effects. The
-initial `on` accepts a single event string or a sequence of supported event
-strings; dispatch input maps and event filters are unsupported. A required
-workflow must subscribe to its required target event, otherwise configuration
-blocks visibly. Optional YAML `name` is presentation only.
+Implement bounded [workflow commands and environment files](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands)
+including `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE` and
+`GITHUB_STEP_SUMMARY`. Validate reserved names and isolate per-step files.
+Treat outputs as untrusted data when evaluating downstream jobs. Job timeout
+includes checkout and post steps. Hard retirement has a separate deadline.
 
 Validate paths lexically before startup and against the sandbox filesystem at
 use: relative working directories must remain inside the worktree after symlink
@@ -361,8 +400,8 @@ timestamp and bounded string types where suitable.
 | --- | --- |
 | Workflow | Repository UUID, workflow UUID, path, enabled revision and authorized definition |
 | Trigger | Stable source event ID, event kind, source publication/PR revision, actor and policy snapshot |
-| Run attempt | Logical run UUID, monotonically increasing attempt, workflow/definition/plan digests, tested SHA, definition SHA, target kind, captured comparison and ownership epoch |
-| Job attempt | Job key, attempt, immutable profile digest, dependency outcome, absolute deadline, sandbox checkpoint and execution evidence |
+| Run attempt | Logical run UUID, monotonically increasing attempt, workflow/definition/plan and catalog digests, tested SHA, definition SHA, target kind, captured comparison and ownership epoch |
+| Job attempt | Job key, matrix values, attempt, immutable profile digest, dependency outputs and outcome, absolute deadline, sandbox checkpoint and execution evidence |
 | Publication | Run/attempt version, workflow identity, tested SHA, result digest, native provider identity and permanent receipt |
 | Output manifest | Run/job/attempt, ordered chunk digests and sizes, final sequence, completeness and retention state |
 
@@ -378,19 +417,19 @@ Run conclusions: `success`, `failure`, `cancelled`, `timed_out`,
 `infrastructure_failure`, or `invalid_workflow`.
 
 Job execution states: `blocked -> queued -> starting -> running -> completed`;
-queued/starting/running may enter `cancelling` before completion. Dependency
-failure makes descendants `skipped`, with the aggregate workflow unsuccessful.
-No runnable jobs yields `invalid_workflow`.
+queued/starting/running may enter `cancelling` before completion. Evaluate
+dependency conditions after their inputs settle. Default success conditions
+skip dependent work on failure. Honor explicit failure and cleanup conditions
+such as `always()` within the remaining authority and deadline. Distinguish
+step outcome from conclusion after `continue-on-error`. Record skips and
+matrix cancellations individually. No runnable jobs yields `invalid_workflow`.
 
-Independent jobs continue after another job fails; descendants of that failed
-job never start. A run completes only when every job has a final disposition and
-cleanup is accounted for. An accepted whole-run cancellation wins over late
-completion.
-
-Otherwise aggregate timeout, infrastructure failure, ordinary
-failure and success in that order, preserving individual job reasons. The
-absolute six-hour run deadline covers planning, queues, checkout and execution;
-it cancels remaining jobs. Cleanup can continue after that deadline.
+A run completes only after every job has a final disposition and cleanup is
+accounted for. Whole-run cancellation wins over late completion. Otherwise
+aggregate timeout, infrastructure failure, unhandled failure and success in
+that order. Conditions cannot suppress infrastructure faults. A six-hour
+absolute deadline covers planning, queues, checkout and execution. Cleanup
+can continue after that deadline.
 
 Track cleanup independently: `not_allocated`, `pending`, `confirmed`,
 `needs_attention`. A terminal execution cannot erase pending cleanup or free its
@@ -400,11 +439,9 @@ confirmed retirement; a permanently uncertain retirement is an infrastructure
 failure with continuing cleanup and a visible operator action.
 
 Retries create new attempt identities and fresh sandboxes. Explicit user reruns
-reuse the original captured definition/source and create a new run attempt;
-running a newer ref is a new dispatch. The first release has no automatic rerun
-of entered commands.
-
-Pre-submission capacity refusal stays queued until the
+create a new attempt with the captured source, plan, catalog and image.
+Running a newer ref is a new dispatch. The first release has no automatic rerun
+of entered commands. Pre-submission capacity refusal stays queued until the
 queue deadline. Unknown execution outcomes require reconciliation and can never
 be inferred successful from a timeout, missing heartbeat or missing container.
 
@@ -473,12 +510,12 @@ cleanup continues through its independent internal maintenance mechanism.
    concurrency permit and absolute deadline. Persist startup intent.
 2. Reserve the named child and immutable profile parameters. Reconcile a
    retained reservation before issuing another effect.
-3. Start the approved execution image. Resolve the assigned source through an
-   attempt-scoped Git capability; materialize a fresh working tree at the exact
-   tested SHA. Verify HEAD before project commands.
-4. Execute ordered steps in that sandbox. Each step gets the declared literal
-   environment, validated relative working directory and remaining job budget.
-   Stop after the first failure; terminate descendants at cancellation/deadline.
+3. Start the pinned image with verified action content, job-scoped service
+   endpoints and the captured event. Verify that all inputs still match the plan.
+4. Execute the ordered steps and hooks from section 4. At checkout, verify
+   HEAD against the approved revision before the next step. Apply conditions
+   and time budgets. Terminate descendants on cancellation or deadline.
+
 5. Collect output and step evidence through the Phase-0-qualified transport.
    Obtain host-observed termination for the assigned execution, seal output,
    and persist completion intent. An in-sandbox HTTP callback alone is not a
@@ -487,7 +524,7 @@ cleanup continues through its independent internal maintenance mechanism.
    eligible result through the durable Repository outbox/receipt.
 
 The step executor carries no check-publishing credential or fleet identity.
-Job-controlled input cannot select another attempt, object prefix, checkout SHA,
+Job-controlled input cannot select another attempt, object prefix, unapproved SHA,
 image, runtime, profile, or provider. Results bind observed execution to the
 assigned test; they do not attest that arbitrary project tests are honest.
 
@@ -498,10 +535,9 @@ must prove that a job longer than the normal handler/client budgets continues
 under its declared lifetime and remains observable after a control invocation
 ends. Do not increase every Cell budget to the maximum CI duration.
 
-Phase 0 delivers the required Cellar execution interface above. The in-sandbox
-agent executes steps; trusted hosts collect logs and observe termination.
-Consume the published dependency and its lifecycle tests before the native
-driver lands. Sandbox messages alone cannot authorize a successful check.
+The in-sandbox agent executes steps. Trusted hosts collect logs and observe
+termination. The [live Linux test](#live-linux-cellar-probe) covers synthetic
+output. Sandbox messages alone cannot authorize a successful check.
 
 Cancellation persists intent before signalling or destruction. A lost response
 leaves cancellation pending. On host/owner loss, recover control state and
@@ -552,15 +588,26 @@ or access API administration. Broader history, submodules and pointer hydration
 are explicit capabilities. Initially refuse required large-file hydration with
 an actionable error, rather than silently running tests on pointer text.
 
-Checkout executes inside the isolated sandbox even while credentials are in
-scope. Use a fresh Git directory, isolated HOME/config, no hooks, no submodule
-recursion and no repository/global smudge or clean drivers. Credentials are
-passed only to the trusted fetch process, never argv, the container's root
-environment or a persistent helper.
+The official [checkout v4 URL builder](https://github.com/actions/checkout/blob/11d5960a326750d5838078e36cf38b85af677262/src/url-helper.ts)
+requests `/{owner}/{name}` over HTTP without a `.git` suffix. The Phase 0
+probe observed both `info/refs` and `git-upload-pack` at this address.
+`crates/crab-server/src/git/mod.rs` requires the suffix in `transport_tail`,
+`advertise` and `upload_pack`. The shared HTTP boundary uses it to resolve
+repository identity. Phase 3 must serve the observed paths under the
+job-scoped origin using the existing read owner. Test the action against
+Crab with the assigned SHA, a moved branch and an expired grant. Keep ordinary
+browser and Git authorization separate from job credentials.
 
-Validate tree modes and pointer attributes
-before checkout; refuse unsupported symlinks/control-path collisions and
-hydration rather than invoking source-controlled filters with the read token.
+At the declared checkout position, use an isolated Git process with clean
+HOME/config, no hooks, submodule recursion or source-controlled filters.
+Validate tree modes, attributes and control paths before materialization.
+Implement the [checkout v4 input contract](https://github.com/actions/checkout/blob/v4/action.yml)
+for default shallow checkout, path and credential persistence. The trusted
+fetch grant stays private to that process. For default authenticated follow-up
+Git reads, bind a job-scoped helper to the admitted Crab remote and revision.
+Honor `persist-credentials: false`, remove helper state in post-job cleanup
+and revoke access on termination even if cleanup hooks fail. No write grant.
+Refuse unqualified fetch depths, refs and inputs explicitly.
 
 Retain roots while a run can execute or be explicitly rerun. Expiration disables
 rerun visibly, then releases roots only after terminal execution, confirmed
@@ -569,7 +616,10 @@ still-running attempt's captured source.
 
 ### Scheduling and capacity
 
-ActionRun implements `needs` admission and deterministic job order. Repository
+ActionRun owns the expanded job graph, dependency outputs and matrix limits.
+Only ActionRun schedules jobs. Repository admission serializes workflow and
+job concurrency groups, including superseding pending work and fencing
+cancelled attempts through the normal cancellation path. Repository
 admission owns a bounded active-run window and a fair queue; multiple runs must
 not multiply the repository's concurrency limit. Cellar supplies final engine
 admission and compatible-node placement. No capacity is a queued state with a
@@ -634,6 +684,22 @@ configuration after catalog removal; cleanup must not require a live user grant.
 Transfer cancels old-epoch work and starts new authority explicitly. Historical
 output disclosure still follows current access to the transferred repository.
 
+### Native job services
+
+Populate `github.*`, `GITHUB_*`, `RUNNER_*` and the event JSON from the same
+captured Crab event. Point server, API, Git and job service URLs at Crab.
+Issue a short-lived Crab identity for `github.token` and `secrets.GITHUB_TOKEN`
+with at most read access to the admitted repository content. Apply explicit
+`permissions` reductions, including `{}`. Refuse unsupported grants. Never
+substitute a user PAT, deployment token or external GitHub credential.
+
+Give artifact/cache operations separate, expiring capabilities bound to the
+job and allowed namespace. Implement only the service requests exercised by
+qualified versions and inputs. Capture protocol fixtures for requests, status
+codes, retries and errors. Reuse native Git and repository API owners. Do not
+forward unknown calls to GitHub. Keep the job interfaces distinct from browser
+sessions, trusted log collection, host control and required-check publication.
+
 ### Execution profile
 
 Start with an approved Linux image digest, `runsc` isolation, dropped capabilities,
@@ -645,9 +711,14 @@ Refuse admission if a required isolation/resource property is unavailable.
 Use a dedicated runner node pool with no source-repository or operator volumes
 inside job containers. Restrict egress and cloud metadata/private infrastructure
 access through a measured network profile. Internet access for dependency
-downloads is an explicit operator policy. Cellar's HTTP/HTTPS interception has
-profile-specific prerequisites; do not assume its `runc` helper works under
-`runsc`. Prove the selected runtime and network combination in Phase 0.
+downloads is an explicit operator policy. Permit only approved project
+endpoints. Deny GitHub services throughout native operation, including indirect
+requests via redirects or mirrors that fetch upstream on demand. Report a
+blocked dependency at the failing step without disclosing credentials.
+
+Cellar's HTTP/HTTPS interception has profile-specific prerequisites.
+Do not assume its `runc` helper works under `runsc`. Prove the selected runtime
+and network combination in Phase 0.
 
 The fleet operator owns the engine socket; jobs never receive it. Docker actions,
 service containers and container builds remain outside first-release scope.
@@ -685,16 +756,19 @@ names each channel's final position. This bounds orphan writes and prevents
 out-of-order gaps from being mistaken for completion. Encrypted local spools
 have their own host/fleet byte admission and are drained or retired on shutdown.
 
-Redact checkout capabilities and derived forms at the trusted collection
-boundary, with a bounded overlap across chunk boundaries. Inject checkout
-credentials only during checkout, remove credential helpers/configuration before
-project steps, and test log leakage. Redaction is defense in depth, not a reason
-to inject operator credentials. User secrets remain deferred.
+Redact job tokens, service grants, checkout capabilities and derived forms at
+the trusted collection boundary with bounded overlap across chunk boundaries.
+Test leakage through logs, outputs, summaries and post-job hooks. User secrets
+remain deferred.
 
-User artifacts and shared caches are later milestones. Artifacts require sealed
-path/size/digest manifests, traversal/symlink protection and access/retention
-tests. Cache writes require trust partitioning so an untrusted branch cannot
-poison a privileged job's inputs. Release-asset APIs are not CI artifact storage.
+Serve artifacts and caches from Crab storage. Seal artifact name, run attempt,
+paths, sizes and digests before making downloads visible to downstream jobs.
+Verify extraction paths and links. Enforce repository read access, immutable
+publication, quotas and expiration. Partition caches by repository, trust
+boundary, ref, key and version. Test exact hits, restore keys, misses and
+post-job saves. A PR cannot populate a trusted branch cache. Record the cache
+selection separately from immutable runner and action inputs. An unavailable
+required service must fail visibly. Never simulate a successful upload.
 
 ### Expiration, collection and restore
 
@@ -718,9 +792,10 @@ Run/child Cell erasure follows native retirement proof and the Repository's
 permanent minimal receipt. Deleting a repository cannot abandon this ledger.
 
 Backup/restore covers the complete server and Cellar roots, capture refs,
-output manifests, issuer state and permanent retirement metadata. Restore in a
-fenced isolated fleet first; never attach a restored copy while the original
-fleet can still own its identities. Expired deadlines/grants stay expired.
+output manifests, retained catalog content and images, issuer state and permanent
+retirement metadata. Restore in a fenced isolated fleet first. Never attach
+a restored copy while the original fleet can still own its identities.
+Expired deadlines and grants stay expired.
 Require explicit recovery of pending executions and cleanup before reopening
 Actions admission, and test unread result/DELETE replies across restore.
 
@@ -733,8 +808,10 @@ them with evidence before the first schema/API is landed.
 | Resource | Proposed bound |
 | --- | --- |
 | Workflows discovered per captured tree | 32 files; 64 KiB each; 1 MiB aggregate |
-| Plan | 32 jobs, 64 steps/job, 256 dependency edges; bounded total encoded bytes |
-| Encoded input | 256 KiB plan; 16 KiB command/step, 32 KiB literal environment/job including step overlays; no aliases, recursive YAML expansion or multiple documents |
+| Plan | 32 jobs after matrix and workflow expansion, 64 expanded steps/job, 256 dependency edges, 4 nested calls |
+| Encoded input | 256 KiB plan; 16 KiB command/step, 32 KiB evaluated environment/job including step overlays; no aliases, recursive YAML expansion or multiple documents |
+| Expressions and outputs | 16 KiB/expression, 128 KiB outputs/job, 1 MiB outputs/run, bounded evaluation work |
+| Artifacts and caches | 1 GiB artifacts/run, 5 GiB cache/repository, enforce extracted size and entry limits |
 | Scheduling | 2 running jobs and 2 admitted runs/repository; 100 queued runs |
 | Lifetime | 30-minute default job, 60-minute maximum; 60-minute queue deadline; six-hour absolute run deadline |
 | Control | Short calls within normal SDK budgets; 60-second admission lease with renewal before expiry |
@@ -748,7 +825,7 @@ Introduce only necessary `[actions]` execution/profile configuration; keep
 ordinary defaults product-owned. `crab-server` preflight must explain missing
 engine, runtime, disk quota, image, network, class routing and dependency support.
 
-The initial `crab-linux` profile requests 2 vCPUs, 4 GiB memory, 16 GiB ephemeral
+The initial Ubuntu profile requests 2 vCPUs, 4 GiB memory, 16 GiB ephemeral
 job disk and at most 128 MiB encrypted output spool. Validate checkout before
 materialization against a 1 GiB logical-tree/250,000-entry ceiling as well as
 the disk reservation.
@@ -764,19 +841,21 @@ profile revision and new configuration digest.
 
 Reuse canonical check records for display and the existing final merge admission.
 Add an explicit native required-workflow reference to branch/ruleset policy;
-leave `required_integrations` identifying the existing GitHub connections.
-Do not impersonate the GitHub integration issuer or accept a display-name match.
+keep `required_integrations` bound to external CI connections. Do not reuse a
+connection issuer or accept a display-name match.
 
-A native gate binds repository/workflow UUID, authorized definition digest,
-tested SHA, target kind, eligible run attempt, policy/comparison identity and a
-confirmed successful result. A manually created same-name status/check cannot
-satisfy it. Queued/running, cancelled, skipped, timed out, missing, invalid,
+A native gate binds repository/workflow UUID, authorized definition, plan and
+catalog digests, event, tested SHA, target kind, eligible run attempt,
+policy/comparison identity and confirmed success. A manual check with the same
+name cannot satisfy it. Queued/running, cancelled, skipped, timed out, missing, invalid,
 disconnected, cleanup-pending and infrastructure-failed results block.
 
 The Repository transaction selects the native result and named/provider reports
-for one captured head/candidate snapshot. Final Git publication revalidates the
-same requirement under existing ref/policy leases. Existing GitHub head and queue
-dispatch tests must continue to pass without a signing-authority downgrade.
+for one captured comparison. Project the PR merge test onto that comparison
+and retain its actual tested SHA. Recheck both parents and the merge identity.
+Keep head and queue-candidate results separate. Final Git publication revalidates the
+same requirement under existing ref/policy leases. Existing provider head and queue
+dispatch tests must preserve their exact-SHA and connection checks.
 
 Project richer native reasons onto the existing check enum: success only after
 the complete proof, `cancelled`/`timed_out` for those terminal outcomes, and
@@ -802,10 +881,10 @@ and uncertain-write contract.
 | Suffix / method | Purpose |
 | --- | --- |
 | `settings` GET/PUT | Admin-owned enablement, registry and approved-profile selection; expected revision and submission ID on edit |
-| `workflows` GET | Registry, availability and parse/configuration state |
+| `workflows` GET | Discovered paths, compatibility diagnostics and required-rule bindings |
 | `runs` GET | Paged authorized run history |
 | `workflows/{workflow}/dispatch` POST | Capture authorized manual intent |
-| `runs/{run}` GET | Captured source, definition, attempts, jobs and cleanup |
+| `runs/{run}` GET | Captured source, definition, catalog, image, attempts, jobs, artifacts and cleanup |
 | `runs/{run}/cancel` POST | Persist versioned cancellation |
 | `runs/{run}/rerun` POST | New attempt for the retained original inputs |
 | `runs/{run}/jobs/{job}/logs` GET | Cursor-based verified output |
@@ -822,7 +901,10 @@ Output publication uses private host authority. IDs, cursors and attempts are
 validated/bounded wire values; a URL alone never conveys authority. No GitHub runner registration,
 Actions REST, `gh run`, or GitHub job-token compatibility is implied by these APIs.
 
-Add Actions navigation alongside the existing repository views. Runs show
+Add Actions navigation alongside the existing repository views. Show discovered
+workflows and compatibility diagnostics immediately after import, without
+executing historical commits. Link each issue to the original source location
+and identify missing bundles, services or permissions. Runs show
 workflow/source/definition, tested commit type, queue reason, duration, job DAG,
 steps, log progress, conclusion and cleanup state. PR checks deep-link to the
 native run. Run pages remain accessible after branch deletion while retained
@@ -839,11 +921,20 @@ Each phase is a reviewable vertical slice. Do not begin execution-dependent
 phases before Phase 0 resolves its contracts. Implementation issues should carry
 the phase's owner boundaries, dependencies and end-to-end exit gate.
 
-### Phase 0 — qualify the Cellar execution contract
+### Phase 0 — qualify Cellar and choose the workflow engine
 
 **Dependencies:** none. **Output:** a small dedicated-environment prototype and
 retained evidence, plus an amendment here naming exact selected APIs/versions.
 
+- Freeze the positive and negative workflow corpus in section 10. Inventory
+  runner tools, nested dependencies, distribution rights and service protocols.
+  Evaluate an `act`-based engine against it before committing to an executor.
+  The engine must execute exactly one admitted job in the assigned sandbox.
+  It cannot reschedule dependencies, access the host engine socket, schedule
+  other jobs or fetch missing actions from the network.
+  Prove this by observing effects. A CLI job filter alone is insufficient.
+  Record the chosen engine, version, license and gaps. Use one executor for
+  shell and action steps throughout the following phases.
 - Consume the exact published SDK; assess the matching `cellar-container`
   adapter instead of copying its lifecycle. Any missing generic primitive goes
   upstream and must be released before use. Review manifest/lockfile changes.
@@ -851,26 +942,881 @@ retained evidence, plus an amendment here naming exact selected APIs/versions.
   unknown-start reconciliation and API-node/runner-node capacity routing.
 - Prove a job outlasting request budgets, incremental bounded output,
   authoritative exit observation, timeout/cancel and remaining descendants.
-- Deliver the specified generic Cellar execution record, observe/output cursor
-  operations and joined spool lifecycle in a published dependency release;
-  update the child operation allowlist and prove duplicate submission refusal.
+- Qualify the published managed execution and output cursor operations.
+  Prove duplicate submission cannot re-enter the Engine and that collection
+  stops on spool exhaustion or shutdown.
 - Prove explicit `runsc`, effective CPU/memory/PID/disk ceilings, egress policy,
   absent engine/cloud credentials and pre-effect refusal when unavailable.
 - Prove engine/node restart and owner loss; record which cases reconcile and
   which require infrastructure failure. No process-resume claim is allowed.
 
-**Exit gate:** one Linux fixture executes a command, shows output before exit,
+**Exit gate:** with GitHub unreachable, the selected engine runs a bundled
+action without repeating its upstream job. A Linux fixture shows output before exit,
 cancels a long command, proves exact-resource absence, and recovers interrupted
 control without duplicate execution or false success. Failure to prove a
 required mechanism blocks the affected implementation, with a concrete upstream
 change/release requirement recorded here.
+
+#### Phase 0 results and remaining gates
+
+Evidence from 2026-12-12 on Crab `48c316ed31b8` plus the
+[qualification fixtures](../../../crates/crab-server/tests/actions/).
+Select [act v0.2.99](https://github.com/nektos/act/tree/9ae6f10002ba61c3af7112d2a2df1458e22d872a)
+(MIT, Go 1.26.11) for the single-job prototype. This choice remains
+provisional pending the broader corpus and remaining lifecycle gates.
+
+- Call [`runner.RunContext.Executor`](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/run_context.go#L716)
+  for a single ordinary job with one assigned matrix value and completed
+  dependency results. Keep scheduling in ActionRun. `PlanJob` includes upstream
+  jobs and `NewPlanExecutor` expands the matrix. Reusable jobs require separate
+  planning because act can start another plan for them.
+- Inside the disposable Linux environment, map the Ubuntu label to
+  `common.HostPlatformImage`. Host mode inherits the process environment.
+  Start it with an explicit clean environment inside the sandbox only.
+  Bind `runner.Config.ActionCache` to local bytes and reject misses.
+  [act's offline cache](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/action_cache_offline_mode.go)
+  attempts a fetch before checking its saved reference.
+- Require an explicit successful job result and no executor error. A failed
+  shell step returned a nil executor error. The job result carried the failure.
+  Cellar must still supply independent termination and retirement evidence.
+
+| Assigned case | Observed effects in order | Job result | Executor error |
+| --- | --- | --- | --- |
+| Second matrix leg | `captured second`, `finished second` | success | None |
+| First leg, shell exits 23 | `captured first` only | failure | None |
+| Missing bundled action | No writes, local miss for `fixture/record@v1` | failure | Fetch refused |
+| Failed dependency | No writes or action request | skipped | None |
+
+The composite action received the saved `needs` output and wrote `GITHUB_ENV`
+for the next step. No case wrote the upstream or downstream marker.
+
+#### Unchanged mixed-platform workflow
+
+The probe read Crab's original `workflow-native.yml` from Git and expanded
+the three `matrix.os` values. It passed only the two unsupported assignments
+to the executor. Both `macos-15` and `windows-2022` returned no error, no
+job result, no action request and zero steps. A false job condition instead
+produced an explicit `skipped` result. See
+[act's platform decision](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/run_context.go#L862-L894).
+
+Validate every expanded platform before dispatching any leg. Report this
+workflow as unsupported and include both unresolved labels. The probe
+establishes the engine behavior. Whole-workflow refusal still needs a Crab
+admission test. Parse a fresh workflow for each assignment because act
+resolves `runs-on` expressions in place.
+
+#### Unchanged Node workflow
+
+The [section 4 fixture](../../../crates/crab-server/tests/actions/node.yml)
+ran unchanged in two push events. Both started after `main` advanced to the
+broken revision. The test created a real repository containing the workflow,
+a package and a lockfile with no external dependencies. It served Git protocol
+v2 over loopback with `git-http-backend`. The job started with an empty
+workspace. The install hook and test script recorded the Node version and the
+test read its actual Git HEAD.
+
+| Captured push | Observed result |
+| --- | --- |
+| `09a64d917fb1f534c3250fcf4e8f5105bd6a67e3` | Checked out the earlier commit, ran `npm ci` and passed `npm test` on Node 22.24.0 |
+| `e5b35be88a278c5b35bd38dd680ccefe27a5fb1f` | Checked out the newer commit, installed successfully and reported the intended test failure |
+
+The probe loads the original [checkout](https://github.com/actions/checkout/tree/11d5960a326750d5838078e36cf38b85af677262)
+and [setup-node](https://github.com/actions/setup-node/tree/49933ea5288caeca8642d1e84afbd3f7d6820020)
+v4 action archives. Both declare Node 20 and include their own JavaScript.
+The test supplies Node 20.20.2 for actions and puts Node 22.24.0 in the
+tool cache for setup-node. Keep the MIT notices for both actions. Review
+bundled dependencies, tool licenses and runtime support before redistribution.
+The loopback server requires an authorization header and the test uses a
+dummy token. Two additional workflows check for the Git HTTP header by
+configuration name immediately after checkout. The default kept it for
+later steps and `persist-credentials: false` removed it. A third variant
+created a file before checkout, fetched into `packages/web` and ran both
+npm commands there with `working-directory`. The earlier file survived,
+the workspace root had no `.git` and the test saw the captured SHA even
+after the branch moved. The engine removed the job workspace after
+both passing and failing npm runs. These checks
+cover stock Git. Crab authentication, actor permissions, real registry
+dependencies, cache services and artifacts remain unqualified.
+
+The [SHA-pinned fixture](../../../crates/crab-server/tests/actions/node-pinned.yml)
+also ran unchanged with the branch already moved. On the captured commit
+`3620b06540ac36a72b66886671db1436eb837f60`, both npm steps recorded
+Node 22.24.0. The probe maps only revisions from the verified archive list
+to [act's local cache](https://github.com/nektos/act/blob/9ae6f10002ba61c3af7112d2a2df1458e22d872a/pkg/runner/local_repository_cache.go#L25-L43).
+Removing the checkout SHA mapping while leaving the v4 mapping available
+failed at the missing pin before either npm effect. This fixture trusts
+the checked-in mapping. Independent catalog signing and provenance remain open.
+
+#### Reproduce the engine probe
+
+Use a Git checkout containing the mixed-platform blob below, Go, jq, shasum,
+Docker with [gVisor registered as runsc](https://gvisor.dev/docs/user_guide/quick_start/docker/)
+and a local Linux image with Bash, GNU tar, coreutils, gzip, Git and
+`git-http-backend`. Supply the two action archives and both matching
+Linux Node archives named in [inputs.sha256](../../../crates/crab-server/tests/actions/inputs.sha256).
+Use the archive filenames exactly as listed. For development, the source
+URLs are `https://codeload.github.com/actions/<action>/tar.gz/<commit>`
+and `https://nodejs.org/dist/v<version>/<filename>`. A disconnected test host
+can receive the files on offline media. The script verifies their SHA-256
+digests before the build. A corrupted checkout archive failed this check.
+
+From the repository root, set `image` to the local image and `inputs` to the
+directory containing the archives. The first build needs Go module access.
+The second uses that scratch directory's prepared Go cache.
+
+```sh
+scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/crab-scratch.XXXXXXXX") || exit
+probe=crates/crab-server/tests/actions/qualify_engine.sh
+"$probe" "$image" "$scratch" "$inputs"
+GOPROXY=off "$probe" "$image" "$scratch" "$inputs"
+```
+
+The Linux ARM64 run passed all ten cases with `GOPROXY=off`, Docker 29.5.2,
+`runsc release-20261207.4`, Git 2.56.1 and cached image
+`sha256:10b27a808cadac719f97ba54e0aad3f97de2809fae33a9d7c0e7173147952359`.
+This was an existing GitHub runner image with its entrypoint replaced by the
+test shell. The probe streams inputs into a fresh filesystem, disables image
+pulls and external networking, and records input hashes and job results in
+`engine.log`. No GitHub runner service or registration participates.
+Keep the successful run's `probe.tar` and its SHA-256 from that log.
+The [input installer](../../../crates/crab-server/tests/actions/install_inputs.sh)
+checks the staged hashes again before unpacking the action archives,
+action runtime and Node tool cache in both environments. Appending bytes
+to a staged checkout archive failed verification before extraction.
+The script refused a daemon with only `runc` before building or starting
+the job. In the dedicated VM the test ran as UID 65534 without a Docker
+socket. A separate 513 MiB write to the same 512 MiB workspace profile
+stopped at exactly 536,870,912 bytes. This limit applies to the probe's
+`/probe` tmpfs only. The [managed Linux probe](#live-linux-cellar-probe)
+checks Cellar's root overlay and workspace separately. Independent
+distribution and request tracing remain open.
+
+| Initial corpus input | Git blob ID | Evidence |
+| --- | --- | --- |
+| `crates/crab-server/tests/actions/workflow.yml` | `21918af73ac37d9d5145395c6714fabd8ed11018` | Four cases above |
+| `crates/crab-server/tests/actions/action.yml` | `dd53a64f39e15507d2d4186c87e7253e7a4a7667` | Local composite action |
+| `crates/crab-server/tests/actions/node.yml` | `140a09423c02475b5c94571f26d3f8ebf3eead72` | Exact section 4 bytes, two push cases above |
+| `crates/crab-server/tests/actions/node-pinned.yml` | `5bbe222a2d4116782355fd0f1406488b368eabf8` | Full SHA checkout and setup-node, then refusal with the checkout pin missing |
+| `.github/workflows/workflow-native.yml` at `48c316ed31b8` | `0167e4c100f045ac3d98d4e06e4f42b7a8ea783f` | Two unsupported legs returned empty results |
+
+#### Offline workflow inventory
+
+Run the [inventory](../../../crates/crab-server/tests/actions/qualify_corpus.py)
+with PyYAML from `crates/crab-server/tests/process-requirements.txt` and Git
+with `--no-lazy-fetch` support. Supply an existing local checkout and the
+full commit. Uncommitted edits, replacement objects, subdirectories and
+other branches cannot supply fixture bytes.
+
+```sh
+python3 crates/crab-server/tests/actions/qualify_corpus.py . ec94a4feb8ad32997bcd1d6bcd0de2067f578634
+python3 -m unittest discover -s crates/crab-server/tests/actions
+```
+
+The report retains rejected paths and object IDs. It separates step actions
+(`uses`) from job-level workflow references (`calls`). For each caller it
+records the reachable local workflow blob IDs (`local_workflows`) and their
+step actions (`nested_uses`). Only direct files in the captured tree that
+declare `workflow_call` supply dependencies. Missing or rejected files,
+cycles, external calls and missing triggers get review diagnostics.
+The scan never evaluates expressions, executes steps or downloads dependencies.
+Production admission must still check call depth, permissions and inputs,
+evaluate actual matrix assignments and verify the signed catalog.
+
+On 2026-12-13 the inventory read 27 files from four commits. All three
+external repositories had MIT licenses at those revisions. They remain
+read-only inputs. No external workflow was executed or bundled.
+
+| Repository and commit | Files | Observed gaps |
+| --- | ---: | --- |
+| Crab `ec94a4feb8ad32997bcd1d6bcd0de2067f578634` | 21 | `release.yml` and `s3-gateway.yml` exceed 64 KiB. Five other files declare unsupported labels. Five contain GitHub hosts in shell text. These groups overlap. |
+| cenkalti/backoff `b1a30d947ca896d37518610255281904b439c619` | 2 | `go.yaml` uses checkout and setup-go v6 with a Go matrix. The catalog probe lacks both revisions. |
+| go-chi/chi `3d1777a1ef8881f7d1da0b02c76ca8f0a29cd2bc` | 1 | `ci.yml` pins two actions by SHA and combines Linux with `windows-latest`. Refuse the entire workflow in the Linux profile. |
+| immerjs/immer `8848a5b16938e5681a890d73de7bda24b5080498` | 3 | `test.yml` requires pinned actions, Node 24, Yarn and a Coveralls integration. The Node 22 fixture cannot establish compatibility. |
+
+At that Crab commit, `pb-provider-qualification.yml` calls
+`provider-cdn-qualification.yml` (blob `0bd2997f2ceb8533dfe49a37b9c24f802db520b9`),
+which calls `provider-cdn-transport.yml` (blob `89cc7173be36ffd0825e8b077ace6877678e7b5a`).
+The scan found seven nested action references, including Azure and Google
+authentication actions absent from the top-level steps. Repeated calls
+share these inventory entries. Scheduling must preserve each invocation.
+
+A repeat at Crab `0800c98dc2b5ec26eb466701f6cad647cdc6a60f` found 21
+workflows. The 64 KiB cap still excludes `release.yml` (72,781 bytes)
+and `s3-gateway.yml` (101,621 bytes). The remaining files reference
+20 distinct step actions by name and revision, including an unbundled
+checkout SHA and both upload and download artifact actions.
+
+#### Cellar qualification
+
+Crab's lockfile resolves the same 0.2.2 SDK artifact as the published
+adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
+runs the adapter's original `child_execution` and `named_allocations` suites.
+Four support files live outside the published packages. The script reads
+their committed bytes from a local Cellar checkout using the revision recorded
+by both crates. It leaves the checkout and registry untouched.
+
+From the repository root, use Python 3.11 or newer and a short scratch path
+for the Unix socket. Set `cellar` to a local checkout containing the release
+commit. Once the locked dependencies are cached, set `CARGO_NET_OFFLINE=true`
+to repeat the tests without network access.
+
+```sh
+scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/ac.XXXXXX") || exit
+export TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/target" CARGO_BUILD_BUILD_DIR="$scratch/build"
+python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch"
+```
+
+The adapter exposes `container.execution.submit`, `.observe`, `.read`, `.ack`
+and `.cancel` for one command per native child generation. The parent supplies
+an immutable manifest digest and attests to each committed output entry.
+The host uses a single ordered cursor across both channels and an encrypted
+memory spool limited to 8 MiB or 4,096 frames. Crab must assign channel-local
+log sequences when committing entries. Loss of unread output makes the
+outcome unknown.
+
+On 2026-12-12 all six `child_execution` tests and the `named_allocations`
+test passed on macOS with a running Cellar node and an Engine protocol peer.
+All seven passed again with `CARGO_NET_OFFLINE=true`.
+The managed case observed stderr before exit, replayed the same frame until
+acknowledgement, recovered exit code 7 after restart and returned `unknown`
+for lost unread output. Duplicate submission did not restart work. The suite
+also exercised cancellation before and after submission, uncertain creation,
+capacity routing and retirement across restart.
+
+#### Live Linux Cellar probe
+
+Use a disposable Linux VM with cgroup v2, a local Docker daemon at
+`/var/run/docker.sock`, [gVisor](https://gvisor.dev/docs/user_guide/install/)
+and no source or operator mounts. Keep it separate from serving nodes.
+Cellar installs bridge rules using its trusted network fence image.
+The test creates real children and reads host cgroups. Discard the VM after
+qualification, including after a failed run. Run the cases serially on
+an otherwise idle daemon. The owner-loss test deliberately exits a separate
+process without invoking Cellar shutdown. Its ignored helper runs only from
+the parent test. Do not enable ignored tests directly.
+
+For this small profile register `runsc` with the sole runtime argument
+`--overlay2=root:self,size=134217728`. On the disposable VM with the
+gVisor binaries installed, use `sudo runsc install -- --overlay2=root:self,size=134217728`
+and reload Docker. Verify the runtime arguments in `docker info` after
+each boot. The test refuses a missing runtime or a different quota.
+The image creates a writable directory under `/tmp` before startup because
+[gVisor mounts a separate tmpfs over an empty directory](https://github.com/google/gvisor/blob/release-20261207.4/runsc/boot/vfs.go).
+With an empty directory a 129 MiB write there succeeded despite a 128 MiB
+root quota. With the job directory present the same write stopped at
+134,217,728 bytes. This addresses the root overlay and job workspace only.
+
+Build the [test](../../../crates/crab-server/tests/actions/runsc/main.rs) from the
+repository root with the same scratch and Cellar checkout as above. Set
+`target` to the VM's Rust target, for example `aarch64-unknown-linux-gnu`.
+Cross-compiling needs a matching C/C++ toolchain and Cargo linker. The
+script registers a test in the temporary adapter manifest and uses the
+published dependency lock unchanged.
+
+```sh
+python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch" --linux-target "$target"
+```
+
+Stage the resulting `cellar-runsc`, the engine probe's `probe.tar` and
+`engine.log` in a fresh directory on the VM. The tar contains the
+[Dockerfile](../../../crates/crab-server/tests/actions/Runsc.Dockerfile),
+the Go test and its offline inputs. Use the same local base image ID as the
+engine test. Prepare the [Cellar fence image](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/cli/deploy/mod.rs#L896)
+before running the test.
+
+```sh
+set -eo pipefail
+printf 'FROM alpine:3.20\nRUN apk add --no-cache nftables\n' | docker build -t crab-probe-fence -
+awk '$2=="probe.tar" {print}' engine.log | sha256sum -c -
+docker build --pull=false --network=none --build-arg BASE="$image" \
+  -f Runsc.Dockerfile -t crab-runsc-probe - <probe.tar
+./cellar-runsc --test-threads=1 --nocapture 2>&1 | tee cellar-runsc.log
+```
+
+The host submits only fixed fixtures through `SandboxCatalog`. Cellar owns
+creation, cancellation and retirement of every child. The Docker CLI supplies
+independent observations. After shutdown and a ten-second watch for late
+helpers, the harness removes only empty bridges with the exact test host
+label and expected name. Each test uses unique temporary state. Production
+hosts reuse these networks across restarts and must retain them. The local
+output sink accepts synthetic fixtures only. Production needs redaction and
+durable object storage before acknowledgement. No server driver is enabled.
+
+On 2026-12-12 the Linux ARM64 test ran on Ubuntu 24.04, kernel 6.8.0-117,
+Docker 29.5.2 and gVisor release-20261207.4. The Go executable had SHA-256
+`5847a9c1aa5198657e64176c4db23c368ce33c788960cc92e34ad6447213aec0`.
+Cellar 0.2.1 used an internal Docker network. The host checked the actual
+cgroup v2 files for the running child and observed a CPU quota of 25,000
+per 100,000 microseconds, 1 GiB of memory and 1,024 PIDs. This small test
+profile leaves the production disk, traffic and capacity budgets open.
+
+| Case | Observed on the released SDK |
+| --- | --- |
+| Assigned job | The same submission returned the same container and exec IDs. The parent acknowledged stderr before exit. The child waited 12 seconds across a 10-second handler budget, ran the bundled second matrix leg once and exited zero with every frame acknowledged. |
+| Cancellation | The child started a background sleep. Cancellation stopped the container before retirement. Its ID and cgroup disappeared. |
+| Output overflow | A 9 MiB write without a reader exceeded the 8 MiB spool. The host observed `unknown`, no exit code and a stopped container before retirement. |
+| Node restart | After an unacknowledged read, preserving and reopening the node returned `unknown` for the original target on resubmission. Retirement removed that target. This covers a controlled restart only. |
+
+All four job IDs disappeared. In three runs a later Docker inspection found
+a firewall helper in `created` state after the recovering node stopped.
+An immediate empty container list missed the late create. The test now watches
+all containers with the exact host label for ten seconds after shutdown.
+It caught the same failure on 0.2.1 in a fourth run. The two shared bridge
+networks persist for host reuse and are outside the container assertion.
+
+The same Linux test passed twice against the change in
+[Cellar PR #395](https://github.com/crabbuild/cellar/pull/395) applied to
+`3e8b5db6bfe7`. Prewarming loads both images
+without creating a helper. The first admitted start still waits for
+`ensure_fence()` before creating the job container. Both runs completed
+the ten-second check with no containers left for the host. Cellar shipped this change in 0.2.2.
+
+Two additional 0.2.1 runs during concurrent builds hit the fixture's
+five-second event RPC deadline at first open. The caller received `Ambiguous`.
+One aborted test left a never-started job container in Docker. Treat a lost
+open reply as an unresolved allocation.
+
+#### Pre-release Linux evidence, 2026-12-13
+
+The expanded test ran against Cellar `163f730768d7`. Its container, adapter,
+node and sandbox lifecycle sources match the [merge of #395](https://github.com/crabbuild/cellar/commit/cbdfff2fda8b229e913b91aad1d4251ee7e98598).
+At the time of that source build both published crates were at 0.2.1.
+For source qualification only, stage `runsc/main.rs` and `runsc/host.rs` under `crates/cellar-container/tests/`
+in an isolated Cellar checkout. Build with
+`cargo test -p cellar-container --locked --no-run --target "$target" --test runsc`.
+Run that executable in the disposable VM. Use the published build procedure
+above for release qualification. The test image
+`sha256:f6b489776369404cd2019f35144759d182907f4863bdc33e88588032e5e50c39`
+used the original eight-case Go binary. All eight engine cases passed separately
+with networking disabled. The managed test used the internal bridge.
+The final Linux executable had SHA-256
+`89cdecde0236eeb4e418ef726bb962cc0154de53cbae33ed57c29a6133955ea8`.
+All three top-level tests passed together in 121 seconds. The owner-loss
+test invoked its subprocess helper three times. The dedicated daemon had
+no remaining containers after the suite.
+
+| Case | Observed on the source build |
+| --- | --- |
+| Unchanged Node job | The managed child ran checkout and setup-node from the bundle, installed and tested the captured passing commit after the branch moved. Output arrived while running, all frames were acknowledged and exit was zero. The broken revision was tested in the offline engine suite only. |
+| Capacity | With two class slots and a 1 GiB host budget, a running 1 GiB child caused a typed capacity refusal. Only the original container existed. The refused name subsequently ran after retirement. |
+| Fleet placement | An API node without an Engine service or container spec opened a child on a runner node. Docker identified the runner as owner. The API retired that child at capacity. The previously refused name then ran the unchanged Node job and delivered output through the API. |
+| Workspace and network | A 129 MiB write exhausted the 128 MiB overlay shared with the job directory. The host connected to a test listener on its bridge gateway. The child could not reach that listener. Registering a different 64 MiB quota failed the preflight before any job was created. |
+| Ambiguous start | The test held the real provider reply after container startup until Cellar returned a typed ambiguous delivery error. The owner exited without shutdown. Recovery found the original reservation, child phase `starting` and provider `stopped`. |
+| Lost ready reply | The owner exited after allocation but before sending the HTTP reply. Recovery found the original `ready` allocation and a stopped provider. |
+| Lost unread output | The process exited after reading a frame without acknowledging it. Resubmitting the same manifest returned the original target with `unknown` and no exit code. |
+
+The initial combined run passed. A repeat passed owner loss but hit an
+ambiguous event RPC deadline at the next workflow open. The expanded suite
+then passed with an explicit fault at the provider reply boundary. This
+case requires successful provider startup before the deadline. It cannot
+explain every timeout or authorize an automatic retry.
+
+On restart [Cellar reaps the prior node's containers](https://github.com/crabbuild/cellar/blob/cbdfff2fda8b229e913b91aad1d4251ee7e98598/crates/cellar/containers/mod.rs#L842-L846).
+For both interrupted opens the parent incarnation, generation and execution
+scope matched the original. Inspection found no replacement. The catalog
+records intent and cannot establish process liveness. All three recovery
+cases confirmed retirement and exact container and cgroup absence. No helper
+with the same host label appeared during the ten-second shutdown checks.
+
+The [two-node fixture](../../../crates/crab-server/tests/actions/runsc/host.rs)
+uses distinct Cellar identities, signed peer requests and a shared development
+bucket in one process. The first admission immediately after retirement
+still received a capacity refusal. Fleet slot samples can lag the Engine.
+The probe waits 100 ms between attempts for the same name
+within a ten-second retry window. Only a [typed pre-submission capacity refusal](https://github.com/crabbuild/cellar/blob/cbdfff2fda8b229e913b91aad1d4251ee7e98598/crates/cellar/application/sandbox_catalog/execution.rs#L113-L119)
+allows another attempt. A lost RPC reply still fails normal admission.
+
+One fleet run lost the HTTP reply for frame 46 and aborted before retirement.
+An isolated loopback test dropped a reply to the probe client and verified
+that it sent the [same receipt](https://github.com/crabbuild/cellar/blob/cbdfff2fda8b229e913b91aad1d4251ee7e98598/crates/cellar/runtime/sandbox_command.rs#L258-L270)
+again. A dropped open reply produced exactly one request. Only reads at the
+current cursor, observations and the latest immutable acknowledgement get
+one transport retry. An HTTP error response still fails the probe.
+
+#### Published Cellar 0.2.2 qualification
+
+On 2026-12-13 the Linux ARM64 probe used the published `cellar-container`
+and `cellar-main` 0.2.2 packages from
+[`f8ce5f3e5975`](https://github.com/crabbuild/cellar/commit/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9).
+The adapter test lock and Crab lock agreed on the SDK checksum. The original
+suite passed in 120 seconds and the expanded suite passed in 162 seconds.
+Both ran serially on a dedicated VM with the small `basic` profile.
+
+On macOS all six published `child_execution` tests passed twice. The first
+`named_allocations` run returned HTTP 500 at the [tombstone check](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/tests/named_allocations.rs#L194-L211)
+after exceeding the [250 ms fixture budget](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-javascript/tests/support/native.rs#L155).
+The identical executable passed immediately before and after repeating the
+six child tests. The cause of the deadline miss remains unresolved.
+
+Four focused `crab-server` tests passed against the updated checkout.
+An authenticated Git push exposed the original workflow blob at the new
+commit, a second push removed it and anonymous reads failed. Native
+execution stayed disabled. The two GitHub pipeline tests and Buildkite
+advisory review test used local provider fixtures.
+
+| Expanded run input | SHA-256 |
+| --- | --- |
+| Published SDK | `90cce032c235b85f1e877d20a55bb35446c1123fcd666d5c9c3adc9e76647212` |
+| Ten-case Go executable | `7f3a0c97b53499eef3259c78017688d7898d8ee84f05b9884b6c0c8eaa60971a` |
+| Offline build context | `022b0c736a909d36ff23ca1c16f6ac180c4d16f640400ae29802615f8dbce0aa` |
+| Job image | `4304ec2297e3430866a7b7d43582b467d5243d845f5c9971e5305bba6ce7d5b5` |
+| Linux executable after stripping debug symbols | `4fcc91b1e60639f78fda891377a3ef914ddf36b911c9d201b94d0e6a464c2643` |
+
+All three top-level tests passed. The parent invoked the ignored owner-loss
+helper three times. The interrupted provider start and lost open reply
+recovered the original allocations with stopped providers. Lost unread
+output remained unknown. The split-role test routed the Node job through
+the API to the runner on the same VM. The ten-second shutdown checks found
+no late helpers and the daemon had no remaining containers.
+
+- Both captured Node pushes ran inside managed children. The passing
+  revision produced 53 acknowledged frames and the broken revision 50.
+  The latter probe exits zero only after observing the expected failed
+  workflow result and the install and test effects for that revision.
+- A silent command stayed running with zero frames until the test host's
+  two-second deadline. The host cancelled the same target and observed it
+  stop before retirement. Its container and cgroup disappeared. The separate
+  descendant cancellation and unread spool overflow checks also passed.
+- The probe checks environment names in the image and each allocated job.
+  A synthetic owner-only variable stayed out of the child configuration.
+  Adding an unexpected image key or changing the root quota to 64 MiB
+  independently failed preflight before allocation. This checks Docker's
+  configured keys only. Credential tracing across all child processes and
+  network paths remains open.
+
+#### Signed offline bundle probe
+
+The [bundle verifier](../../../crates/crab-server/tests/actions/qualify_bundle.sh)
+binds the exact tar and planning catalog digests to the installed base image
+ID, OS and architecture. Before Docker consumes the private copy, the
+[archive check](../../../crates/crab-server/tests/actions/verify_catalog.py)
+requires one regular file per expected member. It compares the installer,
+Dockerfile, architecture-specific manifest and each action and Node archive
+against local pins. The signature covers the engine and workflow fixture.
+Provide a trusted public key independently of the media. For qualification,
+sign the following four-line record with an isolated test key. The
+producer must verify the base and build inputs before signing.
+
+```sh
+base=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")
+catalog=$(shasum -a 256 <crates/crab-server/tests/actions/inputs.sha256)
+digest=$(shasum -a 256 <probe.tar)
+printf 'crab-actions-probe-v2\n%s\n%s\n%s\n' "$base" "${catalog%% *}" "${digest%% *}" |
+  openssl dgst -sha256 -sign "$signing_key" -out probe.sig
+crates/crab-server/tests/actions/qualify_bundle.sh "$trusted_key" "$image" probe.tar probe.sig
+```
+
+On ARM64 the v2 verifier refused an altered tar, a signature over the wrong
+catalog and a correctly signed tar with a changed checkout archive. The
+valid context rebuilt the same image offline. Run `python3 -B -m unittest
+test_verify_catalog` in `crates/crab-server/tests/actions` for malformed
+member and architecture cases. This experiment
+used a temporary test key. Production key provisioning, revocation, version
+retention and upgrade testing remain open. The serving process cannot load
+or execute this test bundle.
+
+#### Direct sandbox pressure probe
+
+Run [qualify_limits.sh](../../../crates/crab-server/tests/actions/qualify_limits.sh)
+only on the disposable, idle Linux VM after verifying the offline image.
+The script runs three bounded workloads with the same image, `runsc`,
+network disabled, 0.25 CPU and 1 GiB memory with no extra swap allowance.
+
+On ARM64 the allocator logged 896 MiB before Docker reported exit 137
+and `OOMKilled=true`. With a PID limit of 256, the control started all
+65 children. At 64, the same program started 17 before receiving
+`ENOMEM`, with no OOM kill. The guest child count is not a measure of
+the host's task count. All three containers were removed.
+
+This isolates Docker runtime behavior. The reduced PID limit is a control for
+the probe. It does not establish the guest process count at Cellar's limit.
+
+#### Managed pressure and host lifetime
+
+The [managed fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
+now holds 576 MiB of touched buffers and twelve sleeping children, reports
+the live cgroup charge and task count, and cancels the exact execution.
+A separate allocation repeats that load before crossing the memory ceiling.
+It must acknowledge the final output, match the Docker `exec_die` event for
+that execution, independently verify the container OOM kill, then retire
+the allocation and confirm the original container and cgroup are gone.
+
+With the published 0.2.2 adapter and ARM64 probe image above, the loaded
+cancel case charged 631,287,808 bytes and increased the cgroup task count
+from 33 to 62. The second case charged 631,406,592 bytes before the final
+allocation loop. Cellar reported exit 128, matching Docker's event for
+that exec ID. Docker independently reported `OOMKilled=true` and exit
+137 for the container. Both output frames were acknowledged. Each case
+confirmed retirement before the next allocation. [Cellar inspects the exec](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L2452-L2473)
+so the exit code alone cannot identify a container OOM kill.
+
+Repeated runs on a reused VM exposed a host lifetime problem in the
+qualification harness. With 29 empty Cellar bridges, Docker refused a
+fresh network because its default address pools were exhausted. The
+managed open returned an unknown outcome. [Cellar's network owner](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L1085-L1155)
+retains compatible bridges for each stable host. Fresh temporary state
+directories create different hosts. A stopped child alone does not release
+those subnets. The harness now checks bridge teardown after the final
+shutdown of each temporary host.
+
+The memory-pressure Linux binary had SHA-256
+`c1b57e75795474570677a5bb0d1ac8f3ae8ba732498a00ff0fdecc1c9326c63a`.
+All three top-level tests passed in 149 seconds. The owner-loss test
+invoked the ignored helper in its own subprocesses. The final daemon
+inventory showed no containers and only the three default networks.
+
+A second Linux build (SHA-256
+`2482ca784c90734bd8b0830566276629fd8287b6e8296be21d80cd89737826b6`)
+added a bounded process fan-out on a fresh managed allocation. Node started
+493 sleeping children before reporting `ENOMEM`. The host observed one new
+`max` event in that allocation's `pids.events` at a 1,024-task ceiling.
+The guest error alone cannot identify the limit, and guest children do not
+map one-to-one to host tasks. The parent released its children before
+cancellation. The probe verified the exact target, stop and retirement.
+All three top-level tests passed in 196 seconds. The daemon retained no
+containers or custom networks.
+
+The PID result was **not repeatable**. After the workspace layout change,
+two runs of the same rebuilt probe (SHA-256
+`07e6d35fe82bc2b42c52c3c15f94be8135429b1d3ed4950d3347ee373519fa1e`)
+hit the kernel PID controller on their exact container cgroups. In both
+cases Docker recorded exec exit 128 and container exit 2. The first
+acknowledged output was no longer live. The first container reported
+`OOMKilled=false`. These observations establish enforcement, but leave
+graceful cancellation under PID pressure unproven. They do not identify
+the reason for the runtime exit. One repeat also failed the independent
+owner-loss shutdown check after retiring the allocation.
+
+The fixture now runs the PID case after the other pressure and workflow
+checks. If the first frame arrives too late to prove live output it records
+the observed state and exec exit, retires the allocation and verifies host
+cleanup before failing. Keep the same live-output, PID refusal, cancellation
+and retirement requirements on subsequent runs.
+
+The follow-up isolates sustained PID pressure by yielding for five
+milliseconds between launches. Each leaf still sleeps for 60 seconds.
+An isolated managed run reached 493 children, one kernel refusal and a
+live acknowledged frame before cancellation and confirmed retirement.
+This does not qualify an unpaced burst. In the combined run the owner
+loss and two-node cases passed, then a fresh workflow open exceeded the
+five-second RPC limit inherited from the JavaScript fixture. The probe
+failed without repeating the start.
+
+Ordinary single-node and fleet calls now use Cellar's
+[15-second transport budget](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/actor/mod.rs).
+The injected deadline keeps five seconds inside the ten-second handler
+budget. Both entry and successful return from the provider must match the
+reserved execution scope before owner loss. One earlier trial timed out
+after entry while the container was still in Docker's `created` state.
+The observer now records that distinction so recovery can retire the
+reservation before failing the trial. Final shutdown reports distinguish
+undrained events and dispatches from an expired shutdown deadline.
+
+Two consecutive runs of the same ARM64 probe (SHA-256
+`f786bbe1ddacfc73d9634ff75fc8c8821e3a132c91969be543523a4e7f77cd26`)
+passed all three top-level tests in 167 and 155 seconds with Cellar 0.2.2.
+Each run recovered the three owner-loss cases, routed a job across nodes
+and observed one PID refusal at 493 children with live output and confirmed
+retirement. Both left zero containers and zero custom bridges. Neither
+reproduced the premature deadline during create.
+
+The follow-up adds a fourth fault in the owner subprocess. A private Unix
+socket holds the sandbox start request after Docker returns its container ID.
+The test requires a typed ambiguous delivery, a matching provider entry
+marker, no completion marker and that exact ID in Docker state `created`
+with PID zero. Restart must recover the same parent incarnation, generation
+and scope, retire the reservation and remove the container and test bridges.
+The normal deadline probe still fails if startup did not complete. This
+covers a known successful create with a withheld start. A create request
+still in flight at daemon recovery remains a separate case.
+
+The four-fault ARM64 build (SHA-256
+`b06363b1e2f1f660309a4c8ffb32c5836b79085fa323b19bae29d0e656f8db61`)
+passed all three top-level tests in 166 seconds on the same released SDK.
+The paced run reached 494 children and recorded one kernel PID refusal.
+Live acknowledgement, cancellation and retirement completed. No containers
+or custom networks remained.
+
+An isolated repeat passed the created-container fault and retired the
+target from the stalled provider. Handoff then reported a drain timeout.
+Ingress drained and local durability closed. The cell and application
+drain flags were false even though the final sample showed zero pending
+events and dispatches. The process deadline had not expired. There were
+no remaining containers or custom bridges. Keep the drain assertion and
+investigate the handoff stall separately from resource retirement.
+The fixture now reports Cellar's numeric handoff counters when the SDK
+emits a stalled-drain event. It discards the actor snapshot.
+
+The ARM64 result-persistence build (SHA-256
+`dd14647ae752b8150e2652b14da6bb8d79390d75aef0ebaf6e64048e7920a084`)
+passed all three top-level tests on 0.2.2 in 196 seconds. The subprocess
+ran for all four owner-loss cases. At the paced PID limit the probe
+reported 493 children and one kernel refusal, then acknowledged the log
+and cancelled the job. No test containers or custom bridges remained.
+An isolated repeat reproduced the handoff timeout after unread-output
+recovery. After 25 seconds Cellar reported one occupied, quiescing cell,
+one settled handoff and zero activations, evictions, releases or adoptions
+in flight. The original sandbox, cgroup and custom bridges were gone.
+The fixture also extracts request, output-gate and socket counts from
+Cellar's drain pins. Two subsequent four-fault trials with this extra
+instrumentation passed in 73 and 63 seconds. Neither reproduced the
+stall, so its cause is still unknown. Keep burst PID
+stability and clean handoff as separate gates.
+
+The next ARM64 build (SHA-256
+`cdfbcc150ac4235b611d0276936363d118d6d22390d53d8d5435a945c910e703`)
+passed the three top-level tests in 349 seconds on the same released SDK.
+The fifth subprocess fault exited after the parent synced a failure receipt
+but before replying or retiring the child. On restart the receipt was hidden
+until the original allocation reached confirmed deletion. The recovered
+execution target, exit code 23 and acknowledged log position matched the
+checkpoint. The separate unread-output fault stayed unknown and could
+not seal a result. The paced PID trial reached 493 children and one new
+kernel refusal. No containers or custom networks remained.
+
+The ARM64 run with Cellar 0.2.2 and probe SHA-256
+`5bdf667e4467f7ebd53cf4263af0e7e8d02594b1becc4a452bd4b80d450dac5a`
+passed all three top-level tests in 213 seconds, including six subprocess
+faults and split-role routing. The paced PID case reached 493 children and
+one kernel refusal. No containers or custom bridges remained. The managed
+jobs used the existing probe image. The new checkout persistence cases
+ran separately with the rebuilt offline engine.
+
+The sixth fault exits the owner after managed cancellation returns and
+before the parent can reply or record a result. On restart the parent
+read the original cancellation intent, execution target and acknowledged
+cursor from Cellar. It sealed `cancelled` without replaying the command.
+The receipt became readable only after confirmed retirement. The test
+observer saved the original cgroup path before cancellation because the
+stopped container no longer had a live PID. Recovery uses no observer files.
+
+The seventh fault kills the owner after Cellar records a zero exit and
+the parent acknowledges all output, before the parent writes any result.
+The new owner observed the original target and cursor and recovered a
+success after retirement. This relies on [Cellar's recovery rule](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/sandbox_command.rs#L99-L132).
+When the spool is gone, the SDK requires a recorded exit and matching
+acknowledged and observed positions to preserve a known exit.
+
+The unread-output case follows a separate path. The original target
+remains `unknown` with its unacknowledged position intact. After
+`inspect_child` confirms a stopped provider, the parent records
+`infrastructure_failure` and `logs_complete: false`. No missing bytes
+are acknowledged. A pre-submit observation has no target and cannot
+produce a result. Both cases require confirmed retirement for visibility.
+
+The ARM64 probe (SHA-256
+`e5aa549d496ba05706f087e9a35da2fa7e9efa62850f9da165a242d65cbad6ff`)
+passed all three top-level tests in 250 seconds on Cellar 0.2.2. The seven
+faults ran in subprocesses. The overflow case recovered the same
+infrastructure failure and incomplete log marker after restart. The
+paced PID trial reached 493 children and one kernel refusal. No containers
+or custom bridges remained. The seven Node cases, including nested
+checkout, ran in a separate offline gVisor test with the rebuilt engine.
+
+The eighth fault interrupts the deadline alarm after the managed stop
+returns, before the alarm can reply or the parent can save a result.
+On restart the parent uses the durable expiry reason to recover
+`timed_out` with the original target and zero observed and acknowledged
+frames. It clears the matching deadline alarm in the receipt transaction.
+A delayed alarm checks for an existing receipt before touching the child.
+The result stays hidden until confirmed retirement.
+
+Two initial runs stalled in Cellar handoff after successful retirement,
+one after unread output and one after the lost alarm reply. Each reported
+one quiescing cell after 25 seconds, with zero active requests, output
+gates or regular or outbound sockets in the drain pin. Both runs passed
+the separate API routing and managed workload tests. The ARM64 build
+with explicit alarm cleanup (SHA-256
+`cdb7272355576c1da51760c878e185ca6b148b0abcc3cbe56deb449d6f5cf677`)
+passed all eight owner-loss cases. In that run fleet capacity remained
+unavailable for ten seconds before submission, and the managed workload
+recovered all five outcomes but stalled on its final handoff. Isolated
+repeats of those two tests passed in 37 and 93 seconds. The paced PID
+test observed one refusal at 494 children. The final combined run passed
+owner-loss recovery and API routing. It recovered all five outcomes
+before stalling again in managed shutdown with one pending dispatch,
+one quiescing cell and no recorded drain pins with nonzero counts.
+The host had no containers or custom bridges left. Alarm cleanup does
+not establish reliable shutdown.
+
+#### Shutdown diagnosis and recovery
+
+The [Cellar drain diagnostics](https://github.com/crabbuild/cellar/pull/400)
+reproduced the stall after retiring an allocation with unread output.
+A quiescing sandbox reported `alarm_uncovered` with no firing alarm,
+active request, output gate or socket. The local SQLite fixture lacks
+the [replicated wake coverage](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/cells/state.rs#L377-L385)
+required to evict a Cell with an armed alarm.
+
+For a local restart the probe requests `Preserve`, verifies complete drain,
+log quiescence and local close, and reopens the original state. A local
+node cannot [certify a replicated reload](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/runtime/mod.rs#L1392-L1399).
+In the fleet, the API requests `Handoff` while the runner stays live.
+The runner reads back the same deleted allocation and must produce a
+clean reload certificate on `Preserve`. All paths reject outstanding
+dispatches, application work and elapsed drain or process deadlines.
+
+On released 0.2.2 the eight-interruption build
+`7b998ef938f08fadf6997173909a05a71f4207c6b802d6e65736e8200469244b`
+passed all three combined Linux ARM64 gVisor tests in 232 seconds.
+The nine-interruption build
+`54563770f2ec19c10dd163e2ee40e59eddc294ac98e9c9f937e5febefa6a726e`
+passed the same suite in 267 seconds. A crash after confirmed deletion
+left the executor permit charged. Reading the result after restart
+released the charge. Repeating retirement returned the identical failure
+receipt. The paced task test hit the PID limit once at 494 children.
+Neither run left test containers or custom networks.
+
+A repeat on Linux ARM64 with the pre-v4 SDK fixture completed in 304.14
+seconds. The paced test reached the 1,024-task cgroup limit at 493
+children, observed one kernel refusal, acknowledged live output and
+retired the child after cancellation. The memory and output overflow
+cases also retired before the next allocation. Unpaced bursts and
+fleet-wide output storage remain unqualified.
+
+#### Fleet placement and disk contention
+
+The split-role qualification uses Crab's 10-second serving lease, default
+log publication timeout, 30-second replica durability budget and on-demand
+paging. It leaves batching and wake scheduling at SDK defaults. The test
+still requires admission in 10 seconds. A cold refresh can hold the shared
+[capacity claim](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/fleet/ownership.rs#L67-L90)
+for three sample intervals without a previous answer. The fixture samples
+once a second, allowing takeover within that window while reducing offered
+scans from 20 per second. This is a fixture setting. The server retains the
+five-second SDK interval.
+
+On a disposable Linux VM with the two pinned images above, stage
+[qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+beside the binary. Use the same disk as the fleet databases and an empty
+scratch directory. Run one probe at a time.
+
+```sh
+mkdir scratch
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --trials 3
+```
+
+Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
+default is one trial. Repeated trials run serially and stop on the first
+failed test, missing I/O stall evidence, leftover container or changed
+network inventory. The probe never removes unfamiliar resources.
+The writer reuses 8 MiB and syncs 64 KiB per iteration with a 25 ms pause.
+The report measures the share of elapsed time when at least one task in
+the guest was stalled on I/O. Check the exit code, both node log seals,
+the surviving peer's exact deletion record and the empty Docker inventory.
+
+With released Cellar 0.2.2 on a two-CPU ARM64 VM, two initial trials
+with the default sample period and the old shorter lease and log budgets
+missed placement. Both reported a refresh in progress. This comparison
+changes multiple settings and does not isolate a cause. With the settings
+above, the unassisted run passed in 59.81 seconds. Three runs with the
+writer passed in 58.50, 51.67 and 63.76 seconds with 45.3%, 44.9% and 46.6%
+I/O pressure respectively. Each routed and retired a job at capacity,
+streamed the next job, sealed both logs and verified the deleted generation
+after handoff. No containers or custom bridges remained. These were two
+nodes on one host using a local SQLite bucket.
+
+A three-trial repeat with the existing ARM64 Cellar 0.2.2 fleet fixture
+completed in 79.61, 91.28 and 88.34 seconds including the pressure
+writer. Guest I/O stalls occupied 28.8%, 14.0% and 17.2% of those
+intervals. Both nodes sealed their logs in each trial. The dedicated
+daemon had no remaining containers and the network IDs matched before
+and after each trial. This excludes whole-host loss and partitions.
+
+#### Recovery across two hosts
+
+The ignored `host::live_parent_handoff_between_hosts` case in the
+[host fixture](../../../crates/crab-server/tests/actions/runsc/host.rs)
+uses two isolated Linux hosts with independent disks. Only the runner
+has the test images, gVisor and Engine service. The API starts the parent,
+the runner executes the fixed `lost` job and the surviving parent observes
+the same target and unread frame without another submission.
+
+Use fresh working directories on both hosts. Connect each loopback peer
+to its opposite host with private port forwards. The runner listens on
+19881 and the API on 19882. Forward 19880 on both hosts to the same empty,
+disposable S3 emulator with a bucket named `actions-fleet` in `us-east-1`.
+Verify conditional creation and ETag replacement, including stale writes.
+The fixture uses test-only identities. Never expose these ports or reuse
+a backend between trials.
+
+1. Write `runner` or `api` to the local `role` file. On the API write
+   the runner's two image IDs (probe then fence, whitespace separated)
+   to `images`. Start the identical probe on both hosts with
+   `./cellar-runsc --ignored --exact host::live_parent_handoff_between_hosts --nocapture`.
+2. Wait for both `ready` files. Create `begin` on the API. Once the API
+   writes `witness`, create `running` on the runner. After `checked`,
+   copy the witness to the runner. It is used only for final assertions.
+3. For a handoff, create `release` on the API and require a clean exit.
+   For abrupt loss, power off the disposable API VM instead, verify it is
+   stopped and allow the 10-second serving lease to expire. Create `recover`
+   on the runner. Require the runner test to pass and the test containers
+   and bridges to be gone. Bound each process externally to 215 seconds.
+
+For remote cancellation, run `host::live_cancellation_between_hosts`
+instead on both machines with a fresh bucket. Use the planned handoff
+sequence. At `release` the API sends cancellation to the exact target on
+the runner before relinquishing ownership. After `recover` the runner
+checks the durable cancellation and stopped container before replaying
+cancellation or requesting destruction. The original target, generation
+and unread frame must still match the witness. This exercises the SDK
+transport with separate hosts and no access to Docker from the API.
+
+With Cellar 0.2.2, two ARM64 Linux VMs and Moto 5.2.7, the runner passed
+after planned handoff in 23.19 seconds and abrupt API VM loss in 53.42
+seconds. The serving peer changed from `api` to `runner`. The container ID,
+catalog allocation, execution target and unread frame matched. This covers
+loss of the orchestration host with a surviving executor and object store.
+
+#### Remaining Cellar gates
+
+Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
+execution-host loss, production-profile pressure, broader traffic checks and credential tracing
+remain open. Two release constraints also block production readiness.
+
+- The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
+  has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.
+  `standard-3` reserves 2 vCPUs and 8 GiB. Require a reviewed profile revision
+  or a released Cellar class with the selected limits. The `basic` probe
+  cannot authorize either substitution.
+- Cellar [bounds each encrypted spool](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/managed.rs#L15-L16)
+  but can [release container capacity on exit](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L1772-L1782)
+  while a [collector or reader retains output](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/managed.rs#L117-L145).
+  Running slots alone cannot bound host memory. Require Cellar to reserve
+  output capacity before starting execution and retain the charge through
+  the final spool release. Prove refusal with unread output from exited
+  children and reuse only after that memory is released.
+
+[Cellar #400](https://github.com/crabbuild/cellar/pull/400) merged
+`compute-2` and one reserved output spool per configured host instance. A native node test with a
+simulated Engine held unread data after exit, refused another submit at
+revision zero without creating an exec, replayed and read the first target,
+then accepted the second command after explicit retirement.
+
+Two temporary tests of Cellar `bfbbcca74433` repeated the single-slot
+sequence on a real ARM64 Docker daemon with gVisor. Linux reported
+`cpu.max = 200000 100000` and `memory.max = 4294967296`. The second
+trial touched 2 GiB of buffers and reached 2,211,115,008
+bytes in `memory.peak`. In both tests, stopping the original container
+freed compute capacity while its unread output still blocked execution.
+The old target replayed, the original frame remained readable and a new
+command started only after retirement. The temporary harness used the
+upstream checkout independently. Crab still uses 0.2.2. Repeat on a
+released SDK with concurrent collectors before enabling execution.
 
 ### Phase 1 — durable admission, parser and workflow-run state
 
 **Dependencies:** Phase 0's interface decisions. **Owners:** `actions/`,
 Repository actions, ActionRun, Cell address/application registration.
 
-- Implement the strict grammar, deterministic validated plan and stable registry.
+The [read-only listing](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
+uses the authorized default branch snapshot and enforces source budgets.
+It exposes the commit, paths, object IDs and source diagnostics. It has no
+workflow identity registry, compatibility decision or dispatch authority yet.
+
+- Implement automatic discovery, section 4 parsing, event filters, expression
+  phases, matrix and local workflow expansion. Verify the catalog and freeze
+  dependencies in the validated plan. Surface source-located diagnostics.
 - Add repository schema preparation and new-run initialization; ordinary serving
   never installs missing feature DDL. New repository creation initializes it.
 - Add ActionRun state, domain deduplication, deadlines, job dependencies,
@@ -883,16 +1829,44 @@ lost response/restart, expose its queued jobs, and refuse altered duplicate
 payloads, unsupported YAML and stale authority. Existing issue-transfer recovery
 still completes while Actions work is due.
 
-### Phase 2 — manual shell job through the native runner
+### Phase 2 — one isolated job through the selected engine
 
 **Dependencies:** Phases 0–1. **Owners:** native driver, CLI/runtime and deployment.
 
 - Add the `runner` process role, explicit engine/profile wiring and health proof.
 - Register ActionRun and ActionSandbox/executor on the necessary hosts and route
   execution using Cellar capacity. No separate registration/heartbeat store.
-- Implement one shell job, trusted assignment/observation, source-free synthetic
-  fixture input, cancellation, deadline, bounded logs and confirmed destruction.
+- Exercise shell and bundled JavaScript/composite steps in a source-free
+  fixture. Prove pre/post hooks, output files, trusted observation, cancellation,
+  deadlines, bounded logs and confirmed destruction.
 - Keep step code in the sandbox and provider/check authority on trusted hosts.
+
+The [disposable Linux fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
+now checkpoints outcomes in the trusted parent Cell. It reads the managed
+execution directly. A success requires a recorded zero exit and an
+acknowledged cursor at the observed output position. Only an infrastructure
+failure can close a gap after confirmed provider loss. Results remain
+hidden until the same allocation generation has a confirmed deletion
+record. After a node restart the fixture read back
+identical receipts for the bundled workflow, a shell command exiting 23,
+a cancelled child process and a silent command that timed out. Each
+receipt includes the original target, cursor and log completeness flag.
+
+The parent arms a two-second Cellar alarm for the silent fixture before
+submitting it. A duplicate submit cannot extend the deadline. The alarm
+checks the allocation scope and managed state, persists the expiry reason
+and cancels the same execution. The test observes Docker stop the workload
+before making another Cell request. No output frames are needed. The
+fixture has one timed job, synthetic logs and a fixed command list.
+The parent saves a permit against the registered executor digest before
+opening a child. It binds the original parent incarnation, allocation
+generation and execution scope, then fixes the command digest at submission.
+An ambiguous open keeps its charge. Only a proven open refusal before
+allocation or a matching deletion record releases it. A lost retirement
+reply can be reconciled from that record before returning the saved result.
+These two fixture slots are local to the trusted parent. Connecting
+Repository grants to this lifecycle, a production log sink and the
+runner role remains open.
 
 Keep this phase's source-free fixture isolated. Public project execution remains
 closed until Phase 3 installs its machine-grant and checkout boundaries.
@@ -901,7 +1875,7 @@ closed until Phase 3 installs its machine-grant and checkout boundaries.
 success/failure; cancel kills the full workload, reaches confirmed cleanup and
 survives an unread reply. No green check is published in this phase.
 
-### Phase 3 — exact Git checkout, retention and machine grants
+### Phase 3 — native checkout, job services and retention
 
 **Dependencies:** Phase 2. **Owners:** auth, receive/publication, storage and read.
 
@@ -910,13 +1884,18 @@ survives an unread reply. No green check is published in this phase.
   Git/browser/S3/SDK namespace paths and document direct-storage exclusions.
 - Add attempt-scoped read-only checkout and private host output authority. Keep existing tokens
   unchanged; revoke on cancellation, ownership/policy change and expiry.
-- Fetch the exact selected SHA, verify HEAD, clear credentials and refuse
-  unsupported hydration/submodule requirements before project execution.
+- Run checkout at the declared step. Bind the exact SHA and PR merge parents,
+  verify HEAD and qualify post-job credential retirement.
+- Deliver the independently installable catalog, Ubuntu images, Node tools,
+  job contexts, read-only identity, local action resolution, artifact transfer
+  and cache services. Qualify the section 4 action set with all GitHub access
+  denied, including a cold setup and an upgrade.
 - Release retention and admission only through the recorded cleanup ordering.
 
-**Exit gate:** a private real repository checks out and runs its test command;
-unrelated-object fetch/push fails. Branch deletion/force-push, GC and compaction
-cannot change the captured input. Revocation and secrets-in-log probes pass.
+**Exit gate:** manual dispatch of an unchanged private workflow checks out
+the selected revision, runs tests, restores a cache and transfers an artifact
+between jobs. Unrelated fetch/push fails. Branch changes, catalog updates,
+GC and compaction cannot change retained inputs. Revocation and log probes pass.
 
 ### Phase 4 — native checks, push/PR triggers and browser runs
 
@@ -935,10 +1914,11 @@ API/UI, settings and schema preparation.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection,
   repository deletion/transfer draining and native check-slot accounting.
 
-**Exit gate / first release:** push -> durable run -> real private checkout ->
-tests -> visible logs -> required native check -> protected merge. A same-name
-manual check, stale definition/head, expired grant, missing workflow or cancelled
-job cannot authorize publication. Qualification in section 10 is mandatory.
+**First release gate:** pass every first-release case in section 10 on a fresh
+installation. Push the unchanged workflow, open a PR, watch logs and merge
+only after the correct native check passes. A same-name manual check, stale
+comparison, expired grant, missing workflow or cancelled run cannot authorize
+publication. Publish the compatibility matrix and evidence with the release.
 
 ### Phase 5 — exact merge-queue candidates
 
@@ -955,33 +1935,59 @@ job cannot authorize publication. Qualification in section 10 is mandatory.
 reordering or replacing a candidate cannot merge an untested commit. Stock Git
 fetch of the eventual merge tip equals the tested/published candidate contract.
 
-### Phase 6 — action engine, artifacts and broader policy
+### Phase 6 — expand compatibility
 
-**Dependencies:** qualified Phase 4; Phase 5 for queue support claims.
-
-- Evaluate an `act`-based engine against a pinned workflow corpus inside the
-  same Cellar execution path. Check engine license, supported syntax, context,
-  action-resolution rules, post-step cleanup and signal behavior.
-- First qualify pinned JavaScript/composite actions; explicitly inventory Node
-  runtime and native host API dependencies for each supported action/version.
-- Execute the engine's local-process mode inside the assigned sandbox. Refuse
-  any action/runtime path that needs the host engine socket in this milestone.
-- Keep ActionRun as the sole cross-job scheduler. Qualify an engine interface
-  that executes exactly one admitted job without rerunning its `needs` jobs;
-  an engine CLI's job filter alone is not proof of that contract. An adopted
-  engine replaces the initial shell step executor for all supported jobs; remove
-  the old executor rather than selecting parallel paths or falling back.
-- Define checkout/action-source separation, action SHA pinning, API/job-token
-  contexts and artifact/cache protocols before advertising those actions.
-- Add artifact sealing/retention and caches, then separately design secrets,
-  approvals, fork policy, cloud OIDC and Docker/service workloads.
-- Keep engine support in an explicit matrix. Unsupported syntax/API versions
-  fail, and no feature is emulated by silently ignoring its policy.
-
-**Exit gate:** a published, versioned compatibility corpus passes on the chosen
-Cellar profile. No claim of full GitHub Actions or official runner compatibility.
+Qualify additional actions and inputs against the same catalog, engine and
+service contracts. Prioritize gaps measured from real imported repositories.
+Add cross-repository workflows, secrets, approvals, OIDC, schedules, hydration,
+other OS profiles and service workloads only with their own authority,
+isolation and end-to-end tests. Keep a versioned record of supported behavior
+and known differences. Full GitHub Actions parity remains unproven.
 
 ## 10. Verification and production acceptance
+
+### Unchanged workflow release tests
+
+Include the section 4 example and real, redistributable Linux CI workflows
+from independently maintained projects. Record the source revision and the
+supported features each exercises. Keep failed imports in the compatibility
+report so that reducing the test set cannot hide a regression.
+
+Freeze each fixture at a Git commit. Compare workflow path and blob IDs before
+import, at planning and after execution. Retain the plan and observed job graph,
+commands, action digests, contexts, outputs, checks and failure reasons. Use
+recorded reference results with documented provenance. The suite itself must
+run without GitHub. Never patch a fixture to make a release pass.
+
+1. **Clean installation.** Start with no GitHub account, integration, credentials
+   or mutable caches. Install only the published Crab distribution. Allow the
+   test repository, Crab services and a local npm registry. Deny other egress
+   for the installer, server, runner, jobs and mirrors. Record DNS and connection
+   attempts. Passing cases must make zero requests to GitHub, including its API,
+   action archives, release downloads, container registry and cache services.
+2. **First push and PR.** Push the exact section 4 example with a locked Node
+   project. Observe Node 22, a real test side effect, incremental logs and the
+   protected check. Break a test and see the merge blocked. Fix it and verify
+   the new merge SHA, both parents, checkout and final decision. Test a conflict,
+   a moved base, changed workflow, disabled workflow and stale result.
+3. **Compatibility.** Run unchanged fixtures using both YAML extensions, tag
+   and SHA pins, local composite actions, a local reusable workflow, a filtered
+   push, manual inputs, matrix jobs, conditional cleanup, concurrency and job
+   outputs. Check cache miss then hit, byte-identical artifact transfer and
+   successful execution without checkout in a source-free job. Compare actual
+   step order and side effects, including pre/post hooks, to expected results.
+4. **Upgrade and recovery.** Upgrade from independent media with a moved
+   catalog tag. A new run resolves the new revision, a rerun uses retained
+   bytes, and revoked or corrupted content blocks execution. Restart during
+   delivery and verify one run, one check and no duplicate job effects.
+5. **Honest boundaries.** Exercise a missing action, unsupported input, denied
+   permission, unavailable tool and a script calling a hardcoded GitHub URL.
+   Require actionable failures with no provider switch or green gate. Use
+   `.github/workflows/workflow-native.yml` as a mixed-OS negative fixture until
+   every leg qualifies. Inventory all repository workflows and publish gaps,
+   including project commands that themselves download from GitHub.
+
+### Execution and recovery proof
 
 Tests prove behavior at owner boundaries, not every internal branch. Use existing
 native HTTP/Cell fixtures and dedicated Linux container environments. Do not
@@ -989,7 +1995,7 @@ substitute a fake provider's lifecycle success for real process termination.
 
 | Proof | Required observed outcome |
 | --- | --- |
-| Parser/planner | Duplicate keys/IDs, cycles, traversal, expressions, huge input and unsupported fields refuse before effects |
+| Parser/planner | Duplicate keys/IDs, cycles, traversal, invalid expressions, excessive expansion and unsupported fields fail before execution |
 | Durable admission | Duplicate events/commands and lost initialization replies yield one run; no transaction gap loses the trigger |
 | Real execution | Push/dispatch causes private checkout, test side effect, visible incremental output and a verified final result |
 | Long job | Work outlives normal control budgets; reads/cancel remain available with bounded host memory |
@@ -1004,17 +2010,21 @@ substitute a fake provider's lifecycle success for real process termination.
 | Upgrade/rollback | Missing feature preparation refuses clearly; rolling version assumptions and retained executor/image cleanup are qualified |
 | Queue | Exact candidate/version/order is tested and only the eligible commit publishes |
 
-Regression coverage must preserve existing GitHub workflow deliveries/dispatch,
+Regression coverage must preserve existing external CI dispatch and reporting,
 required-check snapshots, all publication transports, issue-transfer alarm
 recovery, checkout authorization, GC roots and ordered shutdown. Starting points:
 
-- `crates/crab-server/src/api/integrations/tests.rs`.
-- `crates/crab-server/src/api/integrations/tests/dispatch.rs`.
+- On the original baseline, `crates/crab-server/src/api/integrations/tests.rs`
+  and `crates/crab-server/src/api/integrations/tests/dispatch.rs`. On
+  `main` at `ec94a4feb8a`, exercise the connected pipeline tests in
+  `crates/crab-server/src/api/integrations/pipelines/tests/mod.rs` and
+  `crates/crab-server/src/api/integrations/pipelines/github_tests.rs`.
+  Run native qualification with those connections absent as well.
 - `crates/crab-server/src/api/integrations/outbound_tests/mod.rs` and `outbound_tests/`.
 - `crates/crab-server/src/git/receive/tests/`.
 - `crates/crab-server/src/server/peer_e2e_tests/`.
 - `crates/crab-server/tests/qualify_cellar_process.py` and Kubernetes qualification.
-- Pinned Cellar [child execution tests](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar-container/tests/child_execution.rs)
+- Pinned Cellar [child execution tests](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/tests/child_execution.rs)
   and native engine tests; distinguish protocol peers from real Linux sandbox
   evidence.
 
@@ -1040,14 +2050,15 @@ deduplication/retirement barriers.
 
 ## 11. Dependency and release gates
 
-The selected design is specified above. The following delivery work remains;
-none is evidence of runtime support in this documentation PR.
+The following gates remain open after the Phase 0 probes.
 
 | Gate | Owner and required delivery | Blocking effect |
 | --- | --- | --- |
-| Long-running execution | Cellar: publish the specified durable execution/exit/output/cancel interface and bounded child allowlist changes | No Crab execution driver on 0.1.2 alone |
+| Long-running execution | Cellar must reconcile unresolved daemon creates and bound aggregate spool usage across exited children. | No production driver until the Linux host retires all resources |
+| Workflow portability | Crab: qualify the single-job engine, standard labels, event semantics, job services and unchanged corpus | No first release on shell-only evidence |
+| Independent distribution | Release owners: signed catalog, images, tools and offline upgrade media with provenance and retained versions | No release until clean install, upgrade, run and rerun pass with GitHub blocked |
 | Isolation profile | Runner deployment: approved image with step executable, explicit `runsc`, effective network policy, encrypted spool and enforced disk quota | Refuse runner readiness until the combined Linux profile passes |
-| Fleet routing | Cellar/Crab composition: execution-only class placement, compatible configuration and cleanup routing under saturation/retirement | No production runner pool before Phase-0 evidence |
+| Fleet routing | Repeat two-node capacity and cleanup tests across isolated hosts with compatible configuration, draining and owner loss | Keep production runner pools disabled until verified |
 | Source retention | Shared publication/GC owners: atomic capture roots, reserved namespace, reference accounting and full live dependency closure | No private source execution before Phase-3 proof |
 | Product bounds | Crab: enforce the specified parser/plan/output/control budgets, settings wire types and layout through existing owners | No unbounded or silently weakened first release |
 | Recovery and rollout | Crab/Cellar deployment: explicit preparation and a coordinated, drained upgrade; retain original executors/images for pending cleanup; qualify rollback with actual written formats | Mixed incompatible peers and rollback against new state remain unsupported |
@@ -1056,13 +2067,15 @@ Update this gate ledger with exact released dependencies and retained evidence a
 implementation lands. Phase acceptance remains incomplete until its stated
 end-to-end behavior is observed.
 
-## 12. Design audit record
+## 12. Historical design audit
 
-Audited 2026-11-28 against `395a4487745` and pinned Cellar source. This PR targets
-`crab-v2`. Current `origin/main` (`cc2e4e25f46`) still has
-`crates/crab-http-server/Cargo.toml` with Cellule dependencies; it does not provide
-this native Cellar composition. Do not apply this RFC's wiring to that older
-branch by renaming paths. No production/runtime acceptance is claimed.
+The original audit below predates the unchanged-workflow requirement. It
+covers the Cellar design only. Requalify against the target branch and its
+current external CI provider tests before implementing the release gates.
+
+The 2026-11-28 audit used `crab-v2` at `395a4487745` and pinned Cellar source.
+At that time `main` at `cc2e4e25f46` still used Cellule. The audit established
+no production or runtime acceptance.
 
 The audit asked: **is Cellar-backed execution the best fix, rather than merely
 a plausible runner implementation?** For the selected operator-owned Linux CI
@@ -1071,8 +2084,8 @@ existing owner.
 
 A new standalone ownership service would duplicate those
 contracts. Full Actions compatibility and untrusted third-party runner enrollment
-remain separate programs. The required Cellar execution extension is explicit
-upstream work, not a hidden assumption about the pinned release.
+remain separate programs. Cellar 0.2.2 supplies managed execution. Host-wide
+spool admission and the Linux isolation checks remain open.
 
 | Audited invariant | Evidence / sibling surface | Design closure and acceptance |
 | --- | --- | --- |
@@ -1083,7 +2096,7 @@ upstream work, not a hidden assumption about the pinned release.
 | Cancellation/reruns | Cellar Exec drop/monitor semantics and exact-child retirement | Repository-linearized selection/cancel, new-attempt CAS, no rerun before old retirement and no false success from missing processes |
 | Output and check limits | `crates/crab-server/src/cells/repository/checks/mod.rs`, `api/checks.rs`; child output bounds | Trusted collection, cursor acknowledgements after manifest durability, slot reuse and bounded check projection |
 | Alarm/recovery siblings | Repository issue-transfer and Organization project recovery in `crates/crab-server/src/cells/application/` | Earliest-deadline composition preserves current owners; fault and starvation regression tests |
-| Required-check provenance | `crates/crab-server/src/cells/repository/checks/required.rs`, `api/integrations/tests.rs`, `tests/dispatch.rs` under that API module | Exact native target identity, same-name forgery refusal and final publication recheck; existing GitHub authority remains distinct |
+| Required-check provenance | `crates/crab-server/src/cells/repository/checks/required.rs`, `crates/crab-server/src/api/integrations/pipelines/tests.rs` | Exact native target identity, same-name forgery refusal and final publication recheck; existing GitHub authority remains distinct |
 | Retention and operations | Capture refs, Cellar cleanup/retirement and shared object-store boundaries | Explicit expiring/deleting ledger, irreversible admission fence, minimal permanent receipts, bounded GC and complete-root isolated restore |
 
 Implementation acceptance must also inject run initialization failure after

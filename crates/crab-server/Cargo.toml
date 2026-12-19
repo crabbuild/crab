@@ -121,8 +121,10 @@ rustix = { version = "1", features = ["process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+toml = { workspace = true }
 
 [dev-dependencies]
+cellar-container = "=0.2.2"
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }
 async-trait = { workspace = true }

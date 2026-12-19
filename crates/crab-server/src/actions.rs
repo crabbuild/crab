@@ -1,0 +1,104 @@
+use crab_remote_git::{
+    ContentClassification, EntryKind, Error, GitPath, OperationContext, PageRequest,
+    RemoteGitSnapshot, Result,
+};
+use serde::Serialize;
+
+const MAX_FILES: usize = 32;
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
+
+#[derive(Serialize)]
+struct Workflow {
+    path: String,
+    oid: String,
+    diagnostic: Option<&'static str>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Discovery {
+    workflows: Vec<Workflow>,
+    diagnostic: Option<&'static str>,
+}
+
+impl Discovery {
+    fn refused(reason: &'static str) -> Self {
+        // A partial listing must never look like a workflow was deleted.
+        Self {
+            workflows: Vec::new(),
+            diagnostic: Some(reason),
+        }
+    }
+}
+
+pub(crate) async fn discover(
+    snapshot: &RemoteGitSnapshot,
+    operation: &OperationContext,
+) -> Result<Discovery> {
+    let directory = GitPath::new(b".github/workflows".to_vec())?;
+    let mut cursor = None;
+    let mut entries = Vec::new();
+    let mut total = 0u64;
+    loop {
+        let page = PageRequest::new(128, cursor)?;
+        let result = snapshot.list_directory(&directory, &page, operation).await;
+        let page = match result {
+            Err(Error::PathNotFound | Error::PathComponentNotTree { .. }) => break,
+            other => other?,
+        };
+        for entry in page.items {
+            let path = entry.path.as_bytes();
+            if !path.ends_with(b".yml") && !path.ends_with(b".yaml") {
+                continue;
+            }
+            if entries.len() == MAX_FILES {
+                return Ok(Discovery::refused("too_many_workflows"));
+            }
+            let Ok(path) = std::str::from_utf8(path) else {
+                return Ok(Discovery::refused("invalid_workflow_path"));
+            };
+            let diagnostic = if entry.kind == EntryKind::Blob {
+                let size = operation.read_object_metadata(entry.oid).await?.size;
+                total = total.saturating_add(size);
+                if total > MAX_TOTAL_BYTES {
+                    return Ok(Discovery::refused("workflow_tree_too_large"));
+                }
+                (size > MAX_FILE_BYTES).then_some("workflow_too_large")
+            } else {
+                Some("not_regular_file")
+            };
+            entries.push((
+                entry.path.clone(),
+                Workflow {
+                    path: path.to_owned(),
+                    oid: entry.oid.to_string(),
+                    diagnostic,
+                },
+            ));
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    // Check the entire tree budget before reading bodies. Never materialize
+    // external pointer content or follow links while inspecting definitions.
+    let mut workflows = Vec::with_capacity(entries.len());
+    for (path, mut workflow) in entries {
+        if workflow.diagnostic.is_none() {
+            let blob = snapshot.read_blob(&path, operation).await?;
+            if blob.metadata.classification != ContentClassification::OrdinaryGit
+                || blob.bytes.contains(&0)
+                || std::str::from_utf8(&blob.bytes).is_err()
+            {
+                workflow.diagnostic = Some("not_git_text");
+            }
+        }
+        workflows.push(workflow);
+    }
+    Ok(Discovery {
+        workflows,
+        diagnostic: None,
+    })
+}
