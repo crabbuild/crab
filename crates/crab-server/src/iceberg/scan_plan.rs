@@ -84,11 +84,10 @@ pub(crate) enum Comparison {
     Ge,
 }
 
-// Scalar slots store a single additive row. Exchange has quadratic
-// fan-out and keeps a separate limit for its map and reducer buffers.
-pub(crate) const SCALAR_SLOTS: usize = 16;
-pub(crate) const EXCHANGE_SLOTS: usize = 4;
-pub(crate) const BUCKET_BYTES: usize = 8 << 20;
+pub(crate) const MAX_SLOTS: usize = 16;
+// Buckets borrow from a single mapper allowance. Width changes the
+// number of streams and never multiplies the mapper's working set.
+pub(crate) const MAP_BYTES: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {

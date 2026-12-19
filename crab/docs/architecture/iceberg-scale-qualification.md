@@ -110,16 +110,112 @@ The map barrier test checks one verification GET per private PUT and one
 range GET with zero HEADs for a reducer. It rejects a wrong range and checks
 that a stale owner cannot remove a successor's blocks.
 
-Background scalar tasks divide 128 GiB before retries with at most 24 GiB
-per task. Foreground scalar tasks retain 2 GiB each. The four-way exchange
-still caps a map bucket at 8 MiB and a terminal reducer at 256 KiB. A single
-hot key cannot span reducers. Joins, split files and oversized or unbound
+Distributed scalar tasks admit 72 GiB each in background jobs and 2 GiB
+each in foreground jobs before retries. Exchanges can use up to 16 slots.
+A mapper shares 32 MiB across its buckets. A 16-way reducer stages up
+to 512 MiB and returns at most 64 KiB. One hot key cannot span reducers.
+Joins, split files and oversized or unbound
 assignments can still repeat delete verification.
 
 V2 history receipts avoid merging the unchanged prefix again, while the
 number of HEADs and the inventory still grow with history. The current
 compactor can fall behind continuous writes and GC still requires table
 inactivity. These results do not satisfy the 1 TiB or 24-hour gates below.
+
+## Wide shuffle and physical scan qualification
+
+All participants ran on one Mac. Each replica had a separate server context,
+mTLS transport and native worker subprocesses. The Cell and catalog used
+test storage. These are correctness and local throughput measurements.
+
+| Trial | Observed result |
+| --- | --- |
+| 16-way single-key `MIN(event), COUNT(*)` | PyIceberg wrote 16 files with 1,152 distinct seeded 8 KiB values per file and key 42 throughout. The minimum matched Python and the count was 18,432 in 7.066 and 8.231 seconds across two runs. All 15 remote maps and 15 remote reducers acknowledged without replay. |
+| 16-way background `COUNT(event), SUM(id)` | 192 files, 52,804,269,888 bytes on disk. All 3,072 groups and 100,663,296 rows matched the reference. The provider served 52,813,019,904 bytes in 6,528 range GETs over 117.059 seconds. All 15 peers acknowledged without replay. |
+| 16-way background scan, 400 files | 110,008,895,600 distinct file bytes (102.45 GiB). The aggregate over 6,400 groups returned count 209,715,200 and ID sum 21,990,232,450,662,400. The provider served 110,027,124,800 bytes in 13,600 range GETs over 211.681 seconds (495.7 MiB/s). All 15 peers acknowledged without replay. |
+
+The hot key forced more than 8 MiB per mapper into one reducer. The scan
+reported 151,272,448 bytes of raw IPC and 151,263,152 checkpoint bytes.
+At this width budget 16 private PUTs, up to 16 verification GETs, 256 range
+GETs and 16 DELETEs, excluding retries. Shutdown found no active reader
+claims or private shuffle objects. This exercises skew within a 32 MiB
+map allowance. It does not split a hot key.
+
+The physical test creates unique, allocated Parquet files on disk and links
+each once into the local provider. It publishes a snapshot via the catalog,
+submits authenticated SQL at the pinned commit, polls history and decodes
+the saved Arrow result. It checks the count and sum of consecutive IDs
+against arithmetic, then compares reported data reads and bytes with the
+provider. Each file used 34 ranges, two footer probes and two column ranges
+per group. No data HEADs or full GETs were observed. The counters exclude
+metadata and include overlapping ranges. Filesystem caching was enabled.
+
+A repeat of the 400-file scan reached 299.985 seconds in history and
+ended in the failed state with zero result bytes. A 192-file series
+completed one pass in 113.871 seconds and then received HTTP 503 while
+polling the next run. That run's final status is unknown.
+
+In a separate 21-pass trial, 13 consecutive passes over the same 192 files
+completed in 100.800–115.644 seconds each. Across those passes the provider
+served 686,569,258,752 bytes in 84,864 range requests with no replay. Pass
+14 ended in the failed state at 299.999 seconds with zero result bytes.
+The test stopped there. These runs reached the five-minute deadline
+without a more specific cause in history. The shared volume
+also served other builds, so these trials cannot isolate the cause. At
+240 seconds per background RPC a balanced 1 TiB scan needs about 4.27 GiB/s
+aggregate throughput even before skew and protocol overhead.
+
+### Concurrent accounts
+
+Two clients signed in with different identities, published distinct
+49,152-row tables in separate private repositories and queried the same
+three local replicas. Each client alternated scalar and grouped queries
+without a think interval. Every tenth request used background execution.
+Each saved result was fetched by its owner and requested again with the
+other session, which had to receive 403 or 404. Latencies include history
+polling and that denial check for background submissions.
+
+| Account | Queries | Background | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1,191 | 120 | 426 ms | 1,186 ms | 2,058 ms |
+| Second | 1,201 | 121 | 399 ms | 1,233 ms | 2,149 ms |
+
+One 600-second run completed 2,392 exact responses, 4,784 remote scans,
+2,392 remote reductions, zero replays and 241 denied cross-account reads.
+Two earlier attempts stopped at HTTP 503 after 357 and 224 seconds of
+test time. The first overlapped corpus generation and builds. In the second,
+the second client had completed 345 queries before its foreground scalar
+request returned a capacity error in 3.2 ms. Several admission paths share
+that response. Do not assume a particular cause or treat the one successful
+trial as an availability guarantee. Reproduce with admission reason metrics
+on dedicated hosts. Separate repositories exercise account isolation but
+do not establish organization quotas, billing fairness or 24-hour stability.
+
+### Repeat locally
+
+Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
+with a fresh `fleet_demo_server` and set `CRAB_ICEBERG_HOSTS=16` in both
+shells. Run the Python phase `wide-shuffle` instead of `native-scale`.
+Stop the demo with Ctrl-C to check cleanup.
+
+For the disk fixture, choose a new directory on the test volume. The
+default corpus needs about 103 GiB plus free space for staging. Use the
+same Python environment with PyArrow installed.
+
+```sh
+export CRAB_ICEBERG_PHYSICAL_DIR="$HOME/Workspace/iceberg-physical"
+export RUST_MIN_STACK=8388608
+python3 crates/crab-server/tests/iceberg_physical.py "$CRAB_ICEBERG_PHYSICAL_DIR"
+CRAB_ICEBERG_FILES=400 CRAB_ICEBERG_HOSTS=16 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::scale::physical_checksum -- --ignored --nocapture
+CRAB_ICEBERG_LOAD_SECONDS=600 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::scale::two_repository_load -- --ignored --nocapture
+```
+
+Use `--files 4096` and `CRAB_ICEBERG_FILES=4096` on a sufficiently large
+volume for a 1 TiB input. `CRAB_ICEBERG_RUNS` repeats the query against the
+same files. Count repeated bytes separately from resident data. The
+generator leaves its inputs in place for reuse.
 
 ## 1. Scale snapshot planning, execution and table upkeep
 

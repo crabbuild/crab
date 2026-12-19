@@ -7,7 +7,7 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
     query::{self, Logical, Prepared, Worker, busy},
-    scan_plan::{BUCKET_BYTES, EXCHANGE_SLOTS, Operation, SCALAR_SLOTS},
+    scan_plan::{MAP_BYTES, MAX_SLOTS, Operation},
     snapshot::Pinned,
 };
 use crate::{
@@ -131,7 +131,7 @@ impl Inventory for FleetClient {
                 .or_else(|| p.load["rss_bytes"].as_u64())
                 .unwrap_or(u64::MAX)
         });
-        page.items.truncate(SCALAR_SLOTS - 1);
+        page.items.truncate(MAX_SLOTS - 1);
         page.items
     }
 }
@@ -187,7 +187,7 @@ async fn checkpoint(
             bytes = &bytes[4..];
             let block = bytes.get(..length).ok_or_else(busy)?;
             let size = u32::from_le_bytes(*block.first_chunk().ok_or_else(busy)?) as usize;
-            if size == 0 || size > BUCKET_BYTES || length <= 4 || length - 4 > size {
+            if size == 0 || size > MAP_BYTES - raw || length <= 4 || length - 4 > size {
                 return Err(busy());
             }
             raw += size;
@@ -197,7 +197,7 @@ async fn checkpoint(
         if !bytes.is_empty() {
             return Err(busy());
         }
-        if blocks.iter().any(|b| b.len() > MAX_PART) {
+        if blocks.iter().any(|b| b.len() > job.part_limit()) {
             query::authorize(catalog).await?;
             spill = Some(shuffle::store(&catalog.repository, task.lease.request, &blocks).await?);
         } else {
@@ -261,10 +261,7 @@ async fn execute_scan(
         scratch = catalog
             .server
             .local_staging
-            .create(
-                (BUCKET_BYTES * job.partitions) as u64,
-                &catalog.server.cancellation,
-            )
+            .create(MAP_BYTES as u64, &catalog.server.cancellation)
             .await
             .map_err(|_| busy())?;
         Operation::Map {
@@ -341,7 +338,7 @@ async fn run_remote(
     let Stage { job, parts } = inspect(&server, &repo, task.lease, Select::Task(task.slot)).await?;
     if task.background != job.background
         || task.slot.is_multiple_of(job.partitions)
-        || (job.exchange.is_some() && server.iceberg_task_bytes() < BUCKET_BYTES * job.partitions)
+        || (job.exchange.is_some() && server.iceberg_task_bytes() < MAP_BYTES)
     {
         return Err(busy());
     }
@@ -394,7 +391,7 @@ async fn run_remote(
         };
         let bytes = plan
             .worker
-            .combine(op, None, &maps, Some((&repo, task.lease.request)))
+            .combine(op, None, &maps, Some((&catalog, task.lease.request)))
             .await?;
         Ok::<_, Failure>((Vec::new(), bytes))
     };
@@ -515,8 +512,7 @@ pub(super) async fn execute(
     }
     let exchange = prepared.plan.plans.iter().all(|p| p.exchange.is_some());
     let work = placement::Workload::new(&prepared);
-    let admitted = has_capacity(server)
-        && (!exchange || server.iceberg_task_bytes() >= BUCKET_BYTES * EXCHANGE_SLOTS);
+    let admitted = has_capacity(server) && (!exchange || server.iceberg_task_bytes() >= MAP_BYTES);
     if !recovering
         && (server.iceberg.pressure.local_only()
             || work.files() < 2
@@ -542,12 +538,7 @@ pub(super) async fn execute(
         };
         job
     } else {
-        let limit = if exchange {
-            EXCHANGE_SLOTS
-        } else {
-            SCALAR_SLOTS
-        };
-        let Some(partitions) = work.width((peers.len() + 1).min(limit)) else {
+        let Some(partitions) = work.width((peers.len() + 1).min(MAX_SLOTS)) else {
             return local(catalog, reader, prepared).await;
         };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
@@ -812,7 +803,7 @@ impl Assignment<'_, '_> {
                 Operation::Reduce { partitions, bucket },
                 None,
                 maps,
-                Some((&self.catalog.repository, task.lease.request)),
+                Some((self.catalog, task.lease.request)),
             )
             .await
     }

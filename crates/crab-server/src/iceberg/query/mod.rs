@@ -559,7 +559,7 @@ impl Logical {
         let mut hash = blake3::Hasher::new();
         // Page-bound mappers and reducers also need the bucket protocol
         // version. They do not reconstruct the coordinator's physical plan.
-        hash.update(b"weighted-groups-lz4-v3");
+        hash.update(b"weighted-groups-lz4-v4");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {
@@ -735,17 +735,34 @@ impl Worker {
         operation: Operation,
         local: Option<&[u8]>,
         parts: &[Part],
-        source: Option<(&Repository, Uuid)>,
+        source: Option<(&Catalog, Uuid)>,
     ) -> Result<Vec<u8>, CatalogError> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
+        // Reserve the worst skew before feeding the reducer. Its worker
+        // streams private IPC files separately from DataFusion spill.
+        let _reservation = if let Some((catalog, _)) = source {
+            let bytes = (parts.len() * super::scan_plan::MAP_BYTES) as u64;
+            Some(
+                catalog
+                    .server
+                    .local_staging
+                    .create(bytes, &catalog.server.cancellation)
+                    .await
+                    .map_err(|_| busy())?,
+            )
+        } else {
+            None
+        };
         self.send(&super::tree::canonical(&operation)?).await?;
         if let Some(bytes) = local {
             self.send(bytes).await?;
         }
         for part in parts {
             if let Some((id, offset, block)) = &part.external {
-                let (repo, request) = source.ok_or_else(busy)?;
-                let bytes = scheduler::shuffle::read(repo, request, *id, *offset, block).await?;
+                let (catalog, request) = source.ok_or_else(busy)?;
+                let bytes =
+                    scheduler::shuffle::read(&catalog.repository, request, *id, *offset, block)
+                        .await?;
                 self.send(&bytes).await?;
             } else {
                 self.send(&STANDARD.decode(&part.data).map_err(|_| busy())?)
@@ -785,7 +802,7 @@ impl Worker {
         }
         let limit = match operation {
             Operation::Map { partitions, .. } => {
-                ((super::scan_plan::BUCKET_BYTES + 8) * partitions) as u64
+                (super::scan_plan::MAP_BYTES + 8 * partitions) as u64
             }
             _ => MAX_RESULT,
         };

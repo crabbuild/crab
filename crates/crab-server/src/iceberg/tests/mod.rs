@@ -937,9 +937,16 @@ async fn demo_server() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "disposable three-replica Spark and DataFusion qualification"]
+#[ignore = "disposable multi-replica Spark and DataFusion qualification"]
 async fn fleet_demo_server() {
-    crate::server::peer_e2e_tests::query_cluster(&[4 << 30; 2], async |h, _| demo(h).await).await;
+    let hosts = std::env::var("CRAB_ICEBERG_HOSTS")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(3);
+    assert!((2..=16).contains(&hosts));
+    crate::server::peer_e2e_tests::query_cluster(&vec![4 << 30; hosts - 1], async |h, _| {
+        demo(h).await
+    })
+    .await;
 }
 
 async fn demo(h: Harness) {

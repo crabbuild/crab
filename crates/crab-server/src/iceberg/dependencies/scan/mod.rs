@@ -628,7 +628,9 @@ impl Scan {
     }
 
     pub(in crate::iceberg) fn background_limit(&self, count: usize) {
-        let limit = (24u64 << 30).min((128u64 << 30) / count as u64);
+        // At maximum width a 1 TiB projected scan has 64 GiB per slot.
+        // Leave room for footers, frame headers and uneven file placement.
+        let limit = (72u64 << 30).min((1152u64 << 30) / count as u64);
         self.budget.scan_limit.store(limit, Ordering::Relaxed);
     }
 

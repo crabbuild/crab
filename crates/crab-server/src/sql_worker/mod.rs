@@ -136,7 +136,7 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
         return execute(query).await;
     }
     let limit = match operation {
-        Operation::Reduce { .. } => scan_plan::BUCKET_BYTES + 4,
+        Operation::Reduce { .. } => scan_plan::MAP_BYTES + 4,
         _ => MAX_RESULT,
     };
     exchange::run(query, &sql, &aliases, operation, || receive(limit)).await

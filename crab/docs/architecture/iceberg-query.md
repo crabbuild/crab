@@ -1,7 +1,7 @@
 # Server-side SQL for Crab Tables
 
 **Crab v2 preview, 18 December 2026.** Foreground and background queries
-can use up to 16 replicas for additive scalar scans and four for exchanges.
+can use up to 16 replicas for additive scalar scans and hash exchanges.
 See [scale qualification](iceberg-scale-qualification.md) for production gates.
 Dedicated worker pools and
 general distributed planning remain proposals. The
@@ -411,9 +411,9 @@ and emits offsets only for selected groups. The browser limits are separate.
 
 Planning reads count toward the task's 16,384 logical reads and 1 GiB per
 input. Distributed single-input scalar counts and integer sums have 2 GiB
-per foreground task. A background job divides 128 GiB equally across
-the chosen width, capped at 24 GiB per task. The worker pipe has an independent cumulative allowance of the
-same size. Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
+per foreground task. Each distributed background scalar task has 72 GiB.
+The worker pipe has an independent cumulative allowance of the same size.
+Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
 32 MiB and each group's expanded projected columns fit 64 MiB. Completed
 groups release their buffers before the next demand. The browser's separate
 whole-snapshot preview still admits at most 64 manifests and 64 live entries.
@@ -450,9 +450,9 @@ client and result delivery.
 ### Native distributed execution
 
 The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs)
-uses one coordinator and up to 15 peers for eligible single-input counts
-and integer sums. Hash exchanges still use at most four replicas. All
-servers need the same server build, catalog storage, account authority
+uses one coordinator and up to 15 peers for eligible single-input counts,
+integer sums and hash exchanges. All servers need the same server build,
+catalog storage, account authority
 and access to the same Repository Cells. The private mTLS request contains
 a repository UUID, attempt, task ordinal, destination generation and an
 optional assigned page of file paths, sizes and row counts. The peer obtains the statement and identity
@@ -527,7 +527,7 @@ logical fingerprint and consume committed Arrow buckets without reopening
 manifests or reconstructing delete masks. Each partition gets its own bounded
 read and transfer allowance. N tasks share the row limit. Per-group
 memory limits are unchanged. A 16-way scalar scan admits up to 32 GiB
-in the foreground or 128 GiB in the background before retries. A distributed partition
+in the foreground or 1,152 GiB in the background before retries. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
 - A single-table projection of ungrouped counts and integer sums uses
@@ -596,26 +596,33 @@ died resubmits the same request ID and body to collect the result. A new
 request can reclaim sealed scratch space. Normal release deletes the
 chunks. The maintenance loop reclaims abandoned work after expiry.
 
-Each mapper reserves 8 MiB per reducer in anonymous files through local
-staging. The worker writes one Arrow stream per alias to each bucket.
-It applies LZ4 when smaller and prefixes the decoded length. If every
-block fits 256 KiB, the Cell stores the bytes. Up to 3 KiB per receipt
-is inline, further limited to 24 KiB divided by the width above four slots.
-Larger Cell payloads use 96 KiB base64 chunks.
+Each mapper shares a 32 MiB local staging reservation across all buckets.
+One bucket may use all space left by the other streams. The worker writes
+one Arrow stream per alias to each bucket, including schema and framing in
+the allowance. It applies LZ4 when smaller and prefixes the decoded length.
+The server checks cumulative expansion before checkpointing the map.
 
-If any block exceeds 256 KiB, the mapper concatenates its blocks in
+The Cell stores blocks up to the smaller of 256 KiB and 1 MiB divided
+by the partition count. Each receipt may inline 3 KiB of encoded data,
+further limited to 24 KiB divided by the total number of slots across
+both stages. Larger Cell payloads use 96 KiB base64 chunks.
+
+If any block exceeds the per-part limit, the mapper concatenates all blocks in
 one [private staging object](../../../crates/crab-server/src/iceberg/scheduler/shuffle.rs).
 A verified conditional PUT precedes the atomic Cell receipt with a fresh
 object ID and per-block lengths and digests. Only the first accepted
 completion wins. The reducer reads its own range, verifies length and
 BLAKE3 before forwarding it to the worker, then requires exact decompression.
-A reducer can expand up to 32 MiB across four mappers. One hot key stays
-together and can still exceed the per-bucket limit.
+A reducer expands one mapper at a time, checks the schema and writes
+private IPC streams for DataFusion to read in batches. Each reducer reserves
+32 MiB per mapper for those files, up to 512 MiB in addition to the operator
+spill reservation. A hot key still belongs to a single reducer. CPU,
+scratch capacity, output skew or the mapper allowance can stop the job.
 
 For N partitions and M external mappers budget M PUTs, up to M readback
 GETs, M × N range GETs and M DELETEs on fenced release. There are no
 extra per-query HEADs or LISTs. Inline maps add none of these operations.
-At four slots the external payload is bounded by 128 MiB plus 64 bytes
+At 16 slots the external payload is bounded by 512 MiB plus 1,024 bytes
 of headers per attempt before retries. A failed write acknowledgement,
 lost release reply or interrupted cleanup can leave private objects under
 `table-uploads/shuffle-v1`. The existing staging sweep includes these
@@ -623,12 +630,12 @@ after seven days, subject to its 10,000-object listing limit. Monitor
 that prefix and orphan growth. Deferred or sealed jobs retain their
 objects for takeover until release or expiry.
 
-Reducer outputs fit 256 KiB each. Scalar outputs fit the smaller of
+Reducer and scalar outputs each fit the smaller of
 256 KiB and 1 MiB divided by the number of slots. The total raw reply
-budget stays at 1 MiB. The
-largest Cell-only exchange retains 4 MiB of map blocks and 1 MiB of
-results per query. Four simultaneous exchanges can use 20 MiB before
-base64 encoding, about 26.7 MiB encoded, plus metadata,
+budget stays at 1 MiB. The largest Cell-only exchange retains 16 MiB
+of map blocks and 1 MiB of
+results per query. Four simultaneous exchanges can use 68 MiB before
+base64 encoding, about 90.7 MiB encoded, plus metadata,
 durability overhead and transient serialization buffers. Normal release
 removes the chunks. Recovery needs no files from the failed host.
 

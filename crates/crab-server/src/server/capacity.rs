@@ -4,8 +4,7 @@ use crate::Result;
 const MAX_ACTIVE_CELLS: usize = 10_000;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
-const MAX_MAP_BYTES: u64 =
-    (crate::iceberg::scan_plan::BUCKET_BYTES * crate::iceberg::scan_plan::EXCHANGE_SLOTS) as u64;
+const MAX_MAP_BYTES: u64 = crate::iceberg::scan_plan::MAP_BYTES as u64;
 const FILE_DESCRIPTOR_RESERVE_MINIMUM: usize = 128;
 // A projection may hold hydration buffers, verified chunks, selected
 // Parquet data and decoded values until its reader and decoder finish.
