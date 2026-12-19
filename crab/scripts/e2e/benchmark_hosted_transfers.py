@@ -6,6 +6,7 @@ Output is JSONL. The storage proxy sees concurrent background activity.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -54,7 +55,7 @@ class Trace:
         self.origin.append((event["ts"], event["duration"], group, method,
                             event["bytes_read"], event["size"], clock))
 
-    def measure(self, label, actions):
+    def measure(self, label, actions, **context):
         barrier = threading.Barrier(len(actions), timeout=30)
 
         def sample(action):
@@ -74,7 +75,17 @@ class Trace:
         front = [row for row in self.front if start <= row[0] <= end]
         origin = [row for row in self.origin if start <= row[0] <= end]
         assert front and origin, label
+        if "round" in context:
+            # A no-op, negotiation or full-history upload would skew the comparison.
+            receive, = [row for row in front if row[2] == "git-receive-pack"]
+            assert receive[3] == 200 and not any(row[2] == "git-upload-pack" for row in front)
+            assert sum(row[4] for row in front) < 4096
+            puts = [row for row in origin if row[3] == "PUT"]
+            context["receive_put_ms"] = occupied_ms(puts, receive[0] - receive[1], receive[0])
+            context["before_http_ms"] = round(1000 * (min(row[0] - row[1] for row in front) - start), 2)
+            context["after_http_ms"] = round(1000 * (end - max(row[0] for row in front)), 2)
         print(json.dumps(dict(
+            **context,
             label=label, ms=samples, wall_ms=round(1000 * (end - start), 2),
             http_ms=occupied_ms(front, start, end), storage_ms=occupied_ms(origin, start, end),
             http=Counter(row[2] for row in front), statuses=Counter(row[3] for row in front),
@@ -90,7 +101,7 @@ class Trace:
         return sum(row[4] for row in front)
 
 
-def exercise(root, env, browser, credential, _restart, *, trace, scenario):
+def exercise(root, env, browser, credential, _restart, *, trace, scenario, build, turns):
     home, client = isolated_client(root, env)
     token = credential["token"].encode()
 
@@ -123,8 +134,8 @@ def exercise(root, env, browser, credential, _restart, *, trace, scenario):
         (writer / "log").write_text(str(number))
         return commit(writer, str(number))
 
-    def push(tool, label):
-        trace.measure(label, [lambda: run(writer, tool, "push", "origin", "main")])
+    def push(tool, label, **context):
+        trace.measure(label, [lambda: run(writer, tool, "push", "origin", "main")], **context)
 
     def update(path, tool, operation):
         flags = ["--ff-only"] if (tool, operation) == ("git", "pull") else []
@@ -140,6 +151,22 @@ def exercise(root, env, browser, credential, _restart, *, trace, scenario):
     for index in range(500):
         (writer / f"f{index}").write_bytes(random.Random(index).randbytes(8192))
     first = change(0)
+    if scenario == "tiny":
+        run(writer, "git", "push", "origin", "main")
+        # Compare the same client and history depth back to back. Rotate
+        # the first build each round to spread host and maintenance delays.
+        for number, tool in enumerate(("crab", "git", "git", "crab") * 3):
+            tip = change(format(number + 1, "x"))
+            for slot in range(turns.parties):
+                turns.wait()
+                if (number + slot) % turns.parties == build:
+                    push(tool, f"{tool}_push", build=build, round=number, slot=slot)
+            turns.wait()
+        verify = home / "verify"
+        clone(verify)()
+        verify_branches(verify, {"main": tip})
+        return
+
     push("git", "seed")
     if scenario in ("push", "negotiate"):
         # Both writers know the seed but none of the advertised tips when
@@ -266,11 +293,11 @@ def exercise(root, env, browser, credential, _restart, *, trace, scenario):
     git("fsck", "--strict", cwd=fresh)
 
 
-def hosted(root, env, binary, *, scenario, run_client):
+def hosted(root, env, binary, *, scenario, run_client, build, turns):
     trace = Trace()
     with counted_storage(root, env, trace) as traffic:
         hosted_round_trip(root, env, binary, run_client=run_client, observe=traffic.observe,
-                          benchmark=lambda *args: exercise(*args, trace=trace, scenario=scenario))
+                          benchmark=partial(exercise, trace=trace, scenario=scenario, build=build, turns=turns))
 
 
 if __name__ == "__main__":
@@ -280,6 +307,10 @@ if __name__ == "__main__":
     parser.add_argument("crab", type=Path)
     parser.add_argument("server", type=Path)
     scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--tiny", dest="scenario", action="store_const", const="tiny",
+                           help="Measure twelve one-byte fast-forwards split between Git and Crab")
+    parser.add_argument("--compare", nargs=2, type=Path, action="append", metavar=("CRAB", "SERVER"),
+                        help="Interleave another build with --tiny, in an isolated store (repeatable)")
     scenarios.add_argument("--branch-skew", dest="scenario", action="store_const", const="branch-skew",
                            help="Compare branch pushes before and after fetching a newer main")
     scenarios.add_argument("--push-only", dest="scenario", action="store_const", const="push",
@@ -287,7 +318,21 @@ if __name__ == "__main__":
     scenarios.add_argument("--negotiate", dest="scenario", action="store_const", const="negotiate",
                            help="Repeat --push-only with Git push negotiation on the stale clients")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.crab.resolve(strict=True), args.server.resolve(strict=True),
-             scenario=args.scenario, hosted=hosted)
+    if args.compare and args.scenario != "tiny":
+        parser.error("--compare requires --tiny")
+    builds = [(args.crab, args.server), *(args.compare or [])]
+    turns = threading.Barrier(len(builds), timeout=300)
+
+    def benchmark(index):
+        crab, server = builds[index]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                main(Path(directory), crab.resolve(strict=True), server.resolve(strict=True),
+                     scenario=args.scenario, hosted=partial(hosted, build=index, turns=turns))
+        except BaseException:
+            turns.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=len(builds)) as workers:
+        list(workers.map(benchmark, range(len(builds))))
     print(json.dumps(dict(verified=True)), flush=True)
