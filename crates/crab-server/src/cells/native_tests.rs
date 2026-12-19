@@ -1165,7 +1165,10 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     client.initialize(repository).await.unwrap();
     let other = submit(client, repository, &source.replace("hi", "different")).await;
     assert!(other.run.enrollment.is_none());
+    // Planning must not consume the only physical execution slot.
+    assert_eq!(other.permitted, [0].into());
     let row = submit(client, repository, source).await;
+    assert_eq!(row.permitted, [0].into());
     assert!(executor.authorizes(&row.run, unix_now_ms().unwrap()));
     assert!(!executor.authorizes(&row.run, expires));
     let mut moved = row.run.clone();
