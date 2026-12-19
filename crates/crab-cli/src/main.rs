@@ -1067,7 +1067,7 @@ enum DataCmd {
 
 #[derive(Subcommand)]
 enum StorageCmd {
-    /// Copy Xet and LFS dependencies between offline copies of the same Git snapshot.
+    /// Copy Xet and LFS dependencies or hand off a live Git repository.
     CopyContent(crab::cmd::fsck_store::CopyContent),
     /// Manage cloud provider credentials.
     #[command(subcommand)]

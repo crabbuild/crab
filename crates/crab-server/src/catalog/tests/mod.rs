@@ -691,13 +691,13 @@ async fn adopt_rejects_a_different_snapshot_before_creating_the_catalog_entry() 
         .await
         .unwrap();
     let result = catalog
-        .adopt_repository_at_state(
+        .adopt_repository_with(
             "team".into(),
             "project".into(),
             "team/project".into(),
             String::new(),
             vec![],
-            Some(&"0".repeat(64)),
+            Adoption::Offline(Some(&"0".repeat(64))),
         )
         .await;
     assert!(matches!(
@@ -707,6 +707,48 @@ async fn adopt_rejects_a_different_snapshot_before_creating_the_catalog_entry() 
         ))
     ));
     assert!(catalog.load().await.unwrap().0.repositories.is_empty());
+}
+
+#[tokio::test]
+async fn live_adoption_requires_current_direct_generation_and_preserves_authority() {
+    let catalog = catalog();
+    let layout = catalog
+        .root
+        .repository_layout(catalog.root.repository_prefix("team/project").unwrap());
+    let id = blake3::hash(b"team-project").to_hex().to_string();
+    crab_write::capsule_protocol::initialize(&layout, &id, "refs/heads/main")
+        .await
+        .unwrap();
+    let store = layout.store().inner();
+    let repo = layout.repo_prefix();
+    let direct = crab_coordination::PublicationHandoff::acquire(store, repo)
+        .await
+        .unwrap()
+        .commit(None, crab_storage::GLOBAL_PREFIX)
+        .await
+        .unwrap();
+    let adopt = |generation| {
+        catalog.adopt_repository_with(
+            "team".into(),
+            "project".into(),
+            "team/project".into(),
+            String::new(),
+            vec![],
+            Adoption::Live(generation),
+        )
+    };
+    assert!(matches!(
+        adopt(Uuid::now_v7()).await,
+        Err(CatalogError::Invalid(_))
+    ));
+    assert!(catalog.load().await.unwrap().0.repositories.is_empty());
+    adopt(direct.generation()).await.unwrap();
+    assert_eq!(
+        crab_coordination::PublicationRoot::load(store, repo)
+            .await
+            .unwrap(),
+        Some(direct)
+    );
 }
 
 #[tokio::test]

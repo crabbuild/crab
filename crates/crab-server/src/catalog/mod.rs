@@ -55,8 +55,8 @@ const MEMBERSHIP_AUDIT_RELATIVE_PREFIX: &str = ".crab/http-server/v1/audit/membe
 pub enum CatalogError {
     #[error("offline import recovery was cancelled")]
     RecoveryCancelled,
-    #[error("offline import coordination inspection failed")]
-    RecoveryCoordination(#[source] crab_coordination::CoordinationError),
+    #[error("repository coordination failed")]
+    RecoveryCoordination(#[from] crab_coordination::CoordinationError),
     #[error("durable import recovery evidence could not be read")]
     ImportJob(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("repository catalog storage failed")]
@@ -87,6 +87,14 @@ pub enum CatalogError {
     UpgradeRootMissing(#[source] StorageError),
     #[error("organization access publication lease failed")]
     AccessLease(#[source] crab_remote::publication::Error),
+}
+
+/// Proof required when registering an existing storage placement.
+pub enum Adoption<'a> {
+    /// The operator has stopped publication and GC.
+    Offline(Option<&'a str>),
+    /// The enrolled direct publisher remains authoritative until explicit activation.
+    Live(Uuid),
 }
 
 impl From<crab_remote::checkpoint::CheckpointError> for CatalogError {
@@ -1545,22 +1553,26 @@ impl CatalogStore {
         description: String,
         members: Vec<RepositoryMember>,
     ) -> Result<CatalogRecord, CatalogError> {
-        self.adopt_repository_at_state(owner, name, prefix, description, members, None)
-            .await
+        self.adopt_repository_with(
+            owner,
+            name,
+            prefix,
+            description,
+            members,
+            Adoption::Offline(None),
+        )
+        .await
     }
 
-    /// Adopt an offline repository, optionally requiring a specific capsule state digest.
-    ///
-    /// All writers and GC must remain stopped through catalog publication. The Git
-    /// view and the catalog are separate objects with no cross-store transaction.
-    pub async fn adopt_repository_at_state(
+    /// Verify a placement and register it without changing writer authority.
+    pub async fn adopt_repository_with(
         &self,
         owner: String,
         name: String,
         prefix: String,
         description: String,
         members: Vec<RepositoryMember>,
-        expected_state: Option<&str>,
+        adoption: Adoption<'_>,
     ) -> Result<CatalogRecord, CatalogError> {
         let record = CatalogRecord {
             id: Uuid::now_v7(),
@@ -1601,8 +1613,50 @@ impl CatalogStore {
         crate::config::validate_repository(&runtime)
             .map_err(|_| CatalogError::Invalid("repository record failed validation"))?;
         let layout = self.root.repository_layout(runtime.prefix);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        match adoption {
+            Adoption::Offline(expected) => {
+                self.verify_adoption(record, &layout, expected, &cancel)
+                    .await
+            }
+            Adoption::Live(generation) => {
+                // The server needs access only to its own scoped content. The
+                // shared repository claim prevents a cutover during validation.
+                crab_coordination::retain_for_handoff(
+                    layout.store().inner(),
+                    &[layout.global_prefix(), layout.repo_prefix()],
+                    &cancel,
+                    async |scoped| {
+                        let active = crab_coordination::PublicationRoot::load(
+                            layout.store().inner(),
+                            layout.repo_prefix(),
+                        )
+                        .await?;
+                        if !active.is_some_and(|root| {
+                            root.global() == crab_storage::GLOBAL_PREFIX
+                                && root.generation() == generation
+                        }) {
+                            return Err(CatalogError::Invalid(
+                                "standalone publication generation does not match",
+                            ));
+                        }
+                        self.verify_adoption(record, &layout, None, &scoped).await
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn verify_adoption(
+        &self,
+        record: CatalogRecord,
+        layout: &crab_storage::StoreLayout<crab_storage::Store>,
+        expected_state: Option<&str>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<CatalogRecord, CatalogError> {
         let view = crab_read::capsule_protocol::open_view(
-            &layout,
+            layout,
             crab_read::capsule_protocol::CapsuleReadLimits {
                 max_capsule_bytes: 2 * 1024 * 1024 * 1024,
                 max_frontier_bytes: 2 * 1024 * 1024 * 1024,
@@ -1616,7 +1670,7 @@ impl CatalogStore {
             ));
         }
         crab_read::capsule_protocol::verify_reachable_dependencies(
-            &layout,
+            layout,
             &view,
             crab_read::capsule_protocol::CapsuleDependencyLimits {
                 max_git_bytes: crate::integrity::MAX_DEPENDENCY_GIT_BYTES,
@@ -1626,16 +1680,21 @@ impl CatalogStore {
                     allocation_bytes: 64 * 1024 * 1024,
                 },
             },
-            &tokio_util::sync::CancellationToken::new(),
+            cancel,
         )
         .await?;
         // The deep scan can outlast a ref update. Recheck both the root and
         // visible ref transactions before registering the verified snapshot.
-        let root = crab_metadata::capsule_protocol::load_root(&layout).await?;
-        let current = crab_read::capsule_protocol::read_activity_from_root(&layout, &root).await?;
+        let root = crab_metadata::capsule_protocol::load_root(layout).await?;
+        let current = crab_read::capsule_protocol::read_activity_from_root(layout, &root).await?;
         if current.state_digest() != digest {
             return Err(CatalogError::Invalid(
                 "Git snapshot changed during adoption",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(CatalogError::Invalid(
+                "lost migration retention during adoption",
             ));
         }
         self.insert(record).await
