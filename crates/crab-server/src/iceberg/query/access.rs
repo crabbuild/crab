@@ -31,8 +31,7 @@ async fn policy(
     repo: &Repository,
     key: String,
 ) -> Result<IcebergCompute, CatalogError> {
-    let cell = app::repository_cell(server, repo).map_err(app_failure)?;
-    app::query_output(cell.client.query::<Get>(&cell.target, None, key).await).map_err(app_failure)
+    super::read::<Get>(server, repo, key).await
 }
 
 pub(in crate::iceberg) async fn allowed(

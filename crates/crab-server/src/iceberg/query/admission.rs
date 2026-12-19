@@ -1,5 +1,6 @@
 //! Bound the coordinator queue before contenders acquire Git read capacity.
-use super::{CatalogError, busy};
+use super::{CatalogError, Duration, Server, busy, read_admission};
+use crate::cells::runtime::SERVING_LEASE;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -43,6 +44,50 @@ impl Queue {
 }
 
 impl Ticket {
+    pub(super) async fn acquire(
+        &self,
+        server: &Server,
+        background: bool,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, read_admission::Admission), CatalogError> {
+        let pressure = &server.iceberg.pressure;
+        let queue = async {
+            loop {
+                if !server.accepts_query_work() || !pressure.ready(background).await {
+                    return Err(busy());
+                }
+                let worker = server
+                    .iceberg
+                    .queries
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| busy())?;
+                let bulk = read_admission::acquire_query(server).await.map_err(|_| {
+                    CatalogError::Unavailable("SQL read capacity is busy. Retry shortly.".into())
+                })?;
+                if !server.accepts_query_work() {
+                    return Err(busy());
+                }
+                // Pressure can change while awaiting a slot. Release both
+                // permits before sleeping so existing work can finish.
+                if !(pressure.stalled() || background && pressure.local_only()) {
+                    return Ok((worker, bulk));
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = server.cancellation.cancelled() => Err(busy()),
+            result = tokio::time::timeout(SERVING_LEASE + Duration::from_secs(2), queue) => {
+                result.map_err(|_| {
+                    tracing::warn!(stalled=pressure.stalled(), local_only=pressure.local_only(),
+                        slots=server.iceberg.queries.available_permits(), "Iceberg admission timed out");
+                    CatalogError::Unavailable("SQL admission timed out. Retry shortly.".into())
+                })?
+            }
+        }
+    }
+
     // Count only coordinators opening this repository. Slot waiters,
     // executing queries and peer workers cannot join the pending claim.
     pub(super) fn opening(&self, repo: Uuid) -> Result<(), CatalogError> {
@@ -77,6 +122,59 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn short_stalls_queue_without_occupying_worker_or_read_slots() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let pressure = &server.iceberg.pressure;
+        let slots = &server.iceberg.queries;
+        let workers = slots.available_permits();
+        let bulk = server.bulk_reads.available_permits();
+        let ticket = server
+            .iceberg
+            .coordinators
+            .enter(blake3::hash(b"actor"), None)
+            .unwrap();
+        pressure
+            .observe(tokio::time::sleep(Duration::from_secs(6)))
+            .await;
+        assert!(pressure.stalled());
+        let mut pending = std::pin::pin!(ticket.acquire(&server, true));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(
+            (
+                slots.available_permits(),
+                server.bulk_reads.available_permits()
+            ),
+            (workers, bulk)
+        );
+        let admission = pending.await.unwrap();
+        assert!(!pressure.local_only());
+        drop(admission);
+        server.shutdown_runtimes().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_honors_shutdown_and_bounds_worker_waits() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let slots = &server.iceberg.queries;
+        let _full = slots
+            .try_acquire_many(slots.available_permits() as u32)
+            .unwrap();
+        let ticket = server
+            .iceberg
+            .coordinators
+            .enter(blake3::hash(b"actor"), None)
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(ticket.acquire(&server, false).await.is_err());
+        assert_eq!(start.elapsed(), SERVING_LEASE + Duration::from_secs(2));
+        server.cancellation.cancel();
+        let start = tokio::time::Instant::now();
+        assert!(ticket.acquire(&server, false).await.is_err());
+        assert!(start.elapsed().is_zero());
+        server.shutdown_runtimes().await.unwrap();
+    }
 
     #[test]
     fn only_live_sibling_opens_can_delay_admission() {

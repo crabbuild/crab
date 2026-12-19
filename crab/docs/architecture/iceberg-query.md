@@ -196,11 +196,13 @@ on the deployment and compaction schedule.
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
   Each replica admits up to eight coordinators including waiters, two
   per account and three per organization across repositories. Accepted
-  contenders queue in arrival order for up to two seconds. Pressure,
-  queue saturation and timeouts return HTTP 503. The replica limits do
+  contenders have 12 seconds total to wait for coordination pressure
+  to clear and acquire a worker and a bulk read permit. Bulk read
+  admission can wait up to two seconds within this window. Queue
+  saturation, shutdown and timeouts can return HTTP 503. The replica limits do
   not enforce a fleet-wide CPU, scan or monetary budget.
   It shares bulk read admission and limits planning and execution to 45 seconds
-  in the foreground and 300 seconds with `?background=true`. It rechecks current access before dispatch and delivery.
+  in the foreground and 720 seconds with `?background=true`. It rechecks current access before dispatch and delivery.
   Disconnect cancels foreground work. Shutdown cancels both modes. A stale lease cannot release
   a successor or deliver output. A retry with changed inputs returns 409.
 - The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
@@ -218,7 +220,7 @@ on the deployment and compaction schedule.
   128 MiB operator pool and a private scratch directory with a 512 MiB
   spill reservation per native worker. Operators that support spill can
   use this directory. Other allocations can still fail. The
-  distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds in the foreground and 210 seconds for background SQL.
+  distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds in the foreground and 600 seconds for background SQL.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
@@ -297,13 +299,24 @@ per-phase percentiles would mix unrelated requests.
 The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
 times retained Git view capture and query ledger commands on each node.
 If an operation is pending after a quarter of the 10-second serving lease,
-fresh plans stay local for one lease interval.
+fresh plans stay local for one lease interval. After half a lease, the
+node also declines peer work and defers recovery admission. Public SQL
+requests with an account queue ticket wait through brief stalls without
+holding a worker or Git read permit. Foreground execution can proceed
+3.5 seconds after the last stall observation. A background submission waits
+for distributed execution to reopen so it does not lose its scan allowance
+to local fallback. The monitor refreshes these windows every quarter lease
+while the operation is outstanding. No timer runs when the node is idle.
 
-After half a lease, the
-node also declines new SQL and peer work with HTTP 503 and defers recovery
-admission. The monitor refreshes these windows every quarter lease while
-the operation is outstanding. Admission reopens 3.5 seconds after the last
-stall observation. No timer runs when the node is idle.
+History requests use the 32-slot catalog admission limit and can queue
+for a bulk read for two seconds, independently of worker slots. For a
+transient unavailable Cell response, read-only grant, task inspection
+and history lookups can issue up to two more reads after delays of
+250 ms and one second within a shared two-second retry window. These
+requests add no direct object writes or idle polling. Access denials,
+stale task ownership and missing runs are terminal. Only the Cell client
+can retry mutations using their existing identity. Check the server log
+for admission timeouts, peer acknowledgement failures and execution deadlines.
 
 Monitoring keeps the original future alive. Accepted tasks can checkpoint
 and release, and recovery uses its original partition plan. These are load
@@ -473,7 +486,17 @@ memory for server work. Each slot reserves 512 MiB for the worker and decode buf
 One quarter of the remaining per-slot allowance must cover the task
 frame, capped at 32 MiB. A 1 GiB profile declines delegated tasks.
 Foreground RPCs time out after ten seconds, or 35 seconds for assignment
-pages describing more than 1 GiB. Background RPCs have 240 seconds.
+pages describing more than 1 GiB. Background RPCs have 660 seconds.
+A peer can use up to 600 CPU seconds within that window. The coordinator
+has 720 seconds including planning, dispatch and final reduction. Each
+background participant sets the pinned Git operation's wall time to the
+same 720 seconds, including during recovery and when reopening a bound
+commit. [Git completion](../../../crates/crab-remote-git/src/operation/mod.rs)
+checks its deadline even if the final Git read happened before scanning.
+The ordinary five-minute Git limit would discard completed partitions.
+Object and byte limits do not change. Lease loss, an expired retry binding, access
+revocation, disconnect on foreground work or shutdown can still stop
+the job. A new owner cannot extend the original UUID's 15-minute window.
 The request body timeout stays at ten seconds. Only the active background
 coordinator can renew the 90-second attempt lease. Every 30 seconds it
 rechecks access and renews through the Cell. Peers check access and inspect

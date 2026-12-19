@@ -40,15 +40,30 @@ pub(crate) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError
 }
 
 pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcquireError> {
+    queued(server, Some(&server.dataset_reads)).await
+}
+
+pub(crate) async fn acquire_query(server: &Server) -> Result<Admission, TryAcquireError> {
+    queued(server, None).await
+}
+
+async fn queued(
+    server: &Server,
+    share: Option<&Arc<tokio::sync::Semaphore>>,
+) -> Result<Admission, TryAcquireError> {
     // Reserve the dataset share before competing for bulk capacity. A dataset
     // burst leaves slots available for ordinary bulk reads and metadata.
     let queued = async {
-        let dataset = server
-            .dataset_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| TryAcquireError::Closed)?;
+        let dataset = match share {
+            Some(slots) => Some(
+                slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TryAcquireError::Closed)?,
+            ),
+            None => None,
+        };
         let bulk = server
             .bulk_reads
             .clone()
@@ -64,7 +79,7 @@ pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcq
         Ok(Admission {
             _total: total,
             _bulk: Some(bulk),
-            _dataset: Some(dataset),
+            _dataset: dataset,
         })
     };
     tokio::select! {

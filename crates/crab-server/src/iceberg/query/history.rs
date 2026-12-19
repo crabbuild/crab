@@ -69,14 +69,13 @@ pub(in crate::iceberg) async fn read(
     let principal = access::require(&server, &repo, &principal).await?;
     let actor = app::actor(&principal).map_err(super::super::app_failure)?;
     let key = owner(&repo, &actor)?;
-    let _permit = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
-    let cell = app::repository_cell(&server, &repo).map_err(super::super::app_failure)?;
-    let (runs, ipc) = app::query_output(
-        cell.client
-            .query::<History>(&cell.target, None, (key, selection.result))
-            .await,
-    )
-    .map_err(super::super::app_failure)?;
+    // Bound queued polls separately from execution. A full SQL worker
+    // pool must never prevent a client from collecting a completed run.
+    let _ticket = server.iceberg.admit()?;
+    let _permit = read_admission::acquire_query(&server).await.map_err(|_| {
+        CatalogError::Unavailable("SQL history read capacity is busy. Retry shortly.".into())
+    })?;
+    let (runs, ipc) = super::read::<History>(&server, &repo, (key, selection.result)).await?;
     authorize(&Catalog {
         server,
         repository: repo,

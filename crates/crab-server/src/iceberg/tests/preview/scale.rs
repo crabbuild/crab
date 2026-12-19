@@ -1,11 +1,14 @@
 //! Opt-in native SQL checks with real HTTP, storage and child workers.
 use super::*;
-use crate::server::peer_e2e_tests::{query_cluster, query_cluster_on};
+use crate::iceberg::dependencies::{self, versions::Provider};
+use crate::server::peer_e2e_tests::query_cluster_on;
 use crab_storage::{Store, test_support::CountingObjectStore};
 use datafusion::arrow::{
     array::{Decimal128Array, Int64Array},
     ipc::reader::StreamReader,
 };
+use object_store::{ObjectStoreExt, local::LocalFileSystem};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 fn setting(name: &str, default: usize) -> usize {
@@ -17,22 +20,39 @@ fn setting(name: &str, default: usize) -> usize {
 async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwest::Response {
     let id = receipt["id"].as_str().unwrap();
     let history = format!("{root}/queries");
-    tokio::time::timeout(Duration::from_secs(315), async {
-        loop {
-            let rows = h.json(&history, cookie).await;
-            let row = rows
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["id"] == id)
-                .unwrap();
-            if row["state"] != "running" {
-                assert_eq!(row["state"], "completed", "{row}");
-                break;
+    tokio::time::timeout(
+        Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
+        async {
+            loop {
+                let response = h
+                    .http
+                    .get(format!("{}{history}", h.origin))
+                    .header("cookie", cookie)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "history: {}",
+                    response.text().await.unwrap()
+                );
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let rows: Value = response.json().await.unwrap();
+                let row = rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == id)
+                    .unwrap();
+                if row["state"] != "running" {
+                    assert_eq!(row["state"], "completed", "{row}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
+        },
+    )
     .await
     .unwrap();
     h.http
@@ -46,52 +66,133 @@ async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwes
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs tests/iceberg_physical.py corpus, native worker and local disk"]
-async fn physical_checksum() {
-    use crate::iceberg::dependencies::{self, versions::Provider};
-    use object_store::{ObjectStoreExt, local::LocalFileSystem};
-    use std::os::unix::fs::MetadataExt;
-    let dir = std::path::PathBuf::from(std::env::var_os("CRAB_ICEBERG_PHYSICAL_DIR").unwrap());
-    let files = setting("CRAB_ICEBERG_FILES", 400);
-    let hosts = setting("CRAB_ICEBERG_HOSTS", 8);
-    let runs = setting("CRAB_ICEBERG_RUNS", 1);
-    assert!(
-        (2..=16).contains(&hosts)
-            && (hosts..=4096).contains(&files)
-            && files.is_multiple_of(hosts)
-            && runs > 0
+#[ignore = "requires the native SQL worker"]
+async fn transient_pressure_preserves_one_submission_and_its_result() {
+    let (h, s3, key, cookie, path) =
+        query::tables(Harness::with_ci_key("iceberg-pressure").await).await;
+    query::publish_files(
+        &h,
+        &s3,
+        &key,
+        &format!("{path}/first"),
+        vec![parquet_rows(&[2, 3, 5])],
+        3,
+        1,
+    )
+    .await;
+    let root = "/api/repos/team/private/tables";
+    let pressure = &h.server.iceberg.pressure;
+    pressure
+        .observe(tokio::time::sleep(Duration::from_millis(5500)))
+        .await;
+    assert!(pressure.stalled());
+    let response = h
+        .write(
+            Method::POST,
+            &format!("{root}/query?background=true"),
+            &cookie,
+            json!({
+                "request_id": Uuid::now_v7(), "rev": "dev",
+                "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+                "sql":"SELECT count(*) FROM t"
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let receipt = response.json().await.unwrap();
+    let slots = h.server.bulk_reads.clone();
+    let held = slots
+        .clone()
+        .acquire_many_owned(slots.available_permits() as u32)
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(held);
+    };
+    let (download, ()) = tokio::join!(result(&h, root, &cookie, receipt), release);
+    let bytes = download.bytes().await.unwrap();
+    let row = StreamReader::try_new(bytes.as_ref(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
     );
-    let scratch = tempfile::tempdir_in(&dir).unwrap();
-    let local = Arc::new(LocalFileSystem::new_with_prefix(scratch.path()).unwrap());
-    let counter = Arc::new(CountingObjectStore::new(local.clone()));
-    let store = Store::new(Arc::new(Provider::physical(counter.clone())));
-    query_cluster_on(&vec![4 << 30; hosts - 1], store, async |h, _| {
-        let (h, _s3, key, cookie, path) = query::tables(h).await;
+    assert_eq!(
+        h.json(&format!("{root}/queries"), &cookie)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    h.close().await;
+}
+
+const ROWS_PER_FILE: i64 = 16 * 32768;
+
+struct Corpus {
+    dir: std::path::PathBuf,
+    local: Arc<LocalFileSystem>,
+    counter: Arc<CountingObjectStore>,
+    _scratch: tempfile::TempDir,
+}
+
+impl Corpus {
+    fn open() -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("CRAB_ICEBERG_PHYSICAL_DIR")?);
+        let scratch = tempfile::tempdir_in(&dir).unwrap();
+        let local = Arc::new(LocalFileSystem::new_with_prefix(scratch.path()).unwrap());
+        let counter = Arc::new(CountingObjectStore::new(local.clone()));
+        Some(Self {
+            dir,
+            local,
+            counter,
+            _scratch: scratch,
+        })
+    }
+
+    fn store(&self, delay: Duration) -> Store {
+        Store::new(Arc::new(Provider::physical(self.counter.clone(), delay)))
+    }
+
+    async fn publish(
+        &self,
+        h: &Harness,
+        key: &Key,
+        owner: &str,
+        url: &str,
+        files: std::ops::Range<usize>,
+    ) -> u64 {
         let repo = h
             .server
             .repositories
-            .get(&("team".into(), "private".into()))
+            .get(&(owner.into(), "private".into()))
             .unwrap();
-        let url = format!("{path}/first");
-        let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+        let (_, table) = call(h, key, Method::GET, url, None).await;
         let root = table["metadata"]["location"].as_str().unwrap();
-        let object = |location: &str| {
-            dependencies::key(repo.id, &repo.layout, root, location).unwrap()
-        };
+        let object =
+            |location: &str| dependencies::key(repo.id, &repo.layout, root, location).unwrap();
         let mut records = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut size = 0;
-        for i in 0..files {
+        for i in files {
             let name = format!("part-{i:04}.parquet");
-            let path = dir.join(&name);
+            let path = self.dir.join(&name);
             let meta = path.symlink_metadata().unwrap();
             assert!(meta.is_file() && seen.insert((meta.dev(), meta.ino())));
             assert!(
-                meta.blocks() * 512 >= 256 << 20
-                    && (256 << 20..=270 << 20).contains(&meta.len())
+                meta.blocks() * 512 >= 256 << 20 && (256 << 20..=270 << 20).contains(&meta.len())
             );
             let location = format!("{root}/data/{name}");
-            let link = local.path_to_filesystem(&object(&location)).unwrap();
+            let link = self.local.path_to_filesystem(&object(&location)).unwrap();
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::fs::hard_link(path, link).unwrap();
             size += meta.len();
@@ -102,8 +203,7 @@ async fn physical_checksum() {
             .map(|(path, n)| (path.as_str(), 1, 0, *n))
             .collect::<Vec<_>>();
         let manifest = format!("{root}/metadata/files.avro");
-        let rows = 16 * 32768;
-        let entries = manifest_records(&records, rows);
+        let entries = manifest_records(&records, ROWS_PER_FILE);
         let list = manifest_list_bytes(&manifest, entries.len() as i64, 0);
         let change = append(&table, 1, None);
         let listing = change["updates"][0]["snapshot"]["manifest-list"]
@@ -116,11 +216,36 @@ async fn physical_checksum() {
                 .await
                 .unwrap();
         }
-        let (status, body) = call(&h, &key, Method::POST, &url, Some(change)).await;
+        let (status, body) = call(h, key, Method::POST, url, Some(change)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        size
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs tests/iceberg_physical.py corpus, native worker and local disk"]
+async fn physical_checksum() {
+    crate::tests::server::init_test_tracing();
+    let corpus = Corpus::open().unwrap();
+    let files = setting("CRAB_ICEBERG_FILES", 400);
+    let hosts = setting("CRAB_ICEBERG_HOSTS", 8);
+    let runs = setting("CRAB_ICEBERG_RUNS", 1);
+    assert!(
+        (2..=16).contains(&hosts)
+            && (hosts..=4096).contains(&files)
+            && files.is_multiple_of(hosts)
+            && runs > 0
+    );
+    let delay = Duration::from_millis(setting("CRAB_ICEBERG_RANGE_DELAY_MS", 0) as u64);
+    let store = corpus.store(delay);
+    let counter = &corpus.counter;
+    query_cluster_on(&vec![4 << 30; hosts - 1], store, async |h, _| {
+        let (h, _s3, key, cookie, path) = query::tables(h).await;
+        let url = format!("{path}/first");
+        let size = corpus.publish(&h, &key, "team", &url, 0..files).await;
         let root = "/api/repos/team/private/tables";
         let head = h.json(&format!("{root}?rev=dev"), &cookie).await;
-        let total = files as i64 * rows;
+        let total = files as i64 * ROWS_PER_FILE;
         let mut transferred = 0u64;
         for run in 1..=runs {
             counter.reset();
@@ -192,8 +317,14 @@ async fn physical_checksum() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts three hosts and sustained concurrent query clients"]
 async fn two_repository_load() {
+    crate::tests::server::init_test_tracing();
     let duration = Duration::from_secs(setting("CRAB_ICEBERG_LOAD_SECONDS", 180) as u64);
-    query_cluster(&[4 << 30; 2], async |h, hosts| {
+    let corpus = Corpus::open();
+    let store = match &corpus {
+        Some(corpus) => corpus.store(Duration::ZERO),
+        None => Store::new(Arc::new(object_store::memory::InMemory::new())),
+    };
+    query_cluster_on(&[4 << 30; 2], store, async |h, hosts| {
         // Seed a second private namespace before either client publishes.
         let catalog = h.server.catalog.as_ref().unwrap();
         let prefix = catalog.root().repository_prefix("other").unwrap();
@@ -277,18 +408,17 @@ async fn two_repository_load() {
             let (status, body) =
                 call(&h, &key, Method::POST, &path, Some(create("events"))).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let value = 11 + i as i64;
-            let files = vec![parquet_rows(&vec![value; ROWS]); 3];
-            query::publish_files(
-                &h,
-                &s3,
-                &key,
-                &format!("{path}/events"),
-                files,
-                ROWS as i64,
-                3,
-            )
-            .await;
+            let url = format!("{path}/events");
+            let value = if let Some(corpus) = &corpus {
+                let first = i * 3;
+                corpus.publish(&h, &key, owner, &url, first..first + 3).await;
+                first as i64 * ROWS_PER_FILE
+            } else {
+                let value = 11 + i as i64;
+                let files = vec![parquet_rows(&vec![value; ROWS]); 3];
+                query::publish_files(&h, &s3, &key, &url, files, ROWS as i64, 3).await;
+                value
+            };
             let root = format!("/api/repos/{owner}/private/tables");
             let repo = h
                 .server
@@ -299,6 +429,9 @@ async fn two_repository_load() {
             let head = h.json(&format!("{root}?rev=dev"), &cookie).await;
             tenants.push((root, repo.id, cookie, csrf, head["commit"].clone(), value));
         }
+        if let Some(corpus) = &corpus {
+            corpus.counter.reset();
+        }
         let start = Instant::now();
         let run = async |index: usize| {
             let (root, repo, cookie, csrf, commit, value) = &tenants[index];
@@ -307,6 +440,18 @@ async fn two_repository_load() {
             let mut peers = 0u64;
             let mut reducers = 0u64;
             let mut saved = 0;
+            let mut fetched = 0u64;
+            let mut requests = 0u64;
+            let (rows, sum, count, group, scalar) = if corpus.is_some() {
+                let rows = 3 * ROWS_PER_FILE;
+                let sum = i128::from(rows) * i128::from(2 * value + rows - 1) / 2;
+                let group = format!("SELECT id, COUNT(*) AS n FROM t WHERE id = {value} GROUP BY id");
+                (rows, sum, 1, group, "SELECT count(event) AS n, sum(id) AS s FROM t")
+            } else {
+                let rows = 3 * ROWS as i64;
+                let group = "SELECT id, COUNT(*) AS n FROM t GROUP BY id".to_owned();
+                (rows, i128::from(value * rows), rows, group, "SELECT count(*) AS n, sum(id) AS s FROM t")
+            };
             while start.elapsed() < duration {
                 let n = samples.len();
                 if n > 0 && n.is_multiple_of(100) {
@@ -314,11 +459,7 @@ async fn two_repository_load() {
                 }
                 let background = n.is_multiple_of(10);
                 let grouped = (n + index) % 2 == 1;
-                let sql = if grouped {
-                    "SELECT id, COUNT(*) AS n FROM t GROUP BY id"
-                } else {
-                    "SELECT count(*) AS n, sum(id) AS s FROM t"
-                };
+                let sql = if grouped { group.as_str() } else { scalar };
                 let began = Instant::now();
                 let request = json!({
                     "request_id": Uuid::now_v7(),
@@ -375,6 +516,8 @@ async fn two_repository_load() {
                 )
                 .unwrap();
                 let scan = &inputs[0]["scan"];
+                fetched += scan["read_bytes"].as_u64().unwrap();
+                requests += scan["reads"].as_u64().unwrap();
                 replays += scan["task_replays"].as_u64().unwrap();
                 peers += scan["remote_tasks"].as_u64().unwrap();
                 reducers += scan["remote_reducers"].as_u64().unwrap();
@@ -389,9 +532,8 @@ async fn two_repository_load() {
                         .unwrap()
                         .value(0)
                 };
-                let rows = 3 * ROWS as i64;
                 if grouped {
-                    assert_eq!((long(0), long(1)), (*value, rows));
+                    assert_eq!((long(0), long(1)), (*value, count));
                 } else {
                     assert_eq!(long(0), rows);
                     assert_eq!(
@@ -400,7 +542,7 @@ async fn two_repository_load() {
                             .downcast_ref::<Decimal128Array>()
                             .unwrap()
                             .value(0),
-                        i128::from(value * rows)
+                        sum
                     );
                 }
                 samples.push(began.elapsed().as_millis());
@@ -416,8 +558,16 @@ async fn two_repository_load() {
                 percentile(95),
                 percentile(99)
             );
+            (fetched, requests)
         };
-        tokio::join!(run(0), run(1));
+        let (first, second) = tokio::join!(run(0), run(1));
+        if let Some(corpus) = &corpus {
+            let bytes = corpus.counter.response_bytes();
+            let counts = corpus.counter.counts();
+            eprintln!("physical load bytes={bytes} counts={counts:?}");
+            assert!(bytes >= first.0 + second.0 && bytes >= 6 * (256 << 20));
+            assert!(counts.body_requests() as u64 >= first.1 + second.1);
+        }
         h.close().await;
     })
     .await;

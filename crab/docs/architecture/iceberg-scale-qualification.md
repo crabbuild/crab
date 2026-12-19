@@ -124,6 +124,8 @@ inactivity. These results do not satisfy the 1 TiB or 24-hour gates below.
 
 ## Wide shuffle and physical scan qualification
 
+The following measurements predate the longer deadlines and queued SQL admission.
+
 All participants ran on one Mac. Each replica had a separate server context,
 mTLS transport and native worker subprocesses. The Cell and catalog used
 test storage. These are correctness and local throughput measurements.
@@ -191,6 +193,68 @@ trial as an availability guarantee. Reproduce with admission reason metrics
 on dedicated hosts. Separate repositories exercise account isolation but
 do not establish organization quotas, billing fairness or 24-hour stability.
 
+### Background deadlines and temporary pressure
+
+A longer coordinator deadline alone still failed the scan. All 15 peers
+returned unsuccessful responses near completion of a 363.516-second job.
+The underlying Git operation checked its own five-minute deadline when
+closing the pinned snapshot. A second issue was immediate refusal under
+brief coordination stalls or bulk-read contention. The [execution limits](iceberg-query.md#native-distributed-execution)
+and [admission behavior](iceberg-query.md#storage-pressure) describe the
+updated paths.
+
+- With 700 ms of extra latency per data request, the same 400-file
+  scan completed in 381.064 seconds after extending the background Git
+  operation. It read 110,027,124,800 bytes in 13,600 ranges with no data
+  HEADs or full GETs. All 15 peers acknowledged without replay. The saved
+  result returned count 209,715,200 and sum 21,990,232,450,662,400. The
+  artificial delay exercises deadlines and renewal, independent of disk speed.
+- A separate HTTP test injected a 5.5-second coordination stall, submitted
+  a background count, then occupied available bulk slots for 400 ms during
+  history polling. There was one run and its Arrow count was three.
+- The earlier ten-minute comparison with the small in-memory tables
+  completed 551 requests and replayed ten tasks. The earlier 503 was
+  intermittent. A history GET during development also returned 503 alongside
+  a cancelled Cellar actor task. The connection between those failures is
+  unproven. Capacity exhaustion, failed ownership checks and sustained
+  outages can still reject work.
+
+The disk-backed concurrent workload gives each private repository three
+different files and 1,572,864 rows. The clients alternate full-column
+counts and sums with selective single-key groups. The first and every
+tenth subsequent query save results. Both clients check the commit,
+numeric answer and isolation of each saved result without HTTP retries.
+Separate local test fleets share one host and volume. Within the
+three-replica fleet both accounts share the same admission and workers.
+
+Both concurrent trials below used the updated Git budget. The checksum
+fleet read the same 102.45 GiB of files as in the original test. Two
+unthrottled passes took 218.192 and 218.237 seconds. The separate
+700 ms delay trial finished in 397.562 seconds. Each pass returned
+the same exact count and sum, with 13,600 ranges, 15 acknowledged peer
+scans and zero replays. The delay applied only to the checksum fleet.
+
+| Concurrent checksum | Account | Queries | Saved | p50 / p95 / p99 (ms) |
+| --- | --- | ---: | ---: | --- |
+| Two unthrottled passes | First | 195 | 20 | 2,700 / 6,821 / 12,613 |
+| Two unthrottled passes | Second | 200 | 20 | 2,646 / 6,111 / 7,615 |
+| One delayed pass | First | 337 | 34 | 2,132 / 3,462 / 4,222 |
+| One delayed pass | Second | 336 | 34 | 2,047 / 3,294 / 4,186 |
+
+Each trial ran the two clients for 600 seconds. Across 1,068 verified
+queries there were no HTTP 503s or reported scan replays. All 108
+cross-account downloads were denied. During the unthrottled trial two
+reducer RPCs returned unsuccessful responses. A missing acknowledgement
+does not tell us whether reduction was repeated. The client tables
+accounted for 163,480,684,022 bytes in 21,575 ranges and 278,247,749,004
+bytes in 36,726 ranges respectively. Neither trial recorded data HEADs or
+whole-file GETs. These are local provider counts, including filesystem
+cache hits. A final 600-second small-table run completed 1,721 exact
+queries with 173 denied cross-account reads and no HTTP 503s or scan
+replays. The two clients recorded p99 latencies of 2,579 and 2,907 ms.
+The runs overlapped other work on the same Mac. They do not establish
+24-hour availability or a speedup over the baseline.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
@@ -211,6 +275,13 @@ CRAB_ICEBERG_FILES=400 CRAB_ICEBERG_HOSTS=16 cargo test -p crab-server --locked 
 CRAB_ICEBERG_LOAD_SECONDS=600 cargo test -p crab-server --locked --lib \
   iceberg::tests::preview::scale::two_repository_load -- --ignored --nocapture
 ```
+
+With the corpus available, run the last two commands concurrently to
+exercise disk contention. The two-account test uses the small in-memory
+fixture if `CRAB_ICEBERG_PHYSICAL_DIR` is unset. Set
+`CRAB_ICEBERG_RANGE_DELAY_MS=700` for the delayed checksum only. Use
+`iceberg::tests::preview::scale::transient_pressure` with the same test
+flags for the injected admission stall.
 
 Use `--files 4096` and `CRAB_ICEBERG_FILES=4096` on a sufficiently large
 volume for a 1 TiB input. `CRAB_ICEBERG_RUNS` repeats the query against the
@@ -278,8 +349,8 @@ and stale attempts without partial output.
 ## 2. Make long jobs fair, recoverable and pageable
 
 **Current limits.** [Foreground and background jobs](../../../crates/crab-server/src/iceberg/query/mod.rs)
-have 45 and 300 seconds respectively. Background jobs have 210 seconds of
-Unix worker CPU and 240 seconds per peer RPC. The owner renews a
+have 45 and 720 seconds respectively. Background jobs have 600 seconds of
+Unix worker CPU and 660 seconds per peer RPC. The owner renews a
 [90-second lease within the 15-minute retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs). The local queue admits two
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
