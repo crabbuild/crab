@@ -2871,11 +2871,19 @@ commit and verified that the removed PR's file was absent.
 | Candidates and publication, first trial | 8,176 (3,890) | 257 | 655 | 245 | 22 | 10,969,422 | 262,563 |
 | PRs and enrollment, repeat | 2,298 (791) | 203 | 472 | 155 | 18 | 2,448,652 | 214,252 |
 | Candidates and publication, repeat | 8,096 (3,852) | 256 | 649 | 242 | 22 | 10,861,532 | 262,003 |
+| PRs and enrollment, separate slot counts | 2,226 (753) | 201 | 473 | 147 | 18 | 2,357,649 | 214,412 |
+| Candidates and publication, separate slot counts | 8,845 (4,178) | 284 | 669 | 260 | 22 | 11,827,349 | 263,811 |
 
 Each portion limits combined GETs and HEADs to 32,768, PUTs to 3,072,
 LISTs and DELETEs to 1,024 each, reads to 128 MiB and writes to 16 MiB.
-All 12 cgroups showed two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
-Each trial reported 16 missing wake-source warnings. Containers and
+The first two trials each reported 16 missing wake-source warnings.
+
+A mixed planning and execution test then exposed a blocked approved job.
+With separate slot counts, the [enrollment test](../../../crates/crab-server/src/cells/native_tests.rs)
+observed both permits and an open intent for only the approved run.
+The live queue scenario passed again in 119.61 seconds with 15 missing
+wake-source warnings. Across all three trials, the 18 observed cgroups
+showed two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs. Containers and
 observed cgroups disappeared. The operator removed empty test bridges.
 
 Still qualify priority changes and base advances during live native work,
