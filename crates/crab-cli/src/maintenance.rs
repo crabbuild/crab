@@ -47,9 +47,9 @@ impl GcGlobalWriterLease {
     }
 }
 
-/// Renewable shared writer admission for one global and one repository domain.
+/// Renewable repository admission, with shared storage protected for Xet writes.
 pub(crate) struct GcWriterLeases {
-    global: GcFenceLeaseWithHeartbeat,
+    global: Option<GcFenceLeaseWithHeartbeat>,
     repo: GcFenceLeaseWithHeartbeat,
     operation_cancel: CancellationToken,
 }
@@ -70,19 +70,44 @@ impl GcWriterLeases {
         )
         .await
         .map_err(CrabError::from)?;
-        // Both domains must renew for the whole publication.
+        Ok(Self::renewing(Some(global), repo, cancel))
+    }
+
+    /// A plain ref update can race cutover but never uploads shared content.
+    pub(crate) async fn acquire_git(
+        store: &Store,
+        global_domain: &str,
+        repo_domain: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        check_cancelled(cancel)?;
+        let repo = GcFenceLease::acquire_git_writer(
+            store.inner(),
+            global_domain,
+            repo_domain,
+            GC_FENCE_TTL,
+        )
+        .await?;
+        Ok(Self::renewing(None, repo, cancel))
+    }
+
+    fn renewing(
+        global: Option<GcFenceLease>,
+        repo: GcFenceLease,
+        cancel: &CancellationToken,
+    ) -> Self {
         let renewing = |lease: GcFenceLease| GcFenceLeaseWithHeartbeat {
             heartbeat: GcFenceHeartbeat::spawn(&lease, cancel.clone(), GC_FENCE_TTL / 3),
             lease,
         };
-        Ok(Self {
-            global: renewing(global),
+        Self {
+            global: global.map(renewing),
             repo: renewing(repo),
             operation_cancel: cancel.clone(),
-        })
+        }
     }
 
-    /// Drain cooperative work before releasing both GC admissions.
+    /// Drain cooperative work before releasing GC admission.
     ///
     /// Work must check its cancellation token before starting publication. Once
     /// started, storage requests must finish before cleanup, including on loss.
@@ -102,7 +127,7 @@ impl GcWriterLeases {
         }
     }
 
-    /// Stop both heartbeats and release both admissions.
+    /// Stop heartbeats and release all admissions.
     pub(crate) async fn release(self) -> Result<()> {
         self.release_with(false).await
     }
@@ -117,8 +142,13 @@ impl GcWriterLeases {
 
     async fn release_with(self, committed: bool) -> Result<()> {
         let cancelled = self.operation_cancel.is_cancelled();
-        let (repo_result, global_result) =
-            tokio::join!(self.repo.release(committed), self.global.release(committed));
+        let global = async {
+            match self.global {
+                Some(lease) => lease.release(committed).await,
+                None => Ok(()),
+            }
+        };
+        let (repo_result, global_result) = tokio::join!(self.repo.release(committed), global);
         repo_result?;
         global_result?;
         if cancelled {

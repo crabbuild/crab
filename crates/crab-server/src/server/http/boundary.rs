@@ -176,7 +176,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let catalog_request = server.billing.is_none()
         && delegated.is_none()
         && crate::iceberg::is_catalog_path(request.uri().path());
-    let git_request = crate::git::transport_tail(request.uri().path()).is_some();
+    let git_tail = crate::git::transport_tail(request.uri().path());
+    let git_request = git_tail.is_some();
+    let git_read = matches!(git_tail, Some("git-upload-pack" | "info/lfs/objects/batch"));
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
             || crate::auth::scim::machine_path(request.uri().path())
@@ -507,12 +509,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
-    let writes_repository = unsafe_method
-        && !matches!(
-            crate::git::transport_tail(request.uri().path()),
-            Some("git-upload-pack" | "info/lfs/objects/batch")
-        )
-        && !public_account_action(request.method(), request.uri());
+    let writes_repository =
+        unsafe_method && !git_read && !public_account_action(request.method(), request.uri());
     if (writes_repository || principal.is_local())
         && !denied
         && !rejected_mutation
@@ -582,9 +580,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     );
     request.extensions_mut().insert(principal.clone());
     let dispatch = Instant::now();
-    // SQL uses POST for the request body. Its private retry ledger cannot
-    // enqueue a webhook, so waking the sender only writes an empty claim.
-    let wake_webhooks = unsafe_method && !crate::iceberg::browser::is_query(&request);
+    // Git negotiation, LFS batch and SQL use POST for reads. Waking the
+    // sender for each round would write empty claims to the Repository Cell.
+    let wake_webhooks = unsafe_method && !git_read && !crate::iceberg::browser::is_query(&request);
     let mut response = if bad_credentials {
         crate::github::bad_credentials()
     } else if let Some(response) = authentication_refusal {

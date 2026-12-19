@@ -107,6 +107,62 @@ async fn native_http_push_publishes_exact_objects_and_rejects_rewrites_atomicall
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn disjoint_pushes_publish_while_a_reader_fetches_the_previous_tip() {
+    let (store, gate) = hold_policy_lease("concurrent/team/repo");
+    let server = catalogued_server(StorageRoot::memory(store, "concurrent")).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/team/repo.git", listener.local_addr().unwrap());
+    let app = router(server.clone());
+    let http = tokio::spawn(axum::serve(listener, app).into_future());
+    let writer = tempfile::tempdir().unwrap();
+    let reader = tempfile::tempdir().unwrap();
+    let path = writer.path();
+    success(path, &["init", "-b", "main", "--object-format=sha1", "."]).await;
+    std::fs::write(path.join("file"), "base").unwrap();
+    success(path, &["add", "file"]).await;
+    success(path, &["commit", "-m", "base"]).await;
+    let base = success(path, &["rev-parse", "HEAD"]).await;
+    success(path, &["push", &url, "main", "main:refs/heads/side"]).await;
+    success(reader.path(), &["clone", &url, "."]).await;
+    std::fs::write(path.join("file"), "next").unwrap();
+    success(path, &["commit", "-am", "next"]).await;
+    let next = success(path, &["rev-parse", "HEAD"]).await;
+
+    gate.arm();
+    let push = async |branch: &str| {
+        success(path, &["push", &url, &format!("main:refs/heads/{branch}")]).await
+    };
+    let overlap = async {
+        gate.reached().await;
+        let read = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.receives.len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("second push did not overlap the held publication");
+            success(reader.path(), &["fetch", "origin"]).await;
+            assert_eq!(
+                success(reader.path(), &["rev-parse", "origin/main"]).await,
+                base
+            );
+            gate.resume();
+        };
+        tokio::join!(push("side"), read);
+    };
+    tokio::join!(push("main"), overlap);
+    success(reader.path(), &["pull", "--ff-only"]).await;
+    for name in ["HEAD", "origin/side"] {
+        assert_eq!(success(reader.path(), &["rev-parse", name]).await, next);
+    }
+    success(reader.path(), &["fsck", "--strict"]).await;
+    http.abort();
+    let _ = http.await;
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_receive_exceeds_the_default_repository_budget() {
     let server = fixtures::fixture().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -674,9 +674,8 @@ pub(crate) async fn advertise(
     {
         return Err(ReceiveError::NotFound);
     }
-    let refs = entry
-        .advertised_refs()
-        .await?
+    let advertised = entry.advertised_refs().await?;
+    let refs = Arc::unwrap_or_clone(advertised)
         .entries
         .into_iter()
         .map(|reference| (reference.name, reference.target))
@@ -734,7 +733,7 @@ pub(crate) async fn receive(
     check_cancelled(&server.cancellation)?;
     let internal_import = principal.import_grant().is_some();
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_git_transfer(&cancel).await?;
     let _guard = cancel.clone().drop_guard();
     let worker_cancel = cancel.clone();
     let worker_server = Arc::clone(&server);

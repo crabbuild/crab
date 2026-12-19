@@ -178,9 +178,10 @@ class Browser:
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
                       benchmark=None, observe=None):
     with contextlib.ExitStack() as stack:
-        def run(*args, data=None):
-            return subprocess.check_output(args, cwd=root, env=env, input=data,
-                                           stderr=subprocess.PIPE, timeout=120)
+        def run(*args, cwd=root, data=None):
+            runner = run_client if args[0] == "crab" else subprocess.run
+            return runner(args, cwd=cwd, env=env, input=data, capture_output=True,
+                          timeout=120, check=True).stdout
 
         def start(*args, stdout=subprocess.DEVNULL):
             child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout,
@@ -321,6 +322,21 @@ state_key_file = "{root}/state"
   fail_duration 3s
   lb_try_duration 2s
  }}"""
+        recovery_proxy = ""
+        if scenario == "interop":
+            import hosted_interop
+            # A fresh clone must never satisfy a pointer from the original bucket.
+            recovered_endpoint = f"http://127.0.0.1:{port()}"
+            recovery_proxy = f"""{recovered_endpoint} {{
+ bind 127.0.0.1
+ @destination path /{hosted_interop.RECOVERED_BUCKET} /{hosted_interop.RECOVERED_BUCKET}/*
+ handle @destination {{
+  reverse_proxy {env["AWS_ENDPOINT_URL"]}
+ }}
+ handle {{
+  respond 403
+ }}
+}}"""
         access_log = "log {\n  output stdout\n  format json\n }" if observe else ""
         (root / "Caddyfile").write_text(f'''{{
  admin off
@@ -332,6 +348,7 @@ state_key_file = "{root}/state"
  {access_log}
 {drop_created} reverse_proxy {upstream}
 }}
+{recovery_proxy}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
         server = [binary, "--config", root / "server.toml"]
@@ -356,6 +373,9 @@ state_key_file = "{root}/state"
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.3)
+
+        if scenario == "interop":
+            initial, original, prepared = hosted_interop.seed(root, run, server, env["AWS_ENDPOINT_URL"])
 
         app = serve()
         run(*server, "cells", "initialize-directory")
@@ -419,6 +439,26 @@ state_key_file = "{root}/state"
             benchmark(root, env, browser, credential, restart)
             return
         credential = browser.sign_in(issuer, origin)
+        if scenario == "interop":
+            def migrate(phase, generation=None):
+                return hosted_interop.migrate(root, run, phase, generation)
+
+            def restore(tips):
+                assert tips[0] == initial
+                app.terminate()
+                assert app.wait(timeout=120) == 0
+                # SIGTERM preserves ownership. Allow SERVING_LEASE in
+                # cells/runtime.rs to expire before starting an offline writer.
+                expires = time.monotonic() + 10
+                hosted_interop.offline(root, run, tips, env["AWS_ENDPOINT_URL"], recovered_endpoint)
+                time.sleep(max(0, expires - time.monotonic()))
+                hosted_interop.rebuild(run, server, env["AWS_ENDPOINT_URL"], original)
+                # Restore the catalog and Cells from the same object root on an empty disk.
+                configure(root / "server.toml", public, private, root / "replacement")
+                serve()
+
+            return exercise(root, env, browser, credential, scenario=scenario,
+                            run_client=run_client, restore=restore, migration=(prepared, migrate))
         if scenario in ("collaboration", "repo-admin", "discussions", "discovery", "planning", "releases"):
             from hosted_collaboration import collaborate
             bob = Browser(root, host)
@@ -458,7 +498,7 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario, run_client, failover=None):
+def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None):
     token = credential["token"]
     credentials = [token.encode(), b"X-Amz-Signature="]
     home, client = isolated_client(root, env)
@@ -496,6 +536,9 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
     def revoke(record):
         browser.request("/api/personal-access-tokens/" + record["id"], {}, "DELETE")
 
+    if scenario == "interop":
+        from hosted_interop import exercise_interop
+        return exercise_interop(home, run, cli, browser, restore, *migration)
     if scenario in ("team", "failover"):
         from hosted_team import exercise_team
 

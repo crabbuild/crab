@@ -269,9 +269,23 @@ impl<'a> Client<'a> {
         safe_prefix(bytes, self.token.as_bytes())
     }
 
+    pub async fn stored_content(&self, path: &str) -> Result<()> {
+        let media = "application/octet-stream";
+        let response = self
+            .authorized(Method::GET, path)
+            .header(reqwest::header::ACCEPT, media)
+            .timeout(Duration::from_mins(30))
+            .send()
+            .await?;
+        let (response, _) = self.checked(response, Some(StatusCode::OK), Some(media), false)?;
+        let size = response
+            .content_length()
+            .ok_or(Error::Invalid("Missing stored file size"))?;
+        self.write_blob(response, size).await
+    }
+
     pub async fn blob(&self, path: &str) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-        let (mut response, _) = self
+        let (response, _) = self
             .request(
                 Method::GET,
                 path,
@@ -280,13 +294,17 @@ impl<'a> Client<'a> {
                 Some("application/octet-stream"),
             )
             .await?;
+        self.write_blob(response, 256 * 1024 * 1024).await
+    }
+
+    async fn write_blob(&self, mut response: reqwest::Response, mut remaining: u64) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
         let mut output = tokio::io::stdout();
         let mut pending = Vec::new();
-        let mut remaining = 256 * 1024 * 1024usize;
         while let Some(chunk) = response.chunk().await? {
             remaining = remaining
-                .checked_sub(chunk.len())
-                .ok_or(Error::Invalid("File exceeds 256 MiB"))?;
+                .checked_sub(chunk.len() as u64)
+                .ok_or(Error::Invalid("File exceeds download limit"))?;
             pending.extend_from_slice(&chunk);
             let ready = self.verified_prefix(&pending)?;
             output.write_all(&pending[..ready]).await?;

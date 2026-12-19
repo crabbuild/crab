@@ -132,7 +132,9 @@ report the selected remote, changed path count and native hydration count.
   hydration policy apply. Pull hydrates changed pointers from the selected
   fetch remote even if `crab.toml` lists a different bucket. Use
   `--no-hydrate` to skip that step. Selective hydration and chunk-index
-  sync are direct storage features.
+  sync are direct storage features. On this remote, `git fetch origin`
+  updates remote-tracking refs via the Crab helper. `crab fetch` prewarms
+  file content for the current checkout.
 - Use `crab repo clone team/models` for server shorthand. A relative path
   in `crab clone team/models` remains local. URLs without a matching
   Crab Server login use ordinary Git authentication. A rejected saved
@@ -193,6 +195,8 @@ Use `crab push` after resolving the failure.
 Use `crab auth setup-git` for
 ordinary Git outside the CLI. Direct Crab/Xet pointers depend on their own
 store. Copying a pointer alone cannot migrate a dataset to Crab Server.
+For a native repository moving to managed hosting, see
+[Git storage and recovery](../../crab-server/docs/git.md#git-storage-and-recovery).
 
 ## Browse hosted files
 
@@ -210,8 +214,21 @@ crab repo read-file src/lib.rs -R team/tools --ref "$commit" > lib.rs
 Omit the path to list the root. For names that cannot be represented as
 UTF-8, pass the entry's `path_hex` to `--path-hex` instead of a path.
 
-`read-file` streams raw bytes to stdout, up to the server's 256 MiB limit.
-It rejects `--json`. Check the exit code before using a redirected file.
+By default, `read-file` streams the Git blob, including any pointer text,
+up to the server's 256 MiB Git object limit. To download a stored file
+through Crab Server, pass a full commit ID and the pointer format.
+
+```sh
+crab repo read-file weights.xet -R team/tools --ref "$commit" --content xet > weights.xet
+crab repo read-file model.bin -R team/tools --ref "$commit" --content lfs > model.bin
+```
+
+Use `xet` for native Crab pointers and `lfs` for Git LFS pointers, including
+those published through the `crab-xet` transfer adapter. The server checks
+the repository grant and resolves the pointer at that commit and path.
+No bucket credentials are needed. Stored downloads stream to stdout with a
+30-minute deadline. The wrong format or a moving ref fails. Both modes
+reject `--json`. Check the exit code before using a redirected file.
 An interrupted download can leave a partial file.
 
 ## Search and check personal work

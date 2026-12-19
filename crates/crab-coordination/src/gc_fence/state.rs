@@ -54,6 +54,20 @@ pub(super) struct Control {
     pub sweep: Option<Holder>,
     #[serde(deserialize_with = "required_option")]
     pub acquisition: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "publication"
+    )]
+    pub publication: Option<PublicationRoot>,
+}
+
+// An absent field is an unenrolled repository. Explicit null must never
+// silently restore unrestricted admission.
+fn publication<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<PublicationRoot>, D::Error> {
+    PublicationRoot::deserialize(de).map(Some)
 }
 
 impl Control {
@@ -66,11 +80,15 @@ impl Control {
             ready: false,
             sweep: None,
             acquisition: None,
+            publication: None,
         }
     }
 
     pub fn validate(&self, path: &str) -> Result<()> {
         validate_identity(path, self.schema_version, &self.incarnation)?;
+        if let Some(root) = &self.publication {
+            root.validate(path)?;
+        }
         if !self.ready && self.sweep.is_some() {
             return Err(malformed(path, "uninitialized fence has a sweep holder"));
         }

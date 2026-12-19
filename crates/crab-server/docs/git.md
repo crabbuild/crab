@@ -1,5 +1,124 @@
 # Git transport
 
+## Git storage and recovery
+
+Git and the signed-in Crab CLI speak Git over HTTPS. The client sends ref
+commands and a Git pack. Crab Server validates the update, prepares the
+capsule and uploads its immutable objects. The Repository Cell decides the
+exact update under the owner epoch. Publication makes the refs visible in
+object storage before the server reports success. An uploaded pack alone
+cannot advance a branch. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
+describes how an owner resolves an interrupted decision.
+
+The direct `crab://` helper reads the same capsule-v2 repository from its
+physical storage prefix. Clone and fetch resolve the committed refs and
+install Git objects locally. Pull then integrates the fetched history.
+The operator must use the actual catalog placement under `storage.url`.
+Renaming a repository can leave its storage prefix unchanged.
+
+| What needs recovery? | Required source |
+| --- | --- |
+| Git refs, commits, trees and blobs | The consistent repository view, including its root, ref heads, transaction records, capsules, checkpoints and referenced packs |
+| Large file contents | The referenced LFS objects or Crab shards and xorbs. Shared objects can live outside the repository prefix |
+| Git browse history and attribution | A verified Git snapshot. Background maintenance can rebuild the [derived projection](browse-projection.md) |
+| Repository identity, grants, pending decisions, issues and reviews | Durable [Cellar state](../CELLAR.md#object-storage-layout), including the catalog. Git history alone cannot reproduce these records |
+
+For a replacement node with `cells.durability = "object"`, preserve the
+complete storage root, deployment configuration and keys. Cellar restores
+its durable state into the new local data directory. For an offline Git-only restore,
+stop direct writers and [adopt the existing repository](development.md#create-or-adopt-repositories)
+with explicit grants. Adoption verifies dependencies and initializes an
+empty collaboration Cell. Never initialize a replacement Cell over a missing
+catalog-ready repository.
+
+Keep managed writes on HTTPS. Direct bucket writes bypass branch rules,
+Cell decisions and webhook reservations. Use scoped storage access for
+operator recovery only.
+
+### Switch publication while serving reads
+
+Use the [live handoff procedure](../../crab-cli/docs/storage.md#hand-off-a-live-repository)
+when the managed and direct remotes share the same physical repository.
+Stage a new server with `repository adopt --from-generation` while the
+standalone writer serves traffic. Check HTTPS reads before activation.
+The object-store writer gate blocks a switch while a publication or
+unresolved Cell decision holds the repository. Activation changes the
+authorized shared prefix and generation together. Clients still need
+the active remote and its credentials. The command never redirects clients
+or changes bucket policy.
+
+To return to standalone, reverse the transfer while Crab Server is up.
+Retain the catalog and Cells to resume the same managed identity later.
+Use offline recovery when the bucket or physical Git prefix changes.
+
+### Recovering large files
+
+For a repository-only restore, stop writers and garbage collection. Take a
+consistent copy of the canonical Git data and its dependencies across all
+reachable history, including older versions and other branches. In the
+table, `repo` is the physical repository prefix and `shared` is the shared
+content prefix. Preserve the suffix after each prefix.
+
+| Git representation | Objects to restore |
+| --- | --- |
+| Native Crab/Xet pointer | Git capsule pointer catalog plus its referenced `shared/shards/` and `shared/xorbs/` bodies |
+| Git LFS pointer, including uploads via `crab-xet` | `repo/lfs/objects/aa/bb/<sha256>` for each referenced object, where `aa` and `bb` encode the first two bytes of the hash |
+
+An unscoped direct store uses bucket-level `.crab/` for `shared`. Crab Server
+uses `storage.url/.crab/`. When changing roots, place the required shared
+objects under the destination root before adoption. Keep shared buckets
+isolated by copying only the repository's authorized dependencies. The server
+does not search outside its configured root. A copy of `v2/` alone can retain
+the Git history while losing the data behind pointers.
+
+For example, a standalone repository at `s3://example/repositories/team/project`
+can become a managed repository under `storage.url = "s3://example/repositories"`.
+Here the Git and LFS paths stay in place and the Xet root changes. For an offline restore, stop the
+service, direct writers and GC. Follow the [offline copy procedure](../../crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+with operator storage credentials, then pin adoption to its result.
+
+```sh
+set -eu
+report=$(crab storage copy-content \
+  --from-root s3://example --from-prefix repositories/team/project \
+  --to-root s3://example/repositories --to-prefix team/project --json)
+state=$(printf '%s' "$report" | jq -er '.data.state_digest')
+crab-server --config server.toml repository adopt \
+  --owner team --name project --prefix team/project \
+  --members-file members.toml --expected-state "$state"
+```
+
+Revoke direct write access before starting managed writes. The server can
+also adopt an already complete snapshot independently of the CLI. It verifies
+the reachable objects before publishing the catalog entry. A missing shard,
+xorb or historical LFS object blocks adoption. Restore the missing bytes
+from backup and retry. Verify commit IDs and file contents from a clean client.
+A Git checkout uses Git LFS for LFS pointers. For native pointers, use
+[`crab repo read-file --content xet`](../../crab-cli/docs/repositories.md#browse-hosted-files)
+with a full commit ID. Use `--content lfs` for a pinned LFS download.
+Each command issues one authenticated HTTPS GET for the selected path.
+The server reuses the [download](downloads.md) reader. Budget for the
+Git snapshot and pointer lookup, then the LFS payload or the selected shard
+and xorb reads. Native reads also publish temporary retention metadata
+to protect against concurrent garbage collection. Downloads create no
+additional permanent copy of the payload.
+
+Run the [interoperability scenario](../../../crab/scripts/e2e/hosted_interop.py)
+on isolated RustFS with the [development prerequisites](development.md#meet-the-prerequisites),
+Git, Git LFS, the AWS CLI, Caddy and OpenSSL. The fixture publishes directly,
+stages HTTPS reads, switches writers in both directions and rejects retired
+writers. It adds native Xet data and another LFS version between preparation
+and activation. It compares native
+Xet bytes and three LFS versions after offline recovery in another bucket,
+a cold restart and separate adoption without browse indexes. The recovered
+CLI clone can access only the destination bucket. The scenario also checks
+an unrelated xorb, missing content, retries and stale snapshots.
+
+```sh
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py \
+  target/debug/crab target/debug/crab-server --interop
+```
+
 ## Git HTTP reads
 
 The Clone menu exposes `/git/{owner}/{name}.git`. Git uses protocol version 2 for ref discovery, shallow and deepen requests, object filters, and pack streaming.
@@ -114,12 +233,18 @@ browse indexes. An import fetch uses its pinned capture. Discovery never
 authorizes an object request. Fetch still opens the verified repository and
 checks visibility.
 
+Concurrent `ls-refs` and push advertisements on the same repository owner
+can share a capture if they join before the first storage read. Each request
+still applies its own visibility scope and protocol options. A request arriving
+during a capture starts a new group. Git negotiation and LFS batch requests
+do not wake the webhook sender.
+
 Upload command parsing and receive advertisements share a per-process
 limit. Requests can wait up to two seconds for a slot before the server
 buffers the upload body or advertises refs. Fetch releases that slot after
 parsing and must acquire a deployment transfer ticket before planning or
-streaming. It has a separate two-second capacity wait. Exhausting either
-wait returns HTTP 429.
+streaming. Fetch and push share a separate two-second capacity wait. Push
+waits before reading or staging the pack. Exhausting either wait returns HTTP 429.
 
 For successive fetch requests on the same replica, a released ticket can
 remain available locally for 150 ms, within two seconds of acquisition.
@@ -481,11 +606,18 @@ Receive   Authenticate → spool → parse
 Protect   Ref leases → GC fences → pin snapshot
 Prepare   Quarantine → validate → plan pack and visibility
 Upload    Prove dependencies → write immutable objects
-Commit    Recheck policy → commit journal marker
-Report    Attempt read readiness → report known status
+Commit    Recheck policy → Cell decision → publish refs
+Report    Invalidate local reads → queue maintenance → report status
 ```
 
 The server acquires sorted ref leases, the shared namespace lease for creates or deletes, and both GC fence domains. It rechecks authorization and archive state immediately before commitment.
+
+The owner queues recovery and final publication for each loaded repository.
+Each wait has a 30-second limit. A timeout returns HTTP 429 before the new
+decision. Different branches can prepare and upload immutable data concurrently.
+Readers continue to use committed refs while a push is in progress. See
+[Git publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
+for the owner and storage guarantees.
 
 ### Apply receive limits
 
@@ -534,7 +666,10 @@ Retrying that identical wire request can resolve its durable plan receipt after 
 
 An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
 
-Successful ref commitment and read readiness are distinct. The server can acknowledge a known journal commit while later catalog work remains pending. A subsequent read runs repair under generation-owner election.
+After a confirmed commit or a proven replay, receive invalidates local browse
+probes and requests background maintenance. The reply does not wait for a
+second repository open or a browse projection. An immediate fetch opens its
+own verified view from storage.
 
 ### Preserve unborn HEAD behavior
 

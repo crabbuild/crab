@@ -540,6 +540,12 @@ struct CreateRepository {
 struct AdoptRepository {
     #[command(flatten)]
     identity: RepositoryIdentity,
+    /// Require the capsule state_digest reported by crab storage copy-content.
+    #[arg(long)]
+    expected_state: Option<String>,
+    /// Stage a live direct repository while its current publication generation stays active.
+    #[arg(long, conflicts_with = "expected_state")]
+    from_generation: Option<uuid::Uuid>,
 }
 
 #[derive(Args)]
@@ -1476,14 +1482,20 @@ async fn repository(
         RepositoryCommand::Adopt(arguments) => {
             let identity = arguments.identity;
             let members = identity.members(config.auth.is_some())?;
+            use crab_server::catalog::Adoption;
+            let adoption = match arguments.from_generation {
+                Some(generation) => Adoption::Live(generation),
+                None => Adoption::Offline(arguments.expected_state.as_deref()),
+            };
             let ready = CatalogStore::with_config(config, async move |catalog| {
                 let record = catalog
-                    .adopt_repository(
+                    .adopt_repository_with(
                         identity.owner,
                         identity.name,
                         identity.prefix,
                         identity.description,
                         members,
+                        adoption,
                     )
                     .await?;
                 catalog.initialize_repository(record.id).await?;

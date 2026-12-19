@@ -19,6 +19,8 @@ use crate::push_lock::{
     store_error, update,
 };
 
+mod handoff;
+pub use handoff::{PublicationHandoff, PublicationRoot, retain_for_handoff};
 mod inspection;
 mod publication_pin;
 #[cfg(test)]
@@ -87,7 +89,9 @@ async fn read_sweep_history(
     if !control.ready {
         return Err(malformed(&path, "GC fence initialization is incomplete"));
     }
-    if let Some(holder) = &control.sweep {
+    if let Some(holder) = &control.sweep
+        && !handoff::is_gate(&holder.holder)
+    {
         return Err(held(domain, holder, true, control.epoch));
     }
     Ok(Some((control.incarnation, control.epoch)))
@@ -194,7 +198,7 @@ impl LeaseInner {
                     origin: "committed fence release requires a writer lease".to_owned(),
                 });
             }
-            Claim::Sweep { .. } => sweep::mutate(self, false).await?,
+            Claim::Sweep { .. } => sweep::mutate(self, false, None).await?,
         }
         self.released.store(true, Ordering::Release);
         Ok(())
@@ -227,8 +231,24 @@ impl GcFenceLease {
         Ok(lease)
     }
 
+    /// Fence a Git-only publication against the same root as a paired writer.
+    /// This claim cannot protect changes to shared Xet objects.
+    pub async fn acquire_git_writer(
+        store: &Arc<dyn ObjectStore>,
+        global: &str,
+        repo: &str,
+        ttl: Duration,
+    ) -> Result<Self> {
+        validate_ttl(ttl)?;
+        let [lease] =
+            writer::acquire(store, [(repo, generate_holder_id())], ttl, Some(global)).await?;
+        Ok(lease)
+    }
+
     /// Acquire shared writer admission in every domain, or in none.
     ///
+    /// For publication, pass [global content domain, repository domain]. An
+    /// enrolled repository accepts only its active domain in that pair.
     /// Each domain gets its own private slot. The domains share their backend
     /// clock samples, so admission to several costs no more clock probes than one.
     pub async fn acquire_writers<const N: usize>(
@@ -237,10 +257,15 @@ impl GcFenceLease {
         ttl: Duration,
     ) -> Result<[Self; N]> {
         validate_ttl(ttl)?;
+        let publisher = match domains.as_slice() {
+            [global, _] => Some(*global),
+            _ => None,
+        };
         writer::acquire(
             store,
             domains.map(|domain| (domain, generate_holder_id())),
             ttl,
+            publisher,
         )
         .await
     }
@@ -309,7 +334,7 @@ impl GcFenceLease {
         }
         match self.inner.claim {
             Claim::Writer { .. } => writer::mutate(&self.inner, writer::Mutation::Renew).await,
-            Claim::Sweep { .. } => sweep::mutate(&self.inner, true).await,
+            Claim::Sweep { .. } => sweep::mutate(&self.inner, true, None).await,
         }
     }
 

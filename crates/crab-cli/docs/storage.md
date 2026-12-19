@@ -84,6 +84,168 @@ sequenceDiagram
 A push must leave the remote branch unchanged if required content fails to
 upload. To follow the reverse path, see [hydration](workflows.md#lazy-clone).
 
+## Hand off a live repository
+
+Crab Server and the standalone CLI can switch publication in place when
+both address **the same bucket and physical repository**. Git and LFS stay
+at their original keys. The operator copies verified native Xet shards and
+xorbs between shared prefixes. The object store holds both the Git history
+and the current writer generation. The active publisher can keep serving
+during the copy.
+
+| Before you start | Requirement |
+| --- | --- |
+| Writers | Upgrade all participating clients, helpers and servers first. Drain older processes. Exclude uncoordinated writes, protected remotes and active-active replication. |
+| Credentials | Use provider credentials for both roots within one trust boundary. Enforce access with bucket policy. Anyone able to rewrite coordination records could bypass the switch. |
+| Routing | Prepare credentials and remotes for the new endpoint. Clients must switch endpoints. The old root can lack new Xet data after cutover. |
+| Recovery | Preserve the complete repository including its coordination records. Keep durable [Cellar data](../../crab-server/docs/git.md#git-storage-and-recovery) for managed identity, policy and collaboration. |
+
+For example, use the existing standalone repository
+`crab://example/repositories/team/project` and a new managed deployment with
+`storage.url = "s3://example/repositories"`. Run the commands in one operator
+shell with `jq`, the [server configuration and grants](../../crab-server/docs/development.md#create-or-adopt-repositories)
+and both binaries available.
+
+1. Prepare the managed root. The returned generation identifies the current
+   writer. Normal pushes can advance refs without changing that generation.
+
+```sh
+set -eu
+copy_project_content() {
+  crab storage copy-content \
+    --from-root s3://example --from-prefix repositories/team/project \
+    --to-root s3://example/repositories --to-prefix team/project "$@" --json
+}
+report=$(copy_project_content --live prepare)
+generation=$(printf '%s' "$report" | jq -er '.data.generation')
+```
+
+2. Stage the repository on the new server before starting that deployment.
+   The standalone remote remains active. If a push changes the snapshot or
+   adds a dependency during adoption, repeat preparation and adoption.
+
+```sh
+crab-server --config server.toml repository adopt \
+  --owner team --name project --prefix team/project \
+  --members-file members.toml --from-generation "$generation"
+```
+
+3. Start Crab Server. Check readiness, grants, an authenticated clone and
+   [pinned file reads](repositories.md#browse-hosted-files). Keep traffic
+   on the source until activation. The destination cannot publish Git yet.
+4. Activate after confirming the destination is ready. Activation verifies
+   current history again, including pushes after preparation. It briefly
+   gates new writers to recheck Git state and switch authority in one
+   conditional object update. Readers can continue. A busy repository or
+   pending Cell decision can delay the switch. Retry after it clears.
+
+```sh
+copy_project_content --live activate --generation "$generation"
+copy_project_content --live status
+```
+
+5. Confirm `active_root` is `repositories/.crab` and the generation changed.
+   Route clients to HTTPS and revoke direct write access. Retry rejected
+   pushes on the active endpoint after fetching. Verify refs, a test push
+   and large-file contents from a fresh client.
+
+If the result is uncertain, run `--live status` before retrying. It reads
+the durable binding. A stale generation cannot switch authority back.
+Preparation and activation each make up to three verification passes when
+refs advance. Each pass can read the full reachable history. See the
+[request budget](../../../crab/docs/architecture/crab-server-git-performance.md#live-handoff-cost).
+
+### Return to standalone storage
+
+Keep Crab Server running. Swap the two root and prefix pairs. Verify the
+direct remote with a clean client after preparation, then activate with the
+current generation. Prepare direct access only for trusted clients.
+
+```sh
+return_project_content() {
+  crab storage copy-content \
+    --from-root s3://example/repositories --from-prefix team/project \
+    --to-root s3://example --to-prefix repositories/team/project "$@" --json
+}
+report=$(return_project_content --live prepare)
+generation=$(printf '%s' "$report" | jq -er '.data.generation')
+crab clone --no-lazy crab://example/repositories/team/project verify-direct
+git -C verify-direct fsck --strict
+return_project_content --live activate --generation "$generation"
+return_project_content --live status
+```
+
+Confirm `active_root` is `.crab`, move clients to the direct remote and
+verify a push and a fresh checkout. The standalone CLI can operate without
+a running server. Returning to the same catalog-ready server requires a
+fresh prepare and activate in the other direction. Skip adoption for that
+existing identity.
+
+## Move large files between storage roots
+
+Crab CLI can host a serverless Git remote without Crab Server. For managed
+repositories, use [Crab Server over HTTPS](repositories.md) so the server
+authorizes reads and coordinates writes. Both products read the same Git
+snapshot. Changing the storage root also changes where they look for shared
+Xet data.
+
+Use `crab storage copy-content` for an **offline operator handoff** within
+one trust boundary. The operator needs provider credentials for both roots.
+Keep writers and garbage collection stopped on both sides through verification
+and cutover. Retain the original backup until the new location passes checks.
+
+1. Restore the same consistent Git snapshot (`v2/`, including its referenced
+   objects) at the destination if the physical repository changes. Keep that
+   destination private. The command neither copies Git nor publishes refs.
+2. Set each root to the bucket URL for a standalone remote or the full
+   `storage.url` for a managed deployment. Supply the physical repository
+   prefix relative to each root. Use provider URLs and credentials from the
+   environment. A hosted access token cannot authorize this operation.
+3. Copy dependencies. For example, to restore a managed backup to a new
+   standalone S3 bucket, run the following after restoring Git.
+
+```sh
+crab storage copy-content \
+  --from-root s3://managed/repositories --from-prefix team/project \
+  --to-root s3://recovered --to-prefix team/project --json
+```
+
+4. Verify with a clean client restricted to the new bucket. Compare refs,
+   commit IDs and file contents with the backup. Check the provider and any
+   replication settings before enabling writes.
+
+```sh
+crab clone --no-lazy crab://recovered/team/project restored
+cd restored
+git fsck --strict
+crab lfs fetch --all
+```
+
+When a direct clone names a different location from the tracked `crab.toml`,
+Crab records the clone URL in `.crab/local.toml` before checkout. Git history
+and tracked policy stay unchanged. Native hydration and LFS use this local
+location while it matches the direct Git `origin`. An HTTPS origin cannot
+activate that override. The command does not migrate provider credentials,
+replication settings or access policies.
+
+For the reverse direction, [pin server adoption to the reported snapshot](../../crab-server/docs/git.md#recovering-large-files).
+The command checks the visible Git state before and after copying. A state
+digest identifies that snapshot. The handoff spans several independent writes.
+If it changes, stop writers and restore matching snapshots before retrying.
+
+The transfer verifies catalogued shards and xorbs, checks native pointer
+bindings and copies each distinct reachable LFS version, including past
+commits. It never enumerates the shared bucket. Catalogued objects can
+contain deduplicated data shared with other repositories. Treat them as
+whole objects and keep them inside the same trust boundary.
+
+An interrupted transfer can leave verified objects in place. Retry the same
+command. Conflicting content fails the transfer. The JSON report separates
+objects checked (`xet_objects`, `lfs_objects`) from new writes (`xet_created`,
+`lfs_uploaded`). A retry can still transfer bytes to check existing content.
+For full service recovery, preserve the [durable Cellar state](../../crab-server/CELLAR.md#object-storage-layout)
+as well.
+
 ## Supported storage backends
 
 Crab accepts provider-prefixed URLs during setup, then records a canonical `crab://` Git remote:

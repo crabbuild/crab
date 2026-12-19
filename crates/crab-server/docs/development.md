@@ -129,6 +129,19 @@ empty application Cell. A missing, corrupt, or conflicting dependency leaves
 the catalog unchanged. Adopt never converts arbitrary object prefixes, and old
 collaboration application data is not imported.
 
+For [live staging](git.md#switch-publication-while-serving-reads), use
+`repository adopt --from-generation <uuid>` on a new destination while
+the standalone publisher stays active. This requires the current direct
+generation, holds GC admission during verification and leaves the writer
+binding unchanged. Start the destination and verify reads before activation.
+Keep the existing catalog if returning to the same deployment.
+
+For offline adoption, use `repository adopt --expected-state <digest>` to require the snapshot
+identified by an [offline transfer](git.md#recovering-large-files). With or
+without a pin, adoption rechecks the visible Git state after verification.
+Keep writers and GC stopped until publication finishes. The Git state check
+and catalog write are separate object-store operations.
+
 The explicit initializer publishes schema using object durability, joins its
 native node, and waits for its temporary lease to expire before marking the
 catalog ready. Repeating create/adopt resumes the same repository identity.

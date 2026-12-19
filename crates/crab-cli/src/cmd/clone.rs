@@ -192,6 +192,17 @@ pub async fn run_clone_in(
     // still empty because we cloned with --no-checkout, so read crab.toml
     // from HEAD when available.
     let project_config = project_config_for_checkout(&target_dir)?;
+    // A restored snapshot can still name the old bucket. Bind this checkout
+    // before Git starts either filter, without editing tracked project policy.
+    if let Some(project) = &project_config
+        && project.remote.url != args.url
+    {
+        crate::cmd::config::run_config_set_at(
+            "remote.url",
+            &args.url,
+            &target_dir.join(crate::core::config::REPO_CONFIG_REL),
+        )?;
+    }
 
     // Determine effective hydration behavior before checkout so the filter
     // process sees the right lazy/eager state during first materialization.
@@ -217,8 +228,7 @@ pub async fn run_clone_in(
     emit_phase(jsonl_stream.as_deref(), phase.finish(0, 0, 1));
 
     // Historical revisions may predate project configuration. Persist the
-    // explicit clone location for subsequent reads only after checkout, so
-    // an existing project file remains authoritative and is never clobbered.
+    // explicit clone location only if checkout supplied no project file.
     check_cancelled(cancel)?;
     ensure_project_remote(&target_dir, &args.url)?;
 

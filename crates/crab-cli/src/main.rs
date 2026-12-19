@@ -461,7 +461,7 @@ enum Cmd {
     /// and cache control.
     #[command(subcommand)]
     Metadb(crab::cmd::metadb::MetadbCommand),
-    /// Manage storage credentials, worktree hydration and local cache.
+    /// Manage storage credentials, worktree hydration, local cache and repository transfers.
     #[command(subcommand)]
     Storage(StorageCmd),
     /// Manage the staging area.
@@ -1067,6 +1067,8 @@ enum DataCmd {
 
 #[derive(Subcommand)]
 enum StorageCmd {
+    /// Copy Xet and LFS dependencies or hand off a live Git repository.
+    CopyContent(crab::cmd::fsck_store::CopyContent),
     /// Manage cloud provider credentials.
     #[command(subcommand)]
     Auth(AuthCmd),
@@ -2121,6 +2123,9 @@ impl Cmd {
             | Self::Repack { json, jsonl, .. }
             | Self::Prune { json, jsonl, .. } => OutputMode::from_flags(*json, *jsonl),
             Self::Optimize(command) => command.output_mode(),
+            Self::Storage(StorageCmd::CopyContent(args)) => {
+                OutputMode::from_flags(args.json, false)
+            }
             Self::Storage(StorageCmd::Cache(CacheCmd::Stats { json })) => {
                 OutputMode::from_flags(*json, false)
             }
@@ -2383,6 +2388,7 @@ impl Cmd {
             Self::Staging(StagingCmd::Verify) => "staging.verify",
             Self::Staging(StagingCmd::Clean { .. }) => "staging.clean",
             Self::Errors { .. } => "errors",
+            Self::Storage(StorageCmd::CopyContent(_)) => "storage.copy-content",
             Self::Storage(StorageCmd::Status { .. }) => "status",
             Self::Why { .. } => crab::cmd::why::WHY_SCHEMA,
             Self::Hydrate { .. } => "hydrate",
@@ -4218,6 +4224,10 @@ async fn run_cli_stub(
             } else {
                 Ok(ExitCode::from(1))
             }
+        }
+        Some(Cmd::Storage(StorageCmd::CopyContent(args))) => {
+            Box::pin(args.run(&cancel)).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::Storage(StorageCmd::Status { porcelain, json })) => {
             let _span = tracing::info_span!("status", porcelain, json).entered();

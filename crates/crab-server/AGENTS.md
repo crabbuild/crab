@@ -477,6 +477,8 @@ These are the cross-path rules. Read them before changing any owner above.
 - Head branch deletion: the merge transaction promotes cleanup to pending work after Git publication. The worker rechecks the source setting generation and visible ref transaction under Git publication leases.
 - Stock Git and the branch list resolve a stacked base only from same-repository merges of the branch and exact commit being deleted. The branch list uses the existing pull request deletion action with its confirmed impact.
 - Git pushes lease the combined ref set and commit all dependent comparisons together.
+- On one owner, queue receive recovery and final publication separately. Release the local turn before taking ref leases or preparing packs. The Repository Cell epoch and storage leases still fence publication across owners.
+- Only share Git advertisements between callers admitted before the origin read starts. A new head can be visible under an unchanged root.
 - Renames and name-changing transfers check the current name's active rules under the source policy lease before catalog publication.
 - `server/repository_route.rs` rechecks current authority before serving a historical address.
 

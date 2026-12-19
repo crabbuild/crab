@@ -160,7 +160,7 @@ async fn fixture(
 async fn shard_group_reads_each_body_once_across_multiple_file_batches() {
     let (checker, layout, observations, _) = fixture(false).await;
     let state = checker.capsule.as_ref().unwrap();
-    let issues = check_objects(&layout, &state.view, &state.lookup)
+    let issues = check_objects(&layout, &state.view, &state.lookup, None)
         .await
         .unwrap();
     let operations = observations.0.lock().unwrap();
@@ -181,7 +181,7 @@ async fn shard_group_reads_each_body_once_across_multiple_file_batches() {
 async fn shard_group_rejects_a_bad_recipe_after_the_first_file_batch() {
     let (checker, layout, observations, wrong) = fixture(true).await;
     let state = checker.capsule.as_ref().unwrap();
-    let issues = check_objects(&layout, &state.view, &state.lookup)
+    let issues = check_objects(&layout, &state.view, &state.lookup, None)
         .await
         .unwrap();
     assert_eq!(issues.len(), 1);
@@ -225,5 +225,111 @@ async fn shard_header_verification_retains_chunk_metadata_comparison() {
         .unwrap();
     assert!(
         matches!(prepare_shard(hash, entry, &inconsistent, body), Err(reason) if reason.contains("differs from the catalog"))
+    );
+}
+
+#[tokio::test]
+async fn copy_reads_one_shard_and_one_xorb_for_129_files_without_listing_storage() {
+    let (checker, layout, observations, _) = fixture(false).await;
+    let state = checker.capsule.as_ref().unwrap();
+    let destination = Arc::new(Observations::default());
+    let target = StoreLayout::new(
+        Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(destination.clone()),
+        "destination".into(),
+    );
+    let mut copy = XetCopy {
+        layout: &target,
+        required: Default::default(),
+        cancel: &tokio_util::sync::CancellationToken::new(),
+        created: 0,
+        checked: 0,
+        shared: false,
+    };
+    let issues = check_objects(&layout, &state.view, &state.lookup, Some(&mut copy))
+        .await
+        .unwrap();
+    assert_eq!((issues.len(), copy.checked, copy.created), (0, 2, 2));
+    // The capsule catalog still needs its bounded metadata reads, even
+    // when both immutable bodies are already present at the destination.
+    let check_source = |expected_gets| {
+        let operations = std::mem::take(&mut *observations.0.lock().unwrap());
+        let gets = operations
+            .iter()
+            .filter(|op| op.operation == StorageOperation::Get)
+            .count();
+        assert_eq!(gets, expected_gets, "{operations:?}");
+        assert!(operations.len() - gets <= 5, "{operations:?}");
+        assert!(
+            operations.iter().all(|op| matches!(
+                op.operation,
+                StorageOperation::Get | StorageOperation::Range | StorageOperation::Head
+            )),
+            "{operations:?}"
+        );
+    };
+    check_source(2);
+    destination.0.lock().unwrap().clear();
+    check_objects(&layout, &state.view, &state.lookup, Some(&mut copy))
+        .await
+        .unwrap();
+    check_source(0);
+    let reads = destination.0.lock().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert!(reads.iter().all(|op| op.operation == StorageOperation::Get));
+}
+
+#[tokio::test]
+async fn copy_rejects_reachable_pointer_missing_from_the_catalog() {
+    let (checker, layout, _, _) = fixture(false).await;
+    let state = checker.capsule.as_ref().unwrap();
+    let mut copy = XetCopy {
+        layout: &layout,
+        cancel: &tokio_util::sync::CancellationToken::new(),
+        required: [("a".repeat(64), 8)].into(),
+        created: 0,
+        checked: 0,
+        shared: true,
+    };
+    let err = check_objects(&layout, &state.view, &state.lookup, Some(&mut copy))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is absent from the catalog"));
+}
+
+#[tokio::test]
+async fn conflicting_destination_shard_is_not_replaced() {
+    let (checker, source, _, _) = fixture(false).await;
+    let state = checker.capsule.as_ref().unwrap();
+    let target = StoreLayout::new(
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        "destination".into(),
+    );
+    let catalog = state.view.pointer_catalog().await.unwrap();
+    let hash = catalog.shards().keys().next().unwrap();
+    let path = target.shard_path(&MerkleHash::from_hex(hash).unwrap());
+    let conflict = Bytes::from_static(b"occupied");
+    target.store().put(&path, conflict.clone()).await.unwrap();
+    let mut copy = XetCopy {
+        layout: &target,
+        required: Default::default(),
+        cancel: &tokio_util::sync::CancellationToken::new(),
+        created: 0,
+        checked: 0,
+        shared: false,
+    };
+    assert!(
+        check_objects(&source, &state.view, &state.lookup, Some(&mut copy))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        target
+            .store()
+            .get_with_etag_bounded(&path, 32)
+            .await
+            .unwrap()
+            .0,
+        conflict
     );
 }

@@ -416,12 +416,12 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Stage | Work in order |
 | --- | --- |
 | Admit | Validate Host, repository, token and content headers. Take a local permit, then one of four deployment-wide CAS slots. |
-| Read | Spool up to 2 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
+| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
 | Protect | Take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
 | Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
-| Commit | Recheck authorization, archive state and snapshot. Commit prepared heads and the active journal marker. |
-| Report | Attempt read readiness, then return Git `report-status`. |
+| Commit | Queue final publication. Recheck authorization, archive state and snapshot. Obtain the Repository Cell decision and materialize the refs. |
+| Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
 All replicas contend for the same fixed slots beneath the deployment root at
 `.crab/http-server/v1/admission`. Each five-minute slot lease renews every
@@ -491,7 +491,7 @@ The HTTP boundary performs these checks before publication:
 - Content type is `application/x-git-receive-pack-request`
 - Content encoding is absent or `identity`
 - One shared Git transfer permit is available, otherwise HTTP 429
-- Body remains within 2 GiB and the five-minute cooperative budget
+- Body remains within 8 GiB and the 30-minute cooperative budget
 
 The request can contain bounded `shallow <oid>` declarations before its first ref command. They describe the client but do not prove server connectivity. Every omitted parent must still resolve from committed remote visibility.
 
@@ -519,13 +519,9 @@ The server rejects corrupt, truncated, overlong, or trailing data before any ref
 
 ### Bound reconstruction work
 
-| Input | Limit |
-| --- | ---: |
-| Pack bytes | 2 GiB |
-| Incoming objects | 1,000,000 |
-| One inflated object | 64 MiB |
-| Aggregate inflation | 8 GiB |
-| Delta depth | 128 |
+The [receive limits](docs/git.md#apply-receive-limits) constrain pack size,
+object counts, inflation and delta depth independently. The server applies
+them through [receive validation](src/git/receive/validate.rs).
 
 Decoded objects and delta programs use disk spools instead of retaining the complete pack in memory. Cancellation checks run between chunks and delta instructions.
 
@@ -741,7 +737,15 @@ Four shard scans, four Crab pointer proofs, and four LFS bodies can overlap per 
 
 ## Hold publication authority
 
-`crab_remote::publication::with_leases` acquires the writer authority that spans validation, upload, marker commitment, readiness, and cleanup.
+`crab_remote::publication::with_leases` acquires the writer authority that spans validation, upload, marker commitment, invalidation, and cleanup.
+
+Receive queues recovery and final publication on the loaded repository.
+It releases the local mutex between those phases so disjoint pushes can
+validate and upload concurrently. After upload it takes the mutex before
+the LFS and policy leases, then releases it once the commit attempt returns.
+Each wait is cancellable and bounded to 30 seconds. Reads never take this
+mutex. A catalog replacement or owner handoff can create another queue, so
+every writer still needs the storage leases and the managed Cell decision.
 
 ### Acquire resources in one order
 
@@ -894,9 +898,12 @@ A newer manifest or active journal after publication returns a superseded result
 
 ### Keep readiness separate from acceptance
 
-The HTTP server invalidates its repository cache and attempts an authoritative reopen after a known commit. `finish_committed` logs readiness failure and returns `Pending`; it does not reject or undo accepted refs.
-
-Later API refresh or Git fetch starts an on-demand readiness job under generation-owner election and both GC fences. Requests for one repository share a retained job, and at most two repositories run maintenance concurrently.
+After a known ref commit or a verified receipt, receive invalidates local
+probes before replying. It requests background maintenance unless an import
+defers that work. Maintenance opens its own view, and scheduling failures
+cannot reject or undo accepted refs. A subsequent Git fetch independently
+opens a verified snapshot. The separate default-branch operation still
+attempts a readiness reopen after changing symbolic HEAD.
 
 The three-minute maintenance budget applies only to catalog-only publication.
 When Cell-backed Git browsing is enabled, the worker keeps one immutable
@@ -970,15 +977,7 @@ The receive path layers independent bounds so one generous resource does not byp
 | Resource | Current bound |
 | --- | ---: |
 | Concurrent Git fetch, push, and LFS work | 4 per process |
-| HTTP receive body | 2 GiB |
-| Whole receive budget | 5 minutes |
-| Ref commands | 1,024 |
-| Incoming objects | 1,000,000 |
-| Individual Git object | 64 MiB |
-| Pack inflation | 8 GiB |
-| Delta depth | 128 |
-| Graph steps | 1,000,000 |
-| Remote graph bytes | 512 MiB |
+| Request, pack and graph limits | [Git receive limits](docs/git.md#apply-receive-limits) |
 | Pointer dependencies | 1,024 |
 | One dependency | Pointer-format and provider limits |
 | Aggregate dependency bytes | No separate logical-byte cap |

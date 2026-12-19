@@ -1025,6 +1025,45 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn git_reads_do_not_queue_empty_delivery_claims() {
+        use axum::{body::Body, extract::Request};
+        use tower::ServiceExt;
+
+        let mut server = crate::tests::server::fixture_without_cells().await;
+        Arc::get_mut(&mut server).unwrap().webhook_sender =
+            Some(Sender::new(&[], None, true).unwrap());
+        let sender = server.webhook_sender.as_ref().unwrap();
+        let app = crate::server::http::router(server.clone());
+        for (path, content_type, body) in [
+            (
+                "/git/team/repo.git/git-upload-pack",
+                "application/x-git-upload-pack-request",
+                "0014command=ls-refs\n00010000",
+            ),
+            (
+                "/team/repo.git/info/lfs/objects/batch",
+                "application/vnd.git-lfs+json",
+                r#"{"operation":"download","objects":[]}"#,
+            ),
+        ] {
+            let request = Request::post(path)
+                .header("host", "localhost:8788")
+                .header("git-protocol", "version=2")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "{path}: {}",
+                response.status()
+            );
+            assert!(sender.take_dirty().is_empty(), "{path}");
+        }
+        crate::tests::server::close(&server).await;
+    }
+
     #[test]
     fn managed_url_validation_blocks_ssrf_unless_local_loopback_mode() {
         for blocked in [

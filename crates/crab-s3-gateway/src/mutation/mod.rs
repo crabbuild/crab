@@ -1200,28 +1200,24 @@ struct GcWriterFences {
 
 impl GcWriterFences {
     async fn acquire(repository: &Repository, cancel: &CancellationToken) -> Result<Self> {
-        let mut fences = Vec::new();
-        for domain in [
-            repository.layout.global_prefix(),
-            repository.layout.repo_prefix(),
-        ] {
-            let fence = match async {
-                check_cancelled(cancel)?;
-                GcFenceLease::acquire_writer(repository.store.inner(), domain, LOCK_TTL)
-                    .await
-                    .map_err(Error::from)
-            }
-            .await
-            {
-                Ok(fence) => fence,
-                Err(error) => {
-                    Self { fences }.release().await;
-                    return Err(error);
-                }
-            };
-            let heartbeat = GcFenceHeartbeat::spawn(&fence, cancel.clone(), LOCK_TTL / 3);
-            fences.push((fence, heartbeat));
-        }
+        check_cancelled(cancel)?;
+        // S3 mutations publish Git refs under the same active content root.
+        let leases = GcFenceLease::acquire_writers(
+            repository.store.inner(),
+            [
+                repository.layout.global_prefix(),
+                repository.layout.repo_prefix(),
+            ],
+            LOCK_TTL,
+        )
+        .await?;
+        let fences = leases
+            .into_iter()
+            .map(|fence| {
+                let heartbeat = GcFenceHeartbeat::spawn(&fence, cancel.clone(), LOCK_TTL / 3);
+                (fence, heartbeat)
+            })
+            .collect();
         Ok(Self { fences })
     }
 

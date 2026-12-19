@@ -35,7 +35,8 @@ upload and download models and datasets with `hf`.
 
 For the CLI in this checkout, see [hosted sign-in](../crab-cli/README.md#sign-in-to-crab-server)
 and [server API coverage](docs/github-api.md#crab-cli-extensions). The CLI
-can also [access object storage directly](../crab-cli/docs/storage.md).
+uses Git over HTTPS for managed repositories and can also
+[access object storage directly](../crab-cli/docs/storage.md).
 
 ## How it works
 
@@ -48,6 +49,10 @@ persistence, and output durability.
 Git objects stay in their Crab storage paths. Catalog shards persist through Cellar. Issues, pull
 requests, reviews, checks, releases, and browse projections live in the
 repository's Cell. Peer servers talk over private mutual TLS.
+
+After adoption, keep writes on the managed server. Preserve the complete
+storage root for recovery, including shared large files and Cellar data.
+See [Git storage and recovery](docs/git.md#git-storage-and-recovery).
 
 ![Git pushes publish through crab-write to object storage. A background worker projects each verified snapshot into the repository Cell. Browser reads use the verified Git reader and the Cell projection, and a missing projection returns HTTP 202.](../../diagram/crab-server/data-paths.svg)
 

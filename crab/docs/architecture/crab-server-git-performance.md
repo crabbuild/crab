@@ -6,16 +6,16 @@ Crab Server uses short, bounded admission for Git discovery and shares
 directory metadata between the UI and hosted CLI. The changes require
 no storage migration. See the [initial RustFS comparison](../benchmarks/hosted-git-rustfs.md)
 and [release measurements](../benchmarks/hosted-git-release-rustfs.md)
-for results and limits. Generated pack reuse and changes to push
-acknowledgement remain proposals.
+for results and limits. Those measurements predate the concurrent Git
+changes below. Generated pack reuse remains a proposal.
 
 ## Which requests reach the server?
 
 | Client | Entry point | Work shared with other clients |
 | --- | --- | --- |
 | Repository UI | [Native repository API](../../../crates/crab-server/src/api/mod.rs) | Pinned snapshot, directory, preview, history, comparison and attribution |
-| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../crates/crab-cli/src/cmd/hosted/browse.rs) → [hosted API](../../../crates/crab-server/src/github/discovery.rs) | Re-enters the native tree or blob route with the expected UUID. Checks the target again after dispatch |
-| Git and hosted Crab clone, pull and push | [HTTPS Git and LFS](../../../crates/crab-server/src/git/mod.rs) | Credentialed Git transport. [Pull](https://git-scm.com/docs/git-pull) fetches from the server and integrates locally |
+| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../crates/crab-cli/src/cmd/hosted/browse.rs) → [hosted API](../../../crates/crab-server/src/github/discovery.rs) | Re-enters the native tree, blob or stored file route with the expected UUID. Checks the target again after dispatch |
+| Git and hosted Crab clone, fetch, pull and push | [HTTPS Git and LFS](../../../crates/crab-server/src/git/mod.rs) | Credentialed Git transport. [Pull](https://git-scm.com/docs/git-pull) fetches from the server and integrates locally |
 | Direct `crab://` remote | [Remote helper](../../../crates/crab-cli/src/git/remote_helper.rs) | Talks to storage directly. Shared reader and planner improvements can help. Server memory cannot |
 
 The [server manifest](../../../crates/crab-server/Cargo.toml) depends directly
@@ -108,10 +108,10 @@ Direct Crab remote → separate storage prefix
   decides the exact update at the admitted epoch. [crab-write](../../../crates/crab-write/src/capsule_protocol/mod.rs)
   then materializes provider visibility. Recovery resolves interrupted
   decisions and receipts. A pending decision cannot be served as a visible ref.
-- **After visibility.** Normal receive invalidates the local probe, awaits
-  a readiness reopen and schedules maintenance before reporting success.
-  A failed readiness check cannot undo the commit. Projection completion
-  is asynchronous. File edits, branch and tag changes, PR merges, fork
+- **After visibility.** Normal receive and receipt recovery invalidate the
+  local probe and request maintenance before reporting success. They skip
+  the redundant foreground reopen. A failed maintenance request cannot
+  undo the commit. File edits, branch and tag changes, PR merges, fork
   sync and mirror updates also need correct invalidation and recovery.
 
 ## What belongs on a hot repository owner?
@@ -159,12 +159,11 @@ can lag a successful push. A direct bucket writer can also change refs outside
 the [managed decision protocol](../../../crates/crab-server/docs/cellar-architecture.md).
 Serving `git_projection_refs` as live discovery would miss such changes.
 
-Browse [already shares fresh probes](../../../crates/crab-server/src/repository/tests/browse.rs)
-when several callers arrive before the probe begins. Test this rule for
-concurrent Git discovery requests on one owner. A strict reader arriving
-during a probe needs a new one. Keep the pinned import view and scoped
-visibility separate. Measure time queued behind the browse reader mutex
-during cold rebuilds.
+Concurrent Git discovery requests on one owner can share a fresh ref capture.
+The first request yields once to ready tasks and closes the group before
+reading storage. A later reader opens another group even if the first probe
+is still running. Admission, scoped visibility and wire encoding stay per
+request. Import fetches retain their pinned view.
 
 Eliminating full inventory probes would require an explicit managed-only
 writer contract enforced at storage. A future exact ref index could advance
@@ -230,11 +229,12 @@ separate protocol and authorization design.
    lease coordination. Keep admission for producers independent of waiting
    clients. Keep incremental negotiation request-local. Never concatenate
    several direct-install packs into one HTTP packfile.
-2. **Shorten push acknowledgement.** Measure lease, validation, upload,
+2. **Measure remaining publication contention.** Measure lease, validation, upload,
    decision, provider visibility, receipt and readiness time separately.
-   Test moving the post-commit readiness reopen into a shared worker if
-   immediate invalidation and read-after-push still hold. Keep recovery,
-   authorization, durability and dependency proof on the publication path.
+   Receive queues recovery and final commitment separately on the owner.
+   The local queue leaves validation, dependency proof and immutable
+   upload parallel for disjoint refs. The 30-second waits bound contention
+   before the existing provider leases and Cell decision.
    Measure checkpoint stalls separately. The [maintenance thresholds](../../../crates/crab-server/src/repository/maintenance.rs)
    are 32 capsules for background work and 56 for foreground intervention.
    The Cell currently accepts only one distinct pending Git decision per
@@ -251,7 +251,10 @@ These examples estimate provider work. Latency needs separate measurement.
   that is about 3,600 and 36,000 LISTs per hour. Add root and index GETs,
   unidentified or changed heads, activations, conditional reads, retries and
   other readers separately. Ref-only discovery avoids reader setup but still
-  pays for a complete inventory when advertising all refs.
+  pays for a complete inventory when advertising all refs. Four requests
+  joining one capture reduce 8 or 80 LISTs to 2 or 20, respectively, and
+  four root GETs to one. Verified head and activation reads are shared
+  within that capture. No additional persistent bytes or idle requests.
 - The baseline made 100 path-based metadata calls for a 100-file page. With 20 unique
   OIDs, batch at most 20 distinct object inspections before delta dependencies
   and mode-specific classification. These are not necessarily 20 physical
@@ -278,6 +281,135 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 | What if a push or an index publication races a cached read? | [Repository tests](../../../crates/crab-server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../crates/crab-server/src/repository/projection_probes_tests.rs) change indexes at the same Git state |
 | Can another replica use all transfer slots? | [Admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
 | Can a retry publish twice? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) replay wire requests and recover confirmed publication from a receipt |
+
+### Concurrent Git measurements
+
+Compared the debug build at `76bfcd18c4f` with this change using
+[the hosted benchmark](../../scripts/e2e/benchmark_hosted_git.py) on a shared
+Mac with local RustFS. Each pair used the same private repository, account
+and HTTPS endpoint. The benchmark re-rooted the trees from `golang-jwt/jwt`
+(`d2cffb1`) and `go-chi/chi` (`3d1777a`) and reversed build order on `chi`.
+All 40 warm requests per row per build succeeded with four concurrent clients.
+
+| Operation | Tree | Requests/s before → after | Median ms before → after | p95 ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| Fetch discovery (`ls-refs`) | jwt | 32.0 → 381.2 | 93.2 → 10.2 | 268.5 → 12.0 |
+| Fetch discovery (`ls-refs`) | chi | 4.6 → 381.5 | 1175.1 → 10.2 | 1569.1 → 12.1 |
+| Push advertisement | jwt | 366.9 → 363.9 | 10.7 → 10.7 | 12.9 → 12.8 |
+| Push advertisement | chi | 361.5 → 358.0 | 10.8 → 10.4 | 12.5 → 13.9 |
+
+The storage proxy counted all traffic during each discovery window, including
+background work. PUTs fell from 10 to 1 on `jwt` and 17 to 1 on `chi`. Git
+metadata GET and LIST counts stayed flat in both pairs. The synchronized
+[four-reader test](../../../crates/crab-server/src/repository/tests/mod.rs)
+shares two GETs, but these HTTP timings do not show a corresponding reduction.
+
+| Discovery window | GET | Range GET | HEAD | LIST | DELETE | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| jwt | 295 → 286 | 2 → 0 | 0 → 0 | 82 → 82 | 0 → 0 | 94,854 → 89 | 164,138 → 154,718 |
+| chi | 306 → 281 | 0 → 0 | 2 → 1 | 91 → 80 | 0 → 0 | 90,040 → 0 | 160,833 → 148,035 |
+
+The [team scenario](../../scripts/e2e/hosted_team.py) ran two pushes to
+distinct branches, two fetches and four pulls against the same repository.
+One push received HTTP 429 on the baseline. All eight operations completed
+in 15.59 s after the change without client retries. A fresh clone matched
+all three tips and passed strict fsck. In a separate `--failover` run,
+the standby returned the committed tip 12.45 s after owner loss and served
+subsequent writes and reads.
+
+Host load varied substantially. Initial benchmark and failover setup attempts
+timed out creating repositories and were repeated with fresh storage. These
+short runs measure local discovery and verify concurrent access. Full push
+latency, sustained pack throughput and cloud failover still need qualification.
+
+### Large-file recovery
+
+Run the [storage recovery fixture](../../../crates/crab-server/docs/git.md#recovering-large-files)
+with the counting proxy to measure offline copies and downloads after losing
+local server state.
+
+```sh
+python3 -B crab/scripts/e2e/benchmark_hosted_git.py \
+  target/debug/crab target/debug/crab-server --interop
+```
+
+On local RustFS, each `crab repo read-file --content` issued one HTTPS GET
+and returned 4 MiB matching the original bytes. Each row covers one native
+Xet file and three versions of an LFS file. The first placement retained its
+catalog identity. The second used fresh adoption without browse indexes.
+
+| Read windows | GET | Range GET | HEAD | LIST | PUT | DELETE | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold restart | 96 | 16 | 1 | 23 | 35 | 0 | 34,616 | 16,852,212 |
+| New placement | 46 | 5 | 1 | 8 | 15 | 0 | 3,283 | 16,803,573 |
+
+The proxy counts concurrent maintenance, admission, read retention and
+retries within the command windows. These totals exclude the recovery
+copy and adoption. They vary with background activity and cache state.
+Budget for one client request and one logical payload per download. A
+1 GiB LFS download delivers 1 GiB to the client. Native Xet storage reads
+depend on the selected compressed chunks and catalog pages. Neither path
+retains another payload or adds idle polling. Deep adoption separately
+reads all referenced content, so plan for the entire reachable history.
+
+The original single-branch fixture counted [offline content transfers](../../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+after restoring the Git snapshot. These local RustFS windows include the
+snapshot checks, pack reads, catalog inspection and payload verification.
+They exclude the initial Git backup, adoption and client checkout.
+
+| Operation | GET | Range GET | HEAD | LIST | PUT | POST | DELETE | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| New bucket, one shard, one xorb and three LFS versions | 24 | 17 | 3 | 8 | 8 | 6 | 0 | 16,785,264 | 21,043,223 |
+| Repeat with all content present | 17 | 17 | 0 | 8 | 0 | 0 | 0 | 0 | 16,838,622 |
+| Same shared root, one missing historical LFS version | 18 | 17 | 1 | 8 | 2 | 2 | 0 | 4,194,699 | 16,839,777 |
+
+All eight LISTs were under `v2/`. Budget for ref pagination and metadata
+ranges as history grows. Each distinct Xet body costs a destination GET.
+A miss adds a source GET, conditional PUT and provider-dependent verification
+read. Shared roots need only one read per body. LFS verifies an existing
+destination by streaming it, or streams the missing version from the source
+through verified publication. Multipart requests scale with part count.
+Retries can repeat requests. For 1 TiB of distinct payloads, a complete
+retry still reads about 1 TiB plus Git and catalog data, with no new
+payloads retained. A fresh destination retains the missing bodies once.
+The command has no background worker.
+
+### Live handoff cost
+
+The [live procedure](../../../crates/crab-cli/docs/storage.md#hand-off-a-live-repository)
+keeps Git and LFS in place. Preparation and activation each verify reachable
+Git, Xet and LFS history. Only missing native dependencies are copied.
+At 1 TiB of distinct reachable payloads, budget about 1 TiB of reads per
+pass plus Git, catalog and provider verification reads. A moving snapshot
+can cause up to three passes per command. Adoption separately verifies
+the managed snapshot. No background replication or idle polling runs.
+
+The live RustFS fixture added a second branch with a 4 MiB native file
+between preparation and activation. On return, the hosted CLI pushed a
+third 4 MiB LFS version after preparation. Counts include concurrent server
+work in each window. They exclude adoption, client pushes and downloads.
+There were no POSTs or DELETEs in these windows.
+
+| Operation | GET | Range GET | HEAD | LIST | PUT | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prepare managed, copy one shard and one xorb | 42 | 9 | 13 | 5 | 33 | 4,213,461 | 12,638,664 |
+| Activate managed, copy two more objects | 114 | 24 | 20 | 25 | 55 | 4,240,865 | 16,943,916 |
+| Prepare standalone, verify two LFS versions | 138 | 38 | 20 | 31 | 56 | 59,392 | 16,978,462 |
+| Activate standalone, verify three LFS versions | 127 | 38 | 22 | 23 | 61 | 59,874 | 21,161,171 |
+| Check active generation | 1 | 0 | 0 | 0 | 0 | 0 | 230 |
+
+Neither direction uploaded LFS bodies. The first move retained two new
+shards and two xorbs at the managed root. Returning reused all four
+standalone objects. The independent offline restore of this larger fixture
+sent 20,987,903 bytes to a new bucket. A repeat verified the full snapshot
+with no writes.
+
+The [admission tests](../../../crates/crab-coordination/src/gc_fence/renewal_tests.rs)
+count the uncontended, committed path. Paired writers keep their existing
+8 GET, 2 HEAD and 6 PUT budget. Plain standalone Git pushes add a repository
+claim costing 4 GET, 2 HEAD and 4 PUT, including two backend clock samples.
+A new domain adds ten initialization PUTs. No LIST or DELETE is needed
+for those claims. Heartbeats and contention can add requests.
 
 ### End-to-end qualification
 

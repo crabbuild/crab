@@ -1,6 +1,6 @@
 """Run a real serverless Git round trip using a private local RustFS instance.
 
-Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --direct-lfs | --discussions | --discovery | --planning | --releases | --team | --failover]]
+Usage: python3 run_serverless_git_rustfs.py path/to/crab [path/to/crab-server [--moto] [--auth-only | --collaboration | --web-login | --repo-admin | --publication | --direct-lfs | --discussions | --discovery | --planning | --releases | --team | --interop | --failover]]
 With the second binary, run the hosted HTTPS scenario (also requires Caddy and OpenSSL).
 Requires git, rustfs (or moto_server with --moto) and aws on PATH. Set TMPDIR to the test volume.
 """
@@ -260,6 +260,8 @@ if __name__ == "__main__":
                           help="Exercise projects, linked issue privacy and inherited push rules")
     scenario.add_argument("--releases", dest="scenario", action="store_const", const="releases",
                           help="Check Git release publication and streamed asset recovery")
+    scenario.add_argument("--interop", dest="scenario", action="store_const", const="interop",
+                          help="Recover Git, native Xet and LFS history through HTTPS and direct storage")
     scenario.add_argument("--team", dest="scenario", action="store_const", const="team",
                           help="Measure catalog writes and concurrent fetches and pulls after narrow pushes")
     scenario.add_argument("--failover", dest="scenario", action="store_const", const="failover",
@@ -277,12 +279,14 @@ if __name__ == "__main__":
         scenarios = ("collaboration", None, "auth-only", "web-login", "repo-admin", "publication",
                      "discussions", "discovery", "planning", "releases", "team", "failover")
         if not args.moto:
-            scenarios += ("direct-lfs",)
+            scenarios += ("direct-lfs", "interop")
         suite(main, args.crab.resolve(strict=True), server, args.moto, scenarios)
         raise SystemExit(0)
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario)
-    if args.scenario == "failover":
+    if args.scenario == "interop":
+        print("Direct and hosted recovery of Git, native Xet and LFS history passed")
+    elif args.scenario == "failover":
         print("Hosted Git owner loss and recovery passed")
     elif args.scenario == "team":
         print("Hosted team Git transfers passed")

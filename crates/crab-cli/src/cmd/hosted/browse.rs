@@ -1,5 +1,6 @@
 //! Reads against a single server-resolved Git snapshot.
 use clap::{Args, Subcommand};
+use std::fmt::Write;
 
 use super::{
     Accounts, Client, Error, Options, Result,
@@ -25,7 +26,16 @@ pub enum Browse {
     ReadFile {
         #[command(flatten)]
         source: Source,
+        /// Stream the stored file behind a pointer. Requires a full commit ID in --ref.
+        #[arg(long, value_enum, requires = "revision")]
+        content: Option<Content>,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Content {
+    Xet,
+    Lfs,
 }
 
 #[derive(Args)]
@@ -56,16 +66,16 @@ impl Browse {
         options: &Options,
         accounts: &Accounts,
     ) -> crate::core::error::Result<()> {
-        let source = match self {
-            Self::ReadDir { source, .. } => source,
-            Self::ReadFile { source } => {
+        let (source, content) = match self {
+            Self::ReadDir { source, .. } => (source, None),
+            Self::ReadFile { source, content } => {
                 if options.json {
                     return Err(Error::Input("read-file emits raw bytes. Omit --json.").into());
                 }
                 if source.path.is_none() && source.path_hex.is_none() {
                     return Err(Error::Input("Specify a file path or --path-hex").into());
                 }
-                source
+                (source, *content)
             }
         };
         let mut params = source.params()?;
@@ -79,6 +89,28 @@ impl Browse {
         let (host, login) = select(accounts, Some(&host))?;
         let client = Client::new(host, &login.token)?;
         let base = format!("/api/v3/crab/repos/{name}/browse");
+        if let Some(content) = content {
+            let oid = source
+                .revision
+                .as_deref()
+                .ok_or(Error::Input("Specify --ref with a full Git commit ID"))?;
+            validate_oid(oid)?;
+            let mut hex = String::new();
+            if let Some(path) = &source.path {
+                hex.reserve(path.len() * 2);
+                for byte in path.bytes() {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                params.retain(|(key, _)| *key != "path");
+                params.push(("path_hex", &hex));
+            }
+            let resource = match content {
+                Content::Xet => "crab-content",
+                Content::Lfs => "lfs-content",
+            };
+            let path = url(&format!("{base}/{resource}"), &params);
+            return Ok(client.stored_content(&path).await?);
+        }
         let Self::ReadDir { limit, cursor, .. } = self else {
             let path = url(&format!("{base}/blob"), &params);
             return Ok(client.blob(&path).await?);

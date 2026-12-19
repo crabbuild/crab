@@ -308,6 +308,26 @@ def benchmark(root, env, browser, credential, restart, traffic, args):
 
 def hosted(root, env, binary, *, scenario, run_client):
     with counted_storage(root, env) as traffic:
+        if scenario == "interop":
+            def measured(argv, **kwargs):
+                before = traffic.counts.copy()
+                start = len(traffic.requests)
+                result = run_client(argv, **kwargs)
+                if argv[:3] == ("crab", "storage", "copy-content") and result.returncode == 0:
+                    report = json.loads(result.stdout)["data"]
+                    fields = ("xet_objects", "xet_created", "lfs_objects", "lfs_uploaded")
+                    phase = argv[argv.index("--live") + 1] if "--live" in argv else "offline"
+                    print(json.dumps(dict(copy_content={key: report[key] for key in fields if key in report},
+                                          phase=phase, storage=traffic.counts - before)), flush=True)
+                elif "--content" in argv and result.returncode == 0:
+                    # Includes concurrent maintenance. Keep payloads and credentials out of logs.
+                    print(json.dumps(dict(content=argv[argv.index("--content") + 1],
+                                          bytes=len(result.stdout), requests=len(traffic.requests) - start,
+                                          storage=traffic.counts - before)), flush=True)
+                return result
+
+            return hosted_round_trip(root, env, binary, scenario=scenario,
+                                     run_client=measured, observe=traffic.observe)
         hosted_round_trip(root, env, binary, run_client=run_client, observe=traffic.observe,
                           benchmark=lambda *params: benchmark(*params, traffic, args))
 
@@ -318,7 +338,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("crab", type=Path)
     parser.add_argument("server", type=Path)
-    parser.add_argument("repo", nargs="+", help="Local source repository[:subdirectory], at most 100 entries")
+    parser.add_argument("repo", nargs="*", help="Local source repository[:subdirectory], at most 100 entries")
+    parser.add_argument("--interop", action="store_true", help="Measure large-file transfers and reads during recovery")
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--control", type=Path, help="Additional server build preceding the baseline")
     parser.add_argument("--cold-runs", type=int, default=1, help="Restarts before each warm tree load")
@@ -326,7 +347,12 @@ if __name__ == "__main__":
     parser.add_argument("--requests", type=int, default=40)
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 4])
     args = parser.parse_args()
+    if args.interop == bool(args.repo):
+        parser.error("Provide local repositories or --interop")
+    if args.interop and (args.compare or args.control or args.tree_only):
+        parser.error("--interop runs the recovery fixture on a single build")
     if args.cold_runs < 1 or (args.cold_runs > 1 and not args.tree_only):
         parser.error("Use --tree-only for multiple cold runs. At least one run is required.")
     with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.crab.resolve(strict=True), args.server.resolve(strict=True), hosted=hosted)
+        main(Path(directory), args.crab.resolve(strict=True), args.server.resolve(strict=True),
+             scenario="interop" if args.interop else None, hosted=hosted)

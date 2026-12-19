@@ -9,6 +9,7 @@ want to advance `main`, they need a way to decide which update wins.
 | --- | --- | --- |
 | Limit concurrent admissions | `PushAdmissionTicket` claims one of a fixed number of slots | [Admission](src/push_admission_tests.rs) |
 | Serialize one ref update | [PushLock](src/push_lock.rs) checks the lease holder | [Lock lifecycle](src/push_lock_tests.rs) |
+| Switch between direct and managed publication | [PublicationHandoff](docs/leases.md#in-place-publication-handoff) checks repository slots and decisions | [Writer races](src/gc_fence/renewal_tests.rs) |
 | Coordinate commits across regions | [WriteCoordinator](src/write_coordinator.rs) records durable state | [Coordinator transitions](src/write_coordinator_tests.rs) |
 
 ```text

@@ -12,7 +12,7 @@ Owns lease/admission and active-active write coordination mechanics. Callers cho
 1. `crates/crab-coordination/src/lib.rs` — feature-gated exports.
 2. `crates/crab-coordination/src/push_lock.rs` — `PushLock`: holder-checked lease lifecycle.
 3. `crates/crab-coordination/src/lease_operation.rs` — `while_renewing`: renewal while draining an operation.
-4. `crates/crab-coordination/src/gc_fence/mod.rs` — public GC lease lifecycle; `gc_fence/{state,writer,sweep}.rs` own canonical schema, private claims and the sweep gate.
+4. `crates/crab-coordination/src/gc_fence/mod.rs` — public GC lease lifecycle; `gc_fence/{state,writer,sweep}.rs` own canonical schema, private claims and the sweep gate. `gc_fence/handoff.rs` owns in-place publication changes.
 5. `crates/crab-coordination/src/write_coordinator.rs` — `WriteCoordinator / PushTransactionState`: transaction state contract.
 
 Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` in
@@ -28,6 +28,8 @@ Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` i
 | Active-active transitions | `crates/crab-coordination/src/write_coordinator.rs` | `crates/crab-coordination/src/active_active_runtime.rs` |
 
 ## Invariants
+
+- Git publishers must confirm the active global prefix after claiming the repository slot. Use paired claims for Xet. Retention alone never authorizes publication. A handoff cannot delete objects or advance read history.
 
 - while_renewing borrows the lease: await it to completion, then explicitly release. Dropping its future does neither cleanup action.
   Source: `crates/crab-coordination/src/lease_operation.rs`.

@@ -1795,6 +1795,49 @@ pub struct HydraOverlay {
     pub config_name: Option<String>,
 }
 
+// Only a direct origin matching the checkout-local selection can relocate
+// tracked content. User defaults and ordinary HTTPS clones cannot redirect it.
+fn checkout_remote(
+    project_path: &Path,
+    tracked: String,
+    local: Option<&str>,
+) -> super::error::Result<String> {
+    let Some(url) = local.filter(|url| *url != tracked && url.starts_with("crab://")) else {
+        return Ok(tracked);
+    };
+    let Some(root) = project_path.parent() else {
+        return Ok(tracked);
+    };
+    if !root.join(".git").try_exists()? {
+        return Ok(tracked);
+    }
+    let ctx = crate::git::worktree::WorktreeContext::resolve_from_path(root)?;
+    // Ignore global remotes and includes. Only the origin written by Git in
+    // this repository can corroborate the local selection.
+    let bytes = std::fs::read(ctx.common_git_dir.join("config"))?;
+    let git = gix_config::File::try_from(bstr::BStr::new(&bytes))?;
+    if git
+        .string("remote.origin.url")
+        .is_some_and(|origin| origin.as_ref() == bstr::BStr::new(url))
+    {
+        return Ok(url.to_owned());
+    }
+    Ok(tracked)
+}
+
+pub(super) fn project_remote(start: &Path, tracked: String) -> super::error::Result<String> {
+    let Some((local, project)) = repo_config_paths_for_root(start) else {
+        return Ok(tracked);
+    };
+    if !local.try_exists()? {
+        return Ok(tracked);
+    }
+    let url = read_toml_overlay(&local)?
+        .remote
+        .and_then(|remote| remote.url);
+    checkout_remote(&project, tracked, url.as_deref())
+}
+
 impl Config {
     /// Phase 1: resolve layers 1–3 + env allowlist.
     ///
@@ -1841,10 +1884,8 @@ impl Config {
         // with a trusted SDK CDN binding.
         let url = if project.try_exists()? {
             Some(
-                crate::core::project_config::ProjectConfig::load(&project)
-                    .map_err(|_| invalid_source_config(&project))?
-                    .remote
-                    .url,
+                crate::core::project_config::ProjectConfig::remote_url(repo_root)
+                    .map_err(|_| invalid_source_config(&project))?,
             )
         } else if local.try_exists()? {
             read_toml_overlay(&local)
@@ -1903,15 +1944,24 @@ impl Config {
         }
 
         // Layer 3: per-repo TOML
+        let mut local_url = None;
         if repo_path.is_file() {
             let overlay = read_toml_overlay(&repo_path)?;
+            local_url = overlay
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.url.clone());
             config.apply_overlay(overlay, repo_path.display().to_string())?;
         }
 
         if let Some(project_path) = project_path {
             if project_path.is_file() {
                 let project = crate::core::project_config::ProjectConfig::load(&project_path)?;
-                config.remote_url = Some(project.remote.url);
+                config.remote_url = Some(checkout_remote(
+                    &project_path,
+                    project.remote.url,
+                    local_url.as_deref(),
+                )?);
                 if let Some(replication) = project.replication {
                     config.replication = Some(replication);
                 }

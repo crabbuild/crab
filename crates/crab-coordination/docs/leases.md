@@ -78,6 +78,20 @@ ordinary release. Lost conditional-write responses retain the selected slot and
 recognize its already-installed claim without creating another holder/history.
 Malformed state is never deduplicated or repaired by normal admission.
 
+## In-place publication handoff
+
+[Live migration](../../crab-cli/docs/storage.md#hand-off-a-live-repository)
+keeps Git at one physical prefix. Paired writers supply the shared prefix
+first and repository second. Plain Git uses `acquire_git_writer`. Both check
+the active shared prefix after claiming a slot. Shared retention protects
+a copy without granting publication authority.
+
+[`PublicationHandoff`](../src/gc_fence/handoff.rs) checks the repository slots and pending decisions.
+Its exclusive claim cannot authorize deletion. Readers retain their sweep
+history. Commit compares the prior generation and atomically reopens the
+gate with the new binding. On ambiguous completion, read `PublicationRoot`
+before retrying. Preserve the control and ledgers in the repository backup.
+
 ## Retain reads
 
 Read retention uses a private conditional claim for each immutable capture.
