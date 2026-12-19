@@ -879,7 +879,8 @@ CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
 
 This phase tests a point lookup and sum across 1,025 identity partitions,
 reuse of masks for 100,001 equality keys, an external shuffle of 88,500
-unique strings and a hot key repeated 1,500 times on each side, a grouped exchange of
+unique strings and a hot key repeated 1,500 times on each side, an 84,000-row
+hot key on the probe side, 9,600 integer groups with stride 12, a grouped exchange of
 3,145,728 rows with less than 64 KiB of raw mapper IPC, pinned reads
 during eight successive appends, a 100,001-row
 probe against one dimension row and a distributed count and
