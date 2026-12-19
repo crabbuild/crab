@@ -176,7 +176,7 @@ async fn run_crab_json<T: DeserializeOwned>(work_dir: &Path, args: &[String]) ->
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let output = crate::shellout::output(&mut command).await?;
+    let output = command.output().await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

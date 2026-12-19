@@ -173,7 +173,6 @@ describe("TermRouter", () => {
     it("honors an explicit global ephemeral mode for ordinary shells", async () => {
       const { router } = buildRouter(false);
       expect(router.resolveSessionType({ cwd: "/repo" }, { daemonReady: false, configuredMode: "in-process" })).toBe("in-process");
-      expect(router.resolveSessionType({ cwd: "/repo", agentMeta: { taskId: "task", agentType: "agent", worktreePath: "/repo" } }, { daemonReady: false, configuredMode: "in-process" })).toBe("daemon");
     });
 
     it.each([true, false])("defaults ordinary shells to Normal with daemonReady=%s", async daemonReady => {
@@ -211,7 +210,6 @@ describe("TermRouter", () => {
       const payload: TermSpawnPayload = {
         cwd: "/workspace",
         sessionType: "daemon",
-        agentMeta: { taskId: "task-1", agentType: "claude", worktreePath: "/workspace" },
       };
       await spawn(payload);
 
@@ -226,19 +224,6 @@ describe("TermRouter", () => {
 
       expect((r1 as TermSpawnResult).id).toMatch(/^term-d-[0-9a-f-]{36}$/);
       expect((r2 as TermSpawnResult).id).toMatch(/^term-d-[0-9a-f-]{36}$/);
-    });
-
-    it("defaults to daemon when agentMeta is present and no explicit sessionType", async () => {
-      const { spawn, daemonBridge, inProcessBridge } = buildRouter(true);
-
-      const result = await spawn({
-        cwd: "/workspace",
-        agentMeta: { taskId: "t1", agentType: "codex", worktreePath: "/workspace" },
-      });
-
-      expect((result as TermSpawnResult).resolvedSessionType).toBe("daemon");
-      expect(daemonBridge.handleSpawn).toHaveBeenCalledOnce();
-      expect(inProcessBridge.handleSpawn).not.toHaveBeenCalled();
     });
 
     it("partitions IDs correctly across mixed session types", async () => {
@@ -271,37 +256,6 @@ describe("TermRouter", () => {
       expect(daemonBridge.handleSpawn).not.toHaveBeenCalled();
     });
 
-    it("returns a hard error for agent sessions when daemon is unavailable", async () => {
-      const { spawn, daemonBridge, inProcessBridge } = buildRouter(false);
-
-      const result = await spawn({
-        cwd: "/home",
-        sessionType: "daemon",
-        agentMeta: { taskId: "t1", agentType: "claude", worktreePath: "/workspace" },
-      });
-
-      expect(result).toMatchObject({
-        ok: false,
-        error: "daemon-unavailable",
-      });
-      expect((result as TermSpawnError).message).toBeTruthy();
-      expect(daemonBridge.handleSpawn).not.toHaveBeenCalled();
-      expect(inProcessBridge.handleSpawn).not.toHaveBeenCalled();
-    });
-
-    it("does NOT fall back when agentMeta is present and daemon is unavailable", async () => {
-      const { spawn, daemonBridge, inProcessBridge } = buildRouter(false);
-
-      const result = await spawn({
-        cwd: "/workspace",
-        agentMeta: { taskId: "t1", agentType: "claude", worktreePath: "/workspace" },
-      });
-
-      expect((result as TermSpawnError).ok).toBe(false);
-      expect((result as TermSpawnError).error).toBe("daemon-unavailable");
-      expect(daemonBridge.handleSpawn).not.toHaveBeenCalled();
-      expect(inProcessBridge.handleSpawn).not.toHaveBeenCalled();
-    });
   });
 
   // -------------------------------------------------------------------------
@@ -322,7 +276,7 @@ describe("TermRouter", () => {
       expect(inProcessBridge.handleSpawn).not.toHaveBeenCalled();
     });
 
-    it("returns daemon-circuit-open error for agent sessions when breaker is open", async () => {
+    it("returns daemon-circuit-open error for daemon sessions when breaker is open", async () => {
       const breaker = new CircuitBreaker({ threshold: 1, windowMs: 60_000, cooldownMs: 300_000 });
       breaker.recordFailure();
 
@@ -331,7 +285,6 @@ describe("TermRouter", () => {
       const result = await spawn({
         cwd: "/home",
         sessionType: "daemon",
-        agentMeta: { taskId: "t1", agentType: "claude", worktreePath: "/workspace" },
       });
 
       expect(result).toMatchObject({ ok: false, error: "daemon-circuit-open" });

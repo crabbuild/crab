@@ -22,7 +22,7 @@ it("keeps an interactive foreground process when the app disconnects and reconne
   const client = new DaemonClient({
     socketDir: root, daemonEntryPath: "",
     onSessionData: (id, data) => bridge.handleSessionData(id, data),
-    onSessionExit: () => {}, onAgentStateChange: () => {},
+    onSessionExit: () => {},
   });
   let output = "";
   const bridge = createDaemonBridge({
@@ -50,7 +50,7 @@ it("keeps an interactive foreground process when the app disconnects and reconne
     router.register();
     // User startup files can consume terminal input while loading. The fixture
     // owns its shell home so foreground-process survival is deterministic.
-    const spawned = await handlers.get("crab:term-spawn")!(null, { cwd: root, env: { HOME: root, ZDOTDIR: root } }) as TermSpawnResult;
+    const spawned = await handlers.get("crab:term-spawn")!(null, { sessionType: "daemon", cwd: root, env: { HOME: root, ZDOTDIR: root } }) as TermSpawnResult;
     expect(spawned.resolvedSessionType).toBe("daemon");
     // Electron's GUI executable otherwise returns cmd's prompt immediately,
     // leaving two processes competing for this fixture's terminal input.
@@ -73,7 +73,7 @@ it("keeps an interactive foreground process when the app disconnects and reconne
     let resumed = "";
     const reader = new DaemonClient({
       socketDir: root, daemonEntryPath: "", onSessionData: (_id, data) => { resumed += data; },
-      onSessionExit: () => {}, onAgentStateChange: () => {},
+      onSessionExit: () => {},
     });
     try {
       await reader.ensureConnected();
@@ -101,11 +101,11 @@ it("reuses the live daemon after the application entry path is replaced by an up
   let output = "";
   const client = new DaemonClient({
     socketDir, daemonEntryPath: oldEntry, onSessionData: (_id, data) => { output += data; },
-    onSessionExit: () => {}, onAgentStateChange: () => {},
+    onSessionExit: () => {},
   });
   const upgraded = new DaemonClient({
     socketDir, daemonEntryPath: newEntry, onSessionData: (_id, data) => { output += data; },
-    onSessionExit: () => {}, onAgentStateChange: () => {},
+    onSessionExit: () => {},
   });
   const spawner = new DaemonSpawner({ socketDir, entryPath: oldEntry });
   let daemonPid: number | undefined;

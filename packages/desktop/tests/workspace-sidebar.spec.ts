@@ -113,7 +113,7 @@ describe("workspace repository navigation", () => {
 
 describe("canonical view ownership", () => {
   it("orders Git work from changes and history through branch/worktree management to pull requests", () => {
-    expect(VIEW_GROUPS.git.map((view) => VIEW_LABELS[view])).toEqual(["Changes", "History", "Branches", "Worktrees", "Pull Requests"]);
+    expect(VIEW_GROUPS.git.map((view) => VIEW_LABELS[view])).toEqual(["Changes", "History", "Branches", "Worktrees", "Stashes", "Pull Requests"]);
   });
   it("keeps dedicated terminal, workflow and SSH destinations outside Files and Git", () => {
     expect(["terminal", "workflows", "ssh"].map((view) => isSidebarView(view) && navigationGroup(view) === undefined)).toEqual([true, true, true]);
@@ -127,11 +127,12 @@ describe("canonical view ownership", () => {
         "timeline",
         "branches",
         "worktrees",
+        "stashes",
         "pull-requests",
       ].map((view) => (isSidebarView(view) ? navigationGroup(view) : null)),
-    ).toEqual(["files", "files", "git", "git", "git", "git", "git"]);
+    ).toEqual(["files", "files", "git", "git", "git", "git", "git", "git"]);
     expect(
-      ["conflicts", "health", "skills"].some(
+      ["conflicts", "health", "skills", "orchestrator", "chat"].some(
         isSidebarView,
       ),
     ).toBe(false);

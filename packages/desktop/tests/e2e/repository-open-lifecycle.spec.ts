@@ -65,7 +65,6 @@ for (const terminal of ["cancel", "application close"] as const) test(`pending n
       await expect.poll(alive).toBe(false);
       const handle = await call(page, "open_local", { repo_id: "pending", path: healthy });
       await page.evaluate(({ handle, directory }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: directory } })), { handle, directory: healthy });
-      await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
       await page.locator('[role="treeitem"][data-item-path="recovered.txt"]').click();
       await expect(page.locator(".monaco-editor").first()).toContainText(marker.trim());
       expect(readFileSync(path.join(healthy, "recovered.txt"), "utf8")).toBe(marker);

@@ -6,7 +6,7 @@ ahead/behind indicators and upstream tracking.
 
 ## Accessing the Branches View
 
-- Click the **GitBranch** icon in the activity bar
+- Select **Git → Branches**
 - The current branch is also shown in the TopBar and StatusBar
 
 ## Layout

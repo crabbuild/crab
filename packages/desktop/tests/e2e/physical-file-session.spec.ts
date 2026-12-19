@@ -43,7 +43,6 @@ test("physical documents and editor saves cannot cross an unobserved SSH reposit
     await page.getByRole("button", { name: "Open Repo", exact: true }).click();
     await expect(page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "session-project", exact: true })).toBeVisible({ timeout: 60_000 });
     const original = await page.evaluate(({ id, source }) => window.crab.ssh.openAsRepo(id, source), { id: saved.id, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="note.md"]').click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_REMOTE");

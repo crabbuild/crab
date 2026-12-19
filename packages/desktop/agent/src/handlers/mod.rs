@@ -32,8 +32,6 @@ mod track;
 /// repositories keyed by a desktop-assigned id.
 #[derive(Clone)]
 pub struct State {
-    #[cfg(unix)]
-    pub(crate) native_processes: crate::native_process::NativeProcesses,
     repos: Arc<RwLock<HashMap<String, OpenRepo>>>,
     lifecycle: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Channel to the background indexer. `None` when the indexer is
@@ -59,8 +57,6 @@ struct OpenRepo {
 impl State {
     pub fn new() -> Self {
         Self {
-            #[cfg(unix)]
-            native_processes: crate::native_process::NativeProcesses::default(),
             repos: Arc::new(RwLock::new(HashMap::new())),
             lifecycle: Arc::default(),
             indexer_tx: Arc::new(RwLock::new(None)),
@@ -122,10 +118,6 @@ impl State {
 
     pub async fn shutdown(&self) -> Result<()> {
         let mut result = Ok(());
-        #[cfg(unix)]
-        if let Err(error) = self.native_processes.shutdown().await {
-            result = Err(error);
-        }
         let repos = std::mem::take(&mut *self.repos.write().await);
         for repo in repos.into_values() {
             if let Err(error) = repo.handle.close().await {
@@ -190,18 +182,6 @@ async fn handle_request(state: &State, req: Request, out: SharedStdout) -> Resul
     let Request { method, params, .. } = req;
     crate::storage_auth::validate_target(state, &method, &params).await?;
     dispatch_methods! { method.as_str(),
-        #[cfg(unix)]
-        "native_process_open" => state.native_processes.open(decode(&method, params)?, out).await,
-        #[cfg(unix)]
-        "native_process_write" => state.native_processes.write(decode(&method, params)?).await,
-        #[cfg(unix)]
-        "native_process_close_input" => state.native_processes.close_input(decode(&method, params)?).await,
-        #[cfg(unix)]
-        "native_process_ack" => state.native_processes.ack(decode(&method, params)?).await,
-        #[cfg(unix)]
-        "native_process_stop" => state.native_processes.stop(decode(&method, params)?).await,
-        #[cfg(unix)]
-        "native_process_release" => state.native_processes.release(decode(&method, params)?).await,
         "ping" => Ok(json!({ "pong": env!("CARGO_PKG_VERSION") })),
         "open_local" => lifecycle::open_local(state, decode(&method, params)?).await,
         "open_url" => lifecycle::open_url(state, decode(&method, params)?).await,
@@ -471,37 +451,6 @@ async fn handle_request(state: &State, req: Request, out: SharedStdout) -> Resul
             let p: WorktreePushEstimateParams = decode(&method, params)?;
             let work_dir = state.get_work_dir(&p.repo_id).await?;
             worktree_push_estimate(&work_dir, p).await
-        },
-        "worktree_create" => {
-            let p: WorktreeCreateParams = decode(&method, params)?;
-            let work_dir = state.get_work_dir(&p.repo_id).await?;
-            worktree_create(&work_dir, p).await
-        },
-        "worktree_destroy" => {
-            let p: WorktreeDestroyParams = decode(&method, params)?;
-            let work_dir = state.get_work_dir(&p.repo_id).await?;
-            worktree_destroy(&work_dir, p).await
-        },
-        "task_compute_diff" => {
-            let p: crate::task_diff::Params = decode(&method, params)?;
-            crate::task_diff::compare(p).await
-        },
-        "task_apply" => {
-            let p: TaskApplyParams = decode(&method, params)?;
-            let work_dir = state.get_work_dir(&p.repo_id).await?;
-            #[cfg(unix)]
-            return state.native_processes.apply(work_dir, p).await;
-            #[cfg(not(unix))]
-            task_apply(&work_dir, p).await
-        },
-        "task_discard" => {
-            let p: TaskDiscardParams = decode(&method, params)?;
-            let work_dir = state.get_work_dir(&p.repo_id).await?;
-            task_discard(&work_dir, p).await
-        },
-        "task_check_orphaned" => {
-            let p: TaskCheckOrphanedParams = decode(&method, params)?;
-            task_check_orphaned(p).await
         },
         "git_tag_add" => git_tag_add(state, decode(&method, params)?).await,
         "git_tag_delete" => git_tag_delete(state, decode(&method, params)?).await,
@@ -1620,492 +1569,6 @@ async fn worktree_push_estimate(work_dir: &Path, p: WorktreePushEstimateParams) 
     }))
 }
 
-// ─── Remote orchestrator worktree creation ──────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct WorktreeCreateParams {
-    repo_id: String,
-    /// Branch name to create for the task worktree.
-    branch: String,
-    /// Base ref to branch from (commit SHA, branch name, or "HEAD").
-    base_ref: String,
-    /// Task UUID used as the worktree directory name.
-    task_id: String,
-}
-
-/// Create a worktree for a remote orchestrator task.
-///
-/// This is the remote counterpart to the local `createWorktree()` in
-/// `orchestrator-worktree.ts`. The worktree is placed at
-/// `~/.crab/worktrees/<task_id>` and a new branch is created
-/// through the core Crab worktree contract.
-///
-/// Returns the workspace, resolved baseline and the captured Apply branch.
-async fn worktree_create(work_dir: &Path, p: WorktreeCreateParams) -> Result<Value> {
-    let base_branch = crate::git_ref_merge::current_branch_ref(work_dir)
-        .await?
-        .map(|branch| branch.trim_start_matches("refs/heads/").to_owned());
-    let task_id = uuid::Uuid::parse_str(&p.task_id).map_err(|source| AgentError::Managed {
-        kind: "task_identity".into(),
-        message: "Remote workspace creation requires a task UUID".into(),
-        remediation: "Start a new conversation with a new task identity".into(),
-        source: Some(Box::new(source)),
-    })?;
-    let baseline = format!("{}^{{commit}}", p.base_ref);
-    let resolved_base = run_git_worktree_cmd(
-        work_dir,
-        &["rev-parse", "--verify", "--end-of-options", &baseline],
-    )
-    .await?;
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .ok_or_else(|| AgentError::Other("Remote HOME is unavailable".into()))?;
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return Err(AgentError::Other(
-            "Remote HOME must be an absolute path".into(),
-        ));
-    }
-    let worktrees_dir = home.join(".crab").join("worktrees");
-    let wt_path = worktrees_dir.join(task_id.to_string());
-    // A new conversation cannot authorize cleanup of a stale or colliding
-    // directory. Full UUIDs isolate tasks; an existing path requires recovery.
-    tokio::fs::create_dir_all(&worktrees_dir).await?;
-    tokio::fs::create_dir(&wt_path)
-        .await
-        .map_err(|source| AgentError::Managed {
-            kind: "task_workspace".into(),
-            message: format!("Cannot reserve remote workspace: {}", wt_path.display()),
-            remediation:
-                "Recover an existing workspace or repair directory permissions before retrying"
-                    .into(),
-            source: Some(Box::new(source)),
-        })?;
-    let mgr = crate::worktree::WorktreeManager::new(work_dir.to_path_buf());
-    if let Err(error) = mgr
-        .worktree_add(&wt_path, &p.branch, true, Some(&resolved_base))
-        .await
-    {
-        // Release only our empty reservation. A post-create failure can leave
-        // a real checkout; non-recursive removal preserves its files for recovery.
-        let _ = tokio::fs::remove_dir(&wt_path).await;
-        return Err(error);
-    }
-
-    crate::task_workspace::TaskWorkspace::record(work_dir, &wt_path, task_id, &p.branch).await?;
-
-    Ok(json!({
-        "path": wt_path,
-        "branch": p.branch,
-        "base_ref": resolved_base,
-        "base_branch": base_branch,
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct WorktreeDestroyParams {
-    repo_id: String,
-    /// Path of the worktree to destroy (as returned by `worktree_create`).
-    path: String,
-    /// Branch name to delete after removing the worktree.
-    #[serde(default)]
-    branch: Option<String>,
-    /// Force removal even if the worktree has uncommitted changes.
-    #[serde(default)]
-    force: bool,
-}
-
-/// Destroy a worktree created by `worktree_create`.
-///
-/// Removes the worktree directory and optionally deletes the associated
-/// branch. This is the cleanup counterpart for remote orchestrator tasks.
-async fn worktree_destroy(work_dir: &Path, p: WorktreeDestroyParams) -> Result<Value> {
-    let workspace = crate::task_workspace::TaskWorkspace::open(
-        work_dir,
-        Path::new(&p.path),
-        None,
-        p.branch.as_deref(),
-    )
-    .await?;
-    let cleanup = workspace
-        .remove(work_dir, p.force, p.branch.is_some())
-        .await?;
-    Ok(
-        json!({ "removed": true, "path": p.path, "branch_deleted": cleanup.branch_deleted, "cleanup_error": cleanup.error }),
-    )
-}
-
-// ─── Task Apply ─────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(unix, derive(serde::Serialize))]
-pub(crate) struct TaskApplyParams {
-    repo_id: String,
-    task_id: String,
-    /// Branch name of the task to merge.
-    branch: String,
-    /// Required Apply destination captured when the task was created.
-    #[serde(default)]
-    base_branch: Option<String>,
-    /// Path to the task worktree (for cleanup after merge).
-    worktree_path: String,
-}
-
-/// Apply a remote orchestrator task: merge the task branch into the base
-/// branch, then remove the worktree and delete the task branch.
-///
-/// Steps:
-/// 1. Validate the captured target before staging source changes.
-/// 2. Commit any uncommitted changes in the worktree.
-/// 3. Merge in the active worktree when the target is current; otherwise
-///    create the merge commit and update the target ref without checkout.
-/// 4. Remove the worktree.
-/// 5. Delete the task branch.
-pub(crate) async fn task_apply(repo_dir: &Path, p: TaskApplyParams) -> Result<Value> {
-    #[cfg(unix)]
-    let workspace = crate::task_workspace::TaskWorkspace::open_for_apply(
-        repo_dir,
-        Path::new(&p.worktree_path),
-        Some(&p.task_id),
-        Some(&p.branch),
-    )
-    .await?;
-    #[cfg(not(unix))]
-    let workspace = crate::task_workspace::TaskWorkspace::open(
-        repo_dir,
-        Path::new(&p.worktree_path),
-        Some(&p.task_id),
-        Some(&p.branch),
-    )
-    .await?;
-    // The baseline describes source history, not the destination. An absent
-    // or deleted captured branch cannot authorize merging into today's checkout.
-    let target_branch = p
-        .base_branch
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| AgentError::Managed {
-            kind: "task_apply_target".into(),
-            message: "Apply target was not recorded".into(),
-            remediation: "Recover the task's destination before applying changes".into(),
-            source: None,
-        })?;
-    let target_ref = crate::git_ref_merge::local_branch_ref(&target_branch);
-    run_git_cmd(repo_dir, &["show-ref", "--verify", "--", &target_ref])
-        .await
-        .map_err(|source| AgentError::Managed {
-            kind: "task_apply_target".into(),
-            message: "Saved Apply target is unavailable".into(),
-            remediation: "Restore its branch before applying changes".into(),
-            source: Some(Box::new(source)),
-        })?;
-    crate::git_ref_merge::require_direct_branch(repo_dir, &target_ref).await?;
-    #[cfg(unix)]
-    let recovered = if workspace.apply_pending()? {
-        let source_ref = crate::git_ref_merge::local_branch_ref(&p.branch);
-        crate::git_active_apply::recover(repo_dir, &target_ref, workspace.root(), &source_ref)
-            .await?
-    } else {
-        crate::git_active_apply::require_available(repo_dir).await?;
-        workspace.begin_apply()?;
-        None
-    };
-    #[cfg(not(unix))]
-    let recovered = {
-        workspace.begin_apply()?;
-        None
-    };
-    let result = if let Some(commit) = recovered {
-        complete_apply(repo_dir, &workspace, &target_branch, Some(commit), true).await
-    } else {
-        apply_workspace(repo_dir, &workspace, &p.branch, &target_branch, &target_ref).await
-    };
-    #[cfg(unix)]
-    let retain = crate::native_process::mutation::requires_recovery();
-    #[cfg(not(unix))]
-    let retain = false;
-    if !retain && let Err(error) = workspace.finish_apply() {
-        tracing::warn!(%error, "could not clear task Apply fence");
-    }
-    result
-}
-
-async fn apply_workspace(
-    repo_dir: &Path,
-    workspace: &crate::task_workspace::TaskWorkspace,
-    branch: &str,
-    target_branch: &str,
-    target_ref: &str,
-) -> Result<Value> {
-    let wt = workspace.root();
-    // Staging or commit failure cannot merge a stale task branch and then
-    // delete the workspace containing the user's uncommitted changes.
-    // Display preferences cannot hide source changes from the Apply snapshot.
-    let status = run_git_cmd(
-        wt,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )
-    .await?;
-    if !status.trim().is_empty() {
-        run_git_cmd(wt, &["add", "-A"]).await?;
-        run_git_cmd(
-            wt,
-            &[
-                "commit",
-                "-m",
-                "Agent work (auto-committed before apply)",
-                "--allow-empty-message",
-            ],
-        )
-        .await?;
-    }
-
-    let source_ref = crate::git_ref_merge::local_branch_ref(branch);
-    if crate::git_ref_merge::current_branch_ref(wt)
-        .await?
-        .as_deref()
-        != Some(&source_ref)
-    {
-        return Err(AgentError::Other(
-            "Task workspace branch changed before Apply".into(),
-        ));
-    }
-    // Use the exact task ref's object. Git resolves a short tag name before
-    // a branch with the same name, even if the task branch is checked out.
-    let source = crate::git_ref_merge::exact_branch_oid(wt, &source_ref).await?;
-    let commit_msg = format!("Merge agent task branch '{branch}'");
-
-    let current_ref = crate::git_ref_merge::current_branch_ref(repo_dir).await?;
-
-    let mut merge_commit: Option<String> = None;
-    let merge_result = if current_ref.as_deref() == Some(target_ref) {
-        #[cfg(unix)]
-        {
-            merge_commit = Some(
-                crate::git_active_apply::merge(repo_dir, target_ref, &source, wt, &commit_msg)
-                    .await?,
-            );
-            Ok(String::new())
-        }
-        #[cfg(not(unix))]
-        run_git_cmd(repo_dir, &["merge", &source, "--no-ff", "-m", &commit_msg]).await
-    } else {
-        match crate::git_ref_merge::merge_commit_without_checkout(
-            repo_dir,
-            &source,
-            target_branch,
-            &commit_msg,
-        )
-        .await?
-        {
-            crate::git_ref_merge::RefMergeOutcome::Applied {
-                merge_commit: commit,
-                ..
-            } => {
-                merge_commit = Some(commit);
-                Ok(String::new())
-            }
-            crate::git_ref_merge::RefMergeOutcome::AlreadyUpToDate { commit, .. } => {
-                merge_commit = Some(commit);
-                Ok(String::new())
-            }
-            crate::git_ref_merge::RefMergeOutcome::TargetCheckedOut { target_branch, .. } => {
-                Err(AgentError::Other(format!(
-                    "Target branch '{}' is checked out in another worktree; switch to that worktree to merge.",
-                    target_branch
-                )))
-            }
-        }
-    };
-
-    if let Err(ref e) = merge_result {
-        let err_str = format!("{}", e);
-        if err_str.contains("CONFLICT") || err_str.contains("Automatic merge failed") {
-            // Abort the merge and report the conflict.
-            let _ = run_git_cmd(repo_dir, &["merge", "--abort"]).await;
-            return Err(AgentError::Other(format!(
-                "Merge conflict when applying task branch '{branch}'. Merge aborted."
-            )));
-        }
-        merge_result?;
-    }
-
-    // A Git merge receipt alone cannot authorize deleting the task. Verify the
-    // captured branch contains the pinned source before removing the checkout.
-    if !crate::git_ref_merge::branch_contains(repo_dir, target_ref, &source).await? {
-        return Err(AgentError::Managed {
-            kind: "task_apply_target".into(),
-            message: format!(
-                "Saved Apply target '{target_branch}' does not contain the task commit"
-            ),
-            remediation: "Inspect the repository checkout and task workspace before retrying"
-                .into(),
-            source: None,
-        });
-    }
-
-    complete_apply(repo_dir, workspace, target_branch, merge_commit, false).await
-}
-
-async fn complete_apply(
-    repo_dir: &Path,
-    workspace: &crate::task_workspace::TaskWorkspace,
-    target_branch: &str,
-    merge_commit: Option<String>,
-    recovered: bool,
-) -> Result<Value> {
-    let cleanup = workspace.remove(repo_dir, false, true).await;
-    let (worktree_removed, branch_deleted, cleanup_error) = match cleanup {
-        Ok(cleanup) => (true, cleanup.branch_deleted, cleanup.error),
-        Err(error) => {
-            // Merge already succeeded. Report retained cleanup separately so
-            // the client does not retry or hide a merge that actually landed.
-            tracing::warn!(%error, "task applied; workspace retained");
-            (false, false, Some(error.to_string()))
-        }
-    };
-
-    Ok(json!({
-        "applied": true,
-        "target_branch": target_branch,
-        "merge_commit": merge_commit,
-        "worktree_removed": worktree_removed,
-        "branch_deleted": branch_deleted,
-        "cleanup_error": cleanup_error,
-        "recovery_warning": recovered.then_some("Apply recovered after interruption. Check whether the post-merge hook completed."),
-    }))
-}
-
-// ─── Task Discard ───────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct TaskDiscardParams {
-    repo_id: String,
-    task_id: String,
-    /// Branch name of the task to delete.
-    branch: String,
-    /// Path to the task worktree to remove.
-    worktree_path: String,
-}
-
-/// Discard a remote orchestrator task: remove the worktree and delete
-/// the task branch without merging.
-///
-/// Steps:
-/// 1. Force-remove the worktree.
-/// 2. Delete the task branch.
-async fn task_discard(repo_dir: &Path, p: TaskDiscardParams) -> Result<Value> {
-    let workspace = crate::task_workspace::TaskWorkspace::open(
-        repo_dir,
-        Path::new(&p.worktree_path),
-        Some(&p.task_id),
-        Some(&p.branch),
-    )
-    .await?;
-    let cleanup = workspace.remove(repo_dir, true, true).await?;
-    Ok(
-        json!({ "discarded": true, "worktree_removed": true, "branch_deleted": cleanup.branch_deleted, "cleanup_error": cleanup.error }),
-    )
-}
-
-// ─── Task Check Orphaned ────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct TaskCheckOrphanedParams {
-    task_id: String,
-    #[serde(default)]
-    worktree_path: Option<String>,
-    #[serde(default)]
-    branch: Option<String>,
-}
-
-/// Check whether an orphaned task's worktree still exists on the remote
-/// and whether the agent CLI process is still running in it.
-///
-/// Called by the desktop app after reconnecting to determine the state
-/// of tasks that were interrupted by a connection drop. The response
-/// tells the desktop whether to re-attach, prompt the user, or mark
-/// the task as failed.
-async fn task_check_orphaned(p: TaskCheckOrphanedParams) -> Result<Value> {
-    let wt_path = p.worktree_path.as_deref().unwrap_or("");
-
-    // Check if the worktree directory exists on disk.
-    let worktree_exists = if wt_path.is_empty() {
-        false
-    } else {
-        let wt = PathBuf::from(wt_path);
-        wt.exists() && wt.is_dir()
-    };
-
-    // Check if an agent CLI process (claude or codex) is running in
-    // the worktree by looking for processes whose cwd matches.
-    let agent_running = if worktree_exists && !wt_path.is_empty() {
-        check_agent_running_in_worktree(wt_path).await
-    } else {
-        false
-    };
-
-    Ok(json!({
-        "taskId": p.task_id,
-        "worktreePath": wt_path,
-        "branch": p.branch.unwrap_or_default(),
-        "worktreeExists": worktree_exists,
-        "agentRunning": agent_running,
-    }))
-}
-
-/// Check if an agent CLI process (claude or codex) is running with a
-/// working directory matching the given worktree path.
-///
-/// Uses `pgrep` + `/proc` on Linux or `ps` on macOS to detect running
-/// processes. Returns false on any error (conservative — better to
-/// prompt the user than to silently re-attach to a dead process).
-async fn check_agent_running_in_worktree(worktree_path: &str) -> bool {
-    // Strategy: use `lsof +D <path>` or check /proc for processes
-    // with cwd in the worktree. A simpler cross-platform approach:
-    // run `ps aux` and grep for claude/codex with the worktree path.
-    let result = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "ps aux | grep -E '(claude|codex)' | grep -F '{}' | grep -v grep",
-            worktree_path,
-        ))
-        .output()
-        .await;
-
-    match result {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            !stdout.trim().is_empty()
-        }
-        Err(_) => false,
-    }
-}
-
-// ─── Task Apply/Discard Helpers ─────────────────────────────────────
-/// Run a git command in the given directory and return stdout.
-async fn run_git_cmd(cwd: &Path, args: &[&str]) -> Result<String> {
-    let mut command = shellout::git_command()?;
-    let out = shellout::output(command.args(args).current_dir(cwd)).await?;
-
-    if !out.status.success() {
-        let status = out.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        return Err(AgentError::Cli { status, stderr });
-    }
-
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-/// Run a git command and return stdout, mapping failures to AgentError.
-pub(crate) async fn run_git_worktree_cmd(work_dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(run_git_cmd(work_dir, args).await?.trim().to_owned())
-}
-
 // ─── Write text ─────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -2598,7 +2061,7 @@ async fn git_add_paths(state: &State, p: GitAddPathsParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
     let mut args = vec!["--literal-pathspecs", "add", "--"];
     args.extend(p.paths.iter().map(String::as_str));
-    run_git_simple(&work_dir, &args).await?;
+    crate::git_remote::run_git(&work_dir, &args).await?;
     Ok(json!({ "staged": p.paths.len() }))
 }
 
@@ -2617,7 +2080,7 @@ async fn git_reset_paths(state: &State, p: GitAddPathsParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
     let mut args = vec!["--literal-pathspecs", "reset", "--"];
     args.extend(p.paths.iter().map(String::as_str));
-    run_git_simple(&work_dir, &args).await?;
+    crate::git_remote::run_git(&work_dir, &args).await?;
     Ok(json!({ "unstaged": p.paths.len() }))
 }
 
@@ -4063,7 +3526,7 @@ async fn push(p: JobParams, out: SharedStdout) -> Result<Value> {
     // Crab push is driven through `git push`; the remote helper
     // takes over. Calling `git push` here keeps the UI aligned with
     // standard git workflow.
-    let mut command = crate::shellout::git_command()?;
+    let mut command = shellout::git_network_command(&p.cwd).await?;
     let git = command
         .arg("push")
         .current_dir(&p.cwd)
@@ -4491,7 +3954,7 @@ async fn git_tag_add(state: &State, p: GitTagAddParams) -> Result<Value> {
         args.push(t.clone());
     }
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run_git_simple(&work_dir, &args_ref).await
+    crate::git_remote::run_git(&work_dir, &args_ref).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4502,7 +3965,7 @@ struct GitTagDeleteParams {
 
 async fn git_tag_delete(state: &State, p: GitTagDeleteParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
-    run_git_simple(&work_dir, &["tag", "-d", &p.name]).await
+    crate::git_remote::run_git(&work_dir, &["tag", "-d", &p.name]).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4513,12 +3976,12 @@ struct GitShaParams {
 
 async fn git_cherry_pick(state: &State, p: GitShaParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
-    run_git_simple(&work_dir, &["cherry-pick", &p.sha]).await
+    crate::git_remote::run_git(&work_dir, &["cherry-pick", &p.sha]).await
 }
 
 async fn git_revert(state: &State, p: GitShaParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
-    run_git_simple(&work_dir, &["revert", "--no-edit", &p.sha]).await
+    crate::git_remote::run_git(&work_dir, &["revert", "--no-edit", &p.sha]).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4536,7 +3999,7 @@ async fn git_merge(state: &State, p: GitMergeParams) -> Result<Value> {
         args.push("--no-ff");
     }
     args.push(&p.branch);
-    run_git_simple(&work_dir, &args).await
+    crate::git_remote::run_git(&work_dir, &args).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4556,7 +4019,7 @@ async fn git_rebase(state: &State, p: GitRebaseParams) -> Result<Value> {
     }
     args.push(p.upstream.clone());
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run_git_simple(&work_dir, &args_ref).await
+    crate::git_remote::run_git(&work_dir, &args_ref).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4578,7 +4041,7 @@ async fn git_reset(state: &State, p: GitResetParams) -> Result<Value> {
         "hard" => "--hard",
         _ => "--mixed",
     };
-    run_git_simple(&work_dir, &["reset", mode_flag, &p.target]).await
+    crate::git_remote::run_git(&work_dir, &["reset", mode_flag, &p.target]).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4600,7 +4063,7 @@ async fn git_fetch(state: &State, p: GitFetchParams) -> Result<Value> {
         args.push(remote.clone());
     }
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run_git_simple(&work_dir, &args_ref).await
+    crate::git_remote::run_git(&work_dir, &args_ref).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4616,7 +4079,7 @@ async fn git_pull(state: &State, p: GitPullParams) -> Result<Value> {
     if p.rebase {
         args.push("--rebase");
     }
-    run_git_simple(&work_dir, &args).await
+    crate::git_remote::run_git(&work_dir, &args).await
 }
 
 // ---- Per-branch push / pull / fetch ----------------------------------
@@ -4633,7 +4096,7 @@ struct GitFetchBranchParams {
 async fn git_fetch_branch(state: &State, p: GitFetchBranchParams) -> Result<Value> {
     let work_dir = state.get_work_dir(&p.repo_id).await?;
     let remote = p.remote.as_deref().unwrap_or("origin");
-    run_git_simple(&work_dir, &["fetch", remote, &p.branch]).await
+    crate::git_remote::run_git(&work_dir, &["fetch", remote, &p.branch]).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4662,10 +4125,10 @@ async fn git_pull_branch(state: &State, p: GitPullBranchParams) -> Result<Value>
     let current_branch = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
 
     if head_out.status.success() && current_branch == p.branch {
-        run_git_simple(&work_dir, &["pull", remote, &p.branch]).await
+        crate::git_remote::run_git(&work_dir, &["pull", remote, &p.branch]).await
     } else {
         // Not checked out — just fetch so we don't merge into the wrong branch.
-        run_git_simple(&work_dir, &["fetch", remote, &p.branch]).await
+        crate::git_remote::run_git(&work_dir, &["fetch", remote, &p.branch]).await
     }
 }
 
@@ -4689,7 +4152,7 @@ async fn git_push_branch(state: &State, p: GitPushBranchParams) -> Result<Value>
     }
     args.push(remote);
     args.push(&p.branch);
-    run_git_simple(&work_dir, &args).await
+    crate::git_remote::run_git(&work_dir, &args).await
 }
 
 // ---- Git config probe ------------------------------------------------
@@ -4830,28 +4293,6 @@ async fn git_diff_name_only(state: &State, p: GitDiffNameOnlyParams) -> Result<V
     }
 
     Ok(json!({ "files": files }))
-}
-
-/// Shared helper for simple git commands that return status + output.
-async fn run_git_simple(work_dir: &std::path::Path, args: &[&str]) -> Result<Value> {
-    let mut command = crate::shellout::git_command()?;
-    let out = command
-        .args(args)
-        .current_dir(work_dir)
-        .output()
-        .await
-        .map_err(AgentError::Io)?;
-    let status = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if !out.status.success() {
-        return Err(AgentError::Cli { status, stderr });
-    }
-    Ok(json!({
-        "status": status,
-        "stdout": stdout,
-        "stderr": stderr,
-    }))
 }
 
 #[cfg(test)]

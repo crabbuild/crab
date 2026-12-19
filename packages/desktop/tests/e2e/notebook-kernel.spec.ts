@@ -56,7 +56,6 @@ for (const end of ["disconnect", "quit"] as const) test(`local notebook executes
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "notebook-kernel", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="analysis.ipynb"]').click();
     const panel = page.getByRole("dialog", { name: "Connect to kernel", exact: true });
     const chooseKernel = async (name: string) => {

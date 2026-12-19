@@ -183,7 +183,6 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
     await page.evaluate(({ handle, source }) => {
       window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } }));
     }, { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     for (const [file, size] of Object.entries(sizes)) {
       await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
       await expect(page.getByText("Safetensors · ML weights", { exact: true })).toBeVisible();

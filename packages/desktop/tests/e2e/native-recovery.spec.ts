@@ -71,7 +71,6 @@ test("packaged native recovery reopens repositories and replaces retained file a
     expect(typeof session).toBe("string");
     const stale = await call(page, "file_open", { repo_id: "recover", path: "chunked.bin", native_session_id: session });
     const media = await call(page, "media_open", { repo_id: "recover", path: "audio.wav", native_session_id: session });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="chunked.bin"]').click();
     await expect(page.getByRole("button", { name: "Hydrate to disk", exact: true })).toBeEnabled();
     process.kill(nativeChild(application), "SIGKILL");

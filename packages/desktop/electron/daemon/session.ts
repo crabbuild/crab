@@ -14,7 +14,6 @@
  */
 
 import type {
-  AgentMeta,
   SessionState,
   ShellReadyState,
   StreamClient,
@@ -45,7 +44,6 @@ export interface SessionOptions {
   cwd?: string | null;
   subprocess: SubprocessHandle;
   shellReadySupported: boolean;
-  agentMeta?: AgentMeta;
   /** Called when the session exits (natural or forced). */
   onExit?: (sessionId: string, exitCode: number) => void;
 }
@@ -58,7 +56,6 @@ export class Session {
   readonly sessionId: string;
   readonly pid: number;
   readonly createdAt: number;
-  readonly agentMeta?: AgentMeta;
   /** The cwd used when the PTY was spawned/adopted. */
   readonly initialCwd: string | null;
 
@@ -87,7 +84,6 @@ export class Session {
     this.sessionId = opts.sessionId;
     this.pid = opts.subprocess.pid;
     this.createdAt = Date.now();
-    this.agentMeta = opts.agentMeta;
     this.initialCwd = opts.cwd ?? null;
     this._cols = opts.cols;
     this._rows = opts.rows;

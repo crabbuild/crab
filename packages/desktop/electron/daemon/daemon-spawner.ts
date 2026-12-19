@@ -381,7 +381,7 @@ export class DaemonSpawner {
       socketDir: this.socketDir,
       protocolVersion: this.protocolVersion,
       daemonEntryPath: this.entryPath,
-      onSessionData() {}, onSessionExit() {}, onAgentStateChange() {},
+      onSessionData() {}, onSessionExit() {},
     });
     try {
       const health = await client.request<PingResponse>("ping");

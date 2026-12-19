@@ -1,3 +1,4 @@
+import { rememberServerClone, ServerPanel } from "./CrabServer";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -37,6 +38,7 @@ import { StorageConfigSection } from "../views/StorageConfigSection";
 // ─── Types ──────────────────────────────────────────────────────────
 
 type RepoProvider =
+  | "server"
   | "github"
   | "gitlab"
   | "bitbucket"
@@ -105,6 +107,13 @@ function CrabIcon() {
 
 const PROVIDERS: ProviderDef[] = [
   {
+    id: "server",
+    label: "Crab Server",
+    icon: <Server size={20} />,
+    placeholder: "https://git.example.com/team/project.git",
+    description: "Browse and clone hosted repositories",
+  },
+  {
     id: "github",
     label: "GitHub",
     icon: <GitHubIcon />,
@@ -165,7 +174,7 @@ function useIntegrationStatus(provider: RepoProvider) {
   const [status, setStatus] = useState<IntegrationStatus>("unknown");
 
   useEffect(() => {
-    if (provider === "url" || provider === "crab") {
+    if (provider === "url" || provider === "crab" || provider === "server") {
       setStatus("unknown");
       return;
     }
@@ -244,10 +253,11 @@ interface Props {
   onClose: () => void;
   /** When set, the cloned repo will be added to this specific workspace. */
   targetWorkspaceRootPath?: string | null;
+  initialServerUrl?: string;
 }
 
-export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
-  const [provider, setProvider] = useState<RepoProvider>("github");
+export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialServerUrl }: Props) {
+  const [provider, setProvider] = useState<RepoProvider>(initialServerUrl ? "server" : "github");
   const [url, setUrl] = useState("");
   const [dest, setDest] = useState("");
   const [busy, setBusy] = useState(false);
@@ -301,13 +311,6 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
     // Always update dest when URL changes and we have a default dir
     setDest(`${defaultCloneDir}/${repoSlug}`);
   }, [repoSlug, defaultCloneDir, isWorkspaceClone]);
-
-  // Reset state when provider changes
-  useEffect(() => {
-    setUrl("");
-    setDest("");
-    setError(null);
-  }, [provider]);
 
   if (!open) return null;
 
@@ -373,6 +376,7 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
       // Build clone args based on advanced options
       await rpc.clone(url, finalDest, jobId, authToken, forgeId, provider === "crab" ? storageConnectionId || undefined : undefined);
 
+      if (provider === "server") rememberServerClone(url);
       const handle = await rpc.openLocal(finalDest);
       addRepo({
         ...handle,
@@ -474,7 +478,8 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
                     ? "border-primary bg-primary/10 text-primary"
                     : "border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground",
                 )}
-                onClick={() => setProvider(p.id)}
+                disabled={busy}
+                onClick={() => { if (provider !== p.id) { resetState(); setProvider(p.id); } }}
                 title={p.description}
               >
                 <span className="flex h-6 w-6 items-center justify-center">
@@ -490,18 +495,18 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
             <IntegrationBanner provider={provider} status={integrationStatus} />
           )}
 
-          <label className="mb-1 block text-xs text-muted-foreground">
-            Remote URL
-          </label>
-          <Input
-            className="mb-3 w-full font-mono text-sm"
-            placeholder={currentProvider.placeholder}
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            autoFocus
-          />
+          {provider === "server" ? (
+            <fieldset disabled={busy} className="mb-3 min-w-0">
+              <ServerPanel remote={initialServerUrl} onSelect={setUrl} />
+            </fieldset>
+          ) : (
+            <label className="mb-3 block text-xs text-muted-foreground">
+              Remote URL
+              <Input className="mt-1 block w-full font-mono text-sm" placeholder={currentProvider.placeholder}
+                value={url} onChange={event => setUrl(event.target.value)} autoFocus />
+            </label>
+          )}
 
-          {/* Integration status banner for forge providers */}
           <label className="mb-1 block text-xs text-muted-foreground">
             Destination folder
           </label>
@@ -550,13 +555,13 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
           )}
 
           {/* Advanced options */}
-          <AdvancedOptionsSection
+          {provider !== "server" && <AdvancedOptionsSection
             advanced={advanced}
             setAdvanced={setAdvanced}
             showAdvanced={showAdvanced}
             setShowAdvanced={setShowAdvanced}
             isCrab={provider === "crab"}
-          />
+          />}
 
           {/* Advanced options */}
           {busy && progressLines.length > 0 && (

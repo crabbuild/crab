@@ -22,7 +22,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build:renderer
       - run: npm run build:electron
-      - run: npx vitest run tests/theme-tokens.spec.ts tests/application-dialogs.spec.ts tests/control-composition.spec.ts tests/terminal-presets.spec.ts tests/skill-validation.spec.ts
+      - run: npx vitest run tests/theme-tokens.spec.ts tests/application-dialogs.spec.ts tests/control-composition.spec.ts tests/workspace-sidebar.spec.ts
       - run: npx vite-node src/lib/vscode-theme-import.test.ts
       - run: npx playwright install --with-deps chromium
       - run: node node_modules/electron/install.js

@@ -651,387 +651,6 @@ export interface LspInstallProgress {
   installedPath?: string;
 }
 
-// ── Chat UI State (persisted per-task collapse/expand preferences) ───
-
-export interface PersistedChatUIState {
-  cardCollapse?: Record<string, { collapsed: boolean; lastToggledMs: number }>;
-  groupCollapse?: Record<string, { collapsed: boolean; lastToggledMs: number }>;
-  turnCollapse?: Record<number, { collapsed: boolean; lastToggledMs: number }>;
-  compactView?: boolean;
-  timelineRail?: "compact" | "off";
-  vimNavigation?: boolean;
-}
-
-// ── Agent Workflow Types (renderer-side mirrors of electron/agent-workflows/types.ts) ──
-
-export type AgentWorkflowNodeType = "agent_task" | "human_review" | "approval_gate" | "join" | "sub_workflow" | "if_else" | "loop";
-export type AgentWorkflowAgentType = "codex" | "claude-code" | "custom";
-export type JsonSchemaObject = Record<string, unknown>;
-
-export interface AgentWorkflowDefinition {
-  schemaVersion: 2;
-  id: string;
-  name: string;
-  description?: string;
-  tags?: string[];
-  definitionVersion: number;
-  revisionId: string;
-  maxParallelNodes: number;
-  defaultAgentType: AgentWorkflowAgentType;
-  nodes: AgentWorkflowNode[];
-  edges: AgentWorkflowEdge[];
-  layout: Record<string, { x: number; y: number }>;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface AgentWorkflowNode {
-  id: string;
-  type: AgentWorkflowNodeType;
-  title: string;
-  instructions: string;
-  agentType?: AgentWorkflowAgentType;
-  planFirst?: boolean;
-  requireReview?: boolean;
-  model?: string;
-  intelligence?: string;
-  timeoutMs?: number;
-  retryPolicy?: { maxAttempts: number };
-  outputSchemaName?: string;
-  outputSchema?: JsonSchemaObject;
-  requireStructuredOutput?: boolean;
-  stateUpdates?: Record<string, WorkflowValueRef>;
-  subWorkflowDefinitionId?: string;
-  inputMapping?: Record<string, WorkflowValueRef>;
-  outputMapping?: Record<string, WorkflowValueRef>;
-  ifElse?: AgentWorkflowIfElseConfig;
-  loop?: WorkflowLoopConfig;
-  approvalGate?: AgentWorkflowApprovalGateConfig;
-  humanReview?: AgentWorkflowHumanReviewConfig;
-  joinConfig?: JoinConfig;
-}
-
-export type JoinStrategy = "first" | "last" | "all" | "concat";
-
-export interface JoinConfig {
-  strategy?: JoinStrategy;
-  customTemplate?: string;
-}
-
-export interface AgentWorkflowApprovalGateConfig {
-  approvedLabel?: string;
-  rejectedLabel?: string;
-  reviewTimeoutMs?: number;
-  onReviewTimeout?: "approve" | "reject" | "fail";
-}
-
-export interface AgentWorkflowHumanReviewConfig {
-  reviewTargetNodeId?: string;
-  reviewTimeoutMs?: number;
-  onReviewTimeout?: "approve" | "reject" | "fail";
-}
-
-export interface AgentWorkflowIfElseConfig {
-  condition?: WorkflowNodeCondition;
-  branches?: WorkflowIfElseBranch[];
-}
-
-export interface WorkflowIfElseBranch {
-  id: string;
-  label: string;
-  kind: "if" | "elif" | "else";
-  celExpression?: string;
-  condition?: WorkflowConditionGroup;
-}
-
-export interface AgentWorkflowEdge {
-  id: string;
-  sourceNodeId: string;
-  targetNodeId: string;
-  condition?: WorkflowEdgeCondition;
-}
-
-export interface WorkflowEdgeCondition {
-  sourceStatus: "completed" | "failed" | "cancelled" | "skipped" | "always";
-  branchId?: string;
-  outputPredicate?: WorkflowOutputPredicate;
-}
-
-export interface WorkflowOutputPredicate {
-  path: string;
-  operator:
-    | "exists"
-    | "not_exists"
-    | "equals"
-    | "not_equals"
-    | "contains"
-    | "not_contains"
-    | "starts_with"
-    | "ends_with"
-    | "is_empty"
-    | "is_not_empty"
-    | "greater_than"
-    | "less_than"
-    | "in";
-  value?: unknown;
-}
-
-export interface WorkflowValueRef {
-  source: "literal" | "card" | "nodeSummary" | "nodeOutput" | "runInput";
-  value?: unknown;
-  nodeId?: string;
-  path?: string;
-}
-
-export interface WorkflowNodeCondition {
-  left: WorkflowValueRef;
-  operator: WorkflowOutputPredicate["operator"];
-  value?: unknown;
-  right?: WorkflowValueRef;
-}
-
-export interface WorkflowConditionGroup {
-  logic: "and" | "or";
-  conditions: WorkflowNodeCondition[];
-}
-
-export interface WorkflowLoopConfig {
-  maxIterations: number;
-  continueCondition?: WorkflowNodeCondition;
-  terminateCondition?: WorkflowConditionGroup;
-  initialState?: Record<string, WorkflowValueRef>;
-  stateMapping?: Record<string, WorkflowValueRef>;
-}
-
-export type WorkflowRunStatus =
-  | "queued"
-  | "running"
-  | "paused"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-export type NodeRunStatus =
-  | "blocked"
-  | "ready"
-  | "queued"
-  | "running"
-  | "needs_review"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "skipped";
-
-export type EdgeRunStatus = "pending" | "activated" | "not_activated";
-
-export interface AgentWorkflowRun {
-  id: string;
-  definitionId: string;
-  definitionSnapshot: AgentWorkflowDefinition;
-  repoPath: string;
-  status: WorkflowRunStatus;
-  trigger?: WorkflowRunTriggerSource;
-  sourceTaskId?: string;
-  parentRunId?: string;
-  parentNodeRunId?: string;
-  input?: Record<string, unknown>;
-  state?: Record<string, unknown>;
-  nodeRuns: AgentWorkflowNodeRun[];
-  edgeRuns: AgentWorkflowEdgeRun[];
-  startedAt: number;
-  finishedAt?: number;
-  userPaused?: boolean;
-}
-
-export interface AgentWorkflowNodeRun {
-  id: string;
-  nodeId: string;
-  status: NodeRunStatus;
-  taskId?: string;
-  childRunId?: string;
-  childRunIds?: string[];
-  attempt: number;
-  outputSummary?: string;
-  outputJson?: unknown;
-  outputJsonError?: string;
-  reviewFeedback?: string[];
-  approvalReason?: string;
-  error?: string;
-  skipReason?: string;
-  startedAt?: number;
-  finishedAt?: number;
-}
-
-export interface AgentWorkflowEdgeRun {
-  edgeId: string;
-  status: EdgeRunStatus;
-  evaluatedAt?: number;
-  reason?: string;
-}
-
-export interface WorkflowRunTriggerSource {
-  type: "builder" | "chat" | "schedule" | "sub_workflow" | "retry";
-  triggerId?: string;
-  scheduledAt?: number;
-}
-
-export interface AgentWorkflowTrigger {
-  id: string;
-  repoPath: string;
-  workflowDefinitionId: string;
-  name: string;
-  kind: "schedule" | "webhook";
-  rrule: string;
-  enabled: boolean;
-  input?: Record<string, unknown>;
-  webhookToken?: string;
-  lastScheduledAt?: number;
-  lastRunId?: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export type AgentWorkflowEventType =
-  | "run_started"
-  | "run_updated"
-  | "run_completed"
-  | "run_failed"
-  | "run_cancelled"
-  | "node_ready"
-  | "node_started"
-  | "node_needs_review"
-  | "node_completed"
-  | "node_failed"
-  | "node_cancelled"
-  | "node_feedback"
-  | "node_retried"
-  | "node_skipped"
-  | "edge_activated"
-  | "edge_not_activated"
-  | "child_run_linked"
-  | "trigger_fired"
-  | "trigger_skipped"
-  | "trigger_failed"
-  | "projection_error";
-
-export interface AgentWorkflowEvent {
-  id: string;
-  runId: string;
-  nodeRunId?: string;
-  type: AgentWorkflowEventType;
-  message: string;
-  timestamp: number;
-  payload?: Record<string, unknown>;
-}
-
-export interface AgentWorkflowValidationResult {
-  valid: boolean;
-  errors: string[];
-  warnings: string[];
-  topologicalNodeIds: string[];
-  cyclePath?: string[];
-}
-
-export interface AgentWorkflowStartRunOptions {
-  sourceTaskId?: string;
-  createSourceTask?: boolean;
-  sourceTaskTitle?: string;
-  input?: Record<string, unknown>;
-  trigger?: WorkflowRunTriggerSource;
-  parentRunId?: string;
-  parentNodeRunId?: string;
-  definitionSnapshot?: AgentWorkflowDefinition;
-}
-
-export interface WorkflowProjection {
-  workflowDefinitionId: string;
-  workflowRunId: string;
-  nodeRunId: string;
-  managed: true;
-}
-
-export interface AgentWorkflowVersionMeta {
-  version: number;
-  revisionId: string;
-  name: string;
-  timestamp: number;
-}
-
-export interface AgentWorkflowSimulationResult {
-  activatedNodes: string[];
-  skippedNodes: string[];
-  blockedNodes: string[];
-  activatedEdges: string[];
-  skippedEdges: string[];
-  trace: string[];
-}
-
-// ── Skill Manager Types (renderer-side mirrors of electron/skill-manager-types.ts) ──
-
-export type SkillScope = "user" | "repo";
-
-export interface SkillActivationPrefs {
-  autoActivate: boolean;
-  restrictToAgents: string[];
-}
-
-export interface SkillFrontmatter {
-  name: string;
-  description: string;
-  license?: string;
-  compatibility?: string;
-  metadata?: Record<string, string>;
-  'allowed-tools'?: string;
-}
-
-export interface SkillRecord {
-  id: string;
-  name: string;
-  description: string;
-  scope: SkillScope;
-  repoPath: string | null;
-  sourceUrl: string | null;
-  installedAt: number;
-  updatedAt: number;
-  contentHash: string;
-  enabled: boolean;
-  activationPrefs: SkillActivationPrefs;
-}
-
-export interface DetectedAgent {
-  id: string;
-  name: string;
-  configDir: string;
-  installed: boolean;
-}
-
-export interface AgentSyncTarget {
-  id: string;
-  name: string;
-  configDir: string;
-  getSkillDir: (skillId: string) => string;
-}
-
-export interface SkillListItem {
-  record: SkillRecord;
-  frontmatter: SkillFrontmatter;
-  bodyPreview: string;
-  agentStatus: Record<string, "synced" | "agent_not_installed" | "error">;
-}
-
-export interface SkillDetail {
-  record: SkillRecord;
-  frontmatter: SkillFrontmatter;
-  body: string;
-  agentStatus: Record<string, "synced" | "agent_not_installed" | "error">;
-}
-
-export interface SkillOpResult<T = void> {
-  success: boolean;
-  data?: T;
-  error?: string;
-}
-
 declare global {
   interface Window {
     crab: {
@@ -1047,6 +666,12 @@ declare global {
       onJupyterOutput: (listener: (event: KernelOutput & { id: string }) => void) => () => void;
       onJupyterStatus: (listener: (event: KernelStatus) => void) => () => void;
       pickRepoDirectory: () => Promise<string | null>;
+      server: {
+        open: (target: import("../electron/crab-server").ServerTarget) => Promise<void>;
+        command: (command: import("../electron/crab-server").ServerCommand | null) => Promise<import("../electron/crab-server").ServerAccount | import("../electron/crab-server").ServerCatalog | undefined>;
+        onClone: (show: (url: string) => void) => () => void;
+        onCode: (show: (code: string) => void) => () => void;
+      };
       pickCloneDestination: () => Promise<string | null>;
       pickWorktreePath: () => Promise<string | null>;
       pickJsonFile: (title?: string) => Promise<{ path: string; content: string } | null>;
@@ -1070,17 +695,7 @@ declare global {
       };
       fsOpenExternal: (fullPath: string) => Promise<void>;
       fsWriteFile: (repoId: string, fullPath: string, content: string, nativeSessionId: string | null) => Promise<{ path: string; written: number }>;
-      fsReadFile: {
-        (fullPath: string): Promise<{ exists: boolean; content: string | null }>;
-        (repoId: string, fullPath: string, maxBytes: number | undefined, nativeSessionId: string | null): Promise<{ exists: boolean; content: string | null }>;
-      };
-      fsReadImage: (fullPath: string) => Promise<{
-        exists: boolean;
-        dataUrl: string | null;
-        mimeType: string | null;
-        bytes: number;
-        tooLarge?: boolean;
-      }>;
+      fsReadFile: (repoId: string, fullPath: string, maxBytes: number | undefined, nativeSessionId: string | null) => Promise<{ exists: boolean; content: string | null }>;
       // File system watcher
       fsWatchStart: (repoPath: string) => Promise<{ watching: boolean; path: string }>;
       fsWatchStop: (repoPath: string) => Promise<{ watching: boolean; path: string }>;
@@ -1097,7 +712,6 @@ declare global {
           shell?: string;
           env?: Record<string, string>;
           startupCommand?: string;
-          agentMeta?: { taskId: string; agentType: string; worktreePath: string };
         }): Promise<{ id: string; resolvedSessionType: "daemon" | "in-process" }>;
         // Legacy positional overload (kept until all call sites migrate)
         (cwd: string, shell?: string, extraEnv?: Record<string, string>, startupCommand?: string): Promise<{ id: string; resolvedSessionType: "daemon" | "in-process" }>;
@@ -1105,7 +719,6 @@ declare global {
       termWrite: (id: string, data: string) => Promise<void>;
       termResize: (id: string, cols: number, rows: number) => Promise<void>;
       termKill: (id: string) => Promise<void>;
-      termAgentCommand: (agentType: string, command: string) => Promise<{ command: string; env?: Record<string, string> }>;
       termListShells: () => Promise<string[]>;
       termPoolHint: (cwd: string) => Promise<void>;
       termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) => Promise<{ success: boolean; error?: string }>;
@@ -1128,13 +741,6 @@ declare global {
         rows: number;
         createdAt: number;
         lastDataAt: number;
-        agentMeta?: {
-          taskId: string;
-          agentType: string;
-          worktreePath: string;
-          activityState?: string;
-          stateChangedAt?: number;
-        };
       }>>;
       termAttachDaemonSession: (daemonSessionId: string, repoPath: string) => Promise<{
         id: string;
@@ -1154,13 +760,6 @@ declare global {
           rows: number;
           createdAt: number;
           lastDataAt: number;
-          agentMeta?: {
-            taskId: string;
-            agentType: string;
-            worktreePath: string;
-            activityState?: string;
-            stateChangedAt?: number;
-          };
         };
       }>;
       termKillDaemonSession: (daemonSessionId: string, repoPath: string) => Promise<void>;
@@ -1184,18 +783,6 @@ declare global {
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
       onTermSaveRequest: (listener: () => void) => () => void;
-      // Agent dashboard
-      agentSessions: () => Promise<Array<{
-        sessionId: string;
-        taskId: string;
-        agentType: string;
-        worktreePath: string;
-        state: string;
-        stateChangedAt: number;
-        elapsedWorkingMs: number;
-        exitCode?: number;
-      }>>;
-      onAgentStateChange: (listener: (evt: { sessionId: string; state: string; previousState: string; timestamp: number }) => void) => () => void;
       keychain: {
         // Full keytar-style API (service + account)
         getPassword: (service: string, account: string) => Promise<string | null>;
@@ -1329,119 +916,6 @@ declare global {
         onError: (listener: (err: { message: string }) => void) => () => void;
       };
       openUrl: (url: string) => Promise<void>;
-      // Orchestrator (agent task management)
-      orchestrator: {
-        cancelTask: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        getDiff: (taskId: string, checkpointSha?: string, checkpointFromSha?: string) => Promise<{ success: boolean; diff?: import("../electron/orchestrator-diff").TaskDiff; error?: string }>;
-        restoreFiles: (taskId: string, sourceRef: string) => Promise<{ success: boolean; error?: string }>;
-        revertFile: (taskId: string, filePath: string) => Promise<{ success: boolean; error?: string }>;
-        listCheckpoints: (taskId: string) => Promise<{ success: boolean; checkpoints?: import("../electron/orchestrator-checkpoints").Checkpoint[]; backups?: import("../electron/orchestrator-checkpoints").RestoreBackup[]; error?: string }>;
-        onCheckpointCreated: (listener: (event: { taskId: string; turnNumber: number; ref: string; sha: string }) => void) => () => void;
-        onFilesChanged: (listener: (event: { taskIds: string[] }) => void) => () => void;
-        onTaskStatus: (listener: (payload: { taskId: string; status: import("../electron/orchestrator").TaskStatus }) => void) => () => void;
-        onNonconcurrentStop: (listener: (payload: { stoppedTaskId: string; startedTaskId: string }) => void) => () => void;
-        onBudgetWarning: (listener: (payload: { taskId: string; cost: number; limit: number; workspaceTitle?: string }) => void) => () => void;
-        retryTask: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        archiveTask: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        discard: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        restoreTask: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        loadChat: (taskId: string) => Promise<{ success: boolean; messages?: import("../electron/agent-chat-messages").ChatMessage[]; revision?: number; persistenceError?: string; error?: string }>;
-        appendChatNote: (taskId: string, content: string, kind?: "text" | "error") => Promise<{ success: boolean; error?: string }>;
-        onEvent: (listener: (payload: { taskId: string; event: import("../electron/orchestrator-adapters").AgentEvent }) => void) => () => void;
-        onChatUpdate: (listener: (update: import("../electron/agent-chat-messages").ChatUpdate) => void) => () => void;
-        onError: (listener: (payload: { taskId: string | null; message: string }) => void) => () => void;
-        detectAgents: (options?: { force?: boolean; cachedOnly?: boolean; repoId?: string }) => Promise<{ success: boolean; agents?: import("../electron/orchestrator-adapters").DetectedAgent[]; cached?: boolean; error?: string }>;
-        listModels: (agentType: string, cwd: string, requestId: string, taskId?: string) => Promise<{ success: boolean; models?: import("../electron/orchestrator-adapters").AgentModel[]; error?: string }>;
-        cancelModelDiscovery: (requestId: string) => Promise<void>;
-        iterate: (taskId: string, feedback: string, options?: import("../electron/orchestrator-adapters").AgentTurnOptions, messageId?: string) => Promise<{ success: boolean; uncertain?: boolean; unsent?: boolean; error?: string }>;
-        respondInput: (taskId: string, requestId: string, response: import("../electron/orchestrator-adapters").AgentInputResponse) => Promise<{ success: boolean; error?: string }>;
-        respondApproval: (taskId: string, payload: { requestId: string; decision: string; summary: string }) => Promise<{ success: boolean; error?: string }>;
-        setTaskUIState: (taskId: string, state: PersistedChatUIState | null) => Promise<{ success: boolean; error?: string }>;
-        getTaskUIState: (taskId: string) => Promise<{ success: boolean; state: PersistedChatUIState | null; error?: string }>;
-        setTaskPinned: (taskId: string, pinned: boolean) => Promise<{ success: boolean; task?: unknown; error?: string }>;
-        pinTask: (taskId: string, pinned: boolean) => Promise<{ success: boolean; task?: unknown; error?: string }>;
-        renameTask: (taskId: string, title: string) => Promise<{ success: boolean; task?: unknown; error?: string }>;
-        setTaskParent: (taskId: string, parentTaskId?: string | null) => Promise<{ success: boolean; task?: unknown; error?: string }>;
-        setTaskSidebarGroup: (taskId: string, sidebarGroup?: string | null) => Promise<{ success: boolean; task?: unknown; error?: string }>;
-        // Thread Operations (Codex app-server)
-        forkThread: (taskId: string) => Promise<{ success: boolean; threadId: string; error?: string }>;
-        compactThread: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        startReview: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        setThreadName: (taskId: string, name: string) => Promise<{ success: boolean; error?: string }>;
-        setGoal: (taskId: string, mutation: import("../electron/orchestrator-adapters").CodexGoalMutation) => Promise<{ success: boolean; goal?: import("../electron/orchestrator-adapters").CodexGoal; error?: string }>;
-        getGoal: (taskId: string) => Promise<{ success: boolean; goal?: import("../electron/orchestrator-adapters").CodexGoal | null; error?: string }>;
-        clearGoal: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        updateThreadMetadata: (taskId: string, metadata: Record<string, unknown>) => Promise<{ success: boolean; error?: string }>;
-        shellCommand: (taskId: string, command: string, cwd?: string) => Promise<{ success: boolean; result: unknown; error?: string }>;
-        cleanBackgroundTerminals: (taskId: string) => Promise<{ success: boolean; error?: string }>;
-        injectItems: (taskId: string, items: Array<{ role: string; content: unknown }>) => Promise<{ success: boolean; error?: string }>;
-        // Command Execution (Codex app-server)
-        execCommand: (taskId: string, params: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) => Promise<{ success: boolean; sessionId: string; error?: string }>;
-        writeCommandStdin: (taskId: string, sessionId: string, stdin: string, closeStdin?: boolean) => Promise<{ success: boolean; error?: string }>;
-        resizeCommandPty: (taskId: string, sessionId: string, cols: number, rows: number) => Promise<{ success: boolean; error?: string }>;
-        terminateCommand: (taskId: string, sessionId: string) => Promise<{ success: boolean; error?: string }>;
-        // Feedback (Codex app-server)
-        uploadFeedback: (taskId: string, params: { turnId?: string; rating?: number; comment?: string; tags?: string[] }) => Promise<{ success: boolean; error?: string }>;
-        // Filesystem (Codex app-server)
-        fsReadFile: (path: string, taskId?: string) => Promise<{ success: boolean; content: string; error?: string }>;
-        fsWriteFile: (path: string, content: string, taskId?: string) => Promise<{ success: boolean; error?: string }>;
-        fsCreateDirectory: (path: string, taskId?: string) => Promise<{ success: boolean; error?: string }>;
-        fsGetMetadata: (path: string, taskId?: string) => Promise<{ success: boolean; name: string; type: string; size: number; modifiedAt: number; permissions: number; error?: string }>;
-        fsReadDirectory: (path: string, taskId?: string) => Promise<{ success: boolean; entries: Array<Record<string, unknown>>; error?: string }>;
-        fsRemove: (path: string, recursive?: boolean, taskId?: string) => Promise<{ success: boolean; error?: string }>;
-        fsCopy: (source: string, destination: string, taskId?: string) => Promise<{ success: boolean; error?: string }>;
-        fsWatch: (path: string, taskId?: string) => Promise<{ success: boolean; watchId: string; error?: string }>;
-        fsUnwatch: (watchId: string, taskId?: string) => Promise<{ success: boolean; error?: string }>;
-        // Event Subscriptions (Codex app-server)
-        onCommandOutput: (listener: (payload: { taskId: string; sessionId: string; delta: string }) => void) => () => void;
-        onCommandExited: (listener: (payload: { taskId: string; sessionId: string; exitCode: number }) => void) => () => void;
-        onFsChanged: (listener: (payload: { taskId: string; watchId: string; path: string; kind: string }) => void) => () => void;
-        [key: string]: unknown;
-      };
-      // Agent Workflow Orchestration
-      agentWorkflows: {
-        listDefinitions: (repoPath: string) => Promise<{ success: boolean; definitions: AgentWorkflowDefinition[]; error?: string }>;
-        getDefinition: (repoPath: string, definitionId: string) => Promise<{ success: boolean; definition: AgentWorkflowDefinition | null; error?: string }>;
-        saveDefinition: (repoPath: string, definition: AgentWorkflowDefinition) => Promise<{ success: boolean; definition?: AgentWorkflowDefinition; error?: string }>;
-        deleteDefinition: (repoPath: string, definitionId: string) => Promise<{ success: boolean; error?: string }>;
-        listVersions: (definitionId: string) => Promise<{ success: boolean; versions: AgentWorkflowVersionMeta[]; error?: string }>;
-        getVersion: (definitionId: string, version: number) => Promise<{ success: boolean; definition: AgentWorkflowDefinition | null; error?: string }>;
-        revertToVersion: (repoPath: string, definitionId: string, version: number) => Promise<{ success: boolean; definition?: AgentWorkflowDefinition; error?: string }>;
-        simulateRun: (definition: AgentWorkflowDefinition, input?: Record<string, unknown>) => Promise<{ success: boolean; result?: AgentWorkflowSimulationResult; error?: string }>;
-        validateDefinition: (definition: AgentWorkflowDefinition) => Promise<AgentWorkflowValidationResult>;
-        startRun: (repoPath: string, definitionId: string, options?: AgentWorkflowStartRunOptions) => Promise<{ success: boolean; run?: AgentWorkflowRun; sourceTask?: unknown; error?: string }>;
-        getRun: (runId: string) => Promise<{ success: boolean; run: AgentWorkflowRun | null; error?: string }>;
-        listRuns: (repoPath?: string) => Promise<{ success: boolean; runs: AgentWorkflowRun[]; error?: string }>;
-        listEvents: (runId: string) => Promise<{ success: boolean; events: AgentWorkflowEvent[]; error?: string }>;
-        cancelRun: (runId: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        pauseRun: (runId: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        resumeRun: (runId: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        approveNode: (runId: string, nodeRunId: string, summary?: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        requestNodeChanges: (runId: string, nodeRunId: string, feedback: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        requestHumanReviewChanges: (runId: string, nodeRunId: string, feedback: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        rejectNode: (runId: string, nodeRunId: string, reason: string) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        retryNode: (runId: string, nodeRunId: string, options?: { useLatestDefinition?: boolean }) => Promise<{ success: boolean; run?: AgentWorkflowRun; error?: string }>;
-        listTriggers: (repoPath?: string) => Promise<{ success: boolean; triggers: AgentWorkflowTrigger[]; error?: string }>;
-        saveTrigger: (trigger: AgentWorkflowTrigger) => Promise<{ success: boolean; trigger?: AgentWorkflowTrigger; error?: string }>;
-        deleteTrigger: (triggerId: string) => Promise<{ success: boolean; error?: string }>;
-        setTriggerEnabled: (triggerId: string, enabled: boolean) => Promise<{ success: boolean; trigger?: AgentWorkflowTrigger; error?: string }>;
-        onRunUpdated: (listener: (payload: AgentWorkflowRun) => void) => () => void;
-        onNodeEvent: (listener: (payload: AgentWorkflowEvent) => void) => () => void;
-        onTriggerEvent: (listener: (payload: AgentWorkflowEvent) => void) => () => void;
-      };
-      // ─── Skill Manager ──────────────────────────────────────────────────
-      skills: {
-        listSkills: (opts?: { scope?: string; repoPath?: string }) => Promise<SkillOpResult<SkillListItem[]>>;
-        getSkill: (id: string) => Promise<SkillOpResult<SkillDetail>>;
-        createSkill: (data: { name: string; description: string; body?: string; scope: string; repoPath?: string }) => Promise<SkillOpResult<SkillDetail>>;
-        updateSkill: (data: { id: string; updates: { name?: string; description?: string; body?: string } }) => Promise<SkillOpResult<SkillDetail>>;
-        deleteSkill: (id: string) => Promise<SkillOpResult<void>>;
-        installFromUrl: (url: string, scope: string, repoPath?: string) => Promise<SkillOpResult<SkillDetail>>;
-        toggleEnabled: (id: string, enabled: boolean) => Promise<SkillOpResult<void>>;
-        setActivationPrefs: (id: string, prefs: SkillActivationPrefs) => Promise<SkillOpResult<void>>;
-        detectAgents: () => Promise<DetectedAgent[]>;
-        resyncAll: () => Promise<SkillOpResult<{ synced: number; skipped: number; errors: number }>>;
-      };
       // ─── Browser ──────────────────────────────────────────────────────
       browser: {
         registerGuest: (args: { browserTabId: string; worktreeId: string; webContentsId: number }) => Promise<boolean>;
@@ -2946,10 +2420,8 @@ export const mainProcess = {
   },
   fsOpenExternal: (fullPath: string) => window.crab.fsOpenExternal(fullPath),
   fsWriteFile: (repoId: string, fullPath: string, content: string, nativeSessionId: string | null) => window.crab.fsWriteFile(repoId, fullPath, content, nativeSessionId),
-  fsReadFile: (...args: [string] | [string, string, number | undefined, string | null]) => args.length === 1
-    ? window.crab.fsReadFile(args[0]) : window.crab.fsReadFile(args[0], args[1], args[2], args[3]),
-  fsReadImage: (fullPath: string) =>
-    window.crab.fsReadImage(fullPath),
+  fsReadFile: (repoId: string, fullPath: string, maxBytes: number | undefined, nativeSessionId: string | null) =>
+    window.crab.fsReadFile(repoId, fullPath, maxBytes, nativeSessionId),
   // File system watcher
   fsWatchStart: (repoPath: string) => window.crab.fsWatchStart(repoPath),
   fsWatchStop: (repoPath: string) => window.crab.fsWatchStop(repoPath),

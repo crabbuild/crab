@@ -18,7 +18,7 @@ TerminalView + xterm
 ```
 
 Electron owns ordinary Normal terminals, routing, and renderer attachments.
-The daemon owns explicitly durable shells and task/agent sessions.
+The daemon owns explicitly durable shells.
 Closing an app window, quitting, or
 upgrading disconnects the client without killing daemon PTYs. The next app
 instance discovers live owners and routes each existing session back to its daemon.
@@ -91,7 +91,7 @@ not block them or change their ownership. Layouts predating this field keep the
 existing live-session discovery and configured-default behavior.
 
 Warm attach maps saved identities to live sessions before reconstructing the
-split tree. Snapshots enter the alternate screen before painting agent content;
+split tree. Snapshots enter the alternate screen before painting terminal content;
 remaining terminal modes are restored without clearing that screen. Every input
 surface uses the same backend selection, including paste, broadcast and command
 replay.
@@ -161,7 +161,7 @@ Panes are managed using `react-resizable-panels`:
 
 ## Font rendering
 
-Repository, SSH, and task terminals share the WebGL eligibility check in
+Repository and SSH terminals share the WebGL eligibility check in
 `src/lib/terminal-font.ts`. Before loading the addon, it checks the canvas font
 syntax xterm uses for upright glyphs. Electron's Chromium parser can silently
 reject that syntax and leave the atlas at `10px sans-serif`

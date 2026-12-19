@@ -93,7 +93,6 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
     });
     const handle = await call(page, "open_local", { repo_id: "media", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     let previous: string | null = null;
     for (const file of ["crab.wav", "lfs.wav", "movie.webm", "git.wav"]) {
       await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();

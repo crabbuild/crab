@@ -30,7 +30,6 @@ function makeSession(overrides: Partial<LiveSessionInfo> = {}): LiveSessionInfo 
     cwd: "cwd" in overrides ? overrides.cwd! : "/home/user/project",
     cols: overrides.cols ?? 80,
     rows: overrides.rows ?? 24,
-    agentMeta: overrides.agentMeta,
     pendingBuffer: overrides.pendingBuffer,
   };
 }
@@ -74,7 +73,6 @@ describe("serializeSessions", () => {
       cwd: "/tmp/work",
       cols: 120,
       rows: 40,
-      agentMeta: { taskId: "task-1", agentType: "claude", worktreePath: "/wt" },
     });
 
     const [entry] = serializeSessions([session]);
@@ -82,7 +80,6 @@ describe("serializeSessions", () => {
     expect(entry.id).toBe("repo::/wt/feature@@deadbeef");
     expect(entry.pid).toBe(99999);
     expect(entry.meta).toEqual({
-      agentMeta: { taskId: "task-1", agentType: "claude", worktreePath: "/wt" },
       initialCwd: "/wt/feature",
       cwd: "/tmp/work",
       cols: 120,
@@ -264,7 +261,6 @@ describe("adoptSnapshot", () => {
         cwd: "/home/dev",
         cols: 100,
         rows: 30,
-        agentMeta: { taskId: "t1", agentType: "claude", worktreePath: "/wt" },
         pendingBuffer: buf,
       }),
     ];
@@ -286,11 +282,6 @@ describe("adoptSnapshot", () => {
     expect(adopted[0].meta.cwd).toBe("/home/dev");
     expect(adopted[0].meta.cols).toBe(100);
     expect(adopted[0].meta.rows).toBe(30);
-    expect(adopted[0].meta.agentMeta).toEqual({
-      taskId: "t1",
-      agentType: "claude",
-      worktreePath: "/wt",
-    });
     expect(adopted[0].buffer.toString()).toBe("pending output data");
   });
 
@@ -414,11 +405,6 @@ describe("serialize → write → adopt round-trip", () => {
         cwd: "/home/user/feature",
         cols: 80,
         rows: 24,
-        agentMeta: {
-          taskId: "task-42",
-          agentType: "claude",
-          worktreePath: "/home/user/feature",
-        },
         pendingBuffer: Buffer.from([0x1b, 0x5b, 0x48]), // ESC[H cursor home
       }),
       makeSession({
@@ -455,18 +441,12 @@ describe("serialize → write → adopt round-trip", () => {
     expect(adopted[0].meta.cwd).toBe("/home/user/main");
     expect(adopted[0].meta.cols).toBe(120);
     expect(adopted[0].meta.rows).toBe(40);
-    expect(adopted[0].meta.agentMeta).toBeUndefined();
     expect(adopted[0].buffer.toString()).toBe("$ cargo build\r\n");
 
-    // Session 2: agent session with binary pending data
+    // Session 2: session with binary pending data
     expect(adopted[1].id).toBe("repo::/wt/feature@@sess002");
     expect(adopted[1].pid).toBe(10002);
     expect(adopted[1].fd).toBe(5);
-    expect(adopted[1].meta.agentMeta).toEqual({
-      taskId: "task-42",
-      agentType: "claude",
-      worktreePath: "/home/user/feature",
-    });
     expect(Buffer.compare(adopted[1].buffer, Buffer.from([0x1b, 0x5b, 0x48]))).toBe(0);
 
     // Session 3: session with null cwd and no buffer
@@ -1091,7 +1071,7 @@ describe.skipIf(process.platform === "win32")("successor handoff: pending buffer
     }
   }, 20_000);
 
-  it("replays pending buffer for agent session and preserves agentMeta", async () => {
+  it("replays pending buffer for an adopted session", async () => {
     const dir = makeTmpDir();
     tmpDirs.push(dir);
 
@@ -1116,7 +1096,6 @@ describe.skipIf(process.platform === "win32")("successor handoff: pending buffer
             cwd: "/workspace/agent",
             cols: 120,
             rows: 40,
-            agentMeta: { taskId: "task-99", agentType: "claude", worktreePath: "/workspace/agent" },
           },
           fdIndex: FD_OFFSET,
           buffer: Buffer.from(pendingContent).toString("base64"),

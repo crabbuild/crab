@@ -167,7 +167,7 @@ describe("RPC channel lifecycle", () => {
     expect(await results).toEqual([{ error }]);
   });
 
-  it.each(["git_stash_apply", "task_spawn", "task_apply", "write_text", "unknown_operation"])("never defers %s through any remote entry point", async method => {
+  it.each(["git_stash_apply", "write_text", "unknown_operation"])("never defers %s through any remote entry point", async method => {
     const { router, attach } = fixture(30_000, "reconnecting"); const channel = attach("profile");
     const outcomes: string[] = [];
     const failed = (reason: unknown) => { outcomes.push((reason as Error & { code?: string }).code ?? "other-error"); };

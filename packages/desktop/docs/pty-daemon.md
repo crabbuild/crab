@@ -32,13 +32,12 @@ and how to use the Health & Diagnostics panel to inspect daemon state.
 
 The daemon is a detached Node child process spawned via
 `ELECTRON_RUN_AS_NODE=1`. It owns PTY master file descriptors
-independently of Electron, so agent CLIs (Claude Code, Codex, Cursor
-CLI, OpenHands, etc.) keep running across desktop close/reopen cycles.
+independently of Electron, so shells can survive closing and reopening the app.
 
 ## Per-Session Model
 
 Every terminal spawn carries an explicit `sessionType`. The two values
-are independent of each other — you can have daemon-backed agent
+are independent of each other — you can have daemon-backed terminal
 sessions and in-process user shells open at the same time.
 
 ### Daemon sessions (`sessionType: "daemon"`)
@@ -46,7 +45,6 @@ sessions and in-process user shells open at the same time.
 - Owned by the detached PTY daemon process.
 - Survive Electron quit and relaunch (warm reattach).
 - Survive daemon crashes with on-disk checkpoints (cold restore).
-- Appear in the agent dashboard with activity state tracking.
 - Identified by renderer IDs prefixed `term-d-N`.
 
 ### In-process sessions (`sessionType: "in-process"`)
@@ -61,7 +59,7 @@ sessions and in-process user shells open at the same time.
 Ordinary terminal spawns default to **Normal** (`"in-process"`). Select
 **Daemon** from the mode menu for terminals that must survive app closure,
 or set `CRAB_PTY_MODE=daemon` to explicitly select a daemon default.
-Task/agent-owned sessions retain daemon ownership. Existing tabs keep their
+Existing tabs keep their
 recorded mode. Unavailable daemon service is a typed error, not a silent
 downgrade to a process that dies with the app.
 
@@ -98,7 +96,7 @@ Controls whether the daemon is started at all.
 |--------------|----------|
 | `auto`       | Start the daemon service for opt-in durable sessions; ordinary shells default to Normal. Durable spawns fail visibly if unavailable. This is the default. |
 | `daemon`     | Require the daemon and default ordinary shells to Daemon; throw a fatal error if it cannot start. |
-| `in-process` | Skip the daemon; ordinary shells are ephemeral. Explicit durable/agent requests fail visibly. |
+| `in-process` | Skip the daemon; ordinary shells are ephemeral. Explicit durable requests fail visibly. |
 
 ```bash
 # Force daemon-only mode (useful for CI or scripted environments)
@@ -140,7 +138,7 @@ panel as `daemonEntryFromEnv` for support debugging.
 ### `CRAB_DAEMON_AUDIT_LOG`
 
 Set to a file path to enable JSON-lines audit logging of all session
-lifecycle events and agent state transitions.
+lifecycle events.
 
 ```bash
 CRAB_DAEMON_AUDIT_LOG=~/.crab/desktop/daemon/audit.log crab-desktop
@@ -151,8 +149,7 @@ When unset, the audit logger is a no-op and no files are written.
 Log format — one JSON object per line:
 
 ```json
-{"ts":"2026-05-11T10:30:00.000Z","event":"session.created","sessionId":"abc123","agent":true}
-{"ts":"2026-05-11T10:30:05.000Z","event":"agent.state_changed","sessionId":"abc123","state":"working","previousState":"idle"}
+{"ts":"2026-05-11T10:30:00.000Z","event":"session.created","sessionId":"abc123"}
 {"ts":"2026-05-11T10:45:00.000Z","event":"session.exited","sessionId":"abc123","code":0}
 ```
 
@@ -165,7 +162,6 @@ Event types:
 | `session.detached` | Client disconnected (session still running) |
 | `session.killed` | Session explicitly killed |
 | `session.exited` | Subprocess exited |
-| `agent.state_changed` | Agent activity state transition (`working` / `waiting` / `idle` / `exited`) |
 
 The log rotates at 50 MB, keeping 5 rotated files
 (`audit.log`, `audit.log.1`, … `audit.log.5`). Write failures are
@@ -418,7 +414,7 @@ triggers `autoRespawn.restartDaemon()` and resets the breaker.
 
 This appears when the app was updated but its existing daemon is still running.
 Application updates reuse that daemon, so a changed application path does not end
-its shells or foreground agents. **Apply Daemon Upgrade** refuses replacement
+its shells or foreground processes. **Apply Daemon Upgrade** refuses replacement
 while terminals are live: inherited PTY descriptors currently cannot be resized
 by their successor. End those terminals before requesting daemon replacement.
 

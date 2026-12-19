@@ -82,7 +82,6 @@ test("desktop SSH connection opens and reads a real logical large file through t
     await page.getByRole("button", { name: `Browse files on ${label}`, exact: true }).click();
     await page.getByRole("button", { name: "Open Repo", exact: true }).click();
     await expect.poll(() => page.evaluate(() => localStorage.getItem("crab.activeRepoPath.v1"))).toBe(`ssh://${id}${source}`);
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
     await expect(page.getByText(marker, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
     expect(fixture.requests.some(request => request.repo_id === `ssh://${id}${source}` && request.path === file && request.method === "preview_safetensors")).toBe(true);

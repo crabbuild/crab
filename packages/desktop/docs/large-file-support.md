@@ -1340,9 +1340,6 @@ Transfer menus require that handle and its inventory; they cannot silently
 target the parent tree. Settings reports the actual published file count after
 the native terminal reply. This consolidates transfer admission and UI intent;
 durable Activity and the recovery matrix above remain open. Whole-file restoration has its separate qualification above.
-The agent chat's Files tab still has no native repository/source owner; its task
-worktree integration remains in advanced-workflow/recovery scope. It receives no
-raw CLI transfer fallback from the shared tree.
 Auxiliary SSH panels must not send a remote path to the local agent or display
 the parent tree as if it were that worktree. They show an explicit limitation;
 the existing **Open worktree as full workspace** action reaches the SSH Files
@@ -2224,7 +2221,7 @@ no editor is mounted. SSH disconnect retains pending text and shows a waiting
 status; a newly admitted native session retries it through the repository
 provider. Repeated announcements of the same owner do not create retries.
 Failures retain the buffer and expose Retry saving. Markdown Preview renders
-that same retained text. Read-only revisions and orchestrator snapshots use
+that same retained text. Read-only revisions use
 isolated Monaco models instead of overwriting a physical working-file model.
 
 Repository-scoped remote writes now call the existing native `write_text` with
@@ -2444,12 +2441,11 @@ Once constructed, `Agent` continues owning process readiness and restarts.
 
 The real blocked-shell fixture exposed a separate startup deadlock: the
 synchronous login-shell PATH probe could hold Electron's main loop even after
-its nominal timeout. Detection, terminal/native startup and CLI adapters now
+its nominal timeout. Terminal and native startup now
 share one asynchronous login-environment read. The duplicate manifest PATH
 builder and second shell fallback are removed. Each CLI launch can revoke its
 own environment wait without cancelling that shared discovery; a late reply
-cannot start the revoked process. The orchestrator registers the launch and its
-timeout before awaiting preparation.
+cannot start the revoked process.
 
 Two packaged macOS arm64 cases hold real zsh startup or fail the production log
 mkdir. With no native agent process, both save/edit/remove encrypted profiles

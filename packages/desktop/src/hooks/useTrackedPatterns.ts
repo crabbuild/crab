@@ -84,9 +84,7 @@ async function readRepoFile(repo: OpenRepo, relPath: string): Promise<string | n
 
 /**
  * Extract the glob from each `.gitattributes` line that contains
- * `filter=crab`. Mirrors the parser in `electron/orchestrator-lfs.ts`
- * but additionally handles patterns wrapped in double quotes (used
- * when the path contains spaces).
+ * a Crab or LFS filter, including quoted paths with spaces.
  */
 export function parseGitattributes(content: string): TrackedPattern[] {
   const out: TrackedPattern[] = [];

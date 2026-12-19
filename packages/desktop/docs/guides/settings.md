@@ -28,7 +28,6 @@ integrations, and system diagnostics.
 │  • Storage       │  │  Icon Theme                            │  │
 │  • Cache         │  │  [Material Icons ▾]                    │  │
 │  • Memory        │  └────────────────────────────────────────┘  │
-│  • Orchestrator  │                                              │
 │  • Shortcuts     │                                              │
 │  • Reset         │                                              │
 │  • About         │                                              │
@@ -92,7 +91,6 @@ integrations, and system diagnostics.
 - **Desktop notifications** — enable/disable OS notifications
 - **Terminal completion** — notify when long commands finish
 - **Push/pull completion** — notify on sync operations
-- **Agent task completion** — notify when orchestrator tasks finish
 - **Quiet hours** — suppress notifications during specified times
 
 ### Prefetch Profiles
@@ -144,15 +142,6 @@ budgets and offline retention remain open work.
 - **Heap limit** — when to start evicting cached data
 - **Memory usage** — current heap size display
 
-### Orchestrator
-
-- **Enabled** — toggle orchestrator feature
-- **Default agent** — which AI agent to use
-- **Worktree location** — where to create task worktrees
-- **Auto-apply** — apply changes without review
-- **Budget limits** — max tokens/cost per task
-- **Agent log level** — verbosity of agent output
-
 ### Diagnostics
 
 - **Health & Diagnostics** — agent and CLI versions, cache and staging usage,
@@ -199,7 +188,7 @@ and immediately restores the User preference. Changing a User value preserves
 an existing workspace override. Effective values reach the editor, previews,
 diffs and application theme together.
 
-Device paths, credentials, agent execution, telemetry, connection management and
+Device paths, credentials, telemetry, connection management and
 global services stay in User scope. Their controls are disabled in Workspace
 scope; repository files cannot enable these device-level capabilities.
 

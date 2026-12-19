@@ -7,7 +7,7 @@ work in progress.
 
 ## Accessing the Stashes View
 
-- Click the **Layers** icon in the activity bar
+- Select **Git → Stashes**
 - Stashes are only available for local repositories
 
 ## Layout

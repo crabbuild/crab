@@ -7,10 +7,7 @@ workflow and post-clone setup.
 
 ## Clone Dialog
 
-Access the clone dialog via:
-- **Welcome screen** → "Clone a Repository"
-- **Command Palette** → "Clone Repository"
-- **File menu** → "Clone"
+Select **Clone Repository** in the Repositories sidebar.
 
 ### Clone URL Formats
 

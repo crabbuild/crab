@@ -6,7 +6,7 @@ including CI status and experiment tracking.
 
 ## Accessing the Commit Timeline
 
-- Click the **GitGraph** icon in the activity bar
+- Select **Git → History**
 - Also accessible from the Dashboard by clicking a commit
 
 ## Layout

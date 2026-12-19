@@ -1,4 +1,3 @@
-import { ChatInput, type ChatMode } from "../../src/components/orchestrator/ChatInput";
 import { PasteConfirmDialog } from "../../src/components/PasteConfirmDialog";
 import type { PasteAnalysis } from "../../src/lib/terminal-paste-guard";
 import { useEffect, useState } from "react";
@@ -49,7 +48,6 @@ import {
   CollapsibleTrigger,
 } from "../../src/components/ui/collapsible";
 import { ApplicationDialogs } from "../../src/components/ApplicationDialogs";
-import { TerminalPresetMenu } from "../../src/components/PresetDropdown";
 import { ViewToolbar, type ToolbarAction } from "../../src/components/ViewToolbar";
 import { RefreshCw, Check, Trash2 } from "lucide-react";
 import {
@@ -81,7 +79,7 @@ function WorkspaceFixture() {
   const [view, setView] = useState<SidebarView>("explorer");
   const [tab, setTab] = useState<WorkflowTab>("editor");
   return <section aria-label="Workspace layout" className="h-72 border border-border">
-    <WorkspaceShell activeView={view} onViewChange={setView} fullPaneViews={["settings"]}
+    <WorkspaceShell activeView={view} onViewChange={setView}
       views={{ explorer: <p>Repository files</p>, search: <p>Search repository files</p> }}
       main={<ResizablePanelGroup direction="vertical">
         <ResizablePanel defaultSize={60} minSize={20}>
@@ -98,42 +96,6 @@ function WorkspaceFixture() {
       </ResizablePanelGroup>}
     />
   </section>;
-}
-
-// This fixture never reads the host clipboard or launches an agent.
-Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: async () => "" } });
-
-function ComposerFixture() {
-  const [agent, setAgent] = useState("codex");
-  const [model, setModel] = useState("default");
-  const [mode, setMode] = useState<ChatMode>("instant");
-  const [streaming, setStreaming] = useState(false);
-  const [submitted, setSubmitted] = useState("Ready");
-  return (
-    <section aria-label="Chat composer" className="flex min-w-0 flex-col gap-3" data-chat-content>
-      <h2 className="font-medium">Chat composer</h2>
-      <ChatInput
-        agents={[{ type: "codex", name: "Codex", available: true }, { type: "claude-code", name: "Claude Code", available: true }]}
-        agentType={agent}
-        onAgentChange={setAgent}
-        models={[{ value: "default", label: "Default model" }, { value: "large", label: "Model with a longer display name" }]}
-        model={model}
-        onModelChange={setModel}
-        mode={mode}
-        onModeChange={setMode}
-        isStreaming={streaming}
-        onStop={() => setStreaming(false)}
-        onSubmit={(message) => {
-          setSubmitted(`${message.text} · ${message.mode} · ${message.attachments.map(attachment => attachment.label).join(", ")}`);
-          setStreaming(true);
-        }}
-        activeEditorFile="/fixture/README.md"
-        activeEditorLabel="README.md"
-        onPickContextFiles={async () => ["/fixture/notes.md"]}
-      />
-      <output data-testid="composer-result" className="whitespace-pre-wrap text-xs text-muted-foreground">{submitted}</output>
-    </section>
-  );
 }
 
 const pasteCases: Record<string, PasteAnalysis> = {
@@ -169,7 +131,6 @@ function Fixture() {
   return (
     <main className="mx-auto grid max-w-3xl grid-cols-1 gap-5 p-8">
       <h1 className="text-lg font-semibold">Crab shadcn controls</h1>
-      <ComposerFixture />
       <ViewToolbar title="Repository files" actions={toolbarActions} onAction={(id) => {
         if (id === "amend") setAmend(value => !value);
         setResult(`Toolbar: ${id}`);
@@ -255,12 +216,6 @@ function Fixture() {
         >
           Queue dialogs
         </Button>
-        <TerminalPresetMenu
-          onSelect={(command) => setResult(`Launch: ${command.command}`)}
-          onSpawnPlain={() => setResult("Plain terminal")}
-        >
-          <Button>Terminal presets</Button>
-        </TerminalPresetMenu>
         <Button
           onClick={() =>
             publishToast({
@@ -365,13 +320,6 @@ if (startupMode) {
   window.crab = {
     updateMainSettings: async () => ({}), setDevtools: async () => {},
     onEvent: () => () => {}, rpc: async () => ({ exists: false, version: 0, jobs: [], error: null }),
-    orchestrator: { detectAgents: async () => ({ success: true, agents: [
-      { type: "claude-code", name: "Claude Code", binary: "claude", path: "/fixture/claude", version: "1.0", available: true },
-      { type: "aider", name: "Aider", binary: "aider", path: "", version: "", available: false },
-      { type: "pi", name: "Pi", binary: "pi", path: "/fixture/pi", version: "1.0", available: true },
-      { type: "custom", name: "Configured CLI", binary: "custom", path: "", version: "", available: false, configured: true },
-    ] }) },
-    termAgentCommand: async (_type, command) => ({ command: command.replace(/^\S+/, "'/fixture/claude'") }),
   } as typeof window.crab;
 }
 createRoot(document.getElementById("root")!).render(startupMode

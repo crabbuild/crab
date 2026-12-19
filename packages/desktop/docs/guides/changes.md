@@ -6,7 +6,7 @@ level, and compose commits — all without leaving the app.
 
 ## Accessing the Changes View
 
-- Click the **Changes** icon (dot-in-square) in the activity bar
+- Select **Git → Changes**
 - Keyboard shortcut: `Cmd+Shift+G`
 
 ## Layout
@@ -87,11 +87,8 @@ The bottom panel contains the commit message editor:
 
 ### Commit Readiness
 
-A readiness indicator shows whether you can commit:
-- ✅ Staged changes present + message entered
-- ⚠️ No staged changes
-- ⚠️ Empty commit message
-- ❌ Merge conflict unresolved
+The checklist shows the staged file count and whether the subject contains
+text. **Ready to commit** appears when the Commit button is enabled.
 
 ### Discard Confirmation
 

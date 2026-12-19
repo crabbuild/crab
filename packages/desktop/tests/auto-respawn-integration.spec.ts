@@ -101,7 +101,6 @@ function buildClient(
     daemonEntryPath: "/fake/daemon-main.js",
     onSessionData: callbacks.onSessionData ?? (() => {}),
     onSessionExit: callbacks.onSessionExit ?? (() => {}),
-    onAgentStateChange: () => {},
     onDisconnected: callbacks.onDisconnected,
   });
 }

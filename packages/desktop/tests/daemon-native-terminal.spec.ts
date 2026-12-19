@@ -37,7 +37,7 @@ it.each(["short", "long"])("executes and terminates a real shell through a %s co
   const client = new DaemonClient({
     socketDir: directory, daemonEntryPath: "",
     onSessionData: (_id, data) => { output += data; },
-    onSessionExit: () => {}, onAgentStateChange: () => {},
+    onSessionExit: () => {},
   });
   const previousShell = process.env.SHELL;
   try {
@@ -103,7 +103,7 @@ it.skipIf(process.platform === "win32" || !fs.existsSync("/bin/bash"))("honors t
       shell: "/bin/bash", shellReadySupported: true,
       startupCommand: "printf 'selected-%s:%s\\n' \"$BASH_VERSION\" \"$CRAB_PROFILE_PROOF\"",
       env: { ...process.env, HOME: root, CRAB_PROFILE_PROOF: "argument with spaces" } as Record<string, string>,
-      streamClient: { id: "profile-client", sendData: (_id, data) => { output += data.toString("utf8"); }, sendExit: () => {}, sendStateChanged: () => {} },
+      streamClient: { id: "profile-client", sendData: (_id, data) => { output += data.toString("utf8"); }, sendExit: () => {} },
     });
     await vi.waitFor(() => expect(output).toMatch(/selected-\d[^\r\n]*:argument with spaces/), { timeout: 5000 });
   } finally { host.dispose(); fs.rmSync(root, { recursive: true, force: true }); }

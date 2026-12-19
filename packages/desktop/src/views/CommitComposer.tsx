@@ -3,25 +3,20 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import clsx from "clsx";
-import { AlertTriangle, FileCode2, GitCommitHorizontal, HardDrive, Loader2, Sparkles } from "lucide-react";
+import { AlertTriangle, FileCode2, GitCommitHorizontal, HardDrive, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ConventionalSubject } from "../components/ConventionalSubject";
+import { CommitReadiness } from "../components/CommitReadiness";
 import { IssueSuggestions } from "../components/IssueSuggestions";
 import { DirEntry, rpc } from "../ipc";
-import { getConfiguredGenerator } from "../lib/commit-message-generator";
 import { formatBytes } from "../lib/format";
 import { useSetting, useSettings } from "../settings";
 import { OpenRepo } from "../state";
-// Side-effect imports: register generators on load
-import "../lib/local-llama-generator";
-import "../lib/openai-compatible-generator";
 
 interface Props {
   repo: OpenRepo;
-  /** True when at least one file has staged changes (partial or full). */
-  hasStaged: boolean;
   /** Paths of files that are fully or partially staged. Used to detect notebooks. */
-  stagedPaths?: string[];
+  stagedPaths: string[];
   /** Called after a successful commit so the parent can refresh status + timeline. */
   onCommitSuccess: (sha: string) => void;
 }
@@ -108,7 +103,7 @@ function clearDraft(repoId: string): void {
 
 // --- Component ---
 
-export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }: Props) {
+export function CommitComposer({ repo, stagedPaths, onCommitSuccess }: Props) {
   const [draft, dispatch] = useReducer(draftReducer, repo.repo_id, loadDraft);
   const [committing, setCommitting] = useState(false);
   const [toast, setToast] = useState<{ kind: "info" | "error"; text: string } | null>(null);
@@ -120,15 +115,9 @@ export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }
   const conventionalCommits = useSetting("conventionalCommits");
   const { settings, update } = useSettings();
   const stripNotebookOutputs = settings.stripNotebookOutputs;
-  const aiProvider = settings.aiProvider;
-
-  // AI suggestion state
-  const [suggesting, setSuggesting] = useState(false);
-  const generator = useMemo(() => getConfiguredGenerator(aiProvider), [aiProvider]);
-
   // Detect staged notebooks.
   const stagedNotebooks = useMemo(
-    () => (stagedPaths ?? []).filter((p) => p.endsWith(".ipynb")),
+    () => stagedPaths.filter((p) => p.endsWith(".ipynb")),
     [stagedPaths],
   );
 
@@ -139,7 +128,7 @@ export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }
   const [trackingInProgress, setTrackingInProgress] = useState(false);
 
   useEffect(() => {
-    if (!stagedPaths || stagedPaths.length === 0 || thresholdBytes <= 0) {
+    if (stagedPaths.length === 0 || thresholdBytes <= 0) {
       setLargeFiles([]);
       return;
     }
@@ -242,6 +231,7 @@ export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }
     return () => clearTimeout(h);
   }, [toast]);
 
+  const hasStaged = stagedPaths.length > 0;
   const subjectEmpty = draft.subject.trim().length === 0;
   const commitDisabled = subjectEmpty || !hasStaged || committing;
 
@@ -303,49 +293,9 @@ export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }
     [handleCommit],
   );
 
-  // AI commit message suggestion
-  const handleSuggest = useCallback(async () => {
-    if (!generator || suggesting) return;
-    setSuggesting(true);
-    setToast(null);
-    try {
-      // Get the staged patch
-      const { patch } = await rpc.gitDiffCachedPatch(repo.repo_id);
-      if (!patch || patch.trim().length === 0) {
-        setToast({ kind: "error", text: "No staged changes to generate a message from." });
-        return;
-      }
-
-      // Get recent commit subjects for context
-      let recentSubjects: string[] = [];
-      try {
-        const logResult = await rpc.gitLog(repo.repo_id, { max: 10 });
-        recentSubjects = logResult.commits.map((c) => c.subject);
-      } catch {
-        // Non-critical — proceed without recent subjects
-      }
-
-      const suggestion = await generator.suggest({
-        repoPath: repo.path ?? repo.url,
-        stagedPatch: patch,
-        recentSubjects,
-      });
-
-      if (suggestion) {
-        dispatch({ type: "set-subject", value: suggestion });
-      }
-    } catch (e) {
-      setToast({
-        kind: "error",
-        text: e instanceof Error ? e.message : String(e),
-      });
-    } finally {
-      setSuggesting(false);
-    }
-  }, [generator, suggesting, repo.repo_id, repo.path, repo.url]);
-
   return (
     <div className="flex min-w-0 shrink-0 flex-col border-t border-border bg-card px-3 py-2">
+      <CommitReadiness stagedCount={stagedPaths.length} hasMessage={!subjectEmpty} ready={!commitDisabled} />
       {conventionalCommits ? (
         <ConventionalSubject
           value={draft.subject}
@@ -442,30 +392,6 @@ export function CommitComposer({ repo, hasStaged, stagedPaths, onCommitSuccess }
           </label>
         </div>
         <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-          {generator && (
-            <Button
-              variant="ghost"
-              size="compact"
-              type="button"
-              disabled={suggesting || !hasStaged}
-              onClick={() => void handleSuggest()}
-              title="Suggest commit message with AI"
-              className={clsx(
-                "flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs transition",
-                suggesting || !hasStaged
-                  ? "cursor-not-allowed text-muted-foreground/50"
-                  : "text-muted-foreground hover:bg-background hover:text-foreground",
-              )}
-              aria-label="Suggest commit message"
-            >
-              {suggesting ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <Sparkles size={12} />
-              )}
-              Suggest
-            </Button>
-          )}
           <Button
             variant="default"
             size="compact"

@@ -108,7 +108,6 @@ test("queued SSH metadata and Changes recover independently of a blocked sibling
     await release();
     await expect.poll(() => page.evaluate(() => (window as unknown as ReplayWindow).replayResults["queued-slow"].status), { timeout: 20_000 }).toBe("resolved");
     await page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "blocked-project", exact: true }).click();
-    await navigation.getByRole("button", { name: "Files", exact: true }).click();
     await expect(page.locator('[role="treeitem"][data-item-path="seed.txt"]')).toBeVisible();
     expect(fixture.requests.filter(request => request.op_id === "queued-fast")).toHaveLength(1);
     expect(fixture.requests.filter(request => request.op_id === "queued-slow")).toHaveLength(1);

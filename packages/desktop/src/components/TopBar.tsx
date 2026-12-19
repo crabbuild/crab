@@ -1,3 +1,6 @@
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { CloneDialog } from "./CloneDialog";
+import { ServerPanel } from "./CrabServer";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -7,11 +10,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import clsx from "clsx";
-import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Terminal } from "lucide-react";
+import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Server, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { type StartupCommand } from "../lib/terminal-presets";
 import { OpenRepo, WorkspaceRepoEntry, useStore } from "../state";
-import { TerminalPresetMenu } from "./PresetDropdown";
 
 interface Props {
   /** Whether the outer Repositories sidebar is visible. */
@@ -32,8 +33,6 @@ interface Props {
   onShowOverview: () => void;
   activityDrawerOpen: boolean;
   onToggleActivityDrawer: () => void;
-  /** Called when user selects an agent preset from the dropdown. */
-  onSpawnAgentTerminal?: (cmd: StartupCommand) => void;
   /** Workspace name (when a workspace is active). */
   workspaceName?: string | null;
   /** All repos in the active workspace (for the dropdown switcher). */
@@ -75,7 +74,6 @@ export function TopBar({
   onShowOverview,
   activityDrawerOpen,
   onToggleActivityDrawer,
-  onSpawnAgentTerminal,
   workspaceName,
   workspaceRepos,
   activeWorkspaceRelativePath,
@@ -89,25 +87,9 @@ export function TopBar({
     ? activeRepo!.label.replace(/^↳\s*(?:worktree:|wt:)?/, "")
     : null;
 
-  // Wrap onSpawnAgentTerminal to inject agentMeta derived from the active
-  // workspace and the selected agent preset before passing it downstream.
-  const handleSpawnAgentTerminalWithMeta = onSpawnAgentTerminal
-    ? (cmd: StartupCommand) => {
-        const worktreePath = activeRepo?.path ?? activeRepo?.cache_dir ?? "";
-        const agentType = cmd.icon ?? cmd.id;
-        const taskId = `topbar-${agentType}-${Date.now()}`;
-        onSpawnAgentTerminal({
-          ...cmd,
-          agentMeta: { taskId, agentType, worktreePath },
-        });
-      }
-    : undefined;
-
   // Workspace repo dropdown state.
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
-
-  // Close workspace dropdown on outside click.
 
   // Update the window title to reflect the active repo/worktree context.
   useEffect(() => {
@@ -328,6 +310,7 @@ export function TopBar({
         className="flex shrink-0 items-center gap-2"
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
+        <ServerButton remote={activeRepo?.url} />
         <Button
           variant="ghost"
           size="compact"
@@ -351,58 +334,40 @@ export function TopBar({
             </span>
           )}
         </Button>
-        <TerminalSplitButton
-          terminalActive={terminalActive}
-          onOpenTerminal={onOpenTerminal}
-          onSpawnAgentTerminal={handleSpawnAgentTerminalWithMeta}
-        />
+        <Button
+          variant="outline"
+          className={clsx("text-xs", terminalActive && "border-primary text-primary")}
+          onClick={onOpenTerminal}
+          title="Open Terminal (⌃`)"
+        >
+          <Terminal size={14} />
+          Terminal
+        </Button>
       </div>
     </header>
   );
 }
 
-// --- Terminal Split Button with Agent Dropdown ---
-
-interface TerminalSplitButtonProps {
-  terminalActive: boolean;
-  onOpenTerminal: () => void;
-  onSpawnAgentTerminal?: (cmd: StartupCommand) => void;
-}
-
-function TerminalSplitButton({
-  terminalActive,
-  onOpenTerminal,
-  onSpawnAgentTerminal,
-}: TerminalSplitButtonProps) {
+function ServerButton({ remote }: { remote?: string }) {
+  const [open, setOpen] = useState(false);
+  const [clone, setClone] = useState("");
+  useEffect(() => window.crab.server.onClone(url => {
+    setOpen(false);
+    setClone(url);
+  }), []);
   return (
-    <div className="inline-flex">
-      <Button
-        variant="outline"
-        className={clsx(
-          "rounded-r-none border-r-0 text-xs",
-          terminalActive && "border-primary text-primary",
-        )}
-        onClick={onOpenTerminal}
-        title="Open Terminal (⌃`)"
-      >
-        <Terminal size={14} />
-        Terminal
+    <>
+      <Button variant="ghost" size="compact" className="gap-1.5 text-xs text-muted-foreground"
+        onClick={() => setOpen(true)} aria-label="Crab Server" title="Crab Server">
+        <Server size={14} /><span className="hidden lg:inline">Crab Server</span>
       </Button>
-      <TerminalPresetMenu
-        onSpawnPlain={onOpenTerminal}
-        onSelect={(command) => onSpawnAgentTerminal?.(command)}
-      >
-        <Button
-          variant="outline"
-          className={clsx(
-            "rounded-l-none border-l-0 px-1.5",
-            terminalActive && "border-primary text-primary",
-          )}
-          aria-label="Terminal options"
-        >
-          <ChevronDown size={10} />
-        </Button>
-      </TerminalPresetMenu>
-    </div>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[620px]" aria-describedby={undefined}>
+          <DialogTitle>Crab Server</DialogTitle>
+          <ServerPanel remote={remote} onClone={url => { setOpen(false); setClone(url); }} />
+        </DialogContent>
+      </Dialog>
+      {clone && <CloneDialog key={clone} open initialServerUrl={clone} onClose={() => setClone("")} />}
+    </>
   );
 }

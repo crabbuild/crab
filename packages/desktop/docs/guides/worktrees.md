@@ -7,7 +7,7 @@ switching.
 
 ## Accessing the Worktrees View
 
-- Click the **FolderTree** icon in the activity bar
+- Select **Git → Worktrees**
 - Worktrees are a power-user feature for parallel development
 
 ## Concepts
@@ -25,7 +25,6 @@ repository. Each worktree:
 
 - Work on a hotfix while a feature branch has uncommitted changes
 - Run tests on one branch while developing on another
-- Agent tasks use worktrees for isolated execution
 - Compare implementations across branches side-by-side
 
 ## Layout
@@ -151,14 +150,6 @@ Right-click a worktree card for:
 Worktree UI metadata (colors, pins, display names, hydration policy)
 is stored in `.crab/desktop/worktrees.json` within the repository.
 This metadata is separate from git's worktree tracking.
-
-## Integration with Orchestrator
-
-The Orchestrator creates worktrees for agent tasks:
-- Each task gets a temporary worktree in the system temp directory
-- These worktrees appear in the Worktrees view with an "agent" badge
-- When a task is applied, its branch is merged and the worktree removed
-- When discarded, the worktree is cleaned up automatically
 
 ## Keyboard Shortcuts
 

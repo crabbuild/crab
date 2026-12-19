@@ -6,7 +6,7 @@ and result grouping.
 
 ## Accessing the Search View
 
-- Click the **Search** icon in the activity bar
+- Select **Files → Search**
 - Keyboard shortcut: `Cmd+Shift+F`
 
 ## Features

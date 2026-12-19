@@ -27,13 +27,13 @@ it.each(["root", "runtime"])("preserves a %s owner's real terminal and routes ne
   }
   const previous = server(oldDirectory, true);
   const current = server(currentDirectory, false);
-  const oldClient = new DaemonClient({ socketDir: oldDirectory, daemonEntryPath: "", onSessionData() {}, onSessionExit() {}, onAgentStateChange() {} });
+  const oldClient = new DaemonClient({ socketDir: oldDirectory, daemonEntryPath: "", onSessionData() {}, onSessionExit() {} });
   const output = new Map<string, string>();
   const disconnected = vi.fn();
   const sessions = () => new DaemonSessions({
     socketDir: currentDirectory, controlRoot: root, daemonEntryPath: "", log() {},
     onSessionData: (id, data) => output.set(id, (output.get(id) ?? "") + data),
-    onSessionExit() {}, onAgentStateChange() {}, onSessionsDisconnected: disconnected,
+    onSessionExit() {}, onSessionsDisconnected: disconnected,
   });
   let client = sessions();
   const payload = { cwd: root, cols: 80, rows: 24, env: { HOME: root, ZDOTDIR: root } };

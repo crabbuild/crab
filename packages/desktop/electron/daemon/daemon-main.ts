@@ -404,7 +404,7 @@ async function main(): Promise<void> {
           sanitizedKeys,
         });
         activityTracker.register(id);
-        auditLogger!.sessionCreated(id, { agent: !!opts.agentMeta });
+        auditLogger!.sessionCreated(id);
       },
       onSessionAttached: (id) => {
         auditLogger!.sessionAttached(id);
@@ -424,9 +424,6 @@ async function main(): Promise<void> {
         checkpointTimer?.removeSession(id);
         auditLogger!.sessionExited(id, { code });
       },
-      onAgentState: (id, state, prev) => {
-        auditLogger!.agentStateChanged(id, state, prev);
-      },
       onCheckpointRequested: (id) => {
         historyManager!.markDirty(id);
         const snapshot = server!.terminalHost.getSnapshot(id);
@@ -444,7 +441,7 @@ async function main(): Promise<void> {
           sanitizedKeys,
         });
         activityTracker.register(id);
-        auditLogger!.sessionCreated(id, { agent: false });
+        auditLogger!.sessionCreated(id);
       },
       onColdRestoreDiscard: (id) => {
         historyManager!.removeSession(id);

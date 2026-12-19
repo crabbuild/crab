@@ -18,6 +18,8 @@ export interface ToolbarAction {
 export interface ViewToolbarProps {
   /** The view title (e.g., "Changes", "Branches"). */
   title: string;
+  /** Optional live summary in place of the visible title. */
+  children?: React.ReactNode;
   /** Icon for the view title. */
   icon?: LucideIcon;
   /** Toolbar actions rendered as icon buttons. */
@@ -34,7 +36,7 @@ export interface ViewToolbarProps {
  * across Changes, Branches, Stashes, Worktrees, Conflicts, Large Files,
  * and Pull Requests views.
  */
-export function ViewToolbar({ title, icon: Icon, actions, onAction, trailing }: ViewToolbarProps) {
+export function ViewToolbar({ title, icon: Icon, actions, onAction, trailing, children }: ViewToolbarProps) {
   return (
     <div
       className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5"
@@ -43,7 +45,7 @@ export function ViewToolbar({ title, icon: Icon, actions, onAction, trailing }: 
     >
       <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
         {Icon && <Icon size={16} className="text-muted-foreground" />}
-        <span>{title}</span>
+        {children ?? <span>{title}</span>}
       </div>
 
       <div className="flex flex-wrap items-center gap-1">

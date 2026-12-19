@@ -42,13 +42,6 @@ export interface AppLike {
   on(event: string, listener: (...args: unknown[]) => void): void;
 }
 
-/** Agent metadata forwarded from the renderer spawn payload. */
-export interface AgentMeta {
-  taskId: string;
-  agentType: string;
-  worktreePath: string;
-}
-
 /** Spawn payload accepted by handleSpawn. */
 export interface SpawnPayload {
   cwd: string;
@@ -56,7 +49,6 @@ export interface SpawnPayload {
   shell?: string;
   env?: Record<string, string>;
   startupCommand?: string;
-  agentMeta?: AgentMeta;
 }
 
 export interface DaemonBridgeOptions {
@@ -249,7 +241,7 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
   }
 
   const handleSpawn = async (payload: SpawnPayload, externalRendererId?: string): Promise<{ id: string }> => {
-    const { cwd, shell, env: extraEnv, startupCommand, agentMeta } = payload;
+    const { cwd, shell, env: extraEnv, startupCommand } = payload;
 
     const rendererId = externalRendererId ?? `term-${++state.termCounter}`;
     const workspacePath = payload.ownerPath || getWorkspacePath();
@@ -267,7 +259,6 @@ export function createDaemonBridge(opts: DaemonBridgeOptions): {
         shell,
         startupCommand,
         shellReadySupported: true,
-        ...(agentMeta != null ? { agentMeta } : {}),
       });
 
       // Map renderer ID ↔ daemon session ID
@@ -526,8 +517,8 @@ export function registerDaemonTerminalIpc(opts: IpcBridgeOptions): {
   // Register IPC handlers (legacy pattern — TermRouter will own this in Task 1.4)
   ipcMain.handle(
     "crab:term-spawn",
-    ((_evt: unknown, cwd: string, shell?: string, extraEnv?: Record<string, string>, startupCommand?: string, agentMeta?: AgentMeta) =>
-      bridge.handleSpawn({ cwd, shell, env: extraEnv, startupCommand, agentMeta })) as (...args: unknown[]) => unknown,
+    ((_evt: unknown, cwd: string, shell?: string, extraEnv?: Record<string, string>, startupCommand?: string) =>
+      bridge.handleSpawn({ cwd, shell, env: extraEnv, startupCommand })) as (...args: unknown[]) => unknown,
   );
   ipcMain.handle(
     "crab:term-write",

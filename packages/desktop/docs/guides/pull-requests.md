@@ -6,7 +6,7 @@ requests directly within Crab Desktop.
 
 ## Accessing the Pull Requests View
 
-- Click the **GitPullRequest** icon in the activity bar
+- Select **Git → Pull Requests**
 - This view is hidden when no forge provider is detected for the
   repository
 
@@ -136,7 +136,6 @@ Right-click a PR for:
 ## Integration
 
 - The Branches view shows a "Create PR" option in the context menu
-- The Orchestrator can create PRs from completed agent tasks
 - The Dashboard shows PR activity in the pulse metrics
 - CI status appears on commits in the Timeline view
 - The Command Palette includes PR-related commands

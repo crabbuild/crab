@@ -27,7 +27,7 @@ import { socketAddress } from "./socket-address";
 
 import { TerminalHost } from "./terminal-host";
 import type { SubprocessSpawner } from "./subprocess-handle";
-import type { AgentActivityState,StreamClient } from "./types";
+import type { StreamClient } from "./types";
 import type { AdoptedSession } from "./fd-handoff";
 import {
 PROTOCOL_VERSION,
@@ -43,7 +43,6 @@ type HelloResponse,
 type PingResponse,type ColdRestorePayload
 } from "./protocol";
 import { StreamDataBatcher,type BatchEntry } from "./stream-data-batcher";
-import { AgentTracker } from "./agent-tracker";
 import { prepareUpgrade } from "./prepare-upgrade";
 import { DaemonMetrics } from "./daemon-metrics";
 
@@ -83,8 +82,6 @@ export interface DaemonServerHooks {
   onSessionExit?: (id: string, code: number) => void;
   /** Called on each data chunk sent to stream clients — byte length only, not the data. */
   onSessionData?: (id: string, byteLength: number) => void;
-  /** Called when an agent session's activity state changes. */
-  onAgentState?: (id: string, state: AgentActivityState, prev: AgentActivityState) => void;
   /** Called when a checkpoint request is received for a session. */
   onCheckpointRequested?: (id: string) => void;
   /**
@@ -139,7 +136,6 @@ interface ConnectedClient {
 export class DaemonServer {
   private server: net.Server | null = null;
   private host: TerminalHost;
-  private agentTracker: AgentTracker;
   private clients: Map<string, ConnectedClient> = new Map();
   private token: string = "";
   private batcher: StreamDataBatcher;
@@ -189,22 +185,6 @@ export class DaemonServer {
       maxSessions: opts.maxSessions,
       onSessionExit: (sessionId, exitCode) => this.handleSessionExit(sessionId, exitCode),
     });
-
-    this.agentTracker = new AgentTracker({
-      onTimeout: (sessionId) => {
-        try {
-          this.host.kill(sessionId);
-        } catch {
-          // Session may have already exited
-        }
-      },
-    });
-
-    // Wire AgentTracker state changes to broadcast state-changed events
-    this.agentTracker.onStateChange = (sessionId, state, previousState) => {
-      this.hooks.onAgentState?.(sessionId, state, previousState);
-      this.broadcastStateChanged(sessionId, state, previousState);
-    };
 
     this.batcher = new StreamDataBatcher({
       onFlush: (clientId, entries) => this.handleBatchFlush(clientId, entries),
@@ -277,7 +257,6 @@ export class DaemonServer {
     this.clearIdleTimer();
     this.batcher.flushAll();
     this.batcher.dispose();
-    this.agentTracker.dispose();
     this.metrics.dispose();
 
     // Close all client connections
@@ -334,26 +313,11 @@ export class DaemonServer {
 
   /**
    * Adopt a list of sessions from a handoff snapshot.
-   *
-   * Loops over the adopted sessions, calls TerminalHost.adoptSession for each,
-   * and re-registers agentMeta with AgentTracker when present so state
-   * tracking resumes seamlessly after the upgrade.
    */
   adoptSessions(list: AdoptedSession[]): void {
     for (const adopted of list) {
       this.host.adoptSession(adopted);
-
-      if (adopted.meta.agentMeta) {
-        this.agentTracker.registerSession(adopted.id, adopted.meta.agentMeta);
-      }
     }
-  }
-
-  /**
-   * Access to the AgentTracker (for testing).
-   */
-  get tracker(): AgentTracker {
-    return this.agentTracker;
   }
 
   /**
@@ -674,18 +638,12 @@ export class DaemonServer {
           shell: p.shell,
           startupCommand: p.startupCommand,
           shellReadySupported: p.shellReadySupported,
-          agentMeta: p.agentMeta,
           streamClient,
         });
 
         // Track attachment
         const token = Symbol(`attach:${client.clientId}:${p.sessionId}`);
         client.attachedSessions.set(p.sessionId, token);
-
-        // Register agent session with AgentTracker for OSC state parsing
-        if (p.agentMeta && result.isNew) {
-          this.agentTracker.registerSession(p.sessionId, p.agentMeta);
-        }
 
         if (result.isNew) {
           // Reset idle timer on session create
@@ -699,7 +657,6 @@ export class DaemonServer {
             env: p.env,
             command: p.command,
             shellReadySupported: p.shellReadySupported,
-            agentMeta: p.agentMeta,
             streamClient,
           });
         } else {
@@ -769,20 +726,6 @@ export class DaemonServer {
 
       case "listSessions": {
         const sessions = this.host.listSessions();
-        // Enrich agent sessions with real activity state from AgentTracker
-        for (const session of sessions) {
-          if (session.agentMeta) {
-            const trackerState = this.agentTracker.getState(session.sessionId);
-            if (trackerState) {
-              session.agentMeta.activityState = trackerState;
-            }
-            const agentInfo = this.agentTracker.listAgentSessions()
-              .find(a => a.sessionId === session.sessionId);
-            if (agentInfo) {
-              session.agentMeta.stateChangedAt = agentInfo.stateChangedAt;
-            }
-          }
-        }
         return sessions;
       }
 
@@ -945,8 +888,6 @@ export class DaemonServer {
       const token = Symbol(`attach:${client.clientId}:${sessionId}`);
       client.attachedSessions.set(sessionId, token);
 
-      // Register agent session with AgentTracker if agentMeta is present
-      // (cold-restored sessions don't carry agentMeta, but guard anyway)
       if (result.isNew) {
         this.resetIdleTimer();
         this.metrics.recordSessionSpawned();
@@ -1016,9 +957,6 @@ export class DaemonServer {
     return {
       id: client.clientId,
       sendData: (_sid: string, data: Buffer) => {
-        // Feed data to AgentTracker for OSC state parsing
-        this.agentTracker.handleData(sessionId, data.toString("utf-8"));
-
         // Notify hooks with byte length only (not the data itself)
         this.hooks.onSessionData?.(sessionId, data.length);
 
@@ -1030,9 +968,6 @@ export class DaemonServer {
         }
       },
       sendExit: (_sid: string, code: number) => {
-        // Notify AgentTracker of session exit
-        this.agentTracker.handleExit(sessionId, code);
-
         // Flush batcher before sending exit to ensure final output arrives first
         for (const c of this.clients.values()) {
           if (c.attachedSessions.has(sessionId)) {
@@ -1051,50 +986,7 @@ export class DaemonServer {
           }
         }
       },
-      sendStateChanged: (
-        _sid: string,
-        state: string,
-        previousState: string,
-        timestamp: number,
-      ) => {
-        for (const c of this.clients.values()) {
-          if (c.attachedSessions.has(sessionId) && c.streamSocket) {
-            this.sendStreamEvent(c, {
-              type: "event",
-              event: "state-changed",
-              sessionId,
-              payload: { state, previousState, timestamp },
-            } as unknown as DaemonEvent);
-          }
-        }
-      },
     };
-  }
-
-  // -------------------------------------------------------------------------
-  // Agent state broadcast
-  // -------------------------------------------------------------------------
-
-  /**
-   * Broadcast a state-changed event to all clients attached to the session.
-   * Called by AgentTracker.onStateChange.
-   */
-  private broadcastStateChanged(
-    sessionId: string,
-    state: AgentActivityState,
-    previousState: AgentActivityState,
-  ): void {
-    const timestamp = Date.now();
-    for (const c of this.clients.values()) {
-      if (c.attachedSessions.has(sessionId) && c.streamSocket) {
-        this.sendStreamEvent(c, {
-          type: "event",
-          event: "state-changed",
-          sessionId,
-          payload: { state, previousState, timestamp },
-        } as unknown as DaemonEvent);
-      }
-    }
   }
 
   // -------------------------------------------------------------------------

@@ -19,7 +19,6 @@ export interface DaemonSessionSummaryCandidate extends ReattachCandidateSession 
   rows?: number;
   createdAt?: number;
   lastDataAt?: number;
-  agentMeta?: unknown;
 }
 
 export interface DaemonSessionSummary {
@@ -37,7 +36,6 @@ export interface DaemonSessionSummary {
   rows: number;
   createdAt: number;
   lastDataAt: number;
-  agentMeta?: unknown;
 }
 
 export function pathBelongsToRepo(candidate: string | null | undefined, repoPath: string): boolean {
@@ -94,7 +92,6 @@ export function toDaemonSessionSummary(
     rows: session.rows ?? 30,
     createdAt: session.createdAt ?? 0,
     lastDataAt: session.lastDataAt ?? session.createdAt ?? 0,
-    agentMeta: session.agentMeta,
   };
 }
 

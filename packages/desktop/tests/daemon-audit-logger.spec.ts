@@ -212,41 +212,6 @@ describe("AuditLogger", () => {
   });
 
   // -------------------------------------------------------------------------
-  // Agent state transitions
-  // -------------------------------------------------------------------------
-
-  describe("agent state transitions", () => {
-    it("logs agent.state_changed with state and previousState", () => {
-      const logger = createLogger(mockFs);
-      logger.agentStateChanged("s1", "working", "idle", { taskId: "task-42" });
-
-      const entries = getLogEntries(mockFs);
-      expect(entries).toHaveLength(1);
-      expect(entries[0]).toEqual({
-        ts: "2026-01-15T10:30:00.000Z",
-        event: "agent.state_changed",
-        sessionId: "s1",
-        state: "working",
-        previousState: "idle",
-        taskId: "task-42",
-      });
-    });
-
-    it("logs multiple state transitions in order", () => {
-      const logger = createLogger(mockFs);
-      logger.agentStateChanged("s1", "working", "idle");
-      logger.agentStateChanged("s1", "waiting", "working");
-      logger.agentStateChanged("s1", "exited", "waiting");
-
-      const entries = getLogEntries(mockFs);
-      expect(entries).toHaveLength(3);
-      expect(entries[0]!.state).toBe("working");
-      expect(entries[1]!.state).toBe("waiting");
-      expect(entries[2]!.state).toBe("exited");
-    });
-  });
-
-  // -------------------------------------------------------------------------
   // JSON-lines format
   // -------------------------------------------------------------------------
 

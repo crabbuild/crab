@@ -24,11 +24,6 @@ type DaemonResponse,
 type DaemonEvent,type ColdRestorePayload
 } from "./protocol";
 
-import type {
-AgentActivityState,
-SessionInfo
-} from "./types";
-
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -54,8 +49,6 @@ export interface DaemonClientOptions {
   onSessionData: (sessionId: string, data: string) => void;
   /** Called when a session exits. */
   onSessionExit: (sessionId: string, code: number) => void;
-  /** Called when an agent session changes state. */
-  onAgentStateChange: (sessionId: string, state: AgentActivityState, previousState: AgentActivityState) => void;
   /** Called when the client disconnects from the daemon. */
   onDisconnected?: () => void;
   /** Called when a cold-restore-available event is received for a session. */
@@ -63,7 +56,7 @@ export interface DaemonClientOptions {
 }
 
 export type DaemonApi = Pick<DaemonClient,
-  "isConnected" | "ensureConnected" | "request" | "notify" | "getAgentSessions" |
+  "isConnected" | "ensureConnected" | "request" | "notify" |
   "disconnect" | "mapSessionId" | "getDaemonSessionId" | "unmapSessionId"
 >;
 
@@ -93,7 +86,6 @@ export class DaemonClient {
   private readonly protocolVersion: number;
   private readonly onSessionData: (sessionId: string, data: string) => void;
   private readonly onSessionExit: (sessionId: string, code: number) => void;
-  private readonly onAgentStateChange: (sessionId: string, state: AgentActivityState, previousState: AgentActivityState) => void;
   private readonly onDisconnected?: () => void;
   private readonly onColdRestoreAvailable?: (sessionId: string, payload: ColdRestorePayload) => void;
 
@@ -102,7 +94,6 @@ export class DaemonClient {
     this.protocolVersion = opts.protocolVersion ?? PROTOCOL_VERSION;
     this.onSessionData = opts.onSessionData;
     this.onSessionExit = opts.onSessionExit;
-    this.onAgentStateChange = opts.onAgentStateChange;
     this.onDisconnected = opts.onDisconnected;
     this.onColdRestoreAvailable = opts.onColdRestoreAvailable;
   }
@@ -184,16 +175,6 @@ export class DaemonClient {
       : { id, type } as DaemonRequest;
 
     this.writeControl(request);
-  }
-
-  /**
-   * Get all agent sessions from the daemon. Filters listSessions results
-   * to only those with agentMeta, providing a convenient view for the
-   * agent dashboard and orchestrator reattach.
-   */
-  async getAgentSessions(): Promise<SessionInfo[]> {
-    const sessions = await this.request<SessionInfo[]>("listSessions");
-    return sessions.filter((s) => s.agentMeta !== undefined);
   }
 
   /**
@@ -464,14 +445,6 @@ export class DaemonClient {
       }
       case "exit": {
         this.onSessionExit(event.sessionId, event.payload.code);
-        break;
-      }
-      case "state-changed": {
-        this.onAgentStateChange(
-          event.sessionId,
-          event.payload.state,
-          event.payload.previousState,
-        );
         break;
       }
       case "cold-restore-available": {

@@ -67,7 +67,7 @@ export class Agent extends EventEmitter {
       return this.start(reopen);
     }
     if (this.restartBlocked) {
-      // Explicit opens reset the budget after old pipes drain. Background
+      // Explicit opens and clones reset the budget after old pipes drain. Background
       // starts must not turn a visible service failure into a crash loop.
       if (!reopen) throw this.restartBlocked;
       this.restartBlocked = null;
@@ -181,7 +181,10 @@ export class Agent extends EventEmitter {
     }
     const payload = fields(params);
     const repoId = typeof payload?.repo_id === "string" ? payload.repo_id : null;
-    if ((method === "open_local" || method === "open_url") && (!this.runtime || this.runtime.failure || this.runtime.stopping)) await this.start(true);
+    // A clone can be the first repository action after a failed startup.
+    // Restart before dispatch only. Retrying a dispatched clone may overwrite files.
+    const startsRepository = method === "open_local" || method === "open_url" || method === "clone";
+    if (startsRepository && (!this.runtime || this.runtime.failure || this.runtime.stopping)) await this.start(true);
     if (method === "close" && repoId) this.repositories.delete(repoId);
     const run = this.runtime;
     // A revoked process retains ownership of draining its native repositories.

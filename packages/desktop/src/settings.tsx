@@ -85,14 +85,6 @@ export interface Settings {
   /** Whether the first-run welcome tour has been dismissed. */
   welcomeSeen: boolean;
 
-  // AI commit message generation (L.5)
-  /** Which AI provider to use for commit message suggestions. */
-  aiProvider: "none" | "local-llama" | "openai-compatible";
-  /** URL for the AI provider endpoint. */
-  aiEndpoint: string | null;
-  /** Model name (e.g., "llama3", "gpt-4"). */
-  aiModel: string | null;
-
   // Feature flags (R-S2)
   /** Per-pillar feature flags. Default-on for stable pillars, default-off
    *  for in-development ones. Flags survive upgrade. */
@@ -105,43 +97,6 @@ export interface Settings {
     sshRemoteEnabled: boolean;
   };
 
-  // AI Assistant (L.7)
-  /** Whether the contextual AI assistant is enabled. Default OFF — requires opt-in. */
-  aiAssistantEnabled: boolean;
-
-  // Orchestrator
-  /** Whether the orchestrator mode (agent tasks) is enabled. Default OFF — requires opt-in. */
-  orchestratorEnabled: boolean;
-  /** Default agent CLI for new orchestrator tasks. */
-  orchestratorDefaultAgent: string;
-  /** Custom path to the Claude Code CLI binary (empty = use PATH). */
-  orchestratorClaudeCodePath: string;
-  /** Custom path to the Codex CLI binary (empty = use PATH). */
-  orchestratorCodexPath: string;
-  /** Custom binary path for a user-provided agent CLI. */
-  orchestratorCustomBinaryPath: string;
-  /** Display name for the custom agent binary. */
-  orchestratorCustomBinaryName: string;
-  /** Base directory for agent worktrees (empty = system temp). */
-  orchestratorWorktreeBaseDir: string;
-  /** Days to keep completed/discarded worktrees before auto-pruning. */
-  orchestratorRetentionDays: number;
-  /** Maximum number of concurrent agent tasks. */
-  orchestratorMaxConcurrent: number;
-  /** When enabled, passes the user's AI provider API key to the agent CLI via env var. */
-  orchestratorApiKeyPassthrough: boolean;
-  /** Setup script executed after worktree creation, before agent starts. */
-  orchestratorSetupScript: string;
-  /** Run script executed when user clicks "Run" in the workspace. */
-  orchestratorRunScript: string;
-  /** Archive script executed before worktree removal on archive/discard. */
-  orchestratorArchiveScript: string;
-  /** When enabled, only one workspace can have an active run process at a time. */
-  orchestratorNonconcurrentRun: boolean;
-  /** Start of the port range for auto-assigned workspace ports. */
-  orchestratorPortRangeStart: number;
-  /** End of the port range for auto-assigned workspace ports. */
-  orchestratorPortRangeEnd: number;
 
   // Telemetry
   /** Opt-in anonymous telemetry. Default OFF. */
@@ -207,33 +162,12 @@ export const DEFAULT_SETTINGS: Settings = {
 
   welcomeSeen: false,
 
-  aiProvider: "none",
-  aiEndpoint: null,
-  aiModel: null,
-
   features: {
     worktrees: true,
     sshRemoteEnabled: true,
   },
 
-  aiAssistantEnabled: false,
 
-  orchestratorEnabled: true,
-  orchestratorDefaultAgent: "claude-code",
-  orchestratorClaudeCodePath: "",
-  orchestratorCodexPath: "",
-  orchestratorCustomBinaryPath: "",
-  orchestratorCustomBinaryName: "",
-  orchestratorWorktreeBaseDir: "",
-  orchestratorRetentionDays: 7,
-  orchestratorMaxConcurrent: 3,
-  orchestratorApiKeyPassthrough: false,
-  orchestratorSetupScript: "",
-  orchestratorRunScript: "",
-  orchestratorArchiveScript: "",
-  orchestratorNonconcurrentRun: false,
-  orchestratorPortRangeStart: 3100,
-  orchestratorPortRangeEnd: 3199,
 
   telemetryOptIn: false,
   telemetryPromptSeen: false,

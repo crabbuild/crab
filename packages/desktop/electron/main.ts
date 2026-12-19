@@ -21,7 +21,6 @@ import { nativeBinaries } from "./native-binaries";
 import { loadEnvGlobal,loadEnvLayered } from "./env-loader";
 import { getUserShellBaseEnv } from "./env/userShellEnv";
 import { SidecarManager,registerSidecarIpc } from "./sidecars";
-import { registerTerminalAgentCommand } from "./terminal-agent-command";
 import { initializeDaemonSubsystem } from "./daemon/init";
 import { parsePtyMode } from "./daemon/mode-selection";
 import { registerDiagnosticsUiIpc } from "./daemon/diagnostics-ui-ipc";
@@ -29,10 +28,8 @@ import { createInProcessBridge } from "./in-process-bridge";
 import { TermRouter } from "./term-router";
 import { registerTerminalPersistence } from "./terminal-persistence";
 import { registerKeychainHandlers } from "./keychain";
+import { registerCrabServer } from "./server-window";
 import { registerForgeAuth } from "./forge-auth";
-import { registerOrchestratorIpc } from "./orchestrator-ipc";
-import { SkillManager } from "./skill-manager";
-import { registerSkillManagerIpc } from "./skill-manager-ipc";
 import { initAutoUpdater,stopAutoUpdater } from "./updater";
 import { SshProfileManager } from "./ssh-profiles";
 import { SshSessionManager } from "./ssh-manager";
@@ -47,7 +44,6 @@ import { parseRepoId } from "./ssh-types";
 import { RpcRouter } from "./ssh-router";
 import { getProviderRegistry } from "./provider-registry";
 import { LocalProvider } from "./local-provider";
-import { readTextFile } from "./file-read";
 import { stopFileWrites } from "./file-write";
 import { RemoteProvider } from "./remote-provider";
 import { AgentDeployer } from "./ssh-deployer";
@@ -76,7 +72,6 @@ import { RemoteWorkspaceOrchestrator } from "./remote-workspace-orchestrator";
 import { registerRemoteWorkspaceIpc } from "./remote-workspace-ipc";
 import { registerMountIpc } from "./mount-ipc";
 import { browserManager } from "./browser/browser-manager";
-import { registerAgentWorkflowIpc } from "./agent-workflows/agent-workflow-ipc";
 import { LspManager } from "./lsp-manager";
 import { registerLspIpc } from "./lsp-ipc";
 import { registerFileWatcher,stopAllWatchers } from "./file-watcher";
@@ -154,7 +149,6 @@ app.on("before-quit", event => {
   quitRequested = true;
   mainWindow.close();
 });
-let shutdownAgentServices: (() => Promise<void>) | undefined;
 
 // Workspace state (managed by IPC handlers)
 let workspaceRootPath: string | null = null;
@@ -167,17 +161,6 @@ let workspacePoller: StatusPoller | null = null;
 let _rpcRouter: RpcRouter | null = null;
 let _sshSessionManager: SshSessionManager | null = null;
 
-// The shared orchestrator receives its SSH router after subsystem startup.
-import type { Orchestrator } from "./orchestrator";
-let orchestrator: Orchestrator | null = null;
-
-/**
- * Returns the shared local/remote task owner.
- * Returns null if called before registerIpc() completes.
- */
-export function getOrchestrator(): Orchestrator | null {
-  return orchestrator;
-}
 let workspaceRepos: DiscoveredRepo[] = [];
 
 // --no-telemetry launch flag: when present, telemetry is forced off
@@ -380,17 +363,10 @@ function extractRepoIdFromParams(params: unknown): string | null {
   return null;
 }
 
-function registerIpc(skillManager: SkillManager, storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database) {
+function registerIpc(storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database) {
   // Keychain handlers for secure credential storage.
   registerKeychainHandlers(ipcMain);
-
-  // Orchestrator IPC handlers (agent task lifecycle, diff, apply).
-  const agentServices = registerOrchestratorIpc(ipcMain, () => mainWindow, skillManager);
-  orchestrator = agentServices.orchestrator;
-  shutdownAgentServices = agentServices.shutdown;
-
-  // Agent Workflow IPC handlers (DAG definitions, run orchestration, review gates).
-  registerAgentWorkflowIpc(ipcMain, () => mainWindow, () => orchestrator);
+  registerCrabServer(() => mainWindow);
 
   // Mount IPC handlers (VFS mount management via coordinator socket).
   registerMountIpc();
@@ -826,51 +802,11 @@ function registerIpc(skillManager: SkillManager, storageConnections: StorageConn
     return provider.fsWrite(repoId, fullPath, content, nativeSessionId);
   });
 
-  ipcMain.handle("crab:fs-read-file", async (_evt, ...args: [string] | [string, string, number | undefined, string | null]) => {
-    // The task file viewer still supplies a worktree path without a repo handle.
-    // Repository documents always resolve a provider and cannot fall through.
-    if (args.length === 1) return readTextFile(args[0]);
-    const provider = getProviderRegistry().resolve(args[0]);
+  ipcMain.handle("crab:fs-read-file", async (_evt, repoId: string, fullPath: string, maxBytes: number | undefined, nativeSessionId: string | null) => {
+    const provider = getProviderRegistry().resolve(repoId);
     if (!provider) throw new Error("Repository file services are unavailable. Reopen the repository.");
-    return provider.fsRead(args[0], args[1], args[2], args[3]);
+    return provider.fsRead(repoId, fullPath, maxBytes, nativeSessionId);
   });
-
-  // Read binary content from a file on disk and return it as a
-  // base64-encoded data URL plus the inferred MIME type. Used by the
-  // chat tool cards to render images that Codex inspects via the
-  // `imageView` item, and by anywhere else in the app that needs to
-  // render an arbitrary file as an `<img>` source. We cap the
-  // payload at 8 MB so a stray huge file can't OOM the renderer.
-  ipcMain.handle(
-    "crab:fs-read-image",
-    async (_evt, fullPath: string) => {
-      const MAX_BYTES = 8 * 1024 * 1024;
-      if (!fs.existsSync(fullPath)) {
-        return { exists: false, dataUrl: null, mimeType: null, bytes: 0 };
-      }
-      const stat = fs.statSync(fullPath);
-      if (stat.isDirectory()) {
-        return { exists: true, dataUrl: null, mimeType: null, bytes: stat.size };
-      }
-      if (stat.size > MAX_BYTES) {
-        return { exists: true, dataUrl: null, mimeType: null, bytes: stat.size, tooLarge: true };
-      }
-      const ext = path.extname(fullPath).toLowerCase();
-      const mimeType =
-        ext === ".png" ? "image/png" :
-        ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" :
-        ext === ".gif" ? "image/gif" :
-        ext === ".webp" ? "image/webp" :
-        ext === ".svg" ? "image/svg+xml" :
-        ext === ".bmp" ? "image/bmp" :
-        ext === ".ico" ? "image/x-icon" :
-        ext === ".avif" ? "image/avif" :
-        "application/octet-stream";
-      const buf = fs.readFileSync(fullPath);
-      const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
-      return { exists: true, dataUrl, mimeType, bytes: stat.size };
-    },
-  );
 
   // ---- Terminal helpers (used by InProcessBridge, constructed in app.whenReady) ----
 
@@ -946,7 +882,7 @@ function registerIpc(skillManager: SkillManager, storageConnections: StorageConn
 
     // Remove npm_config_prefix — it's set by mise/asdf and conflicts with
     // nvm. When present, nvm refuses to modify PATH, which breaks tools
-    // installed via nvm's npm (like Claude Code). The user's .zshrc will
+    // installed via nvm's npm. The user's .zshrc will
     // re-set it if needed via `mise activate`.
     delete env.npm_config_prefix;
 
@@ -967,7 +903,6 @@ function registerIpc(skillManager: SkillManager, storageConnections: StorageConn
     // No-op: pool disabled.
   });
 
-  registerTerminalAgentCommand(ipcMain, getDefaultShell);
 
   // List available shells on the system.
   ipcMain.handle("crab:term-list-shells", async () => {
@@ -1691,11 +1626,6 @@ function registerIpc(skillManager: SkillManager, storageConnections: StorageConn
 
 app.whenReady().then(async () => {
   browserManager.setupSessionPolicies(app);
-  // Skill Manager initialization (before IPC so orchestrator can inject skills)
-  const skillManager = new SkillManager();
-  await skillManager.initialize();
-  registerSkillManagerIpc(ipcMain, skillManager, () => mainWindow);
-
   // SSH subsystem initialization
   // v2.0.0-alpha.1 stores the default SSH data here. Custom app profiles must
   // stay isolated; moving default data requires an explicit migration.
@@ -1740,7 +1670,7 @@ app.whenReady().then(async () => {
     return construction;
   }
 
-  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog } = registerIpc(skillManager, storageConnections, localAgent, db);
+  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog } = registerIpc(storageConnections, localAgent, db);
   registerSidecarIpc(sidecarManager);
   registerLspIpc(lspManager, () => mainWindow);
   registerFileWatcher(() => mainWindow);
@@ -1755,7 +1685,6 @@ app.whenReady().then(async () => {
     },
   }, storageConnections, {}, admitFileTransfer);
   _rpcRouter = rpcRouter;
-  orchestrator?.setRpcRouter(rpcRouter);
   const runtimeOptions = { packaged: app.isPackaged, appPath: app.getAppPath(), version: app.getVersion(), cacheDirectory: path.join(app.getPath("userData"), "remote-runtimes") };
   const remoteRuntimes = new RemoteRuntimeStore(runtimeOptions);
   const capabilityNegotiator = new CapabilityNegotiator(rpcRouter);
@@ -2168,7 +2097,6 @@ registerAppShutdown(app, [
   stopNotebookKernels,
   stopJupyterRuntimeCommands,
   stopAllWatchers,
-  () => shutdownAgentServices?.(),
   () => fileTransfers?.stop(),
   async () => { try { await media?.closeAll(); } finally { await agent?.shutdown(); } },
   () => _sshSessionManager && Promise.all(_sshSessionManager.getAllConnections().map(connection => _sshSessionManager!.disconnect(connection.profile.id))),

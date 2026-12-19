@@ -23,6 +23,9 @@ asarUnpack:
   - node_modules/typescript/**/*
   - node_modules/zstd-napi/**/*
 extraResources:
+  - from: server/dist
+    to: server-ui
+    filter: ["index.html", "assets/**/*"]
   - from: resources/native/${os}-${arch}
     to: agent
   - from: resources/shell-integration

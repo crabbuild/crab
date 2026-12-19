@@ -97,7 +97,7 @@ export async function closeFixtureDaemon(home: string): Promise<void> {
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Fixture daemon has no process identity");
     const client = new DaemonClient({
       socketDir, daemonEntryPath: "",
-      onSessionData: () => {}, onSessionExit: () => {}, onAgentStateChange: () => {},
+      onSessionData: () => {}, onSessionExit: () => {},
     });
     try {
       expect(await client.request("shutdown", { killSessions: true })).toEqual({ acknowledged: true });

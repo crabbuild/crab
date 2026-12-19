@@ -18,20 +18,15 @@ import { useSetting } from "../settings";
 import { ActivityBar } from "./ActivityBar";
 
 interface Props {
-  /** View content keyed by id. `undefined` means "not yet built" — the
-   *  sidebar will render a placeholder for that view. */
+  /** Only views with a contextual panel reserve space beside the main content. */
   views: Partial<Record<SidebarView, React.ReactNode>>;
   main: React.ReactNode;
   activeView: SidebarView;
   onViewChange: (view: SidebarView) => void;
-  /** Views that should hide the middle sidebar entirely — letting
-   *  the main content extend edge-to-edge. Used today by the Settings
-   *  page, which has its own internal left-nav and doesn't benefit
-   *  from a second, near-empty column to the left of it. */
-  fullPaneViews?: readonly SidebarView[];
   /** Views to hide from the activity bar entirely (e.g. pull-requests
    *  when no forge provider is detected for the repo). */
   hiddenViews?: SidebarView[];
+  gitActions?: React.ReactNode;
   /** Badge counts to display on activity bar icons. */
   badges?: Partial<Record<SidebarView, number>>;
 }
@@ -55,8 +50,8 @@ export function WorkspaceShell({
   main,
   activeView,
   onViewChange,
-  fullPaneViews = [],
   hiddenViews = [],
+  gitActions,
   badges = {},
 }: Props) {
   const lastGroupView = useRef({ files: "explorer", git: "changes" } as Record<
@@ -80,12 +75,8 @@ export function WorkspaceShell({
   const sidebarPanelRef = useRef<ImperativePanelHandle | null>(null);
 
   const showActivityBar = useSetting("showActivityBar");
-  const isFullPane = fullPaneViews.includes(activeView);
-  // Hide the middle column entirely for full-pane views so the main
-  // content extends past the activity bar with no empty sidebar
-  // between them. `open` stays untouched so the user's explicit
-  // collapse/restore choice is preserved when they navigate back to
-  // a regular view.
+  const activeContent = views[activeView];
+  const isFullPane = activeContent === undefined;
   const sidebarVisible = open && !isFullPane;
 
   // Track whether the panel collapse was triggered programmatically
@@ -146,8 +137,6 @@ export function WorkspaceShell({
     }
   };
 
-  const activeContent = views[activeView];
-
   const groupNavigation = group && (
     <nav
       aria-label={group === "files" ? "Files" : "Git"}
@@ -176,6 +165,7 @@ export function WorkspaceShell({
             {VIEW_LABELS[view]}
           </Toggle>
         ))}
+      {group === "git" && gitActions}
     </nav>
   );
 
@@ -225,11 +215,7 @@ export function WorkspaceShell({
               </div>
             )}
             <div className="flex min-h-0 flex-1 flex-col">
-              {activeContent ?? (
-                <div className="p-3 text-xs text-muted-foreground">
-                  Coming soon.
-                </div>
-              )}
+              {activeContent}
             </div>
           </Panel>
           <ResizableHandle aria-label="Resize workspace sidebar" className={!sidebarVisible ? "hidden" : undefined} />

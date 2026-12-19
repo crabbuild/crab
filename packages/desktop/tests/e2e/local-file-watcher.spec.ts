@@ -35,7 +35,7 @@ test("local metadata monitoring delivers external changes and joins normal quit 
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "watch-owner", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Explorer", exact: true })).toBeVisible();
     await page.evaluate(root => window.crab.fsWatchStart(root), source);
     expect(await application.evaluate(() => (globalThis as typeof globalThis & { watchOwnerProbe: { calls: number } }).watchOwnerProbe.calls)).toBe(0);
     const external = page.locator('[role="treeitem"][data-item-path="external.txt"]');

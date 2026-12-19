@@ -1223,7 +1223,6 @@ describe("backpressure", () => {
       id: "test",
       sendData: () => {},
       sendExit: () => {},
-      sendStateChanged: () => {},
     };
 
     host.createOrAttach({

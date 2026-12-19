@@ -103,7 +103,6 @@ for (const fault of ["missing agent", "missing CLI", "denied execution"] as cons
     // deterministic while opening a real repository through the production IPC.
     await application!.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, repo);
     await page.getByRole("button", { name: "Open Repository", exact: true }).click();
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="weights.safetensors"]').click();
     await expect(page.getByText(marker, { exact: false }).first()).toBeVisible();
     await expect(page.getByText("Desktop services unavailable", { exact: true })).toHaveCount(0);

@@ -251,6 +251,8 @@ jobs:
       - name: Typecheck Desktop
         if: runner.os == 'Linux'
         run: npm run typecheck
+      - name: Build Desktop server screens
+        run: npm ci --prefix ../ui && npm run build:server
       - name: Build desktop application
         run: npm run build:renderer && npm run build:electron
       - name: Test build scripts
@@ -264,11 +266,6 @@ jobs:
           else
             CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-sidebar-scroll" npm test -- tests/sidebar-scroll-live.spec.ts --maxWorkers 1
           fi
-      - name: Qualify local native process group ownership
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-native-owner"
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-owner" npm test -- tests/agent-process-live.spec.ts
       - name: Qualify terminal rendering and recovery
         # The recovery fixture uses POSIX shells and process probes.
         if: runner.os != 'Windows'
@@ -279,20 +276,6 @@ jobs:
           else
             npx playwright test tests/e2e/terminal-recovery.spec.ts --project=e2e-smoke --workers=1
           fi
-      - name: Qualify selected Apply through the task view
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-selected-apply"
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a env CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-selected-apply" npm test -- tests/selected-apply-live.spec.ts --maxWorkers 1
-          else
-            CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-selected-apply" npm test -- tests/selected-apply-live.spec.ts --maxWorkers 1
-          fi
-      - name: Qualify checkpoint ownership and remote availability
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-native-task"
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-task" npm test -- tests/remote-native-task-live.spec.ts -t 'checkpoint|availability|apply-source|apply-target|apply-eof|apply-sidecar-kill'
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-task" npm test -- tests/remote-endpoint-live.spec.ts --maxWorkers 1
       - name: Build installers and unpacked application
         env:
           CSC_LINK: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
@@ -372,7 +355,6 @@ jobs:
       - name: Install offline Results report qualification dependencies
         if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
         run: |
-          npm --prefix ../ui ci --ignore-scripts
           npx playwright install chromium
           node ../ui/node_modules/@playwright/test/cli.js install chromium
           node ../ui/scripts/build-results-runtime.mjs --check

@@ -14,7 +14,6 @@ import { Session } from "./session";
 import type { SubprocessSpawner } from "./subprocess-handle";
 import { AdoptedPtySubprocessHandle } from "./adopted-pty-subprocess-handle";
 import type {
-  AgentMeta,
   SessionInfo,
   StreamClient,
   TerminalSnapshot,
@@ -47,7 +46,6 @@ export interface CreateOrAttachOptions {
   shell?: string;
   startupCommand?: string;
   shellReadySupported?: boolean;
-  agentMeta?: AgentMeta;
   streamClient: StreamClient;
 }
 
@@ -254,13 +252,6 @@ export class TerminalHost {
         rows: session.rows,
         createdAt: session.createdAt,
         lastDataAt: session.lastDataAt,
-        agentMeta: session.agentMeta
-          ? {
-              ...session.agentMeta,
-              activityState: "idle",
-              stateChangedAt: session.createdAt,
-            }
-          : undefined,
       });
     }
     return result;
@@ -282,7 +273,6 @@ export class TerminalHost {
           cwd: session.getCwd(),
           cols: session.cols,
           rows: session.rows,
-          agentMeta: session.agentMeta,
         });
       }
     }
@@ -297,8 +287,6 @@ export class TerminalHost {
    * predecessor), inserts it into the sessions map, and replays the pending
    * buffer through the data path so attached clients see no gap.
    *
-   * If the adopted session carries agentMeta, the caller (DaemonServer) is
-   * responsible for re-registering it with AgentTracker.
    */
   adoptSession(adopted: AdoptedSession): Session {
     const handle = new AdoptedPtySubprocessHandle(adopted);
@@ -311,7 +299,6 @@ export class TerminalHost {
       cwd: adopted.meta.initialCwd ?? adopted.meta.cwd,
       subprocess: handle,
       shellReadySupported: false,
-      agentMeta: adopted.meta.agentMeta,
       onExit: (sessionId, exitCode) => {
         if (this.sessions.get(sessionId) === session) {
           this.sessions.delete(sessionId);
@@ -507,7 +494,6 @@ export class TerminalHost {
       cwd: opts.cwd ?? null,
       subprocess,
       shellReadySupported,
-      agentMeta: opts.agentMeta,
       onExit: (sessionId, exitCode) => {
         if (this.sessions.get(sessionId) === session) {
           this.sessions.delete(sessionId);

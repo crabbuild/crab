@@ -2,7 +2,7 @@
  * Optional audit logging for the PTY daemon.
  *
  * Enabled by setting the CRAB_DAEMON_AUDIT_LOG env var to a file path.
- * When enabled, logs session lifecycle events and agent state transitions
+ * When enabled, logs session lifecycle events
  * in JSON-lines format (one JSON object per line).
  *
  * File rotation: rotates at 50 MB, keeping 5 rotated files.
@@ -33,8 +33,7 @@ export type AuditEventType =
   | "session.attached"
   | "session.detached"
   | "session.killed"
-  | "session.exited"
-  | "agent.state_changed";
+  | "session.exited";
 
 export interface AuditEvent {
   ts: string;
@@ -163,25 +162,6 @@ export class AuditLogger {
       ts: new Date().toISOString(),
       event: "session.exited",
       sessionId,
-      ...fields,
-    });
-  }
-
-  /**
-   * Log an agent state transition.
-   */
-  agentStateChanged(
-    sessionId: string,
-    state: string,
-    previousState: string,
-    fields?: Record<string, unknown>,
-  ): void {
-    this.write({
-      ts: new Date().toISOString(),
-      event: "agent.state_changed",
-      sessionId,
-      state,
-      previousState,
       ...fields,
     });
   }
