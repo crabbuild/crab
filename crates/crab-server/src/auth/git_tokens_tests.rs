@@ -374,9 +374,12 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
             )
             .header("git-protocol", "version=2")
             .body(axum::body::Body::from_stream(
-                futures_util::stream::pending::<
+                futures_util::stream::poll_fn::<
                     std::result::Result<axum::body::Bytes, std::io::Error>,
-                >(),
+                    _,
+                >(|_| {
+                    panic!("an overloaded discovery gate must reject before reading the body")
+                }),
             ))
             .unwrap();
         let response = tokio::time::timeout(
