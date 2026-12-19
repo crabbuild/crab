@@ -122,16 +122,18 @@ export function RequiredChecks({
             : [check]
           ).map((report) => {
             const provider =
-              report.provider === "integration"
-                ? "Required provider"
-                : isIntegrationProvider(report.provider)
-                  ? `Required provider · ${providerName(report.provider)}`
-                  : report.provider === "crab_status_or_check_run" ||
-                      (report.state === null && !report.provider)
-                    ? "Expected source · Crab commit status or check run"
-                    : report.provider === "crab_check_run" || report.run_id
-                      ? "Crab check run"
-                      : "Crab commit status";
+              report.provider === "crab_actions"
+                ? "Required workflow · Crab Actions"
+                : report.provider === "integration"
+                  ? "Required provider"
+                  : isIntegrationProvider(report.provider)
+                    ? `Required provider · ${providerName(report.provider)}`
+                    : report.provider === "crab_status_or_check_run" ||
+                        (report.state === null && !report.provider)
+                      ? "Expected source · Crab commit status or check run"
+                      : report.provider === "crab_check_run" || report.run_id
+                        ? "Crab check run"
+                        : "Crab commit status";
             const CheckIcon =
               report.state === "success"
                 ? CheckCircleFillIcon
@@ -140,7 +142,7 @@ export function RequiredChecks({
                   : ClockIcon;
             return (
               <li
-                key={`${check.integration_id ?? check.context}:${provider}`}
+                key={`${report.workflow_id ?? check.integration_id ?? check.context}:${provider}`}
                 className={report.state ?? "expected"}
               >
                 <CheckIcon />
@@ -158,7 +160,17 @@ export function RequiredChecks({
                   </small>
                   {report.description && <small>{report.description}</small>}
                 </span>
-                {report.run_id ? (
+                {report.actions_run_id && report.tested_sha ? (
+                  <Link
+                    href={repoHref(repo, {
+                      view: "actions",
+                      run: report.actions_run_id,
+                    })}
+                    title={report.tested_sha}
+                  >
+                    Tested merge {short(report.tested_sha)}
+                  </Link>
+                ) : report.run_id ? (
                   <Link
                     href={repoHref(repo, {
                       view: "pulls",

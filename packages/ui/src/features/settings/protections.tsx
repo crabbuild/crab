@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { RequiredWorkflows } from "./required-workflows";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -81,6 +82,7 @@ export function BranchProtectionSettings({
   const allowDeletions = !!fields.allow_deletions;
   const checks = fields.checks;
   const integrations = fields.required_integrations ?? [];
+  const workflows = fields.required_workflows ?? [];
   const [chooseIntegrations, setChooseIntegrations] = useState(
     !!integrations.length,
   );
@@ -119,7 +121,9 @@ export function BranchProtectionSettings({
     .map((check) => check.trim())
     .filter(Boolean);
   const hasRequiredChecks =
-    requiredChecks.length > 0 || integrations.length > 0;
+    requiredChecks.length > 0 ||
+    integrations.length > 0 ||
+    workflows.length > 0;
 
   useEffect(() => {
     setState({
@@ -253,6 +257,7 @@ export function BranchProtectionSettings({
       ...(requireLinearHistory ? { require_linear_history: true } : {}),
       ...(allowDeletions ? { allow_deletions: true } : {}),
       required_checks: requiredChecks,
+      ...(workflows.length ? { required_workflows: workflows } : {}),
       ...(integrations.length ? { required_integrations: integrations } : {}),
     };
     const rules = [...draft.baseline.rules];
@@ -388,6 +393,12 @@ export function BranchProtectionSettings({
                   )}
                   {rule.require_up_to_date && !rule.require_merge_queue && (
                     <p>Up-to-date head branch required</p>
+                  )}
+                  {!!rule.required_workflows?.length && (
+                    <p>
+                      Required Crab Actions workflows ·{" "}
+                      {rule.required_workflows.length}
+                    </p>
                   )}
                   {(rule.required_checks.length > 0 ||
                     !!rule.required_integrations?.length) && (
@@ -605,6 +616,16 @@ export function BranchProtectionSettings({
               Writers can delete the branch when the default branch and ruleset
               settings permit it.
             </p>
+            <RequiredWorkflows
+              repo={repo}
+              selected={workflows}
+              disabled={blocked}
+              branch={branch}
+              queued={requireQueue}
+              onChange={(required_workflows) =>
+                editFields({ required_workflows })
+              }
+            />
             <label htmlFor="protection-checks">Required status checks</label>
             <Textarea
               id="protection-checks"
