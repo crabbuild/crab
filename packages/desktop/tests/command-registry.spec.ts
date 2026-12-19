@@ -128,12 +128,12 @@ describe("filterCommands", () => {
     expect(results[0].id).toBe("b");
   });
 
-  it("filters by substring match (fallback when fuzzy filter not loaded)", () => {
+  it.each(["push", "gpsh"])("matches the command label for %s on the first search", (query) => {
     registerCommand(makeCommand({ id: "a", label: "Git: Push", category: "Sync" }));
     registerCommand(makeCommand({ id: "b", label: "Git: Commit", category: "Commit" }));
 
     const ctx = makeContext();
-    const results = filterCommands("push", ctx);
+    const results = filterCommands(query, ctx);
 
     expect(results).toHaveLength(1);
     expect(results[0].id).toBe("a");

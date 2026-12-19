@@ -25,6 +25,15 @@ On Linux and macOS, `build:agent` also exports checksummed CLI/agent release
 assets under `release/remote-runtime/`. The release assembler requires every
 supported SSH target and verifies both binaries against their descriptor.
 
+Keep renderer-only libraries in `devDependencies`. Vite bundles them and
+their license notices in `dist/`. Use `dependencies` for modules loaded by
+Electron or its child processes at runtime. Packages omit source maps, SQLite
+build sources and native prebuilds for other targets.
+
+Git invokes `git-remote-crab` by name. macOS and Linux use a relative link to
+`crab`. On Windows, the UCRT64 compiler builds a small launcher that forwards
+the original command line and Git protocol streams to the adjacent `crab.exe`.
+
 Run `npm run build:agent -- --test` after building the runtime. It sets
 `CRAB_BIN` to the built CLI; worktree tests invoke that real binary.
 

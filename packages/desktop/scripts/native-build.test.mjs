@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -24,12 +24,21 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     await mkdir(directory, { recursive: true });
     const extension = platform === "win32" ? ".exe" : "";
     const hashes = {};
-    for (const name of ["crab", "crab-desktop-agent", "crab-nfs-mount", "git-lfs"]) {
+    const binaries = ["crab", "crab-desktop-agent", "crab-nfs-mount", "git-lfs"];
+    if (platform === "win32") binaries.push("git-remote-crab");
+    for (const name of binaries) {
       const bytes = Buffer.from(`${name} ${platform} ${arch}`);
       await writeFile(path.join(directory, `${name}${extension}`), bytes, { mode: 0o755 });
       hashes[`${name}${extension}`] = createHash("sha256").update(bytes).digest("hex");
     }
-    await writeFile(path.join(directory, `git-remote-crab${extension}`), `crab ${platform} ${arch}`);
+    if (platform !== "win32") {
+      if (process.platform === "win32") {
+        // Windows test hosts may lack permission to create the simulated POSIX link.
+        t.mock.method(require("node:fs"), "readlinkSync", () => "crab");
+      } else {
+        await symlink("crab", path.join(directory, "git-remote-crab"));
+      }
+    }
     const license = "fixture license";
     await writeFile(path.join(directory, "git-lfs-LICENSE.md"), license);
     hashes["git-lfs-LICENSE.md"] = createHash("sha256").update(license).digest("hex");
@@ -66,10 +75,44 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
       await assert.rejects(verifyNative(context), /checksum mismatch: git-lfs/);
       await writeFile(path.join(directory, file), original);
     }
+    if (platform === "win32") {
+      await writeFile(path.join(directory, "git-remote-crab.exe"), "stale launcher");
+      await assert.rejects(verifyNative(context), /checksum mismatch: git-remote-crab/);
+    } else if (process.platform !== "win32") {
+      const helper = path.join(directory, "git-remote-crab");
+      await rm(helper);
+      await symlink("crab-desktop-agent", helper);
+      await assert.rejects(verifyNative(context), /must link to the bundled CLI/);
+      await rm(helper);
+      await symlink("crab", helper);
+    }
     await writeFile(path.join(directory, `crab${extension}`), "stale CLI");
     await assert.rejects(verifyNative(context), /checksum mismatch/);
   });
 }
+
+test("packaging keeps native prebuilds only for the target and omits build inputs", async () => {
+  const { getNodeModuleFileMatcher } = require("app-builder-lib/out/fileMatcher");
+  const config = parse(await readFile(new URL("../electron-builder.yml", import.meta.url), "utf8"));
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"];
+  for (const target of targets) {
+    const [platform, arch] = target.split("-");
+    const expand = value => value.replaceAll("${platform}", platform).replaceAll("${arch}", arch);
+    const matcher = getNodeModuleFileMatcher(root, "", expand, {}, { config, debugLogger: { isEnabled: false } });
+    const filter = matcher.createFilter();
+    const includes = file => filter(path.join(root, "node_modules", file), { isDirectory: () => false });
+    for (const candidate of [...targets, "win32-arm64", "linuxmusl-x64", "linuxmusl-arm64"]) {
+      assert.equal(includes(`better-sqlite3/prebuilds/${candidate}.node`), target === candidate, target);
+      assert.equal(includes(`node-pty/prebuilds/${candidate}/pty.node`), target === candidate, target);
+    }
+    assert.ok(includes("node-pty/build/Release/pty.node"));
+    assert.ok(includes("better-sqlite3/lib/binding.js"));
+    assert.ok(!includes("better-sqlite3/deps/sqlite3/sqlite3.c"));
+    assert.ok(!includes("better-sqlite3/src/better_sqlite3.cpp"));
+    assert.ok(!includes("typescript-language-server/lib/cli.mjs.map"));
+  }
+});
 
 test("rejects mismatched Git and Git LFS archives before extraction", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "crab-lfs-"));

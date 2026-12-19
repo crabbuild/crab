@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -121,8 +121,17 @@ for (const name of binaries) {
   await copyFile(source, path.join(destination, filename));
   hashes[filename] = createHash("sha256").update(await readFile(source)).digest("hex");
 }
-// Git discovers its remote helper by executable name, including on Windows.
-await copyFile(path.join(destination, `crab${extension}`), path.join(destination, `git-remote-crab${extension}`));
+// Git dispatches by executable name. Windows installers cannot assume symlink privileges.
+if (process.platform === "win32") {
+  const bin = path.join(process.env.MSYS2_LOCATION || "C:\\msys64", "ucrt64", "bin");
+  const helper = path.join(destination, "git-remote-crab.exe");
+  execFileSync(path.join(bin, "gcc.exe"), ["-Os", "-s", "-o", helper, path.join(desktop, "scripts/git-remote-crab.c")], {
+    env: { ...environment, PATH: bin + path.delimiter + process.env.PATH }, stdio: "inherit",
+  });
+  hashes["git-remote-crab.exe"] = createHash("sha256").update(await readFile(helper)).digest("hex");
+} else {
+  await symlink("crab", path.join(destination, "git-remote-crab"));
+}
 const { version } = JSON.parse(await readFile(path.join(desktop, "package.json"), "utf8"));
 for (const [name, prefix] of [["crab", "crab"], ["crab-desktop-agent", "crab-desktop-agent"]]) {
   const actual = execFileSync(path.join(destination, name + extension), ["--version"], { encoding: "utf8" }).trim();

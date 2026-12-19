@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { LucideIcon } from "lucide-react";
+import { fuzzyFilterCommands } from "./command-filter";
 import { publishToast } from "./toasts";
 import { recordOperation } from "./operation-history";
 import { isCancelledError, isStaleHunkError } from "../ipc";
@@ -77,25 +78,6 @@ function notify() {
   }
 }
 
-
-
-// Fuzzy filter — imported lazily to avoid circular deps during early bootstrap.
-// Falls back to simple substring match if the module isn't available yet.
-let fuzzyFilterFn: ((cmds: Command[], query: string) => Array<{ command: Command; score: number }>) | null = null;
-
-async function ensureFuzzyFilter() {
-  if (fuzzyFilterFn) return;
-  try {
-    const mod = await import(/* @vite-ignore */ "./command-filter");
-    fuzzyFilterFn = mod.fuzzyFilterCommands;
-  } catch {
-    // Module not yet available
-  }
-}
-
-// Eagerly attempt to load the fuzzy filter on module init
-void ensureFuzzyFilter();
-
 // --- Public API ---
 
 /**
@@ -138,15 +120,7 @@ export function filterCommands(query: string, ctx: CommandContext): Command[] {
   const enabled = commands.filter((c) => c.isEnabled(ctx));
   if (!query) return enabled;
 
-  if (fuzzyFilterFn) {
-    return fuzzyFilterFn(enabled, query).map((r) => r.command);
-  }
-
-  // Fallback: simple case-insensitive substring match
-  const lower = query.toLowerCase();
-  return enabled.filter(
-    (c) => c.label.toLowerCase().includes(lower) || c.category.toLowerCase().includes(lower),
-  );
+  return fuzzyFilterCommands(enabled, query).map((result) => result.command);
 }
 
 /**

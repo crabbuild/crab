@@ -163,7 +163,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Crab-native-${{ matrix.target }}
-          path: packages/desktop/resources/native/${{ matrix.target }}/
+          # Artifact uploads follow symlinks. Restore the POSIX alias when unpacking.
+          path: |
+            packages/desktop/resources/native/${{ matrix.target }}/
+            !packages/desktop/resources/native/${{ matrix.target }}/git-remote-crab
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: runner.os != 'Windows'
@@ -232,7 +235,8 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cd resources/native/${{ matrix.target }}
-          chmod +x crab crab-nfs-mount crab-desktop-agent git-remote-crab git-lfs
+          chmod +x crab crab-nfs-mount crab-desktop-agent git-lfs
+          ln -s crab git-remote-crab
           chmod +x git/bin/* git/libexec/git-core/git-* git/share/git-core/templates/hooks/*
       - name: Validate release version
         if: ${{ inputs.release }}
@@ -311,13 +315,14 @@ jobs:
             # Installer tools are downloaded separately from the npm dependencies.
             node scripts/package.mjs || node scripts/package.mjs
           fi
-      - name: Verify packaged Git sources and notices
+      - name: Verify packaged runtime, Git sources and notices
         run: |
           staged=resources/native/${{ matrix.target }}/git
           shopt -s nullglob
           packages=(release/mac*/Crab.app/Contents/Resources/agent/git release/*-unpacked/resources/agent/git)
           test "${#packages[@]}" -eq 1
           packaged=${packages[0]}
+          node scripts/verify-package.mjs "$packaged/../.."
           # Signing can change executables. The source and notices must stay byte-identical.
           diff -r "$staged/source" "$packaged/source"
           for notice in "$staged"/*COPYING "$staged"/*LICENSE "$staged"/README.md; do
