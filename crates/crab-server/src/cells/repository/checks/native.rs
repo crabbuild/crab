@@ -7,7 +7,10 @@ pub(crate) const ISSUER: &str = "urn:crab:actions";
 // The synthetic merge is private. Publish the advisory result on the
 // proposed head so the PR can display it, naming the actual tested commit.
 fn target(run: &Run) -> &str {
-    run.pull.as_ref().map_or(&run.commit, |pull| &pull.head_oid)
+    run.pull
+        .as_ref()
+        .filter(|p| p.group().is_none())
+        .map_or(&run.commit, |pull| &pull.head_oid)
 }
 
 pub(in crate::cells::repository) const SUCCESS: u8 = 5;
@@ -28,6 +31,10 @@ fn output(run: &Run, title: &str) -> CheckOutputRecord {
     CheckOutputRecord {
         title: title.into(),
         summary: match &run.pull {
+            Some(pull) if pull.group().is_some() => format!(
+                "Crab Actions run {} tests queue candidate {} for PR #{}.",
+                run.key.run, run.commit, pull.number
+            ),
             Some(pull) => format!(
                 "Crab Actions run {} tests PR #{} merge {} of base {} and head {}.",
                 run.key.run, pull.number, run.commit, pull.base_oid, pull.head_oid
@@ -65,6 +72,9 @@ pub(in crate::cells::repository) fn reserve(
         .strip_prefix(".github/workflows/")
         .ok_or(Error::RequestConflict)?;
     let name = match &run.pull {
+        Some(pull) if pull.group().is_some() => {
+            format!("Actions / Queue #{} / {filename}", pull.number)
+        }
         Some(pull) => format!("Actions / PR #{} / {filename}", pull.number),
         None => format!("Actions / {filename}"),
     };

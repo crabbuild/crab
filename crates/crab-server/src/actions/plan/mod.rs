@@ -49,6 +49,25 @@ impl Plan {
         pull: &crate::cells::repository::actions::pull::Origin,
         commit: &str,
     ) {
+        if let Some(group) = pull.group() {
+            let reference = pull.reference();
+            self.github.extend([
+                ("ref".into(), Value::from(reference.clone())),
+                (
+                    "ref_name".into(),
+                    Value::from(reference.trim_start_matches("refs/")),
+                ),
+                ("sha".into(), Value::from(commit)),
+                ("event.action".into(), Value::from("checks_requested")),
+                ("event.merge_group.head_sha".into(), Value::from(commit)),
+                ("event.merge_group.head_ref".into(), Value::from(reference)),
+                (
+                    "event.merge_group.base_sha".into(),
+                    Value::from(group.publication.prefix.clone()),
+                ),
+            ]);
+            return;
+        }
         self.github.extend([
             ("ref".into(), Value::from(pull.reference())),
             (
@@ -517,6 +536,13 @@ pub(crate) fn preview(
     let github = match event {
         Event::WorkflowDispatch { inputs } => return manual(discovery, path, inputs, default_ref),
         Event::Push { ref branch, .. } => branch_context("push", &format!("refs/heads/{branch}")),
+        Event::MergeGroup { ref base } => Fields::from_iter([
+            ("event_name".into(), Value::from("merge_group")),
+            (
+                "event.merge_group.base_ref".into(),
+                Value::from(format!("refs/heads/{base}")),
+            ),
+        ]),
         // A preview supplies the base but no verified pull number or merge ref.
         Event::PullRequest { ref base, .. } => Fields::from_iter([
             ("event_name".into(), Value::from("pull_request")),

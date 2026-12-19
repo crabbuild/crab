@@ -3,18 +3,20 @@ use super::push::Policy;
 use super::*;
 use crate::cells::repository::{PullRecord, PullState, pulls::storage::load_pull};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Activity {
     Opened,
     Reopened,
     Synchronize,
     BaseRefresh,
+    MergeGroup(Box<queue::Target>),
 }
 
 impl Activity {
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
+            Self::MergeGroup(_) => "checks_requested",
             Self::Opened => "opened",
             Self::Reopened => "reopened",
             Self::Synchronize | Self::BaseRefresh => "synchronize",
@@ -39,7 +41,17 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn group(&self) -> Option<&queue::Target> {
+        match &self.activity {
+            Activity::MergeGroup(target) => Some(target),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reference(&self) -> String {
+        if self.group().is_some() {
+            return crate::git::receive::merge_candidate_ref(self.number);
+        }
         format!("refs/pull/{}/merge", self.number)
     }
 }
@@ -98,6 +110,7 @@ pub(in crate::cells::repository) fn changed(
     // Even a full queue or disabled executor must invalidate the old
     // comparison on a reopen or route change back to the same tips.
     if activity != Activity::Opened {
+        queue::invalidate(ctx, pull.number)?;
         ctx.delete_document(&latest(pull.number))?;
     }
     let Some(policy) =
@@ -157,13 +170,23 @@ pub(super) fn reserve(
         fingerprint: policy.enrollment.clone(),
     };
     let at = ctx.now_ms();
+    // Candidate work must never overwrite the PR result that let the
+    // head enter the queue. Its source is already a published Git object.
+    let commit = if let Some(group) = origin.group() {
+        queue::record(ctx, number, id, group)?;
+        Some(group.publication.commit.clone())
+    } else {
+        queue::invalidate(ctx, number)?;
+        ctx.put_document(&latest(number), &(id, refresh::active(ctx)?))?;
+        None
+    };
     let pending = Pending {
         #[cfg(test)]
         interrupt_after_capture: false,
         binding,
         origin,
         path: policy.path.clone(),
-        commit: None,
+        commit,
         deleting: None,
         at,
     };
@@ -177,9 +200,6 @@ pub(super) fn reserve(
     });
     ledger.queued += 1;
     ctx.put_document(STATE, &ledger)?;
-    // A later head update supersedes any in-flight base sweep for this PR.
-    // Mark the reservation before either worker can publish a merge.
-    ctx.put_document(&latest(number), &(id, refresh::active(ctx)?))?;
     ctx.put_document(&key(id), &pending)?;
     ctx.put_document(&wake(at, id), &(at, id))?;
     schedule(ctx)
@@ -245,9 +265,7 @@ impl Pending {
             })
             && origin.policy_revision == gate::revision(ctx)?
             && !super::super::settings::archived(ctx)?
-            && ctx
-                .document::<(Uuid, Option<Uuid>)>(&latest(origin.number))?
-                .is_some_and(|(id, _)| id == self.binding.submission)
+            && queue::current(ctx, origin, self.binding.submission)?
             && load_pull(ctx, origin.number)?.is_some_and(|p| {
                 p.state == PullState::Open
                     && p.version == origin.version

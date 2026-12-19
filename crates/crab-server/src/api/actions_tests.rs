@@ -1885,3 +1885,270 @@ async fn check_failure_and_cancellation(
         assert_eq!(cancelled, expected == "cancelled");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn merge_group_runs_exact_candidates_and_rebuilds_after_removal() {
+    use crate::actions::plan::{Event, fixture_event};
+    use crate::tests::actions::{image, signed};
+    use ed25519_dalek::SigningKey;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    crate::tests::server::init_test_tracing();
+    let source = r#"on: [pull_request, merge_group]
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -e
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test -f base
+          echo "${{ github.event_name }}"
+          echo "${{ github.event.action }}"
+"#;
+    let head_plan = fixture_event(
+        source,
+        Event::PullRequest {
+            base: "main".into(),
+            activity: "opened".into(),
+            changed_paths: None,
+        },
+    )
+    .unwrap()
+    .digest()
+    .unwrap();
+    let group_plan = fixture_event(
+        source,
+        Event::MergeGroup {
+            base: "main".into(),
+        },
+    )
+    .unwrap()
+    .digest()
+    .unwrap();
+    assert_ne!(head_plan, group_plan);
+    let keys = tempfile::tempdir().unwrap();
+    let dir = keys.path().to_owned();
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let mut h = Harness::with_executor(crab_storage::Store::new(origin.clone()), move |repo,epoch|{
+        let issuer = SigningKey::from_bytes(&rand::random());
+        let key = SigningKey::from_bytes(&rand::random());
+        signed(&dir,&issuer,&key,json!({
+            "repository":repo,"owner_epoch":epoch,
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml",
+                "on_pull_request":true,"include_updates":true,"merge_group_plan_digest":group_plan},
+            "plan_digest":head_plan,"image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
+            "log_lines":["pull_request","merge_group","checks_requested","opened","synchronize"],
+            "expires_ms":crate::cells::unix_now_ms().unwrap()+600_000
+        }))
+    }).await;
+    let alice = h.login().await;
+    let token = enable_pushes(&h, &alice).await;
+    let work = h.source_work.take().unwrap();
+    let worker = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        work,
+    ));
+    let repo = h.server.repositories.values()[0].clone();
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    let git = async |args: &[&str]| git::success(path, args).await;
+    let write = async |method, route: &str, body| {
+        h.write(method, route, &alice, body)
+            .await
+            .error_for_status()
+            .unwrap()
+    };
+    let success = async |oid: &str| {
+        write(
+            Method::POST,
+            &format!("/api/repos/team/private/statuses/{oid}"),
+            json!({
+                "request_id":Uuid::now_v7(),"context":"release","state":"success"
+            }),
+        )
+        .await;
+    };
+    let _ = std::mem::take(&mut *origin.requests.lock().unwrap());
+    git(&["init", "--initial-branch=main", "--object-format=sha1", "."]).await;
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    std::fs::write(path.join("base"), "base").unwrap();
+    git(&["add", "."]).await;
+    git(&["commit", "-m", "root"]).await;
+    let base = git(&["rev-parse", "HEAD"]).await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let open =
+        async |branch: &str| {
+            git(&["switch", "-c", branch, "main"]).await;
+            std::fs::write(path.join(branch), branch).unwrap();
+            git(&["add", branch]).await;
+            git(&["commit", "-m", branch]).await;
+            assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+            let head = git(&["rev-parse", "HEAD"]).await;
+            success(&head).await;
+            write(Method::POST,"/api/repos/team/private/pulls",json!({
+            "request_id":Uuid::now_v7(),"title":branch,"body":"","base_ref":"refs/heads/main",
+            "head_ref":format!("refs/heads/{branch}")
+        })).await;
+            head
+        };
+    let first = open("one").await;
+    let listing = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let listing = h.json(ROUTE, &alice).await;
+            if listing["pull_request_workflow"]["merge_group"] == true
+                && h.json(RUNS, &alice).await["runs"][0]["status"] == "success"
+            {
+                return listing;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let workflow = &listing["pull_request_workflow"]["id"];
+    write(Method::PUT,"/api/repos/team/private/settings/merge-methods",json!({
+        "expected_version":0,"enabled":["merge_commit"],"merge_queue_branches":[{"branch":"main","builds":2}]
+    })).await;
+    write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        json!({
+            "expected_version":1,"rules":[{"branch":"main","require_merge_queue":true,
+                "required_checks":["release"],"required_workflows":[workflow]}]
+        }),
+    )
+    .await;
+    let enqueue = async |number: u64, head: &str| {
+        let route = format!("/api/repos/team/private/pulls/{number}");
+        let detail = tokio::time::timeout(Duration::from_secs(105), async {
+            loop {
+                let detail = h.json(&route, &alice).await;
+                if detail["merge_requirements"]["checks_satisfied"] == true {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = Uuid::now_v7();
+        write(Method::PUT,&format!("{route}/auto-merge"),json!({
+            "request_id":id,"version":detail["version"],"base_oid":base,"head_oid":head,"queue":true,"method":"merge_commit"
+        })).await;
+        id
+    };
+    let id = enqueue(1, &first).await;
+    let second = open("two").await;
+    enqueue(2, &second).await;
+    let preparation = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions queue preparation {preparation:?}");
+    let queue = tokio::spawn(crate::api::auto_merge::run(h.server.clone()));
+    let candidate = async |number: u64, parent: &str| {
+        let route = format!("/api/repos/team/private/pulls/{number}/merge-candidate");
+        let mut last = Value::Null;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                last = h.json(&route, &alice).await["candidate"].clone();
+                let check = &last["required_checks"][1];
+                if last["current"] == true
+                    && last["base_oid"] == parent
+                    && check["state"] == "success"
+                {
+                    assert_eq!(check["provider"], "crab_actions");
+                    assert_eq!(check["workflow_id"], *workflow);
+                    assert_eq!(check["tested_sha"], last["commit"]);
+                    let run_id = check["actions_run_id"].as_str().unwrap();
+                    let detail = format!("{RUNS}/{run_id}");
+                    let run = h.json(&detail, &alice).await;
+                    assert_eq!(run["run"]["commit"], last["commit"]);
+                    assert_eq!(run["run"]["reference"], last["ref_name"]);
+                    let job = run["jobs"][0]["id"].as_str().unwrap();
+                    let log = h
+                        .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+                        .await;
+                    assert_eq!(
+                        log["step"]["stdout"]["lines"],
+                        json!(["merge_group", "checks_requested"])
+                    );
+                    return last["commit"].as_str().unwrap().to_owned();
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("queue candidate {number}: {last}"))
+    };
+    let tip = candidate(1, &base).await;
+    let obsolete = candidate(2, &tip).await;
+    success(&obsolete).await;
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    write(
+        Method::DELETE,
+        "/api/repos/team/private/pulls/1/auto-merge",
+        json!({"request_id":id}),
+    )
+    .await;
+    let replacement = candidate(2, &base).await;
+    assert_ne!(replacement, obsolete);
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    let history = h.json(RUNS, &alice).await;
+    assert_eq!(
+        history["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["trigger"] == "merge_group")
+            .count(),
+        3
+    );
+    success(&replacement).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let pull = h.json("/api/repos/team/private/pulls/2", &alice).await;
+            if pull["merge"]["commit_oid"] == replacement {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(git::with_http_token(path, &token, &["fetch", &remote, "refs/heads/main"]).await);
+    assert_eq!(git(&["rev-parse", "FETCH_HEAD"]).await, replacement);
+    assert_eq!(git(&["show", "FETCH_HEAD:two"]).await, "two");
+    assert!(
+        !git(&["ls-tree", "--name-only", "FETCH_HEAD"])
+            .await
+            .lines()
+            .any(|name| name == "one")
+    );
+    h.server.cancellation.cancel();
+    queue.await.unwrap().unwrap();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions queue execution {costs:?}");
+    for sample in [preparation, costs] {
+        assert!(
+            sample.gets + sample.heads <= 32768
+                && sample.puts <= 3072
+                && sample.lists <= 1024
+                && sample.deletes <= 1024
+        );
+        assert!(sample.read_bytes <= 128 * 1024 * 1024 && sample.written_bytes <= 16 * 1024 * 1024);
+    }
+}

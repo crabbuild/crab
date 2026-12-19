@@ -175,10 +175,10 @@ fn reports(
         runs,
         // PR test merges and exact prospective candidates are distinct
         // targets. A candidate needs its own execution evidence.
-        workflow: if input.workflows.is_empty() || candidate {
+        workflow: if input.workflows.is_empty() {
             None
         } else {
-            Some(gate::select(context, input)?)
+            Some(gate::select(context, input, candidate)?)
         },
         connections: integrations::required_connections(
             context,

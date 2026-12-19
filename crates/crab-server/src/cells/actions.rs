@@ -86,7 +86,9 @@ impl Run {
     }
 
     pub(crate) fn trigger(&self) -> &'static str {
-        if self.pull.is_some() {
+        if self.pull.as_ref().is_some_and(|p| p.group().is_some()) {
+            "merge_group"
+        } else if self.pull.is_some() {
             "pull_request"
         } else if self.push.is_some() {
             "push"
