@@ -41,24 +41,17 @@ when the mount set itself becomes something you want to manage.
 
 ## Architecture at a Glance
 
-```mermaid
-flowchart TB
-    subgraph C["Coordinator-style mounts"]
-        C1["crab mount --repo ... --mountpoint ..."] --> C2["Start local backend owner"]
-        C2 --> C3["FUSE coordinator or NFS helper"]
-        C3 --> C4["Per-mount pipeline"]
-        C4 --> C5["NFS or FUSE mount at requested path"]
-    end
+```text
+One mount                          Managed mounts
+crab mount                         crab daemon add-repo
+  ↓                                  ↓
+FUSE coordinator or NFS helper     Persistent registry
+  ↓                                  ↓
+Prepare one mount                  Reconcile registered repos
+  ↓                                  ↓
+Requested path                     mount-root/name
 
-    subgraph D["DaemonService mode"]
-        D1["crab daemon add-repo --name ..."] --> D2["Persistent repo registry"]
-        D2 --> D3["crab daemon service loop"]
-        D3 --> D4["Reconcile registered repos"]
-        D4 --> D5["Configured mounts at mount-root/name"]
-    end
-
-    C4 --> S["Snapshot + COW overlay + hydration cache"]
-    D4 --> S
+Each mount uses a snapshot, copy-on-write overlay and read cache.
 ```
 
 ## Coordinator-Style Mounts

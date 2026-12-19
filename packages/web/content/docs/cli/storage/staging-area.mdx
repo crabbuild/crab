@@ -9,23 +9,21 @@ meta:
 
 # Staging Area
 
-The staging area is Crab's local buffer for chunk data. When you run `crab add`, file chunks are written here. When you `git push`, chunks are uploaded from here to cloud storage. It's the bridge between your local working tree and the remote.
+Staging keeps file chunks on disk between `crab add` and a push.
 
-## Why a Staging Area?
+<DocsPathDiagram
+  id="staging-to-push"
+  title="Where file content lives before a push"
+  caption="You can add several files locally before uploading the chunks needed by a push."
+  steps={[
+    { label: "crab add", detail: "Split file", tone: "git" },
+    { label: "Local staging", detail: "Save chunks", tone: "data" },
+    { label: "git push", detail: "Upload chunks", tone: "control" },
+    { label: "Remote", detail: "Object storage", tone: "store" },
+  ]}
+/>
 
-```mermaid
-flowchart LR
-    A["crab add\n(chunk files)"] --> B["Staging Area\n(.crab/staging/)"]
-    B --> C["git push\n(upload chunks)"]
-    C --> D["Cloud Storage\n(permanent)"]
-```
-
-The staging area exists because adding and pushing are separate operations:
-
-- **Add** is fast and local — chunks are written to disk without network I/O.
-- **Push** is network-bound — chunks are uploaded to cloud storage.
-
-This separation means you can add files throughout the day (fast, offline-capable) and push once when you're ready (batched, efficient).
+An add writes to local disk. The push needs network access to the remote.
 
 ## What's Inside
 
@@ -85,13 +83,11 @@ The `--force` flag breaks stale locks from dead processes. It's safe because it 
 
 ## Staging Lifecycle
 
-```mermaid
-flowchart TD
-    A["crab add '*.bin'"] -->|writes chunks| B["Staging Area"]
-    B -->|"crab reset"| C["Chunks removed"]
-    B -->|"git push"| D["Chunks uploaded to cloud"]
-    D -->|"crab staging clean"| E["Local copies removed"]
-    B -->|"crash recovery"| F["crab staging clean --force"]
+```text
+Staged chunks
+  ├─ Reset      → unreferenced chunks can be reclaimed
+  ├─ Push       → upload chunks before publishing refs
+  └─ Crash      → inspect inflight markers before cleanup
 ```
 
 1. **Add** — Chunks written to staging

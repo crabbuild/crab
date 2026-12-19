@@ -9,24 +9,21 @@ meta:
 
 ## Verifying Remote Store Consistency
 
-The store verification layer within `crab fsck` queries your remote object storage directly to detect inconsistencies between authoritative repository metadata and actual stored objects. For protocol v2, that authority is the checksummed capsule root and its authenticated frontier; legacy repositories use manifests. While the broader integrity check covers the full data chain, store verification focuses specifically on what's physically present in S3, GCS, or Azure versus what the repository root claims should be there.
-
-```mermaid
-flowchart LR
-    Manifest[Pack List Manifest] --> Compare{Cross-reference}
-    Storage[Actual Storage Objects] --> Compare
-    Compare -->|Match| OK[Consistent ✓]
-    Compare -->|Mismatch| Issue[Divergence detected]
-```
+`crab fsck` compares repository metadata with objects in S3, GCS or Azure.
+Protocol v2 starts with the checksummed capsule root and its authenticated
+frontier. Legacy repositories use manifests.
 
 ## What Gets Verified
 
 ### Pack-list vs. storage
 
-The verifier loads `pack-list.json` and cross-references it against actual pack objects:
+For a legacy repository, compare `pack-list.json` with the stored packs.
 
-- **Listed but missing** — a pack ID is in the manifest but the object doesn't exist in storage
-- **Present but unlisted** — a pack object exists but isn't in the manifest
+| Listed in manifest | Object in storage | Result |
+| --- | --- | --- |
+| Yes | Yes | Present |
+| Yes | No | Missing |
+| No | Yes | Unlisted |
 
 Unreferenced immutable packs are expected after interrupted or conflicted
 pushes and are protected by the normal GC grace period. `fsck` does not add
@@ -61,7 +58,7 @@ crab fsck
 
 When healthy:
 
-```bash
+```text
 crab fsck: repository is clean
 ```
 
@@ -71,7 +68,7 @@ crab fsck: repository is clean
 crab fsck --repair
 ```
 
-```bash
+```text
 crab fsck: 2 error(s), 0 info, 2 repaired, 0 repair failure(s)
 ```
 

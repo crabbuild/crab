@@ -15,6 +15,21 @@ Remove cached storage provider credentials.
 crab storage auth logout [--all]
 ```
 
-The default command attempts to revoke the configured provider's refresh token, then clears its cached credentials even if revocation fails. Providers without cached tokens require no action.
+## Scope and revocation
 
-`--all` clears local tokens for all supported storage providers without contacting their issuers. Other cache entries, Git configuration and environment credentials stay in place.
+| Invocation | Issuer request | Local effect |
+| --- | --- | --- |
+| Default | Try to revoke the refresh token, or the ID token if no refresh token exists. | Clear tokens for the configured provider even if revocation fails. |
+| `--all` | Skip issuer requests. | Clear tokens for every supported storage provider in this cache. |
+
+Providers without a token cache need no action during default logout.
+Other cache entries, Git configuration and environment credentials stay in place.
+
+## Verify the result
+
+Run `crab storage auth status` from the same checkout. Expect
+`Not authenticated` for a provider that uses cached tokens.
+
+If you need to end sessions on other devices, use the identity provider's
+session controls. See [logging out](/docs/cli/authentication/logging-out)
+for examples and the checks to run on a shared machine.

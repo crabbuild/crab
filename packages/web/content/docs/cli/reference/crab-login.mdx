@@ -18,3 +18,13 @@ crab storage auth login [--provider NAME] [--headless]
 Crab uses `[auth].provider` by default. The `--provider` option selects the provider for this invocation. Set `auth.issuer_url` and `auth.client_id` before signing in.
 
 An interactive login opens a browser for authorization. Use `--headless` for a device code on a machine without a browser. Crab also chooses device authorization when standard error is not a terminal. The identity provider must support the chosen flow. Crab stores the resulting tokens in its encrypted cache.
+
+## Verify the selected account
+
+Run `crab storage auth status` in the same checkout. Compare the provider
+and identity with the login confirmation. If you used `--provider`, the
+status command still reads the configured provider.
+
+The [sign-in guide](/docs/cli/authentication/logging-in) shows how to check
+read access to the remote. Static credentials and the `none` provider
+do not support interactive login.

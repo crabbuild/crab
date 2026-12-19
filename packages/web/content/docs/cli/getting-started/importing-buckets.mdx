@@ -70,14 +70,17 @@ crab import \
 
 If your source bucket has S3 versioning enabled, Crab can reconstruct git history from object versions:
 
-```mermaid
-flowchart TD
-    A["Versioned bucket\n(object versions over time)"] --> B["crab import\n--versions auto"]
-    B --> C["Git history\n(one commit per time window)"]
-    C --> D["commit 1: state at hour 0"]
-    C --> E["commit 2: state at hour 1"]
-    C --> F["commit 3: state at hour 2"]
-```
+<DocsPathDiagram
+  id="version-import"
+  title="One commit per time window"
+  caption="With hourly windows, several object versions can contribute to a single commit. The history below spans three windows."
+  steps={[
+    { label: "Bucket", detail: "Object versions", tone: "store" },
+    { label: "Commit 1", detail: "Hour 0", tone: "git" },
+    { label: "Commit 2", detail: "Hour 1", tone: "git" },
+    { label: "Commit 3", detail: "Hour 2", tone: "git" },
+  ]}
+/>
 
 Each time window (default: 1 hour) becomes one git commit. Delete markers surface as git deletions.
 

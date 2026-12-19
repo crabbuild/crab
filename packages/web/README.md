@@ -1,22 +1,28 @@
-# Web
+# Crab website and documentation
 
-`packages/web` is Crab’s public website and documentation app. It serves the marketing site at [crab.build](https://crab.build), the Crab Server, CLI and Rust SDK documentation, technical blog, changelog, pricing calculator, integration pages, and public CLI installer scripts.
+This Next.js app serves [Crab Server](https://crab.build), the
+[CLI](https://crab.build/cli), [product docs](https://crab.build/docs),
+the blog, learning guides and installers.
 
-The home page introduces [Crab Server](../../crates/crab-server/). The `/cli` page covers the [serverless CLI and Git remote helper](../../crates/crab-cli/).
+## Make a first documentation change
 
-## What this app contains
+1. [Start the site locally](#start-the-site-locally) from `packages/web/`.
+2. Edit the [server overview](content/docs/server/index.mdx) and open
+   [the local page](http://localhost:3000/docs/server). Check the title,
+   navigation and rendered diagram.
+3. Run the [web checks](#recommended-validation-order) before opening a PR.
 
-The site combines several content and product surfaces:
+```text
+content/docs/           Fumadocs             Next.js
+  ├─ server/ ─┐
+  ├─ cli/ ────┼─→ lib/source.ts ─┬─→ /docs/<product>/...
+  └─ sdk/ ────┘                  ├─→ /api/search
+                                 └─→ /sitemap.xml
+```
 
-- **Marketing pages**: Product overviews, use cases, pricing, integrations, remote services, authentication, and cache service pages
-- **Server documentation**: Local demo, Git and Git LFS, GitHub CLI, datasets and team deployment
-- **CLI documentation**: Fumadocs-powered MDX guides, workflows, command reference, diagnostics, automation, storage, and authentication content
-- **Technical blog**: MDX articles with learning paths, categories, tags, diagrams, and related-post navigation
-- **Release communication**: A source-backed changelog rendered from typed data in `lib/changelog.ts`
-- **Public installers**: Shell and PowerShell scripts in `public/`, exposed through `/install.sh` and `/install.ps1`
-- **Search and discovery**: Server, CLI and SDK documentation search, canonical metadata, social cards, JSON-LD for articles and breadcrumbs, and a generated sitemap at `/sitemap.xml`
-
-The app renders content through Next.js App Router routes. Most pages are server components. Client components are reserved for browser interactions such as animations, filters, theme switching, and interactive demos.
+Use [DocsPathDiagram](components/docs/docs-path-diagram.tsx) for a short
+linear SVG, a `text` fence for a branching decision and Mermaid only for
+`sequenceDiagram`. Keep labels short and check the narrow layout.
 
 ## Public routes
 
@@ -79,7 +85,7 @@ The site does not currently require a `.env.local` file for normal local develop
 Run these commands from the `packages/web/` directory:
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
@@ -193,7 +199,7 @@ Follow these conventions:
 - **Use canonical links**: Link to `/docs/server`, `/docs/cli/...` or `/docs/sdk/...` paths rather than legacy command URLs, which exist only as redirects
 - **Explain commands in context**: Introduce each code block, state prerequisites, and describe the expected result
 - **Use shared MDX components**: `Callout`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordion`, `Accordions`, `Card`, `Cards`, and `Mermaid` are available through `mdx-components.tsx`
-- **Use Mermaid for diagrams**: Fence a diagram as `mermaid`; `source.config.ts` and the custom MDX renderer convert it to the site’s Mermaid component
+- Reserve `mermaid` fences for sequence diagrams. Preview them in the local MDX renderer.
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
 
 The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.

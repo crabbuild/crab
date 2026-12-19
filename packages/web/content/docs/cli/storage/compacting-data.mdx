@@ -9,15 +9,19 @@ meta:
 
 ## Metadata Compaction
 
-Every push creates new metadata shards that describe which chunks belong to which files. Over time, incremental pushes produce many small shards. Each fetch or hydrate must download and parse every shard individually — so shard count directly impacts sync performance.
+A shard records which chunks belong to each file. Repeated pushes can leave
+many small shards. Compaction merges them into fewer, larger shards.
 
-Compaction merges many small shards into fewer large ones, reducing network round-trips and speeding up subsequent operations.
-
-```mermaid
-flowchart LR
-    Before["47 small shards"] -->|crab compact| After["3 compacted shards<br/>(≤100 MiB each)"]
-    After --> Faster["Faster shard sync"]
-```
+<DocsPathDiagram
+  id="shard-compaction"
+  title="Example of shard compaction"
+  caption="Merging small metadata shards reduces the number of objects a client must fetch during synchronization."
+  steps={[
+    { label: "Before", detail: "47 small shards", tone: "data" },
+    { label: "crab compact", detail: "Merge metadata", tone: "control" },
+    { label: "After", detail: "3 larger shards", tone: "store" },
+  ]}
+/>
 
 ## How Compaction Works
 

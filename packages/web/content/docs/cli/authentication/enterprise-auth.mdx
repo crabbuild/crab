@@ -57,14 +57,17 @@ See [Enterprise Authorization](authorization) for the policy model and the
 
 Authentication identifies the user. Authorization decides what that user can do.
 
-```mermaid
-flowchart LR
-    Login[crab storage auth login] --> IdP[Corporate IdP]
-    IdP --> Token[OIDC ID token]
-    Token --> Auth[crab-auth /v1/credentials]
-    Auth --> Policy[Policy decision]
-    Policy --> Creds[Scoped cloud credentials]
-```
+<DocsPathDiagram
+  id="crab-auth-credentials"
+  title="How Crab Auth scopes a storage request"
+  caption="The identity provider confirms who signed in. Crab Auth checks policy before issuing credentials for the requested operation."
+  steps={[
+    { label: "CLI login", detail: "Corporate IdP", tone: "control" },
+    { label: "ID token", detail: "Identity proof", tone: "data" },
+    { label: "Crab Auth", detail: "Policy check", tone: "control" },
+    { label: "Credentials", detail: "Scoped access", tone: "safe" },
+  ]}
+/>
 
 Direct providers such as `aws-oidc`, `gcp-workload-identity`, and
 `azure-entra` rely mostly on cloud IAM for authorization. The
@@ -203,22 +206,22 @@ The `crab doctor` command includes an auth health check:
 crab doctor
 ```
 
-```bash
-crab doctor
-
+```text
   ✓ git                      git version 2.47.1
-  ✓ crab binary            crab (on PATH)
+  ✓ crab binary              crab (on PATH)
   ✓ auth                     aws-oidc — alice@corp.example.com, expires 2026-04-24T18:30:00Z
   ✓ credentials              bucket 'ml-models' reachable
 ```
 
 ### crab storage auth status
 
-Detailed auth state with `--json` for scripting:
+Read the `data` field of the JSON response in scripts.
 
 ```bash
 crab storage auth status --json
 ```
+
+Example `data` object
 
 ```json
 {

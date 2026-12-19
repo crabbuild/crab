@@ -9,15 +9,69 @@ meta:
 
 # Logging In
 
-Sign in to a storage provider using OpenID Connect.
+Use this guide for a serverless remote that reads cloud storage directly.
+Run the commands from the local clone you want to use. For a repository
+hosted by Crab Server, follow [server sign-in](/docs/cli/reference/crab-auth).
 
-Configure your provider, issuer URL and client ID in the repository's authentication settings. With static credentials or the AWS environment credential chain, skip interactive login.
+## Choose the right login
+
+Check the current provider before opening a browser.
 
 ```bash
-crab storage auth login
 crab storage auth status
 ```
 
-On a remote terminal run `crab storage auth login --headless` and follow the displayed instructions on a trusted device. Use `crab storage auth status --json` to inspect local state and `git ls-remote origin` to verify read access to an existing serverless remote.
+| Provider | Next step |
+| --- | --- |
+| AWS OIDC, GCP Workload Identity or Azure Entra | Sign in with the account your team authorized for storage. |
+| Crab Auth | Sign in through the identity provider configured for your organization. |
+| Static | Check the [credential sources](/docs/cli/authentication/static-credentials). Skip interactive login. |
+| None | No storage login is required. |
 
-See the [`crab storage auth login` reference](/docs/cli/reference/crab-login).
+For OpenID Connect (OIDC), check `auth.provider`, `auth.issuer_url` and
+`auth.client_id` against the settings from your team. The issuer identifies
+the sign-in service. The client ID identifies the CLI application registered
+with that service.
+
+## Sign in from a workstation
+
+```bash
+crab storage auth login
+```
+
+1. Complete the sign-in in the browser that opens.
+2. Return to the terminal. Look for `Authenticated as` and check the
+   displayed identity and provider.
+3. If the provider looks wrong, review the [configuration hierarchy](/docs/cli/authentication/configuration).
+   A provider override on the login command applies to that invocation only.
+
+## Sign in from a remote terminal
+
+Use device authorization when the machine running Crab has no browser.
+Your identity provider must support this flow.
+
+```bash
+crab storage auth login --headless
+```
+
+Open the displayed address on a trusted device and follow the prompts.
+Return to the original terminal to verify the result. Crab also selects
+device authorization when standard error is redirected away from a terminal.
+
+## Verify a read
+
+```bash
+crab storage auth status
+git ls-remote origin
+```
+
+The first command reads the local token cache. The second asks the remote
+for its Git references. Replace `origin` with your storage remote's name
+if it differs. An empty repository can return no refs even on success.
+
+If the identity looks right but the read fails, check the remote URL and
+your access to that repository. Repeating login with the same identity
+cannot grant a missing permission.
+
+See the [login options](/docs/cli/reference/crab-login) or
+[remove cached credentials](/docs/cli/authentication/logging-out).
