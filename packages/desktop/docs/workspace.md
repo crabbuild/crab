@@ -1,13 +1,16 @@
 # Navigate a desktop workspace
 
-Click the repository name for its Overview. Use the adjacent arrow to switch
-repositories. Settings stays at the bottom of the rail.
+New repositories open in **Files → Explorer**. Returning to a repository
+restores its saved view. Open **Git → Changes** to stage, review and commit.
+
+Click the repository name for Overview. Use the adjacent arrow to switch
+repositories. **Cmd/Ctrl+Shift+B** toggles the sidebar. Open **Settings →
+Diagnostics** at the bottom of the rail for Health & Diagnostics.
 
 | Rail entry | Find |
 | --- | --- |
-| Chat | Agent tasks and the Skills library |
 | Files | Explorer and Search. Markdown has one Edit/Preview switch. |
-| Git | Changes, History, Branches, Worktrees and Pull Requests when a forge is available |
+| Git | Changes, History, Branches, Worktrees, Stashes and Pull Requests when a forge is available |
 | Large Files | Datasets, including read-only inspection before storage setup |
 | Data Workflows | Workflow files and the stage graph |
 | SSH Connections | Remote workspaces when enabled |
@@ -16,23 +19,45 @@ repositories. Settings stays at the bottom of the rail.
 Branches and Worktrees keep separate sidebars and selections. Forge discovery
 probes Git network remotes only. Local, file and object-store URLs skip it.
 
-## Skills
+## Crab Server as a Git remote
 
-Create a Markdown skill in Chat or install a GitHub file, folder, raw URL or
-`owner/repo/path/to/SKILL.md` on main. New skills open for review.
+Desktop works in a local checkout. Open an existing folder or choose **Clone
+Repository → Crab Server**, paste the HTTPS Git URL, and choose a local
+destination. The clone opens in **Files**. Use **Git → Changes** to commit,
+fetch, pull and push. Repository administration, reviews, projects and datasets
+stay on the server website.
 
-- **Agent folders** lists detected paths. **Scan again** repeats discovery.
-  Check installation and sign-in separately.
-- **Sync skills** retries links and preserves existing non-link folders.
-- **Available in Crab chat** controls the picker independently. External
-  skills require explicit import.
-- Open **Settings → Diagnostics** for Health & Diagnostics.
+For private Git access, choose **Sign in for Git** and **Authorize Git**.
+Confirm the device code in your browser. Use **Settings → Integrations →
+Crab Server** to sign in for an existing checkout or check the active
+[Crab CLI account](https://crab.build/docs/cli/reference/crab-auth).
+Desktop supplies credentials per Git command for matching HTTPS hosts.
+Signing out removes local CLI accounts and the CLI’s Git helper for that host.
+
+No separate Git or Git LFS install is needed. Desktop supplies the clean
+and smudge filters to its Git processes without changing your global Git
+configuration. Git LFS can install hooks in a checkout. If you also use
+that checkout outside Desktop, your external Git client needs Git LFS on its PATH.
+
+With an active account, choose the pointer option at clone time to defer downloads. Use
+**Hydrate** on selected files or **Crab: Hydrate All** in the command palette.
+Desktop downloads missing LFS objects from the signed-in HTTPS `origin` and
+verifies the bytes before replacing pointers. **Dehydrate** restores a
+committed pointer after checking the working file and its recoverable copy.
+The Git LFS cache stays on disk.
+
+**Crab Storage** connects directly to an object store. Choose it for serverless
+remotes such as `crab://bucket/repository`.
 
 ## Terminal
 
+Use the arrow beside **Terminal** to launch installed CLIs such as Claude Code
+and Codex in the current checkout. The [terminal guide](guides/terminal.md)
+covers custom commands and session recovery.
+
 Press Ctrl+Backtick to return to the previous view or reopen Terminal.
-Sessions stay alive across navigation. Agent terminals belong to their tasks.
-The app profile keeps logs, scrollback and layouts isolated by repository or task.
+Sessions stay alive across navigation.
+The app profile keeps logs, scrollback and layouts isolated by repository.
 
 Before opening a terminal, Crab checks the durable daemon's recorded runtime. If
 that runtime has been removed, a daemon advertising guarded idle shutdown is

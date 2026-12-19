@@ -96,11 +96,11 @@ pipes. Workflow cancellation waits for process cleanup before its terminal RPC
 response. Add/push retain their command/credential configuration and JSONL pumps;
 the existing native storage CI remains their broader integration gate.
 
-The Desktop v2 workflow runs the complex packaged scenarios and workflow contract
-tests across macOS, Linux, and Windows. Local proof covers macOS only; it does
-not qualify cloud artifact stores, SSH workflow sessions, signed distribution,
-or every possible workflow. ESLint remains blocked by the existing missing flat
-configuration, independently of these source changes.
+Desktop v2 runs the complex packaged scenarios and workflow contract tests on
+Linux x64 for pull requests and branch pushes. Manual and release runs cover
+macOS, Linux and Windows. Local proof covers macOS only. Cloud artifact
+stores, SSH workflow sessions and signed distribution need separate checks.
+ESLint remains blocked by the existing missing flat configuration.
 
 ## Built-in storage connections
 

@@ -14,12 +14,41 @@ The platform directory identifies the target operating system and CPU.
 [build-native.mjs](../scripts/build-native.mjs) stages the Rust binaries.
 The [build tests](../scripts/native-build.test.mjs) cover staging checks.
 
+The build verifies the pinned source archives before
+compiling Git, then checks the HTTPS helper, shell and local cloning in
+isolation. Packaging verifies the Git tree including the sources, build
+script and notices against the staged manifest. The build also downloads the pinned
+[Git LFS release](https://github.com/git-lfs/git-lfs/releases/tag/v3.8.1) and
+its license, verifies their SHA-256 hashes, and stages both in the platform directory.
+
 On Linux and macOS, `build:agent` also exports checksummed CLI/agent release
 assets under `release/remote-runtime/`. The release assembler requires every
 supported SSH target and verifies both binaries against their descriptor.
 
 Run `npm run build:agent -- --test` after building the runtime. It sets
 `CRAB_BIN` to the built CLI; worktree tests invoke that real binary.
+
+On Windows, install the MSYS2 UCRT64 packages listed in the
+[native workflow](../../../.github/workflows/desktop.yml). Set `MSYS2_LOCATION`
+if MSYS2 is installed outside its default location. The Git build compiles
+the shell for Git hooks and filters from the pinned BusyBox source archive.
+
+## Bundled Git and licenses
+
+Git 2.56.1 runs as a separate executable under [GPLv2](https://github.com/git/git/blob/v2.56.1/COPYING).
+Crab remains Apache-2.0. Each distribution contains Git's license, the complete
+upstream source archive, and the script that compiles and installs it. On
+Windows the same directory contains the notices and sources for BusyBox,
+zlib and libcurl. See the [rebuild instructions](../scripts/git-runtime.md).
+
+- On macOS, choose **Show Package Contents** on Crab.app and open
+  `Contents/Resources/agent/git/`.
+- On Windows and Linux, open `resources/agent/git/` inside the installation.
+  For an AppImage, use `--appimage-extract` and open the extracted directory.
+
+Git LFS has its own `git-lfs-LICENSE.md` beside its executable. SSH remotes
+use the host SSH client. The AppImage needs system libcurl, zlib and trusted
+CA certificates. SSH workspaces continue to use Git on the remote host.
 
 ## Linux runtime
 
@@ -82,10 +111,14 @@ its private index; disconnect waits for its cleanup acknowledgement.
 
 ## Release signing
 
-The `Desktop v2` GitHub Actions workflow builds macOS arm64/x64, Linux x64, and
-Windows x64 artifacts. Pull requests build unsigned installers and test the
-unpacked application from the same build. The Crab release workflow calls it
-again for the tagged source.
+The [Desktop v2 workflow](../../../.github/workflows/desktop.yml) checks pull
+requests and branch pushes on Linux x64. It builds the runtime once and
+uses it for the unsigned installers and packaged tests. The Linux build also
+runs the theme checks.
+
+Manual runs and tagged releases build macOS arm64 and x64, Linux x64 and
+Windows x64 installers. They also qualify the Linux arm64 SSH runtime.
+Manual runs produce unsigned builds. The release workflow signs the tagged build.
 
 All release channels, including alpha, require signed and notarized macOS builds
 and a signed Windows installer. `scripts/package.mjs` selects the matching
