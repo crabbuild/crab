@@ -211,8 +211,10 @@ or removing the profile. Never give a job the Docker socket or host keys.
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
    Only use this for a workflow present on the default branch. It selects
    one workflow and one branch. It cannot approve manual submissions.
-   Omitting `on_push` leaves the branch policy manual. Workflows that
-   require path comparisons cannot run automatically yet. See
+   Omitting `on_push` leaves the branch policy manual. For a workflow
+   with `paths` or `paths-ignore`, include a matching `changed_paths`
+   list in the preview. Automatic runs derive the actual paths from Git.
+   See
    [trusted branch pushes](docs/checks.md#trusted-branch-pushes).
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`

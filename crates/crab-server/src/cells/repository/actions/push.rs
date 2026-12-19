@@ -7,6 +7,14 @@ const WAKE: &str = "actions/v1/push-wake/";
 pub(crate) struct Origin {
     pub plan: String,
     pub previous: Option<String>,
+    pub comparison: Option<Comparison>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Previous,
+    Empty,
+    Ancestor(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -32,6 +32,67 @@ async fn enable_pushes(h: &Harness, alice: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn push_comparisons_expand_replacements_and_reject_partial_path_lists() {
+    use crab_remote_git::{OperationKind, RepositoryOptions};
+    let h = Harness::new(false).await;
+    let token = enable_pushes(&h, &h.login().await).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    let commit = async || {
+        git::success(path, &["add", "."]).await;
+        git::success(path, &["commit", "-m", "tree"]).await;
+        let id = git::success(path, &["rev-parse", "HEAD"]).await;
+        gix_hash::ObjectId::from_hex(id.as_bytes()).unwrap()
+    };
+    let item = path.join("item");
+    std::fs::write(&item, "file").unwrap();
+    let file = commit().await;
+    std::fs::remove_file(&item).unwrap();
+    std::fs::create_dir(&item).unwrap();
+    std::fs::write(item.join("child"), "file").unwrap();
+    let directory = commit().await;
+    for i in 0..299 {
+        std::fs::write(path.join(format!("f{i}")), "file").unwrap();
+    }
+    let full = commit().await;
+    std::fs::write(path.join("overflow"), "file").unwrap();
+    let overflow = commit().await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    let repo = h.server.repositories.values()[0].clone();
+    let cancel = h.server.cancellation.child_token();
+    let (_, git) = repo
+        .open_capsule_repository(&h.server, RepositoryOptions::default(), &cancel)
+        .await
+        .unwrap();
+    let paths = async |head, base| {
+        let op = git
+            .operation(OperationKind::Compare, &cancel)
+            .await
+            .unwrap();
+        let snapshot = git.snapshot_retained(head, &op).await.unwrap();
+        let outcome = crate::actions::changes::paths(&git, &snapshot, base, &op).await;
+        op.finish(outcome).await.unwrap()
+    };
+    for (from, to) in [(file, directory), (directory, file)] {
+        let mut names = paths(to, Some(from)).await.unwrap();
+        names.sort();
+        assert_eq!(names, ["item", "item/child"]);
+    }
+    assert_eq!(paths(full, None).await.unwrap().len(), 300);
+    assert!(paths(overflow, None).await.is_none());
+    assert!(paths(full, Some(file)).await.is_none());
+    assert_eq!(paths(overflow, Some(full)).await.unwrap(), ["overflow"]);
+    drop(git);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discovery_follows_the_authorized_default_branch_without_running_jobs() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
@@ -866,18 +927,29 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn trusted_branch_runs_two_commits_but_refuses_workflow_changes() {
-    trusted_branch(false).await;
+    trusted_branch(None).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn push_runs_without_dispatch_and_recovers_after_a_lost_notification() {
-    trusted_branch(true).await;
+    trusted_branch(Some("")).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn trusted_branch(automatic: bool) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn push_filters_use_net_changes_even_after_an_intermediate_edit() {
+    for filters in [", paths: [message]", ", paths-ignore: ['docs/**']"] {
+        trusted_branch(Some(filters)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn trusted_branch(push_filters: Option<&str>) {
+    let automatic = push_filters.is_some();
+    let filtered = push_filters.is_some_and(|filters| !filters.is_empty());
     crate::tests::server::init_test_tracing();
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
@@ -895,13 +967,16 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           cat message
 "#;
-    let (source, plan) = if automatic {
-        let source = source.replace("on: workflow_dispatch", "on: {push: {branches: [main]}}");
+    let (source, plan) = if let Some(filters) = push_filters {
+        let source = source.replace(
+            "on: workflow_dispatch",
+            &format!("on: {{push: {{branches: [main]{filters}}}}}"),
+        );
         let plan = crate::actions::plan::fixture_event(
             &source,
             crate::actions::plan::Event::Push {
                 branch: "main".into(),
-                changed_paths: None,
+                changed_paths: filtered.then(|| vec!["message".to_owned()]),
             },
         )
         .unwrap();
@@ -945,11 +1020,25 @@ jobs:
     calls();
     let mut worker = None;
     let mut enrollment = None;
-    for message in ["first", "second", "changed"] {
+    for message in ["first", "ignored", "second", "changed"] {
+        if message == "ignored" {
+            if !filtered {
+                continue;
+            }
+            std::fs::write(path.join("message"), "transient").unwrap();
+            git::success(path, &["commit", "-am", "temporary change"]).await;
+            std::fs::create_dir(path.join("docs")).unwrap();
+            std::fs::write(path.join("docs/readme"), "notes").unwrap();
+        }
         if message == "changed" {
             std::fs::write(&file, source.replace("cat message", "exit 1")).unwrap();
         }
-        std::fs::write(path.join("message"), format!("{message}\n")).unwrap();
+        let content = if message == "ignored" {
+            "first"
+        } else {
+            message
+        };
+        std::fs::write(path.join("message"), format!("{content}\n")).unwrap();
         git::success(path, &["add", "."]).await;
         git::success(path, &["commit", "-m", message]).await;
         let commit = git::success(path, &["rev-parse", "HEAD"]).await;
@@ -963,7 +1052,23 @@ jobs:
                 .filter(|(name, id)| crate::git::actions_event_ref(name) && *id == tx)
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>();
-            assert_eq!(roots.len(), 2);
+            assert_eq!(roots.len(), if message == "first" { 2 } else { 3 });
+            if message != "first" {
+                let before = roots.iter().find(|r| r.ends_with("/before")).unwrap();
+                let previous = git::success(
+                    path,
+                    &[
+                        "rev-parse",
+                        if message == "ignored" {
+                            "HEAD~2"
+                        } else {
+                            "HEAD^"
+                        },
+                    ],
+                )
+                .await;
+                assert_eq!(view.refs()[before], previous);
+            }
             if worker.is_none() {
                 // Drop the first wake to prove that progress does not require
                 // an HTTP dispatch or another push after a lost worker hint.
@@ -987,7 +1092,7 @@ jobs:
                     crate::server::management::action_sources::run(h.server.clone(), work),
                 ));
             }
-            if message == "changed" {
+            if matches!(message, "changed" | "ignored") {
                 tokio::time::timeout(Duration::from_secs(60), async {
                     loop {
                         let view = repo.open_view().await.unwrap();
@@ -1001,8 +1106,11 @@ jobs:
                 .unwrap();
                 assert_eq!(
                     h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
-                    2
+                    if message == "ignored" { 1 } else { 2 }
                 );
+                if message == "ignored" {
+                    continue;
+                }
                 break;
             }
             let id = tokio::time::timeout(Duration::from_secs(70), async {
@@ -1079,8 +1187,8 @@ jobs:
     }
     h.close().await;
     let costs = calls();
-    eprintln!("Actions trusted branch trial (automatic={automatic}) {costs:?}");
-    // Budget three full pushes, two executions, polling and cleanup together.
+    eprintln!("Actions trusted branch trial (push={push_filters:?}) {costs:?}");
+    // Budget up to four pushes, two executions, polling and cleanup together.
     assert!(
         costs.gets + costs.heads <= 3072
             && costs.lists <= 192

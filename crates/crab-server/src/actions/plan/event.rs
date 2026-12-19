@@ -1,8 +1,11 @@
-//! Filter previews use event facts only, without admitting work or trusting
-//! client-supplied comparisons for a check.
+//! Preview and admitted events use the same filters. Only the publication
+//! worker supplies authoritative paths for push execution.
 use super::{Check, Value, fields, names};
 use regex::Regex;
 use serde::Deserialize;
+
+pub(super) const PATHS_REQUIRED: &str = "path filter needs a complete changed-path comparison";
+pub(crate) const MAX_CHANGED_PATHS: usize = 300;
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
@@ -91,8 +94,14 @@ fn filter(options: &Value, include: &str, ignore: &str, values: Option<&[String]
         (Some(v), None) => (names(Some(v))?, false),
         (None, Some(v)) => (names(Some(v))?, true),
     };
-    let values = values.ok_or("path filter needs a complete changed-path comparison")?;
-    if patterns.len() > 64 || values.len() > 300 || patterns.iter().all(|p| p.starts_with('!')) {
+    let values = values.ok_or(PATHS_REQUIRED)?;
+    // Long lists of literal paths need no regex compilation. Bound wildcard
+    // work separately while preserving the order of exclusions.
+    if patterns.len() > 256
+        || patterns.iter().filter(|p| p.contains('*')).count() > 64
+        || values.len() > MAX_CHANGED_PATHS
+        || patterns.iter().all(|p| p.starts_with('!'))
+    {
         return Err("invalid or excessive event filters");
     }
     let mut matches = vec![invert; values.len()];
@@ -115,9 +124,26 @@ fn filter(options: &Value, include: &str, ignore: &str, values: Option<&[String]
     Ok(matches.contains(&true))
 }
 
-pub(super) fn compile(pattern: &str) -> Check<Regex> {
+pub(super) enum Pattern<'a> {
+    Literal(&'a str),
+    Glob(Regex),
+}
+
+impl Pattern<'_> {
+    pub(super) fn is_match(&self, value: &str) -> bool {
+        match self {
+            Self::Literal(name) => *name == value,
+            Self::Glob(regex) => regex.is_match(value),
+        }
+    }
+}
+
+pub(super) fn compile(pattern: &str) -> Check<Pattern<'_>> {
     if pattern.is_empty() || pattern.len() > 256 || pattern.contains(['[', ']', '?', '+', '\\']) {
         return Err("unsupported event glob");
+    }
+    if !pattern.contains('*') {
+        return Ok(Pattern::Literal(pattern));
     }
     let mut re = String::from(r"(?s)\A");
     let mut chars = pattern.chars().peekable();
@@ -135,13 +161,33 @@ pub(super) fn compile(pattern: &str) -> Check<Regex> {
         }
     }
     re.push_str(r"\z");
-    Regex::new(&re).map_err(|_| "invalid event glob")
+    Regex::new(&re)
+        .map(Pattern::Glob)
+        .map_err(|_| "invalid event glob")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn large_literal_lists_keep_order_without_expanding_the_wildcard_budget() {
+        let push = Event::Push {
+            branch: "main".into(),
+            changed_paths: Some(vec!["src/lib.rs".into()]),
+        };
+        let matches = |paths: &[&str]| push.matches(&json!({"push":{"paths":paths}}));
+        let mut paths = vec!["docs/readme"; 253];
+        paths.extend(["src/**", "!src/lib.rs"]);
+        assert!(!matches(&paths).unwrap());
+        paths.push("src/lib.rs");
+        assert!(matches(&paths).unwrap());
+        paths.push("other");
+        assert!(matches(&paths).is_err());
+        assert!(matches(&["src/*"; 65]).is_err());
+        assert!(matches(&["src/lib.?s"]).is_err());
+    }
 
     #[test]
     fn ordered_exclusions_and_reinclusions_apply_to_each_changed_path() {

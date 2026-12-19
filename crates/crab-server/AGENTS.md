@@ -472,7 +472,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
 - Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
-- For signed Actions push policies, `git/receive/action_push.rs` derives two private roots from the public update and immutable plan. Require one Git transaction and a durable publication decision before handing off the event. Keep private edits out of user commands and webhook payloads.
+- For signed Actions push policies, `git/receive/action_push.rs` derives private source, definition and optional previous-tip roots from the public update and immutable plan. Require one Git transaction and a durable publication decision before handing off the event. Keep private edits out of user commands and webhook payloads.
 - Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
