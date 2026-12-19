@@ -376,6 +376,10 @@ establish an availability objective for the development bucket.
 A subsequent ten-minute control on three nodes alone also failed during
 competing builds. Two peer tasks hit their 35-second deadline and a
 foreground scan reached its 45-second limit, returning 503.
+A repeat recorded 11 ambiguous renewals. All three lease watchdogs fired.
+A history GET returned 503 with `Repository access is temporarily unavailable`.
+This refusal occurred at the access check after authority loss. Increasing
+the history permit count cannot make a fenced owner authoritative.
 
 #### Fleet durability on local RustFS
 
