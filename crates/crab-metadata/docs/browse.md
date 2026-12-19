@@ -1,0 +1,258 @@
+# Browse indexes and retention
+
+`v2/browse-indexes` is a bounded, mutable derived record, not ref authority. Its
+version 1 record binds a durable immutable commit graph, optional complete
+physical object lookup and optional complete path attribution to the exact
+capsule state, including visible per-ref transactions. Physical lookup readiness
+requires complete verified pack coverage before publication; path completion
+retains that binding.
+
+Graph publication does not wait for path construction. Before path completion,
+the record may also name a first page: an immutable
+`manifests/first-page-<blake3>` object, at most 1 MiB, holding exact last-change
+attribution for the default branch's first root rows at one commit.
+
+Readers serve it only when their own listing of that commit has exactly its
+rows. A record never names both a first page and complete path attribution.
+
+Unsupported experimental readiness records require republishing. Readers ignore
+stale records; absent indexes remain a readiness state.
+
+GC retains dependencies of the currently
+published readiness record even when newer refs make it unusable for new reads.
+Storage retention does not grant inventory membership or ref visibility.
+
+## Retain authenticated history
+
+The separate `v2/browse-retention` CAS head owns a bounded chain of
+authenticated `v2/browse-roots/` captures. Maintenance records original
+checkpoint, Git source and all pending capsule-run identities before advertising
+replacement readiness. Ref-only visibility/catalog runs remain dependencies even
+when they contain no Git pack members.
+
+GC follows every retained capture's graph, path-state, physical pages, first
+page and original source bodies; foreground reads still load only the current
+bounded readiness record. An unchanged capture does not append a node.
+Missing/corrupt lifetime dependencies stop GC before deletion.
+
+A valid readiness record without lifetime ownership requires background browse
+maintenance before GC; there is no scan fallback.
+
+Full capsule fsck also authenticates the retained chain, decodes complete
+graph/path-state indexes and first pages, and verifies physical-index and
+original source bytes, including superseded ref-only runs. Shared captures
+stream each source body once during this phase. Fsck holds the verified
+lifetime/readiness capture through payload verification and the final snapshot
+check.
+
+Revalidation reads only bounded control records; valid movement requires a retry
+and corruption fails validation. Mirror pointer-recipe probes do not initialize
+this full maintenance workload.
+
+## Prune superseded captures
+
+Explicit history pruning trims superseded captures below the oldest retained
+checkpoint generation only after the authoritative history CAS succeeds. Current
+readiness and the newest lifetime capture remain rooted. A failed cleanup leaves
+extra retention and is retried even if the history chain already has the
+requested length.
+
+Pruning is the boundary that can invalidate captures from discarded generations;
+ordinary rebuilding, checkpointing and GC do not expire readers. Lifetime and
+readiness records both use the version-1 baseline.
+
+Compaction also retains replaced capsule sources independently of browse
+readiness. Before publishing a replacement frontier, the ref owner CAS-publishes
+a per-ref head under `v2/history/source-heads/` and authenticated source-pointer
+segments under `v2/history/source-roots/`. Foreground catalog sessions stay
+read-only and keep their original source ranges.
+
+GC discovers these roots in its existing history enumeration; fsck authenticates
+their original run proofs.
+
+Fsck retains the decoded heads' CAS tokens and the pruning floor through later
+data and Git checks. It rechecks mutable authority without decoding history again;
+concurrent movement requests a retry, while invalid control bytes fail validation.
+
+Explicit history pruning advances a persistent generation floor after history
+CAS, trims older segments, and prevents expired publishers from restoring them.
+These new lifetime records do not change capsule, checkpoint, or catalog formats.
+They cover sources retired by updated publishers; backfill/rollout qualification
+for previously compacted unreleased repositories remains a release gate.
+
+## Commit graph construction
+
+Rebuilding an immutable index
+verifies the generated content identity and repairs corrupt stored bytes only
+with a conditional update against the observed version, followed by readback.
+This applies to graph/path-state/physical-index descriptors and bodies, not Git/Xet data.
+
+Graph/path-state loaders admit descriptor bodies against the caller's byte
+budget before buffering, then admit each layer against its authenticated size
+and the remaining aggregate budget. All bodies still require hash and exact
+length verification; malformed provider sizes cannot bypass the encoded-byte
+ceiling. Decoded index structures require separate memory qualification.
+
+### Build a split graph
+
+Capsule browse construction writes split-graph descriptor version 1, with
+authenticated ordinal-record and OID-directory pages and a verified positional
+digest. Per-commit ancestor roots and content-addressed interval nodes share
+unchanged subtrees and collapse full ordinal ranges.
+
+Maintenance recomputes the sets from the complete verified DAG and checks their
+canonical first-use layer; local page hashes alone cannot certify ancestry.
+
+Point membership reads preserve duplicates, verify the root contains itself and
+fail on missing required nodes. The caller must authorize roots against its
+captured refs before using membership as a visibility proof. Experimental
+descriptors with other versions are rejected.
+
+The released manifest graph keeps its distinct binary version-1 layout; only
+paged descriptors with positional identity and complete page roots enter the
+capsule graph reader.
+
+Its carry rule caps the layer directory at 32 entries even for decreasing
+append batch sizes; internal page directories remain bounded.
+
+### Read graph layers
+
+`CommitGraphReader` loads only the descriptor and dependency ranges, preserves duplicate query
+positions and validates selected parent ordering/corrected generations. It does
+not grant ref visibility. Complete maintenance loading verifies OID/record
+agreement, layer hashes, positional digest and physical byte coverage.
+
+The released manifest producer/consumer path retains version 1 and its exact
+encoding: upstream v1.0.1 through v1.2.4 publish `Manifest::commit_graph_hash` from
+CLI push and read it in the remote helper. Lazy capsule readers reject that
+format; maintenance may rebuild the unreleased eager browse index into pages.
+
+Path and graph readers share the authenticated page codec and an 8-MiB/256-page
+cache; each cache belongs to one immutable captured layer directory.
+
+### Budget lookup waves
+
+Lookup waves admit all requested pages before origin reads, including cache
+hits. Adjacent cold pages share exact transfers of at most 64 KiB; cached pages
+and unselected gaps are excluded. Each member keeps its own authenticated hash,
+routing metadata and decoded-cache ownership. The transfer bound limits merging,
+not individual page admission.
+
+Warm waves avoid cold-read orchestration; existing proof-block read-ahead and
+captured-source boundaries remain unchanged.
+
+`CommitGraphView` supplies the same positional queries to complete maintenance
+graphs and immutable paged readers. Path-state opening binds the paged descriptor's
+verified positional digest; queried records are checked through batched graph reads.
+It does not hash the complete paged graph during foreground opening. The outer
+capsule/ref-control capture remains a separate bounded-opening qualification gate.
+
+### Measure graph construction
+
+`qualify_graph_build` measures paged graph construction on the ancestry-growth
+fixtures: linear, eight branches, criss-cross merges and disconnected commits.
+Run each shape at 1k/2k/4k/8k commits under `/usr/bin/time -l`; repeat samples
+to compare process CPU, RSS, complete encoded index bytes and ancestry-node
+counts. Its synthetic OIDs measure builder cost, not Git object integrity or
+publication.
+
+Keep results separate from real-store maintenance and foreground qualification.
+From the repository root, run
+
+```sh
+cargo build -p crab-metadata --example qualify_graph_build --release --locked
+/usr/bin/time -l ./target/release/examples/qualify_graph_build branches 8000
+```
+
+## Path-state pages
+
+Path-state descriptor version 1 requires exact-name tree comparison semantics
+and authenticated pages; retired descriptors are rejected. Maintenance rebuilds
+completed indexes and resumable checkpoints through the existing conditional
+publication path. Record, node, component and child pages have bounded
+authenticated directories. Raw components are stored once per layer, with
+checked component ordinals on edges.
+
+`PathStateReader` fetches only the pages required by a point/batch query. Its
+maintenance scan emits nodes before dependent edges and records and verifies
+complete layer hashes and physical page coverage. It retains the current layer's
+dictionary, audit, and bounded page cache.
+
+### Finish the scan before publication
+
+Only successful EOF proves a complete scan; callers must not publish readiness
+after partial output or an error. A scan keeps up to 8 MiB of one authenticated
+layer for reuse during page decoding. Larger layers use a streaming hash pass
+and reuse 64 KiB blocks within that layer while verifying each page.
+
+Checkpoint construction carries similarly sized layers and keeps older layer
+references stable during smaller compactions.
+
+No release tag contains a path-state format; maintenance rebuilds
+unshipped derived indexes rather than
+reading retired versions.
+
+Validated index descriptors/layers expose only immutable
+accessors, so checkpoint append reuses the verified prefix instead of rescanning
+all retained edges. Changed graph ordinals still require a prefix binding check.
+
+### Admit uploads
+
+Uploads admit the descriptor plus every retained/new layer against the intended
+reader's byte limit before writing any layer; capsule and manifest builders use
+their existing `max_path_state_bytes` bound. An oversized construction returns a
+structured size error and cannot publish checkpoint or completion readiness.
+
+Path-state construction and in-memory validation need no storage feature;
+encoded-layer decoding is private to storage loading and codec tests.
+
+Current file lookup selects the protocol from the root alone: only an absent
+v2 root permits v1 lookup. A missing v2 dependency remains an error, and failed
+shared-session initialization can retry after that dependency is repaired.
+
+## Browse page compression
+
+New browse path-state, commit-graph and Git object-index pages use Zstd level 1
+when the compressed payload plus its binary reference overhead is smaller. Raw
+pages retain the `CRABPP01` encoding. Zstd pages use `CRABPZ01` and the same
+14-byte header, followed by one compressed payload.
+
+The reference keeps the stored size for range reads and adds the decoded size
+for admission. Binary references use the high bit of the stored length to signal
+the additional little-endian `u32` decoded length. JSON references include
+`decoded_bytes` only for compressed pages. The page hash covers the stored bytes
+and is checked before decompression.
+
+Both encoded and decoded sizes remain bounded and cold and warm lookups charge
+the same work.
+
+Existing uncompressed indexes, retained layers and construction checkpoints
+remain readable without a rewrite. Normal browse maintenance uses compression
+when it publishes new pages. Upgrade every process that reads the shared
+repository before a new writer publishes compressed browse indexes. To roll
+back after that point, restore an uncompressed browse-index state before
+starting older readers.
+
+## Paged path attribution
+
+Path-state descriptor version 1 authenticates bounded record, node, component
+and child pages inside each immutable layer object. Canonical full loads
+validate the complete physical closure; `PathStateReader` resolves selected
+paths through verified ranges and a bounded parsed-page cache. Graph and ordinal
+bindings are retained. GC retains the layer object and therefore every embedded
+page.
+
+See the [format and qualification
+contract](../../../crab/docs/architecture/indexed-remote-reads.md#paged-path-state-format).
+
+Path-state nodes retain deletion/type-reset ordinals and historical descendants.
+A reset masks older visible values; it does not mutate prior commit roots.
+`last_change` locates candidate changes for absent paths as well as visible
+ones. A covering reset may nominate a never-existing descendant; raw tree
+comparison must decide whether that candidate actually changed the requested
+path.
+
+Full loads, resumable construction, compaction and maintenance scans retain
+markers. Unsupported experimental descriptors have no alternate codec.
+
+[Back to `crab-metadata`](../README.md)

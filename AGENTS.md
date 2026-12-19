@@ -368,9 +368,34 @@ Require level 3 or higher before describing a feature as working.
 
 ## Docs
 
-- Use **Crab** for the product, `crab-cli` and `crab-server` for Cargo packages, and `crab` for the CLI command. Follow actual paths and configuration keys.
-- Update docs and comments with behavior and API changes. Follow adjacent blog posts and frontmatter in `packages/web/content/blog/`.
-- Follow existing diagram conventions in `diagram/` and `packages/web/app/diagrams/`.
+Use **Crab** for the product, `crab-cli` and `crab-server` for Cargo packages,
+and `crab` for the CLI command.
+
+### Keep READMEs short
+
+- Lead with purpose, prerequisites, the first useful action and how to verify it.
+- Never add large blocks of prose. Use descriptive headings and short paragraphs with one idea each. Apply this rule to linked guides too.
+- Link to the owning guide for detailed contracts, limits, recovery and edge cases. Update that guide when behavior changes instead of appending feature notes to the README.
+- Keep warnings beside the affected step. State the risk before a destructive command.
+
+### Choose the clearest format
+
+| Content | Format |
+| --- | --- |
+| Procedure | Numbered steps in execution order, ending with the expected result |
+| Choices, limits or ownership | Compact table with short cells |
+| Commands or configuration | Short, language-tagged code fences. State the working directory and explain placeholders. |
+| Directory tree or short flow | ASCII diagram in a `text` fence that fits a narrow screen |
+| Architecture with several components | Reuse an SVG when possible. Add meaningful alt text and label the relationships. |
+
+Use diagrams to explain relationships. Avoid repeating the diagram in prose.
+Follow existing conventions in `diagram/` and `packages/web/app/diagrams/`.
+
+### Verify documentation
+
+- Check commands, defaults, paths and configuration keys against source and tests. Update docs and comments with behavior and API changes.
+- Preview rendered Markdown. Check tables, code fences and diagrams. After moving content, verify relative links, images and incoming heading links.
+- For website changes, follow the [web checks](#packagesweb). Match adjacent blog posts and frontmatter in `packages/web/content/blog/`.
 - Include relevant [published documentation](https://crab.build/docs) URLs in docs handoffs.
 
 ## Git
