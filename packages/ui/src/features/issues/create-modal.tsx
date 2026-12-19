@@ -70,12 +70,14 @@ export function CreateIssueModal({
   csrf,
   codeTheme,
   onChangeRepository,
+  initialBody,
   onClose,
 }: {
   repo: Repository;
   csrf: string;
   codeTheme: { theme: "light" | "dark"; codeThemes: CodeThemes };
-  onChangeRepository: () => void;
+  onChangeRepository?: () => void;
+  initialBody?: string;
   onClose: () => void;
 }) {
   const titleId = useId();
@@ -103,7 +105,7 @@ export function CreateIssueModal({
     csrf,
     initial: {
       title: "",
-      body: "",
+      body: initialBody ?? "",
       metadata: emptyMetadata,
       issue: { template: null, answers: [], settings: emptySettings },
     },
@@ -174,17 +176,19 @@ export function CreateIssueModal({
               }}
             >
               <DialogHeader className="flex-row items-center gap-2 border-b px-4 py-3 pr-11 text-left">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Change repository"
-                  title="Change repository"
-                  disabled={creation.pending || creation.locked}
-                  onClick={onChangeRepository}
-                >
-                  <ArrowLeftIcon aria-hidden="true" />
-                </Button>
+                {onChangeRepository && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Change repository"
+                    title="Change repository"
+                    disabled={creation.pending || creation.locked}
+                    onClick={onChangeRepository}
+                  >
+                    <ArrowLeftIcon aria-hidden="true" />
+                  </Button>
+                )}
                 <DialogTitle className="min-w-0 flex-1 truncate text-sm font-semibold">
                   Create new issue in {repo.owner}/{repo.name}
                 </DialogTitle>
@@ -297,6 +301,19 @@ export function CreateIssueModal({
                         <FieldLabel htmlFor={bodyId}>
                           Add a description
                         </FieldLabel>
+                        {initialBody &&
+                          !body.includes(initialBody.trim()) &&
+                          !creation.locked && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                setBody(body + "\n\n" + initialBody)
+                              }
+                            >
+                              Insert timestamp link
+                            </Button>
+                          )}
                         <Editor
                           attachmentDraft={creation.attachments}
                           id={bodyId}

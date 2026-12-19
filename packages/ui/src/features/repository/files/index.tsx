@@ -68,6 +68,7 @@ type Props = {
   header: ReactNode;
   theme: "light" | "dark";
   codeThemes: CodeThemes;
+  reviewCsrf?: string;
   write?: { branch: string };
 };
 
@@ -107,6 +108,7 @@ export function FileView({
   theme,
   codeThemes,
   write,
+  reviewCsrf,
 }: Props) {
   const position = useContext(TabPosition);
   const preview = previewDescriptor(name);
@@ -116,10 +118,9 @@ export function FileView({
   );
   const storedFile = storedContent(state.data?.classification);
   const payloadSize = storedFile ? state.data?.stored_size : state.data?.size;
-  const fileParams = {
-    rev: storedFile ? (state.data?.commit ?? rev) : rev,
-    path_hex: path,
-  };
+  // Pin multi-request previews to one commit so a branch update cannot
+  // combine a texture header with another revision's mip data.
+  const fileParams = { rev: state.data?.commit ?? rev, path_hex: path };
   const rawUrl = endpoint(repo, "blob", fileParams);
   const contentUrl = storedFile
     ? endpoint(repo, storedFile.route, fileParams)
@@ -314,7 +315,7 @@ export function FileView({
     payloadSize === undefined
       ? null
       : (preview ??
-        (!storedFile && state.data && state.data.preview.state !== "inline"
+        (state.data && (storedFile || state.data.preview.state !== "inline")
           ? { kind: "generic", label: "File inspector" }
           : null));
   const symbols =
@@ -528,6 +529,8 @@ export function FileView({
                 <FilePreview
                   key={contentUrl}
                   descriptor={activePreview}
+                  reviewCsrf={reviewCsrf}
+                  path={path}
                   repo={repo}
                   rev={fileParams.rev}
                   revision={storedFile ? fileParams.rev : revision}
@@ -536,7 +539,7 @@ export function FileView({
                   text={storedFile ? null : text}
                   size={payloadSize}
                   blobUrl={contentUrl}
-                  stored={storedFile !== null}
+                  stored={storedFile ? content.classification : undefined}
                   theme={theme}
                   codeThemes={codeThemes}
                 />

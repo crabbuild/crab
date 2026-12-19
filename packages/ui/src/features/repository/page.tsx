@@ -1353,6 +1353,11 @@ function RepositoryPane({
                                     </div>
                                   ) : (
                                     <FileView
+                                      reviewCsrf={
+                                        account && !repo.archived
+                                          ? csrf
+                                          : undefined
+                                      }
                                       key={`${rev}:${path}`}
                                       repo={repo}
                                       rev={rev}

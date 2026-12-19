@@ -20,8 +20,13 @@ export function decodeDelimitedText(bytes: Uint8Array) {
   }
 }
 
+export type TextureKind = "tga" | "dds" | "exr" | "hdr" | "tiff" | "ktx2";
 export type PreviewKind =
   | "markdown"
+  | "scene"
+  | TextureKind
+  | "inspect"
+  | "photoshop"
   | "image"
   | "pdf"
   | "audio"
@@ -55,6 +60,34 @@ export type TableData = {
 const types: Record<string, PreviewDescriptor> = {
   md: { kind: "markdown", label: "Markdown" },
   markdown: { kind: "markdown", label: "Markdown" },
+  glb: { kind: "scene", label: "Binary glTF" },
+  gltf: { kind: "scene", label: "glTF scene" },
+  obj: { kind: "scene", label: "Wavefront mesh" },
+  stl: { kind: "scene", label: "STL mesh" },
+  step: { kind: "scene", label: "STEP model" },
+  stp: { kind: "scene", label: "STEP model" },
+  iges: { kind: "scene", label: "IGES model" },
+  igs: { kind: "scene", label: "IGES model" },
+  ifc: { kind: "scene", label: "IFC building model" },
+  exr: { kind: "exr", label: "OpenEXR" },
+  hdr: { kind: "hdr", label: "Radiance HDR" },
+  tiff: { kind: "tiff", label: "TIFF" },
+  tif: { kind: "tiff", label: "TIFF" },
+  ktx2: { kind: "ktx2", label: "KTX2 texture" },
+  dds: { kind: "dds", label: "DirectDraw Surface" },
+  tga: { kind: "tga", label: "Targa texture" },
+  fbx: { kind: "inspect", label: "FBX scene" },
+  blend: { kind: "inspect", label: "Blender project" },
+  usd: { kind: "inspect", label: "USD scene" },
+  usda: { kind: "inspect", label: "ASCII USD scene" },
+  usdc: { kind: "inspect", label: "Binary USD scene" },
+  usdz: { kind: "inspect", label: "USD package" },
+  prefab: { kind: "inspect", label: "Unity Prefab" },
+  uasset: { kind: "inspect", label: "Unreal Engine asset" },
+  umap: { kind: "inspect", label: "Unreal Engine map" },
+  ai: { kind: "pdf", label: "Illustrator document", mime: "application/pdf" },
+  psd: { kind: "photoshop", label: "Photoshop document" },
+  psb: { kind: "photoshop", label: "Photoshop large document" },
   png: { kind: "image", label: "PNG image", mime: "image/png" },
   jpg: { kind: "image", label: "JPEG image", mime: "image/jpeg" },
   jpeg: { kind: "image", label: "JPEG image", mime: "image/jpeg" },

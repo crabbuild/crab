@@ -9,6 +9,16 @@ export default defineConfig({
     tailwindcss(),
     viteStaticCopy({
       targets: [
+        ...["brep", "math", "core"].map((name) => ({
+          src: ["LICENSE", "NOTICE"].map(
+            (file) => `node_modules/@margoengine/${name}/${file}`,
+          ),
+          dest: `assets/cad/${name}`,
+        })),
+        {
+          src: "node_modules/web-ifc/LICENSE.md",
+          dest: "assets/cad/web-ifc",
+        },
         {
           src: [
             "pyodide.asm.mjs",
@@ -34,7 +44,13 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ["pyodide"],
     include: [
+      "ag-psd",
+      "fzstd",
+      "@margoengine/brep",
+      "web-ifc",
       "sql.js",
+      "three/addons/loaders/usd/USDAParser.js",
+      "three/addons/loaders/usd/USDCParser.js",
       "web-tree-sitter",
       "vega",
       "vega-interpreter",
