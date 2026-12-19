@@ -40,52 +40,50 @@ pub(crate) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError
 }
 
 pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcquireError> {
-    queued(server, Some(&server.dataset_reads)).await
+    queued(server, QueuedRead::Dataset).await
 }
 
 pub(crate) async fn acquire_query(server: &Server) -> Result<Admission, TryAcquireError> {
-    queued(server, None).await
+    queued(server, QueuedRead::Bulk).await
 }
 
-async fn queued(
-    server: &Server,
-    share: Option<&Arc<tokio::sync::Semaphore>>,
-) -> Result<Admission, TryAcquireError> {
+pub(crate) async fn acquire_history(server: &Server) -> Result<Admission, TryAcquireError> {
+    queued(server, QueuedRead::SqlHistory).await
+}
+
+enum QueuedRead {
+    Dataset,
+    Bulk,
+    SqlHistory,
+}
+
+async fn queued(server: &Server, read: QueuedRead) -> Result<Admission, TryAcquireError> {
     // Reserve the dataset share before competing for bulk capacity. A dataset
     // burst leaves slots available for ordinary bulk reads and metadata.
     let queued = async {
-        let dataset = match share {
-            Some(slots) => Some(
-                slots
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TryAcquireError::Closed)?,
-            ),
-            None => None,
+        let take = |slots: &Arc<tokio::sync::Semaphore>| slots.clone().acquire_owned();
+        let dataset = match read {
+            QueuedRead::Dataset => Some(take(&server.dataset_reads).await?),
+            _ => None,
         };
-        let bulk = server
-            .bulk_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| TryAcquireError::Closed)?;
-        let total = server
-            .admission
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| TryAcquireError::Closed)?;
-        Ok(Admission {
+        let bulk = match read {
+            // The bounded ledger and retained IPC never scan Git or Parquet.
+            // Scans can hold every bulk permit for longer than this queue.
+            QueuedRead::SqlHistory => None,
+            _ => Some(take(&server.bulk_reads).await?),
+        };
+        let total = take(&server.admission).await?;
+        Ok::<_, tokio::sync::AcquireError>(Admission {
             _total: total,
-            _bulk: Some(bulk),
+            _bulk: bulk,
             _dataset: dataset,
         })
     };
     tokio::select! {
+        biased;
         () = server.cancellation.cancelled() => Err(TryAcquireError::Closed),
         result = tokio::time::timeout(Duration::from_secs(2), queued) => {
-            result.map_err(|_| TryAcquireError::NoPermits)?
+            result.map_err(|_| TryAcquireError::NoPermits)?.map_err(|_| TryAcquireError::Closed)
         }
     }
 }
@@ -231,6 +229,29 @@ mod tests {
             ),
             (16, 12)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sql_history_respects_total_capacity_timeout_and_shutdown() {
+        let server = server();
+        let held = server.admission.acquire_many(16).await.unwrap();
+        assert!(matches!(
+            acquire_history(&server).await,
+            Err(TryAcquireError::NoPermits)
+        ));
+        let poll = acquire_history(&server);
+        tokio::pin!(poll);
+        assert!(futures_util::poll!(&mut poll).is_pending());
+        drop(held);
+        let permit = poll.await.unwrap();
+        assert_eq!(server.admission.available_permits(), 15);
+        assert_eq!(server.bulk_reads.available_permits(), 12);
+        drop(permit);
+        server.cancellation.cancel();
+        assert!(matches!(
+            acquire_history(&server).await,
+            Err(TryAcquireError::Closed)
+        ));
     }
 
     #[tokio::test]

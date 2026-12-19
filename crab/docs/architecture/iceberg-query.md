@@ -293,15 +293,21 @@ for distributed execution to reopen so it does not lose its scan allowance
 to local fallback. The monitor refreshes these windows every quarter lease
 while the operation is outstanding. No timer runs when the node is idle.
 
-History requests use the 32-slot catalog admission limit and can queue
-for a bulk read for two seconds, independently of worker slots. For a
-transient unavailable Cell response, read-only grant, task inspection
+History and saved result requests use the 32-slot catalog admission
+limit. They wait up to two seconds for a general read permit, held through
+response delivery. A poll reads up to 24 receipts. A download reads one
+retained result of at most 64 KiB. Neither requires a scan worker or bulk
+read permit, so scans can occupy every bulk slot while polling continues.
+Compute grants and repository ownership are rechecked before delivery.
+
+For a transient unavailable Cell response, read-only grant, task inspection
 and history lookups can issue up to two more reads after delays of
 250 ms and one second within a shared two-second retry window. These
 requests add no direct object writes or idle polling. Access denials,
-stale task ownership and missing runs are terminal. Only the Cell client
-can retry mutations using their existing identity. Check the server log
-for admission timeouts, peer acknowledgement failures and execution deadlines.
+stale task ownership, closed Cellar ingress and missing runs are terminal.
+Only the Cell client can retry mutations using their existing identity.
+Check the server log for admission timeouts, peer acknowledgement
+failures and execution deadlines.
 
 Monitoring keeps the original future alive. Accepted tasks can checkpoint
 and release, and recovery uses its original partition plan. These are load
