@@ -1,4 +1,4 @@
-//! Deterministic file assignments from the verified snapshot. Fleet load
+//! Deterministic file or row-group assignments from the verified snapshot. Fleet load
 //! chooses the width once. A replacement host must reproduce the same slots.
 use super::Prepared;
 
@@ -71,10 +71,19 @@ impl Workload {
         width
     }
 
+    pub(super) fn pages(&self, prepared: &Prepared, count: usize) -> Vec<super::Page> {
+        let [input] = prepared.inputs.as_slice() else {
+            return Vec::new();
+        };
+        input.scan.pages(&self.layout(count).slots[0], count)
+    }
+
     pub(super) fn assign(&self, prepared: &mut Prepared, index: usize, count: usize) {
         let layout = self.layout(count);
+        let scalar =
+            matches!(prepared.plan.plans.as_slice(), [p] if p.additive && p.exchange.is_none());
         for (input, slots) in prepared.inputs.iter_mut().zip(layout.slots) {
-            input.scan.partition(index, count, slots);
+            input.scan.partition(index, count, slots, scalar);
         }
     }
 
@@ -173,5 +182,6 @@ mod tests {
         assert_eq!(work(&[65, 15, 15]).width(3), None);
         assert_eq!(work(&[20; 4]).width(3), Some(2));
         assert_eq!(work(&[20; 4]).width(4), Some(4));
+        assert_eq!(work(&[1; 16]).width(16), Some(16));
     }
 }

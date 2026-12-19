@@ -182,6 +182,9 @@ pub(crate) fn incoming(
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        // Cellar closes idle HTTP/1 connections at 30s. Allow two pool
+        // sweep intervals to retire them without limiting active requests.
+        .pool_idle_timeout(Duration::from_secs(10))
         .build()
         .map_err(|source| Error::PeerTls {
             context: "Cellar local transport initialization failed",
@@ -261,6 +264,48 @@ async fn forward(State(state): State<Forwarder>, mut request: Request) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_transport_retires_idle_connections_before_cellar_header_timeout() {
+        use tokio::time::{advance, pause, resume, timeout};
+        use tower::ServiceExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router = incoming(
+            listener.local_addr().unwrap(),
+            TaskTracker::new(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let request = Request::get("/").body(Body::empty()).unwrap();
+        let reply = tokio::spawn(router.clone().oneshot(request));
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+
+        // Time spent serving the request must not consume the idle budget.
+        pause();
+        advance(Duration::from_secs(31)).await;
+        resume();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let response = reply.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 0).await.unwrap();
+        pause();
+        advance(Duration::from_secs(21)).await;
+        resume();
+        let n = timeout(Duration::from_secs(2), socket.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        drop(router);
+    }
 
     #[tokio::test]
     async fn refused_tls_peer_remains_a_connect_error_for_native_redispatch() {

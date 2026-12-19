@@ -19,12 +19,15 @@ enum Mode {
     All,
     TableData,
     NativeTableData,
+    Shuffle,
 }
 
 #[derive(Debug)]
 pub(in crate::iceberg) struct Provider {
     mode: Mode,
     inner: Arc<dyn ObjectStore>,
+    physical: Option<Arc<dyn ObjectStore>>,
+    read_delay: std::time::Duration,
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
@@ -36,6 +39,8 @@ impl Default for Provider {
         Self {
             mode: Mode::All,
             inner: Arc::new(InMemory::new()),
+            physical: None,
+            read_delay: std::time::Duration::ZERO,
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
@@ -45,6 +50,26 @@ impl Default for Provider {
 }
 
 impl Provider {
+    #[cfg(unix)]
+    pub(in crate::iceberg) fn physical(
+        store: Arc<dyn ObjectStore>,
+        read_delay: std::time::Duration,
+    ) -> Self {
+        Self {
+            physical: Some(store),
+            read_delay,
+            mode: Mode::NativeTableData,
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::iceberg) fn shuffle() -> Self {
+        Self {
+            mode: Mode::Shuffle,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn paused() -> Self {
         Self {
             gate: Some(tokio::sync::Semaphore::new(0)),
@@ -84,9 +109,12 @@ impl std::fmt::Display for Provider {
 impl ObjectStore for Provider {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         // Leave metadata CAS and all non-data traffic on the native fixture.
-        if self.mode != Mode::All
-            && !(path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"))
-        {
+        let tracked = match self.mode {
+            Mode::All => true,
+            Mode::Shuffle => path.as_ref().contains("/table-uploads/shuffle-v1/"),
+            _ => path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"),
+        };
+        if !tracked {
             return self.inner.get_opts(path, opts).await;
         }
         let counter = if opts.head { &self.heads } else { &self.gets };
@@ -94,10 +122,16 @@ impl ObjectStore for Provider {
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
         }
-        let mut result = self.inner.get_opts(path, opts).await?;
+        // The physical fixture keeps only immutable Parquet inputs on disk.
+        // Catalog CAS and manifest publication still need a mutable provider.
+        if !opts.head && !self.read_delay.is_zero() {
+            tokio::time::sleep(self.read_delay).await;
+        }
+        let source = self.physical.as_ref().unwrap_or(&self.inner);
+        let mut result = source.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.
         // Preserve the backend's own version, range metadata and payload.
-        if self.mode == Mode::NativeTableData {
+        if matches!(self.mode, Mode::NativeTableData | Mode::Shuffle) {
             return Ok(result);
         }
         result.meta.version = if self.suspended.load(Ordering::Relaxed) {
@@ -130,7 +164,12 @@ impl ObjectStore for Provider {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let objects = self.inner.list(prefix);
+        if let Some(disk) = &self.physical {
+            use futures_util::StreamExt;
+            return objects.chain(disk.list(prefix)).boxed();
+        }
+        objects
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

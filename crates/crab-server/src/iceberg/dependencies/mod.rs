@@ -2,6 +2,7 @@ mod deletes;
 mod equality;
 mod lineage;
 mod physical;
+mod prefix;
 mod puffin;
 mod scalar;
 pub(super) mod scan;
@@ -35,6 +36,8 @@ type Files = BTreeMap<String, u64>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct References {
+    #[serde(skip)]
+    version: Option<String>,
     files: Files,
     claims: BTreeMap<String, physical::Claim>,
     preview_blocked: bool,
@@ -46,6 +49,39 @@ struct References {
     vectors: BTreeMap<String, (DataFile, Vector)>,
     inherited_rows: i64,
     partition_fields: Option<BTreeMap<String, i32>>,
+}
+
+impl References {
+    fn delete_weight(&self) -> Result<usize, CatalogError> {
+        // Paths recur in the verified index, pending reads and mask map.
+        // The fixed charge covers tree nodes, claims, Sources and Rows.
+        let mut weight = 2048;
+        for (path, file) in self
+            .records
+            .iter()
+            .chain(self.vectors.iter().map(|(k, (f, _))| (k, f)))
+        {
+            weight += 2048
+                + 10 * path.len()
+                + file.equality_ids.len() * 4
+                + file.target.as_ref().map_or(0, String::len)
+                + 128 * file.partition.values.len();
+            for value in file.partition.values.values() {
+                weight += match value {
+                    PartitionValue::String(text) => text.len(),
+                    PartitionValue::Bytes(bytes) | PartitionValue::Fixed(bytes) => bytes.len(),
+                    PartitionValue::Decimal(number) => Vec::<u8>::try_from(number)
+                        .map_err(|_| invalid(path, "Invalid decimal partition"))?
+                        .len(),
+                    _ => 0,
+                };
+            }
+        }
+        for (_, vector) in self.vectors.values() {
+            weight += 4 * vector.location.len();
+        }
+        Ok(weight)
+    }
 }
 
 // Preserve spec order even for unknown summary fields. Missing or malformed
@@ -85,9 +121,9 @@ struct VerifiedManifest {
 
 // Resolve delete applicability inside each snapshot before checking
 // whether its replacement vectors preserve the parent's deleted rows.
-fn check_snapshot<'a>(
+fn check_snapshot<'a, 'b>(
     snapshot: &super::metadata::Snapshot,
-    paths: &BTreeMap<String, Manifest>,
+    paths: impl IntoIterator<Item = (&'b String, &'b Manifest)>,
     index: &'a BTreeMap<String, VerifiedManifest>,
     upper: i64,
 ) -> Result<BTreeMap<String, lineage::File<'a>>, CatalogError> {
@@ -226,7 +262,18 @@ pub(super) async fn verify(
     let mut verified =
         lineage::Verifier::new(&metadata.schemas, &metadata.partition_specs, cache.clone());
     let mut remaining = MAX_REFERENCES;
-    let mut files = Files::new();
+    let (mut receipt, mut history_prefix) =
+        prefix::Prefix::open(repository, layout, &root, metadata, &cache).await?;
+    let mut files = std::mem::take(&mut history_prefix.files);
+    for (path, descriptor) in std::mem::take(&mut history_prefix.manifests) {
+        index.insert(
+            path,
+            VerifiedManifest {
+                descriptor,
+                references: References::default(),
+            },
+        );
+    }
     let vectors = metadata.format_version == 3;
     let specs = vectors.then(|| metadata.partition_ids()).transpose()?;
     let first_lineage = metadata
@@ -244,17 +291,18 @@ pub(super) async fn verify(
     if vectors {
         snapshots.sort_by_key(|snapshot| snapshot.sequence_number);
     }
-    for snapshot in snapshots {
+    for snapshot in snapshots.into_iter().skip(history_prefix.count) {
         let location = &snapshot.manifest_list;
-        let paths = indexed(
+        let mut list = indexed(
             layout.store(),
             key(repository, layout, &root, location)?,
             location,
             Record::Manifest { preview: false },
             &cache,
         )
-        .await?
-        .manifests;
+        .await?;
+        history_prefix.observe(&mut receipt, location, &mut list);
+        let paths = list.manifests;
         for (path, &descriptor) in &paths {
             if descriptor.sequence > snapshot.sequence_number {
                 return Err(invalid(path, "Manifest sequence exceeds snapshot sequence"));
@@ -289,6 +337,7 @@ pub(super) async fn verify(
                 &cache,
             )
             .await?;
+            history_prefix.observe(&mut receipt, path, &mut references);
             // A cached manifest can be reused under different table metadata.
             // Resolve its field IDs against this table even on a cache hit.
             if let Some(specs) = &specs {
@@ -314,6 +363,9 @@ pub(super) async fn verify(
                 .ok_or_else(|| invalid(path, "Too many live Iceberg manifest entries"))?;
             for (location, length) in std::mem::take(&mut references.files) {
                 insert(&mut files, location, length)?;
+            }
+            if !vectors {
+                references = References::default();
             }
             index.insert(
                 path.clone(),
@@ -342,7 +394,19 @@ pub(super) async fn verify(
                 .await?;
         }
     }
-    drop(index);
+    if let Some(id) = receipt
+        && history_prefix.count < metadata.snapshots.len()
+        && files.len() + index.len() + history_prefix.count <= 16_384
+    {
+        history_prefix.manifests = index
+            .into_iter()
+            .map(|(path, m)| (path, m.descriptor))
+            .collect();
+        history_prefix.files = files.clone();
+        history_prefix.save(&cache, id, metadata).await;
+    } else {
+        drop(index);
+    }
     for statistics in metadata
         .statistics
         .iter()
@@ -532,8 +596,8 @@ async fn scan_manifests(
     root: &str,
     metadata: &TableMetadata,
     snapshot: &super::metadata::Snapshot,
-    (limit_files, cache): (usize, &Index),
-    select: impl FnOnce(&mut References, u64),
+    cache: &Index,
+    mut planner: Option<&mut scan::Planner>,
 ) -> Result<
     (
         BTreeMap<String, Manifest>,
@@ -558,8 +622,13 @@ async fn scan_manifests(
             "The snapshot uses encrypted or unsupported manifests",
         ));
     }
+    let limit_files = if planner.is_some() {
+        MAX_REFERENCES
+    } else {
+        PREVIEW_FILE_LIMIT
+    };
     let limit = || {
-        super::preview::unsupported(&format!(
+        unsupported(&format!(
             "The snapshot exceeds the {limit_files}-manifest or {limit_files}-file limit"
         ))
     };
@@ -575,21 +644,34 @@ async fn scan_manifests(
             return Err(invalid(path, "Invalid manifest sequence or partition spec"));
         }
     }
-    select(&mut manifests, stored_bytes);
+    if let Some(plan) = &mut planner {
+        plan.select(metadata, &mut manifests);
+    }
+    // A delete can apply to data in another manifest. Keep the complete
+    // selected set for that verifier, and the original browser preview cap.
+    let stream_data = planner.is_some() && manifests.manifests.values().all(|m| m.content == 0);
+    let byte_limit = if stream_data {
+        128 << 20
+    } else {
+        PREVIEW_STORED_MANIFEST_BYTES
+    };
+    // Delete verification joins records across manifests. Charge both
+    // per-file working state and variable-width partition and path data.
+    let mut retained = 32usize << 20;
+    for descriptor in manifests.manifests.values() {
+        if descriptor.size > PREVIEW_MANIFEST_BYTES || descriptor.size > byte_limit - stored_bytes {
+            return Err(unsupported("The snapshot exceeds the manifest byte limit"));
+        }
+        stored_bytes += descriptor.size;
+    }
     let mut index = BTreeMap::new();
     let mut count = 0;
-    for (location, &descriptor) in &manifests.manifests {
-        let size = descriptor.size;
-        if size > PREVIEW_MANIFEST_BYTES || size > PREVIEW_STORED_MANIFEST_BYTES - stored_bytes {
-            return Err(super::preview::unsupported(
-                "The snapshot exceeds the manifest byte limit",
-            ));
-        }
-        stored_bytes += size;
+    let mut paths = BTreeMap::new();
+    let mut pages = stream::iter(manifests.manifests).map(|(location, descriptor)| async move {
         let entries = indexed(
             layout.store(),
-            key(repository, layout, root, location)?,
-            location,
+            key(repository, layout, root, &location)?,
+            &location,
             Record::File {
                 vectors: format_version == 3,
                 manifest: descriptor,
@@ -603,10 +685,19 @@ async fn scan_manifests(
                 "The snapshot uses encrypted files or data outside the supported Parquet format",
             ));
         }
-        check_partition(location, descriptor, &entries, &specs)?;
+        Ok::<_, CatalogError>((location, descriptor, entries))
+    }).buffered(if stream_data { 2 } else { 1 }).boxed();
+    while let Some((location, descriptor, entries)) = pages.try_next().await? {
+        check_partition(&location, descriptor, &entries, &specs)?;
         count += entries.claims.len() + entries.vectors.len();
         if count > limit_files {
             return Err(limit());
+        }
+        if planner.is_some() && !stream_data {
+            let weight = entries.delete_weight()?;
+            retained = retained.checked_sub(weight).ok_or_else(|| {
+                unsupported("Query exceeds the delete-aware manifest memory budget")
+            })?;
         }
         index.insert(
             location.clone(),
@@ -615,8 +706,20 @@ async fn scan_manifests(
                 references: entries,
             },
         );
+        if stream_data && let Some(plan) = &mut planner {
+            let live = check_snapshot(
+                snapshot,
+                std::iter::once((&location, &descriptor)),
+                &index,
+                metadata.next_row_id.unwrap_or(i64::MAX),
+            )?;
+            plan.page(repository, layout, root, metadata, live)?;
+            index.clear();
+        } else {
+            paths.insert(location, descriptor);
+        }
     }
-    Ok((manifests.manifests, index))
+    Ok((paths, index))
 }
 
 pub(super) async fn preview_files(
@@ -633,8 +736,8 @@ pub(super) async fn preview_files(
         root,
         metadata,
         snapshot,
-        (PREVIEW_FILE_LIMIT, &Index::default()),
-        |_, _| {},
+        &Index::default(),
+        None,
     )
     .await?;
     let upper = metadata.next_row_id.unwrap_or(i64::MAX);
@@ -791,7 +894,7 @@ async fn indexed(
     } else {
         MAX_AVRO_BYTES
     };
-    let (references, size, hit) = cache
+    let (mut references, size, hit, version) = cache
         .load(
             store,
             &path,
@@ -811,6 +914,7 @@ async fn indexed(
             "Object size differs from Iceberg metadata",
         ));
     }
+    references.version = version;
     if hit {
         cache.version_hit(size);
     }

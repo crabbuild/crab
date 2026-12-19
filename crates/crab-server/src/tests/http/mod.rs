@@ -453,8 +453,10 @@ impl Harness {
     pub(crate) async fn with_query_fleet(
         client: Arc<crate::cells::CellClient>,
         fleet: crate::iceberg::scheduler::Fleet,
+        store: Store,
     ) -> Self {
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        // All hosts share the same resolved fixture transport.
+        let store = store.with_target_identity(*blake3::hash(Uuid::now_v7().as_bytes()).as_bytes());
         Self::keyed(
             "query-fleet",
             store,

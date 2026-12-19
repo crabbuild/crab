@@ -41,6 +41,8 @@ use crate::{
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergQuery"))]
 pub(crate) struct Request {
+    #[serde(skip)]
+    pub(super) background: bool,
     request_id: Uuid,
     rev: String,
     inputs: Vec<Source>,
@@ -71,6 +73,15 @@ pub(crate) struct IcebergQueryInput<'a> {
 pub(crate) use super::dependencies::scan::Metrics;
 
 impl Request {
+    fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now()
+            + Duration::from_secs(if self.background {
+                super::scan_plan::BACKGROUND_SECONDS
+            } else {
+                45
+            })
+    }
+
     fn tables(&self) -> Result<Vec<(TableName, Option<i64>)>, CatalogError> {
         self.inputs
             .iter()
@@ -105,8 +116,9 @@ pub(super) async fn execute(
     Extension(principal): Extension<Principal>,
     Path(address): Path<(String, String)>,
     axum::extract::Query(Options { background }): axum::extract::Query<Options>,
-    Json(request): Json<Request>,
+    Json(mut request): Json<Request>,
 ) -> Result<Response, CatalogError> {
+    request.background = background;
     let started = tokio::time::Instant::now();
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     let principal = access::require(&server, &repository, &principal).await?;
@@ -155,26 +167,11 @@ pub(super) async fn execute(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
-    // Local execution shares the node with peer and recovery workers. A
-    // pressured node must not convert refused remote work into more local load.
-    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
-        return Err(busy());
-    }
     let ticket = server
         .iceberg
         .coordinators
         .enter(account, repository.organization)?;
-    let permit = tokio::time::timeout(
-        Duration::from_secs(2),
-        server.iceberg.queries.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| busy())?
-    .map_err(|_| busy())?;
-    if server.iceberg.pressure.stalled() || !server.accepts_query_work() {
-        return Err(busy());
-    }
-    let bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
+    let (permit, bulk) = ticket.acquire(&server, background).await?;
     ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
@@ -190,11 +187,11 @@ pub(super) async fn execute(
     let task = server.receives.spawn(timing::scope(started, async move {
         Phase::Admit.end();
         let _bulk = bulk;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let deadline = request.deadline();
         let candidate = tokio::select! {
             _ = cancel.cancelled() => return Err(busy()),
             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-            opened = Pinned::open(&catalog) => opened,
+            opened = Pinned::at(&catalog, &catalog.reference, background) => opened,
         };
         // Resolve first so admission and commit binding share one Cell
         // transaction. No table lookup can precede the winning binding.
@@ -247,7 +244,7 @@ pub(super) async fn execute(
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(busy()),
                         _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-                        reader = Pinned::at(&catalog, &commit) => reader?,
+                        reader = Pinned::at(&catalog, &commit, background) => reader?,
                     }
                 }
                 _ => candidate?,
@@ -277,7 +274,9 @@ pub(super) async fn execute(
             };
             let (outcome, _) =
                 batch::submit(&catalog.server, &catalog.repository, input, || Ok(window)).await?;
-            if outcome != Outcome::Accepted {
+            if scheduler::shuffle::reclaim(&catalog.repository, lease.request, outcome).await
+                != Outcome::Accepted
+            {
                 return Err(busy());
             }
             let output = result?;
@@ -338,6 +337,52 @@ pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
     Ok(())
 }
 
+// Only repeat read-only Cell lookups during transient unavailability.
+// Mutations have a separate identity-bound retry in the Cell client.
+pub(super) async fn read<Q: crate::cells::application::Read>(
+    server: &Server,
+    repo: &Repository,
+    input: Q::Input,
+) -> Result<Q::Output, CatalogError>
+where
+    Q::Input: Clone,
+{
+    let cell = app::repository_cell(server, repo).map_err(super::app_failure)?;
+    let attempt = || cell.client.query::<Q>(&cell.target, None, input.clone());
+    let mut result = attempt().await;
+    if matches!(result, Err(crate::cells::Error::Unavailable)) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for delay in [250, 1000] {
+            // Closed ingress belongs to a draining or fenced node. Only
+            // another owner can recover it, so stop retrying on this client.
+            if cell.client.is_closed() {
+                break;
+            }
+            let retry = async {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                if cell.client.is_closed() {
+                    return Err(crate::cells::Error::Unavailable);
+                }
+                attempt().await
+            };
+            result = tokio::select! {
+                biased;
+                _ = server.cancellation.cancelled() => return Err(busy()),
+                _ = tokio::time::sleep_until(deadline) => break,
+                value = retry => value,
+            };
+            if !matches!(result, Err(crate::cells::Error::Unavailable)) {
+                break;
+            }
+        }
+    }
+    if matches!(result, Err(crate::cells::Error::Unavailable)) {
+        tracing::warn!(repository=%repo.id, operation=Q::ID, closed=cell.client.is_closed(),
+            "Iceberg Cell read unavailable");
+    }
+    app::query_output(result).map_err(super::app_failure)
+}
+
 pub(super) async fn change(
     server: &Server,
     repo: &Repository,
@@ -348,7 +393,7 @@ pub(super) async fn change(
         Ok(batch::Window::default())
     })
     .await?;
-    Ok(outcome)
+    Ok(scheduler::shuffle::reclaim(repo, attempt.request, outcome).await)
 }
 
 fn accepted(outcome: Outcome) -> Result<Outcome, CatalogError> {
@@ -377,7 +422,12 @@ async fn run(
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Failure::Catalog(busy())),
-        _ = tokio::time::sleep_until(deadline) => Err(Failure::Catalog(busy())),
+        _ = tokio::time::sleep_until(deadline) => {
+            tracing::warn!(repository=%catalog.repository.id, request=%lease.request,
+                background=request.background, "Iceberg execution deadline reached");
+            Err(Failure::Catalog(CatalogError::Unavailable("Table query execution deadline reached".into())))
+        },
+        error = scheduler::maintain(catalog,lease,true), if request.background => Err(error.into()),
         error = reader.expired() => Err(error.into()),
         result = async {
             let prepared = Prepared::open(catalog, &reader, request).await?;
@@ -424,7 +474,8 @@ pub(super) async fn persisted(
     // the scheduling browser session or the maintenance worker's write ceiling.
     let actor = Principal::table_query(repo.id, job.actor.clone());
     let principal = access::require(server, repo, &actor).await?;
-    let request = serde_json::from_str(&job.request).map_err(|_| busy())?;
+    let mut request: Request = serde_json::from_str(&job.request).map_err(|_| busy())?;
+    request.background = job.background;
     Ok((
         Catalog {
             server: server.clone(),
@@ -461,8 +512,8 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
     };
     let result = async {
         let (catalog, request) = persisted(server, repo, &job).await?;
-        let reader = Pinned::open(&catalog).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
+        let deadline = request.deadline();
         let output = run(
             &catalog,
             reader,
@@ -520,8 +571,13 @@ impl Logical {
         authorize(catalog).await?;
         Phase::Authorize.end();
         let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-        let statement =
-            super::tree::canonical(&(&request.sql, aliases, super::scan_plan::InputKind::Iceberg))?;
+        use super::scan_plan::InputKind;
+        let kind = if request.background {
+            InputKind::BackgroundIceberg
+        } else {
+            InputKind::Iceberg
+        };
+        let statement = super::tree::canonical(&(&request.sql, aliases, kind))?;
         let schemas = bindings
             .iter()
             .map(|b| b.schema_bytes())
@@ -541,6 +597,9 @@ impl Logical {
 
     pub fn fingerprint(&self) -> Result<String, CatalogError> {
         let mut hash = blake3::Hasher::new();
+        // Page-bound mappers and reducers also need the bucket protocol
+        // version. They do not reconstruct the coordinator's physical plan.
+        hash.update(b"weighted-groups-lz4-v4");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {
@@ -558,13 +617,29 @@ impl Prepared {
     ) -> Result<Self, Failure> {
         let (plan, bindings) = Logical::bind(catalog, reader, request).await?;
         // Both inputs share one retained Git view but independent I/O budgets.
-        let inputs = futures_util::future::try_join_all(
+        let mut inputs = futures_util::future::try_join_all(
             bindings
                 .into_iter()
                 .zip(&plan.plans)
-                .map(|(bound, scan)| reader.scan(bound, scan)),
+                .map(|(bound, scan)| reader.scan(bound, scan, None)),
         )
         .await?;
+        if let [left, right] = inputs.as_mut_slice()
+            && plan.plans.iter().all(|p| p.join_key.is_some())
+        {
+            left.scan.join_limit(&right.scan);
+            right.scan.join_limit(&left.scan);
+        }
+        if let [input] = inputs.as_mut_slice()
+            && plan.plans[0].additive
+            && plan.plans[0].exchange.is_none()
+            && catalog.server.iceberg.fleet.is_some()
+        {
+            input
+                .scan
+                .split_groups(catalog.repository.layout.store())
+                .await?;
+        }
         Phase::Manifests.end();
         authorize(catalog).await?;
         Phase::Authorize.end();
@@ -573,9 +648,6 @@ impl Prepared {
 
     pub fn fingerprint(&self) -> Result<String, CatalogError> {
         let mut hash = blake3::Hasher::new();
-        // Placement and bucket encoding must agree before reusing a slot
-        // written by a different process.
-        hash.update(b"weighted-files-lz4-v1");
         hash.update(self.plan.fingerprint()?.as_bytes());
         for input in &self.inputs {
             hash.update(&super::tree::canonical(&(
@@ -703,15 +775,39 @@ impl Worker {
         operation: Operation,
         local: Option<&[u8]>,
         parts: &[Part],
+        source: Option<(&Catalog, Uuid)>,
     ) -> Result<Vec<u8>, CatalogError> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
+        // Reserve the worst skew before feeding the reducer. Its worker
+        // streams private IPC files separately from DataFusion spill.
+        let _reservation = if let Some((catalog, _)) = source {
+            let bytes = (parts.len() * super::scan_plan::MAP_BYTES) as u64;
+            Some(
+                catalog
+                    .server
+                    .local_staging
+                    .create(bytes, &catalog.server.cancellation)
+                    .await
+                    .map_err(|_| busy())?,
+            )
+        } else {
+            None
+        };
         self.send(&super::tree::canonical(&operation)?).await?;
         if let Some(bytes) = local {
             self.send(bytes).await?;
         }
         for part in parts {
-            self.send(&STANDARD.decode(&part.data).map_err(|_| busy())?)
-                .await?;
+            if let Some((id, offset, block)) = &part.external {
+                let (catalog, request) = source.ok_or_else(busy)?;
+                let bytes =
+                    scheduler::shuffle::read(&catalog.repository, request, *id, *offset, block)
+                        .await?;
+                self.send(&bytes).await?;
+            } else {
+                self.send(&STANDARD.decode(&part.data).map_err(|_| busy())?)
+                    .await?;
+            }
         }
         self.control(DONE).await?;
         self.output().await
@@ -744,7 +840,13 @@ impl Worker {
             Phase::Read.end();
             self.send(&bytes).await?;
         }
-        self.output().await
+        let limit = match operation {
+            Operation::Map { partitions, .. } => {
+                (super::scan_plan::MAP_BYTES + 8 * partitions) as u64
+            }
+            _ => MAX_RESULT,
+        };
+        self.output_limited(limit).await
     }
 
     pub(crate) async fn request(&mut self) -> Result<Option<u8>, CatalogError> {
@@ -763,13 +865,17 @@ impl Worker {
     }
 
     pub(crate) async fn output(&mut self) -> Result<Vec<u8>, CatalogError> {
+        self.output_limited(MAX_RESULT).await
+    }
+
+    async fn output_limited(&mut self, limit: u64) -> Result<Vec<u8>, CatalogError> {
         let mut output = Vec::new();
         (&mut self.stdout)
-            .take(MAX_RESULT + 1)
+            .take(limit + 1)
             .read_to_end(&mut output)
             .await
             .map_err(|_| busy())?;
-        if output.is_empty() || output.len() as u64 > MAX_RESULT {
+        if output.is_empty() || output.len() as u64 > limit {
             return Err(busy());
         }
         self.exit().await?;

@@ -65,18 +65,23 @@ pub(in crate::iceberg) async fn read(
     Path(address): Path<(String, String)>,
     Query(selection): Query<Selection>,
 ) -> Result<Response, CatalogError> {
+    let started = std::time::Instant::now();
     let repo = app::repository(&server, &principal, &address).map_err(super::super::app_failure)?;
+    // Bound waiting polls before any Cell lookups, independently of workers.
+    let _ticket = server.iceberg.admit()?;
+    let permit = read_admission::acquire_history(&server)
+        .await
+        .map_err(|reason| {
+            tracing::warn!(repository=%repo.id, %reason, "SQL history admission failed");
+            CatalogError::Unavailable("SQL history read capacity is busy. Retry shortly.".into())
+        })?;
+    let admitted = std::time::Instant::now();
     let principal = access::require(&server, &repo, &principal).await?;
     let actor = app::actor(&principal).map_err(super::super::app_failure)?;
     let key = owner(&repo, &actor)?;
-    let _permit = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
-    let cell = app::repository_cell(&server, &repo).map_err(super::super::app_failure)?;
-    let (runs, ipc) = app::query_output(
-        cell.client
-            .query::<History>(&cell.target, None, (key, selection.result))
-            .await,
-    )
-    .map_err(super::super::app_failure)?;
+    let checked = std::time::Instant::now();
+    let (runs, ipc) = super::read::<History>(&server, &repo, (key, selection.result)).await?;
+    let loaded = std::time::Instant::now();
     authorize(&Catalog {
         server,
         repository: repo,
@@ -84,9 +89,26 @@ pub(in crate::iceberg) async fn read(
         reference: String::new(),
     })
     .await?;
+    let finished = std::time::Instant::now();
+    let timing = format!(
+        "admit;dur={:.3},access;dur={:.3},history;dur={:.3},authorize;dur={:.3}",
+        (admitted - started).as_secs_f64() * 1000.0,
+        (checked - admitted).as_secs_f64() * 1000.0,
+        (loaded - checked).as_secs_f64() * 1000.0,
+        (finished - loaded).as_secs_f64() * 1000.0,
+    );
+    let deliver = |response| {
+        let response = (
+            Extension(crate::server::http::HandlerTiming { started, finished }),
+            [("server-timing", timing)],
+            response,
+        )
+            .into_response();
+        read_admission::retain(response, permit)
+    };
     let no_store = (header::CACHE_CONTROL, "no-store");
     if selection.result.is_none() {
-        return Ok(([no_store], Json(runs)).into_response());
+        return Ok(deliver(([no_store], Json(runs)).into_response()));
     }
     let missing = || {
         CatalogError::NotFound("No completed background result is retained for this account".into())
@@ -98,20 +120,22 @@ pub(in crate::iceberg) async fn read(
     if bytes.len() != run.result_bytes {
         return Err(busy());
     }
-    Ok((
-        [
-            (header::CACHE_CONTROL.as_str(), "no-store"),
-            (
-                header::CONTENT_TYPE.as_str(),
-                "application/vnd.apache.arrow.stream",
-            ),
-            ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
-            (
-                "x-crab-table-inputs",
-                run.inputs.as_deref().ok_or_else(busy)?,
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(deliver(
+        (
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store"),
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/vnd.apache.arrow.stream",
+                ),
+                ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
+                (
+                    "x-crab-table-inputs",
+                    run.inputs.as_deref().ok_or_else(busy)?,
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+    ))
 }

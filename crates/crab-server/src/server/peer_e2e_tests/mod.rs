@@ -242,8 +242,9 @@ impl Host {
     }
 
     pub(crate) async fn stop(self, mode: ShutdownMode) {
-        let NodeOutcome::Stopped(report) = self.cells.node.shutdown(mode).await.unwrap() else {
-            panic!("node was fenced");
+        let outcome = self.cells.node.shutdown(mode).await.unwrap();
+        let NodeOutcome::Stopped(report) = outcome else {
+            panic!("{} did not drain: {outcome:?}", self.cells.owner.name);
         };
         crate::cells::runtime::finish_shutdown(NodeOutcome::Stopped(report)).unwrap();
         self.stop.cancel();
@@ -272,12 +273,20 @@ async fn cellar_routes_repository_commands_over_mutual_tls_and_restores_after_ow
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated RustFS test bucket and CRAB_HTTP_CELL_TEST_* settings"]
 async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
+    let local = tempfile::TempDir::new().unwrap();
+    let buckets = rustfs_buckets();
+    qualify_handoff(local.path(), buckets(), crate::CellDurabilityMode::Fleet).await;
+}
+
+// Give each load fixture a unique namespace and each node independent
+// data and lease clients, matching the server's fleet transport pools.
+fn rustfs_buckets() -> impl Fn() -> (Bucket, Bucket) {
     let bucket = std::env::var("CRAB_HTTP_CELL_TEST_BUCKET").unwrap();
     let endpoint = std::env::var("CRAB_HTTP_CELL_TEST_ENDPOINT").unwrap();
     let prefix = std::env::var("CRAB_HTTP_CELL_TEST_PREFIX").unwrap();
     assert!(!prefix.trim_matches('/').is_empty());
     let specification = format!("s3://{bucket}/{prefix}/cellar-{}", Uuid::now_v7());
-    let open = || {
+    let open = move || {
         Bucket::open(
             &specification,
             Some(&endpoint),
@@ -287,9 +296,7 @@ async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
         )
         .unwrap()
     };
-    let buckets = (open(), open());
-    let local = tempfile::TempDir::new().unwrap();
-    qualify_handoff(local.path(), buckets, crate::CellDurabilityMode::Fleet).await;
+    move || (open(), open())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -543,25 +550,38 @@ pub(crate) async fn query_cluster(
     peer_memory: &[u64],
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    query_cluster_on(peer_memory, store, false, run).await;
+}
+
+pub(crate) async fn query_cluster_on(
+    peer_memory: &[u64],
+    store: crab_storage::Store,
+    rustfs: bool,
+    run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
+) {
     let local = tempfile::tempdir().unwrap();
-    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+    let buckets: Box<dyn Fn() -> (Bucket, Bucket) + Send + Sync> = if rustfs {
+        Box::new(rustfs_buckets())
+    } else {
+        let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+        Box::new(move || (bucket.clone(), bucket.clone()))
+    };
     let files = crate::tests::tls::IdentityFiles::generate();
-    let mode = crate::CellDurabilityMode::Object;
-    let first = Host::start(
-        local.path(),
-        "query-owner",
-        &files,
-        (bucket.clone(), bucket.clone()),
-        mode,
-    )
-    .await;
+    let mode = if rustfs {
+        crate::CellDurabilityMode::Fleet
+    } else {
+        crate::CellDurabilityMode::Object
+    };
+    let first = Host::start(local.path(), "query-owner", &files, buckets(), mode).await;
     let fleet = crate::iceberg::scheduler::Fleet::new(
         first.cells.fleet.clone(),
         first.cells.owner.clone(),
         first.transport.stream_http.clone(),
     );
     let harness =
-        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet).await;
+        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet, store)
+            .await;
     let mut hosts = Vec::new();
     for (i, &memory) in peer_memory.iter().enumerate() {
         hosts.push(
@@ -569,7 +589,7 @@ pub(crate) async fn query_cluster(
                 local.path(),
                 &format!("query-worker-{i}"),
                 &files,
-                (bucket.clone(), bucket.clone()),
+                buckets(),
                 mode,
                 Some((
                     harness.server.catalog.as_ref().unwrap().root().clone(),
@@ -579,9 +599,22 @@ pub(crate) async fn query_cluster(
             .await,
         );
     }
-    run(harness, &mut hosts).await;
+    // An HTTP assertion can unwind with a background scan still running.
+    // Drain tracked work before its Cellar owner so a teardown cancellation
+    // cannot obscure the original request failure.
+    use futures_util::FutureExt;
+    let server = harness.server.clone();
+    let result = std::panic::AssertUnwindSafe(run(harness, &mut hosts))
+        .catch_unwind()
+        .await;
+    server.cancellation.cancel();
+    server.receives.close();
+    server.receives.wait().await;
     for peer in hosts {
         peer.stop(ShutdownMode::Preserve).await;
     }
     first.stop(ShutdownMode::Preserve).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

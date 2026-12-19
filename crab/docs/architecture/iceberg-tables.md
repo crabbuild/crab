@@ -225,8 +225,7 @@ The fixture reads 16 partitions at the
 snapshot after a v3 delete and excludes an insert made after that snapshot.
 It exercises the operator path. The separate
 [native check](iceberg-query.md#native-distributed-execution) exercises
-DataFusion on up to four Crab replicas.
-
+DataFusion on up to 16 Crab replicas for additive scalar scans and up to four for exchanges.
 The engine gate exercises a one-partition selection across 34 files, a
 delete-bearing rewrite with stable row identity and a nested decimal join.
 For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)
@@ -855,6 +854,16 @@ supplies access to referenced tables.
   path and parser context. Missing versions, [S3 null versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/AddingObjectstoVersionSuspendedBuckets.html)
   and ambiguous routes require a fresh bounded GET. Membership is checked
   separately for each snapshot.
+- **Incremental v2 publication.** On versioned storage, the server caches
+  the combined manifest descriptors and file sizes for a verified sequence
+  of snapshots. It matches the storage target, table root and digest of the
+  entire retained prefix and confirms every list and manifest version and
+  size with up to 16 concurrent HEADs. Only the suffix needs a new walk.
+  Changed versions, reordered history or expiration require fresh verification.
+  The same 4 MiB cache entry limit applies. This saves parsing and merging
+  repeated descriptors. HEAD costs still grow with distinct metadata objects.
+  Statistics and current file inventory are always checked. V3 uses the
+  complete lineage verifier.
 - **Physical verification reuse.** The same index stores compressed row
   IDs, update sequences and deletion masks for Parquet and Avro data.
   On a hit, Crab confirms the current version and size of the data file
@@ -1084,8 +1093,13 @@ Settings bind to the repository's ownership and storage placement.
   metadata and keep their snapshots.
 - **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
   up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
-  Planning allows one list up to 32 MiB and up to 128 manifests totaling
-  32 MiB. The planner skips a group over budget before fetching manifests.
+  Planning allows one list up to 32 MiB and 32 MiB of manifests combined.
+  A bounded pass considers up to 4,096 live files and at most 4,224 records
+  in an Avro container. It selects the smallest files first. Files outside
+  the batch become existing entries with the original snapshot, data and
+  file sequences. The planner skips a partial rewrite if it cannot resolve
+  those identities. The new manifest omits optional per-file statistics.
+  A later run can compact the next group.
   A cold list and two manifests cost three GETs. On a versioned store,
   unchanged cached projections cost three HEADs with zero body bytes.
   The planner still reads selected data and publication verifies the result.
@@ -1098,7 +1112,9 @@ Settings bind to the repository's ownership and storage placement.
   and annotated tags, historical checkpoint refs available to restore, and
   all commits reachable from them. It follows table
   pointers, metadata logs, every retained Iceberg snapshot's manifest closure,
-  statistics, and delete files. It verifies each immutable path once per sweep.
+  statistics, and delete files. It checks every referenced path but only
+  retains candidate data paths in memory. Logs distinguish aged bytes pinned
+  by references from orphan bytes in inactive tables, before reader deferral.
   A traversal or read failure prevents file collection. An active retained Git
   reader defers table deletion for that sweep.
 - **Uploads** share the repository GC writer fence at promotion. Each PUT,

@@ -325,3 +325,66 @@ async fn reject_damaged_promotion(h: &Harness, alice: &str) {
         Some(root.as_str())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_v2_append_rechecks_retained_versions_and_inventory() {
+    use crate::iceberg::{dependencies, metadata::TableMetadata};
+    let provider = Arc::new(Provider::default());
+    let store = Store::new(provider.clone()).with_target_identity([3; 32]);
+    let layout = crab_storage::StoreLayout::new(store.clone(), "v2-history".into());
+    let repo = Uuid::now_v7();
+    let request = serde_json::from_value(create("events")).unwrap();
+    let mut table = TableMetadata::create(repo, Uuid::now_v7(), &request, 1).unwrap();
+    let root = table.location.clone();
+    let object = |location: &str| dependencies::key(repo, &layout, &root, location).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let verify = async |table: &TableMetadata| {
+        dependencies::verify(repo, &layout, table, Some(&cache)).await
+    };
+    for i in 1..=3 {
+        let data = format!("{root}/data/{i}.parquet");
+        let manifest = format!("{root}/metadata/{i}.avro");
+        let list = format!("{root}/metadata/list-{i}.avro");
+        let parquet = parquet_rows(&[i]);
+        let entries = manifest_bytes(&[(&data, 1, 0, parquet.len() as i64)]);
+        let descriptors = manifest_list(&[(&manifest, entries.len() as i64, 0)], false, i, 0);
+        for (location, bytes) in [(&data, parquet), (&manifest, entries), (&list, descriptors)] {
+            store.put(&object(location), bytes.into()).await.unwrap();
+        }
+        table.snapshots.push(serde_json::from_value(json!({
+            "snapshot-id":i,"sequence-number":i,"timestamp-ms":i,"manifest-list":list,"summary":{"operation":"append"}
+        })).unwrap());
+        provider.take_requests();
+        verify(&table).await.unwrap();
+        assert_eq!(provider.take_requests(), (2, 3 * i as usize - 2));
+        dependencies::verify(repo, &layout, &table, None)
+            .await
+            .unwrap();
+        assert_eq!(provider.take_requests(), (2 * i as usize, i as usize));
+        // Evict individual projections. Only the combined history receipt
+        // should be needed for the next append.
+        rusqlite::Connection::open(&cache)
+            .unwrap()
+            .execute(
+                "DELETE FROM manifests WHERE id < (SELECT MAX(id) FROM manifests)",
+                [],
+            )
+            .unwrap();
+    }
+    let old = object(&format!("{root}/metadata/1.avro"));
+    let bytes = store.get_with_etag_bounded(&old, 1 << 20).await.unwrap().0;
+    store
+        .inner()
+        .put(&old, vec![0; bytes.len()].into())
+        .await
+        .unwrap();
+    assert!(verify(&table).await.is_err());
+    store.inner().put(&old, bytes.into()).await.unwrap();
+    verify(&table).await.unwrap();
+    store
+        .delete(&object(&format!("{root}/data/1.parquet")))
+        .await
+        .unwrap();
+    assert!(verify(&table).await.is_err());
+}

@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(unix)]
+mod scale;
 use apache_avro::{Schema, Writer, types::Value as Avro};
 use std::sync::Arc;
 
@@ -558,6 +561,7 @@ fn manifest_list_at(
             {"name":"content","type":"int"},
             {"name":"partition_spec_id","type":"int"},
             {"name":"sequence_number","type":"long"},
+            {"name":"added_snapshot_id","type":"long"},
             {"name":"first_row_id","type":["null","long"]}
         ]
     }"#,
@@ -572,6 +576,7 @@ fn manifest_list_at(
                 ("content", Avro::Int(content)),
                 ("partition_spec_id", Avro::Int(spec_id)),
                 ("sequence_number", Avro::Long(sequence)),
+                ("added_snapshot_id", Avro::Long(sequence)),
                 (
                     "first_row_id",
                     if let Some(first) = first
@@ -648,6 +653,10 @@ fn parquet_rows(ids: &[i64]) -> Vec<u8> {
 }
 
 fn parquet_columns(schema: &str, columns: &[&[i64]]) -> Vec<u8> {
+    parquet_groups(schema, &[columns])
+}
+
+fn parquet_groups(schema: &str, groups: &[&[&[i64]]]) -> Vec<u8> {
     use parquet::{
         data_type::Int64Type, file::writer::SerializedFileWriter,
         schema::parser::parse_message_type,
@@ -655,16 +664,18 @@ fn parquet_columns(schema: &str, columns: &[&[i64]]) -> Vec<u8> {
     let schema = parse_message_type(schema).unwrap();
     let mut writer =
         SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
-    let mut group = writer.next_row_group().unwrap();
-    for values in columns {
-        let mut column = group.next_column().unwrap().unwrap();
-        column
-            .typed::<Int64Type>()
-            .write_batch(values, None, None)
-            .unwrap();
-        column.close().unwrap();
+    for &columns in groups {
+        let mut group = writer.next_row_group().unwrap();
+        for values in columns {
+            let mut column = group.next_column().unwrap().unwrap();
+            column
+                .typed::<Int64Type>()
+                .write_batch(values, None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
     }
-    group.close().unwrap();
     writer.into_inner().unwrap()
 }
 

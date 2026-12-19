@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InputKind {
     Iceberg,
+    BackgroundIceberg,
     Dataset,
     FullDataset { rows: u64 },
 }
@@ -22,6 +23,9 @@ impl InputKind {
     }
 }
 
+// Leave one minute between the worker CPU, peer wall and coordinator
+// limits. The outer limit fits inside a fresh UUID's 15-minute retry pin.
+pub(crate) const BACKGROUND_SECONDS: u64 = 12 * 60;
 pub(crate) const SPILL_BYTES: u64 = 512 << 20;
 pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 
@@ -46,6 +50,10 @@ pub(crate) struct ScanPlan {
     pub additive: bool,
     pub reductions: Vec<(String, Reduction)>,
     pub exchange: Option<String>,
+    // The partial IPC schema differs from raw rows. Include the key index
+    // in the persisted plan fingerprint so attempts cannot mix encodings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_key: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +87,10 @@ pub(crate) enum Comparison {
     Ge,
 }
 
-pub(crate) const BUCKET_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_SLOTS: usize = 16;
+// Buckets borrow from a single mapper allowance. Width changes the
+// number of streams and never multiplies the mapper's working set.
+pub(crate) const MAP_BYTES: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {

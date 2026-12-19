@@ -265,6 +265,26 @@ async fn assert_table_sweep(origin: Arc<dyn ObjectStore>) {
     assert!(layout.store().head(&uploading).await.is_ok());
     assert!(layout.store().head(&young).await.is_ok());
 
+    // Later sweeps may reclaim newly aged garbage without disturbing either
+    // a tag-only file or identical content retried on the active table.
+    provider.age(std::slice::from_ref(&young));
+    for expected in [1, 0] {
+        let outcome = super::super::run_repo_remote_gc(
+            &GcArgs::default(),
+            &store,
+            &router,
+            &HashSet::new(),
+            &cancel,
+            Duration::from_secs(3600),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.table_objects_deleted, expected);
+        assert!(layout.store().head(&young).await.is_err());
+        assert!(layout.store().head(&uploading).await.is_ok());
+    }
+
     let repository = view(&layout)
         .await
         .git_repository_from_store(

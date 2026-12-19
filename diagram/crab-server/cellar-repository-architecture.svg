@@ -28,7 +28,7 @@
   <text x="36" y="48" class="title" text-anchor="start">One repository, three storage responsibilities</text>
   <text x="36" y="75" class="subtitle" text-anchor="start">The catalog resolves the public name. Its repository UUID selects the collaboration Cell.</text>
   <rect x="306" y="319" width="854" height="316" rx="12" fill="#101d32" stroke="#34d399" stroke-width="1.4" stroke-dasharray="7 5"/>
-  <text x="735" y="346" class="region" text-anchor="start" fill="#34d399">CELLAR 0.2.2  /  EMBEDDED IN CRAB SERVER</text>
+  <text x="735" y="346" class="region" text-anchor="start" fill="#34d399">CELLAR 0.2.4  /  EMBEDDED IN CRAB SERVER</text>
   <path d="M258 162 H322" fill="none" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#cyan)"/>
   <path d="M630 151 H735" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
   <path d="M630 184 H675 V261 H735" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>

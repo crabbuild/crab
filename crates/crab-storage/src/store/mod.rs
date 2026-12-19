@@ -159,7 +159,9 @@ pub struct Store {
     /// `inner` because `ObjectStore` does not expose `as_any`, so we
     /// cannot downcast after the fact.
     signer: Option<Arc<dyn object_store::signer::Signer>>,
-    pub(crate) checksum_client: Option<reqwest::Client>,
+    // Like CdnTransport, keep the HTTP pool out of downstream Send + Sync proofs.
+    pub(crate) checksum_head:
+        Option<Arc<dyn Fn(url::Url) -> reqwest::RequestBuilder + Send + Sync>>,
     read_wrapped: bool,
     /// Low-level provider handle with stable explicit upload IDs.
     ///
@@ -235,7 +237,7 @@ impl Store {
             native_cdn_origin: None,
             immutable_write_verification: ImmutableWriteVerification::ReadbackRequired,
             signer: None,
-            checksum_client: None,
+            checksum_head: None,
             read_wrapped: false,
             multipart: None,
             multipart_identity: None,
@@ -289,7 +291,7 @@ impl Store {
             native_cdn_origin: None,
             immutable_write_verification: ImmutableWriteVerification::ReadbackRequired,
             signer: None,
-            checksum_client: None,
+            checksum_head: None,
             read_wrapped: false,
             multipart: None,
             multipart_identity: None,

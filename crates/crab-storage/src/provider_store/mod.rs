@@ -573,7 +573,7 @@ pub fn build_s3_transfer_store(bucket: &str, region: Option<&str>) -> Result<Sto
                 },
             )
         })?;
-    store.checksum_client = Some(client);
+    store.checksum_head = Some(Arc::new(move |url| client.head(url)));
     Ok(store)
 }
 
