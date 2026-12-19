@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,10 +19,10 @@ for (const outcome of ["published", "failed"] as const) test(`discard quit drain
   git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Save shutdown fixture"]);
   const index = readFileSync(path.join(source, ".git/index"));
   const admitted = "ADMITTED_UTF8_🦀_café", discarded = "DISCARD_THIS_LATER_BUFFER";
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
@@ -83,7 +84,7 @@ for (const outcome of ["published", "failed"] as const) test(`discard quit drain
   } finally {
     if (application) {
       await application.evaluate(() => (globalThis as typeof globalThis & { saveShutdown?: { release: () => void } }).saveShutdown?.release()).catch(() => {});
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     writeFileSync(test.info().outputPath("application-stderr.log"), stderr);

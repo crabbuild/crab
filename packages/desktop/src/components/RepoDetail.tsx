@@ -173,16 +173,18 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
   useEffect(() => {
     const openTerminal = () => setActiveView("terminal");
     const onKey = (event: KeyboardEvent) => {
-      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key === "`") {
+      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === "`" || event.code === "Backquote")) {
+        // Capture the app shortcut before Ghostty encodes it for the PTY.
+        event.stopPropagation();
         event.preventDefault();
         setActiveView(activeView === "terminal" ? terminalReturnView.current : "terminal");
       }
     };
     window.addEventListener("crab:open-terminal", openTerminal);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("crab:open-terminal", openTerminal);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [activeView, setActiveView]);
 

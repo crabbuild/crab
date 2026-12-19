@@ -1,23 +1,16 @@
+import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron, type ElectronApplication, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, cpSync } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { parse } from "yaml";
-import { daemonDirectory } from "../../electron/daemon/daemon-sessions";
-import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
+import { daemonDirectory } from "../../services/daemon/daemon-sessions";
+import { PROTOCOL_VERSION } from "../../services/daemon/protocol";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
 const desktopVersion: string = JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")).version;
-const [coreVersion, prerelease] = desktopVersion.split("-");
-const [major, minor, patch] = coreVersion.split(".").map(Number);
-const nextVersion = prerelease
-  ? `${coreVersion}-${prerelease.split(".")[0]}.${Number(prerelease.split(".")[1]) + 1}`
-  : `${major}.${minor}.${patch + 1}`;
-
 async function expectDaemonReady(page: Page): Promise<void> {
   // The packaged window opens before the main process registers PTY IPC.
   await expect.poll(() => page.evaluate(async () => {
@@ -29,7 +22,7 @@ async function expectDaemonReady(page: Page): Promise<void> {
   })).toBe("daemon");
 }
 
-async function closeFixtureTerminals(application: ElectronApplication, directory: string): Promise<void> {
+async function closeFixtureTerminals(application: NativeApplication, directory: string): Promise<void> {
   const repoPath = realpathSync(directory);
   const page = await application.firstWindow();
   const sessions = await page.evaluate(repoPath => window.crab.termListDaemonSessions(repoPath), repoPath);
@@ -48,73 +41,6 @@ async function closeFixtureTerminals(application: ElectronApplication, directory
   }).map(session => session.pid), { timeout: 10_000 }).toEqual([]);
 }
 
-
-test("packaged updater handles CLI-only releases and genuine desktop updates", async () => {
-  test.skip(process.platform === "linux", "The unpacked Linux build is not an installed AppImage or DEB");
-  test.setTimeout(90_000);
-  const executablePath = packagedExecutable();
-  const resources = process.platform === "darwin" ? path.resolve(path.dirname(executablePath), "../Resources") : path.join(path.dirname(executablePath), "resources");
-  const updateConfig = parse(readFileSync(path.join(resources, "app-update.yml"), "utf8"));
-  expect(updateConfig).toMatchObject({ provider: "github", owner: "crabbuild", repo: "crab", channel: prerelease ? prerelease.split(".")[0] : "latest" });
-  expect(updateConfig.updaterCacheDirName).toBeTruthy();
-  const root = mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "desktop-updater-"));
-  const requests: string[] = [];
-  let metadata: "missing" | "published" | "invalid" = "missing";
-  const server = createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://localhost");
-    requests.push(url.pathname);
-    response.setHeader("Cache-Control", "no-store");
-    if (url.pathname === "/crabbuild/crab/releases.atom") {
-      response.setHeader("Content-Type", "application/atom+xml");
-      response.end(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Crab v${nextVersion}</title><link href="https://github.com/crabbuild/crab/releases/tag/v${nextVersion}"/><content>Desktop release</content></entry></feed>`);
-    } else if (url.pathname === "/crabbuild/crab/releases/latest") {
-      response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify({ tag_name: `v${nextVersion}` }));
-    } else if (url.pathname.startsWith(`/crabbuild/crab/releases/download/v${nextVersion}/`) && url.pathname.endsWith(".yml")) {
-      if (metadata === "missing") { response.writeHead(404); response.end("No desktop metadata"); return; }
-      response.setHeader("Content-Type", "text/yaml");
-      response.end(metadata === "invalid" ? "version: [invalid" : `version: ${nextVersion}\nfiles:\n  - url: Crab-${nextVersion}.zip\n    sha512: ${Buffer.alloc(64).toString("base64")}\n    size: 1\n`);
-    } else { response.writeHead(404); response.end("Unexpected release request"); }
-  });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Fixture server has no port");
-  const base = `http://127.0.0.1:${address.port}`;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
-  try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`] });
-    // Exercise electron-updater's real GitHub provider/HTTP parser through its
-    // dedicated Electron session, without depending on mutable public releases.
-    await application.evaluate(({ session }, base) => {
-      session.fromPartition("electron-updater", { cache: false }).webRequest.onBeforeRequest(
-        { urls: ["https://github.com/crabbuild/*"] },
-        (details, callback) => { const url = new URL(details.url); callback({ redirectURL: base + url.pathname + url.search }); },
-      );
-    }, base);
-    const page = await application.firstWindow();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
-    await page.getByRole("button", { name: "No thanks", exact: true }).click();
-    const check = () => page.evaluate(() => window.crab.updater.checkForUpdate());
-    await expect(page.getByRole("status").filter({ hasText: "Automatic desktop updates are not published for this platform yet." })).toBeVisible({ timeout: 30_000 });
-    expect((await check()).success).toBe(false);
-    await expect(page.getByRole("link", { name: "View Crab releases" })).toHaveAttribute("href", "https://github.com/crabbuild/crab/releases");
-    await expect(page.getByText("Update check failed:", { exact: false })).toHaveCount(0);
-    expect(requests.every(url => url.startsWith("/crabbuild/crab/"))).toBe(true);
-    await page.screenshot({ path: test.info().outputPath("desktop-updater.png") });
-    metadata = "published";
-    expect((await check()).version).toBe(nextVersion);
-    await expect(page.getByRole("button", { name: "Download", exact: true })).toBeVisible();
-    expect(requests.some(url => url.endsWith(".zip"))).toBe(false);
-    metadata = "invalid";
-    expect((await check()).success).toBe(false);
-    await expect(page.getByRole("alert")).toHaveText("Could not update Crab. Check your connection and try again.");
-  } finally {
-    await application?.close();
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test("workflow sidebar manages files, flushes edits, and runs cross-file dependencies", async () => {
   test.setTimeout(120_000);
@@ -147,7 +73,7 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     cmd: ${command("const fs=require('fs'); fs.writeFileSync('model.txt', fs.readFileSync('features.txt'))")}
     outs: [model.txt]
 `);
-  const application = await electron.launch({
+  const application = await desktopApp.launch({
     executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") },
   });
@@ -246,7 +172,7 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     expect(errors).toEqual([]);
   } finally {
     await application.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -276,7 +202,7 @@ test("workflow commands stream output and surface failures through the packaged 
   execFileSync("git", ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Workflow fixture"], { cwd: repo });
   const environment = { ...process.env };
   delete environment.CRAB_WORKFLOW_ENABLED;
-  const application = await electron.launch({
+  const application = await desktopApp.launch({
     executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
     env: { ...environment, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") },
   });
@@ -325,7 +251,7 @@ test("workflow commands stream output and surface failures through the packaged 
     expect(rendererErrors).toEqual([]);
   } finally {
     await application.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -351,7 +277,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
   writeFileSync(path.join(root, "notes.txt"), "Review notes\n");
   // Chromium may initialize Keychain while opening Settings on macOS.
   // This fixture exercises navigation and PTY recovery with an unsigned app.
-  const application = await electron.launch({
+  const application = await desktopApp.launch({
     executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`, "--use-mock-keychain"],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_PTY_MODE: "auto", CRAB_CACHE_DIR: cache },
   });
@@ -481,8 +407,8 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     expect(Math.abs(terminalBounds!.height - mainBounds!.height)).toBeLessThan(2);
     expect(Math.abs(terminalBounds!.y - mainBounds!.y)).toBeLessThan(2);
     await expect(page.locator('[data-panel-group-direction="vertical"]')).toHaveCount(0);
-    await expect(terminalPage.locator(".xterm-screen:visible").first()).toBeVisible();
-    const terminal = terminalPage.locator(".xterm-helper-textarea:visible").first();
+    await expect(terminalPage.locator("canvas:visible").first()).toBeVisible();
+    const terminal = terminalPage.locator("textarea[aria-label='Terminal input']:visible").first();
     await terminal.focus();
     const proof = path.join(root, "terminal-proof.txt");
     await page.keyboard.type(writeShellPid(proof));
@@ -503,7 +429,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await page.keyboard.type(writeShellPid(reopenedProof));
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(reopenedProof) ? readFileSync(reopenedProof, "utf8").trim() : "").toBe(shellPid);
-    await expect(terminalPage.locator(".xterm-screen:visible").first()).toBeVisible();
+    await expect(terminalPage.locator("canvas:visible").first()).toBeVisible();
     await page.setViewportSize({ width: 880, height: 560 });
     await page.screenshot({ path: test.info().outputPath("navigation-compact.png") });
     await page.reload();
@@ -513,7 +439,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
   } finally {
     try { await closeFixtureTerminals(application, root); }
     finally { await application.close(); }
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -522,7 +448,7 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
   test(`terminal recovers when an idle daemon's bundle is removed ${deletion}`, async () => {
     test.skip(process.platform !== "darwin", "macOS node-pty spawns through an on-disk helper");
     test.setTimeout(120_000);
-    // Electron resolves the bundle path before deriving the daemon's runtime key.
+    // Native Shell resolves the bundle path before deriving the daemon's runtime key.
     const executablePath = realpathSync(packagedExecutable());
     const root = realpathSync(mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "terminal-runtime-recovery-")));
     const home = path.join(root, "home");
@@ -534,17 +460,17 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
     cpSync(path.resolve(path.dirname(executablePath), "../.."), previousApp, { recursive: true, verbatimSymlinks: true });
     const env = { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") };
     const profile = path.join(root, "profile");
-    const controlRoot = path.join(home, ".crab/desktop/daemon");
+    const controlRoot = path.join(profile, "daemon");
     const pidFile = (bundle: string) => path.join(
-      daemonDirectory(controlRoot, path.join(bundle, "Contents/Resources/app.asar/dist-electron/daemon/daemon-main.cjs")),
+      daemonDirectory(controlRoot, path.join(bundle, "Contents/Resources/dist-services/daemon/daemon-main.cjs")),
       `daemon-v${PROTOCOL_VERSION}.pid`,
     );
     const previousPidFile = pidFile(previousApp);
     const currentPidFile = pidFile(path.resolve(path.dirname(executablePath), "../.."));
-    let application: ElectronApplication | undefined;
+    let application: NativeApplication | undefined;
     let repositoryOpened = false;
     try {
-      application = await electron.launch({ executablePath: path.join(previousApp, "Contents/MacOS/Crab"), args: [`--user-data-dir=${profile}`], env });
+      application = await desktopApp.launch({ executablePath: path.join(previousApp, "Contents/MacOS/Crab"), args: [`--user-data-dir=${profile}`], env });
       let page = await application.firstWindow();
       await page.getByRole("button", { name: "Skip", exact: true }).click();
       await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -555,7 +481,7 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       await application.close();
       application = undefined;
       if (deletion === "before-launch") rmSync(previousApp, { recursive: true, force: true });
-      application = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`], env });
+      application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${profile}`], env });
       page = await application.firstWindow();
       await expect.poll(async () => { try { return (await call(page, "ping", {})).pong; } catch { return undefined; } }).toBe(desktopVersion);
       if (deletion === "after-launch") {
@@ -575,8 +501,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Terminal", exact: true }).click();
       const terminal = page.getByRole("region", { name: "Terminal page", exact: true });
       const proof = path.join(root, "terminal-proof.txt");
-      await expect(terminal.locator(".xterm-helper-textarea:visible").first()).toBeVisible({ timeout: 10_000 });
-      await terminal.locator(".xterm-helper-textarea:visible").first().focus();
+      await expect(terminal.locator("textarea[aria-label='Terminal input']:visible").first()).toBeVisible({ timeout: 10_000 });
+      await terminal.locator("textarea[aria-label='Terminal input']:visible").first().focus();
       await page.keyboard.type(`node -e "require('fs').writeFileSync(process.argv[1],process.cwd())" "${proof}"`);
       await page.keyboard.press("Enter");
       await expect.poll(() => (existsSync(proof) ? readFileSync(proof, "utf8") : "")).toBe(realpathSync(repository));
@@ -587,7 +513,7 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
         try { if (repositoryOpened) await closeFixtureTerminals(application, repository); }
         finally { await application.close(); }
       }
-      await closeFixtureDaemon(home);
+      await closeFixtureDaemon(path.join(root, "profile"));
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -604,7 +530,7 @@ test("terminal restore is isolated by profile and repository", async () => {
   execFileSync("git", ["init", "--initial-branch=main"], { cwd: repository });
   const profile = path.join(root, "profile-a");
   const env = { ...process.env, HOME: testHome, USERPROFILE: testHome, CRAB_CACHE_DIR: path.join(root, "cache") };
-  let application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
+  let application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
   const savedLayout = { version: 1, tabs: [{ id: "old-tab", title: "Other repository shell", shell: "", cwd: path.join(root, "removed-repository") }], splits: [], activeTabIndex: 0 };
   try {
     let page = await application.firstWindow();
@@ -624,14 +550,14 @@ test("terminal restore is isolated by profile and repository", async () => {
     const terminal = page.getByRole("region", { name: "Terminal page", exact: true });
     await expect(terminal).toBeVisible();
     await expect(terminal.getByText("Other repository shell", { exact: true })).toHaveCount(0);
-    await terminal.locator(".xterm-helper-textarea:visible").first().focus();
+    await terminal.locator("textarea[aria-label='Terminal input']:visible").first().focus();
     const proof = path.join(root, "working-directory.txt");
     await page.keyboard.type(`node -e "require('fs').writeFileSync(process.argv[1],process.cwd())" "${proof}"`);
     await page.keyboard.press("Enter");
     await expect.poll(() => (existsSync(proof) ? readFileSync(proof, "utf8") : "")).toBe(realpathSync(repository));
     await page.screenshot({ path: test.info().outputPath("terminal-isolation.png") });
     await application.close();
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile-b")}`], env });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile-b")}`], env });
     page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -640,7 +566,8 @@ test("terminal restore is isolated by profile and repository", async () => {
   } finally {
     try { await closeFixtureTerminals(application, repository); }
     finally { await application.close(); }
-    await closeFixtureDaemon(testHome);
+    await closeFixtureDaemon(profile);
+    await closeFixtureDaemon(path.join(root, "profile-b"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -661,7 +588,7 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     execFileSync("git", ["clone", "--quiet", "--shared", seed, path.join(workspace, `repo-${String(index).padStart(2, "0")}`)]);
   }
   writeFileSync(path.join(workspace, "repo-25", "file.txt"), "Changed workspace fixture\n");
-  const launch = () => electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: { ...process.env, CRAB_CACHE_DIR: path.join(root, "cache") } });
+  const launch = () => desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: { ...process.env, CRAB_CACHE_DIR: path.join(root, "cache") } });
   let application = await launch();
   try {
     let page = await application.firstWindow();
@@ -780,7 +707,7 @@ test("native v2 add, push, remote reconstruction, clone and hydration", async ()
   // Deliberately wrong ambient credentials and placement prove the saved
   // connection is used by both SDK reads and CLI subprocesses.
   const appEnv = { ...env, AWS_ACCESS_KEY_ID: "invalid-ambient-access", AWS_SECRET_ACCESS_KEY: "invalid-ambient-secret", AWS_SESSION_TOKEN: "invalid-ambient-session", AWS_ENDPOINT_URL: "http://127.0.0.1:1", AWS_ENDPOINT_URL_S3: "http://127.0.0.1:1" };
-  const application = await electron.launch({ executablePath, env: appEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
+  const application = await desktopApp.launch({ executablePath, env: appEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
   try {
     const page = await application.firstWindow();
     await expect(page.locator("#root > *").first()).toBeVisible();
@@ -852,7 +779,7 @@ test("native v2 add, push, remote reconstruction, clone and hydration", async ()
     await call(page, "close", { repo_id: "remote" });
     await page.screenshot({ path: test.info().outputPath("desktop-v2-storage.png") });
     await application.close();
-    const restarted = await electron.launch({ executablePath, env: appEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    const restarted = await desktopApp.launch({ executablePath, env: appEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
     try {
       const restored = await restarted.firstWindow();
       await expect.poll(async () => { try { return (await call(restored, "ping", {})).pong; } catch { return undefined; } }).toBe(desktopVersion);

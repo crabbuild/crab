@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,10 +26,10 @@ test("physical documents and editor saves cannot cross an unobserved SSH reposit
   writeFileSync(settingsFile, JSON.stringify({ marker: "OLD_DOCUMENT", theme: "dark" }) + "\n");
   git(["add", "."]); git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Physical session fixture"]);
   const index = readFileSync(path.join(source, ".git/index"));
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   try {
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
@@ -47,8 +48,8 @@ test("physical documents and editor saves cannot cross an unobserved SSH reposit
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_REMOTE");
     await application.evaluate(({ BrowserWindow }, { repoId, settingsFile }) => {
-      const require = process.getBuiltinModule("module").createRequire(`${process.resourcesPath}/app.asar/package.json`);
-      const { RemoteProvider } = require("./dist-electron/remote-provider.cjs") as typeof import("../../electron/remote-provider");
+      const require = process.getBuiltinModule("module").createRequire(`${process.cwd()}/package.json`);
+      const { RemoteProvider } = require("./dist-services/remote-provider.cjs") as typeof import("../../services/remote-provider");
       const providerRead = RemoteProvider.prototype.fsRead, contents = BrowserWindow.getAllWindows()[0].webContents, send = contents.send;
       const events: Parameters<typeof send>[] = [];
       let release!: () => void;
@@ -121,7 +122,7 @@ test("physical documents and editor saves cannot cross an unobserved SSH reposit
       await application.evaluate(() => (globalThis as typeof globalThis & { physicalSession?: { restore: () => void } }).physicalSession?.restore()).catch(() => {});
       const page = application.windows()[0];
       if (page) writeFileSync(test.info().outputPath("renderer-final-state.txt"), await page.locator("body").innerText().catch(() => "Renderer closed"));
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     await fixture.close();

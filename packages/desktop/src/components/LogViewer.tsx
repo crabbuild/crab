@@ -1,14 +1,12 @@
+import { FitAddon, Terminal as GhosttyTerminal, init } from "@aurigax-ai/ghostty-web";
 import { Button } from "@/components/ui/button";
 /**
- * LogViewer — read-only xterm.js replay of saved ANSI session logs.
+ * LogViewer — read-only Ghostty replay of saved ANSI session logs.
  *
- * Renders a saved terminal session log into a read-only xterm.js instance,
+ * Renders a saved terminal session log into a read-only Ghostty instance,
  * allowing users to browse past sessions and scroll through replayed content.
  */
 
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as XTerm } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
 import clsx from "clsx";
 import { FileText, RefreshCcw, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -31,7 +29,7 @@ export function LogViewer({ onClose }: Props) {
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const xtermRef = useRef<XTerm | null>(null);
+  const terminalRef = useRef<GhosttyTerminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const theme = useEffectiveTheme();
 
@@ -49,11 +47,11 @@ export function LogViewer({ onClose }: Props) {
     }
   }
 
-  // Clean up xterm on unmount
+  // Clean up vt on unmount
   useEffect(() => {
     return () => {
-      xtermRef.current?.dispose();
-      xtermRef.current = null;
+      terminalRef.current?.dispose();
+      terminalRef.current = null;
       fitRef.current = null;
     };
   }, []);
@@ -70,9 +68,9 @@ export function LogViewer({ onClose }: Props) {
       }
 
       // Dispose previous instance
-      if (xtermRef.current) {
-        xtermRef.current.dispose();
-        xtermRef.current = null;
+      if (terminalRef.current) {
+        terminalRef.current.dispose();
+        terminalRef.current = null;
         fitRef.current = null;
       }
 
@@ -84,8 +82,9 @@ export function LogViewer({ onClose }: Props) {
         return;
       }
 
-      // Create read-only xterm instance
-      const xterm = new XTerm({
+      await init();
+      if (!containerRef.current) return;
+      const vt = new GhosttyTerminal({
         cursorBlink: false,
         fontSize: 13,
         fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, monospace",
@@ -95,21 +94,21 @@ export function LogViewer({ onClose }: Props) {
       });
 
       const fit = new FitAddon();
-      xterm.loadAddon(fit);
+      vt.loadAddon(fit);
 
       // Clear container and mount
       containerRef.current.innerHTML = "";
-      xterm.open(containerRef.current);
+      vt.open(containerRef.current);
 
       // Write the log content
-      xterm.write(result.content);
+      vt.write(result.content);
 
       // Fit to container
       requestAnimationFrame(() => {
         fit.fit();
       });
 
-      xtermRef.current = xterm;
+      terminalRef.current = vt;
       fitRef.current = fit;
     } catch {
       // Failed to load log
@@ -119,13 +118,13 @@ export function LogViewer({ onClose }: Props) {
   }, [theme]);
 
   useEffect(() => {
-    if (xtermRef.current) xtermRef.current.options.theme = resolveTheme(getStoredSchemeId(), theme);
+    if (terminalRef.current) terminalRef.current.options.theme = resolveTheme(getStoredSchemeId(), theme);
   }, [theme]);
 
   // Resize handler
   useEffect(() => {
     const observer = new ResizeObserver(() => {
-      if (fitRef.current && xtermRef.current) {
+      if (fitRef.current && terminalRef.current) {
         fitRef.current.fit();
       }
     });
@@ -212,7 +211,7 @@ export function LogViewer({ onClose }: Props) {
           )}
         </div>
 
-        {/* Main: xterm replay area */}
+        {/* Main: vt replay area */}
         <div className="flex-1 min-w-0 relative">
           {!selectedLog && (
             <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">

@@ -7,11 +7,11 @@ import {
   type AppLike,
   type IpcBridgeOptions,
   type RestoredSession,
-} from "../electron/daemon/daemon-bridge";
+} from "../services/daemon/daemon-bridge";
 
-import type { DaemonClient } from "../electron/daemon/daemon-client";
-import type { CreateOrAttachResult } from "../electron/daemon/protocol";
-import type { SessionInfo, TerminalSnapshot } from "../electron/daemon/types";
+import type { DaemonClient } from "../services/daemon/daemon-client";
+import type { CreateOrAttachResult } from "../services/daemon/protocol";
+import type { SessionInfo, TerminalSnapshot } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Test helpers

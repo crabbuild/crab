@@ -7,17 +7,17 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
 
-// Mock electron before importing the module under test
-vi.mock("electron", () => ({
+// Mock desktop before importing the module under test
+vi.mock("../services/host", () => ({
   app: {
     getPath: () => "/tmp/test-user-data",
   },
 }));
 
-import { RemoteWorkspaceManager } from "../electron/ssh-remote-workspace";
-import type { RpcRouter } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
-import type { RemoteFileEditor } from "../electron/ssh-file-editor";
+import { RemoteWorkspaceManager } from "../services/ssh-remote-workspace";
+import type { RpcRouter } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
+import type { RemoteFileEditor } from "../services/ssh-file-editor";
 
 // ─── Mock Infrastructure ─────────────────────────────────────────
 

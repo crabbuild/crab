@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, utimesSync } from "node:fs";
@@ -6,7 +7,7 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { answerConfirmation, call, packagedExecutable } from "./packaged-app";
 import type { ChunkDiffMetrics } from "../../src/ipc";
-import type { FileTransferActivity, FileTransferSource } from "../../electron/file-transfers";
+import type { FileTransferActivity, FileTransferSource } from "../../services/file-transfers";
 
 test("path staging preserves literal selection and safely unstages an unborn repository", async () => {
   const root = mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "desktop-staging-paths-"));
@@ -15,7 +16,7 @@ test("path staging preserves literal selection and safely unstages an unborn rep
   const git = (args: string[]) => execFileSync("git", ["--literal-pathspecs", ...args], { cwd: source, stdio: "pipe" }).toString();
   git(["init", "--initial-branch=main"]);
   for (const file of ["data[1].txt", "data1.txt"]) writeFileSync(path.join(source, file), file);
-  const application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`] });
+  const application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`] });
   try {
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -71,7 +72,7 @@ test("whole-file restoration protects literal selections, staging and pending ed
   };
   editTrackedFiles();
   writeFileSync(path.join(source, "untracked.bin"), dirty);
-  const application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+  const application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
   try {
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -235,10 +236,10 @@ test("Crab and LFS UI lifecycle preserves bytes and staging across edits, rename
   git(source, ["add", "--", "other.txt"]);
   const unrelated = git(source, ["ls-files", "--stage", "-z", "--", "other.txt"]);
   for (const file of files) writeFileSync(path.join(source, file), content);
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let failed = false;
   try {
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: appEnv });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: appEnv });
     let page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -298,7 +299,7 @@ test("Crab and LFS UI lifecycle preserves bytes and staging across edits, rename
 
     // A fresh application/cache proves reconstruction cannot use source staging.
     await application.close();
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: { ...appEnv, CRAB_CACHE_DIR: path.join(root, "cold-clone-cache") } });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: { ...appEnv, CRAB_CACHE_DIR: path.join(root, "cold-clone-cache") } });
     page = await application.firstWindow();
     await expect(page.getByRole("button", { name: "Repository overview", exact: true })).toContainText("clone", { timeout: 30_000 });
     const palette = async (label: string) => {
@@ -311,7 +312,7 @@ test("Crab and LFS UI lifecycle preserves bytes and staging across edits, rename
     const holdPreparation = async () => application!.evaluate(({ app }) => {
       const modules = process.getBuiltinModule("node:module") as typeof import("node:module");
       const require = modules.createRequire(`${app.getAppPath()}/package.json`);
-      const { Agent } = require(`${app.getAppPath()}/dist-electron/agent.cjs`) as typeof import("../../electron/agent");
+      const { Agent } = require(`${app.getAppPath()}/dist-services/agent.cjs`) as typeof import("../../services/agent");
       const original = Agent.prototype.request;
       let release!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
@@ -367,7 +368,7 @@ test("Crab and LFS UI lifecycle preserves bytes and staging across edits, rename
     const exited = application.waitForEvent("close");
     application.process().kill("SIGKILL");
     await exited;
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: { ...appEnv, CRAB_CACHE_DIR: path.join(root, "cold-clone-cache") } });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${profile}`], env: { ...appEnv, CRAB_CACHE_DIR: path.join(root, "cold-clone-cache") } });
     page = await application.firstWindow();
     await expect(page.getByRole("button", { name: "Repository overview", exact: true })).toContainText("clone", { timeout: 30_000 });
     const recovered = (await history()).jobs.find(job => job.job_id === interrupted.job_id)!;

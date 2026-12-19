@@ -2,8 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { HistoryManager, sanitizeEnv, getSanitizedKeys } from "../electron/daemon/history-manager";
-import type { TerminalSnapshot } from "../electron/daemon/types";
+import { HistoryManager, sanitizeEnv, getSanitizedKeys } from "../services/daemon/history-manager";
+import type { TerminalSnapshot } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Helpers

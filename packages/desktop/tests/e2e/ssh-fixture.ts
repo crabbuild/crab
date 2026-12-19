@@ -9,6 +9,7 @@ import { Server, utils, type Connection } from "ssh2";
 export async function sshFixture(base: string, environment: NodeJS.ProcessEnv) {
   const homePath = path.join(base, "remote 'home'"); mkdirSync(homePath);
   const home = realpathSync(homePath);
+  const env = { ...environment, HOME: home };
   const keys = () => generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "pkcs1", format: "pem" } });
   const host = keys(), auth = keys();
   const hostKey = utils.parseKey(host.privateKey), authKey = utils.parseKey(auth.privateKey);
@@ -40,7 +41,7 @@ export async function sshFixture(base: string, environment: NodeJS.ProcessEnv) {
       session.on("exec", (accept, reject, request) => {
         if (request.command !== "uname -s && uname -m" && request.command !== "echo ok" && !request.command.includes(path.dirname(home))) { reject(); return; }
         const stream = accept();
-        const child = spawn("/bin/sh", ["-c", request.command], { cwd: home, env: environment, stdio: "pipe" });
+        const child = spawn("/bin/sh", ["-c", request.command], { cwd: home, env, stdio: "pipe" });
         commands.add(child);
         child.on("error", error => failures.push(error));
         let incoming = Buffer.alloc(0);

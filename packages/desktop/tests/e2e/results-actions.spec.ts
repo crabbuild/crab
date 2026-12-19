@@ -1,9 +1,8 @@
+import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
 import {
   test,
   expect,
-  _electron as electron,
-  type ElectronApplication,
 } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import {
@@ -131,9 +130,9 @@ console.log('acknowledged iteration', iteration);
   git(["add", "."]);
   git(["commit", "-m", "Recorded action workflow"]);
   const baseline = git(["rev-parse", "HEAD"]);
-  let app: ElectronApplication | undefined;
+  let app: NativeApplication | undefined;
   try {
-    app = await electron.launch({
+    app = await desktopApp.launch({
       executablePath,
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env,
@@ -679,7 +678,7 @@ console.log('acknowledged iteration', iteration);
     throw error;
   } finally {
     await app?.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });

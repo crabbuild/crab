@@ -2,10 +2,10 @@ import { mockStorageConnections } from "./mock-storage-connections";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ClientChannel } from "ssh2";
-import type { SshSessionManager } from "../electron/ssh-manager";
-import { RpcRouter } from "../electron/ssh-router";
-import { RemoteCache } from "../electron/ssh-cache";
-import type { StorageConnections } from "../electron/storage-connections";
+import type { SshSessionManager } from "../services/ssh-manager";
+import { RpcRouter } from "../services/ssh-router";
+import { RemoteCache } from "../services/ssh-cache";
+import type { StorageConnections } from "../services/storage-connections";
 
 class Channel extends EventEmitter {
   frames: Array<{ id: number; method: string; params: Record<string, unknown> }> = [];

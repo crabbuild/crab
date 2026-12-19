@@ -26,8 +26,7 @@ export function useFuzzySwitcherShortcut(workspaceActive: boolean) {
       const target = e.target as HTMLElement | null;
       if (target) {
         const tag = target.tagName;
-        // xterm terminals use a canvas or textarea inside .xterm container
-        if (target.closest(".xterm")) return;
+        if (target.closest("[data-terminal]")) return;
         // Monaco editor uses textarea inside .monaco-editor
         if (target.closest(".monaco-editor")) return;
         // Allow if it's a regular input/textarea not inside the above

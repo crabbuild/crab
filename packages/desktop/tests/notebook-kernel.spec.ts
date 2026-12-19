@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { notebookKernel, retainNotebookRepositories } from "../src/lib/jupyter-ipc";
-import type { KernelOutput, KernelExecution } from "../electron/jupyter-types";
+import type { KernelOutput, KernelExecution } from "../services/jupyter-types";
 
 const outputListeners = new Set<(event: KernelOutput & { id: string }) => void>();
 const statusListeners = new Set<(event: { id: string; status: string }) => void>();

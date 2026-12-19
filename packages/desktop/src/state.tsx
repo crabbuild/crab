@@ -1,11 +1,11 @@
 import { fileBuffers } from "./lib/file-buffer-store";
-import type { FileTransferActivity, FileTransferChange, FileTransferJob } from "../electron/file-transfers";
+import type { FileTransferActivity, FileTransferChange, FileTransferJob } from "../services/file-transfers";
 import { retainNotebookRepositories } from "./lib/jupyter-ipc";
 import { invalidateFileQuerySources, retainFileQueryRepositories } from "./lib/file-query";
 import { workspaceDocuments } from "./lib/workspace-settings-store";
 import { workspaceReducer, type WorkspaceAction } from "./lib/workspace-reducer";
-import { noCapabilities, type CapabilitySet } from "../electron/repo-capabilities";
-import { parseRepoId } from "../electron/ssh-types";
+import { noCapabilities, type CapabilitySet } from "../services/repo-capabilities";
+import { parseRepoId } from "../services/ssh-types";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef } from "react";
 import { RepoHandle, ProgressLine, type FileTransfer, type ProgressComplete, onAgentEvent, mainProcess, rpc, nextJobId, isStorageRepositoryUrl } from "./ipc";
 

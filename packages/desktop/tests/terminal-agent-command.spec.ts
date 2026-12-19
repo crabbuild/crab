@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getExpandedEnv } from "../electron/env/userShellEnv";
-import { registerTerminalAgentCommand, type DetectedAgent } from "../electron/terminal-agent-command";
+import { getExpandedEnv } from "../services/env/userShellEnv";
+import { registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
 
-vi.mock("../electron/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
+vi.mock("../services/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
 
 describe.skipIf(process.platform === "win32")("local terminal CLI presets", () => {
   let root: string;

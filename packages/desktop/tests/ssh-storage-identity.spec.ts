@@ -4,10 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { ClientChannel } from "ssh2";
-import type { SshSessionManager } from "../electron/ssh-manager";
-import { StorageConnections } from "../electron/storage-connections";
-import { RpcRouter } from "../electron/ssh-router";
-import type { StorageConnectionInfo } from "../electron/storage-connection-types";
+import type { SshSessionManager } from "../services/ssh-manager";
+import { StorageConnections } from "../services/storage-connections";
+import { RpcRouter } from "../services/ssh-router";
+import type { StorageConnectionInfo } from "../services/storage-connection-types";
 
 let directory: string | undefined;
 afterEach(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });

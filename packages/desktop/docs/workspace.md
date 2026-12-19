@@ -3,8 +3,9 @@
 New repositories open in **Files → Explorer**. Returning to a repository
 restores its saved view. Open **Git → Changes** to stage, review and commit.
 
-Click the repository name for Overview. Use the adjacent arrow to switch
-repositories. **Cmd/Ctrl+Shift+B** toggles the sidebar. Open **Settings →
+Drag the empty space on either side of the repository name to move the window.
+Click the name for Overview. Use the adjacent arrow to switch repositories.
+**Cmd/Ctrl+Shift+B** toggles the sidebar. Open **Settings →
 Diagnostics** at the bottom of the rail for Health & Diagnostics.
 
 | Rail entry | Find |

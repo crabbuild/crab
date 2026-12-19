@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
@@ -20,7 +21,7 @@ test("packaged desktop compares actual Crab chunks and LFS identities across ver
   const env: NodeJS.ProcessEnv = { ...process.env, CRAB_CACHE_DIR: path.join(root, "cache"), GIT_CONFIG_GLOBAL: path.join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.GIT_INDEX_FILE;
   const git = (args: string[]) => execFileSync("git", args, { cwd: source, env });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     git(["config", "user.name", "Desktop test"]);
@@ -46,7 +47,7 @@ test("packaged desktop compares actual Crab chunks and LFS identities across ver
     writeFileSync(path.join(source, "dataset.bin"), content);
     writeFileSync(path.join(source, "lfs.bin"), lfs("after!"));
     writeFileSync(path.join(source, "ordinary.txt"), "Docs: crab.dev/v1 and https://git-lfs.github.com/spec/v1\nBinary files a/x and b/x differ\nafter\n");
-    application = await electron.launch({ executablePath, env, args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    application = await desktopApp.launch({ executablePath, env, args: [`--user-data-dir=${path.join(root, "profile")}`] });
     const page = await application.firstWindow();
     page.on("pageerror", error => console.error("Renderer error:", error.message));
     await page.getByRole("button", { name: "Skip", exact: true }).click();

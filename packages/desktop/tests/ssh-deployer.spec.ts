@@ -5,21 +5,21 @@ import * as fs from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
-import { SshSessionManager } from "../electron/ssh-manager";
-import { RpcRouter } from "../electron/ssh-router";
-import { CapabilityNegotiator } from "../electron/ssh-capabilities";
+import { SshSessionManager } from "../services/ssh-manager";
+import { RpcRouter } from "../services/ssh-router";
+import { CapabilityNegotiator } from "../services/ssh-capabilities";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { Client, Server, utils, type Connection, type SFTPWrapper, type Stats } from "ssh2";
-import { AgentDeployer } from "../electron/ssh-deployer";
-import { KnownHostsManager, createHostKeyVerifier, type HostKeyVerifier } from "../electron/ssh-known-hosts";
-import { RemoteRuntimeStore } from "../electron/ssh-runtime";
-import { RemoteFileBrowser } from "../electron/ssh-file-browser";
-import { ProviderRegistry } from "../electron/provider-registry";
-import { RemoteProvider } from "../electron/remote-provider";
-import { RemoteFileEditor } from "../electron/ssh-file-editor";
-import { RemoteGitManager } from "../electron/ssh-remote-git";
+import { AgentDeployer } from "../services/ssh-deployer";
+import { KnownHostsManager, createHostKeyVerifier, type HostKeyVerifier } from "../services/ssh-known-hosts";
+import { RemoteRuntimeStore } from "../services/ssh-runtime";
+import { RemoteFileBrowser } from "../services/ssh-file-browser";
+import { ProviderRegistry } from "../services/provider-registry";
+import { RemoteProvider } from "../services/remote-provider";
+import { RemoteFileEditor } from "../services/ssh-file-editor";
+import { RemoteGitManager } from "../services/ssh-remote-git";
 
 const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
 const key = utils.parseKey(pem);
@@ -137,7 +137,7 @@ describe.skipIf(process.platform === "win32")("real SFTP runtime installation", 
     sftp.on("RMDIR", (id: number, file: string) => fs.rmdir(safe(file), error => status(id, error)));
   }
   function deployer() {
-    const store = new RemoteRuntimeStore({ packaged: false, appPath: path.join(directory, "app"), version: "2.0.0-alpha.1", cacheDirectory: path.join(directory, "cache") });
+    const store = new RemoteRuntimeStore({ appPath: path.join(directory, "app"), version: "2.0.0-alpha.1", cacheDirectory: path.join(directory, "cache") });
     return new AgentDeployer(store.resolve.bind(store));
   }
   async function start(target = client) {
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === "win32")("real SFTP runtime installation", 
     const { version } = JSON.parse(await readFile(path.resolve("package.json"), "utf8")) as { version: string };
     uname = `${(await run("uname", ["-s"])).stdout.trim()}\n${(await run("uname", ["-m"])).stdout.trim()}\n`;
     const assets = path.resolve("release/remote-runtime"); const requests: string[] = [];
-    const store = new RemoteRuntimeStore({ packaged: true, appPath: directory, version, cacheDirectory: path.join(directory, "download-cache") }, async input => {
+    const store = new RemoteRuntimeStore({ bundledTarget: { platform: "win32", arch: "x64" }, appPath: directory, version, cacheDirectory: path.join(directory, "download-cache") }, async input => {
       const name = new URL(String(input)).pathname.split("/").at(-1)!; requests.push(name);
       const body = Readable.toWeb(fs.createReadStream(path.join(assets, name)));
       return new Response(body as unknown as ReadableStream<Uint8Array>);

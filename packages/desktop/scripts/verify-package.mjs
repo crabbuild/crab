@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readlinkSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import path from "node:path";
-import { listPackage } from "@electron/asar";
+import verification from "./verify-native.cjs";
 
 const resources = path.resolve(process.argv[2]);
-const files = listPackage(path.join(resources, "app.asar")).map(file => file.replaceAll("\\", "/"));
+const files = readdirSync(resources, { recursive: true }).map(file => "/" + file).map(file => file.replaceAll("\\", "/"));
 assert.ok(files.includes("/dist/THIRD-PARTY-LICENSES.md"), "Missing bundled renderer licenses");
 assert.ok(!files.some(file => file.endsWith(".map")), "Packaged source maps");
 assert.ok(!files.includes("/node_modules/monaco-editor"), "Packaged a second copy of Monaco");
@@ -15,6 +15,8 @@ assert.deepEqual(files.filter(file => file.startsWith("/node_modules/better-sqli
 ]);
 
 const agent = path.join(resources, "agent");
+const { version } = JSON.parse(readFileSync(path.join(resources, "package.json"), "utf8"));
+await verification.verifyRuntime(agent, process.platform, process.arch, version);
 const windows = process.platform === "win32";
 const helper = path.join(agent, windows ? "git-remote-crab.exe" : "git-remote-crab");
 if (windows) {

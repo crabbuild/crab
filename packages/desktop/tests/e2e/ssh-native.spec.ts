@@ -6,9 +6,9 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Client, Server, utils, type ClientChannel } from "ssh2";
-import type { CapabilityNegotiator } from "../../electron/ssh-capabilities";
-import type { RpcRouter } from "../../electron/ssh-router";
-import type { SshSessionManager } from "../../electron/ssh-manager";
+import type { CapabilityNegotiator } from "../../services/ssh-capabilities";
+import type { RpcRouter } from "../../services/ssh-router";
+import type { SshSessionManager } from "../../services/ssh-manager";
 import { packagedExecutable, packagedModule, unboundStorage } from "./packaged-app";
 
 function running(pid: number): boolean {

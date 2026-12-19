@@ -3,7 +3,7 @@ import {
   getEnabledBatchActions,
   computeSelectedSize,
 } from "../src/hooks/useTransferSelection";
-import type { TransferEntry } from "../electron/ssh-types";
+import type { TransferEntry } from "../services/ssh-types";
 
 function makeEntry(overrides: Partial<TransferEntry> & { id: string }): TransferEntry {
   return {

@@ -3,9 +3,9 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { StorageConnections } from "../electron/storage-connections";
-import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../electron/storage-connection-types";
-import type { SafeStorage } from "electron";
+import { StorageConnections } from "../services/storage-connections";
+import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../services/storage-connection-types";
+import type { SafeStorage } from "../services/host";
 
 const fixture = (name = "Store", endpoint = "http://127.0.0.1:9000"): StorageConnectionInput => ({
   name, provider: "s3", bucket: "test-bucket", region: "test-region", endpoint,

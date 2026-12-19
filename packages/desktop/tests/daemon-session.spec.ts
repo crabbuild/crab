@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { normalize, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Session } from "../electron/daemon/session";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
+import { Session } from "../services/daemon/session";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Mock SubprocessHandle — enables testability without node-pty

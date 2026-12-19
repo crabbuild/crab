@@ -1,3 +1,4 @@
+import { terminalSnapshot } from "../../services/terminal-snapshot";
 import { tabVariants } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -25,14 +26,7 @@ import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
 import { requestConfirmation } from "@/lib/application-dialogs";
-import { ClipboardAddon } from "@xterm/addon-clipboard";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { SerializeAddon } from "@xterm/addon-serialize";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebLinksAddon } from "@xterm/addon-web-links";
-import { Terminal as XTerm } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
+import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -85,10 +79,7 @@ import { TerminalStatusBar } from "../components/TerminalStatusBar";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
 import { usePtyMode } from "../lib/pty-mode-context";
 import {
-  attachWebgl,
   buildFontFamily,
-  rebuildWebgl,
-  type WebglState,
 } from "../lib/terminal-font";
 import {
   DEFAULT_NOTIFICATION_CONFIG,
@@ -186,7 +177,7 @@ interface Props {
   /**
    * Whether this terminal view is currently visible. When false, the
    * container is hidden via `display: none` by the parent (e.g.
-   * TerminalKeepAlive). On transition from false → true, all xterm
+   * TerminalKeepAlive). On transition from false → true, all vt
    * instances are re-fitted to account for container resize while hidden.
    * Defaults to `true` for backward compatibility.
    */
@@ -218,12 +209,9 @@ interface TermTab {
 }
 
 interface TermInstance {
-  xterm: XTerm;
+  vt: GhosttyTerminal;
   fit: FitAddon;
   search: SearchAddon;
-  serialize: SerializeAddon;
-  webglState: WebglState;
-  memoryCheckInterval?: ReturnType<typeof setInterval>;
 }
 
 /** Saved terminal profile. */
@@ -349,7 +337,7 @@ const ptyIpc = {
     (window.crab as any).onTermData(listener) as () => void,
   onExit: (listener: (evt: { id: string; exitCode: number }) => void) =>
     (window.crab as any).onTermExit(listener) as () => void,
-  onSaveRequest: (listener: () => void) =>
+  onSaveRequest: (listener: () => Promise<void>) =>
     (window.crab as any).onTermSaveRequest(listener) as () => void,
   onColdRestore: (listener: (evt: {
     id: string;
@@ -439,10 +427,9 @@ function saveWorkspaceState(persistenceKey: string, state: TerminalWorkspaceStat
 }
 
 /** Scrollbar display mode for terminal viewports. */
-type ScrollbarMode = "native" | "overlay" | "hidden";
+type ScrollbarMode = "overlay" | "hidden";
 
 const SCROLLBAR_MODES: { id: ScrollbarMode; label: string; description: string }[] = [
-  { id: "native", label: "Native", description: "OS-styled scrollbar matching app design" },
   { id: "overlay", label: "Overlay", description: "Thin semi-transparent scrollbar" },
   { id: "hidden", label: "Hidden", description: "No visible scrollbar" },
 ];
@@ -451,7 +438,7 @@ const SCROLLBAR_MODES: { id: ScrollbarMode; label: string; description: string }
 function loadScrollbarMode(): ScrollbarMode {
   try {
     const raw = localStorage.getItem(LS_SCROLLBAR_MODE_KEY);
-    if (raw === "native" || raw === "overlay" || raw === "hidden") return raw;
+    if (raw === "overlay" || raw === "hidden") return raw;
   } catch {
     // Fall through to default
   }
@@ -527,6 +514,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
   const [activePaneId, setActivePaneId] = useState(initialLeaf.id);
   const pendingSpawnPaneIdsRef = useRef(new Set([initialLeaf.id]));
+  const [searchResult, setSearchResult] = useState("");
   const [searchVisible, setSearchVisible] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
@@ -555,7 +543,6 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   const [pasteGuardMenuOpen, setPasteGuardMenuOpen] = useState(false);
   const [scrollbarMode, setScrollbarMode] = useState<ScrollbarMode>(loadScrollbarMode);
   const [scrollbarMenuOpen, setScrollbarMenuOpen] = useState(false);
-  const [scrollbarAutohide, setScrollbarAutohide] = useState(false);
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
   const [breadcrumbDefault, setBreadcrumbDefault] = useState<boolean>(() => {
     try {
@@ -650,16 +637,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     prevVisibleRef.current = visible;
 
     if (wasHidden && visible) {
-      // Container may have resized while hidden — refit all xterm instances.
+      // Container may have resized while hidden — refit all vt instances.
       requestAnimationFrame(() => {
         for (const [id, inst] of terminalsRef.current.entries()) {
-          const wrapper = inst.xterm.element?.parentElement;
+          const wrapper = inst.vt.element;
           if (!wrapper || wrapper.offsetWidth <= 0 || wrapper.offsetHeight <= 0) continue;
           inst.fit.fit();
-          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.xterm);
+          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
           const pending = pendingDataRef.current.get(id);
           if (pending && pending.length > 0) {
-            inst.xterm.write(pending.join(""));
+            inst.vt.write(pending.join(""));
             pendingDataRef.current.delete(id);
           }
         }
@@ -669,35 +656,15 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     // Pause/resume cursor blink based on visibility to save CPU.
     // A blinking cursor in a hidden terminal is pure waste.
     for (const inst of terminalsRef.current.values()) {
-      inst.xterm.options.cursorBlink = visible;
+      inst.vt.options.cursorBlink = visible;
     }
   }, [visible]);
 
-  // Sync with macOS "Show scroll bars" system preference.
-  // The closest web API is detecting overlay scrollbar behavior via
-  // a CSS media query heuristic. We listen for scrollbar-related
-  // preference changes using a thin scrollbar width test.
   useEffect(() => {
-    // Detect if the OS prefers overlay/auto-hide scrollbars.
-    // On macOS with "When scrolling" or "Automatically based on mouse",
-    // scrollbars are overlay-style. We detect this by checking if a
-    // scrollbar-gutter test element has zero scrollbar width.
-    function detectAutohide(): boolean {
-      const outer = document.createElement("div");
-      outer.style.cssText = "width:100px;height:100px;overflow:scroll;position:absolute;top:-9999px;";
-      document.body.appendChild(outer);
-      const hasOverlay = outer.offsetWidth === outer.clientWidth;
-      document.body.removeChild(outer);
-      return hasOverlay;
+    for (const { vt } of terminalsRef.current.values()) {
+      vt.options.scrollbar = scrollbarMode !== "hidden";
     }
-    setScrollbarAutohide(detectAutohide());
-
-    // Re-check when the window regains focus (user may have changed
-    // System Preferences while the app was in the background).
-    function onFocus() { setScrollbarAutohide(detectAutohide()); }
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, []);
+  }, [scrollbarMode]);
 
   // Load available shells on mount.
   useEffect(() => {
@@ -771,7 +738,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const saved = failedRestoreTabsRef.current.get(id);
     if (!saved || retryingRestoreRef.current.has(id)) return;
     retryingRestoreRef.current.add(id);
-    terminalsRef.current.get(id)?.xterm.reset();
+    terminalsRef.current.get(id)?.vt.reset();
     try {
       const sessions = saved.sshRemote || saved.resolvedSessionType === "in-process" ? [] : await ptyIpc.listDaemonSessions(persistenceKey);
       const tab = await restoreTab(saved, sessions.find(session => session.id === id));
@@ -783,9 +750,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       else {
         const inst = terminalsRef.current.get(id);
         if (inst) {
-          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.xterm);
+          replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, inst.vt);
           const pending = pendingDataRef.current.get(id);
-          if (pending) { inst.xterm.write(pending.join("")); pendingDataRef.current.delete(id); }
+          if (pending) { inst.vt.write(pending.join("")); pendingDataRef.current.delete(id); }
         }
       }
       setSplitTree((tree) =>
@@ -796,7 +763,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         })),
       );
     } catch (error) {
-      terminalsRef.current.get(id)?.xterm.write(`\r\n[Cannot resume terminal: ${error instanceof Error ? error.message : String(error)}. Press Enter to retry.]\r\n`);
+      terminalsRef.current.get(id)?.vt.write(`\r\n[Cannot resume terminal: ${error instanceof Error ? error.message : String(error)}. Press Enter to retry.]\r\n`);
     } finally { retryingRestoreRef.current.delete(id); }
   }
 
@@ -818,10 +785,10 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       );
       const scrollbackData: Record<string, string> = {};
       if (includeScrollback) {
-      for (const [id, inst] of terminalsRef.current) {
-        scrollbackData[id] = inst.serialize.serialize();
+        for (const [id, inst] of terminalsRef.current) {
+          scrollbackData[id] = terminalSnapshot(inst.vt);
+        }
       }
-    }
       return ptyIpc.saveState({ persistenceKey, layout, scrollbackData });
     },
     [persistenceKey, repo.path],
@@ -906,7 +873,11 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     }).catch(error => console.error("Failed to save terminal layout:", error));
   }, [splitTree, activePaneId, initialRestoreComplete, saveLayout]);
 
-  useEffect(() => ptyIpc.onSaveRequest(() => { if (persistenceReadyRef.current) void saveLayout(true); }), [saveLayout]);
+  useEffect(() => ptyIpc.onSaveRequest(async () => {
+    if (!persistenceReadyRef.current) return;
+    const saved = await saveLayout(true);
+    if (!saved.success) throw new Error(saved.error ?? "Failed to save terminal layout");
+  }), [saveLayout]);
 
   useEffect(() => () => {
     // Evicting a renderer releases UI resources and subscriptions, never a
@@ -1232,10 +1203,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     setBreadcrumbPerTab((prev) => { const next = new Map(prev); next.delete(tabId); return next; });
     const term = terminalsRef.current.get(tabId);
     if (term) {
-      if (term.memoryCheckInterval) clearInterval(term.memoryCheckInterval);
-      const wrapper = term.xterm.element?.parentElement;
+      const wrapper = term.vt.element;
       if (wrapper) wrapper.remove();
-      term.xterm.dispose();
+      term.vt.dispose();
       terminalsRef.current.delete(tabId);
     }
   }
@@ -1438,9 +1408,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (!id) return;
     const t = terminalsRef.current.get(id);
     if (!t) return;
-    t.xterm.selectAll();
-    const text = t.xterm.getSelection();
-    t.xterm.clearSelection();
+    t.vt.selectAll();
+    const text = t.vt.getSelection();
+    t.vt.clearSelection();
     if (text) void navigator.clipboard.writeText(text);
   }
 
@@ -1453,13 +1423,13 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
     let content: string;
     if (format === "html") {
-      content = t.serialize.serialize({ excludeModes: true });
+      content = terminalSnapshot(t.vt);
       const palette = resolveTheme(schemeId, theme);
       content = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Terminal Output</title><style>body{background:${palette.background};color:${palette.foreground};font-family:monospace;white-space:pre;padding:16px;}</style></head><body>${content}</body></html>`;
     } else {
-      t.xterm.selectAll();
-      content = t.xterm.getSelection() || "";
-      t.xterm.clearSelection();
+      t.vt.selectAll();
+      content = t.vt.getSelection() || "";
+      t.vt.clearSelection();
     }
 
     const blob = new Blob([content], { type: format === "html" ? "text/html" : "text/plain" });
@@ -1518,7 +1488,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   function scrollToBottom(termId: string) {
     const t = terminalsRef.current.get(termId);
     if (t) {
-      t.xterm.scrollToBottom();
+      t.vt.scrollToBottom();
       setShowScrollBtn((prev) => { const m = new Map(prev); m.set(termId, false); return m; });
     }
   }
@@ -1545,7 +1515,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (!pane?.activeTab) return;
     const term = terminalsRef.current.get(pane.activeTab);
     if (!term) return;
-    const line = (term.xterm.buffer?.active?.baseY ?? 0) + (term.xterm.buffer?.active?.cursorY ?? 0);
+    const line = (term.vt.buffer?.active?.baseY ?? 0) + (term.vt.buffer?.active?.cursorY ?? 0);
     let mgr = bookmarkManagersRef.current.get(pane.activeTab);
     if (!mgr) {
       mgr = new BookmarkManager();
@@ -1563,9 +1533,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const term = terminalsRef.current.get(pane.activeTab);
     const mgr = bookmarkManagersRef.current.get(pane.activeTab);
     if (!term || !mgr) return;
-    const currentLine = (term.xterm.buffer?.active?.baseY ?? 0) + (term.xterm.buffer?.active?.cursorY ?? 0);
+    const currentLine = (term.vt.buffer?.active?.baseY ?? 0) + (term.vt.buffer?.active?.cursorY ?? 0);
     const bm = mgr.findNext(currentLine);
-    if (bm) term.xterm.scrollToLine(bm.line);
+    if (bm) term.vt.scrollToLine(bm.line);
   }
 
   /** Navigate to previous bookmark (Task 27.5). */
@@ -1575,19 +1545,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const term = terminalsRef.current.get(pane.activeTab);
     const mgr = bookmarkManagersRef.current.get(pane.activeTab);
     if (!term || !mgr) return;
-    const currentLine = (term.xterm.buffer?.active?.baseY ?? 0) + (term.xterm.buffer?.active?.cursorY ?? 0);
+    const currentLine = (term.vt.buffer?.active?.baseY ?? 0) + (term.vt.buffer?.active?.cursorY ?? 0);
     const bm = mgr.findPrevious(currentLine);
-    if (bm) term.xterm.scrollToLine(bm.line);
+    if (bm) term.vt.scrollToLine(bm.line);
   }
 
   /** Apply font config to all open terminals (Task 26.1). */
   function handleFontChange(config: FontConfig) {
     setFontConfig(config);
     for (const inst of terminalsRef.current.values()) {
-      applyFontConfig(inst.xterm, config);
-      // The WebGL renderer caches font glyphs in a texture atlas built at
-      // activation time. Dispose and reattach so it rebuilds with the new font.
-      rebuildWebgl(inst.xterm, inst.webglState);
+      applyFontConfig(inst.vt, config);
       inst.fit.fit();
     }
   }
@@ -1604,7 +1571,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const range = getTimeFilteredRange(si.state.marks, minutes);
     if (range) {
       const term = terminalsRef.current.get(pane.activeTab);
-      if (term) term.xterm.scrollToLine(range.startLine);
+      if (term) term.vt.scrollToLine(range.startLine);
     }
   }
 
@@ -1626,7 +1593,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       if (meta && e.key === "w") { const pane = getActivePane(); if (pane?.activeTab) { e.preventDefault(); closeTabFromTabStrip(pane.id, pane.activeTab); } return; }
       // Cmd+Shift+W: close the entire pane (if more than one pane exists).
       if (meta && e.shiftKey && e.key === "W") { e.preventDefault(); if (getAllLeaves(splitTree).length > 1) removePane(activePaneId); return; }
-      if (meta && e.key === "k") { const pane = getActivePane(); if (pane?.activeTab) { const term = terminalsRef.current.get(pane.activeTab); if (term) { e.preventDefault(); term.xterm.clear(); void (window.crab as any).termClearSession(pane.activeTab, persistenceKey); } } return; }
+      if (meta && e.key === "k") { const pane = getActivePane(); if (pane?.activeTab) { const term = terminalsRef.current.get(pane.activeTab); if (term) { e.preventDefault(); term.vt.clear(); void (window.crab as any).termClearSession(pane.activeTab, persistenceKey); } } return; }
       if (meta && e.shiftKey && e.key === "C") { e.preventDefault(); copyAllOutput(); return; }
       if (meta && e.shiftKey && e.key === "[") { e.preventDefault(); switchTab(-1); return; }
       if (meta && e.shiftKey && e.key === "]") { e.preventDefault(); switchTab(1); return; }
@@ -1683,8 +1650,43 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     );
   }
 
-  function searchNext() { const pane = getActivePane(); if (!pane?.activeTab) return; const term = terminalsRef.current.get(pane.activeTab); if (term) term.search.findNext(searchQuery, { caseSensitive: searchCaseSensitive, regex: searchRegex }); }
-  function searchPrev() { const pane = getActivePane(); if (!pane?.activeTab) return; const term = terminalsRef.current.get(pane.activeTab); if (term) term.search.findPrevious(searchQuery, { caseSensitive: searchCaseSensitive, regex: searchRegex }); }
+  function searchNext() { findOutput(true); }
+  function searchPrev() { findOutput(false); }
+  function findOutput(forward: boolean) {
+    const id = getActivePane()?.activeTab;
+    const term = id && terminalsRef.current.get(id);
+    if (!term || !searchQuery) return;
+    const { search, vt } = term;
+    if (!searchCaseSensitive && !searchRegex) {
+      const found = forward ? search.findNext(searchQuery) : search.findPrevious(searchQuery);
+      setSearchResult(found ? "Match found" : "No match");
+      return;
+    }
+    // Ghostty handles literal case-insensitive searches. Scan one row at
+    // a time for the additional case-sensitive and regular expression modes.
+    search.clearDecorations();
+    setSearchResult("No match");
+    let pattern: RegExp;
+    try {
+      const query = searchRegex ? searchQuery : searchQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      pattern = new RegExp(query, searchCaseSensitive ? "gu" : "giu");
+    } catch { return; }
+    const buffer = vt.buffer.active;
+    const selected = vt.getSelectionPosition();
+    const origin = selected?.start.y ?? buffer.viewportY;
+    for (let n = 0; n <= buffer.length; n++) {
+      const y = (origin + (forward ? n : -n) + buffer.length) % buffer.length;
+      const line = buffer.getLine(y)?.translateToString(true) ?? "";
+      const matches = [...line.matchAll(pattern)];
+      for (const match of forward ? matches : matches.reverse()) {
+        if (!match[0] || (n === 0 && selected && (forward ? match.index <= selected.start.x : match.index >= selected.start.x))) continue;
+        vt.scrollToLine(y);
+        vt.select(match.index, y, match[0].length);
+        setSearchResult("Match found");
+        return;
+      }
+    }
+  }
 
   function handleContextMenu(e: React.MouseEvent, termId: string, paneId: string) {
     e.preventDefault();
@@ -1772,7 +1774,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (!contextMenu) return;
     const term = terminalsRef.current.get(contextMenu.termId);
     switch (action) {
-      case "copy": { if (term) { const sel = term.xterm.getSelection(); if (sel) navigator.clipboard.writeText(sel); } break; }
+      case "copy": { if (term) { const sel = term.vt.getSelection(); if (sel) navigator.clipboard.writeText(sel); } break; }
       case "copyAll": copyAllOutput(contextMenu.termId); break;
       case "copyOutput": {
         const si = shellIntegrationRef.current.get(contextMenu.termId);
@@ -1790,14 +1792,14 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         break;
       }
       case "paste": navigator.clipboard.readText().then((text) => { handlePasteWithGuard(contextMenu.termId, text); }); break;
-      case "selectAll": if (term) term.xterm.selectAll(); break;
-      case "clear": if (term) { term.xterm.clear(); void (window.crab as any).termClearSession(contextMenu.termId, persistenceKey); } break;
+      case "selectAll": if (term) term.vt.selectAll(); break;
+      case "clear": if (term) { term.vt.clear(); void (window.crab as any).termClearSession(contextMenu.termId, persistenceKey); } break;
       case "splitRight": splitPane("horizontal", contextMenu.paneId); break;
       case "splitDown": splitPane("vertical", contextMenu.paneId); break;
       case "addBookmark": {
         const bTerm = terminalsRef.current.get(contextMenu.termId);
         if (bTerm) {
-          const line = (bTerm.xterm.buffer?.active?.baseY ?? 0) + (bTerm.xterm.buffer?.active?.cursorY ?? 0);
+          const line = (bTerm.vt.buffer?.active?.baseY ?? 0) + (bTerm.vt.buffer?.active?.cursorY ?? 0);
           let mgr = bookmarkManagersRef.current.get(contextMenu.termId);
           if (!mgr) { mgr = new BookmarkManager(); bookmarkManagersRef.current.set(contextMenu.termId, mgr); }
           mgr.add(line);
@@ -1828,7 +1830,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         // handler already pushed viewport content into scrollback before the
         // shell's response arrives.
         const sanitized = data.replace(/\x1b\[3J/g, "");
-        t.xterm.write(sanitized);
+        t.vt.write(sanitized);
         // Track command history from Enter keypresses (heuristic).
       } else {
         const hidden = hiddenDaemonSessionIdsRef.current.has(id);
@@ -1850,7 +1852,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       if (t) {
         // Strip ED 3 to preserve scrollback (same as local PTY handler).
         const sanitized = data.replace(/\x1b\[3J/g, "");
-        t.xterm.write(sanitized);
+        t.vt.write(sanitized);
       } else {
         const buf = pendingDataRef.current.get(terminalId);
         if (buf) buf.push(data); else pendingDataRef.current.set(terminalId, [data]);
@@ -1864,7 +1866,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const off = sshTermIpc.onSessionEnded(({ terminalId }) => {
       const t = terminalsRef.current.get(terminalId);
       if (t) {
-        t.xterm.write("\r\n\x1b[90m[SSH disconnected — press Enter to resume the remote session]\x1b[0m\r\n");
+        t.vt.write("\r\n\x1b[90m[SSH disconnected — press Enter to resume the remote session]\x1b[0m\r\n");
       }
     });
     return off;
@@ -1875,7 +1877,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const off = sshTermIpc.onResumed(({ terminalId }) => {
       const t = terminalsRef.current.get(terminalId);
       if (t) {
-        t.xterm.write("\x1b[90m[Session resumed]\x1b[0m\r\n");
+        t.vt.write("\x1b[90m[Session resumed]\x1b[0m\r\n");
       }
     });
     return off;
@@ -1883,14 +1885,14 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   // IPC exit listener — fires regardless of the `visible` prop because IPC
   // events are not gated on DOM visibility. This ensures that when a kept-alive
-  // terminal's process exits while hidden, xterm still shows
+  // terminal's process exits while hidden, vt still shows
   // the exit status. Tab badges are set separately via handleCommandComplete
   // (shell integration path), which also runs regardless of visibility.
   useEffect(() => {
     const off = ptyIpc.onExit(({ id, exitCode }) => {
       const t = terminalsRef.current.get(id);
       if (t) {
-        t.xterm.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`);
+        t.vt.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`);
       }
     });
     return off;
@@ -2419,11 +2421,17 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       {/* Quick commands palette */}
       {searchVisible && (
         <TerminalSearchEnhanced
-          query={searchQuery} onQueryChange={setSearchQuery}
+          result={searchResult} query={searchQuery}
+          onQueryChange={value => { setSearchResult(""); setSearchQuery(value); }}
           caseSensitive={searchCaseSensitive} onCaseSensitiveChange={setSearchCaseSensitive}
           regex={searchRegex} onRegexChange={setSearchRegex}
           onNext={searchNext} onPrev={searchPrev}
-          onClose={() => setSearchVisible(false)} inputRef={searchInputRef}
+          onClose={() => {
+            setSearchVisible(false);
+            setSearchResult("");
+            const id = getActivePane()?.activeTab;
+            if (id) terminalsRef.current.get(id)?.search.clearDecorations();
+          }} inputRef={searchInputRef}
           onReplace={(replacement) => {
             // Replace is informational in terminal context — copy replacement to clipboard
             void navigator.clipboard.writeText(replacement);
@@ -2447,7 +2455,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
             bookmarks={mgr?.bookmarks ?? []}
             onAdd={addBookmark}
             onRemove={(id) => { if (mgr) { mgr.remove(id); setBookmarksOpen(true); /* force re-render */ } }}
-            onNavigate={(line) => { if (activeTab) { const t = terminalsRef.current.get(activeTab); if (t) t.xterm.scrollToLine(line); } }}
+            onNavigate={(line) => { if (activeTab) { const t = terminalsRef.current.get(activeTab); if (t) t.vt.scrollToLine(line); } }}
             onNextBookmark={nextBookmark}
             onPrevBookmark={prevBookmark}
             onClose={() => setBookmarksOpen(false)}
@@ -2481,7 +2489,6 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
                 scrollLocked={scrollLocked.get(leaf.activeTab ?? "") ?? false}
                 showScrollBtn={showScrollBtn.get(leaf.activeTab ?? "") ?? false}
                 scrollbarMode={scrollbarMode}
-                scrollbarAutohide={scrollbarAutohide}
                 onScrollLockToggle={(locked) => { const id = leaf.activeTab; if (id) setScrollLocked((prev) => { const m = new Map(prev); m.set(id, locked); return m; }); }}
                 onScrollToBottom={() => { if (leaf.activeTab) scrollToBottom(leaf.activeTab); }}
                 onSetShowScrollBtn={(show) => { const id = leaf.activeTab; if (id) setShowScrollBtn((prev) => { const m = new Map(prev); m.set(id, show); return m; }); }}
@@ -2672,7 +2679,7 @@ interface TerminalPaneProps {
   schemeId: string;
   broadcastMode: boolean; allTermIds: string[];
   scrollLocked: boolean; showScrollBtn: boolean;
-  scrollbarMode: ScrollbarMode; scrollbarAutohide: boolean;
+  scrollbarMode: ScrollbarMode;
   onScrollLockToggle: (locked: boolean) => void;
   onScrollToBottom: () => void;
   onSetShowScrollBtn: (show: boolean) => void;
@@ -2711,7 +2718,7 @@ interface TerminalPaneProps {
 
 function TerminalPane({
   pane, isActive, theme, schemeId, broadcastMode, allTermIds,
-  scrollLocked, showScrollBtn, scrollbarMode, scrollbarAutohide,
+  scrollLocked, showScrollBtn, scrollbarMode,
   onScrollLockToggle, onScrollToBottom, onSetShowScrollBtn,
   onActivate, onSpawnTab, onKillTab, onClose,
   onSetActiveTab, onRenameTab, renamingTab, setRenamingTab,
@@ -2736,7 +2743,7 @@ function TerminalPane({
   const bumpBookmarks = () => setBookmarkVersion((v) => v + 1);
   const [renamingBookmarkId, setRenamingBookmarkId] = useState<string | null>(null);
 
-  // Keep refs in sync with props so xterm.onData closures always
+  // Keep refs in sync with props so vt.onData closures always
   // read the latest values (avoids stale closure problem).
   const broadcastRef = useRef(broadcastMode);
   const allTermIdsRef = useRef(allTermIds);
@@ -2750,27 +2757,27 @@ function TerminalPane({
   useEffect(() => { if (containerRef.current) containerRefs.current.set(pane.id, containerRef.current); return () => { containerRefs.current.delete(pane.id); }; }, [pane.id, containerRefs]);
   useEffect(() => { if (renamingTab && pane.tabs.some((t) => t.id === renamingTab)) setTimeout(() => renameInputRef.current?.focus(), 50); }, [renamingTab, pane.tabs]);
 
-  // Mount xterm instances.
+  // Mount vt instances.
   useEffect(() => {
     if (!pane.activeTab || !containerRef.current) return;
     const container = containerRef.current;
-    const replayRestoreThenBufferedData = (id: string, xterm: XTerm) => {
-      replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, xterm);
+    const replayRestoreThenBufferedData = (id: string, vt: GhosttyTerminal) => {
+      replayQueuedRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, vt);
       const pending = pendingDataRef.current.get(id);
       if (pending && pending.length > 0) {
-        xterm.write(pending.join(""));
+        vt.write(pending.join(""));
         pendingDataRef.current.delete(id);
       }
     };
 
-    // Hide ALL xterm instances in this pane's container, then show only
+    // Hide ALL vt instances in this pane's container, then show only
     // the active one. This ensures the old terminal is hidden even when
     // switching to a tab that hasn't been mounted yet.
     let reattached = false;
     for (const tab of pane.tabs) {
       const t = terminalsRef.current.get(tab.id);
       if (t) {
-        const el = t.xterm.element?.parentElement;
+        const el = t.vt.element;
         if (el) {
           // Re-attach orphaned wrappers: if the wrapper isn't inside the
           // current container (e.g., after a split restructured the tree
@@ -2791,7 +2798,7 @@ function TerminalPane({
         requestAnimationFrame(() => {
           if (container.offsetWidth > 0 && container.offsetHeight > 0) {
             inst.fit.fit();
-            replayRestoreThenBufferedData(pane.activeTab!, inst.xterm);
+            replayRestoreThenBufferedData(pane.activeTab!, inst.vt);
           }
         });
       }
@@ -2800,53 +2807,41 @@ function TerminalPane({
     if (!terminalsRef.current.has(pane.activeTab)) {
       const scrollbackConfig = loadScrollbackConfig();
 
-      const xterm = new XTerm({
+      // Ghostty enforces the row limit while parsing. Bound it once instead
+      // of waking every idle terminal to estimate its scrollback usage.
+      const budgetRows = Math.max(1000, Math.floor(scrollbackConfig.memoryCapBytes / estimateMemory(1)));
+      const vt = new GhosttyTerminal({
         cursorBlink: true,
         cursorStyle: "bar",
-        cursorWidth: 2,
-        cursorInactiveStyle: "outline",
         fontSize: fontConfig.fontSize,
         fontFamily: buildFontFamily(fontConfig.fontFamily),
         fontWeight: fontConfig.fontWeight,
         fontWeightBold: fontConfig.fontWeightBold,
         lineHeight: fontConfig.lineHeight,
-        letterSpacing: fontConfig.letterSpacing,
-        // VS Code default — auto-boosts foreground colors against the
-        // background when contrast falls below WCAG AA. Makes dim ANSI
-        // colors (gray, dim blue, etc.) actually readable.
         minimumContrastRatio: 4.5,
-        // Render bold text in the bright variant of its color (legacy
-        // terminal convention; iTerm2 / VS Code / orca all enable this).
-        drawBoldTextInBrightColors: true,
-        // Use xterm's pixel-perfect glyphs for box-drawing and block
-        // characters instead of the font's, which often have inconsistent
-        // line widths and gaps.
-        customGlyphs: true,
-        // Rescale wide glyphs (CJK, emoji, powerline symbols) so they
-        // don't overflow into adjacent cells.
-        rescaleOverlappingGlyphs: true,
-        // Smooth scrolling — 125ms feels polished, matches VS Code.
         smoothScrollDuration: 125,
-        scrollback: scrollbackConfig.maxLines, allowProposedApi: true,
+        scrollbar: scrollbarMode !== "hidden",
+        scrollback: Math.min(scrollbackConfig.maxLines, budgetRows),
+        linkHandler: { activate: (_event, uri) => { void ptyIpc.openUrl(uri); } },
         theme: resolveTheme(schemeId, theme),
       });
 
       const fit = new FitAddon();
-      xterm.loadAddon(fit);
+      vt.loadAddon(fit);
       const search = new SearchAddon();
-      xterm.loadAddon(search);
-      const serialize = new SerializeAddon();
-      xterm.loadAddon(serialize);
-      const unicode11 = new Unicode11Addon();
-      xterm.loadAddon(unicode11);
-      xterm.unicode.activeVersion = "11";
-      xterm.loadAddon(new ClipboardAddon());
-
-      // File path link detection: match patterns like file.rs:42:5 or ./src/main.ts:10
-      xterm.loadAddon(new WebLinksAddon((_event, uri) => { void ptyIpc.openUrl(uri); }));
-      xterm.registerLinkProvider({
+      vt.loadAddon(search);
+      const wrapper = document.createElement("div");
+      wrapper.dataset.terminal = pane.activeTab;
+      wrapper.style.height = "100%";
+      wrapper.style.width = "100%";
+      wrapper.style.position = "absolute";
+      wrapper.style.top = "0";
+      wrapper.style.left = "0";
+      container.appendChild(wrapper);
+      vt.open(wrapper);
+      vt.registerLinkProvider({
         provideLinks: (bufferLineNumber, callback) => {
-          const line = xterm.buffer.active.getLine(bufferLineNumber - 1)?.translateToString() ?? "";
+          const line = vt.buffer.active.getLine(bufferLineNumber)?.translateToString() ?? "";
           const links: Array<{ startIndex: number; length: number; tooltip: string; data: string }> = [];
           // Match file:line:col patterns
           const regex = /(?:^|\s|["'(])([.\w/\\-]+\.\w+):(\d+)(?::(\d+))?/g;
@@ -2862,7 +2857,7 @@ function TerminalPane({
             });
           }
           callback(links.map((l) => ({
-            range: { start: { x: l.startIndex + 1, y: bufferLineNumber }, end: { x: l.startIndex + l.length + 1, y: bufferLineNumber } },
+            range: { start: { x: l.startIndex, y: bufferLineNumber }, end: { x: l.startIndex + l.length - 1, y: bufferLineNumber } },
             text: l.data,
             activate: () => {
               // Dispatch event to open file in editor
@@ -2872,58 +2867,23 @@ function TerminalPane({
         },
       });
 
-      const wrapper = document.createElement("div");
-      wrapper.style.height = "100%";
-      wrapper.style.width = "100%";
-      wrapper.style.position = "absolute";
-      wrapper.style.top = "0";
-      wrapper.style.left = "0";
-      container.appendChild(wrapper);
-      xterm.open(wrapper);
+
 
       const activeTabObj = pane.tabs.find((t) => t.id === pane.activeTab);
       // Apply font ligature settings.
-      applyFontConfig(xterm, fontConfig);
-
-      // WebGL renderer: attach after open() so the canvas is in the DOM.
-      const webglState: WebglState = { addon: null, disabledAfterContextLoss: false };
-      requestAnimationFrame(() => {
-        attachWebgl(xterm, webglState);
-      });
+      applyFontConfig(vt, fontConfig);
 
       const id = pane.activeTab;
 
-      // --- Paste handling ---
-      // xterm.js processes paste events on its internal textarea and emits
-      // the pasted text through onData, which then writes to the PTY.
-      // We want to route ALL pastes through our paste guard instead.
-      //
-      // There are two paste paths:
-      // A) Keyboard (Cmd+V): we read clipboard via navigator.clipboard.readText()
-      //    and write through the paste guard. We must suppress the native paste
-      //    event that the browser fires AFTER the keydown so it doesn't also
-      //    write through our paste event handler.
-      // B) Edit menu / right-click: no keyboard event, just a native paste event.
-      //    We handle it in our paste event listener.
-      //
-      // The flag `keyboardPasteActive` distinguishes path A from path B.
-      let keyboardPasteActive = false;
-
-      xterm.attachCustomKeyEventHandler((event) => {
-        if (event.type === "keydown" && (event.metaKey || event.ctrlKey) && event.key === "v") {
-          // Mark that this paste is keyboard-initiated. The native paste event
-          // that follows will be suppressed (not handled again).
-          keyboardPasteActive = true;
-          // Reset after a generous window — the native paste event fires
-          // synchronously after keydown in the same task, but we use 200ms
-          // to be safe across different OS/browser timing.
-          setTimeout(() => { keyboardPasteActive = false; }, 200);
-
-          // Read clipboard and route through paste guard.
-          void navigator.clipboard.readText().then((text) => {
+      vt.attachCustomKeyEventHandler((event) => {
+        // On systems where the WebView uses Ctrl+V, pass the native paste
+        // through the same guarded path as the context menu and Cmd+V.
+        if (event.ctrlKey && !event.altKey && event.code === "KeyV") {
+          event.stopPropagation();
+          void navigator.clipboard.readText().then(text => {
             if (text) onPasteRef.current(id, text);
-          });
-          return false; // Suppress xterm's keyboard handling
+          }).catch(() => publishToast({ kind: "error", title: "Clipboard access denied", body: "Use Paste from the context menu.", duration: 5000 }));
+          return true;
         }
 
         // Intercept Ctrl+L to perform a soft clear that preserves scrollback.
@@ -2936,10 +2896,10 @@ function TerminalPane({
           // VS Code-style soft clear: scroll the current viewport content into
           // the scrollback buffer before the shell clears the screen. This way
           // the user can scroll up to see previous output after Ctrl+L.
-          const buffer = xterm.buffer.active;
+          const buffer = vt.buffer.active;
           // Find the last row in the viewport that has content.
           let lastContentRow = -1;
-          for (let row = xterm.rows - 1; row >= 0; row--) {
+          for (let row = vt.rows - 1; row >= 0; row--) {
             const line = buffer.getLine(buffer.baseY + row);
             if (line && line.translateToString(true).trim().length > 0) {
               lastContentRow = row;
@@ -2952,8 +2912,8 @@ function TerminalPane({
           if (lastContentRow >= 0) {
             // Move cursor to the last content row, then write enough newlines
             // to push everything above into scrollback.
-            const newlinesToWrite = xterm.rows;
-            xterm.write("\r\n".repeat(newlinesToWrite));
+            const newlinesToWrite = vt.rows;
+            vt.write("\r\n".repeat(newlinesToWrite));
           }
           // Now send Ctrl+L to the shell so it redraws the prompt at the top.
           // The shell's \x1b[3J response is stripped by our onData handler,
@@ -2961,60 +2921,24 @@ function TerminalPane({
           if (broadcastRef.current) {
             for (const tid of allTermIdsRef.current) void writeTerminalRef.current(tid, "\x0c");
           } else void writeTerminalRef.current(id, "\x0c");
-          return false; // Suppress xterm's default handling of Ctrl+L
+          return true;
         }
 
-        return true; // Allow all other key events
+        return false; // Let Ghostty encode ordinary keystrokes.
       });
 
-      // Intercept native paste events on xterm's element and its textarea.
-      // This prevents xterm's core from processing the paste through onData.
-      // For keyboard-initiated pastes (Cmd+V), we already handled it above
-      // so we just suppress the event. For Edit-menu pastes, we handle here.
+      // Capture before Ghostty turns clipboard data into unguarded PTY input.
       const pasteHandler = (e: ClipboardEvent) => {
-        // Always suppress so xterm's core never processes this paste.
         e.preventDefault();
-        e.stopPropagation();
         e.stopImmediatePropagation();
-
-        if (keyboardPasteActive) {
-          // Keyboard-initiated paste — already handled via clipboard.readText().
-          // Just suppress the event, don't write again.
-          return;
-        }
-
-        // Edit-menu / right-click paste — handle through paste guard.
         const text = e.clipboardData?.getData("text/plain");
         if (text) {
           onPasteRef.current(id, text);
         }
       };
-      // Listen in capture phase on the xterm container to catch before children.
-      xterm.element?.addEventListener("paste", pasteHandler as EventListener, true);
-      // Also directly on the textarea as a belt-and-suspenders approach.
-      const xtermTextarea = xterm.element?.querySelector("textarea.xterm-helper-textarea");
-      if (xtermTextarea) {
-        xtermTextarea.addEventListener("paste", pasteHandler as EventListener, true);
-      }
-
-      // Enforce memory cap: periodically check buffer size and trim if needed.
-      const memoryCapBytes = scrollbackConfig.memoryCapBytes;
-      const memoryCheckInterval = setInterval(() => {
-        const bufferLines = xterm.buffer.active.length;
-        const estimated = estimateMemory(bufferLines);
-        if (estimated > memoryCapBytes) {
-          // Calculate how many lines to keep within the memory cap
-          const targetLines = Math.floor(memoryCapBytes / (estimated / bufferLines));
-          const linesToTrim = bufferLines - targetLines;
-          if (linesToTrim > 0) {
-            // xterm.js clear() removes scrollback; we use the internal trim approach
-            // by reducing the scrollback option which triggers a trim on next write
-            xterm.options.scrollback = Math.max(targetLines, 1000);
-          }
-        }
-      }, 5000); // Check every 5 seconds
+      wrapper.addEventListener("paste", pasteHandler, true);
       // Wire data flow with broadcast support.
-      xterm.onData((data) => {
+      vt.onData((data) => {
         // Track command history: detect Enter key
         if (data === "\r" || data === "\n") {
           const cmd = currentLineRef.current.trim();
@@ -3031,7 +2955,7 @@ function TerminalPane({
           for (const tid of allTermIdsRef.current) void writeTerminalRef.current(tid, data);
         } else void writeTerminalRef.current(id, data);
       });
-      xterm.onResize(({ cols, rows }) => {
+      vt.onResize(({ cols, rows }) => {
         if (activeTabObj?.sshRemote) {
           void sshTermIpc.resize(id, cols, rows);
         } else {
@@ -3040,55 +2964,55 @@ function TerminalPane({
       });
 
       // Scroll tracking for scroll-lock and scroll-to-bottom button.
-      xterm.onScroll(() => {
-        const atBottom = xterm.buffer.active.viewportY >= xterm.buffer.active.baseY;
+      vt.onScroll(() => {
+        const atBottom = vt.buffer.active.viewportY >= vt.buffer.active.baseY;
         onSetShowScrollBtn(!atBottom);
       });
 
-      terminalsRef.current.set(id, { xterm, fit, search, serialize, webglState, memoryCheckInterval: memoryCheckInterval });
+      terminalsRef.current.set(id, { vt, fit, search });
 
       // Attach shell integration (OSC 7 cwd tracking).
-      const si = attachShellIntegration(xterm);
+      const si = attachShellIntegration(vt);
       shellIntegrationRef.current.set(id, si);
 
       // Click-to-move cursor within prompt region.
       // When the user clicks inside an active prompt and the shell is at a
       // prompt, calculate the column difference and send arrow key sequences
       // to reposition the cursor.
-      xterm.element?.addEventListener("mousedown", (e: MouseEvent) => {
+      vt.element?.addEventListener("mousedown", (e: MouseEvent) => {
         const currentSi = shellIntegrationRef.current.get(id);
         if (!currentSi || !currentSi.state.atPrompt) return;
 
         // Only handle left-click without modifiers (avoid interfering with selection).
         if (e.button !== 0 || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
 
-        // Use a short timeout to let xterm process the click first (for selection detection).
+        // Use a short timeout to let vt process the click first (for selection detection).
         setTimeout(() => {
           // Focus can move or a command can start while selection settles.
           // Never inject cursor keys into a hidden terminal or running program.
           if (!shellIntegrationRef.current.get(id)?.state.atPrompt) return;
           // If the user is making a selection, don't interfere.
-          if (xterm.hasSelection()) return;
+          if (vt.hasSelection()) return;
 
-          const buffer = xterm.buffer.active;
+          const buffer = vt.buffer.active;
           const cursorCol = buffer.cursorX;
 
-          // Get the cell position from the mouse coordinates using xterm's
+          // Get the cell position from the mouse coordinates using vt's
           // internal coordinate system. We calculate the target column from
           // the click position relative to the terminal element.
-          const screen = xterm.element?.querySelector(".xterm-screen");
+          const screen = vt.element?.querySelector("canvas");
           if (!screen) return;
 
           const rect = screen.getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) return;
-          const row = Math.floor((e.clientY - rect.top) * xterm.rows / rect.height);
+          const row = Math.floor((e.clientY - rect.top) * vt.rows / rect.height);
           const cursorRow = buffer.baseY + buffer.cursorY - buffer.viewportY;
           if (row !== cursorRow) return;
-          const cellWidth = rect.width / xterm.cols;
+          const cellWidth = rect.width / vt.cols;
 
           const relativeX = e.clientX - rect.left;
           const targetCol = Math.floor(relativeX / cellWidth);
-          const clampedTarget = Math.max(0, Math.min(targetCol, xterm.cols - 1));
+          const clampedTarget = Math.max(0, Math.min(targetCol, vt.cols - 1));
 
           const diff = clampedTarget - cursorCol;
           if (diff === 0) return;
@@ -3103,7 +3027,7 @@ function TerminalPane({
     }
 
     // Focus the active terminal so keystrokes route to the correct PTY.
-    // Without this, the previously focused xterm's hidden textarea still
+    // Without this, the previously focused vt's hidden textarea still
     // captures input even when its wrapper is display:none.
     const activeInst = terminalsRef.current.get(pane.activeTab);
     let focusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3111,15 +3035,15 @@ function TerminalPane({
       // Blur all other terminals first to ensure clean focus transfer.
       if (isActive && visible) {
         for (const [tid, t] of terminalsRef.current.entries()) {
-          if (tid !== pane.activeTab) t.xterm.blur();
+          if (tid !== pane.activeTab) t.vt.textarea?.blur();
         }
-        focusTimer = setTimeout(() => activeInst.xterm.focus(), 0);
+        focusTimer = setTimeout(() => activeInst.vt.textarea?.focus(), 0);
       }
       requestAnimationFrame(() => {
         if (!visibleRef.current) return;
         if (container.offsetWidth <= 0 || container.offsetHeight <= 0) return;
         activeInst.fit.fit();
-        replayRestoreThenBufferedData(pane.activeTab!, activeInst.xterm);
+        replayRestoreThenBufferedData(pane.activeTab!, activeInst.vt);
       });
     }
 
@@ -3130,12 +3054,12 @@ function TerminalPane({
   }, [pane.activeTab, theme, isActive, visible]);
 
   // Reapply the chosen scheme whenever the user switches it or the app's
-  // light/dark mode flips. xterm merges whatever keys we pass, so we hand
+  // light/dark mode flips. vt merges whatever keys we pass, so we hand
   // over the full ITheme to avoid stale colours leaking through.
   useEffect(() => {
     const palette = resolveTheme(schemeId, theme);
     for (const inst of terminalsRef.current.values()) {
-      inst.xterm.options.theme = palette;
+      inst.vt.options.theme = palette;
     }
   }, [schemeId, theme]);
 
@@ -3350,7 +3274,7 @@ function TerminalPane({
                     const terminal = terminalsRef.current.get(pane.activeTab);
                     if (!integration || !terminal) return;
                     const command = getLastCommand(
-                      terminal.xterm,
+                      terminal.vt,
                       integration.state.marks,
                     );
                     if (command)
@@ -3365,9 +3289,9 @@ function TerminalPane({
                     if (!pane.activeTab) return;
                     const terminal = terminalsRef.current.get(pane.activeTab);
                     if (!terminal) return;
-                    terminal.xterm.selectAll();
-                    const text = terminal.xterm.getSelection();
-                    terminal.xterm.clearSelection();
+                    terminal.vt.selectAll();
+                    const text = terminal.vt.getSelection();
+                    terminal.vt.clearSelection();
                     if (text) void navigator.clipboard.writeText(text);
                   }}
                 >
@@ -3396,8 +3320,8 @@ function TerminalPane({
                     const terminal = terminalsRef.current.get(pane.activeTab);
                     if (!terminal) return;
                     const line =
-                      terminal.xterm.buffer.active.baseY +
-                      terminal.xterm.buffer.active.cursorY;
+                      terminal.vt.buffer.active.baseY +
+                      terminal.vt.buffer.active.cursorY;
                     let manager = bookmarkManagersRef.current.get(pane.activeTab);
                     if (!manager) {
                       manager = new BookmarkManager();
@@ -3510,7 +3434,7 @@ function TerminalPane({
                       variant="ghost"
                       size="compact"
                       type="button"
-                      onClick={() => { const t = terminalsRef.current.get(pane.activeTab!); if (t) t.xterm.scrollToLine(bm.line); }}
+                      onClick={() => { const t = terminalsRef.current.get(pane.activeTab!); if (t) t.vt.scrollToLine(bm.line); }}
                       onDoubleClick={() => setRenamingBookmarkId(bm.id)}
                       className="justify-start flex-1 text-left truncate text-foreground hover:text-primary"
                       title={`Line ${bm.line} — double-click to rename`}
@@ -3553,8 +3477,6 @@ function TerminalPane({
       {/* Drop indicator overlay (Task 26.2) */}
       <div ref={containerRef} className={clsx(
         "min-h-0 min-w-0 flex-1 overflow-hidden relative",
-        `scrollbar-mode-${scrollbarMode}`,
-        scrollbarMode === "native" && scrollbarAutohide && "scrollbar-autohide",
         dragOver && "ring-2 ring-inset ring-primary/50",
       )}
         onContextMenu={(e) => { if (pane.activeTab) onContextMenu(e, pane.activeTab); }}
@@ -3605,7 +3527,7 @@ function TerminalPane({
             ? (shellIntegrationRef.current.get(pane.activeTab)?.state ?? null)
             : null
         }
-        scrollbackLines={pane.activeTab ? (terminalsRef.current.get(pane.activeTab)?.xterm.buffer?.active?.length ?? 0) : 0}
+        scrollbackLines={pane.activeTab ? (terminalsRef.current.get(pane.activeTab)?.vt.buffer?.active?.length ?? 0) : 0}
         maxScrollback={10000}
         connected={true}
         onCwdClick={(cwd) => {

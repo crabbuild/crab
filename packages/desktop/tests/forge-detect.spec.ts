@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { detectForgeFromUrl, detectForgeFromRemoteOutput } from "../electron/forge-detect";
+import { detectForgeFromUrl, detectForgeFromRemoteOutput } from "../services/forge-detect";
 
 describe("detectForgeFromUrl", () => {
   describe("GitHub detection", () => {

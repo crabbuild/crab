@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,11 +19,11 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
   writeFileSync(file, "ORIGINAL_ON_DISK\n"); writeFileSync(path.join(source, "other.txt"), "OTHER_FILE_CONTENT\n");
   git(["add", "."]); git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Buffer ownership fixture"]);
   const index = readFileSync(path.join(source, ".git/index"));
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   const value = "RETAIN_THIS_UNACKNOWLEDGED_BUFFER";
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });
@@ -35,7 +36,7 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
         return 0;
       };
     });
-    // Electron owns the beforeunload decision. Playwright's automatic dialog
+    // Native Shell owns the beforeunload decision. Playwright's automatic dialog
     // dismissal races that native handler and obscures the actual test result.
     page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -45,7 +46,7 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     await page.locator(`[role="treeitem"][data-item-path="${filename}"]`).click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_ON_DISK");
-    await application.evaluate(async (_electron, file) => {
+    await application.evaluate(async (_host, file) => {
       const fs = process.getBuiltinModule("fs").promises, original = fs.writeFile, open = fs.open;
       const path = process.getBuiltinModule("path"), physical = await fs.realpath(file), owned = new WeakSet<object>();
       fs.open = async (...args: Parameters<typeof fs.open>) => {
@@ -109,7 +110,7 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
       writeFileSync(test.info().outputPath("native-prompts.json"), JSON.stringify(await application.evaluate(() => (globalThis as typeof globalThis & { bufferNativePrompts: string[] }).bufferNativePrompts).catch(() => [])));
       const page = application.windows()[0];
       if (page) writeFileSync(test.info().outputPath("renderer-final-state.txt"), await page.locator("body").innerText().catch(() => "Renderer closed"));
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     writeFileSync(test.info().outputPath("application-stderr.log"), stderr);

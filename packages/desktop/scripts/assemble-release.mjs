@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -71,7 +71,7 @@ for (const platform of platforms) {
 }
 
 // SSH uses release-specific CLI/sidecar pairs, independent of the signed
-// Electron bundle. Every advertised remote target must be complete before publish.
+// Native Shell bundle. Every advertised remote target must be complete before publish.
 for (const platform of ['darwin', 'linux']) {
   for (const arch of ['arm64', 'x64']) {
     const prefix = `Crab-${version}-runtime-${platform}-${arch}`;
@@ -118,3 +118,15 @@ for (const [name, asset] of assets) {
 const checksums = [...assets].sort(([a], [b]) => a.localeCompare(b))
   .map(([name, asset]) => `${asset.sha256}  ${name}\n`).join('');
 await writeFile(path.join(output, 'SHA256SUMS-desktop.txt'), checksums);
+
+if (process.argv[5] === '--sign') {
+  const privateKey = createPrivateKey(process.env.DESKTOP_UPDATE_PRIVATE_KEY);
+  const publicKey = createPublicKey(process.env.DESKTOP_UPDATE_PUBLIC_KEY);
+  if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') {
+    throw new Error('Desktop updates require Ed25519 keys');
+  }
+  const bytes = Buffer.from(checksums);
+  const signature = sign(null, bytes, privateKey);
+  if (!verify(null, bytes, publicKey, signature)) throw new Error('Desktop update signing keys do not match');
+  await writeFile(path.join(output, 'SHA256SUMS-desktop.txt.sig'), signature);
+}

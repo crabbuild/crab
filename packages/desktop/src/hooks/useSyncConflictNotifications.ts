@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { publishToast } from "../lib/toasts";
-import type { SyncConflict } from "../../electron/ssh-types";
+import type { SyncConflict } from "../../services/ssh-types";
 
 interface ConflictPayload {
   id: string;

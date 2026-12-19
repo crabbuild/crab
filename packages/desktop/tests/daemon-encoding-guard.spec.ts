@@ -12,7 +12,7 @@ import { execSync } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 
-const DAEMON_DIR = path.resolve(__dirname, "../electron/daemon");
+const DAEMON_DIR = path.resolve(__dirname, "../services/daemon");
 const GUARD_SCRIPT = path.join(DAEMON_DIR, "encoding-guard.sh");
 
 describe("daemon encoding guard", () => {

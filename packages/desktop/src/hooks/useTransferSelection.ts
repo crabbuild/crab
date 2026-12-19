@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useRef } from "react";
-import type { TransferEntry } from "../../electron/ssh-types";
+import type { TransferEntry } from "../../services/ssh-types";
 import type { SshEnhancedAction } from "../state/ssh-enhanced-state";
 
 export interface UseTransferSelectionOptions {

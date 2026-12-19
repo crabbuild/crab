@@ -33,7 +33,7 @@ shares the asynchronous shell environment and supports cancellation.
 
 ## Local credential storage
 
-Credentials are encrypted with Electron's OS-backed `safeStorage` in the app's
+Credentials are encrypted with a key stored in the OS credential store in the app's
 user-data directory. Only metadata and a connection ID return to the renderer.
 The OS keyring must be available; Linux's plaintext `basic_text` backend is
 refused. Listing connection metadata initializes the keyring only when an

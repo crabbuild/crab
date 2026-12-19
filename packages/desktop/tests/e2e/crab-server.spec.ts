@@ -1,4 +1,5 @@
-import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test";
+import { desktopApp, type NativeApplication } from "./native-app";
+import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +21,7 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
   };
   const git = (cwd: string, ...args: string[]) =>
     execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: "pipe" }).trim();
-  let app: ElectronApplication | undefined;
+  let app: NativeApplication | undefined;
   try {
     // A disposable Git transport keeps this smoke test offline on every OS.
     git(root, "config", "--global", "url." + pathToFileURL(bare).href + ".insteadOf", url);
@@ -35,7 +36,7 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     for (const tool of ["git", "git-lfs"]) {
       writeFileSync(join(root, tool), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
     }
-    app = await electron.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + join(root, "profile")], env: { ...env, PATH: root + delimiter + process.env.PATH } });
+    app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + join(root, "profile")], env: { ...env, PATH: root + delimiter + process.env.PATH } });
     const page = await app.firstWindow();
     const button = (name: string) => page.getByRole("button", { name, exact: true });
     await button("Skip").click();
@@ -45,7 +46,7 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     await expect.poll(async () => {
       try { return (await call(page, "ping", {})).pong; } catch { return undefined; }
     }, { timeout: 40_000 }).toBeTruthy();
-    const runtime = await app.evaluate(() => ({ resources: process.resourcesPath, path: process.env.PATH }));
+    const runtime = await app.evaluate(() => ({ resources: process.cwd(), path: process.env.PATH }));
     const bin = join(runtime.resources, "agent", "git", "bin");
     expect(runtime.path?.split(delimiter).slice(0, 2)).toEqual([join(runtime.resources, "agent"), bin]);
     await expect(button("Crab Server")).toHaveCount(0);

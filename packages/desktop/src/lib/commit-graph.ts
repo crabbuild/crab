@@ -127,7 +127,7 @@ class Branch {
 /**
  * Maximum number of commits the graph layout will process. Beyond
  * this the algorithm's O(n × active_lanes) memory and CPU cost
- * becomes problematic in Electron's renderer process. The UI still
+ * becomes problematic in desktop's renderer process. The UI still
  * shows all commits in the list — only the decorative graph gutter
  * is truncated.
  */

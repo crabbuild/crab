@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { mainProcess, onAgentEvent } from "../ipc";
 import type { OpenRepo } from "../state";
-import { parseRepoId } from "../../electron/ssh-types";
+import { parseRepoId } from "../../services/ssh-types";
 import { repositoryWorktree } from "../lib/repository-worktree";
 
 /**

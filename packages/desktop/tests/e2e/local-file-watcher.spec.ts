@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,11 +19,11 @@ test("local metadata monitoring delivers external changes and joins normal quit 
   writeFileSync(path.join(source, "original.txt"), "ORIGINAL"); git(["add", "."]);
   git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Watcher owner fixture"]);
   const index = readFileSync(path.join(source, ".git/index"));
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     const page = await application.firstWindow();
-    await application.evaluate(async (_electron, root) => {
+    await application.evaluate(async (_host, root) => {
       const fs = process.getBuiltinModule("fs"), physical = await fs.promises.realpath(root), original = fs.watch;
       const state = globalThis as typeof globalThis & { watchOwnerProbe: { calls: number; restore: () => void } };
       state.watchOwnerProbe = { calls: 0, restore: () => { fs.watch = original; } };
@@ -57,7 +58,7 @@ test("local metadata monitoring delivers external changes and joins normal quit 
   } finally {
     if (application) {
       await application.evaluate(() => (globalThis as typeof globalThis & { watchOwnerProbe?: { restore: () => void } }).watchOwnerProbe?.restore()).catch(() => {});
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     rmSync(root, { recursive: true, force: true });

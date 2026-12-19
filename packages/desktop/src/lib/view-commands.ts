@@ -535,35 +535,7 @@ const commitCheckoutCommands: Command[] = [
 // --- Register all commands at module load time ---
 
 
-// --- Browser category ---
-
-const browserCommands: Command[] = [
-  {
-    id: "browser.open",
-    label: "Browser: Open Browser View",
-    category: "Browser",
-    icon: Globe,
-    isEnabled: () => true,
-    execute: async (_ctx: CommandContext): Promise<CommandResult> => {
-      window.dispatchEvent(new CustomEvent("crab:set-active-view", { detail: { view: "browser" } }));
-      return { success: true, message: "Opened browser" };
-    },
-  },
-  {
-    id: "browser.new-tab",
-    label: "Browser: New Tab",
-    category: "Browser",
-    icon: Globe,
-    isEnabled: () => true,
-    execute: async (_ctx: CommandContext): Promise<CommandResult> => {
-      window.dispatchEvent(new CustomEvent("crab:browser-new-tab"));
-      return { success: true, message: "Opened new browser tab" };
-    },
-  },
-];
-
 const ALL_VIEW_COMMANDS: Command[] = [
-  ...browserCommands,
   ...worktreeCommands,
   ...conflictCommands,
   ...largeFileCommands,

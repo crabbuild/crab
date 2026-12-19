@@ -26,7 +26,7 @@ export type TerminalAction =
 
 export interface TerminalKeybinding {
   action: TerminalAction;
-  keys: string; // Electron accelerator format, e.g. "CmdOrCtrl+Shift+C"
+  keys: string; // Keyboard accelerator format, e.g. "CmdOrCtrl+Shift+C"
   isDefault: boolean;
 }
 

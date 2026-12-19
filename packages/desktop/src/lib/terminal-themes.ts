@@ -1,5 +1,5 @@
 /**
- * Terminal color schemes for xterm.js.
+ * Terminal color schemes for Ghostty.
  *
  * Each scheme pairs a `dark` and `light` variant so the terminal can
  * respect the app's effective theme while still giving users control
@@ -11,12 +11,12 @@
  *   - ANSI colours vs. background ≥ 4.5:1 (WCAG AA for large text),
  *     with bright variants bumped higher so `ls` output stays readable.
  *
- * All values are hex strings so they can be handed directly to xterm's
- * `ITheme`. Missing keys fall back to xterm defaults.
+ * All values are hex strings so they can be handed directly to Ghostty's
+ * `ITheme`. Missing keys fall back to Ghostty defaults.
  */
 
 import palettes from "../../theme-tokens.json";
-import type { ITheme } from "@xterm/xterm";
+import type { ITheme } from "@aurigax-ai/ghostty-web";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -38,7 +38,7 @@ export interface TerminalScheme {
 // ── Schemes ─────────────────────────────────────────────────────────
 
 function terminalChrome(palette: typeof palettes.dark): ITheme {
-  // xterm's color parser requires comma-separated RGB channels.
+  // Ghostty's color parser requires comma-separated RGB channels.
   const rgb = (value: string) => `rgb(${value.replaceAll(" ", ", ")})`;
   return {
     background: rgb(palette.background),

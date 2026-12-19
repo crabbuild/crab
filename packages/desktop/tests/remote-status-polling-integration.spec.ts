@@ -14,7 +14,7 @@ import { EventEmitter } from "node:events";
 import {
   RemoteWorkspaceOrchestrator,
   type RemoteRepoStatus,
-} from "../electron/remote-workspace-orchestrator";
+} from "../services/remote-workspace-orchestrator";
 
 // ── Mock factories ───────────────────────────────────────────────
 
@@ -178,21 +178,27 @@ describe("Remote status polling integration", () => {
       expect(mockRouter.sendToRemoteAgent).toHaveBeenCalledTimes(3);
     });
 
-    it("emits error event when batch_git_status RPC fails", async () => {
+    it("reports per-repository errors when batch_git_status RPC fails", async () => {
+      mockRouter.sendToRemoteAgent.mockResolvedValueOnce({
+        repos: REPO_PATHS.map(absolute_path => ({ absolute_path, relative_path: absolute_path.split("/").pop() })),
+      });
       mockRouter.sendToRemoteAgent.mockRejectedValue(new Error("SSH channel closed"));
 
       const errors: any[] = [];
-      orchestrator.on("error", (e) => errors.push(e));
+      orchestrator.on("status-update", (e) => { if (e.statuses[0]?.error) errors.push(e); });
 
-      orchestrator.startPolling(PROFILE_ID, REPO_PATHS);
+      await orchestrator.openWorkspace(PROFILE_ID, "/home/dev/projects");
       await vi.advanceTimersByTimeAsync(0);
 
       expect(errors).toHaveLength(1);
       expect(errors[0].profileId).toBe(PROFILE_ID);
-      expect(errors[0].message).toBe("SSH channel closed");
+      expect(errors[0].statuses[0].error).toBe("SSH channel closed");
     });
 
     it("continues polling after a transient RPC failure", async () => {
+      mockRouter.sendToRemoteAgent.mockResolvedValueOnce({
+        repos: REPO_PATHS.map(absolute_path => ({ absolute_path, relative_path: absolute_path.split("/").pop() })),
+      });
       // First poll fails
       mockRouter.sendToRemoteAgent.mockRejectedValueOnce(new Error("timeout"));
       // Second poll succeeds
@@ -203,10 +209,10 @@ describe("Remote status polling integration", () => {
 
       const events: any[] = [];
       const errors: any[] = [];
-      orchestrator.on("status-update", (e) => events.push(e));
-      orchestrator.on("error", (e) => errors.push(e));
+      orchestrator.on("status-update", (e) => { if (!e.statuses[0]?.error) events.push(e); });
+      orchestrator.on("status-update", (e) => { if (e.statuses[0]?.error) errors.push(e); });
 
-      orchestrator.startPolling(PROFILE_ID, ["/home/dev/projects/api"]);
+      await orchestrator.openWorkspace(PROFILE_ID, "/home/dev/projects");
 
       // First poll (fails)
       await vi.advanceTimersByTimeAsync(0);
@@ -382,16 +388,19 @@ describe("Remote status polling integration", () => {
       expect(mockRouter.sendToRemoteAgent).not.toHaveBeenCalled();
     });
 
-    it("emits error event on disconnect", async () => {
+    it("reports per-repository errors on disconnect", async () => {
+      mockRouter.sendToRemoteAgent.mockResolvedValueOnce({
+        repos: REPO_PATHS.map(absolute_path => ({ absolute_path, relative_path: absolute_path.split("/").pop() })),
+      });
       mockRouter.sendToRemoteAgent.mockResolvedValue({
         statuses: [],
         poll_timestamp: Date.now() / 1000,
       });
 
       const errors: any[] = [];
-      orchestrator.on("error", (e) => errors.push(e));
+      orchestrator.on("status-update", (e) => { if (e.statuses[0]?.error) errors.push(e); });
 
-      orchestrator.startPolling(PROFILE_ID, REPO_PATHS);
+      await orchestrator.openWorkspace(PROFILE_ID, "/home/dev/projects");
       await vi.advanceTimersByTimeAsync(0);
 
       // Simulate disconnection
@@ -402,7 +411,7 @@ describe("Remote status polling integration", () => {
 
       expect(errors).toHaveLength(1);
       expect(errors[0].profileId).toBe(PROFILE_ID);
-      expect(errors[0].message).toBe("SSH connection lost");
+      expect(errors[0].statuses[0].error).toBe("SSH connection unavailable");
     });
 
     it("resumes polling when SSH connection is re-established", async () => {

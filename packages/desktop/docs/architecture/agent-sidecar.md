@@ -1,7 +1,7 @@
 # Agent Sidecar
 
 The `crab-desktop-agent` is a Rust binary that serves as the data
-plane for Crab Desktop. It runs as a child process of Electron,
+plane for Crab Desktop. It runs as a child process of the desktop service,
 communicating over stdin/stdout with newline-delimited JSON-RPC 2.0.
 
 ## Design Philosophy
@@ -189,5 +189,4 @@ cargo build --release -p crab-desktop-agent
 # Binary: target/release/crab-desktop-agent
 ```
 
-The agent binary is bundled into the Electron app during packaging
-via `electron-builder`'s `extraResources` configuration.
+The native packager copies the verified runtime into the app resources.

@@ -1,0 +1,105 @@
+import { webkit } from "@playwright/test";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const desktop = path.resolve(__dirname, "../..");
+const fixture = path.join(desktop, "tests/fixtures/terminal-recovery");
+
+export function nativeExecutable() {
+  const platform = { darwin: "mac", linux: "linux", win32: "win" }[process.platform];
+  const file = platform === "mac" ? "Crab.app/Contents/MacOS/Crab" : platform === "win" ? "Crab.exe" : "Crab";
+  return process.env.CRAB_PACKAGED_APP ?? path.join(desktop, "release/native-shell", platform + "-" + process.arch, file);
+}
+
+export async function buildTerminalFixture(root: string) {
+  const { build } = await import("vite");
+  const outDir = path.join(root, "ui");
+  await build({ root: fixture, configFile: path.join(desktop, "vite.config.ts"), publicDir: false,
+    logLevel: "error", build: { outDir, emptyOutDir: true }, define: { FIXTURE_ROOT: JSON.stringify(root) } });
+  copyFileSync(path.join(desktop, "dist-services/bridge.js"), path.join(outDir, "bridge.js"));
+}
+
+type Options = { executablePath: string; args?: string[]; env?: NodeJS.ProcessEnv; fixtureRoot?: string };
+async function launch({ executablePath, args = [], env = process.env, fixtureRoot }: Options) {
+  const profile = fixtureRoot ? path.join(fixtureRoot, "profile") : args.find(a => a.startsWith("--user-data-dir="))?.slice(16);
+  if (!profile) throw new Error("An isolated user-data directory is required");
+  mkdirSync(profile, { recursive: true });
+  const resources = fixtureRoot ? desktop : path.resolve(path.dirname(executablePath), process.platform === "darwin" ? "../Resources" : "resources");
+  const main = fixtureRoot ? path.join(fixture, "main.cjs") : path.join(resources, "dist-services/main.cjs");
+  if (!existsSync(main)) throw new Error("Build Crab Desktop before running integration tests");
+  const browser = await webkit.launch();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  if (fixtureRoot) await page.addInitScript(() => {
+    // Ghostty rasterizes glyphs on an offscreen canvas. Observe the font
+    // accepted by WebKit when painting, including rejected CSS declarations.
+    const seen = new Set<string>();
+    const paint = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (...args) {
+      if (!seen.has(this.font)) { seen.add(this.font); performance.mark("glyph:" + this.font); }
+      return paint.apply(this, args);
+    };
+  });
+  const child = fork(main, [executablePath, profile, ...args], {
+    execPath: fixtureRoot ? process.execPath : path.join(resources, process.platform === "win32" ? "node.exe" : "node"),
+    execArgv: ["--require", path.join(__dirname, "service-test.cjs")],
+    cwd: resources, env, stdio: ["pipe", "pipe", "pipe", "ipc"],
+  });
+  child.stderr!.pipe(process.stderr);
+  const exit = once(child, "exit").then(() => browser.close());
+  const lines = createInterface({ input: child.stdout! });
+  try {
+    const [url] = await Promise.race([once(lines, "line"), exit.then(() => { throw new Error("Service exited during launch"); })]);
+    if (!url.startsWith("http://127.0.0.1:")) throw new Error("Invalid service startup response");
+    await page.goto(url);
+  } catch (error) {
+    child.kill();
+    await browser.close();
+    throw error;
+  }
+  let sequence = 0;
+  return {
+    process: () => child,
+    firstWindow: async () => page,
+    windows: () => page.isClosed() ? [] : [page],
+    waitForEvent: (_event: "close") => exit,
+    evaluate<T, A>(fn: (host: typeof import("../../services/host"), arg: A) => T, arg?: A) {
+      const id = ++sequence;
+      return new Promise<Awaited<T>>((resolve, reject) => {
+        const closed = () => { clear(); reject(new Error("Service exited")); };
+        const receive = (reply: { id: number; error?: string; value: Awaited<T> }) => {
+          if (reply.id !== id) return;
+          clear();
+          if (reply.error) reject(new Error(reply.error));
+          else resolve(reply.value);
+        };
+        const clear = () => { child.off("exit", closed); child.off("message", receive); };
+        child.on("message", receive).once("exit", closed);
+        child.send({ id, source: String(fn), arg });
+      });
+    },
+    async close({ persist = false } = {}) {
+      try {
+        if (page.isClosed()) return;
+        if (persist) {
+          // Match the native host's close handshake so settings reach disk before shutdown.
+          const action = await page.evaluate(() => new Promise<string>(resolve => {
+            Object.defineProperty(window, "nsh", { value: { postMessage: resolve }, configurable: true });
+            window.dispatchEvent(new Event("crab:close-request"));
+          }));
+          if (action !== "close") throw new Error(`Unexpected native close response: ${action}`);
+        }
+        await page.close({ runBeforeUnload: !persist });
+      } finally {
+        child.stdin!.end();
+        const kill = setTimeout(() => child.kill("SIGKILL"), 15000);
+        try { await exit; } finally { clearTimeout(kill); }
+      }
+    },
+  };
+}
+
+export const desktopApp = { launch };
+export type NativeApplication = Awaited<ReturnType<typeof launch>>;

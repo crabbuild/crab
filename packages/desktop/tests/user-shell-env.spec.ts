@@ -3,7 +3,7 @@ import * as path from "node:path";
 
 const fixture = vi.hoisted(() => ({ read: vi.fn() }));
 vi.mock("shell-env", () => ({ shellEnv: fixture.read }));
-import { getExpandedEnv, getUserShellBaseEnv, invalidateUserShellEnvCache } from "../electron/env/userShellEnv";
+import { getExpandedEnv, getUserShellBaseEnv, invalidateUserShellEnvCache } from "../services/env/userShellEnv";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

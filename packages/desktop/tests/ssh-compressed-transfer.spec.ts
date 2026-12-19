@@ -7,8 +7,8 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { CompressedTransferHandler } from "../electron/ssh-compressed-transfer";
-import { TransferCompressor } from "../electron/ssh-transfer-compressor";
+import { CompressedTransferHandler } from "../services/ssh-compressed-transfer";
+import { TransferCompressor } from "../services/ssh-transfer-compressor";
 
 // ── Mock factories ───────────────────────────────────────────────
 

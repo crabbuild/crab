@@ -44,24 +44,6 @@ interface Props {
   onWorkspaceRepoSelect?: (relativePath: string) => void;
 }
 
-/**
- * Top chrome (title-bar replacement on macOS).
- *
- * Electron's `titleBarStyle: "hiddenInset"` hides the native titlebar
- * but still renders the traffic lights in the top-left. For the
- * window to remain draggable we designate a chrome region ourselves
- * via `-webkit-app-region: drag`; interactive elements inside that
- * region need `-webkit-app-region: no-drag` or clicks fall through
- * to the OS window manager.
- *
- * macOS traffic lights occupy ~78 px from the window's left edge,
- * so we pad the content to keep the logo clear of them.
- *
- * The centre region now carries the active repo's label + URL so
- * we can drop the per-pane header in `<RepoDetail/>`. Cache dir /
- * remote indicator live in Settings → Workspace → Cache (less
- * valuable for the at-a-glance view).
- */
 export function TopBar({
   repoSidebarOpen,
   onExpandRepoSidebar,
@@ -93,7 +75,23 @@ export function TopBar({
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Close workspace dropdown on outside click.
+  const titleBar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const bar = titleBar.current;
+    const shell = window.nsh;
+    if (!bar || !shell) return;
+    // Only the spaces between these groups can receive native window drags.
+    // Observe the groups too, since labels and control insets can change without a resize.
+    const groups = Array.from(bar.children);
+    const observer = new ResizeObserver(() => {
+      const [navigation, repository, actions] = groups.map(group => group.getBoundingClientRect());
+      const edges = [navigation.right, repository.left, repository.right, actions.left];
+      shell.postMessage("titlebar:" + edges.map(Math.round).join(","));
+    });
+    observer.observe(bar);
+    for (const group of groups) observer.observe(group, { box: "border-box" });
+    return () => observer.disconnect();
+  }, []);
 
   // Update the window title to reflect the active repo/worktree context.
   useEffect(() => {
@@ -114,12 +112,11 @@ export function TopBar({
 
   return (
     <header
-      className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card pr-3 pl-[84px]"
-      style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
+      ref={titleBar}
+      className="grid h-[44px] shrink-0 select-none grid-cols-[minmax(max-content,1fr)_minmax(0,max-content)_minmax(max-content,1fr)] items-center gap-3 border-b border-border bg-card px-3"
     >
       <div
-        className="flex shrink-0 items-center gap-1"
-        style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+        className="flex items-center gap-1 justify-self-start pl-[var(--caption-left,0px)]"
       >
         {!repoSidebarOpen && (
           <Button
@@ -161,13 +158,12 @@ export function TopBar({
       </div>
 
       {/* Dropdown list of workspace repos */}
-      <div className="flex min-w-0 flex-1 items-center justify-center">
+      <div className="flex min-w-0 max-w-[40vw] items-center justify-center">
         {workspaceName && workspaceRepos && workspaceRepos.length > 0 && activeWorkspaceRelativePath && onWorkspaceRepoSelect ? (
           /* Workspace mode: active repo belongs to a workspace — show workspace icon + name + repo dropdown */
           <div
-            className="relative"
+            className="relative min-w-0"
             ref={wsDropdownRef}
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
           >
             <DropdownMenu
               open={wsDropdownOpen}
@@ -269,7 +265,6 @@ export function TopBar({
             variant="ghost"
             size="compact"
             className="flex min-w-0 max-w-full items-center gap-2 rounded-md border border-border/60 bg-background px-3 py-1 text-[12px]"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             title={`${activeRepo.label}\n${activeRepo.url}`}
             type="button"
             aria-label="Repository overview"
@@ -302,8 +297,7 @@ export function TopBar({
           </Button>
         ) : (
           <div
-            className="select-none text-[11px] text-muted-foreground"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            className="truncate text-[11px] text-muted-foreground"
           >
             No repository open
           </div>
@@ -311,8 +305,7 @@ export function TopBar({
       </div>
 
       <div
-        className="flex shrink-0 items-center gap-2"
-        style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+        className="flex items-center gap-2 justify-self-end pr-[var(--caption-right,0px)]"
       >
         <Button
           variant="ghost"
@@ -330,7 +323,7 @@ export function TopBar({
           aria-controls="activity-drawer"
         >
           <Activity size={14} />
-          Activity
+          <span className="max-sm:sr-only">Activity</span>
           {running > 0 && (
             <span className="rounded bg-warning/20 px-1 tabular-nums text-warning">
               {running}
@@ -373,7 +366,7 @@ function TerminalSplitButton({
         title="Open Terminal (⌃`)"
       >
         <Terminal size={14} />
-        Terminal
+        <span className="max-sm:sr-only">Terminal</span>
       </Button>
       {onSpawnAgentTerminal && <TerminalPresetMenu
         onSpawnPlain={onOpenTerminal}

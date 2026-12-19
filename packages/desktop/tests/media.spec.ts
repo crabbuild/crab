@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MediaResources } from "../electron/media";
+import { MediaResources } from "../services/media";
 
 const WINDOW = 1024 * 1024;
 

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium, expect as browserExpect, type Browser } from "@playwright/test";
 import { createServer } from "vite";
-import type { DeployProgress } from "../electron/ssh-deployer";
+import type { DeployProgress } from "../services/ssh-deployer";
 
 declare global {
   interface Window {

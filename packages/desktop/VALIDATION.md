@@ -3,7 +3,13 @@
 Local qualification: macOS arm64, Node 22.20.0, Rust 1.97.0.
 Artifacts are unsigned development/release-candidate builds, not notarized releases.
 
-## Scope
+## Native Shell
+
+Use the [current checks](README.md#checks) to verify the WebView, Node
+services and libghostty-vt terminal. Run the native window separately
+to verify platform integration. Evidence below predates the shell migration.
+
+## Previous validation scope
 
 The desktop agent now belongs to the Rust workspace and uses the current v2
 SDK remote repository API. Its write operations use the matching bundled v2
@@ -140,39 +146,13 @@ qualification gates; saved configuration tests do not substitute for them.
 
 ## Desktop update feed
 
-The packaged feed uses `crabbuild/crab`, matching the package's source repository.
-The immutable v1.2.4 release currently has CLI archives and no desktop metadata;
-the retired `crabbuild/crab-release` v1.0.14 feed likewise lacks `latest-mac.yml`.
-Changing only the repository would therefore still produce a missing-metadata
-failure. The app now distinguishes unpublished desktop updates from other
-failures without showing provider stack traces, headers, or misleading token
-advice in the renderer.
-
-The locked `electron-updater` 6.8.3 GitHub provider fetches channel metadata before
-comparing versions. A 404 for that metadata produces
-`ERR_UPDATER_CHANNEL_FILE_NOT_FOUND`; the provider also defines
-`ERR_UPDATER_NO_PUBLISHED_VERSIONS` when no release tag is selected. Only those cases become an informational
-unavailable state. Other failures remain errors. Manual check/download responses
-use the same safe messages, and shutdown clears both scheduled checks.
-
-Eight focused updater tests cover the publishing repository, typed failure
-classification, IPC responses, genuine updates, download/downgrade policy and
-shutdown. Seven failed against the old source before the fix. The packaged E2E
-uses the real GitHub provider and Electron HTTP session with a local release
-fixture, covering absent metadata, a valid newer desktop version and corrupt
-metadata through the production preload and rendered banner. Linux's unpacked
-smoke skips this scenario because it does not represent an installed package.
-
-Release assembly checks the actual installer hashes and update metadata, combines
-both macOS architectures, and requires AppImage and DEB update entries. Tests
-exercise electron-updater's real macOS architecture selection, including Rosetta,
-and its Linux file selection. A local assembly also checked the existing macOS
-arm64 DMG, ZIP, and blockmaps; other platform inputs were fixtures. A rebuilt
-unsigned macOS arm64 app passed the packaged updater and repository smoke tests.
-All hosted release channels, including alpha, now require
-signed macOS and Windows artifacts before publication.
-Actual signed cross-platform installation and updates still require configured
-signing credentials and qualification in the release environment.
+Run `npm run test:native` for release selection, signature verification,
+bounded downloads, corruption and cleanup. Run `npm run test:build:scripts`
+for release assembly, installer checksums and signing key consistency.
+Qualify the [update flow](docs/native-build.md#desktop-updates) between two
+signed releases on each supported platform. Verify that cancelling the
+unsaved-edits prompt leaves the original app running. Check the version in
+Settings after relaunch, along with terminal layouts and open repositories.
 
 ## JavaScript failure resolution
 
@@ -194,7 +174,7 @@ The changed owners and regression evidence are:
 | Owner | Evidence |
 | --- | --- |
 | `src/state.tsx` → `src/lib/workspace-reducer.ts` | `workspace-state`, `separate-workspaces`, `workspace-config`, `remote-workspace-discovery-integration` |
-| `electron/lsp-server.ts` | Real installed `typescript-language-server` 5.1.3 and TypeScript 5.9.3 completion; dependency waits for configuration only when that client capability is advertised |
+| `services/lsp-server.ts` | Real installed `typescript-language-server` 5.1.3 and TypeScript 5.9.3 completion; dependency waits for configuration only when that client capability is advertised |
 
 ## Launch gates still open
 

@@ -2,7 +2,7 @@
  * End-to-end smoke test: daemon-typed terminal survives renderer restart.
  *
  * Steps:
- *   1. Launch the packaged Electron app.
+ *   1. Launch the packaged Native Shell app.
  *   2. Spawn a daemon-typed terminal session via the IPC harness.
  *   3. Write a unique marker line into the session.
  *   4. Kill the renderer process (not the daemon).
@@ -17,7 +17,7 @@
  *     the CRAB_PACKAGED_APP env var, or falls back to the platform default under
  *     `release/`.
  *   - The daemon entry must be present at
- *     `resources/app.asar/dist-electron/daemon/daemon-main.cjs` in the package.
+ *     `resources/dist-services/daemon/daemon-main.cjs` in the package.
  */
 
 import { test, expect } from "@playwright/test";
@@ -40,52 +40,9 @@ test.skip(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Resolve the packaged app binary path for the current platform. */
-function resolvePackagedAppPath(): string {
-  if (process.env.CRAB_PACKAGED_APP) {
-    return process.env.CRAB_PACKAGED_APP;
-  }
-
-  const releaseDir = path.resolve(__dirname, "../../release");
-
-  if (process.platform === "darwin") {
-    // electron-builder produces the .app bundle under mac-arm64/ or mac/
-    const candidates = [
-      path.join(releaseDir, "mac-arm64", "Crab.app", "Contents", "MacOS", "Crab"),
-      path.join(releaseDir, "mac", "Crab.app", "Contents", "MacOS", "Crab"),
-    ];
-    for (const c of candidates) {
-      if (fs.existsSync(c)) return c;
-    }
-    throw new Error(
-      `Packaged app not found under ${releaseDir}. Run 'npm run package:mac' first, ` +
-        "or set CRAB_PACKAGED_APP to the binary path.",
-    );
-  }
-
-  if (process.platform === "linux") {
-    // electron-builder produces an AppImage
-    const entries = fs.existsSync(releaseDir) ? fs.readdirSync(releaseDir) : [];
-    const appImage = entries.find((e) => e.endsWith(".AppImage"));
-    if (appImage) return path.join(releaseDir, appImage);
-    throw new Error(
-      `AppImage not found under ${releaseDir}. Run 'npm run package:linux' first, ` +
-        "or set CRAB_PACKAGED_APP to the binary path.",
-    );
-  }
-
-  throw new Error(`Unsupported platform: ${process.platform}`);
-}
-
-/** Resolve the daemon socket directory used by the packaged app. */
-function daemonSocketDir(): string {
-  return path.join(os.homedir(), ".crab", "desktop", "daemon");
-}
-
-/** Resolve the daemon socket path. */
-function daemonSocketPath(): string {
-  return path.join(daemonSocketDir(), "daemon-v2.sock");
-}
+import { nativeExecutable as resolvePackagedAppPath } from "./native-app";
+import { daemonDirectory } from "../../services/daemon/daemon-sessions";
+import { socketAddress } from "../../services/daemon/socket-address";
 
 /** Wait until a Unix socket is accepting connections, up to `timeoutMs`. */
 async function waitForSocket(socketPath: string, timeoutMs = 10_000): Promise<void> {
@@ -108,7 +65,7 @@ interface LaunchResult {
 }
 
 /**
- * Launch the packaged Electron app in headless mode.
+ * Launch the packaged Native Shell app in headless mode.
  *
  * We pass `--no-sandbox` for Linux CI and set `DISPLAY=:99` when Xvfb is
  * available. The app is launched with a dedicated `CRAB_WORKSPACE` so it
@@ -120,15 +77,13 @@ function launchApp(appPath: string, workspaceDir: string): LaunchResult {
     CRAB_WORKSPACE: workspaceDir,
     // Force daemon mode so the smoke test exercises the daemon path.
     CRAB_PTY_MODE: "daemon",
-    // Suppress update checks in CI.
-    ELECTRON_DISABLE_SECURITY_WARNINGS: "true",
   };
 
   if (process.platform === "linux") {
     env.DISPLAY = process.env.DISPLAY ?? ":99";
   }
 
-  const args = process.platform === "linux" ? ["--no-sandbox"] : [];
+  const args = ["--user-data-dir=" + path.join(workspaceDir, "profile")];
 
   const proc = child_process.spawn(appPath, args, {
     env,
@@ -179,8 +134,10 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
       // -----------------------------------------------------------------------
 
       const marker = `crab-e2e-marker-${Date.now()}`;
-      const socketPath = daemonSocketPath();
-      const socketDir = daemonSocketDir();
+      const resources = path.resolve(path.dirname(appPath), process.platform === "darwin" ? "../Resources" : "resources");
+      const entry = path.join(resources, "dist-services/daemon/daemon-main.cjs");
+      const socketDir = daemonDirectory(path.join(workspaceDir, "profile/daemon"), entry);
+      const socketPath = socketAddress(path.join(socketDir, "daemon-v2.sock"));
 
       // Launch the app for the first time.
       const firstLaunch = launchApp(appPath, workspaceDir);
@@ -194,14 +151,14 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
 
         // Connect to the daemon directly to spawn a session and write the marker.
         // We use the raw protocol so the test does not depend on the renderer UI.
-        const { DaemonClient } = await import("../../electron/daemon/daemon-client");
+        const { DaemonClient } = await import("../../services/daemon/daemon-client");
 
         // Collect session data so we can detect the marker.
         const receivedData: string[] = [];
 
         const client = new DaemonClient({
           socketDir,
-          daemonEntryPath: appPath,
+          daemonEntryPath: entry,
           onSessionData: (id: string, data: string) => {
             if (id === sessionId) {
               receivedData.push(data);
@@ -251,7 +208,7 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
 
         client.disconnect();
       } finally {
-        // Kill the renderer (Electron main process). The daemon stays alive
+        // Kill the renderer (Native Shell main process). The daemon stays alive
         // because it is a detached child.
         firstLaunch.kill();
       }
@@ -269,11 +226,11 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
         // The daemon socket should still be alive (daemon survived).
         await waitForSocket(socketPath, 10_000);
 
-        const { DaemonClient } = await import("../../electron/daemon/daemon-client");
+        const { DaemonClient } = await import("../../services/daemon/daemon-client");
 
         const client2 = new DaemonClient({
           socketDir,
-          daemonEntryPath: appPath,
+          daemonEntryPath: entry,
           onSessionData: () => {},
           onSessionExit: () => {},
         });

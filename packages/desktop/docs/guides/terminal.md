@@ -1,7 +1,7 @@
 # Terminal View
 
 The Terminal view provides a full-featured terminal emulator built on
-xterm.js with GPU-accelerated rendering, shell integration, split
+libghostty-vt with canvas rendering, shell integration, split
 panes, and deep integration with the Crab workflow.
 
 ## Accessing the Terminal
@@ -14,9 +14,10 @@ panes, and deep integration with the Crab workflow.
 
 ### Terminal Emulator
 
-Built on `@xterm/xterm` with addons:
-- **WebGL renderer** — GPU-accelerated for smooth scrolling
-- **Unicode 11** — full emoji and CJK character support
+The WebView draws a canvas using Ghostty's WebAssembly terminal engine.
+The terminal still launches local shells and configured CLI programs
+including Claude Code and Codex. Use **Terminal presets** to choose a CLI.
+
 - **Web links** — clickable URLs (Cmd+click)
 - **Search** — find text in scrollback (`Cmd+F`)
 - **Clipboard** — system clipboard integration

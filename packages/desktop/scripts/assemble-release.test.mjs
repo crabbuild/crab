@@ -1,20 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 
-const require = createRequire(import.meta.url);
-const { findFile, resolveFiles } = require('electron-updater/out/providers/Provider');
-const { MacUpdater } = require('electron-updater/out/MacUpdater');
-const FpmTarget = require('app-builder-lib/out/targets/FpmTarget').default;
-const { convertIcon } = require('app-builder-lib/out/util/iconConverter');
-const childProcess = require('node:child_process');
 const script = fileURLToPath(new URL('./assemble-release.mjs', import.meta.url));
 const version = '2.3.4';
 const layouts = [
@@ -23,29 +16,6 @@ const layouts = [
   ['windows-x64', 'latest.yml', ['win-x64.exe']],
   ['linux-x64', 'latest-linux.yml', ['linux-x86_64.AppImage', 'linux-amd64.deb']],
 ];
-
-test('Linux DEB configuration satisfies electron-builder package requirements', async () => {
-  const config = parse(readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8'));
-  const desktop = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
-  const target = {
-    options: config.linux,
-    packager: { appInfo: { computePackageUrl: async () => desktop.repository.url, linuxPackageName: desktop.name }, info: { metadata: desktop } },
-  };
-  const metadata = await FpmTarget.prototype.computeFpmMetaInfoOptions.call(target);
-  assert.ok(metadata.maintainer);
-});
-
-test('Windows installer icon can be generated from the configured image', async (t) => {
-  const desktop = fileURLToPath(new URL('..', import.meta.url));
-  const config = parse(readFileSync(path.join(desktop, 'electron-builder.yml'), 'utf8'));
-  const output = mkdtempSync(path.join(tmpdir(), 'crab-desktop-icon-'));
-  t.after(() => rmSync(output, { recursive: true, force: true }));
-  for (const icon of [config.nsis.installerIcon, config.nsis.uninstallerIcon]) {
-    if (icon) assert.ok(readFileSync(path.resolve(desktop, icon)).length > 0);
-  }
-  const result = await convertIcon({ sources: [config.win.icon], fallbackSources: [], roots: [path.join(desktop, 'build'), desktop], format: 'ico', outDir: output });
-  assert.ok(result.icons?.some((icon) => icon.file.endsWith('.ico')));
-});
 
 function fixture(t, releaseVersion = version) {
   const version = releaseVersion;
@@ -79,6 +49,26 @@ function fixture(t, releaseVersion = version) {
   return { input, output, assemble, blockmap };
 }
 
+test('signs the exact published checksums and rejects mismatched signing keys', t => {
+  const { input, output } = fixture(t);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const assemble = key => spawnSync(process.execPath, [script, version, input, output, '--sign'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      DESKTOP_UPDATE_PUBLIC_KEY: key.export({ type: 'spki', format: 'pem' }),
+      DESKTOP_UPDATE_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    },
+  });
+  const mismatch = assemble(generateKeyPairSync('ed25519').publicKey);
+  assert.notEqual(mismatch.status, 0);
+  assert.match(mismatch.stderr, /signing keys do not match/);
+  const result = assemble(publicKey);
+  assert.equal(result.status, 0, result.stderr);
+  const file = path.join(output, 'SHA256SUMS-desktop.txt');
+  assert.ok(verify(null, readFileSync(file), publicKey, readFileSync(file + '.sig')));
+});
+
 test('publishes alpha metadata without a stable update channel', (t) => {
   const version = '2.0.0-alpha.1';
   const { output, assemble } = fixture(t, version);
@@ -95,38 +85,15 @@ test('assembles update channels, installers and verifiable checksums for all pla
   const result = assemble();
   assert.equal(result.status, 0, result.stderr);
   const mac = parse(readFileSync(path.join(output, 'latest-mac.yml'), 'utf8'));
-  const base = new URL('https://github.com/crabbuild/crab/releases/download/v2.3.4/');
-  const originalExec = childProcess.execFileSync;
-  const originalArch = Object.getOwnPropertyDescriptor(process, 'arch');
-  try {
-    for (const [processArch, hardware, translated, expected] of [
-      ['arm64', 'ARM64', false, 'arm64'],
-      ['x64', 'x86_64', false, 'x64'],
-      ['x64', 'ARM64', true, 'arm64'],
-    ]) {
-      Object.defineProperty(process, 'arch', { ...originalArch, value: processArch });
-      childProcess.execFileSync = (command) => command === 'sysctl' ? `sysctl.proc_translated: ${Number(translated)}` : hardware;
-      const updater = Object.create(MacUpdater.prototype);
-      updater._logger = { info() {}, warn() {} };
-      updater.executeDownload = ({ fileInfo }) => fileInfo;
-      const provider = { resolveFiles: (info) => resolveFiles(info, base) };
-      const selected = await updater.doDownloadUpdate({ updateInfoAndProvider: { info: mac, provider } });
-      assert.equal(path.basename(selected.url.pathname), `Crab-${version}-mac-${expected}.zip`);
-    }
-  } finally {
-    childProcess.execFileSync = originalExec;
-    Object.defineProperty(process, 'arch', originalArch);
-  }
   assert.equal(readFileSync(path.join(output, blockmap), 'utf8'), readFileSync(path.join(input, 'mac-arm64', blockmap), 'utf8'));
   for (const line of readFileSync(path.join(output, 'SHA256SUMS-desktop.txt'), 'utf8').trim().split('\n')) {
     const [hash, name] = line.split('  ');
     assert.equal(createHash('sha256').update(readFileSync(path.join(output, name))).digest('hex'), hash, name);
   }
   assert.equal(parse(readFileSync(path.join(output, 'latest.yml'), 'utf8')).version, version);
+  assert.deepEqual(mac.files.map(file => file.url), layouts.slice(0, 2).flatMap(([, , files]) => files.map(name => `Crab-${version}-${name}`)));
   const linux = parse(readFileSync(path.join(output, 'latest-linux.yml'), 'utf8'));
-  const linuxFiles = resolveFiles(linux, new URL('https://github.com/crabbuild/crab/releases/download/v2.3.4/'));
-  assert.equal(path.basename(findFile(linuxFiles, 'AppImage', ['deb']).url.pathname), `Crab-${version}-linux-x86_64.AppImage`);
-  assert.equal(path.basename(findFile(linuxFiles, 'deb', ['AppImage']).url.pathname), `Crab-${version}-linux-amd64.deb`);
+  assert.deepEqual(linux.files.map(file => file.url), layouts[3][2].map(name => `Crab-${version}-${name}`));
 });
 
 for (const [name, mutate, message] of [

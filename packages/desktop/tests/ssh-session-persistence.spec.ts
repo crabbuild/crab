@@ -18,8 +18,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { EventEmitter } from "node:events";
 
-import { SessionPersistence, SshSessionState } from "../electron/ssh-session-persistence";
-import type { SshProfile, SshConnection, SshConnectionStatus } from "../electron/ssh-manager";
+import { SessionPersistence, SshSessionState } from "../services/ssh-session-persistence";
+import type { SshProfile, SshConnection, SshConnectionStatus } from "../services/ssh-manager";
 
 // ─── Mock SSH Session Manager ────────────────────────────────────────────────
 

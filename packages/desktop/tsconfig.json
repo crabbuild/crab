@@ -5,6 +5,7 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "skipLibCheck": true,
+    "allowJs": true,
 
     "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,
@@ -22,6 +23,6 @@
     "baseUrl": ".",
     "paths": { "@/*": ["src/*"] }
   },
-  "include": ["src", "electron"],
-  "exclude": ["node_modules", "dist", "dist-electron", "src/**/*.test.ts", "src/**/*.test.tsx"]
+  "include": ["src", "services"],
+  "exclude": ["node_modules", "dist", "dist-services", "src/**/*.test.ts", "src/**/*.test.tsx"]
 }

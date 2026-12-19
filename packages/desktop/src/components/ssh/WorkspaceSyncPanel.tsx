@@ -19,7 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import type { SyncConflict, SyncPair } from "../../../electron/ssh-types";
+import type { SyncConflict, SyncPair } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

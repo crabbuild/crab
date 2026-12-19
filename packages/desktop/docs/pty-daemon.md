@@ -1,7 +1,7 @@
 # PTY Daemon
 
 Crab Desktop runs terminal sessions through two backends: a durable
-**PTY daemon** that survives Electron restarts, and a lightweight
+**PTY daemon** that survives Crab Desktop restarts, and a lightweight
 **in-process** backend whose lifecycle is tied to the app window.
 This document explains how the two modes work, how to configure them,
 and how to use the Health & Diagnostics panel to inspect daemon state.
@@ -13,7 +13,7 @@ and how to use the Health & Diagnostics panel to inspect daemon state.
 │  Renderer                                                       │
 │  termSpawn({ sessionType: "daemon" | "in-process", ... })       │
 └────────────────────────┬────────────────────────────────────────┘
-                         │ contextBridge IPC
+                         │ WebSocket IPC
 ┌────────────────────────▼────────────────────────────────────────┐
 │  Main Process                                                   │
 │  TermRouter — dispatches by sessionType                         │
@@ -22,17 +22,17 @@ and how to use the Health & Diagnostics panel to inspect daemon state.
 └─────────────────────────────────────────────────────────────────┘
                          │ Unix socket
 ┌────────────────────────▼────────────────────────────────────────┐
-│  PTY Daemon (~/.crab/desktop/daemon/daemon-v1.sock)             │
+│  PTY Daemon (<profile>/daemon/runtimes/<id>/daemon-v2.sock)             │
 │  ├── HistoryManager  (~/.crab/desktop/terminal-history/)        │
 │  ├── CheckpointTimer (5 s active / 60 s idle)                   │
-│  ├── ResourceQuotaManager (~/.crab/desktop/daemon/quotas.json)  │
+│  ├── ResourceQuotaManager (~/.crab/desktop/native/daemon/quotas.json)  │
 │  └── AuditLogger ($CRAB_DAEMON_AUDIT_LOG)                       │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-The daemon is a detached Node child process spawned via
-`ELECTRON_RUN_AS_NODE=1`. It owns PTY master file descriptors
-independently of Electron, so shells can survive closing and reopening the app.
+The daemon is a detached process using the bundled Node runtime.
+It owns PTY master file descriptors
+independently of Crab Desktop, so shells can survive closing and reopening the app.
 
 ## Per-Session Model
 
@@ -43,13 +43,13 @@ sessions and in-process user shells open at the same time.
 ### Daemon sessions (`sessionType: "daemon"`)
 
 - Owned by the detached PTY daemon process.
-- Survive Electron quit and relaunch (warm reattach).
+- Survive Crab Desktop quit and relaunch (warm reattach).
 - Survive daemon crashes with on-disk checkpoints (cold restore).
 - Identified by renderer IDs prefixed `term-d-N`.
 
 ### In-process sessions (`sessionType: "in-process"`)
 
-- Spawned directly inside the Electron main process via `node-pty`.
+- Spawned directly inside the desktop service via `node-pty`.
 - Closed when the app window closes.
 - No persistence, no checkpoints, no quota enforcement.
 - Identified by renderer IDs prefixed `term-l-N`.
@@ -65,7 +65,7 @@ downgrade to a process that dies with the app.
 
 Terminal IDs use a UUID after `term-d-` or `term-l-`, and durable sessions have a
 repository/task owner prefix. IDs do not collide with surviving sessions after
-an Electron restart. Reattach of v2.0.0-alpha.1 numeric IDs retains its original
+a desktop restart. Reattach of v2.0.0-alpha.1 numeric IDs retains its original
 cwd-based lookup for that tagged upgrade boundary.
 
 ### Manual override
@@ -120,13 +120,11 @@ CRAB_DAEMON_ENTRY=/path/to/daemon-main.js crab-desktop
 
 Resolution order when `CRAB_DAEMON_ENTRY` is not set:
 
-1. **Packaged app**: `<resourcesPath>/app.asar/dist-electron/daemon/daemon-main.cjs`
-2. **Development**: `dist-electron/daemon/daemon-main.cjs`
+1. **Packaged app**: `<resourcesPath>/dist-services/daemon/daemon-main.cjs`
+2. **Development**: `dist-services/daemon/daemon-main.cjs`
 
-Packaged JavaScript must load through ASAR. Native modules and the terminal
-spawn helper remain in `app.asar.unpacked`; node-pty translates the ASAR path
-to that physical helper path. Starting JavaScript directly from the unpacked
-directory makes node-pty expand the path twice and prevents terminal startup.
+The daemon loads native modules and the PTY helper from the same
+resources directory as the service.
 
 If the resolved path does not exist, the main process emits a fatal
 error that includes all searched paths and the `CRAB_DAEMON_ENTRY`
@@ -141,7 +139,7 @@ Set to a file path to enable JSON-lines audit logging of all session
 lifecycle events.
 
 ```bash
-CRAB_DAEMON_AUDIT_LOG=~/.crab/desktop/daemon/audit.log crab-desktop
+CRAB_DAEMON_AUDIT_LOG=~/.crab/desktop/native/daemon/audit.log crab-desktop
 ```
 
 When unset, the audit logger is a no-op and no files are written.
@@ -170,11 +168,11 @@ silently swallowed — the daemon never crashes due to audit log errors.
 The current audit log path is shown in the Health & Diagnostics panel
 (read-only) so you can confirm whether auditing is active.
 
-## Resource Quotas (`~/.crab/desktop/daemon/quotas.json`)
+## Resource Quotas (`~/.crab/desktop/native/daemon/quotas.json`)
 
 The daemon enforces resource limits to prevent a forgotten long-running
 session from exhausting the host. Limits are read from
-`~/.crab/desktop/daemon/quotas.json` at startup and reloaded on
+`~/.crab/desktop/native/daemon/quotas.json` at startup and reloaded on
 `SIGHUP` without a restart.
 
 ### Schema
@@ -194,7 +192,7 @@ session from exhausting the host. Limits are read from
 | `maxSessionLifetimeHours` | `72` | Sessions older than this are gracefully killed by the lifetime enforcement timer (runs every 60 s). |
 
 An example file is included at
-`crab-desktop/electron/daemon/quotas.example.json`.
+`crab-desktop/services/daemon/quotas.example.json`.
 
 ### Defaults
 
@@ -208,7 +206,7 @@ restart:
 
 ```bash
 # Find the daemon PID
-cat ~/.crab/desktop/daemon/daemon.pid
+cat ~/.crab/desktop/native/daemon/daemon.pid
 
 # Reload quotas
 kill -HUP <pid>
@@ -252,7 +250,7 @@ cap.
 
 ### Warm reattach
 
-When Electron restarts while the daemon is still running, the renderer
+When Crab Desktop restarts while the daemon is still running, the renderer
 reconnects to live sessions automatically. Terminal state comes from
 `headless-emulator.getSnapshot()` — no disk I/O needed.
 
@@ -358,8 +356,8 @@ not visible.
 │                                                                 │
 │  ┌─────────────────────────────────────────────────────────┐    │
 │  │  Paths                                                  │    │
-│  │  Audit log: ~/.crab/desktop/daemon/audit.log            │    │
-│  │  Quotas: ~/.crab/desktop/daemon/quotas.json             │    │
+│  │  Audit log: ~/.crab/desktop/native/daemon/audit.log            │    │
+│  │  Quotas: ~/.crab/desktop/native/daemon/quotas.json             │    │
 │  │  History: ~/.crab/desktop/terminal-history/             │    │
 │  └─────────────────────────────────────────────────────────┘    │
 │                                                                 │
@@ -440,8 +438,8 @@ fd-handoff implementation is not used to migrate live terminals.
    path.
 3. Open the Health & Diagnostics panel and look at the **Mode** field
    for the fallback reason.
-4. In development, run `npm run build:electron` to ensure
-   `dist-electron/daemon/daemon-main.cjs` exists.
+4. In development, run `npm run build:services` to ensure
+   `dist-services/daemon/daemon-main.cjs` exists.
 
 ### Sessions not surviving restart
 
@@ -453,7 +451,7 @@ fd-handoff implementation is not used to migrate live terminals.
 
 ### Quota errors
 
-1. Check `~/.crab/desktop/daemon/quotas.json` — lower limits may have
+1. Check `~/.crab/desktop/native/daemon/quotas.json` — lower limits may have
    been set manually.
 2. Kill idle sessions to free capacity.
 3. Send `SIGHUP` to the daemon after editing `quotas.json` to reload

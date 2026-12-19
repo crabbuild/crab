@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { Client, ClientChannel } from "ssh2";
-import { RemoteTerminalManager } from "../electron/ssh-terminal";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { RemoteTerminalManager } from "../services/ssh-terminal";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 class Channel extends EventEmitter {
   stderr = new EventEmitter();

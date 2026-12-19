@@ -5,7 +5,7 @@
 
 import { Wifi, WifiOff } from "lucide-react";
 import clsx from "clsx";
-import type { ConnectionQuality, QualityLevel } from "../../../electron/ssh-types";
+import type { ConnectionQuality, QualityLevel } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

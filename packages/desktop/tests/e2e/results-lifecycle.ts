@@ -1,5 +1,6 @@
+import { type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { expect, type ElectronApplication, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -123,7 +124,7 @@ export async function checkResultsLifecycle({
   output,
   checkReport,
 }: {
-  app: ElectronApplication;
+  app: NativeApplication;
   page: Page;
   reportId: string;
   storage: Awaited<ReturnType<typeof resultsStorageProxy>>;

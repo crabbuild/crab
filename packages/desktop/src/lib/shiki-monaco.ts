@@ -1,9 +1,7 @@
 /**
  * Shiki ↔ Monaco integration — all themes bundled eagerly.
  *
- * Since this is a desktop app (Electron), we bundle ALL themes and
- * hot languages statically. No network requests, no dynamic imports
- * that could fail in asar. Everything is available instantly from disk.
+ * Bundle themes and languages locally for offline use.
  */
 import { createHighlighterCore } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";

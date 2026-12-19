@@ -1,4 +1,4 @@
-import type { DeployProgress as ProgressValue } from "../../../electron/ssh-deployer";
+import type { DeployProgress as ProgressValue } from "../../../services/ssh-deployer";
 import clsx from "clsx";
 import { CheckCircle2, Cpu, HardDrive, Loader2, Play, Upload } from "lucide-react";
 

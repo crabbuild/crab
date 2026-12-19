@@ -1,6 +1,6 @@
 //! Crab Desktop sidecar.
 //!
-//! A tiny JSON-RPC 2.0 server over stdio. The Electron main process
+//! A tiny JSON-RPC 2.0 server over stdio. The desktop service
 //! spawns one of these per application launch and funnels every
 //! renderer IPC call through it. Reads go through `crab-sdk`;
 //! writes shell out to the `crab` CLI and stream progress back as
@@ -470,7 +470,7 @@ fn init_tracing(log_file: Option<&str>, log_json: bool) {
             // Set up a rolling file appender: 10 MB × 5 files.
             // tracing-appender's RollingFileAppender uses daily rotation
             // by default. We use a non-rotating appender pointed at the
-            // specified path — the Electron main process manages the
+            // specified path — the desktop service manages the
             // directory. For size-based rotation we use the rolling
             // writer with a daily rotation as a reasonable approximation
             // (tracing-appender doesn't natively support size-based

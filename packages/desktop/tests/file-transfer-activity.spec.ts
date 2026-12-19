@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FileTransfers, type FileTransferActivity } from "../electron/file-transfers";
-import { OP_CANCELLED_RPC_CODE } from "../electron/rpc-transport";
+import { FileTransfers, type FileTransferActivity } from "../services/file-transfers";
+import { OP_CANCELLED_RPC_CODE } from "../services/rpc-transport";
 
 const databases: Database.Database[] = [];
 const repository = { repository: "/work/repository", storageConnectionId: "saved-alpha", nativeSessionId: "native:captured" };

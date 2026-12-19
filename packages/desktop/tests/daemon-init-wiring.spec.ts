@@ -1,4 +1,4 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 /**
  * Integration test for daemon-main-style wiring.
  *
@@ -18,12 +18,12 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as net from "node:net";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { HistoryManager } from "../electron/daemon/history-manager";
-import { CheckpointTimer } from "../electron/daemon/checkpoint-timer";
-import { SessionActivityBitmap } from "../electron/daemon/session-activity-bitmap";
-import { ResourceQuotaManager, QuotaExceededError } from "../electron/daemon/resource-quotas";
-import { AuditLogger } from "../electron/daemon/audit-logger";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { HistoryManager } from "../services/daemon/history-manager";
+import { CheckpointTimer } from "../services/daemon/checkpoint-timer";
+import { SessionActivityBitmap } from "../services/daemon/session-activity-bitmap";
+import { ResourceQuotaManager, QuotaExceededError } from "../services/daemon/resource-quotas";
+import { AuditLogger } from "../services/daemon/audit-logger";
 import {
   PROTOCOL_VERSION,
   encodeFrame,
@@ -32,9 +32,9 @@ import {
   type HelloResponse,
   type DaemonRequest,
   type DaemonResponse,
-} from "../electron/daemon/protocol";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
-import type { SubprocessSpawner, SubprocessSpawnOptions } from "../electron/daemon/subprocess-handle";
+} from "../services/daemon/protocol";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
+import type { SubprocessSpawner, SubprocessSpawnOptions } from "../services/daemon/subprocess-handle";
 
 // ---------------------------------------------------------------------------
 // Mock subprocess handle

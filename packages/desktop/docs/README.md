@@ -3,7 +3,7 @@
 Start with the [build instructions](../README.md#build). They cover the
 native tools, platform requirements and the first development launch.
 
-![Electron forwards repository operations to the Rust agent. The agent uses the SDK, Git or the bundled CLI.](../../../diagram/crab-desktop/runtime.svg)
+![The desktop service forwards repository operations to the Rust agent. The agent uses the SDK, Git or the bundled CLI.](../../../diagram/crab-desktop/runtime.svg)
 
 ## Trace a change
 

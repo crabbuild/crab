@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import clsx from "clsx";
 import { AlertTriangle, Copy, Monitor, Server, X } from "lucide-react";
 import { useRef } from "react";
-import type { SyncConflict } from "../../../electron/ssh-types";
+import type { SyncConflict } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -36,9 +36,7 @@ export function ConflictResolutionDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) {
-          if (true) onDismiss();
-        }
+        if (!open) onDismiss();
       }}
     >
       <DialogContent

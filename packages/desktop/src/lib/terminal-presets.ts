@@ -7,7 +7,7 @@
  * Persists configuration to localStorage.
  */
 
-import type { DetectedAgent } from "../../electron/terminal-agent-command";
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 
 export interface SubOption {
   id: string;

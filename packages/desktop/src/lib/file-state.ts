@@ -1,4 +1,4 @@
-import { decodeGitPath } from "../../electron/git-path";
+import { decodeGitPath } from "../../services/git-path";
 
 // Tri-state checkbox derivation for the Changes view.
 //

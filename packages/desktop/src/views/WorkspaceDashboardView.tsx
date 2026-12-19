@@ -14,7 +14,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ConnectionQuality } from "../../electron/ssh-types";
+import type { ConnectionQuality } from "../../services/ssh-types";
 import { ConnectionQualityBar } from "../components/ssh/ConnectionQualityBar";
 import { useWorkspaceRepoSelect } from "../hooks/useWorkspaceRepoSelect";
 import type { Workspace } from "../state";

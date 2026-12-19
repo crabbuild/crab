@@ -19,7 +19,7 @@ import {
   type ReactNode,
 } from "react";
 import { Streamdown } from "streamdown";
-import type { JupyterRuntime, KernelSpec } from "../../../electron/jupyter-types";
+import type { JupyterRuntime, KernelSpec } from "../../../services/jupyter-types";
 import { useEffectiveTheme } from "../../hooks/useEffectiveTheme";
 import { rpc } from "../../ipc";
 import { notebookKernel, type NotebookOutput as IpynbOutput } from "../../lib/jupyter-ipc";

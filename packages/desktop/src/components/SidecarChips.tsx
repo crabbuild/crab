@@ -47,7 +47,7 @@ export function SidecarChips() {
       const result = await sidecar.status();
       setStates(Array.isArray(result) ? result : [result]);
     } catch {
-      // IPC not available (e.g. running outside Electron) — ignore.
+      // IPC not available (e.g. running outside desktop) — ignore.
     }
   }, []);
 

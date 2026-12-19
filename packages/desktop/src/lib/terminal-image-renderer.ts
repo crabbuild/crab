@@ -72,7 +72,7 @@ export function calculateScaledDimensions(
 // --- Image Addon Integration ---
 
 /**
- * Attempt to attach the image addon to an xterm.js terminal instance.
+ * Attempt to attach the image addon to an Ghostty terminal instance.
  *
  * This function tries to load @xterm/addon-image dynamically. If the addon
  * is not available, it returns a stub that logs a debug message.

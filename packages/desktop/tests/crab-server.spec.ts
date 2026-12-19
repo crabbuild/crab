@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { serverOrigin, serverRemote, validRepository } from "../electron/crab-server";
-import { serverArguments } from "../electron/server-account";
+import { serverOrigin, serverRemote, validRepository } from "../services/crab-server";
+import { serverArguments } from "../services/server-account";
 
 const origin = "https://code.example:8443";
 

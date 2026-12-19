@@ -22,7 +22,7 @@
 
 import { useEffect } from "react";
 import type { SshEnhancedAction } from "../state/ssh-enhanced-state";
-import type { TransferStatus, QualityLevel, ConnectionQuality } from "../../electron/ssh-types";
+import type { TransferStatus, QualityLevel, ConnectionQuality } from "../../services/ssh-types";
 
 type Dispatch = (action: SshEnhancedAction) => void;
 

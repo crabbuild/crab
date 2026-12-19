@@ -3,7 +3,7 @@
 //! The agent's role is limited: it POSTs to the provider's device
 //! authorization endpoint to obtain the device code, user code, and
 //! verification URI, then emits an `auth/start` notification so the
-//! Electron main process can open the browser and begin polling.
+//! desktop service can open the browser and begin polling.
 //!
 //! The main process handles the actual token polling loop and keychain
 //! storage, then notifies the agent via `auth/token_updated` when done.

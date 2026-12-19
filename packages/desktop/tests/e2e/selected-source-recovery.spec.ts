@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -22,7 +23,7 @@ for (const target of ["text preview", "Markdown editor", "pending text", "pendin
   const digest = (value: string) => createHash("sha256").update(value).digest("hex");
   const value = (marker: string) => target === "LFS diff" ? `version https://git-lfs.github.com/spec/v1\noid sha256:${digest(marker)}\nsize 4096\n`
     : target.startsWith("notebook") ? JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [{ id: "selected", cell_type: "code", execution_count: null, metadata: {}, outputs: [], source: [marker] }] }) : `${marker}\n`;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   const pending = target.startsWith("pending");
   const editor = target === "text preview" || target === "Markdown editor" || pending;
@@ -32,10 +33,10 @@ for (const target of ["text preview", "Markdown editor", "pending text", "pendin
     writeFileSync(path.join(source, file), value("COMMITTED_SOURCE")); git(["add", file]);
     git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Selected source fixture"]);
     writeFileSync(path.join(source, file), value("BEFORE_NATIVE_REPAIR"));
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
-      // Electron owns the beforeunload decision. Playwright's automatic dialog
+      // Native Shell owns the beforeunload decision. Playwright's automatic dialog
       // dismissal races that native handler and obscures the actual test result.
       page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -79,7 +80,7 @@ for (const target of ["text preview", "Markdown editor", "pending text", "pendin
     await expect(content).toContainText(target === "LFS diff" ? digest("BEFORE_NATIVE_REPAIR") : "BEFORE_NATIVE_REPAIR");
     if (editor && !pending) await content.click();
     if (pending) {
-      await application.evaluate(async (_electron, file) => {
+      await application.evaluate(async (_host, file) => {
         const fs = process.getBuiltinModule("fs").promises, original = fs.writeFile, open = fs.open;
         const path = process.getBuiltinModule("path"), physical = await fs.realpath(file), owned = new WeakSet<object>();
         fs.open = async (...args: Parameters<typeof fs.open>) => {

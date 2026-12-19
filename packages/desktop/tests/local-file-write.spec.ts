@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
-import { Agent } from "../electron/agent";
-import { LocalProvider } from "../electron/local-provider";
-import { captureFilePublications } from "../electron/file-write";
+import { Agent } from "../services/agent";
+import { LocalProvider } from "../services/local-provider";
+import { captureFilePublications } from "../services/file-write";
 
-vi.mock("electron", () => ({ shell: { trashItem: vi.fn() } }));
+vi.mock("../services/host", () => ({ shell: { trashItem: vi.fn() } }));
 
 function deferred() {
   let resolve!: () => void;

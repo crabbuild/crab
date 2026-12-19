@@ -1,4 +1,4 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 /**
  * Stress and Soak Tests for PTY Daemon
  *
@@ -17,8 +17,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { DaemonClient } from "../electron/daemon/daemon-client";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { DaemonClient } from "../services/daemon/daemon-client";
 import {
   PROTOCOL_VERSION,
   encodeFrame,
@@ -28,13 +28,13 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   type DaemonEvent,
-} from "../electron/daemon/protocol";
-import { CircuitBreaker, type CircuitState } from "../electron/daemon/circuit-breaker";
-import type { SessionInfo, SubprocessHandle } from "../electron/daemon/types";
+} from "../services/daemon/protocol";
+import { CircuitBreaker, type CircuitState } from "../services/daemon/circuit-breaker";
+import type { SessionInfo, SubprocessHandle } from "../services/daemon/types";
 import type {
   SubprocessSpawner,
   SubprocessSpawnOptions,
-} from "../electron/daemon/subprocess-handle";
+} from "../services/daemon/subprocess-handle";
 
 // ---------------------------------------------------------------------------
 // Mock SubprocessHandle
@@ -648,7 +648,7 @@ describe("Stress and Soak Tests", () => {
       });
       await server.start();
 
-      // Connect client 1 (simulating first Electron window)
+      // Connect client 1 (simulating first desktop window)
       const { control: ctrl1, stream: stream1 } = await connectClient(
         paths.socketPath,
         server.authToken,
@@ -663,7 +663,7 @@ describe("Stress and Soak Tests", () => {
       });
       expect(createResp.ok).toBe(true);
 
-      // Connect client 2 (simulating second Electron window)
+      // Connect client 2 (simulating second desktop window)
       const { control: ctrl2, stream: stream2 } = await connectClient(
         paths.socketPath,
         server.authToken,

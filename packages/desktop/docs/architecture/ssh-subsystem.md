@@ -7,12 +7,12 @@ Crab Desktop routes remote repository RPCs over an authenticated SSH channel to
 
 | Surface | Owner | Contract |
 | --- | --- | --- |
-| Authentication and host trust | `electron/ssh-manager.ts`, `ssh-known-hosts.ts` | Verify every direct/jump host before authentication; disconnect cancels pending trust decisions and opening work |
-| Initial/manual/reconnect bootstrap | `electron/ssh-manager.ts` | One connection owns deployment, channel, capability handshake, repository restoration and readiness publication |
-| Runtime acquisition | `electron/ssh-runtime.ts` | Exact app version and remote target; verified private cache; concurrent borrowers share downloads without sharing cancellation |
-| Remote installation | `electron/ssh-deployer.ts` | Matching CLI/sidecar, private staging, acknowledged writes, remote hashes, atomic publication and owned cleanup |
-| Repository RPC | `electron/ssh-router.ts` | Local requests use the local agent; `ssh://profileId/path` requests use that profile's channel; batches become independent NDJSON requests |
-| Capability negotiation | `electron/ssh-capabilities.ts` | Read actual capabilities after channel attachment; clear stale results when the owner changes |
+| Authentication and host trust | `services/ssh-manager.ts`, `ssh-known-hosts.ts` | Verify every direct/jump host before authentication; disconnect cancels pending trust decisions and opening work |
+| Initial/manual/reconnect bootstrap | `services/ssh-manager.ts` | One connection owns deployment, channel, capability handshake, repository restoration and readiness publication |
+| Runtime acquisition | `services/ssh-runtime.ts` | Exact app version and remote target; verified private cache; concurrent borrowers share downloads without sharing cancellation |
+| Remote installation | `services/ssh-deployer.ts` | Matching CLI/sidecar, private staging, acknowledged writes, remote hashes, atomic publication and owned cleanup |
+| Repository RPC | `services/ssh-router.ts` | Local requests use the local agent; `ssh://profileId/path` requests use that profile's channel; batches become independent NDJSON requests |
+| Capability negotiation | `services/ssh-capabilities.ts` | Read actual capabilities after channel attachment; clear stale results when the owner changes |
 | Progress UI | `src/components/ssh/DeployProgressIndicator.tsx` | Typed, profile-scoped events; starting completes only after the capability handshake |
 
 The production open handler uses `RemoteFileBrowser.openAsRepo`, which supplies
@@ -32,7 +32,10 @@ no repository RPC capabilities.
 
 Supported remote targets are Linux and macOS on x64 or arm64. Development uses
 `resources/native/<mac|linux>-<arch>/runtime.json` and its matching binaries.
-Packaged apps obtain these dedicated assets from the app's exact GitHub release:
+Packaged apps verify the CLI and sidecar against `agent/runtime.json` in the
+app resources when the server OS and architecture match the client. Invalid
+bundled files fail before upload. For other targets the client obtains these
+dedicated assets from the app's exact GitHub release:
 
 ```
 Crab-<version>-runtime-<darwin|linux>-<x64|arm64>.json
@@ -40,9 +43,11 @@ Crab-<version>-runtime-<darwin|linux>-<x64|arm64>-crab
 Crab-<version>-runtime-<darwin|linux>-<x64|arm64>-crab-desktop-agent
 ```
 
-Dedicated remote assets have their own checksums: signing an Electron bundle can
+Dedicated remote assets have their own checksums: signing a native app bundle can
 change its embedded binaries. Release assembly requires all four remote targets
 and verifies identity, regular files, size limits and SHA-256 before publication.
+The release workflow checks the draft's uploaded asset names and SHA-256
+digests against the assembled list before publication.
 The downloader restricts redirects to approved HTTPS release hosts, bounds sizes
 and duration, and verifies hashes before publishing its cache. Invalid completed
 caches fail with an explicit removal/reconnect instruction.
@@ -81,7 +86,7 @@ private location. The former account-wide cache is no longer opened.
 
 The sidecar implements core repository RPCs. Its capability
 handshake explicitly disables unsupported extended execution, watch and session
-services. The Electron health/audit/diagnostics modules and related design goals
+services. The desktop health/audit/diagnostics modules and related design goals
 do not by themselves establish a working remote service; in particular the
 legacy audit bridge is not wired into the production main process.
 
@@ -91,8 +96,10 @@ The built release pair also creates a worktree through its uploaded CLI and
 returns native comparison bytes through the real session manager and router.
 A renderer fixture checks progress isolation between profiles. Native checks
 also prove concurrent indexer cache ownership and cleanup on macOS.
-A published release endpoint, packaged main-process bootstrap,
-older Linux ABI support and cross-OS indexer ownership remain qualification gates.
+Packaged WebKit tests exercise fresh SSH bootstrap, file hydration, editing,
+disconnect and restart without preloaded runtime files. A published release
+endpoint, older Linux ABI support and cross-OS indexer ownership remain
+qualification gates.
 Cross-platform CI builds and bootstraps each remote target; its results must be
 reviewed before release. The [manual workspace checklist](../remote-workspace-smoke-test.md)
 tracks user-visible remote operations that need separate qualification.

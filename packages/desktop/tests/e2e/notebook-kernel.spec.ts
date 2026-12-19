@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,12 +43,12 @@ for (const end of ["disconnect", "quit"] as const) test(`local notebook executes
   const index = readFileSync(path.join(source, ".git/index")), contents = readFileSync(file);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; } };
   const identity = () => JSON.parse(readFileSync(path.join(source, "identity.json"), "utf8")) as { pid: number; worker: number; cwd: string; prefix: string };
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let child: ChildProcess | undefined;
   let stderr = "";
   try {
     if (end === "disconnect") execFileSync(python!, ["-m", "venv", path.join(root, "python")], { env });
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     child = application.process();
     child.stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
@@ -94,7 +95,7 @@ for (const end of ["disconnect", "quit"] as const) test(`local notebook executes
       for (const action of ["cancel", "native-replacement"] as const) {
         await application.evaluate(async ({ app }) => {
           const load = process.getBuiltinModule("module").createRequire(app.getAppPath() + "/package.json");
-          const runtime = load("./dist-electron/env/userShellEnv.cjs") as { getUserShellBaseEnv: () => Promise<NodeJS.ProcessEnv> };
+          const runtime = load("./dist-services/env/userShellEnv.cjs") as { getUserShellBaseEnv: () => Promise<NodeJS.ProcessEnv> };
           const original = runtime.getUserShellBaseEnv, environment = await original();
           let release!: (env: NodeJS.ProcessEnv) => void;
           const pending = new Promise<NodeJS.ProcessEnv>(resolve => { release = resolve; });
@@ -207,7 +208,7 @@ for (const end of ["disconnect", "quit"] as const) test(`local notebook executes
     await expect(output(3)).toContainText("CRAB_EXPECTED_FAILURE");
     await expect(run(3)).toBeEnabled(); expect(existsSync(path.join(source, "completed"))).toBe(false);
     const current = identity();
-    await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setContentSize(960, 640); });
+    await (await application.firstWindow()).setViewportSize({ width: 960, height: 640 });
     const disconnect = page.getByRole("button", { name: "Disconnect kernel", exact: true });
     const bounds = await disconnect.boundingBox(); if (!bounds) throw new Error("Missing disconnect control");
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(await page.evaluate(() => innerWidth));

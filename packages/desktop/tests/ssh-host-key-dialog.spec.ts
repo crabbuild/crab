@@ -1,10 +1,10 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import type { BrowserWindow, MessageBoxOptions, MessageBoxReturnValue } from "electron";
-import { confirmSshHostKey } from "../electron/ssh-host-key-dialog";
-import type { HostKeyInspection } from "../electron/ssh-known-hosts";
+import type { BrowserWindow, MessageBoxOptions, MessageBoxReturnValue } from "../services/host";
+import { confirmSshHostKey } from "../services/ssh-host-key-dialog";
+import type { HostKeyInspection } from "../services/ssh-known-hosts";
 const { showMessageBox } = vi.hoisted(() => ({ showMessageBox: vi.fn() }));
-vi.mock("electron", () => ({ dialog: { showMessageBox } }));
+vi.mock("../services/host", () => ({ dialog: { showMessageBox } }));
 const request: HostKeyInspection = { hostname: "fixture.invalid", port: 2222, keyType: "ssh-rsa", fingerprint: "SHA256:fixture", previousFingerprints: ["SHA256:previous"], status: "changed" };
 function windowOwner() {
   const window = Object.assign(new EventEmitter(), { isDestroyed: () => false });

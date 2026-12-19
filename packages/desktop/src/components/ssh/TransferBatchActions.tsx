@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
  */
 
 import { useCallback, useState } from "react";
-import type { TransferEntry } from "../../../electron/ssh-types";
+import type { TransferEntry } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

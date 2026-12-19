@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import subprocess
@@ -25,11 +26,11 @@ def main() -> None:
     if not all((git, aws, node)):
         raise RuntimeError("Git, AWS CLI, and Node 22 are required")
     if os.name == "nt":
-        default_executable = DESKTOP / "release/win-unpacked/Crab.exe"
+        default_executable = DESKTOP / "release/native-shell/win-x64/Crab.exe"
     elif sys.platform == "linux":
-        default_executable = DESKTOP / "release/linux-unpacked/crab"
+        default_executable = DESKTOP / "release/native-shell/linux-x64/Crab"
     else:
-        default_executable = DESKTOP / "release/mac-arm64/Crab.app/Contents/MacOS/Crab"
+        default_executable = DESKTOP / "release/native-shell" / ("mac-arm64" if platform.machine() == "arm64" else "mac-x64") / "Crab.app/Contents/MacOS/Crab"
     executable = Path(os.environ.get("CRAB_PACKAGED_APP", str(default_executable)))
     resources = executable.parents[1] / "Resources" if sys.platform == "darwin" else executable.parent / "resources"
     crab = resources / "agent" / ("crab.exe" if os.name == "nt" else "crab")

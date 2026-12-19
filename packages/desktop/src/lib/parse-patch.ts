@@ -1,4 +1,4 @@
-import { decodeGitPath } from "../../electron/git-path";
+import { decodeGitPath } from "../../services/git-path";
 
 // Minimal unified-diff parser used by the Changes view's per-hunk
 // toolbar. We only need the hunk header positions and the raw hunk

@@ -2,14 +2,14 @@ import { expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { DaemonClient } from "../electron/daemon/daemon-client";
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { createDaemonBridge } from "../electron/daemon/daemon-bridge";
-import { createNodePtySpawner } from "../electron/daemon/subprocess-handle";
-import { TermRouter, type TermSpawnResult } from "../electron/term-router";
-import { CircuitBreaker } from "../electron/daemon/circuit-breaker";
-import { DaemonSpawner } from "../electron/daemon/daemon-spawner";
-import { detectAndHandlePathMismatch } from "../electron/daemon/path-mismatch-detection";
+import { DaemonClient } from "../services/daemon/daemon-client";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { createDaemonBridge } from "../services/daemon/daemon-bridge";
+import { createNodePtySpawner } from "../services/daemon/subprocess-handle";
+import { TermRouter, type TermSpawnResult } from "../services/term-router";
+import { CircuitBreaker } from "../services/daemon/circuit-breaker";
+import { DaemonSpawner } from "../services/daemon/daemon-spawner";
+import { detectAndHandlePathMismatch } from "../services/daemon/path-mismatch-detection";
 
 it("keeps an interactive foreground process when the app disconnects and reconnects", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "crab-terminal-lifecycle-"));
@@ -52,13 +52,13 @@ it("keeps an interactive foreground process when the app disconnects and reconne
     // owns its shell home so foreground-process survival is deterministic.
     const spawned = await handlers.get("crab:term-spawn")!(null, { sessionType: "daemon", cwd: root, env: { HOME: root, ZDOTDIR: root } }) as TermSpawnResult;
     expect(spawned.resolvedSessionType).toBe("daemon");
-    // Electron's GUI executable otherwise returns cmd's prompt immediately,
+    // desktop's GUI executable otherwise returns cmd's prompt immediately,
     // leaving two processes competing for this fixture's terminal input.
     const command = process.platform === "win32" ? `start "" /b /wait "${process.execPath}" agent.cjs` : `${JSON.stringify(process.execPath)} agent.cjs`;
     await bridge.handleWrite(spawned.id, `${command}\r`);
     await vi.waitFor(() => expect(output).toMatch(/agent-ready:(\d+)/), { timeout: 5000 });
     const agentPid = Number(/agent-ready:(\d+)/.exec(output)![1]);
-    await expect(client.request("prepare-upgrade", { successorPath: path.resolve(__dirname, "../dist-electron/daemon/daemon-main.cjs") }))
+    await expect(client.request("prepare-upgrade", { successorPath: path.resolve(__dirname, "../dist-services/daemon/daemon-main.cjs") }))
       .rejects.toThrow("deferred while terminals are running");
     const sessionId = bridge.getDaemonSessionIds()[0];
     bridge.dispose();
@@ -92,7 +92,7 @@ it("reuses the live daemon after the application entry path is replaced by an up
   const root = mkdtempSync(path.join(tmpdir(), "crab-terminal-upgrade-"));
   const socketDir = path.join(root, "daemon");
   mkdirSync(socketDir);
-  const entry = path.resolve(__dirname, "../dist-electron/daemon/daemon-main.cjs");
+  const entry = path.resolve(__dirname, "../dist-services/daemon/daemon-main.cjs");
   const oldEntry = path.join(root, "old-app.cjs");
   const newEntry = path.join(root, "new-app.cjs");
   const wrapper = `require(${JSON.stringify(entry)});`;

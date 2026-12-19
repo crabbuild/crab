@@ -1,4 +1,4 @@
-import type { StorageConnections } from "../electron/storage-connections";
+import type { StorageConnections } from "../services/storage-connections";
 
 // Protocol-only fixtures isolate framing/timeout behavior from vault I/O.
 // ssh-storage-identity.spec.ts composes the real vault and transport.

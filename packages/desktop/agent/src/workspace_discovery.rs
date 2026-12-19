@@ -2,7 +2,7 @@
 //!
 //! Scans a directory tree for git repositories (directories or files
 //! named `.git`), respecting depth limits and exclude patterns. This
-//! mirrors the logic in `electron/workspace-discovery.ts` so the
+//! mirrors the logic in `services/workspace-discovery.ts` so the
 //! remote agent produces identical results to local discovery.
 
 use std::path::{Path, PathBuf};

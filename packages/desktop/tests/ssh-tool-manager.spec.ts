@@ -12,7 +12,7 @@ import {
   RemoteToolManager,
   SUPPORTED_MANAGERS,
   type PackageManager,
-} from "../electron/ssh-tool-manager";
+} from "../services/ssh-tool-manager";
 
 // ── Mock factories ───────────────────────────────────────────────
 

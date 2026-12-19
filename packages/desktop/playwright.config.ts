@@ -10,7 +10,7 @@ import { defineConfig } from "@playwright/test";
  * "a11y" — accessibility (axe-core) tests that run against the Vite dev
  *    server in Chromium. These are fast and run on every PR.
  *
- * "e2e-smoke" — end-to-end tests that launch the packaged Electron binary.
+ * "e2e-smoke" — end-to-end tests that launch the packaged desktop binary.
  *    These require a prior `npm run package` step and run on mac + linux CI
  *    and Windows. They are excluded from the
  *    default `playwright test` run unless the E2E_SMOKE env var is set, so
@@ -40,7 +40,7 @@ export default defineConfig({
       name: "e2e-smoke",
       testDir: "./tests/e2e",
       testMatch: /.*\.spec\.ts$/,
-      // No browser — the spec launches Electron directly via child_process.
+      // No browser — the spec launches desktop directly via child_process.
       use: {},
       // Only run when explicitly requested (CI sets this env var).
       grep: process.env.E2E_SMOKE ? undefined : /^$/, // match nothing by default

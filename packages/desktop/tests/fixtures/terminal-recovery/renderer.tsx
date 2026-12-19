@@ -9,8 +9,9 @@ import { StoreProvider, type OpenRepo } from "../../../src/state";
 import { PtyModeProvider } from "../../../src/lib/pty-mode-context";
 import "../../../src/index.css";
 
+declare const FIXTURE_ROOT: string;
 function Fixture() {
-  const root = new URLSearchParams(location.search).get("root")!;
+  const root = FIXTURE_ROOT;
   const [workspace, setWorkspace] = useState("a");
   const [generation, setGeneration] = useState(0);
   const [repo, setRepo] = useState("one");

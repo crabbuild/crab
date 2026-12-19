@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { RemoteCache } from "../electron/ssh-cache";
+import { RemoteCache } from "../services/ssh-cache";
 
 describe("RemoteCache", () => {
   let cache: RemoteCache;

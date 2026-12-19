@@ -20,7 +20,7 @@ lightweight IDE experience within the desktop client.
 └───────────────────────────────┼─────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼─────────────────────────────────┐
-│  LspManager (electron/lsp-manager.ts)                           │
+│  LspManager (services/lsp-manager.ts)                           │
 │  • Discovers available language servers                         │
 │  • Manages server lifecycle (start, stop, restart)              │
 │  • Routes messages between renderer and servers                 │

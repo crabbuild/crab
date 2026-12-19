@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import * as path from "node:path";
 import type { AgentEvent } from "../../src/ipc";
 import { isNativeAgentCommand, call, packagedExecutable } from "./packaged-app";
 
-function nativeChild(application: Awaited<ReturnType<typeof electron.launch>>): number {
+function nativeChild(application: Awaited<ReturnType<typeof desktopApp.launch>>): number {
   const parent = application.process().pid;
   const children = execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n");
   const child = children.map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).find(row => row && Number(row[2]) === parent && isNativeAgentCommand(row[3]));
@@ -33,7 +34,7 @@ test("packaged native recovery reopens repositories and replaces retained file a
   const git = (args: string[], cwd = source) => execFileSync("git", args, { cwd, env });
   const content = Buffer.alloc(4 * 1024 ** 2, 0x37);
   const pointers = new Map<string, Buffer>();
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   const events: Array<{ repo_id: string; native_session_id: string | null; capabilities: { canMaterialize: boolean } }> = [];
   try {
     for (const cwd of [source, sibling]) git(["init", "--initial-branch=main"], cwd);
@@ -53,8 +54,8 @@ test("packaged native recovery reopens repositories and replaces retained file a
     writeFileSync(path.join(source, "audio.wav"), Buffer.alloc(128));
     git(["add", ".gitattributes", ".gitignore", "audio.wav"]);
     for (const cwd of [source, sibling]) git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Native recovery fixture"], cwd);
-    const electronEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-    application = await electron.launch({ executablePath, env: electronEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    const desktopEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    application = await desktopApp.launch({ executablePath, env: desktopEnv, args: [`--user-data-dir=${path.join(root, "profile")}`] });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();

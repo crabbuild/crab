@@ -9,7 +9,9 @@ with at least one remote repository containing uncommitted changes.
 - [ ] SSH profile configured and connected in Crab Desktop
 - [ ] Exact-release Crab CLI/sidecar pair deployed; capability handshake completes before connected readiness
 - [ ] Fresh deployment and verified reuse both succeed; cancelling an upload removes its own temporary directory
-- [ ] Release assets exist for the remote target; Linux ABI/minimum-distro compatibility is qualified
+- [ ] With a fresh profile, matching OS and architecture, and GitHub offline, connect to an empty remote home and open a repository
+- [ ] With a fresh profile and a different target, download the exact release pair, then reconnect offline using the verified cache
+- [ ] Linux ABI/minimum-distro compatibility is qualified
 - [ ] Remote directory contains at least 2 git repositories
 - [ ] At least one remote repo has uncommitted changes (dirty state)
 - [ ] At least one remote repo has a merge conflict prepared

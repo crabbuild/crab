@@ -1,4 +1,4 @@
-import { parseRepoId } from "../../electron/ssh-types";
+import { parseRepoId } from "../../services/ssh-types";
 import type { OpenRepo } from "../state";
 
 /** Return the physical workspace root; SDK snapshots have no mutable directory. */

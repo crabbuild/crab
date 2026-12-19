@@ -1,4 +1,4 @@
-import type { RemoteFileBrowser } from "../electron/ssh-file-browser";
+import type { RemoteFileBrowser } from "../services/ssh-file-browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -6,14 +6,14 @@ import { connect as connectSocket, type Socket } from "node:net";
 import { createServer } from "node:http";
 import { chromium, expect as browserExpect, type Browser } from "@playwright/test";
 import { createServer as createViteServer } from "vite";
-import type { IpcMainInvokeEvent } from "electron";
-import { SshProfileManager } from "../electron/ssh-profiles";
-import { registerSshIpcHandlers } from "../electron/ssh-ipc";
+import type { IpcMainInvokeEvent } from "../services/host";
+import { SshProfileManager } from "../services/ssh-profiles";
+import { registerSshIpcHandlers } from "../services/ssh-ipc";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Server, utils, type Connection } from "ssh2";
-import { KnownHostsManager, createHostKeyVerifier, hostKeyFingerprint, type HostKeyInspection } from "../electron/ssh-known-hosts";
-import { SshSessionManager, type SshProfile } from "../electron/ssh-manager";
+import { KnownHostsManager, createHostKeyVerifier, hostKeyFingerprint, type HostKeyInspection } from "../services/ssh-known-hosts";
+import { SshSessionManager, type SshProfile } from "../services/ssh-manager";
 
 function identity() {
   const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
@@ -23,7 +23,7 @@ function identity() {
 }
 const first = identity(); const second = identity();
 const { ipcHandlers } = vi.hoisted(() => ({ ipcHandlers: new Map<string, (...args: unknown[]) => unknown>() }));
-vi.mock("electron", () => ({ ipcMain: { handle: (name: string, handler: (...args: unknown[]) => unknown) => ipcHandlers.set(name, handler) }, BrowserWindow: { getAllWindows: () => [] }, powerMonitor: { on: () => {} } }));
+vi.mock("../services/host", () => ({ ipcMain: { handle: (name: string, handler: (...args: unknown[]) => unknown) => ipcHandlers.set(name, handler) }, BrowserWindow: { getAllWindows: () => [] }, powerMonitor: { on: () => {} } }));
 function pending<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });

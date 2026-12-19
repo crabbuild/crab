@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { SshLatencyMonitor } from "../electron/ssh-latency-monitor";
+import { SshLatencyMonitor } from "../services/ssh-latency-monitor";
 
 // ── Test helpers ─────────────────────────────────────────────────
 

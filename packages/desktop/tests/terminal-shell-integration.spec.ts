@@ -6,7 +6,7 @@ import {
   MarkRingBuffer,
   formatDuration,
 } from "../src/lib/terminal-shell-integration";
-import type { Terminal, IDisposable } from "@xterm/xterm";
+import type { Terminal, IDisposable, SemanticPromptEvent } from "@aurigax-ai/ghostty-web";
 
 // ── parseOsc7Uri unit tests ────────────────────────────────────────
 
@@ -216,6 +216,23 @@ describe("MarkRingBuffer", () => {
 
 // ── attachShellIntegration unit tests ──────────────────────────────
 
+function events(handlers: Map<number, (data: string) => boolean>, subscriptions: IDisposable[] = []) {
+  function subscribe(id: number, callback: (data: string) => boolean) {
+    handlers.set(id, callback);
+    const disposable = { dispose: vi.fn() };
+    subscriptions.push(disposable);
+    return disposable;
+  }
+  return {
+    onPwdChange: vi.fn((callback: (uri: string) => boolean) => subscribe(7, callback)),
+    onSemanticPrompt: vi.fn((callback: (event: SemanticPromptEvent) => boolean) => subscribe(133, data => {
+      const [letter, code] = data.split(";");
+      const kinds = { A: "prompt-start", B: "input-start", C: "output-start", D: "command-end" } as const;
+      return callback({ kind: kinds[letter as keyof typeof kinds], exitCode: code === undefined ? undefined : Number(code) });
+    })),
+  };
+}
+
 describe("attachShellIntegration", () => {
   let mockTerminal: Terminal;
   let oscHandlers: Map<number, (data: string) => boolean>;
@@ -235,28 +252,15 @@ describe("attachShellIntegration", () => {
           })),
         },
       },
-      parser: {
-        registerOscHandler: vi.fn((ident: number, callback: (data: string) => boolean) => {
-          oscHandlers.set(ident, callback);
-          const disposable = { dispose: vi.fn() };
-          mockDisposables.push(disposable);
-          return disposable;
-        }),
-      },
+      ...events(oscHandlers, mockDisposables),
       scrollToLine: vi.fn(),
     } as unknown as Terminal;
   });
 
   it("registers both OSC 7 and OSC 133 handlers", () => {
     attachShellIntegration(mockTerminal);
-    expect(mockTerminal.parser.registerOscHandler).toHaveBeenCalledWith(
-      7,
-      expect.any(Function)
-    );
-    expect(mockTerminal.parser.registerOscHandler).toHaveBeenCalledWith(
-      133,
-      expect.any(Function)
-    );
+    expect(mockTerminal.onPwdChange).toHaveBeenCalledWith(expect.any(Function));
+    expect(mockTerminal.onSemanticPrompt).toHaveBeenCalledWith(expect.any(Function));
   });
 
   it("updates state.cwd when OSC 7 is received", () => {
@@ -557,12 +561,7 @@ describe("attachShellIntegration command duration tracking", () => {
           })),
         },
       },
-      parser: {
-        registerOscHandler: vi.fn((ident: number, callback: (data: string) => boolean) => {
-          oscHandlers.set(ident, callback);
-          return { dispose: vi.fn() };
-        }),
-      },
+      ...events(oscHandlers),
       scrollToLine: vi.fn(),
     } as unknown as Terminal;
   });

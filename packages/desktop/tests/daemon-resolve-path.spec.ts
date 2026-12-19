@@ -7,10 +7,10 @@ import {
   resolveDaemonPath,
   resolveDaemonEntryPath,
   type ResolveDaemonPathOptions,
-} from "../electron/daemon/resolve-daemon-path";
+} from "../services/daemon/resolve-daemon-path";
 
 // These unit fixtures model logical package paths as ordinary directories.
-// Packaged smoke tests qualify Electron's actual ASAR loader separately.
+// Packaged smoke tests qualify Node's actual ASAR loader separately.
 const runtime = process as { noAsar?: boolean };
 let previousNoAsar: boolean | undefined;
 beforeEach(() => { previousNoAsar = runtime.noAsar; runtime.noAsar = true; });
@@ -52,7 +52,7 @@ describe("resolveDaemonPath", () => {
       const result = resolveDaemonPath({
         isDev: true,
         resourcesPath: "/fake/resources",
-        electronDistDir: "/fake/dist",
+        servicesDir: "/fake/dist",
         envOverride: envPath,
       });
 
@@ -67,7 +67,7 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: true,
           resourcesPath: "/fake/resources",
-          electronDistDir: "/fake/dist",
+          servicesDir: "/fake/dist",
           envOverride: envPath,
         }),
       ).toThrow(/CRAB_DAEMON_ENTRY is set/);
@@ -80,7 +80,7 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: true,
           resourcesPath: "/fake/resources",
-          electronDistDir: "/fake/dist",
+          servicesDir: "/fake/dist",
           envOverride: envPath,
         }),
       ).toThrow(envPath);
@@ -88,15 +88,15 @@ describe("resolveDaemonPath", () => {
   });
 
   describe("development mode", () => {
-    it("resolves from electronDistDir in dev mode", () => {
-      const distDir = path.join(tmpDir, "dist-electron", "daemon");
+    it("resolves from servicesDir in dev mode", () => {
+      const distDir = path.join(tmpDir, "dist-services", "daemon");
       const entryPath = path.join(distDir, "daemon-main.cjs");
       createFile(entryPath);
 
       const result = resolveDaemonPath({
         isDev: true,
         resourcesPath: "/fake/resources",
-        electronDistDir: distDir,
+        servicesDir: distDir,
       });
 
       expect(result.entryPath).toBe(entryPath);
@@ -105,13 +105,13 @@ describe("resolveDaemonPath", () => {
     });
 
     it("throws when dev candidate does not exist", () => {
-      const distDir = path.join(tmpDir, "dist-electron", "daemon");
+      const distDir = path.join(tmpDir, "dist-services", "daemon");
 
       expect(() =>
         resolveDaemonPath({
           isDev: true,
           resourcesPath: "/fake/resources",
-          electronDistDir: distDir,
+          servicesDir: distDir,
         }),
       ).toThrow(/development mode/);
     });
@@ -119,47 +119,31 @@ describe("resolveDaemonPath", () => {
     it("does not check resources path in dev mode", () => {
       // Even if the resources path has the file, dev mode only checks distDir
       const resourcesPath = path.join(tmpDir, "resources");
-      createFile(path.join(resourcesPath, "app.asar", "dist-electron", "daemon", "daemon-main.cjs"));
+      createFile(path.join(resourcesPath, "dist-services", "daemon", "daemon-main.cjs"));
 
-      const distDir = path.join(tmpDir, "dist-electron", "daemon");
+      const distDir = path.join(tmpDir, "dist-services", "daemon");
       // distDir does NOT have the file
 
       expect(() =>
         resolveDaemonPath({
           isDev: true,
           resourcesPath,
-          electronDistDir: distDir,
+          servicesDir: distDir,
         }),
       ).toThrow(/development mode/);
     });
   });
 
   describe("production mode", () => {
-    it("loads packaged JavaScript through ASAR even when an unpacked copy exists", () => {
+    it("resolves from resources/dist-services/daemon/ in prod mode", () => {
       const resourcesPath = path.join(tmpDir, "resources");
-      const daemon = path.join("dist-electron", "daemon", "daemon-main.cjs");
-      const entryPath = path.join(resourcesPath, "app.asar", daemon);
-      createFile(entryPath);
-      createFile(path.join(resourcesPath, "app.asar.unpacked", daemon));
-
-      const result = resolveDaemonPath({
-        isDev: false,
-        resourcesPath,
-        electronDistDir: "/fake/dist",
-      });
-
-      expect(result.entryPath).toBe(entryPath);
-    });
-
-    it("resolves from resources/app.asar/dist-electron/daemon/ in prod mode", () => {
-      const resourcesPath = path.join(tmpDir, "resources");
-      const entryPath = path.join(resourcesPath, "app.asar", "dist-electron", "daemon", "daemon-main.cjs");
+      const entryPath = path.join(resourcesPath, "dist-services", "daemon", "daemon-main.cjs");
       createFile(entryPath);
 
       const result = resolveDaemonPath({
         isDev: false,
         resourcesPath,
-        electronDistDir: "/fake/dist",
+        servicesDir: "/fake/dist",
       });
 
       expect(result.entryPath).toBe(entryPath);
@@ -174,14 +158,14 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: false,
           resourcesPath,
-          electronDistDir: "/fake/dist",
+          servicesDir: "/fake/dist",
         }),
       ).toThrow(/production mode/);
     });
 
     it("does not check dist dir in prod mode", () => {
       // Even if distDir has the file, prod mode only checks resources
-      const distDir = path.join(tmpDir, "dist-electron", "daemon");
+      const distDir = path.join(tmpDir, "dist-services", "daemon");
       createFile(path.join(distDir, "daemon-main.cjs"));
 
       const resourcesPath = path.join(tmpDir, "resources");
@@ -191,7 +175,7 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: false,
           resourcesPath,
-          electronDistDir: distDir,
+          servicesDir: distDir,
         }),
       ).toThrow(/production mode/);
     });
@@ -205,7 +189,7 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: true,
           resourcesPath: "/fake",
-          electronDistDir: distDir,
+          servicesDir: distDir,
         });
         expect.fail("should have thrown");
       } catch (err) {
@@ -220,7 +204,7 @@ describe("resolveDaemonPath", () => {
         resolveDaemonPath({
           isDev: true,
           resourcesPath: "/fake",
-          electronDistDir: "/nonexistent",
+          servicesDir: "/nonexistent",
         }),
       ).toThrow(/CRAB_DAEMON_ENTRY/);
     });
@@ -246,7 +230,7 @@ describe("resolveDaemonEntryPath", () => {
   });
 
   it("resolves dev path when isPackaged is false", () => {
-    const distDir = path.join(tmpDir, "dist-electron", "daemon");
+    const distDir = path.join(tmpDir, "dist-services", "daemon");
     const entryPath = path.join(distDir, "daemon-main.cjs");
     createFile(entryPath);
 
@@ -259,7 +243,7 @@ describe("resolveDaemonEntryPath", () => {
 
   it("resolves prod path when isPackaged is true", () => {
     const resourcesPath = path.join(tmpDir, "resources");
-    const entryPath = path.join(resourcesPath, "app.asar", "dist-electron", "daemon", "daemon-main.cjs");
+    const entryPath = path.join(resourcesPath, "dist-services", "daemon", "daemon-main.cjs");
     createFile(entryPath);
 
     const result = resolveDaemonEntryPath(true, resourcesPath, "/fake/dist");
@@ -282,7 +266,7 @@ describe("resolveDaemonEntryPath", () => {
 
   it("ignores empty CRAB_DAEMON_ENTRY", () => {
     process.env.CRAB_DAEMON_ENTRY = "";
-    const distDir = path.join(tmpDir, "dist-electron", "daemon");
+    const distDir = path.join(tmpDir, "dist-services", "daemon");
     const entryPath = path.join(distDir, "daemon-main.cjs");
     createFile(entryPath);
 

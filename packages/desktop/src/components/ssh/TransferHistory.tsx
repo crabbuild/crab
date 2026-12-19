@@ -25,7 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { TransferRecord, TransferStats } from "../../../electron/ssh-types";
+import type { TransferRecord, TransferStats } from "../../../services/ssh-types";
 import { formatBytes, formatSpeed } from "./TransferProgressBar";
 
 // ── Types ────────────────────────────────────────────────────────

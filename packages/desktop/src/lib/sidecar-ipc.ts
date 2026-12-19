@@ -6,11 +6,11 @@
  * directly.
  */
 
-import type { SidecarId, SidecarSpec, SidecarState } from "../../electron/sidecars";
+import type { SidecarId, SidecarSpec, SidecarState } from "../../services/sidecars";
 
 // Re-export types for convenience so consumers don't need to reach
-// into the electron directory.
-export type { SidecarId, SidecarSpec, SidecarState } from "../../electron/sidecars";
+// into the desktop directory.
+export type { SidecarId, SidecarSpec, SidecarState } from "../../services/sidecars";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const w = window as any;

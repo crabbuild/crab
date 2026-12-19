@@ -1,3 +1,4 @@
+import { useUpdateState } from "../components/UpdateBanner";
 import { ServerConnection } from "../components/CrabServer";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
@@ -1646,7 +1647,7 @@ function StorageAndCache() {
       <SubSection title="Memory">
         <Row
           label="Heap cap"
-          hint="Maximum renderer JS heap usage (in MB) before tab state eviction kicks in. Requires performance.memory (Chromium / Electron)."
+          hint="Maximum renderer JS heap usage (in MB) before tab state eviction kicks in. Requires a WebView with performance.memory."
         >
           <NumberInput
             value={settings.heapCapMb}
@@ -1942,15 +1943,6 @@ function DiagnosticsSection() {
             ]}
           />
         </Row>
-        <Row
-          label="Open DevTools on launch"
-          hint="Useful for debugging; leaves a DevTools window open every launch."
-        >
-          <Toggle
-            checked={settings.openDevtoolsOnLaunch}
-            onChange={(v) => update("openDevtoolsOnLaunch", v)}
-          />
-        </Row>
       </SubSection>
 
       {/* PTY Daemon */}
@@ -2036,7 +2028,7 @@ function GeneralSection() {
       .catch((e: Error) => setAboutErr(e.message));
   }, []);
 
-  const desktopVersion = "0.1.0";
+  const updates = useUpdateState();
 
   async function resetAll() {
     const ok = await mainProcess.dialogConfirm(
@@ -2061,7 +2053,7 @@ function GeneralSection() {
         <div className="rounded border border-border bg-card p-5">
           <div className="mb-3 text-lg font-semibold">Crab Desktop</div>
           <div className="grid grid-cols-2 gap-3 text-sm">
-            <KV label="Desktop version" value={desktopVersion} />
+            <KV label="Desktop version" value={updates?.current ?? "…"} />
             <KV label="Repository service version" value={data?.agent_version ?? "…"} />
             <KV
               label="Crab CLI"
@@ -2081,6 +2073,22 @@ function GeneralSection() {
             </div>
           )}
         </div>
+        {updates && <Row
+          label="Desktop updates"
+          hint={updates.status === "disabled" ? "Automatic checks are off for this build."
+            : updates.status === "current" ? "No newer signed release found."
+            : updates.version ? `Crab Desktop ${updates.version} is available.`
+            : "Checks GitHub on launch and every four hours."}
+        >
+          {updates.status === "disabled"
+            ? <a className="text-xs underline" href="https://github.com/crabbuild/crab/releases">View releases</a>
+            : updates.status === "available"
+              ? <Button variant="outline" onClick={() => window.crab.updater.download()}>Download update</Button>
+              : <Button variant="outline" disabled={["checking", "downloading", "ready"].includes(updates.status)}
+                  onClick={() => window.crab.updater.check()}>
+                  {updates.status === "checking" ? "Checking…" : "Check for updates"}
+                </Button>}
+        </Row>}
         <Row
           label="Show welcome tour"
           hint="Reopen the first-run welcome tour."

@@ -1,4 +1,4 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 /**
  * Control-Plane Test Suite
  *
@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
+import { DaemonServer } from "../services/daemon/daemon-server";
 import {
   PROTOCOL_VERSION,
   NOTIFY_PREFIX,
@@ -25,12 +25,12 @@ import {
   type DaemonResponse,
   type DaemonEvent,
   type PingResponse,
-} from "../electron/daemon/protocol";
-import type { SubprocessHandle } from "../electron/daemon/types";
+} from "../services/daemon/protocol";
+import type { SubprocessHandle } from "../services/daemon/types";
 import type {
   SubprocessSpawner,
   SubprocessSpawnOptions,
-} from "../electron/daemon/subprocess-handle";
+} from "../services/daemon/subprocess-handle";
 
 // ---------------------------------------------------------------------------
 // Mock SubprocessHandle

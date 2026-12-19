@@ -17,9 +17,9 @@ import {
   ProviderRegistry,
   _resetProviderRegistry,
   getProviderRegistry,
-} from "../electron/provider-registry";
-import { parseRepoId } from "../electron/ssh-types";
-import type { RepoProvider } from "../electron/repo-provider";
+} from "../services/provider-registry";
+import { parseRepoId } from "../services/ssh-types";
+import type { RepoProvider } from "../services/repo-provider";
 
 // ── Mock Providers ───────────────────────────────────────────────
 

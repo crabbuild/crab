@@ -1,5 +1,5 @@
 import { useActiveRepo } from "../state";
-import { noCapabilities, type CapabilitySet } from "../../electron/repo-capabilities";
+import { noCapabilities, type CapabilitySet } from "../../services/repo-capabilities";
 
 const UNAVAILABLE = noCapabilities();
 

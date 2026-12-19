@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { generateKeyPairSync, createHash } from "node:crypto";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -6,7 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, readFileSync, rmSy
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Server, utils, type Connection } from "ssh2";
-import type { MessageBoxOptions, MessageBoxReturnValue } from "electron";
+import type { MessageBoxOptions, MessageBoxReturnValue } from "../../services/host";
 import { call, packagedExecutable } from "./packaged-app";
 
 function keyPair() {
@@ -27,7 +28,7 @@ test("packaged SSH connection test gates credentials on native host trust and de
   let attempts = 0;
   let stderr = "";
   let server: Server | undefined;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   const listen = async (host: ReturnType<typeof keyPair>, port: number) => {
     server = new Server({ hostKeys: [host.privateKey] }, connection => {
       connections.add(connection);
@@ -65,7 +66,7 @@ test("packaged SSH connection test gates credentials on native host trust and de
     writeFileSync(env.GIT_CONFIG_GLOBAL, "");
     execFileSync("git", ["init", "--initial-branch=main"], { cwd: source, env });
     execFileSync("git", ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "SSH trust navigation fixture"], { cwd: source, env });
-    application = await electron.launch({ executablePath: packagedExecutable(), env, args: [`--user-data-dir=${profile}`] });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), env, args: [`--user-data-dir=${profile}`] });
     application.process().stderr?.on("data", data => { stderr = (stderr + data.toString()).slice(-48_000); });
     // Script only the OS decision. The UI action, real SSH authentication and
     // durable pins still use the packaged production trust/connection owners.
@@ -77,14 +78,14 @@ test("packaged SSH connection test gates credentials on native host trust and de
       await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { fixtureHostTrust?: { options: MessageBoxOptions } }).fixtureHostTrust?.options.title)).toMatch(/SSH host key/i);
       return application!.evaluate(() => (globalThis as typeof globalThis & { fixtureHostTrust: { options: MessageBoxOptions } }).fixtureHostTrust.options);
     };
-    const answer = async (response: number, checkboxChecked = false) => application!.evaluate((_electron, result) => {
+    const answer = async (response: number, checkboxChecked = false) => application!.evaluate((_host, result) => {
       const state = globalThis as typeof globalThis & { fixtureHostTrust?: { reply: (result: MessageBoxReturnValue) => void } };
       const pending = state.fixtureHostTrust;
       if (!pending) throw new Error("No native host-key request");
       delete state.fixtureHostTrust;
       pending.reply(result);
     }, { response, checkboxChecked });
-    const paths = await application.evaluate(({ app }) => ({ userData: app.getPath("userData"), userDataSwitch: app.commandLine.getSwitchValue("user-data-dir") }));
+    const paths = await application.evaluate(({ app }) => ({ userData: app.getPath("userData"), serviceProfile: process.argv[3] }));
     expect(realpathSync(paths.userData)).toBe(realpathSync(profile));
     writeFileSync(test.info().outputPath("application-profile.json"), JSON.stringify(paths, null, 2));
     await test.info().attach("application-profile", { body: JSON.stringify(paths), contentType: "application/json" });

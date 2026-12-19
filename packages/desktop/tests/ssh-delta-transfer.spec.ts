@@ -7,9 +7,9 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { DeltaTransferHandler } from "../electron/ssh-delta-transfer";
-import type { DeltaSyncEngine, DeltaPlan } from "../electron/ssh-delta-sync";
-import type { CapabilityNegotiator } from "../electron/ssh-capabilities";
+import { DeltaTransferHandler } from "../services/ssh-delta-transfer";
+import type { DeltaSyncEngine, DeltaPlan } from "../services/ssh-delta-sync";
+import type { CapabilityNegotiator } from "../services/ssh-capabilities";
 
 // ── Mock Factories ───────────────────────────────────────────────
 

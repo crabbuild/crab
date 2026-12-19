@@ -35,7 +35,7 @@ interface KeybindingEditorProps {
 
 /**
  * Capture a key combination from a keyboard event.
- * Returns an Electron accelerator-format string.
+ * Returns an desktop accelerator-format string.
  */
 function captureKeyCombination(e: KeyboardEvent): string | null {
   // Ignore standalone modifier keys

@@ -13,9 +13,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { HistoryManager } from "../electron/daemon/history-manager";
-import { socketAddress } from "../electron/daemon/socket-address";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { HistoryManager } from "../services/daemon/history-manager";
+import { socketAddress } from "../services/daemon/socket-address";
 import {
   PROTOCOL_VERSION,
   encodeFrame,
@@ -26,10 +26,10 @@ import {
   type DaemonResponse,
   type DaemonEvent,
   type ColdRestorePayload,
-} from "../electron/daemon/protocol";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
-import type { SubprocessSpawner, SubprocessSpawnOptions } from "../electron/daemon/subprocess-handle";
-import type { TerminalSnapshot } from "../electron/daemon/types";
+} from "../services/daemon/protocol";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
+import type { SubprocessSpawner, SubprocessSpawnOptions } from "../services/daemon/subprocess-handle";
+import type { TerminalSnapshot } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Mock subprocess handle (no real PTY needed)

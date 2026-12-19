@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { AutoRespawn, type AutoRespawnDeps, type AutoRespawnOptions } from "../electron/daemon/auto-respawn";
+import { AutoRespawn, type AutoRespawnDeps, type AutoRespawnOptions } from "../services/daemon/auto-respawn";
 
 // ---------------------------------------------------------------------------
 // Helpers

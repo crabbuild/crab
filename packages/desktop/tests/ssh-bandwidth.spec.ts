@@ -5,9 +5,9 @@ import { mockStorageConnections } from "./mock-storage-connections";
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { parseRepoId } from "../electron/ssh-types";
-import { RpcRouter, type BandwidthStats } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { parseRepoId } from "../services/ssh-types";
+import { RpcRouter, type BandwidthStats } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
 import { EventEmitter } from "node:events";
 
 // ── Mock helpers ─────────────────────────────────────────────────

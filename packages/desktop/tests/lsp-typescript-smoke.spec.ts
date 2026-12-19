@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { LspServer } from "../electron/lsp-server";
+import { LspServer } from "../services/lsp-server";
 
 it("relays real TypeScript completions through the production LSP server", async () => {
   const require = createRequire(import.meta.url);
@@ -17,7 +17,6 @@ it("relays real TypeScript completions through the production LSP server", async
     language: "typescript",
     command: process.execPath,
     args: [entry, "--stdio"],
-    env: { ELECTRON_RUN_AS_NODE: "1" },
     initializationOptions: { tsserver: { path: require.resolve("typescript/lib/tsserver.js") } },
   }, pathToFileURL(root).href);
   try {

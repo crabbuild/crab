@@ -1,5 +1,5 @@
 /**
- * Viewport override parameters passed to the Electron browser via IPC.
+ * Viewport override parameters passed to the desktop browser via IPC.
  */
 export type BrowserViewportOverride = {
   width: number;

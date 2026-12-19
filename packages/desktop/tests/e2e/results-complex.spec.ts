@@ -1,10 +1,9 @@
+import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
 import AxeBuilder from "@axe-core/playwright";
 import {
   test,
   expect,
-  _electron as electron,
-  type ElectronApplication,
   type Page,
 } from "@playwright/test";
 import { execFile } from "node:child_process";
@@ -112,7 +111,7 @@ test("complex trained Results remain interactive through native restart and cold
   await cli(repo, "init", remote);
   await git(repo, "add", ".");
   await git(repo, "commit", "-m", "Add complex Results lab");
-  let app: ElectronApplication | undefined;
+  let app: NativeApplication | undefined;
   const screenshots: string[] = [];
   const lifecycle = path.join(output, "native-lifecycle.jsonl");
   const record = (phase: string, pid?: number) =>
@@ -122,7 +121,7 @@ test("complex trained Results remain interactive through native restart and cold
     );
   const launch = async () => {
     record("launch.start");
-    app = await electron.launch({
+    app = await desktopApp.launch({
       executablePath: packagedExecutable(),
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env,
@@ -495,7 +494,7 @@ test("complex trained Results remain interactive through native restart and cold
     };
   } finally {
     await app?.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
   writeFileSync(

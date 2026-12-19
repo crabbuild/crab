@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { SystemHealthMonitor, type SystemHealth } from "../electron/ssh-health";
+import { SystemHealthMonitor, type SystemHealth } from "../services/ssh-health";
 
 // ── Test helpers ─────────────────────────────────────────────────
 

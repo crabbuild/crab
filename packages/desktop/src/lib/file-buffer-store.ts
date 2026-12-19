@@ -1,4 +1,4 @@
-import { parseRepoId } from "../../electron/ssh-types";
+import { parseRepoId } from "../../services/ssh-types";
 import { mainProcess } from "../ipc";
 
 export interface FileBufferState {

@@ -2,11 +2,11 @@ import { expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { DaemonSessions, daemonDirectory, prepareDaemonHistory } from "../electron/daemon/daemon-sessions";
-import { DaemonClient } from "../electron/daemon/daemon-client";
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { createNodePtySpawner } from "../electron/daemon/subprocess-handle";
-import type { CreateOrAttachResult } from "../electron/daemon/protocol";
+import { DaemonSessions, daemonDirectory, prepareDaemonHistory } from "../services/daemon/daemon-sessions";
+import { DaemonClient } from "../services/daemon/daemon-client";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { createNodePtySpawner } from "../services/daemon/subprocess-handle";
+import type { CreateOrAttachResult } from "../services/daemon/protocol";
 
 it.each(["root", "runtime"])("preserves a %s owner's real terminal and routes new sessions after its runtime disappears", async location => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "crab-daemon-owners-"));

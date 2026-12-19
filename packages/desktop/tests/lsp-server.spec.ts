@@ -17,7 +17,7 @@ vi.mock("node:child_process", () => {
 });
 
 import { spawn } from "node:child_process";
-import { LspServer, LspServerConfig } from "../electron/lsp-server";
+import { LspServer, LspServerConfig } from "../services/lsp-server";
 
 const mockedSpawn = vi.mocked(spawn);
 

@@ -6,8 +6,8 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { Readable, Writable } from "node:stream";
-import { ThrottledTransform } from "../electron/ssh-throttled-stream";
-import type { BandwidthThrottler } from "../electron/ssh-bandwidth-throttler";
+import { ThrottledTransform } from "../services/ssh-throttled-stream";
+import type { BandwidthThrottler } from "../services/ssh-bandwidth-throttler";
 
 // ── Helpers ──────────────────────────────────────────────────────
 

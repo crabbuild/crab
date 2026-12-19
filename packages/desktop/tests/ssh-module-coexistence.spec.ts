@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { RemoteProvider, type RemoteProviderOptions } from "../electron/remote-provider";
+import { RemoteProvider, type RemoteProviderOptions } from "../services/remote-provider";
 import { withRepositoryRuntimes } from "./repository-runtime-fixture";
 
 // ── Mock Factories ───────────────────────────────────────────────

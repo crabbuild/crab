@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { CipherPolicy, CIPHER_LISTS } from "../electron/ssh-cipher-policy";
+import { CipherPolicy, CIPHER_LISTS } from "../services/ssh-cipher-policy";
 
 // ── Mock SshSessionManager ───────────────────────────────────────
 

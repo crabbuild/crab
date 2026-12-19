@@ -4,7 +4,7 @@ Crab Desktop includes Git, Git LFS, the Crab CLI, Git remote helper, NFS helper 
 agent. Local repository operations use these tools even if another Git is on
 your PATH. Desktop does not install them system-wide.
 
-![Electron passes requests to the Rust agent. Local history uses Git, remote reads use SDK snapshots, and writes and workflow runs use the bundled CLI.](../../diagram/crab-desktop/runtime.svg)
+![The desktop service passes requests to the Rust agent. Local history uses Git, remote reads use SDK snapshots, and writes and workflow runs use the bundled CLI.](../../diagram/crab-desktop/runtime.svg)
 
 For a first change, compare the [shared editor buffer](src/lib/file-buffer-store.ts)
 with its [save tests](tests/file-buffer-store.spec.ts). For native operations,
@@ -31,8 +31,8 @@ CLI includes NFS, provider and workflow features. It runs without a FUSE driver.
 | Requirement | Version or tools |
 | --- | --- |
 | Build | Node 22.12+ within 22.x, npm, Rust 1.97+, Git and a native C/C++ toolchain |
-| Runtime | Electron 45 with Node 24. Electron downloads on first use. |
-| macOS | 13 or later. Installation rebuilds node-pty so the spawn helper is executable. |
+| Runtime | Native Shell, the system WebView and bundled Node 22. |
+| macOS | WKWebView with Safari 16.4 or newer. |
 | Windows CI | Visual Studio 2022 with the C++ desktop workload and MSYS2 UCRT64 |
 
 The [native build script](scripts/build-native.mjs) expects an absolute,
@@ -53,17 +53,59 @@ mkdir -p "$CARGO_TARGET_DIR"
 cd packages/desktop
 nvm use
 npm ci
-npm run build
-npm run start
+npm run package:dir
+npm start
 ```
 
-For live renderer development, run `npm run build:agent` once, then `npm run dev`.
-This compiles the Electron entry point and starts Vite and Electron together.
+## Native Shell
+
+The [Native Shell host](native-shell/src/main.rs) opens the existing React UI
+in the [system WebView](https://nsh.dev/docs/web-view-and-video/). It starts a
+private Node service for repository operations, SQLite, SSH and terminals.
+The app includes the verified agent, CLI, Git, Git LFS and their notices.
+The terminal uses libghostty-vt via the pinned `@aurigax-ai/ghostty-web`
+WebAssembly build. Shells and CLI tools run on real PTYs. The renderer
+loads the engine when needed, and the daemon uses it to restore sessions.
+
+Build on the target platform with an official Node 22 distribution including
+its license. Install [Native Shell's build dependencies](https://nsh.dev/docs/)
+for that platform. macOS uses WKWebView, Linux requires WebKitGTK 6.0 and
+Windows requires WebView2. After `npm ci` and `npm run build:agent`, run these
+commands in `packages/desktop`.
+
+```bash
+npm run build
+npm run test:native
+npx playwright install webkit
+npm run test:e2e-smoke
+```
+
+To reuse an existing release runtime, pass its directory with
+`npm run build -- /path/to/agent`. The packager checks the manifest,
+version, OS, architecture and executable hashes before copying it. Find the
+app under `release/native-shell/<os>-<arch>/` as `Crab.app`, `Crab` or
+`Crab.exe`. The local macOS app has an ad hoc signature for local testing.
+
+Each launch creates a single-use local page and a WebSocket bound to
+loopback. The service checks the launch token and page origin before
+accepting a client. Files selected in a repository never become web roots.
+Settings and SSH data live in a separate `~/.crab/desktop/native` profile.
+Open repositories with the directory picker. Links open in the default
+browser. Settings from previous builds are not imported. Release builds look for
+[signed desktop updates](docs/native-build.md#desktop-updates) automatically.
+Use **Settings → General → Check for updates** to check manually. Local builds
+stay offline for updates. Embedded browser tabs and desktop notifications are
+unavailable.
+
+The smoke test drives the packaged service and renderer in Playwright WebKit.
+Also launch the app itself, open a repository, preview a file, stage a change,
+start a terminal and reopen the app to check session persistence. Qualify
+each platform's dialogs, credentials, signing and installer before distribution.
 
 ## Checks
 
 Run `npm run build:agent` first so JavaScript subprocess tests use the matching
-staged v2 CLI. Tests run under Electron to match the installed native-module ABI.
+staged v2 CLI. Tests run with Node 22 and Playwright WebKit.
 
 ```bash
 npm run typecheck

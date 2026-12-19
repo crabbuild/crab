@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, renameSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,7 @@ for (const { view, configured, parquet } of [{ view: "Dashboard", configured: fa
     return Buffer.concat([prefix, header, Buffer.alloc(size, 0x42)]);
   }
   const config = path.join(source, ".git"), offline = path.join(source, ".git-offline");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   const events: Array<{ repo_id: string; native_session_id: string | null }> = [];
   try {
@@ -53,7 +54,7 @@ for (const { view, configured, parquet } of [{ view: "Dashboard", configured: fa
     git(["add", "."]);
     const commit = (message: string) => git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", message]);
     commit("Before native restart");
-    application = await electron.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    application = await desktopApp.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${path.join(root, "profile")}`] });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();

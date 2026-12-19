@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { AuditLogger, type AuditLoggerOptions } from "../electron/daemon/audit-logger";
+import { AuditLogger, type AuditLoggerOptions } from "../services/daemon/audit-logger";
 
 // ---------------------------------------------------------------------------
 // Helpers

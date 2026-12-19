@@ -8,7 +8,7 @@
 import { describe, it, expect } from "vitest";
 import * as os from "node:os";
 
-import { expandSshPath, type SshPathExpansionContext } from "../electron/ssh-profiles";
+import { expandSshPath, type SshPathExpansionContext } from "../services/ssh-profiles";
 
 const home = os.homedir();
 

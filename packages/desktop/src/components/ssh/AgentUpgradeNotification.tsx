@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 
 import { AlertCircle, ArrowUpCircle, Info, X } from "lucide-react";
 import { useCallback, useState } from "react";
-import type { AgentCapabilities } from "../../../electron/ssh-types";
+import type { AgentCapabilities } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

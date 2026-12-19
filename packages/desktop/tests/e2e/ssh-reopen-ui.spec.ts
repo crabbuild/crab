@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, renameSync, chmodSync, lstatSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
@@ -46,19 +47,19 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
   writeFileSync(path.join(first, file), pointer);
   writeFileSync(path.join(first, ".gitignore"), ".crab/\n"); git(first, ["add", ".gitignore"]);
   git(first, ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Tracked large file"]);
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   let previews = 0;
   const label = "Saved remote projects";
   async function launch(): Promise<Page> {
-    application = await electron.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${profile}`] });
+    application = await desktopApp.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${profile}`] });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });
     return page;
   }
   async function close() {
-    await application?.close(); application = undefined;
+    await application?.close({ persist: true }); application = undefined;
     await expect.poll(() => fixture.commands.size).toBe(0);
   }
   async function showLogicalFile(page: Page) {
@@ -82,7 +83,8 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
       const mode = lstatSync(localAgent);
       if (!mode.isFile()) throw new Error("Native startup fault fixture requires a regular packaged executable");
       agentMode = mode.mode & 0o777;
-      chmodSync(localAgent, 0);
+      // Deny local execution while preserving the bytes needed for SFTP deployment.
+      chmodSync(localAgent, 0o400);
     }
     let page = await launch();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -148,7 +150,7 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
       await page.getByRole("button", { name: "Retry reopening repository", exact: true }).click();
       await showLogicalFile(page);
       const commandPid = [...fixture.commands][0].pid;
-      const rows = execFileSync("ps", ["-ww", "-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
+      const rows = execFileSync("ps", ["-ww", "-axo", "pid=,ppid=,command="], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
       const descendants = new Set([commandPid]);
       for (let size = -1; size !== descendants.size;) {
         size = descendants.size;

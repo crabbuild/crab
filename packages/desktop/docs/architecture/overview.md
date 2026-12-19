@@ -22,11 +22,11 @@ the UI, process management, and data operations.
 │                                                                │
 │  State: useReducer + Context · Persistence: localStorage       │
 └────────────────────────────┬───────────────────────────────────┘
-                             │ contextBridge (preload.ts)
+                             │ WebSocket (preload.ts)
                              │ IPC whitelist: 200+ methods
 ┌────────────────────────────▼───────────────────────────────────┐
 │                     MAIN PROCESS (Privileged)                  │
-│  Electron 45 · Node 24                                         │
+│  Native Shell · Node 22                                         │
 │                                                                │
 │  ┌─────────────┐ ┌──────────────┐ ┌────────────────────────┐   │
 │  │ Agent       │ │ Workspace    │ │ Terminal Pool          │   │
@@ -60,9 +60,8 @@ the UI, process management, and data operations.
 
 ### Renderer (React)
 
-The renderer is sandboxed with `contextIsolation: true` and
-`nodeIntegration: false`. It has no direct access to the filesystem,
-network, or native APIs. All operations go through the IPC bridge.
+The React UI runs in the system WebView without Node integration. It calls
+the desktop service through the bundled bridge for local operations.
 
 Key responsibilities:
 - UI rendering (30+ views, 80+ components)
@@ -71,7 +70,7 @@ Key responsibilities:
 - Theme management (dark/light/high-contrast)
 - Virtual scrolling for large datasets (file trees, commit logs)
 
-### Main Process (Electron)
+### Desktop service (Node)
 
 The main process is the privileged coordinator. It owns:
 - **Agent supervisor** — spawns the Rust sidecar, handles crashes with
@@ -101,32 +100,12 @@ RPC requests concurrently via tokio tasks. Design choices:
 
 ## Process Lifecycle
 
-```
-App Launch
-    │
-    ├─ Main process starts
-    │   ├─ Reads main-settings.json
-    │   ├─ Spawns agent sidecar (with CRAB_DESKTOP_LOG env)
-    │   ├─ Pre-warms terminal pool (2 shells)
-    │   └─ Creates BrowserWindow
-    │
-    ├─ Renderer mounts
-    │   ├─ Restores repos from localStorage
-    │   ├─ Opens deferred repos lazily (no RPC until selected)
-    │   └─ Registers command palette shortcuts
-    │
-    └─ User interaction loop
-        ├─ View navigation via ActivityBar
-        ├─ RPC calls: Renderer → Preload → Main → Agent
-        └─ Notifications: Agent → Main → Renderer (event emitter)
-
-App Shutdown
-    │
-    ├─ Renderer persists state to localStorage
-    ├─ Main process stops local save admission and joins saves/cleanup and metadata-monitor workers
-    ├─ Agent receives stdin EOF → graceful shutdown
-    └─ Terminal pool kills all PTY processes
-```
+Native Shell locks the profile and starts the bundled Node executable.
+The service starts the Rust agent and returns a single-use loopback URL.
+The host opens that URL in the system WebView. The bridge restores profile
+settings before mounting React. On close, the renderer checkpoints terminal
+layouts and asks about unsaved edits. The host closes the service pipe and
+waits for cleanup. Normal terminals exit and durable sessions can reattach.
 
 ## Technology Stack
 
@@ -138,10 +117,10 @@ App Shutdown
 | Renderer | TypeScript 5.9 | Type safety |
 | Renderer | @tanstack/react-virtual | Virtual scrolling |
 | Renderer | @xyflow/react | Workflow DAG editor |
-| Renderer | @xterm/xterm | Terminal emulator |
+| Renderer | libghostty-vt (WASM) | Terminal emulator |
 | Renderer | Monaco Editor | Code editing + diffs |
 | Renderer | @pierre/trees | File tree rendering |
-| Main | Electron 45 / Node 24 | Desktop shell |
+| Main | Native Shell / Node 22 | Desktop shell |
 | Main | node-pty | Terminal PTY |
 | Main | better-sqlite3 | Local persistence |
 | Kernel runtime | Jupyter Client (user's Python) | Authenticated protocol, readiness and kernel process ownership |
@@ -173,9 +152,9 @@ crab-desktop/
 │       ├── preview.rs       File format previews
 │       ├── indexer.rs       Background file indexer
 │       └── watcher.rs       Filesystem change detection
-├── electron/              Main process
+├── services/              Desktop service
 │   ├── main.ts            App entry, window creation
-│   ├── preload.ts         Context bridge (IPC whitelist)
+│   ├── preload.ts         WebView bridge
 │   ├── agent.ts           Sidecar supervisor
 │   ├── lsp-manager.ts     Language server management
 │   ├── file-watcher.ts    Live filesystem monitoring
@@ -194,6 +173,6 @@ crab-desktop/
 ├── tests/                 Playwright + Vitest tests
 ├── scripts/               Build & packaging scripts
 ├── package.json           Dependencies & scripts
-├── electron-builder.yml   Packaging configuration
+├── native-shell/          Host, transport and packaging
 └── vite.config.ts         Vite build configuration
 ```

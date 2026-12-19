@@ -5,7 +5,7 @@ import {
   sessionBelongsToRepoPath,
   toDaemonSessionSummary,
   type ReattachCandidateSession,
-} from "../electron/terminal-reattach";
+} from "../services/terminal-reattach";
 
 function session(overrides: Partial<ReattachCandidateSession>): ReattachCandidateSession {
   return {

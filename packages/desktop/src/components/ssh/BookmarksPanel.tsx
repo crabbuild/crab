@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import type { RecentFile, RemoteBookmark } from "../../../electron/ssh-types";
+import type { RecentFile, RemoteBookmark } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

@@ -360,7 +360,7 @@ export function TimelineView({
   const PAGE_SIZE = 200;
   // Hard cap on total commits held in memory. Beyond this the graph
   // layout's O(n × lanes) memory cost and the SVG path string size
-  // risk OOM in Electron's renderer. Users can still search the full
+  // risk OOM in desktop's renderer. Users can still search the full
   // history via the find widget (which queries the backend).
   const MAX_LOADED_COMMITS = 2000;
 
@@ -1297,23 +1297,10 @@ function CommitContextMenu({
 }
 
 /** Simple prompt for reset mode selection. Returns null if cancelled. */
-function promptResetMode(): Promise<"soft" | "mixed" | "hard" | null> {
-  return new Promise(async (resolve) => {
-    const choice = await requestPrompt(
-      "Reset mode (soft / mixed / hard):",
-      "mixed",
-    );
-    if (!choice) {
-      resolve(null);
-      return;
-    }
-    const normalized = choice.trim().toLowerCase();
-    if (normalized === "soft" || normalized === "mixed" || normalized === "hard") {
-      resolve(normalized);
-    } else {
-      resolve(null);
-    }
-  });
+async function promptResetMode(): Promise<"soft" | "mixed" | "hard" | null> {
+  const choice = await requestPrompt("Reset mode (soft / mixed / hard):", "mixed");
+  const mode = choice?.trim().toLowerCase();
+  return mode === "soft" || mode === "mixed" || mode === "hard" ? mode : null;
 }
 
 function MenuItem({

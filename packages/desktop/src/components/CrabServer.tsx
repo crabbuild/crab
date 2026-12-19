@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { serverOrigin, serverRemote, type ServerAccount, type ServerCommand } from "../../electron/crab-server";
+import { serverOrigin, serverRemote, type ServerAccount, type ServerCommand } from "../../services/crab-server";
 import { requestConfirmation } from "../lib/application-dialogs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";

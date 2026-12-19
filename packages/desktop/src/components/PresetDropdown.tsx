@@ -27,7 +27,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
-import type { DetectedAgent } from "../../electron/terminal-agent-command";
+import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { publishToast } from "../lib/toasts";
 import {
   createPresetManager,

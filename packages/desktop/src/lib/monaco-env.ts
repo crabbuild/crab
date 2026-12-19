@@ -1,11 +1,5 @@
 // Wire Monaco's web workers to Vite-emitted asset URLs.
 //
-// Monaco loads language services (TypeScript, JSON, CSS, HTML) in
-// separate Web Workers to keep the main thread responsive. Under
-// Electron's `file://` runtime the default loader — which uses
-// `blob:` URLs and `importScripts` — is blocked by Chromium's
-// CORS policy, and every worker boot fails silently.
-//
 // The fix is to set `self.MonacoEnvironment.getWorker` to a factory
 // that returns freshly-constructed `Worker` objects whose source is
 // bundled by Vite. The `?worker` import suffix tells Vite to emit a

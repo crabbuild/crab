@@ -6,11 +6,17 @@ import {
   useRef,
   useState,
 } from "react";
-import { TerminalView, type SshTerminalRequest } from "../views/TerminalView";
+import { lazy, Suspense } from "react";
+import type { SshTerminalRequest } from "../views/TerminalView";
+const TerminalView = lazy(async () => {
+  const [view, engine] = await Promise.all([import("../views/TerminalView"), import("@aurigax-ai/ghostty-web")]);
+  await engine.init();
+  return { default: view.TerminalView };
+});
 import type { StartupCommand } from "../lib/terminal-presets";
 import type { OpenRepo } from "../state";
 
-// --- Memory API typing (Chrome/Electron only) ---
+// --- Memory API typing (WebView2 only) ---
 
 interface PerformanceMemory {
   usedJSHeapSize: number;
@@ -193,7 +199,7 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
     }, [maxKeptAlive]);
 
     // Memory guard: check heap usage every 30s and reduce the effective
-    // cap if memory pressure is detected (Chrome/Electron only).
+    // cap if memory pressure is detected (WebView2 only).
     useEffect(() => {
       const perf = performance as PerformanceWithMemory;
       if (!perf.memory) return; // API not available — rely on static cap
@@ -273,6 +279,7 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
               key={repoId}
               style={{ display: isActive ? "contents" : "none" }}
             >
+              <Suspense fallback={<div role="status">Starting terminal…</div>}>
               <TerminalView
                 repo={repo}
                 persistenceKey={repo.path ?? repo.repo_id}
@@ -282,6 +289,7 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 sshRequest={isActive ? sshRequest : null}
                 onSshRequestHandled={onSshRequestHandled}
               />
+              </Suspense>
             </div>
           );
         })}

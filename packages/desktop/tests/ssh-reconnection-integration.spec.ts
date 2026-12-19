@@ -22,10 +22,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ClientChannel, ExecOptions } from "ssh2";
 
-import { RpcRouter } from "../electron/ssh-router";
-import { RemoteCache } from "../electron/ssh-cache";
-import { RemoteTerminalManager } from "../electron/ssh-terminal";
-import { SshAuditLog, bridgeAuditLog } from "../electron/ssh-audit-log";
+import { RpcRouter } from "../services/ssh-router";
+import { RemoteCache } from "../services/ssh-cache";
+import { RemoteTerminalManager } from "../services/ssh-terminal";
+import { SshAuditLog, bridgeAuditLog } from "../services/ssh-audit-log";
 
 // ── Mock SSH channel ─────────────────────────────────────────────
 

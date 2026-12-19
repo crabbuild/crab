@@ -9,11 +9,7 @@ interface Props {
   rev: string | null;
 }
 
-// PDF preview via Chromium's built-in renderer. We fetch bytes
-// through the agent (so the file resolves the same way as any other
-// preview), turn them into a blob URL, and feed that into an
-// `<iframe>`. Electron's Chromium ships with PDF.js, so this just
-// works under `file://`.
+// PDF display depends on the system WebView's built-in PDF support.
 export function PdfView({ repoId, path, rev }: Props) {
   const [src, setSrc] = useState<string | null>(null);
   const [size, setSize] = useState<number | null>(null);
