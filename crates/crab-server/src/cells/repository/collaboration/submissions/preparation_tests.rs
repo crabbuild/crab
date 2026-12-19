@@ -82,7 +82,7 @@ async fn history(cell: &RepositoryCell, kind: Kind) -> Vec<(Command, Value)> {
                 },
                 issue_type_authority: None,
                 eligible: vec![],
-                reopen_available: Default::default(),
+                reopen_comparison: Default::default(),
             }),
             Kind::Pins => Command::Pins(pins::Input {
                 submission_id: *Uuid::now_v7().as_bytes(),

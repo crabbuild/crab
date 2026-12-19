@@ -11,7 +11,10 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
                 let mut ctx = Transaction::alarm(s, now);
                 Ok(match queue::push::due(&mut ctx)? {
                     Some(work) => Some(work),
-                    None => queue::pull::due(&mut ctx)?,
+                    None => match queue::pull::due(&mut ctx)? {
+                        Some(work) => Some(work),
+                        None => queue::refresh::due(&mut ctx)?,
+                    },
                 })
             })
             .map_err(Error::sdk)?

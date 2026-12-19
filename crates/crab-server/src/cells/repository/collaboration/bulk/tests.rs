@@ -84,10 +84,15 @@ fn input(items: Vec<Selected>, action: Action) -> Input {
         submission_id: *Uuid::now_v7().as_bytes(),
         actor: actor(),
         can_triage: true,
-        reopen_available: items
+        reopen_comparison: items
             .iter()
             .filter(|item| item.item.subject.kind == SubjectKind::Pull)
-            .map(|item| item.item.subject.number)
+            .map(|item| {
+                (
+                    item.item.subject.number,
+                    super::super::creation::Comparison::fixture(),
+                )
+            })
             .collect(),
         items,
         action,

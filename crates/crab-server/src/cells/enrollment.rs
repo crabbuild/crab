@@ -34,6 +34,8 @@ struct TrustedBranch {
     on_push: bool,
     #[serde(default)]
     on_pull_request: bool,
+    #[serde(default)]
+    include_updates: bool,
 }
 
 impl Approval {
@@ -42,6 +44,7 @@ impl Approval {
             (Some(commit), None) => hex(commit, 40),
             (None, Some(branch)) => {
                 !(branch.on_push && branch.on_pull_request)
+                    && (!branch.include_updates || branch.on_pull_request)
                     && branch.reference.starts_with("refs/heads/")
                     && crab_git::validate_push_refname(&branch.reference).is_ok()
                     && branch
@@ -63,7 +66,11 @@ impl Approval {
                     && run.pull.is_some() == branch.on_pull_request
                     && match &run.pull {
                         Some(pull) => {
-                            pull.base_ref == branch.reference && run.reference == pull.reference()
+                            (branch.include_updates
+                                || pull.activity
+                                    == super::repository::actions::pull::Activity::Opened)
+                                && pull.base_ref == branch.reference
+                                && run.reference == pull.reference()
                         }
                         None => run.reference == branch.reference,
                     }
@@ -229,6 +236,7 @@ impl Enrollment {
             .filter(|b| b.on_push || b.on_pull_request)?;
         Some(super::repository::actions::push::Policy {
             on_pull_request: branch.on_pull_request,
+            include_updates: branch.include_updates,
             repository: self.approval.repository,
             epoch: self.approval.owner_epoch,
             reference: branch.reference.clone(),

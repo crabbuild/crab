@@ -3,7 +3,10 @@
 use crate::{
     actions::{self, plan},
     app::{self, Error, Result},
-    cells::repository::actions::pull::{Pending, Resolve, Step},
+    cells::repository::actions::{
+        pull::{Activity, Pending, Resolve, Step},
+        refresh::{Advance, Page},
+    },
     git::receive::{ActionSource, ReceiveError, fence::Fence},
     repository::Repository,
     server::Server,
@@ -23,6 +26,33 @@ async fn resolve(server: &Server, repo: &Repository, event: Uuid, step: Step) ->
 
 fn source_error(error: ReceiveError) -> Error {
     Error::ActionSource(Box::new(error))
+}
+
+pub(super) async fn refresh(server: &Server, page: Page) -> Result<()> {
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let sweep = &page.sweep;
+    let repo = server
+        .repositories
+        .by_id(sweep.repository)
+        .filter(|repo| repo.ownership_epoch == sweep.epoch)
+        .ok_or(Error::NotFound)?;
+    let cell = app::repository_cell(server, &repo)?;
+    let mut names = BTreeSet::from([sweep.reference.clone()]);
+    names.extend(page.heads.iter().map(|(_, _, name)| name.clone()));
+    let live = repo.ref_view_for_refs(&names).await?;
+    let current = live.head() == sweep.reference
+        && live.refs().get(&sweep.reference) == Some(&sweep.base)
+        && live.visible_ref_transactions().get(&sweep.reference) == Some(&sweep.transaction);
+    let input = page.resolve(current.then(|| live.refs()));
+    app::command_output(
+        cell.client
+            .command::<Advance>(repo.id, app::mutation_identity()?, input)
+            .await,
+    )
 }
 
 pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
@@ -75,7 +105,18 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
                 return Err(ReceiveError::BranchChanged);
             }
             let live = repo.ref_view_for_refs(&names).await?;
-            let matches = live.head() == origin.base_ref
+            // A later ref update can restore the same OID. Bind each Git
+            // event to its visible transaction as well as the two tips.
+            let changed = if origin.activity == Activity::BaseRefresh {
+                &origin.base_ref
+            } else {
+                &origin.head_ref
+            };
+            let matches = origin
+                .transaction
+                .as_ref()
+                .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
+                && live.head() == origin.base_ref
                 && live.refs().get(&origin.base_ref) == Some(&origin.base_oid)
                 && live.refs().get(&origin.head_ref) == Some(&origin.head_oid);
             let allowed =
@@ -193,7 +234,7 @@ async fn plan_merge(
         let path = pending.path.clone();
         let reference = origin.base_ref.clone();
         let event = plan::Event::PullRequest {
-            activity: "opened".into(),
+            activity: origin.activity.name().into(),
             base: reference.trim_start_matches("refs/heads/").into(),
             changed_paths,
         };

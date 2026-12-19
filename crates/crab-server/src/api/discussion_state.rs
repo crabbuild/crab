@@ -138,7 +138,7 @@ async fn change(
                             state: input.state,
                             reason: input.reason,
                             body: input.body,
-                            reopen_available: available.contains(&subject.number),
+                            reopen_comparison: available.get(&subject.number).cloned(),
                         },
                     )
                     .await,

@@ -22,6 +22,7 @@ pub(crate) enum Proposal {
 }
 
 pub(crate) struct Fence {
+    pub(super) pulls: Option<crate::cells::repository::actions::refresh::Changes>,
     pub(super) push: Option<Box<crate::cells::repository::actions::push::Push>>,
     epoch: u64,
     attempt: Uuid,
@@ -57,6 +58,7 @@ impl Fence {
         };
         recover_and_reap(server, repo, epoch, cancel).await?;
         Ok(Some(Self {
+            pulls: None,
             push: None,
             epoch,
             attempt: Uuid::now_v7(),
@@ -138,18 +140,21 @@ impl Fence {
             .command::<git_publication::Decide>(
                 repo.id,
                 identity,
-                git_publication::Decision {
-                    attempt: self.attempt,
-                    epoch: self.epoch,
-                    placement: repo.identity.placement_generation(),
-                    update,
-                    materialized: false,
-                    push: self.push.clone(),
-                    billing_owner,
-                    billing_acknowledged_at_ms: None,
-                    billing_sequence: None,
-                    billing_activation: None,
-                },
+                (
+                    git_publication::Decision {
+                        attempt: self.attempt,
+                        epoch: self.epoch,
+                        placement: repo.identity.placement_generation(),
+                        update,
+                        materialized: false,
+                        push: self.push.clone(),
+                        billing_owner,
+                        billing_acknowledged_at_ms: None,
+                        billing_sequence: None,
+                        billing_activation: None,
+                    },
+                    self.pulls.clone(),
+                ),
             )
             .await
             .map_err(authority)?;
@@ -223,6 +228,7 @@ pub(crate) async fn retarget(
     change: git_publication::Head,
 ) -> crab_write::Result<()> {
     let fence = fence.map(|parent| Fence {
+        pulls: None,
         push: None,
         epoch: parent.epoch,
         attempt: Uuid::now_v7(),
