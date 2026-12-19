@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { RemoteRuntimeStore } from "../electron/ssh-runtime";
+import { RemoteRuntimeStore } from "../services/ssh-runtime";
 
 const target = { platform: "linux", arch: "arm64" } as const;
 const agent = Buffer.from("owned-sidecar"); const crab = Buffer.from("owned-matching-cli");

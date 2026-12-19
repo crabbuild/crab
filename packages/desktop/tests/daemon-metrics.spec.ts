@@ -4,12 +4,12 @@ import {
   DaemonMetrics,
   getFdCount,
   type DaemonMetricsSnapshot,
-} from "../electron/daemon/daemon-metrics";
+} from "../services/daemon/daemon-metrics";
 import {
   registerDaemonMetricsIpc,
-} from "../electron/daemon/daemon-metrics-ipc";
-import type { IpcMainLike } from "../electron/daemon/ipc-bridge";
-import type { DaemonClient } from "../electron/daemon/daemon-client";
+} from "../services/daemon/daemon-metrics-ipc";
+import type { IpcMainLike } from "../services/daemon/ipc-bridge";
+import type { DaemonClient } from "../services/daemon/daemon-client";
 
 // ---------------------------------------------------------------------------
 // Mocks

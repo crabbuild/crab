@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, ftruncateSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,12 +51,12 @@ test("desktop SSH connection opens and reads a real logical large file through t
   const local = path.join(root, "local"); mkdirSync(local);
   execFileSync("git", ["init", "--initial-branch=main"], { cwd: local, env: setupEnv });
   execFileSync("git", ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Navigation fixture"], { cwd: local, env: setupEnv });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   const label = "Native runtime verification";
   try {
-    const electronEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-    application = await electron.launch({ executablePath, env: electronEnv, args: [`--user-data-dir=${profile}`] });
+    const desktopEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    application = await desktopApp.launch({ executablePath, env: desktopEnv, args: [`--user-data-dir=${profile}`] });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });

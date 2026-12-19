@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { normalize, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { HeadlessEmulator } from "../electron/daemon/headless-emulator";
+import { HeadlessEmulator } from "../services/daemon/headless-emulator";
 
 describe("HeadlessEmulator", () => {
   let emulator: HeadlessEmulator;

@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, openSync, ftruncateSync, closeSync } from "node:fs";
@@ -24,7 +25,7 @@ test("packaged notebooks compare captured versions, page content and expose fail
       outputs: index === 0 && version !== "committed" ? [{ output_type: "stream", name: "stdout", text: `<script>window.notebookExecuted=true</script>${version} ${"x".repeat(9000)} END-${version}` }] : [],
     })),
   });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     git(["config", "user.name", "Notebook test"]);
@@ -52,7 +53,7 @@ test("packaged notebooks compare captured versions, page content and expose fail
     const large = openSync(path.join(source, "oversize.ipynb"), "w");
     try { ftruncateSync(large, 17 * 1024 ** 2); } finally { closeSync(large); }
 
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env });
     const page = await application.firstWindow();
     const rendererErrors: string[] = [];
     page.on("pageerror", error => rendererErrors.push(error.message));

@@ -1,5 +1,7 @@
 # ADR 0003: PTY Daemon Completion
 
+The [current terminal architecture](../architecture/terminal-subsystem.md) supersedes the packaging and runtime details in this record.
+
 **Status:** Accepted
 
 **Date:** 2025-07

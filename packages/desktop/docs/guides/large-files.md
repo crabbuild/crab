@@ -47,7 +47,7 @@ finishes; empty databases can still show their catalog.
 
 Audio/video playback and seeking use that captured source. A first LFS read can
 require verification of the complete object. Failures remain visible; **Reopen
-media** captures a fresh version. Codec support follows Electron's decoder.
+media** captures a fresh version. Codec support follows the system WebView's decoder.
 Format-specific input/output limits and the remaining qualification matrix are
 recorded in [Desktop large-file completion](../large-file-support.md).
 

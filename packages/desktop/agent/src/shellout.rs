@@ -7,7 +7,7 @@
 //!
 //! Progress lines: the `crab` CLI already emits structured
 //! `indicatif` progress. We treat each line as an opaque string — the
-//! Electron UI can render it verbatim or parse out percentages with a
+//! desktop UI can render it verbatim or parse out percentages with a
 //! regex. Keeping the agent dumb here avoids coupling desktop to the
 //! exact progress format.
 

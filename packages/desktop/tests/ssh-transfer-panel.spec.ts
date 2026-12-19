@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { groupAndSort, STATUS_GROUP_ORDER } from "../src/components/ssh/TransferPanel";
-import type { TransferEntry } from "../electron/ssh-types";
+import type { TransferEntry } from "../services/ssh-types";
 
 function makeEntry(overrides: Partial<TransferEntry> & { id: string }): TransferEntry {
   return {

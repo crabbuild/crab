@@ -6,9 +6,9 @@ import {
   CheckpointTimer,
   type SnapshotProvider,
   type SessionActivityTracker,
-} from "../electron/daemon/checkpoint-timer";
-import { HistoryManager } from "../electron/daemon/history-manager";
-import type { TerminalSnapshot } from "../electron/daemon/types";
+} from "../services/daemon/checkpoint-timer";
+import { HistoryManager } from "../services/daemon/history-manager";
+import type { TerminalSnapshot } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Helpers

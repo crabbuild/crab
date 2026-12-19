@@ -8,7 +8,7 @@ import type {
   RecentFile,
   AgentCapabilities,
   RemoteProcess,
-} from "../../electron/ssh-types";
+} from "../../services/ssh-types";
 
 // ── State Interfaces ────────────────────────────────────────────────
 

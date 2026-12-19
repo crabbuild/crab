@@ -1,6 +1,6 @@
 import type { Workspace, WorkspaceRepoEntry } from "../../src/state";
 import type { WorkspaceState } from "../../src/lib/workspace-reducer";
-import { defaultWorkspaceConfig } from "../../electron/workspace-config";
+import { defaultWorkspaceConfig } from "../../services/workspace-config";
 
 export function entry(relativePath: string, overrides: Partial<WorkspaceRepoEntry> = {}): WorkspaceRepoEntry {
   return {

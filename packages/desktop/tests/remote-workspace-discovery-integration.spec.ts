@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { RemoteWorkspaceOrchestrator, type DiscoveredRepo } from "../electron/remote-workspace-orchestrator";
-import type { RpcRouter } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { RemoteWorkspaceOrchestrator, type DiscoveredRepo } from "../services/remote-workspace-orchestrator";
+import type { RpcRouter } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 // Exercise the production discovery/polling lifecycle at its RPC boundary.
 describe("remote workspace orchestration", () => {

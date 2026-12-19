@@ -8,7 +8,7 @@ import {
   detectAndHandlePathMismatch,
   type PidFileData,
   type PathMismatchDetectionOptions,
-} from "../electron/daemon/path-mismatch-detection";
+} from "../services/daemon/path-mismatch-detection";
 
 // ---------------------------------------------------------------------------
 // Test helpers

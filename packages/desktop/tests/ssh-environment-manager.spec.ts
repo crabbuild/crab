@@ -9,9 +9,9 @@ import {
   type EnvListResult,
   type EnvSetResult,
   type EnvValidationError,
-} from "../electron/ssh-environment-manager";
-import type { RpcRouter } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
+} from "../services/ssh-environment-manager";
+import type { RpcRouter } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 // ── Mock helpers ─────────────────────────────────────────────────
 

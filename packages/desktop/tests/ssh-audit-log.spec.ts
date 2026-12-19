@@ -20,7 +20,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { EventEmitter } from "node:events";
-import { SshAuditLog, AuditEntry, AuditEventType, bridgeAuditLog } from "../electron/ssh-audit-log";
+import { SshAuditLog, AuditEntry, AuditEventType, bridgeAuditLog } from "../services/ssh-audit-log";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

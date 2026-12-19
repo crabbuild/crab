@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, renameSync, chmodSync, lstatSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
@@ -46,12 +47,12 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
   writeFileSync(path.join(first, file), pointer);
   writeFileSync(path.join(first, ".gitignore"), ".crab/\n"); git(first, ["add", ".gitignore"]);
   git(first, ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Tracked large file"]);
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   let previews = 0;
   const label = "Saved remote projects";
   async function launch(): Promise<Page> {
-    application = await electron.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${profile}`] });
+    application = await desktopApp.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${profile}`] });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });

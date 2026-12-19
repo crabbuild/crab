@@ -13,8 +13,8 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
-import { TransferHistoryStore } from "../electron/ssh-transfer-history";
-import type { TransferRecord, TransferResumeState } from "../electron/ssh-types";
+import { TransferHistoryStore } from "../services/ssh-transfer-history";
+import type { TransferRecord, TransferResumeState } from "../services/ssh-types";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

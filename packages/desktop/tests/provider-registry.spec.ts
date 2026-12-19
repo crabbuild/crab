@@ -11,9 +11,9 @@ import {
   ProviderRegistry,
   getProviderRegistry,
   _resetProviderRegistry,
-} from "../electron/provider-registry";
-import type { RepoProvider } from "../electron/repo-provider";
-import type { ProviderRegisteredEvent, ProviderUnregisteredEvent } from "../electron/provider-registry";
+} from "../services/provider-registry";
+import type { RepoProvider } from "../services/repo-provider";
+import type { ProviderRegisteredEvent, ProviderUnregisteredEvent } from "../services/provider-registry";
 
 // ─── Mock Provider ───────────────────────────────────────────────────────────
 

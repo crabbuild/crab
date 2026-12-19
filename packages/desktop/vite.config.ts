@@ -2,9 +2,6 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
 
-// Electron loads the built renderer via `file://`, so we need relative
-// asset URLs. The `base: "./"` below wires that up; anything else (an
-// absolute `/assets/...`) breaks once the app is packaged.
 export default defineConfig({
   base: "./",
   plugins: [react()],
@@ -18,7 +15,7 @@ export default defineConfig({
     outDir: "dist",
     license: { fileName: "THIRD-PARTY-LICENSES.md" },
     emptyOutDir: true,
-    target: "chrome120",
+    target: ["chrome120", "safari16.4"],
     rolldownOptions: {
       output: {
         codeSplitting: {

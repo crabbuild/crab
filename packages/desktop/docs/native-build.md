@@ -1,13 +1,15 @@
 # Build and qualify the desktop runtime
 
-Run `npm run build` from `packages/desktop/` after [setting up the native toolchain](../README.md#build).
+Run `npm run package:dir` from `packages/desktop/` after [setting up the native toolchain](../README.md#build).
 If packaging fails, check which step produced the missing file.
 
 ```text
-npm run build
+npm run package:dir
   1. build:agent     → resources/native/<os>-<arch>/
   2. build:renderer  → dist/
-  3. build:electron  → dist-electron/
+  3. build:services  → dist-services/
+  4. build:shell     → native-shell/target/release/
+  5. package.mjs     → release/native-shell/<os>-<arch>/
 ```
 
 The platform directory identifies the target operating system and CPU.
@@ -27,7 +29,7 @@ supported SSH target and verifies both binaries against their descriptor.
 
 Keep renderer-only libraries in `devDependencies`. Vite bundles them and
 their license notices in `dist/`. Use `dependencies` for modules loaded by
-Electron or its child processes at runtime. Packages omit source maps, SQLite
+the Node service or its child processes at runtime. Packages omit source maps, SQLite
 build sources and native prebuilds for other targets.
 
 Git invokes `git-remote-crab` by name. macOS and Linux use a relative link to
@@ -70,7 +72,7 @@ external target directory.
 Staging rejects binaries requiring newer glibc/GCC runtime symbols or external
 OpenSSL. `node scripts/qualify-linux-runtime.mjs` then exercises the real CLI
 and sidecar repository writes/reads on AlmaLinux 8, Debian 12, and Amazon Linux
-2023. This gate covers the GNU native payload; Alpine/musl and Electron/native
+2023. This gate covers the GNU native payload; Alpine/musl and Native Shell/native
 Node modules need separate qualification.
 
 ## Sidecar diagnostics
@@ -95,16 +97,16 @@ macOS `iconutil` to regenerate the checked-in `.icns` file.
 
 ```bash
 npm run package:dir    # unpacked application for runtime smoke testing
-npm run package:mac    # DMG and ZIP on macOS
-npm run package:linux  # AppImage and DEB on Linux
-npm run package:win    # NSIS installer on Windows
+npm run package        # build installers for the current target
 ```
 
-Artifacts go to `release/`. Packaging checks the native runtime's version,
-platform, architecture, and SHA-256 hashes. Missing or mixed artifacts fail the
-build. The PTY daemon loads from ASAR; native terminal modules and helpers
-remain unpacked for execution.
-`build:electron` also copies the agent manifests and verifies the daemon entry.
+Artifacts go to `release/`. Packaging checks the staged runtime's version,
+platform, architecture and SHA-256 hashes. The bundled Node executable
+runs `dist-services/daemon/daemon-main.cjs` with the target's native PTY
+module. macOS uses ditto and hdiutil. Windows uses Inno Setup 6. Linux
+uses dpkg-deb and appimagetool with the matching type 2 runtime specified
+by `APPIMAGE_RUNTIME`. See the [workflow](../../../.github/workflows/desktop.yml)
+for exact CI inputs.
 
 ## SSH runtime deployment
 
@@ -137,52 +139,46 @@ release workflow.
 Configure these repository Actions secrets before creating a signed Crab release:
 
 - `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD`: Developer ID Application signing
-  certificate (base64-encoded PKCS#12 or an electron-builder supported link)
+  certificate (base64-encoded PKCS#12)
   and its password.
 - `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`: credentials
   for notarization with the same Apple developer team.
 - `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`: Windows code-signing certificate
-  (base64-encoded PKCS#12 or an electron-builder supported link) and its password.
+  (base64-encoded PKCS#12) and its password.
 
-Signed releases must use the same macOS signing identity and Windows publisher
-identity as installed builds so their platform updaters accept the replacement.
-If a signing secret is missing, a signed release fails before publication.
-Previously published unsigned alpha builds require one manual installation of a
-signed release on macOS before automatic installation can work.
-
-Local unsigned builds can check the release feed but cannot verify macOS update
-installation.
+Missing credentials block signed release builds. Verify the macOS signature
+and stapled ticket and check that the Windows launcher and installer share
+a trusted publisher. The Linux artifacts require GTK 4 and WebKitGTK 6.0.
 
 ## Desktop updates
 
-The app checks [Crab's open-source
-releases](https://github.com/crabbuild/crab/releases). Desktop updates require
-Electron's platform metadata (`latest-mac.yml`, `latest.yml`, or
-`latest-linux*.yml`) and the installers referenced by it. CLI archives are not
-desktop updates. A release without desktop metadata displays a short
-informational notice and a link to releases; network or malformed metadata
-errors display a concise failure.
+Release builds check the 20 most recent public releases of `crabbuild/crab`
+10 seconds after launch and then every four hours. Each check makes one
+GitHub API request and fetches two small files if a newer candidate exists.
+No repository details or Crab Server credentials are sent. Checks skip drafts,
+CLI-only releases, unsupported architectures and older versions. Stable builds
+stay stable. An alpha, beta or rc build can advance to a more stable channel.
 
-Detailed diagnostics stay in the updater log.
+Use **Settings → General** to check manually. Choose **Download** in the banner,
+then **Install and restart** on macOS or AppImage. Install the Mac app in a
+writable folder first. Windows and Debian users choose **Quit and open installer**
+and finish in Inno Setup or their system package manager. A cancelled close
+leaves the session running. An ordinary quit discards a pending download.
 
-Every packaged build, including `package:dir`, includes `app-update.yml` and
-checks the same GitHub release feed. Installer builds also generate matching
-`latest*.yml` files beside the installers. The release workflow verifies their
-versions and hashes, combines both macOS architectures into `latest-mac.yml`,
-and publishes them with the desktop installers and `SHA256SUMS-desktop.txt` in
-the same release as the CLI.
+Before the first release, generate one Ed25519 key pair in a secure signing
+environment. Store its SPKI public PEM as the Actions variable
+`DESKTOP_UPDATE_PUBLIC_KEY` and the PKCS#8 private PEM as the Actions secret
+`DESKTOP_UPDATE_PRIVATE_KEY`. Keep the same pair across releases. Losing or
+replacing it requires a manual install to establish trust again.
 
-Prereleases use their own `alpha*.yml`, `beta*.yml`, or `rc*.yml` channels;
-alpha releases do not replace stable downloads or update Homebrew. The
-version-bump script accepts versions such as `2.0.0-alpha.1` and updates the
-desktop package, lockfile, and agent along with the other shipped products.
-Public update checks do not require a GitHub authentication token.
-
-Existing CLI-only releases remain unchanged; desktop updates become available
-from a subsequent Crab release.
-
-The Linux channel includes both AppImage and DEB updates. Installing a DEB
-update can require an administrator authorization prompt.
+The installer build embeds the public key only. Release assembly verifies
+the installer hashes, signs the exact bytes of `SHA256SUMS-desktop.txt` and
+publishes the detached `SHA256SUMS-desktop.txt.sig`. Mismatched keys fail
+publication. The service verifies this signature and the matching filename
+before offering an update, streams the installer into the profile, and
+checks its SHA-256 both after download and before installation. Local builds
+without an embedded key never poll GitHub. Install a release build manually
+once to enable future updates.
 
 ## Packaged checks
 
@@ -286,7 +282,7 @@ CRAB_BIN="$(command -v crab)" \
 This checks list/stat and working/committed reads through the real protocol2
 child with a captured literal catalog: exact raw Git bytes and size remain
 visible, and native materialization cannot replace the report. Its local
-filesystem catalog fixture does not qualify S3, the complete Electron app,
+filesystem catalog fixture does not qualify S3, the complete desktop app,
 kernel mounts, or other operating systems.
 
 Existing ignored native/LFS preview and materialization tests must also use the

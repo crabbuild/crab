@@ -5,7 +5,7 @@
  *   SshView → ConnectionCard/ConnectionForm → SshView
  */
 
-// Minimal SshProfile type for the renderer (mirrors electron/ssh-manager.ts)
+// Minimal SshProfile type for the renderer (mirrors services/ssh-manager.ts)
 export interface SshProfile {
   id: string;
   label: string;

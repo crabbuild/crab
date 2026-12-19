@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, renameSync, existsSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
@@ -39,7 +40,7 @@ test("queued SSH metadata and Changes recover independently of a blocked sibling
   git(healthy, ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Large preview fixture"]);
   const index = readFileSync(path.join(healthy, ".git/index"));
   writeFileSync(path.join(healthy, "seed.txt"), "A pending edit before reconnect\n");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let blockedConfig: FileHandle | undefined;
   let stderr = "";
   async function release() {
@@ -49,7 +50,7 @@ test("queued SSH metadata and Changes recover independently of a blocked sibling
     await blockedConfig?.close(); blockedConfig = undefined;
   }
   try {
-    application = await electron.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    application = await desktopApp.launch({ executablePath, env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), args: [`--user-data-dir=${path.join(root, "profile")}`] });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     page.on("pageerror", error => { stderr += `\nRenderer error: ${error.stack}`; });

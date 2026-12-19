@@ -7,9 +7,9 @@ import {
   type PtyModeConfig,
   type ModeSelectionDeps,
   type ModeSelectionResult,
-} from "../electron/daemon/mode-selection";
+} from "../services/daemon/mode-selection";
 
-import type { IpcMainLike } from "../electron/daemon/ipc-bridge";
+import type { IpcMainLike } from "../services/daemon/ipc-bridge";
 
 // ---------------------------------------------------------------------------
 // Test helpers

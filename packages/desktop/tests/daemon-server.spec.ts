@@ -1,13 +1,13 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as net from "node:net";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { StreamDataBatcher } from "../electron/daemon/stream-data-batcher";
-import { TerminalHost } from "../electron/daemon/terminal-host";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { StreamDataBatcher } from "../services/daemon/stream-data-batcher";
+import { TerminalHost } from "../services/daemon/terminal-host";
 import {
   PROTOCOL_VERSION,
   NOTIFY_PREFIX,
@@ -18,9 +18,9 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   type PingResponse,
-} from "../electron/daemon/protocol";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
-import type { SubprocessSpawner, SubprocessSpawnOptions } from "../electron/daemon/subprocess-handle";
+} from "../services/daemon/protocol";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
+import type { SubprocessSpawner, SubprocessSpawnOptions } from "../services/daemon/subprocess-handle";
 
 // ---------------------------------------------------------------------------
 // Mock SubprocessHandle

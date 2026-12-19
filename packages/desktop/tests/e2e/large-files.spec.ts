@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, openSync, ftruncateSync, closeSync, statSync, chmodSync } from "node:fs";
 import * as path from "node:path";
@@ -38,7 +39,7 @@ test("tracking wizard commits literal selected files and preserves unrelated sta
   delete env.AWS_PROFILE;
   writeFileSync(path.join(root, "gitconfig"), "");
   const git = (args: string[]) => execFileSync("git", ["--literal-pathspecs", ...args], { cwd: source, env });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     git(["remote", "add", "origin", remoteUrl]);
@@ -61,7 +62,7 @@ test("tracking wizard commits literal selected files and preserves unrelated sta
     const content = Buffer.alloc(2 * 1024 * 1024, 53);
     const selected = ["data[1].bin", "lfs.bin", "weights"];
     for (const file of [...selected, "data1.bin"]) writeFileSync(path.join(source, file), content);
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -140,7 +141,7 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
   const git = (args: string[]) => execFileSync("git", args, { cwd: source, env });
   const pointers = new Map<string, Buffer>();
   let stagedContent: Buffer | undefined;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     mkdirSync(path.join(source, ".crab"), { recursive: true });
@@ -170,7 +171,7 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
     }
     git(["add", ".gitattributes", ".gitignore"]);
     git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Captured large-file fixture"]);
-    application = await electron.launch({
+    application = await desktopApp.launch({
       executablePath,
       env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
       args: [`--user-data-dir=${path.join(root, "profile")}`],

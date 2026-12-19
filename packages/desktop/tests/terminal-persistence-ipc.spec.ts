@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { registerTerminalPersistence } from "../electron/terminal-persistence";
+import { registerTerminalPersistence } from "../services/terminal-persistence";
 
 it.each(["tab", "quick terminal"])("preserves the layout and other scrollback when a %s checkpoint is unreadable", (kind) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "crab-terminal-state-"));

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { utils } from "ssh2";
-import { KnownHostsManager, hostKeyFingerprint } from "../electron/ssh-known-hosts";
+import { KnownHostsManager, hostKeyFingerprint } from "../services/ssh-known-hosts";
 
 const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
 const parsed = utils.parseKey(pem);

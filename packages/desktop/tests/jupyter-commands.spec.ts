@@ -1,9 +1,9 @@
 import { expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({ environment: vi.fn(), exec: vi.fn() }));
-vi.mock("../electron/env/userShellEnv", () => ({ getUserShellBaseEnv: fixture.environment }));
+vi.mock("../services/env/userShellEnv", () => ({ getUserShellBaseEnv: fixture.environment }));
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>(), execFile: fixture.exec }));
-vi.mock("electron", () => ({ app: { isPackaged: false } }));
-import { checkJupyterRuntime, installJupyter, listKernelSpecs, stopJupyterRuntimeCommands } from "../electron/jupyter-kernel";
+vi.mock("../services/host", () => ({ app: { isPackaged: false } }));
+import { checkJupyterRuntime, installJupyter, listKernelSpecs, stopJupyterRuntimeCommands } from "../services/jupyter-kernel";
 
 it("settles pending runtime discovery on shutdown and never admits a late process", async () => {
   let release!: (env: NodeJS.ProcessEnv) => void;

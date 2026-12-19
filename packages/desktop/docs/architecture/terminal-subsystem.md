@@ -9,15 +9,15 @@ detection.
 ## System Overview
 
 ```text
-TerminalView + xterm
+TerminalView + libghostty-vt
   ├─ Terminal IPC → TermRouter
-  │    ├─ Normal terminal → Electron-owned PTY
+  │    ├─ Normal terminal → service-owned PTY
   │    └─ Daemon or task → detached PTY daemon
   ├─ SSH IPC → RemoteTerminalManager → remote tmux PTY
   └─ Layout changes → profile layout store
 ```
 
-Electron owns ordinary Normal terminals, routing, and renderer attachments.
+The desktop service owns ordinary Normal terminals, routing, and renderer attachments.
 The daemon owns explicitly durable shells.
 Closing an app window, quitting, or
 upgrading disconnects the client without killing daemon PTYs. The next app
@@ -25,12 +25,9 @@ instance discovers live owners and routes each existing session back to its daem
 
 New sessions use the current application's runtime, so deleting an older app bundle
 does not block daemon creation. Normal terminals remain ephemeral.
-The packaged daemon launches through its logical
-`app.asar/dist-electron/daemon/daemon-main.cjs` entry.
+The packaged Node executable launches `dist-services/daemon/daemon-main.cjs`.
+Each profile stores daemon control files by runtime path under `daemon/runtimes/`.
 
-Electron resolves its native
-modules into the unpacked files; using the physical `.unpacked` entry makes
-node-pty expand its helper path twice and prevents macOS shell creation.
 Live daemon replacement is deferred while PTYs exist: the adopted-fd backend
 cannot resize those PTYs.
 
@@ -41,7 +38,7 @@ owner's renderer attachments.
 Repository and task surfaces compose `TerminalView`, including its emulator,
 input routing, toolbar, and persistence. The toolbar's Daemon/Normal selection
 applies to subsequent tabs and splits. It does not convert existing processes.
-Normal terminals use the same emulator capabilities with Electron-owned lifetime.
+Normal terminals use the same emulator capabilities with service-owned lifetime.
 
 Daemon unavailability disables durable creation and leaves explicit normal creation
 available. Daemon tab close detaches; normal tab close terminates.
@@ -76,7 +73,7 @@ or task owner with that ID; creating a terminal after a restart cannot reuse a
 surviving session's identity. The same router ID reaches the local bridge.
 
 `TerminalKeepAlive` keys its bounded renderer cache by repository path. LRU
-eviction disposes xterm, timers and subscriptions, and detaches durable sessions.
+eviction disposes Ghostty, timers and subscriptions, and detaches durable sessions.
 The layout store saves tab identities, pane membership, nested split directions
 and sizes, active tabs and focused pane whenever they change.
 
@@ -159,21 +156,13 @@ Panes are managed using `react-resizable-panels`:
 - Each pane has its own PTY process and XTerm instance
 - Pane sizes are user-adjustable via drag handles
 
-## Font rendering
+## Terminal rendering
 
-Repository and SSH terminals share the WebGL eligibility check in
-`src/lib/terminal-font.ts`. Before loading the addon, it checks the canvas font
-syntax xterm uses for upright glyphs. Electron's Chromium parser can silently
-reject that syntax and leave the atlas at `10px sans-serif`
-([upstream report](https://github.com/electron/electron/issues/55616)).
-
-In that
-runtime, xterm keeps its built-in DOM renderer and the selected font settings.
-Resetting preferences cannot repair a runtime parser. The check enables WebGL
-automatically once the parser supports that syntax; remove it when the minimum
-runtime and xterm versions no longer need it.
-Saved log replay already uses DOM
-rendering.
+The WebView uses the pinned Ghostty WebAssembly build for ANSI parsing,
+screen state and scrollback. Ghostty draws into a canvas and receives
+keyboard input from the terminal container and its textarea. The daemon
+uses the same libghostty-vt build in headless mode. Before an alternate
+screen opens, it records the normal scrollback for future reattachment.
 
 ## Shell Integration
 

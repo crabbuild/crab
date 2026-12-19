@@ -1,11 +1,11 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as net from "node:net";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonClient, type DaemonClientOptions } from "../electron/daemon/daemon-client";
+import { DaemonClient, type DaemonClientOptions } from "../services/daemon/daemon-client";
 import {
   PROTOCOL_VERSION,
   NOTIFY_PREFIX,
@@ -15,7 +15,7 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   type DaemonEvent,
-} from "../electron/daemon/protocol";
+} from "../services/daemon/protocol";
 
 // ---------------------------------------------------------------------------
 // Test helpers

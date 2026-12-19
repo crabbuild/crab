@@ -34,7 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import type { ScheduledTransfer, TransferDirection } from "../../../electron/ssh-types";
+import type { ScheduledTransfer, TransferDirection } from "../../../services/ssh-types";
 import { formatBytes } from "./TransferProgressBar";
 
 // ── Types ────────────────────────────────────────────────────────

@@ -14,13 +14,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { DaemonClient } from "../electron/daemon/daemon-client";
-import { AutoRespawn } from "../electron/daemon/auto-respawn";
-import { PROTOCOL_VERSION } from "../electron/daemon/protocol";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
-import type { SubprocessSpawner, SubprocessSpawnOptions } from "../electron/daemon/subprocess-handle";
-import type { PingResponse } from "../electron/daemon/protocol";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { DaemonClient } from "../services/daemon/daemon-client";
+import { AutoRespawn } from "../services/daemon/auto-respawn";
+import { PROTOCOL_VERSION } from "../services/daemon/protocol";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
+import type { SubprocessSpawner, SubprocessSpawnOptions } from "../services/daemon/subprocess-handle";
+import type { PingResponse } from "../services/daemon/protocol";
 
 // ---------------------------------------------------------------------------
 // Minimal mock subprocess handle — never emits data, never exits on its own
@@ -182,7 +182,7 @@ describe("auto-respawn integration", () => {
             // Spin up a replacement server in the same tmpDir
             respawnedServer = await startServer(tmpDir);
           },
-        } as unknown as import("../electron/daemon/daemon-spawner").DaemonSpawner,
+        } as unknown as import("../services/daemon/daemon-spawner").DaemonSpawner,
         getActiveSessionIds: () => [...trackedSessions],
         synthesizeExitEvent,
         reconnect: () => client.ensureConnected(),
@@ -243,7 +243,7 @@ describe("auto-respawn integration", () => {
           ensureRunning: async () => {
             respawnedServer = await startServer(tmpDir);
           },
-        } as unknown as import("../electron/daemon/daemon-spawner").DaemonSpawner,
+        } as unknown as import("../services/daemon/daemon-spawner").DaemonSpawner,
         getActiveSessionIds: () => [],
         synthesizeExitEvent: () => {},
         reconnect: () => client.ensureConnected(),
@@ -297,7 +297,7 @@ describe("auto-respawn integration", () => {
             stateAtEnsureRunning = respawn.state;
             respawnedServer = await startServer(tmpDir);
           },
-        } as unknown as import("../electron/daemon/daemon-spawner").DaemonSpawner,
+        } as unknown as import("../services/daemon/daemon-spawner").DaemonSpawner,
         getActiveSessionIds: () => [],
         synthesizeExitEvent: () => {},
         reconnect: () => client.ensureConnected(),
@@ -341,7 +341,7 @@ describe("auto-respawn integration", () => {
           ensureRunning: async () => {
             throw new Error("cannot start daemon");
           },
-        } as unknown as import("../electron/daemon/daemon-spawner").DaemonSpawner,
+        } as unknown as import("../services/daemon/daemon-spawner").DaemonSpawner,
         getActiveSessionIds: () => ["orphan-session"],
         synthesizeExitEvent: () => {},
         reconnect: () => client.ensureConnected(),
@@ -383,7 +383,7 @@ describe("auto-respawn integration", () => {
             ensureRunningCallCount++;
             respawnedServer = await startServer(tmpDir);
           },
-        } as unknown as import("../electron/daemon/daemon-spawner").DaemonSpawner,
+        } as unknown as import("../services/daemon/daemon-spawner").DaemonSpawner,
         getActiveSessionIds: () => [],
         synthesizeExitEvent: () => {},
         reconnect: () => client.ensureConnected(),

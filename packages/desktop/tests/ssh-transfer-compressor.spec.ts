@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { pipeline } from "node:stream/promises";
-import { TransferCompressor } from "../electron/ssh-transfer-compressor";
+import { TransferCompressor } from "../services/ssh-transfer-compressor";
 
 // ── Helpers ──────────────────────────────────────────────────────
 

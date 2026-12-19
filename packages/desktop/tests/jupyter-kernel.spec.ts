@@ -3,10 +3,10 @@ import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { JupyterKernel } from "../electron/jupyter-kernel";
-import type { KernelOutput } from "../electron/jupyter-types";
+import { JupyterKernel } from "../services/jupyter-kernel";
+import type { KernelOutput } from "../services/jupyter-types";
 
-vi.mock("../electron/env/userShellEnv", () => ({ getUserShellBaseEnv: async () => ({ ...process.env }) }));
+vi.mock("../services/env/userShellEnv", () => ({ getUserShellBaseEnv: async () => ({ ...process.env }) }));
 const python = process.env.CRAB_TEST_JUPYTER_PYTHON;
 
 describe.runIf(python)("reference Jupyter runtime ownership", () => {

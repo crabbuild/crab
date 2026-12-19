@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,13 +31,13 @@ test("SSH editor retains failed edits across tabs and writes the latest buffer a
   const index = readFileSync(path.join(source, ".git/index"));
   const userTemporaryName = ".crab-write-user-file";
   writeFileSync(path.join(source, userTemporaryName), "USER_OWNED_FILE");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   try {
-    application = await electron.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
-    // Electron owns the beforeunload decision. Playwright's automatic dialog
+    // Native Shell owns the beforeunload decision. Playwright's automatic dialog
     // dismissal races that native handler and obscures the actual test result.
     page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -148,7 +149,7 @@ test("SSH editor retains failed edits across tabs and writes the latest buffer a
     if (application) {
       const page = application.windows()[0];
       if (page) writeFileSync(test.info().outputPath("renderer-final-state.txt"), await page.locator("body").innerText().catch(() => "Renderer closed"));
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     await fixture.close();

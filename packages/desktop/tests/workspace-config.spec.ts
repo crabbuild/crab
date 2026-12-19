@@ -8,7 +8,7 @@ import {
   writeWorkspaceConfig,
   defaultWorkspaceConfig,
   type WorkspaceConfig,
-} from "../electron/workspace-config";
+} from "../services/workspace-config";
 
 describe("workspace-config", () => {
   let tmpDir: string;

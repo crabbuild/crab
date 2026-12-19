@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -30,7 +31,7 @@ for (const fault of ["missing agent", "missing CLI", "denied execution"] as cons
   writeFileSync(path.join(repo, "weights.safetensors"), Buffer.concat([size, header, Buffer.alloc(16, 0x41)]));
   const secret = "fixture-private-" + randomUUID();
   const access = "fixture-access-" + randomUUID();
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   let damaged = false;
   function repair() {
@@ -40,7 +41,7 @@ for (const fault of ["missing agent", "missing CLI", "denied execution"] as cons
     damaged = false;
   }
   async function launch() {
-    application = await electron.launch({ executablePath: executable, args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: executable, args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     return application.firstWindow();
   }

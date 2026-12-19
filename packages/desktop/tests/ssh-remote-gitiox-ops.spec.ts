@@ -1,5 +1,5 @@
 import { mockStorageConnections } from "./mock-storage-connections";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import type { SshSessionManager } from "../services/ssh-manager";
 /**
  * Verification tests for remote Crab operations over the SSH router.
  *
@@ -12,8 +12,8 @@ import type { SshSessionManager } from "../electron/ssh-manager";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ClientChannel } from "ssh2";
-import { parseRepoId } from "../electron/ssh-types";
-import { RpcRouter } from "../electron/ssh-router";
+import { parseRepoId } from "../services/ssh-types";
+import { RpcRouter } from "../services/ssh-router";
 
 // ─── Mock Infrastructure ─────────────────────────────────────────
 
@@ -1871,7 +1871,7 @@ describe("Remote Crab Operations via RPC Router", () => {
 
     it("works with the response caching system (cached with TTL)", async () => {
       // Import the cache module to verify hydration_status is cacheable
-      const { RemoteCache } = await import("../electron/ssh-cache");
+      const { RemoteCache } = await import("../services/ssh-cache");
       const cache = new RemoteCache();
 
       const repoId = "ssh://gpu-server/home/user/ml-repo";
@@ -1906,7 +1906,7 @@ describe("Remote Crab Operations via RPC Router", () => {
     });
 
     it("cache is invalidated on write operations", async () => {
-      const { RemoteCache } = await import("../electron/ssh-cache");
+      const { RemoteCache } = await import("../services/ssh-cache");
       const cache = new RemoteCache();
 
       const repoId = "ssh://gpu-server/home/user/ml-repo";
@@ -1933,7 +1933,7 @@ describe("Remote Crab Operations via RPC Router", () => {
     });
 
     it("adaptive TTL increases for high-latency connections", async () => {
-      const { RemoteCache } = await import("../electron/ssh-cache");
+      const { RemoteCache } = await import("../services/ssh-cache");
       const cache = new RemoteCache();
 
       // Low latency: short TTL

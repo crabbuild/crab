@@ -13,8 +13,8 @@ import { mockStorageConnections } from "./mock-storage-connections";
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { RpcRouter } from "../electron/ssh-router";
-import { SystemHealthMonitor, type SystemHealth, type HealthAlert } from "../electron/ssh-health";
+import { RpcRouter } from "../services/ssh-router";
+import { SystemHealthMonitor, type SystemHealth, type HealthAlert } from "../services/ssh-health";
 
 // ── Mock SSH Channel ─────────────────────────────────────────────
 

@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { BandwidthThrottler } from "../electron/ssh-bandwidth-throttler";
+import { BandwidthThrottler } from "../services/ssh-bandwidth-throttler";
 import { EventEmitter } from "node:events";
 
 // ── Mock helpers ─────────────────────────────────────────────────

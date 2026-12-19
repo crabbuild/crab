@@ -1,35 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Terminal } from "@xterm/xterm";
-import { attachWebgl } from "../src/lib/terminal-font";
+import { expect, it } from "vitest";
+import type { Terminal } from "@aurigax-ai/ghostty-web";
+import { applyFontConfig, DEFAULT_FONT_CONFIG } from "../src/lib/terminal-font";
 
-vi.mock("@xterm/addon-webgl", () => ({
-  WebglAddon: class {
-    onContextLoss = vi.fn();
-  },
-}));
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
-describe("terminal renderer font support", () => {
-  it.each([true, false])("uses WebGL only when canvas accepts the atlas font syntax (supported: %s)", supportsLeadingSpace => {
-    let font = "10px sans-serif";
-    const context = {
-      get font() { return font; },
-      set font(value: string) {
-        if (!supportsLeadingSpace && /^\s/.test(value)) return;
-        font = value.trim();
-      },
-    };
-    vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Electron" });
-    vi.stubGlobal("document", { createElement: () => ({ getContext: () => context }) });
-    const loadAddon = vi.fn();
-    const terminal = { loadAddon, refresh: vi.fn(), rows: 24 } as unknown as Terminal;
-    const state = { addon: null, disabledAfterContextLoss: false };
-
-    attachWebgl(terminal, state);
-
-    expect(loadAddon).toHaveBeenCalledTimes(supportsLeadingSpace ? 1 : 0);
-  });
+it("updates Ghostty font metrics and ligature settings on an open terminal", () => {
+  const terminal = { options: {}, element: { style: {} } } as unknown as Terminal;
+  applyFontConfig(terminal, { ...DEFAULT_FONT_CONFIG, fontFamily: "Mono Test", fontSize: 19, ligatures: false });
+  expect(terminal.options.fontFamily).toContain("Mono Test");
+  expect(terminal.options.fontSize).toBe(19);
+  expect(terminal.element?.style.fontFeatureSettings).toContain('"liga" 0');
 });

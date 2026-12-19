@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,9 +26,9 @@ for (const kind of ["HTML", "SVG"] as const) test(`saved notebook ${kind} output
   writeFileSync(file, JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [{ cell_type: "code", source: ["print('No cell has been run by Crab')"], metadata: {}, execution_count: 1, outputs: [{ output_type: "display_data", data: { [kind === "HTML" ? "text/html" : "image/svg+xml"]: output }, metadata: {} }] }] }));
   git(["add", "."]); git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Notebook output fixture"]);
   const index = readFileSync(path.join(source, ".git/index")), contents = readFileSync(file);
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -62,7 +63,7 @@ for (const kind of ["HTML", "SVG"] as const) test(`saved notebook ${kind} output
     expect(readFileSync(file).equals(contents)).toBe(true);
     expect(readFileSync(path.join(source, ".git/index")).equals(index)).toBe(true);
     await page.screenshot({ path: test.info().outputPath("isolated-notebook-output-light.png") });
-    await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setContentSize(960, 640); });
+    await (await application.firstWindow()).setViewportSize({ width: 960, height: 640 });
     await expect(frame.getByText(marker, { exact: true })).toBeVisible();
     const bounds = await outputFrame.boundingBox(), viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
     if (!bounds) throw new Error("Notebook output frame is missing from the compact layout");

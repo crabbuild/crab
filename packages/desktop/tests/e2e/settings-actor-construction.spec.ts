@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,13 +25,13 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
   prefix.writeBigUInt64LE(BigInt(header.length));
   writeFileSync(path.join(repository, "weights.safetensors"), Buffer.concat([prefix, header, Buffer.alloc(16, 0x41)]));
   const secret = `fixture-private-${randomUUID()}`, access = `fixture-access-${randomUUID()}`;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   const release = () => rmSync(gate, { force: true });
   const nativeChildren = () => execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(row => row && Number(row[2]) === application?.process().pid && isNativeAgentCommand(row[3])).map(row => Number(row![1]));
   async function launch() {
     writeFileSync(gate, "held"); rmSync(marker, { force: true });
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     await expect.poll(() => existsSync(marker)).toBe(true);

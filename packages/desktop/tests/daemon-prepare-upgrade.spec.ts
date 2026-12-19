@@ -10,8 +10,8 @@ import {
   sendUpgradeNak,
   bindSocketWithRetry,
   UPGRADE_ACK_TIMEOUT_MS,
-} from "../electron/daemon/prepare-upgrade";
-import type { LiveSessionInfo } from "../electron/daemon/fd-handoff";
+} from "../services/daemon/prepare-upgrade";
+import type { LiveSessionInfo } from "../services/daemon/fd-handoff";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -219,7 +219,7 @@ describe("prepareUpgrade", () => {
     expect(calls[0].args).toContain("--snapshot");
     expect(calls[0].options.stdio).toEqual(["ignore", "inherit", "inherit", "ipc", 42]);
     expect(calls[0].options.detached).toBe(true);
-    expect((calls[0].options.env as Record<string, string>).ELECTRON_RUN_AS_NODE).toBe("1");
+    expect(calls[0].options.env).toBeUndefined();
   });
 
   it("returns success when successor sends upgrade-ack", async () => {

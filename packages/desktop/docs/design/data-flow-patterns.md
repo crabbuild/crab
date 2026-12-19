@@ -242,5 +242,5 @@ is message-passing via IPC, ensuring clear ownership boundaries.
 ### Blocking the Main Process (Avoided)
 
 The main process never performs synchronous I/O on the hot path.
-Agent communication is fully async. File dialogs use Electron's
+Agent communication is fully async. File dialogs use the desktop service's
 async APIs.

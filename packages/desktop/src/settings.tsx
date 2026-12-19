@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { mainProcess } from "./ipc";
 import { repositoryKey, useActiveRepo } from "./state";
-import { parseRepoId } from "../electron/ssh-types";
+import { parseRepoId } from "../services/ssh-types";
 import { repositoryWorktree } from "./lib/repository-worktree";
 import { workspaceDocuments, workspaceOverrides, type WorkspaceDocumentState } from "./lib/workspace-settings-store";
 import { getWatchPath, useFileWatcher } from "./hooks/useFileWatcher";
@@ -70,7 +70,6 @@ export interface Settings {
   // Logs / diagnostics
   maxLogLines: 1000 | 2000 | 5000 | 10000;
   agentLogLevel: "off" | "info" | "debug" | "trace";
-  openDevtoolsOnLaunch: boolean;
 
   // Notifications
   notifications: {
@@ -150,7 +149,6 @@ export const DEFAULT_SETTINGS: Settings = {
 
   maxLogLines: 2000,
   agentLogLevel: "info",
-  openDevtoolsOnLaunch: false,
 
   notifications: {
     muteJobCompletion: false,
@@ -297,20 +295,17 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
   // Mirror the subset of settings main-process code needs. Today:
   //   - agentLogLevel → env var on the sidecar (next launch)
-  //   - openDevtoolsOnLaunch → picked up at window-create time
   // Both write through to `~/Library/Application Support/
-  // crab-desktop/main-settings.json`, which the Electron main
+  // crab-desktop/main-settings.json`, which the Node service
   // process reads at startup. The main process also applies the
   // DevTools toggle live.
   useEffect(() => {
     mainProcess
       .updateSettings({
         agentLogLevel: settings.agentLogLevel,
-        openDevtoolsOnLaunch: settings.openDevtoolsOnLaunch,
       })
       .catch(() => undefined);
-    mainProcess.setDevtools(settings.openDevtoolsOnLaunch).catch(() => undefined);
-  }, [settings.agentLogLevel, settings.openDevtoolsOnLaunch]);
+  }, [settings.agentLogLevel]);
 
   const update = useCallback<Ctx["update"]>((key, value) => {
     setSettings((prev) => ({ ...prev, [key]: value }));

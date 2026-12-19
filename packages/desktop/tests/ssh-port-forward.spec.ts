@@ -15,8 +15,8 @@ import { EventEmitter } from "node:events";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
-// Mock electron shell
-vi.mock("electron", () => ({
+// Mock desktop shell
+vi.mock("../services/host", () => ({
   shell: {
     openExternal: vi.fn().mockResolvedValue(undefined),
   },
@@ -119,8 +119,8 @@ function createMockSessionManager(client?: MockClient, status: string = "connect
 
 // ─── Import under test ───────────────────────────────────────────────────────
 
-import { PortForwardManager } from "../electron/ssh-port-forward";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { PortForwardManager } from "../services/ssh-port-forward";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
@@ -481,7 +481,7 @@ describe("PortForwardManager", () => {
 
   describe("openInBrowser", () => {
     it("opens the correct URL for an active forward", async () => {
-      const { shell } = await import("electron");
+      const { shell } = await import("../services/host");
       const id = await manager.addLocalForward("test-profile", 8888, "127.0.0.1", 8888);
 
       await manager.openInBrowser(id);

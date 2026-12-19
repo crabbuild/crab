@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -53,7 +54,7 @@ test("complex workflows preserve templates, execute dependencies, cache, retry, 
     ]),
   );
   writeFileSync(path.join(repo, "large.workflow.yaml"), JSON.stringify({ stages: largeStages }));
-  const application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
+  const application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") } });
   try {
     const page = await application.firstWindow();
@@ -155,7 +156,7 @@ test("complex workflows preserve templates, execute dependencies, cache, retry, 
     expect(errors).toEqual([]);
   } finally {
     await application.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -169,7 +170,7 @@ test("workflow cancellation stops the stage process and releases the execution l
   execFileSync("git", ["init", "--initial-branch=main"], { cwd: repo });
   const definition = (script: string) => JSON.stringify({ stages: { wait: { cmd: { argv: [process.execPath, "-e", script] }, outs: ["result.txt"] } } });
   writeFileSync(path.join(repo, "crab.yaml"), definition("require('fs').writeFileSync('stage.pid',String(process.pid));console.log('waiting-for-cancel');setInterval(()=>{},1000)"));
-  const application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
+  const application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") } });
   let stagePid: number | undefined;
   try {
@@ -203,7 +204,7 @@ test("workflow cancellation stops the stage process and releases the execution l
   } finally {
     if (stagePid) { try { process.kill(stagePid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
     await application.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -232,9 +233,9 @@ test("workflow studio resizes, retains a dismissible output dock, and runs local
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing S3 fixture listener");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
-    application = await electron.launch({
+    application = await desktopApp.launch({
       executablePath: packagedExecutable(),
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: {
@@ -313,7 +314,7 @@ test("workflow studio resizes, retains a dismissible output dock, and runs local
     await expect(output).toContainText("intentional-studio-failure");
     expect(requests).toEqual([]);
   } finally {
-    if (application) { await application.close(); await closeFixtureDaemon(home); }
+    if (application) { await application.close(); await closeFixtureDaemon(path.join(root, "profile")); }
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve())),
     );

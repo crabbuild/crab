@@ -1,12 +1,13 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { isNativeAgentCommand, answerConfirmation, call, packagedExecutable } from "./packaged-app";
-import type { FileTransferActivity, FileTransferJob, FileTransferSource } from "../../electron/file-transfers";
-import type { StorageConnectionInput } from "../../electron/storage-connection-types";
+import type { FileTransferActivity, FileTransferJob, FileTransferSource } from "../../services/file-transfers";
+import type { StorageConnectionInput } from "../../services/storage-connection-types";
 import type { RepoHandle } from "../../src/ipc";
 
 interface Fixture {
@@ -57,7 +58,7 @@ for (const kind of ["crab", "lfs"] as const) for (const outcome of ["cancel", "n
     const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
     const transport = async (action: string) => await (await fetch(`${fixture.profiles[0].endpoint}/__fixture_${action}`)).json() as Transport;
     const artifacts = () => readdirSync(source).filter(name => name.startsWith(".crab-publication-") && name !== ".crab-publication-user-file");
-    let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+    let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
     let stderr = "";
     const killNative = () => {
       const parent = application!.process().pid;
@@ -75,7 +76,7 @@ for (const kind of ["crab", "lfs"] as const) for (const outcome of ["cancel", "n
       }
     });
     try {
-      application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
+      application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
       application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
       let page = await application.firstWindow();
       await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -93,7 +94,7 @@ for (const kind of ["crab", "lfs"] as const) for (const outcome of ["cancel", "n
         await page.screenshot({ animations: "disabled", path: test.info().outputPath("captured-sources.png") });
       };
       const restart = async () => {
-        application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
+        application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
         application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
         page = await application.firstWindow();
         // A first-run modal can cover the shell after an interrupted session.
@@ -116,7 +117,7 @@ for (const kind of ["crab", "lfs"] as const) for (const outcome of ["cancel", "n
         await application.evaluate(({ app }) => {
           const modules = process.getBuiltinModule("node:module") as typeof import("node:module");
           const require = modules.createRequire(`${app.getAppPath()}/package.json`);
-          const { FileTransfers } = require(`${app.getAppPath()}/dist-electron/file-transfers.cjs`) as typeof import("../../electron/file-transfers");
+          const { FileTransfers } = require(`${app.getAppPath()}/dist-services/file-transfers.cjs`) as typeof import("../../services/file-transfers");
           const observe = FileTransfers.prototype.observe;
           FileTransfers.prototype.observe = function (method, value) {
             const receipt = value as { repo_id?: unknown; files_published?: unknown } | null;

@@ -13,7 +13,7 @@ import type {
   RecentFile,
   AgentCapabilities,
   RemoteProcess,
-} from "../electron/ssh-types";
+} from "../services/ssh-types";
 
 function makeTransfer(overrides: Partial<TransferEntry> = {}): TransferEntry {
   return {

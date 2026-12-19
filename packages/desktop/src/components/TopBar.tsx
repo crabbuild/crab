@@ -44,24 +44,6 @@ interface Props {
   onWorkspaceRepoSelect?: (relativePath: string) => void;
 }
 
-/**
- * Top chrome (title-bar replacement on macOS).
- *
- * Electron's `titleBarStyle: "hiddenInset"` hides the native titlebar
- * but still renders the traffic lights in the top-left. For the
- * window to remain draggable we designate a chrome region ourselves
- * via `-webkit-app-region: drag`; interactive elements inside that
- * region need `-webkit-app-region: no-drag` or clicks fall through
- * to the OS window manager.
- *
- * macOS traffic lights occupy ~78 px from the window's left edge,
- * so we pad the content to keep the logo clear of them.
- *
- * The centre region now carries the active repo's label + URL so
- * we can drop the per-pane header in `<RepoDetail/>`. Cache dir /
- * remote indicator live in Settings → Workspace → Cache (less
- * valuable for the at-a-glance view).
- */
 export function TopBar({
   repoSidebarOpen,
   onExpandRepoSidebar,
@@ -114,12 +96,10 @@ export function TopBar({
 
   return (
     <header
-      className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card pr-3 pl-[84px]"
-      style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
+      className="flex h-11 shrink-0 items-center gap-3 border-b border-border bg-card px-3"
     >
       <div
         className="flex shrink-0 items-center gap-1"
-        style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
         {!repoSidebarOpen && (
           <Button
@@ -167,7 +147,6 @@ export function TopBar({
           <div
             className="relative"
             ref={wsDropdownRef}
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
           >
             <DropdownMenu
               open={wsDropdownOpen}
@@ -269,7 +248,6 @@ export function TopBar({
             variant="ghost"
             size="compact"
             className="flex min-w-0 max-w-full items-center gap-2 rounded-md border border-border/60 bg-background px-3 py-1 text-[12px]"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             title={`${activeRepo.label}\n${activeRepo.url}`}
             type="button"
             aria-label="Repository overview"
@@ -303,7 +281,6 @@ export function TopBar({
         ) : (
           <div
             className="select-none text-[11px] text-muted-foreground"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
           >
             No repository open
           </div>
@@ -312,7 +289,6 @@ export function TopBar({
 
       <div
         className="flex shrink-0 items-center gap-2"
-        style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
         <Button
           variant="ghost"

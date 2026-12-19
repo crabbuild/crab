@@ -11,14 +11,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 // Mock the keychain module before importing the profile manager
-vi.mock("../electron/keychain", () => ({
+vi.mock("../services/keychain", () => ({
   getPassword: vi.fn().mockResolvedValue(null),
   setPassword: vi.fn().mockResolvedValue(undefined),
   deletePassword: vi.fn().mockResolvedValue(true),
 }));
 
-import { SshProfileManager } from "../electron/ssh-profiles";
-import { getPassword, setPassword, deletePassword } from "../electron/keychain";
+import { SshProfileManager } from "../services/ssh-profiles";
+import { getPassword, setPassword, deletePassword } from "../services/keychain";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

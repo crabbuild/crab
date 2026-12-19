@@ -1,16 +1,16 @@
 import { test, expect } from "@playwright/test";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
-import type { RemoteRuntimeStore } from "../../electron/ssh-runtime";
+import type { RemoteRuntimeStore } from "../../services/ssh-runtime";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { SshSessionManager, SshProfile } from "../../electron/ssh-manager";
-import type { RpcRouter } from "../../electron/ssh-router";
-import type { AgentDeployer } from "../../electron/ssh-deployer";
-import type { CapabilityNegotiator } from "../../electron/ssh-capabilities";
+import type { SshSessionManager, SshProfile } from "../../services/ssh-manager";
+import type { RpcRouter } from "../../services/ssh-router";
+import type { AgentDeployer } from "../../services/ssh-deployer";
+import type { CapabilityNegotiator } from "../../services/ssh-capabilities";
 import { packagedExecutable, packagedModule, unboundStorage } from "./packaged-app";
 import { sshFixture } from "./ssh-fixture";
 

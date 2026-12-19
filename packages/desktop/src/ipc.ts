@@ -1,18 +1,18 @@
-import { OP_CANCELLED_RPC_CODE } from "../electron/rpc-transport";
-import type { FileTransferActivity, FileTransferSource, ProgressTransfer } from "../electron/file-transfers";
-import type { DeployProgress } from "../electron/ssh-deployer";
-import type { KnownHost } from "../electron/ssh-known-hosts";
-import { parseRepoId } from "../electron/ssh-types";
-import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../electron/storage-connection-types";
+import { OP_CANCELLED_RPC_CODE } from "../services/rpc-transport";
+import type { FileTransferActivity, FileTransferSource, ProgressTransfer } from "../services/file-transfers";
+import type { DeployProgress } from "../services/ssh-deployer";
+import type { KnownHost } from "../services/ssh-known-hosts";
+import { parseRepoId } from "../services/ssh-types";
+import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../services/storage-connection-types";
 import { requestConfirmation, requestPrompt } from "./lib/application-dialogs";
-export type { ProgressTransfer } from "../electron/file-transfers";
+export type { ProgressTransfer } from "../services/file-transfers";
 // Typed wrapper around the `window.crab` bridge exposed by
-// `electron/preload.ts`. Centralising the types here keeps components
+// `services/preload.ts`. Centralising the types here keeps components
 // free of `unknown` assertions and makes the agent's RPC surface
 // self-documenting.
 
-import type { JupyterRuntime, KernelExecution, KernelOutput, KernelSpec, KernelStatus, KernelTarget } from "../electron/jupyter-types";
-import type { CapabilitySet } from "../electron/repo-capabilities";
+import type { JupyterRuntime, KernelExecution, KernelOutput, KernelSpec, KernelStatus, KernelTarget } from "../services/jupyter-types";
+import type { CapabilitySet } from "../services/repo-capabilities";
 
 export interface RepoHandle {
   repo_id: string;
@@ -551,7 +551,7 @@ export function isStaleHunkError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const code = (err as { code?: unknown }).code;
   if (typeof code === "number" && code === STALE_HUNK_RPC_CODE) return true;
-  // Some electron IPC surfaces lose the numeric code. Fall back to a
+  // Some desktop IPC surfaces lose the numeric code. Fall back to a
   // string probe against the attached `data.kind` or the message.
   const data = (err as { data?: { kind?: unknown } }).data;
   if (data && data.kind === "stale_hunk") return true;
@@ -654,6 +654,13 @@ export interface LspInstallProgress {
 declare global {
   interface Window {
     crab: {
+      updater: {
+        state: () => Promise<import("../services/updater").UpdateState>;
+        check: () => Promise<void>;
+        download: () => Promise<void>;
+        onState: (show: (state: import("../services/updater").UpdateState) => void) => () => void;
+      };
+      openUrl: (url: string) => Promise<void>;
       rpc: (method: string, params: unknown) => Promise<unknown>;
       jupyterCheck: (pythonPath?: string) => Promise<JupyterRuntime>;
       jupyterListKernels: (pythonPath: string) => Promise<KernelSpec[]>;
@@ -667,14 +674,13 @@ declare global {
       onJupyterStatus: (listener: (event: KernelStatus) => void) => () => void;
       pickRepoDirectory: () => Promise<string | null>;
       server: {
-        command: (command: import("../electron/crab-server").ServerCommand | null) => Promise<import("../electron/crab-server").ServerAccount | undefined>;
+        command: (command: import("../services/crab-server").ServerCommand | null) => Promise<import("../services/crab-server").ServerAccount | undefined>;
         onCode: (show: (code: string) => void) => () => void;
       };
       pickCloneDestination: () => Promise<string | null>;
       pickWorktreePath: () => Promise<string | null>;
       pickJsonFile: (title?: string) => Promise<{ path: string; content: string } | null>;
       updateMainSettings: (u: Record<string, unknown>) => Promise<unknown>;
-      setDevtools: (open: boolean) => Promise<void>;
       getNoTelemetryFlag: () => Promise<boolean>;
       openLogsFolder: () => Promise<{ opened: string }>;
       // File system operations
@@ -701,7 +707,7 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
-      termAgentList: () => Promise<import("../electron/terminal-agent-command").DetectedAgent[]>;
+      termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
       termAgentCommand: (type: string, args: string[]) => Promise<{ command: string; env?: Record<string, string> }>;
       termSpawn: {
         // New object-based overload
@@ -782,7 +788,7 @@ declare global {
       onTermActivateTab: (listener: (evt: { terminalId: string; tabIndex: number }) => void) => () => void;
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
-      onTermSaveRequest: (listener: () => void) => () => void;
+      onTermSaveRequest: (listener: () => Promise<void>) => () => void;
       keychain: {
         // Full keytar-style API (service + account)
         getPassword: (service: string, account: string) => Promise<string | null>;
@@ -827,11 +833,11 @@ declare global {
         onStatusChanged: (listener: (event: { profileId: string; status: string; error?: string }) => void) => () => void;
         openTerminal: (profileId: string, cols: number, rows: number, cwd?: string, resumeId?: string, ownerPath?: string) => Promise<{ terminalId: string }>;
         detachTerminal: (terminalId: string) => Promise<void>;
-        listProfiles: () => Promise<import("../electron/ssh-manager").SshProfile[]>;
-        saveProfile: (profile: Partial<import("../electron/ssh-manager").SshProfile> & { host: string; username: string; password?: string }) => Promise<import("../electron/ssh-manager").SshProfile>;
+        listProfiles: () => Promise<import("../services/ssh-manager").SshProfile[]>;
+        saveProfile: (profile: Partial<import("../services/ssh-manager").SshProfile> & { host: string; username: string; password?: string }) => Promise<import("../services/ssh-manager").SshProfile>;
         connect: (profileId: string) => Promise<void>;
         disconnect: (profileId: string) => Promise<void>;
-        getStatus: (profileId: string) => Promise<import("../electron/ssh-manager").SshConnectionStatus>;
+        getStatus: (profileId: string) => Promise<import("../services/ssh-manager").SshConnectionStatus>;
         listKnownHosts: () => Promise<KnownHost[]>;
         removeKnownHost: (hostname: string, port: number, keyType: string) => Promise<boolean>;
         openAsRepo: (profileId: string, path: string) => Promise<RepoHandle>;
@@ -840,14 +846,14 @@ declare global {
         syncRemovePair: (syncPairId: string) => Promise<void>;
         syncStart: (syncPairId: string) => Promise<void>;
         syncPause: (syncPairId: string) => Promise<void>;
-        syncListPairs: (profileId: string) => Promise<import("../electron/ssh-types").SyncPair[]>;
-        syncListConflicts: (syncPairId: string) => Promise<import("../electron/ssh-types").SyncConflict[]>;
+        syncListPairs: (profileId: string) => Promise<import("../services/ssh-types").SyncPair[]>;
+        syncListConflicts: (syncPairId: string) => Promise<import("../services/ssh-types").SyncConflict[]>;
         syncResolveConflict: (conflictId: string, resolution: "local" | "remote" | "both") => Promise<void>;
         syncValidateLocalDir: (localDir: string, profileId: string) => Promise<{ valid: boolean; error?: string }>;
         // Transfer operations
-        transferHistory: (query: { page: number; pageSize: number; search?: string; sortBy?: string; sortDir?: string; profileId?: string }) => Promise<{ entries: import("../electron/ssh-types").TransferRecord[]; total: number }>;
-        transferStats: (profileId: string, period: string) => Promise<import("../electron/ssh-types").TransferStats>;
-        transferListScheduled: (profileId: string) => Promise<import("../electron/ssh-types").ScheduledTransfer[]>;
+        transferHistory: (query: { page: number; pageSize: number; search?: string; sortBy?: string; sortDir?: string; profileId?: string }) => Promise<{ entries: import("../services/ssh-types").TransferRecord[]; total: number }>;
+        transferStats: (profileId: string, period: string) => Promise<import("../services/ssh-types").TransferStats>;
+        transferListScheduled: (profileId: string) => Promise<import("../services/ssh-types").ScheduledTransfer[]>;
         transferSchedule: (params: { profileId: string; direction: string; localPath: string; remotePath: string; scheduledAt: number }) => Promise<void>;
         transferCancelSchedule: (transferId: string) => Promise<void>;
         transferCancelBatch: (ids: string[]) => Promise<{ succeeded: number; failed: number }>;
@@ -864,7 +870,7 @@ declare global {
         offSyncStatus: (listener: (payload: unknown) => void) => void;
         onSyncFileStatus: (listener: (payload: { syncPairId: string; statuses: Record<string, string> }) => void) => () => void;
         offSyncFileStatus: (listener: (payload: unknown) => void) => void;
-        onSyncConflict: (listener: (payload: import("../electron/ssh-types").SyncConflict) => void) => () => void;
+        onSyncConflict: (listener: (payload: import("../services/ssh-types").SyncConflict) => void) => () => void;
         offSyncConflict: (listener: (payload: unknown) => void) => void;
         onSyncProgress: (listener: (payload: unknown) => void) => () => void;
         offSyncProgress: (listener: (payload: unknown) => void) => void;
@@ -901,72 +907,6 @@ declare global {
         refresh: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
         switch: (mountpoint: string, ref: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
       };
-      // Auto-updater
-      updater: {
-        checkForUpdate: () => Promise<{ success: boolean; version?: string | null; error?: string }>;
-        downloadUpdate: () => Promise<{ success: boolean; error?: string }>;
-        quitAndInstall: () => Promise<void>;
-        getVersion: () => Promise<string>;
-        onChecking: (listener: () => void) => () => void;
-        onUpdateAvailable: (listener: (info: { version: string; releaseDate: string; releaseNotes: unknown }) => void) => () => void;
-        onUpdateNotAvailable: (listener: (info: { version: string }) => void) => () => void;
-        onUnavailable: (listener: (info: { message: string }) => void) => () => void;
-        onProgress: (listener: (progress: { percent: number; bytesPerSecond: number; transferred: number; total: number }) => void) => () => void;
-        onUpdateDownloaded: (listener: (info: { version: string; releaseDate: string; releaseNotes: unknown }) => void) => () => void;
-        onError: (listener: (err: { message: string }) => void) => () => void;
-      };
-      openUrl: (url: string) => Promise<void>;
-      // ─── Browser ──────────────────────────────────────────────────────
-      browser: {
-        registerGuest: (args: { browserTabId: string; worktreeId: string; webContentsId: number }) => Promise<boolean>;
-        unregisterGuest: (args: { browserTabId: string }) => Promise<boolean>;
-        openDevtools: (args: { browserTabId: string }) => Promise<boolean>;
-        acceptDownload: (args: { downloadId: string }) => Promise<{ ok: boolean; reason?: string }>;
-        cancelDownload: (args: { downloadId: string }) => Promise<boolean>;
-        setViewportOverride: (args: { browserTabId: string; override: { width: number; height: number; deviceScaleFactor: number; mobile: boolean } | null }) => Promise<boolean>;
-        executeJavaScript: (args: { browserTabId: string; code: string }) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
-        getTabState: (args: { browserTabId: string }) => Promise<{ browserTabId: string; webContentsId: number; rendererWebContentsId: number; worktreeId: string; url: string; title: string; loading: boolean; faviconUrl: string | null; canGoBack: boolean; canGoForward: boolean } | null>;
-        openUrlExternal: (args: { url: string }) => Promise<void>;
-        session: {
-          listProfiles: () => Promise<Array<{ id: string; scope: string; partition: string; label: string; source: Record<string, unknown> }>>;
-          createProfile: (args: { scope: string; label: string }) => Promise<{ id: string; scope: string; partition: string; label: string; source: Record<string, unknown> } | null>;
-          deleteProfile: (args: { profileId: string }) => Promise<boolean>;
-          resolvePartition: (args: { profileId: string | null }) => Promise<string | null>;
-          importCookies: (args: { profileId: string }) => Promise<{ ok: boolean; reason?: string; summary?: { totalCookies: number; imported: number; skipped: number } }>;
-          clearDefaultCookies: () => Promise<boolean>;
-          detectBrowsers: () => Promise<Array<{ family: string | null; label: string; profiles: { name: string; directory: string }[]; selectedProfile: string }>>;
-          importFromBrowser: (args: { profileId: string; browserFamily: string; browserProfile?: string }) => Promise<{ ok: boolean; reason?: string; summary?: { totalCookies: number; imported: number; skipped: number } }>;
-        };
-        // ── Grab & Annotation ──────────────────────────────────────
-        setGrabMode: (args: { browserPageId: string; enabled: boolean }) => Promise<{ ok: true } | { ok: false; reason: string }>;
-        awaitGrabSelection: (args: { browserPageId: string; opId: string }) => Promise<unknown>;
-        cancelGrab: (args: { browserPageId: string }) => Promise<boolean>;
-        captureSelectionScreenshot: (args: { browserPageId: string; rect: { x: number; y: number; width: number; height: number } }) => Promise<{ ok: boolean; screenshot?: { mimeType: string; dataUrl: string; width: number; height: number }; reason?: string }>;
-        extractHoverPayload: (args: { browserPageId: string }) => Promise<{ ok: boolean; payload?: unknown; reason?: string }>;
-        screenshotToClipboard: (args: { browserPageId: string }) => Promise<boolean>;
-        setAnnotationViewportBridge: (args: { browserPageId: string; enabled: boolean; emitViewport: boolean; markers: Array<{ id: string; index: number; rectPage: { x: number; y: number; width: number; height: number }; rectViewport: { x: number; y: number; width: number; height: number }; isFixed: boolean }>; token: string }) => Promise<boolean>;
-        getAnnotations: (args: { browserPageId: string }) => Promise<unknown[]>;
-        annotateSelection: (args: { browserPageId: string; id: string; comment: string; intent: string; priority: string; payload: unknown }) => Promise<boolean>;
-        deleteAnnotation: (args: { browserPageId: string; annotationId: string }) => Promise<boolean>;
-      };
-      // Browser events (main → renderer)
-      onBrowserNavigated: (listener: (payload: { browserTabId: string; url: string }) => void) => () => void;
-      onBrowserPageTitleUpdated: (listener: (payload: { browserTabId: string; title: string }) => void) => () => void;
-      onBrowserDidStartLoading: (listener: (payload: { browserTabId: string }) => void) => () => void;
-      onBrowserDidStopLoading: (listener: (payload: { browserTabId: string }) => void) => () => void;
-      onBrowserPermissionDenied: (listener: (payload: { permission: string }) => void) => () => void;
-      onBrowserDownloadRequested: (listener: (payload: { downloadId: string; browserTabId: string; origin: string; filename: string; totalBytes: number | null; mimeType: string | null }) => void) => () => void;
-      onBrowserDownloadProgress: (listener: (payload: { downloadId: string; browserTabId: string; receivedBytes: number; totalBytes: number }) => void) => () => void;
-      onBrowserDownloadFinished: (listener: (payload: { downloadId: string; browserTabId: string; status: string; savePath: string | null; error: string | null }) => void) => () => void;
-      onBrowserContextMenu: (listener: (payload: { browserTabId: string; x: number; y: number; pageUrl: string; linkUrl: string | null; canGoBack: boolean; canGoForward: boolean }) => void) => () => void;
-      onBrowserDomReady: (listener: (payload: { browserTabId: string; canGoBack: boolean; canGoForward: boolean }) => void) => () => void;
-      onBrowserNavigationState: (listener: (payload: { browserTabId: string; canGoBack: boolean; canGoForward: boolean }) => void) => () => void;
-      onBrowserPageFaviconUpdated: (listener: (payload: { browserTabId: string; faviconUrl: string | null }) => void) => () => void;
-      onBrowserCertificateError: (listener: (payload: { browserTabId: string; url: string; error: string; certificate: any }) => void) => () => void;
-      onGrabModeToggle: (listener: (browserPageId: string) => void) => () => void;
-      onGrabActionShortcut: (listener: (payload: { browserPageId: string; key: string }) => void) => () => void;
-      onBrowserContextMenuRequested: (listener: (payload: { browserPageId: string; x: number; y: number; screenX: number; screenY: number; pageUrl: string; linkUrl: string | null; canGoBack: boolean; canGoForward: boolean }) => void) => () => void;
-      openUrlExternal: (url: string) => Promise<void>;
     };
   }
 }
@@ -1002,7 +942,7 @@ export async function call<T>(method: string, params: unknown = {}, signal?: Abo
 // ── Cancellable RPC ─────────────────────────────────────────────────
 
 /** JSON-RPC error code the agent uses for cancelled operations. */
-export { OP_CANCELLED_RPC_CODE } from "../electron/rpc-transport";
+export { OP_CANCELLED_RPC_CODE } from "../services/rpc-transport";
 
 /**
  * Returns true when an RPC error represents a cancelled operation.
@@ -2382,7 +2322,6 @@ export const dialogs = {
 
 export const mainProcess = {
   updateSettings: (u: Record<string, unknown>) => window.crab.updateMainSettings(u),
-  setDevtools: (open: boolean) => window.crab.setDevtools(open),
   openLogsFolder: () => window.crab.openLogsFolder(),
   // File system operations
   fsReveal: (fullPath: string) => window.crab.fsReveal(fullPath),

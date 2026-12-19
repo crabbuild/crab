@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { parseSshConfig, resolveIncludePaths } from "../electron/ssh-profiles";
+import { parseSshConfig, resolveIncludePaths } from "../services/ssh-profiles";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

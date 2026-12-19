@@ -1,14 +1,4 @@
-/**
- * Terminal font management — font family building, ligature detection,
- * and WebGL renderer lifecycle.
- *
- * Inspired by orca's pane-webgl-renderer.ts and terminal-appearance.ts
- * patterns: the WebGL addon's glyph texture atlas is built at activation
- * time, so font changes require a full dispose → reattach cycle.
- */
-
-import type { Terminal } from "@xterm/xterm";
-import { WebglAddon } from "@xterm/addon-webgl";
+import type { Terminal } from "@aurigax-ai/ghostty-web";
 
 // ── Font Family Building ────────────────────────────────────────────
 
@@ -158,99 +148,6 @@ export function fontHasKnownLigatures(fontFamily: string): boolean {
   return LIGATURE_FONT_TOKENS.some((token) => lower.includes(token));
 }
 
-// ── WebGL Renderer Lifecycle ────────────────────────────────────────
-
-/** Stored reference to a WebGL addon for a terminal instance. */
-export interface WebglState {
-  addon: WebglAddon | null;
-  /** Set after context loss — don't retry WebGL for this terminal. */
-  disabledAfterContextLoss: boolean;
-}
-
-/** Whether the runtime can render the WebGL glyph atlas correctly. */
-function shouldUseWebgl(): boolean {
-  if (typeof navigator === "undefined") return true;
-  // Linux/Wayland GPU stacks can corrupt xterm's WebGL glyph atlas
-  // without raising context loss. Disable by default on Linux.
-  if (navigator.platform.includes("Linux") || navigator.userAgent.includes("Linux")) {
-    return false;
-  }
-  // xterm prefixes upright canvas fonts with whitespace. Chromium can silently
-  // reject that syntax (electron/electron#55616), drawing tiny sans-serif glyphs.
-  // Retain DOM rendering until the runtime parser accepts the atlas font again.
-  const ctx = document.createElement("canvas").getContext("2d");
-  if (!ctx) return false;
-  ctx.font = " 500 16px monospace";
-  return ctx.font === "500 16px monospace";
-}
-
-let webglGloballyFailed = false;
-
-/**
- * Attach the WebGL renderer to a terminal. Returns the addon if
- * successful, null if WebGL is unavailable or disabled.
- */
-export function attachWebgl(
-  terminal: Terminal,
-  state: WebglState,
-): WebglAddon | null {
-  if (webglGloballyFailed || state.disabledAfterContextLoss || !shouldUseWebgl()) {
-    state.addon = null;
-    return null;
-  }
-
-  try {
-    const addon = new WebglAddon();
-    addon.onContextLoss(() => {
-      console.warn("[terminal] WebGL context lost — using DOM renderer");
-      state.disabledAfterContextLoss = true;
-      disposeWebgl(terminal, state);
-    });
-    terminal.loadAddon(addon);
-    state.addon = addon;
-    // Repaint immediately so the terminal doesn't look frozen after attach.
-    terminal.refresh(0, terminal.rows - 1);
-    return addon;
-  } catch (e) {
-    console.warn("[terminal] WebGL renderer unavailable, using DOM renderer:", e);
-    webglGloballyFailed = true;
-    state.addon = null;
-    return null;
-  }
-}
-
-/**
- * Dispose the WebGL addon for a terminal. Safe to call if already
- * disposed or if no addon is attached.
- */
-export function disposeWebgl(terminal: Terminal, state: WebglState): void {
-  if (!state.addon) return;
-  try {
-    state.addon.dispose();
-  } catch { /* already disposed */ }
-  state.addon = null;
-  // DOM and WebGL cell metrics differ; refit after teardown.
-  requestAnimationFrame(() => {
-    try {
-      terminal.refresh(0, terminal.rows - 1);
-    } catch { /* terminal may be disposed */ }
-  });
-}
-
-/**
- * Rebuild the WebGL renderer. Used after font changes since the glyph
- * texture atlas is built at activation time and doesn't update when
- * terminal.options.fontFamily changes.
- */
-export function rebuildWebgl(terminal: Terminal, state: WebglState): void {
-  if (!state.addon) return; // No WebGL active, nothing to rebuild
-  disposeWebgl(terminal, state);
-  // Small delay to let the dispose settle before reattaching.
-  attachWebgl(terminal, state);
-}
-
-// ── Font Config Application ─────────────────────────────────────────
-
 export interface FontConfig {
   /** Primary font name (single name, not a CSS font-family stack). */
   fontFamily: string;
@@ -272,7 +169,7 @@ export const DEFAULT_FONT_CONFIG: FontConfig = {
   // platforms where SF Mono isn't installed.
   fontFamily: "SF Mono",
   fontSize: 13,
-  // 1.3 is the sweet spot for xterm.js — 1.0 is cramped, 1.2 is too tight
+  // 1.3 is the sweet spot for Ghostty — 1.0 is cramped, 1.2 is too tight
   // for descenders, 1.5+ wastes vertical space.
   lineHeight: 1.3,
   letterSpacing: 0,
@@ -308,18 +205,10 @@ export function saveFontConfig(config: FontConfig): void {
   localStorage.setItem(LS_FONT_KEY, JSON.stringify(config));
 }
 
-/**
- * Apply font config to an xterm instance. Sets all font-related options
- * and updates CSS font-feature-settings for ligatures.
- *
- * Does NOT rebuild WebGL — call `rebuildWebgl()` separately after this
- * when the font family has changed.
- */
 export function applyFontConfig(terminal: Terminal, config: FontConfig): void {
   terminal.options.fontFamily = buildFontFamily(config.fontFamily);
   terminal.options.fontSize = config.fontSize;
   terminal.options.lineHeight = config.lineHeight;
-  terminal.options.letterSpacing = config.letterSpacing;
   terminal.options.fontWeight = config.fontWeight;
   terminal.options.fontWeightBold = config.fontWeightBold;
 
@@ -330,9 +219,4 @@ export function applyFontConfig(terminal: Terminal, config: FontConfig): void {
       ? '"liga" 1, "calt" 1'
       : '"liga" 0, "calt" 0';
   }
-
-  // Clear the texture atlas so the canvas fallback renderer also picks
-  // up the new font metrics.
-  terminal.clearTextureAtlas();
-  terminal.refresh(0, terminal.rows - 1);
 }

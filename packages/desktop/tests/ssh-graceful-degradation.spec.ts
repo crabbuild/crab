@@ -12,9 +12,9 @@ import { mockStorageConnections } from "./mock-storage-connections";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ClientChannel } from "ssh2";
-import { parseRepoId } from "../electron/ssh-types";
-import { RpcRouter, isCacheableReadMethod } from "../electron/ssh-router";
-import { RemoteCache } from "../electron/ssh-cache";
+import { parseRepoId } from "../services/ssh-types";
+import { RpcRouter, isCacheableReadMethod } from "../services/ssh-router";
+import { RemoteCache } from "../services/ssh-cache";
 
 // ─── Mock SSH Session Manager ────────────────────────────────────────────────
 

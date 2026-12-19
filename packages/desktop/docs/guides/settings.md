@@ -168,7 +168,7 @@ Health & Diagnostics is part of Settings and has no separate activity-bar button
 
 ### About
 
-- **Version** — app version, Electron version, Node version
+- **Version** — app version
 - **Agent version** — Rust sidecar version
 - **Crab CLI version** — installed CLI version
 - **System info** — OS, architecture, memory

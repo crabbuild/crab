@@ -1,9 +1,9 @@
-import type { App } from "electron";
+import type { App } from "../services/host";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { registerAppShutdown } from "../electron/app-shutdown";
+import { registerAppShutdown } from "../services/app-shutdown";
 
-describe("Electron app shutdown", () => {
+describe("Desktop service shutdown", () => {
   it.each([false, true])("awaits every owner and prevents repeated quit even when a sibling fails: %s", async fail => {
     const app = Object.assign(new EventEmitter(), { exit: vi.fn() });
     const prevented = vi.fn();

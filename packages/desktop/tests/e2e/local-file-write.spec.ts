@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,10 +28,10 @@ test("local publication preserves the source on failure and retries without nati
   const index = readFileSync(path.join(metadata, "index"));
   const userTemporaryName = ".crab-write-user-file";
   writeFileSync(path.join(source, userTemporaryName), "USER_OWNED_FILE");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
@@ -52,7 +53,7 @@ test("local publication preserves the source on failure and retries without nati
     expect(statSync(settingsFile).mode & 0o7777).toBe(0o640);
     expect(readdirSync(settingsDirectory).filter(name => name.startsWith(".crab-write-"))).toEqual([]);
 
-    await application.evaluate(async (_electron, settingsFile) => {
+    await application.evaluate(async (_host, settingsFile) => {
       const fs = process.getBuiltinModule("fs").promises, original = fs.rename;
       const physical = await fs.realpath(settingsFile);
       let release!: () => void;
@@ -93,7 +94,7 @@ test("local publication preserves the source on failure and retries without nati
     await expect(page.locator("html")).toHaveClass(/theme-light/);
     await expect.poll(() => JSON.parse(readFileSync(settingsFile, "utf8")).theme).toBeUndefined();
 
-    await application.evaluate(async (_electron, settingsFile) => {
+    await application.evaluate(async (_host, settingsFile) => {
       const fs = process.getBuiltinModule("fs").promises, original = fs.open;
       const physical = await fs.realpath(settingsFile);
       const state = globalThis as typeof globalThis & { settingsReadFault: { restore: () => void } };
@@ -125,7 +126,7 @@ test("local publication preserves the source on failure and retries without nati
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_ON_DISK");
     await expect(editor).toHaveCSS("font-size", "18px");
-    await application.evaluate(async (_electron, file) => {
+    await application.evaluate(async (_host, file) => {
       const fs = process.getBuiltinModule("fs").promises, original = fs.rename;
       const physical = await fs.realpath(file);
       let release!: () => void;
@@ -193,7 +194,7 @@ test("local publication preserves the source on failure and retries without nati
       }).catch(() => {});
       const page = application.windows()[0];
       if (page) writeFileSync(test.info().outputPath("renderer-final-state.txt"), await page.locator("body").innerText().catch(() => "Renderer closed"));
-      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy(); }).catch(() => {});
+      await application.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.close(); }).catch(() => {});
       await application.close();
     }
     writeFileSync(test.info().outputPath("application-stderr.log"), stderr);

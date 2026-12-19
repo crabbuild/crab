@@ -31,7 +31,7 @@ the application and how each layer participates in change detection.
 
 ## File Watcher Architecture
 
-`electron/file-watcher.ts` routes IPC; `electron/local-file-watcher.ts` owns
+`services/file-watcher.ts` routes IPC; `services/local-file-watcher.ts` owns
 shared subscriptions and worker lifetimes. Both IPC and `LocalProvider` use the
 same monitor for a physical directory. SSH continues through its admitted
 remote provider and native/polling owner.

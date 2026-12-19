@@ -6,7 +6,7 @@ import {
   PROTOCOL_VERSION,
   NOTIFY_PREFIX,
   MAX_FRAME_SIZE,
-} from "../electron/daemon/protocol";
+} from "../services/daemon/protocol";
 
 describe("protocol constants", () => {
   it("PROTOCOL_VERSION is a positive integer", () => {

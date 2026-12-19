@@ -1,16 +1,16 @@
-import type { RemoteFileBrowser } from "../electron/ssh-file-browser";
+import type { RemoteFileBrowser } from "../services/ssh-file-browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { utils } from "ssh2";
-import { KnownHostsManager } from "../electron/ssh-known-hosts";
-import { SshProfileManager } from "../electron/ssh-profiles";
-import { SshSessionManager } from "../electron/ssh-manager";
-import { registerSshIpcHandlers } from "../electron/ssh-ipc";
+import { KnownHostsManager } from "../services/ssh-known-hosts";
+import { SshProfileManager } from "../services/ssh-profiles";
+import { SshSessionManager } from "../services/ssh-manager";
+import { registerSshIpcHandlers } from "../services/ssh-ipc";
 const { handlers } = vi.hoisted(() => ({ handlers: new Map<string, (...args: unknown[]) => unknown>() }));
-vi.mock("electron", () => ({
+vi.mock("../services/host", () => ({
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => handlers.set(channel, handler) },
   BrowserWindow: { getAllWindows: () => [] }, powerMonitor: { on: () => {} },
 }));

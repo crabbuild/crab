@@ -11,7 +11,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, Loader2, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus, StorageCredentials } from "../../electron/storage-connection-types";
+import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus, StorageCredentials } from "../../services/storage-connection-types";
 import { rpc, type StorageVerifyResult } from "../ipc";
 import { useActiveRepo, type OpenRepo } from "../state";
 

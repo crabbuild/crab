@@ -1,4 +1,4 @@
-import type { KernelOutput, KernelTarget } from "../../electron/jupyter-types";
+import type { KernelOutput, KernelTarget } from "../../services/jupyter-types";
 
 export interface NotebookOutput {
   output_type: string; name?: string; text?: string | string[];

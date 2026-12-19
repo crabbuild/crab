@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, openSync, ftruncateSync, closeSync } from "node:fs";
 import * as path from "node:path";
@@ -43,7 +44,7 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
   const env: NodeJS.ProcessEnv = { ...process.env, CRAB_CACHE_DIR: path.join(root, "cache"), GIT_CONFIG_GLOBAL: path.join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.GIT_INDEX_FILE;
   const git = (args: string[]) => execFileSync("git", args, { cwd: source, env });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     mkdirSync(path.join(source, ".crab"));
@@ -69,7 +70,7 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
     }
     git(["add", ".gitignore", ".gitattributes", "git.wav"]);
     git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Captured media fixture"]);
-    application = await electron.launch({ executablePath, env, args: [`--user-data-dir=${path.join(root, "profile")}`] });
+    application = await desktopApp.launch({ executablePath, env, args: [`--user-data-dir=${path.join(root, "profile")}`] });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
@@ -80,7 +81,7 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
       const evidence = globalThis as typeof globalThis & { mediaEvidence: Entry[] };
       evidence.mediaEvidence = [];
       const load = process.getBuiltinModule("module").createRequire(app.getAppPath() + "/package.json");
-      const { Agent } = load("./dist-electron/agent.cjs") as { Agent: { prototype: { request: (method: string, params: Record<string, unknown>) => Promise<unknown> } } };
+      const { Agent } = load("./dist-services/agent.cjs") as { Agent: { prototype: { request: (method: string, params: Record<string, unknown>) => Promise<unknown> } } };
       const original = Agent.prototype.request;
       Agent.prototype.request = async function (method, params) {
         const result = await original.call(this, method, params);

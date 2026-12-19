@@ -3,7 +3,7 @@ import {
   MemoryManager,
   type ManagedSession,
   type HighThroughputCallback,
-} from "../electron/daemon/memory-management";
+} from "../services/daemon/memory-management";
 
 // ---------------------------------------------------------------------------
 // Mock ManagedSession

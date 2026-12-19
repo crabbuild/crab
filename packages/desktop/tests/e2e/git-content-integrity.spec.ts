@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +21,7 @@ test("captured Git text and SQLite reject wrong object bodies and recover after 
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
   const git = (args: string[]) => execFileSync("git", args, { cwd: source, env });
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     const originalText = "$Id$\n" + "captured original body\n".repeat(512);
@@ -46,7 +47,7 @@ test("captured Git text and SQLite reject wrong object bodies and recover after 
       writeFileSync(path.join(source, file), `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${payload.length}\n`);
     }
     const originalPointer = readFileSync(path.join(source, "pointer.txt"));
-    application = await electron.launch({
+    application = await desktopApp.launch({
       executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
     });

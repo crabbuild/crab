@@ -1,5 +1,5 @@
 /**
- * Shell integration parser for xterm.js terminals.
+ * Shell integration parser for Ghostty terminals.
  *
  * Handles OSC 7 (current working directory reporting) and OSC 133
  * (prompt/command marks) for prompt navigation, command duration
@@ -9,7 +9,7 @@
  * OSC 133 format: `\x1b]133;X\x07` where X is A, B, C, or D;exitcode
  */
 
-import type { Terminal, IDisposable } from "@xterm/xterm";
+import type { Terminal, IDisposable } from "@aurigax-ai/ghostty-web";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -219,7 +219,7 @@ export function formatDuration(ms: number): string {
 // ── Public API ─────────────────────────────────────────────────────
 
 /**
- * Attach shell integration parsing to an xterm.js terminal instance.
+ * Attach shell integration parsing to a Ghostty terminal instance.
  *
  * Handles OSC 7 (cwd tracking) and OSC 133 (prompt marks, command
  * duration, exit codes, prompt navigation).
@@ -248,7 +248,7 @@ export function attachShellIntegration(terminal: Terminal): {
   const disposables: IDisposable[] = [];
 
   // Register OSC 7 handler for cwd tracking.
-  const osc7Handler = terminal.parser.registerOscHandler(7, (data: string) => {
+  const osc7Handler = terminal.onPwdChange( (data: string) => {
     const path = parseOsc7Uri(data);
     if (path !== null) {
       state.cwd = path;
@@ -258,9 +258,9 @@ export function attachShellIntegration(terminal: Terminal): {
   disposables.push(osc7Handler);
 
   // Register OSC 133 handler for prompt/command marks.
-  const osc133Handler = terminal.parser.registerOscHandler(133, (data: string) => {
-    const parsed = parseOsc133(data);
-    if (parsed === null) return true;
+  const osc133Handler = terminal.onSemanticPrompt(({ kind, exitCode }) => {
+    const types = { "prompt-start": "prompt-start", "input-start": "command-start", "output-start": "command-executed", "command-end": "command-finished" } as const;
+    const parsed = { type: types[kind], exitCode };
 
     const line = terminal.buffer?.active?.cursorY ?? 0;
     const baseOffset = terminal.buffer?.active?.baseY ?? 0;

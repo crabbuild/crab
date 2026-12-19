@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { RepositoryRuntime } from "../electron/repo-capabilities";
+import type { RepositoryRuntime } from "../services/repo-capabilities";
 
 /** Add opened-repository state to transport mocks that serve their requested repos. */
 export function withRepositoryRuntimes<T extends {

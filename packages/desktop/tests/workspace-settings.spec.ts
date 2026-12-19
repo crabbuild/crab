@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
-import { readTextFile } from "../electron/file-read";
-import { writeTextAtomically } from "../electron/file-write";
+import { readTextFile } from "../services/file-read";
+import { writeTextAtomically } from "../services/file-write";
 import { WorkspaceSettingsStore, documentTasks, workspaceOverrides } from "../src/lib/workspace-settings-store";
 
 describe("shared workspace document", () => {

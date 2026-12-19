@@ -12,8 +12,8 @@ import { mockStorageConnections } from "./mock-storage-connections";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ClientChannel } from "ssh2";
-import { parseRepoId } from "../electron/ssh-types";
-import { RpcRouter, routeRpcCall } from "../electron/ssh-router";
+import { parseRepoId } from "../services/ssh-types";
+import { RpcRouter, routeRpcCall } from "../services/ssh-router";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 

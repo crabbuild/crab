@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-import { nativeBinaries, withGitLfs } from "../electron/native-binaries";
+import { nativeBinaries, withGitLfs } from "../services/native-binaries";
 
 let directory: string | undefined;
 afterEach(() => { if (directory) rmSync(directory, { recursive: true, force: true }); });

@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,14 +15,14 @@ test("SQLite SQL waits for table metadata and preserves an early explicit query"
   const env = { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), CRAB_CACHE_DIR: path.join(root, "cache"), GIT_CONFIG_GLOBAL: path.join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   const git = (args: string[]) => execFileSync("git", args, { cwd: source, env });
   git(["init", "--initial-branch=main"]);
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env });
     await application.evaluate(({ app }, directory) => {
       const modules = process.getBuiltinModule("node:module") as typeof import("node:module");
       const require = modules.createRequire(`${app.getAppPath()}/package.json`);
       const Database = require("better-sqlite3") as typeof import("better-sqlite3");
-      const { LocalProvider } = require(`${app.getAppPath()}/dist-electron/local-provider.cjs`) as typeof import("../../electron/local-provider");
+      const { LocalProvider } = require(`${app.getAppPath()}/dist-services/local-provider.cjs`) as typeof import("../../services/local-provider");
       type Gate = { entered: boolean; queries: number; wait: Promise<void>; release: () => void };
       const gates = new Map<string, Gate>();
       for (const name of ["default.sqlite", "explicit.sqlite"]) {
@@ -51,7 +52,7 @@ test("SQLite SQL waits for table metadata and preserves an early explicit query"
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
     for (const name of ["default.sqlite", "explicit.sqlite"]) {
       await page.locator(`[role="treeitem"][data-item-path="${name}"]`).click();
-      await expect.poll(() => application!.evaluate((_electron, name) => {
+      await expect.poll(() => application!.evaluate((_host, name) => {
         const state = globalThis as typeof globalThis & { sqliteDefaultGates?: Map<string, { entered: boolean }> };
         return state.sqliteDefaultGates?.get(name)?.entered;
       }, name)).toBe(true);
@@ -66,7 +67,7 @@ test("SQLite SQL waits for table metadata and preserves an early explicit query"
         await run.click();
         await expect(page.getByRole("cell", { name: "7", exact: true })).toBeVisible();
       }
-      await application.evaluate((_electron, name) => {
+      await application.evaluate((_host, name) => {
         const state = globalThis as typeof globalThis & { sqliteDefaultGates?: Map<string, { release: () => void }> };
         state.sqliteDefaultGates?.get(name)?.release();
       }, name);
@@ -77,7 +78,7 @@ test("SQLite SQL waits for table metadata and preserves an early explicit query"
         await expect(editor).toHaveValue("SELECT 7 AS chosen;");
         await expect(page.getByRole("cell", { name: "7", exact: true })).toBeVisible();
       }
-      expect(await application.evaluate((_electron, name) => {
+      expect(await application.evaluate((_host, name) => {
         const state = globalThis as typeof globalThis & { sqliteDefaultGates?: Map<string, { queries: number }> };
         return state.sqliteDefaultGates?.get(name)?.queries;
       }, name)).toBe(1);

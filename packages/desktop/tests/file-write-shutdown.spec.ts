@@ -11,7 +11,7 @@ beforeEach(async () => {
 afterEach(async () => { vi.restoreAllMocks(); await fs.promises.rm(root, { recursive: true, force: true }); });
 
 for (const boundary of ["preparation", "publication", "cleanup"] as const) it(`shutdown joins admitted ${boundary} and rejects late saves`, async () => {
-  const { writeTextAtomically, stopFileWrites } = await import("../electron/file-write");
+  const { writeTextAtomically, stopFileWrites } = await import("../services/file-write");
   const file = path.join(root, "note.txt"), late = path.join(root, "late.txt");
   await fs.promises.writeFile(file, "ORIGINAL");
   let entered!: () => void, release!: () => void;

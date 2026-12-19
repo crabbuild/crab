@@ -1,6 +1,6 @@
 /**
  * Renderer heap watcher — samples `performance.memory.usedJSHeapSize`
- * (Chromium-only, which is fine since we ship Electron) every 5 seconds.
+ * (available on some WebViews) every 5 seconds.
  * When usage exceeds the configurable cap, fires a callback so the
  * eviction manager can offload the least-recently-focused tab's state
  * to OPFS.

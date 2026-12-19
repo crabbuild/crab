@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import clsx from "clsx";
 import { RotateCcw, Trash2, X, XCircle } from "lucide-react";
 import { useMemo } from "react";
-import type { TransferEntry } from "../../../electron/ssh-types";
+import type { TransferEntry } from "../../../services/ssh-types";
 import {
   computeSelectedSize,
   getEnabledBatchActions,

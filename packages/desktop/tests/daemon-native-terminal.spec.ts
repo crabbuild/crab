@@ -2,14 +2,14 @@ import { it, expect, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { DaemonClient } from "../electron/daemon/daemon-client";
-import { DaemonServer } from "../electron/daemon/daemon-server";
-import { PROTOCOL_VERSION } from "../electron/daemon/protocol";
-import { createNodePtySpawner, NodePtySubprocessHandle } from "../electron/daemon/subprocess-handle";
-import { TerminalHost } from "../electron/daemon/terminal-host";
+import { DaemonClient } from "../services/daemon/daemon-client";
+import { DaemonServer } from "../services/daemon/daemon-server";
+import { PROTOCOL_VERSION } from "../services/daemon/protocol";
+import { createNodePtySpawner, NodePtySubprocessHandle } from "../services/daemon/subprocess-handle";
+import { TerminalHost } from "../services/daemon/terminal-host";
 import type { IPty } from "node-pty";
-import type { SessionInfo } from "../electron/daemon/types";
-import { socketAddress } from "../electron/daemon/socket-address";
+import type { SessionInfo } from "../services/daemon/types";
+import { socketAddress } from "../services/daemon/socket-address";
 
 it.each(["win32", "darwin", "linux"])("terminates a %s PTY using its supported kill contract", platform => {
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;

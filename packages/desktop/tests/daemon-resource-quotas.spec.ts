@@ -4,7 +4,7 @@ import {
   QuotaExceededError,
   type QuotaManagedSession,
   type ResourceQuotaOptions,
-} from "../electron/daemon/resource-quotas";
+} from "../services/daemon/resource-quotas";
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { LocalFileWatchers } = require('../dist-electron/local-file-watcher.cjs');
+const { LocalFileWatchers } = require('../dist-services/local-file-watcher.cjs');
 let root, service;
 beforeEach(async () => {
   root = await mkdtemp(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), 'local-watch-'));

@@ -1,9 +1,8 @@
+import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
 import {
   test,
   expect,
-  _electron as electron,
-  type ElectronApplication,
 } from "@playwright/test";
 import {
   existsSync,
@@ -33,10 +32,10 @@ test("native Results preserves real observations when authored plots fail", asyn
       /<script id="results-data" type="application\/json">([\s\S]*?)<\/script>/,
     )![1],
   );
-  let app: ElectronApplication | undefined;
+  let app: NativeApplication | undefined;
   const errors: string[] = [];
   try {
-    app = await electron.launch({
+    app = await desktopApp.launch({
       executablePath: packagedExecutable(),
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: {
@@ -163,7 +162,7 @@ test("native Results preserves real observations when authored plots fail", asyn
     expect(errors).toEqual([]);
   } finally {
     await app?.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });

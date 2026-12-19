@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { parseSshConfig, parseSshConfigContent } from "../electron/ssh-profiles";
+import { parseSshConfig, parseSshConfigContent } from "../services/ssh-profiles";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

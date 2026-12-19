@@ -1,12 +1,11 @@
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
-import { createServer } from "vite";
-import { createRequire } from "node:module";
+import { desktopApp, buildTerminalFixture } from "./native-app";
+import { test, expect, type Page } from "@playwright/test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
 const desktop = path.resolve(__dirname, "../..");
-const runtimeRequire = createRequire(path.join(desktop, "package.json"));
+
 
 async function stopFixtureDaemons(root: string) {
   const runtimes = path.join(root, "daemon/runtimes");
@@ -26,13 +25,10 @@ async function stopFixtureDaemons(root: string) {
 test("terminal controls keep normal and daemon lifetimes distinct with shared input and recovery", async () => {
   test.setTimeout(90_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-term-controls-"));
-  const server = await createServer({ root: desktop, optimizeDeps: { entries: ["tests/fixtures/terminal-recovery/index.html"] }, cacheDir: path.join(root, "vite-cache"), server: { host: "127.0.0.1", port: 0, strictPort: false } });
-  await server.listen();
-  const url = server.resolvedUrls?.local[0];
-  if (!url) throw new Error("Terminal fixture renderer did not start");
-  const launch = (mode: string) => electron.launch({
-    executablePath: runtimeRequire("electron"),
-    args: [path.join(desktop, "tests/fixtures/terminal-recovery/main.cjs"), "--fixture-root", root, "--renderer-url", url],
+  await buildTerminalFixture(root);
+  const launch = (mode: string) => desktopApp.launch({
+    executablePath: process.execPath, fixtureRoot: root,
+    args: ["--fixture-root", root],
     env: { ...process.env, CRAB_PTY_MODE: mode },
   });
   let app = await launch("daemon");
@@ -42,8 +38,10 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     ? readFileSync(proof(name), "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
   const quote = (value: string) => process.platform === "win32" ? `"${value}"` : `'${value.replace(/'/g, "'\\''")}'`;
   async function startAgent(page: Page, name: string) {
-    await page.locator(".xterm:visible").last().click();
-    await expect(page.locator(".xterm-helper-textarea:visible").last()).toBeFocused();
+    const pane = page.locator("[data-terminal]:visible").last();
+    await pane.locator("canvas").first().click();
+    // Ghostty handles keyboard input on the canvas parent and its textarea.
+    await expect.poll(() => pane.evaluate(element => element.matches(":focus-within"))).toBe(true);
     await page.keyboard.type([process.execPath, path.join(desktop, "tests/fixtures/terminal-recovery/agent.cjs"), proof(name)].map(quote).join(" "));
     await page.keyboard.press("Enter");
     await expect.poll(() => records(name).find(value => value.input === "ready")?.pid).toBeTruthy();
@@ -76,7 +74,7 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     const broadcast = page.getByRole("button", { name: /^Broadcast input to all terminals/ });
     await broadcast.click();
     await expect(page.getByRole("status")).toContainText("Input is sent to all 2 open terminals");
-    await page.locator(".xterm-helper-textarea:visible").focus();
+    await page.locator("textarea[aria-label='Terminal input']:visible").focus();
     await page.keyboard.type("both-modes");
     await page.keyboard.press("Enter");
     await expect.poll(() => ["normal", "daemon"].map(name => records(name).find(value => value.input === "both-modes")?.pid)).toEqual([normalPid, daemonPid]);
@@ -85,7 +83,7 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     const search = page.getByPlaceholder("Search terminal…");
     await search.fill("both-modes");
     await search.press("Enter");
-    await expect(page.locator(".xterm-selection div").first()).toBeVisible();
+    await expect(page.getByText("Match found", { exact: true })).toBeVisible();
     await search.press("Escape");
     const settings = page.getByRole("button", { name: "Terminal settings", exact: true });
     await settings.click();
@@ -94,7 +92,7 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     await page.keyboard.press("Escape");
     await expect(font).toBeFocused();
     await page.screenshot({ path: test.info().outputPath("terminal-controls-wide.png") });
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(640, 820));
+    await (await app.firstWindow()).setViewportSize({ width: 640, height: 820 });
     const controls = page.getByRole("group", { name: "Terminal controls", exact: true });
     expect(await controls.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     for (const button of await controls.getByRole("button").all()) {
@@ -116,13 +114,13 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     await sessions.getByRole("button", { name: "Attach", exact: true }).click();
     await expect(page.locator('[data-session-type="daemon"]')).toHaveCount(1);
     await expect(sessions).toBeHidden();
-    await page.locator(".xterm-helper-textarea:visible").focus();
+    await page.locator("textarea[aria-label='Terminal input']:visible").focus();
     await page.keyboard.type("after-attach");
     await page.keyboard.press("Enter");
     await expect.poll(() => records("daemon").find(value => value.input === "after-attach")?.pid).toBe(daemonPid);
     await page.getByRole("button", { name: /^Split right/ }).click();
     await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
-    await expect(page.locator(".xterm-helper-textarea:visible")).toHaveCount(2);
+    await expect(page.locator("textarea[aria-label='Terminal input']:visible")).toHaveCount(2);
     await app.close();
     await expect.poll(() => {
       try { process.kill(normalPid, 0); return true; } catch { return false; }
@@ -133,8 +131,8 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     app = await launch("in-process");
     page = await app.firstWindow();
     await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
-    await expect(page.locator(".xterm-helper-textarea:visible")).toHaveCount(2);
-    await page.locator(".xterm-helper-textarea:visible").last().focus();
+    await expect(page.locator("textarea[aria-label='Terminal input']:visible")).toHaveCount(2);
+    await page.locator("textarea[aria-label='Terminal input']:visible").last().focus();
     await page.keyboard.type(`echo normal-restored > ${quote(path.join(root, "restored.txt"))}`);
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(path.join(root, "restored.txt")) && readFileSync(path.join(root, "restored.txt"), "utf8").trim()).toBe("normal-restored");
@@ -154,7 +152,6 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     }).toBe(false);
   } finally {
     await app.close();
-    await server.close();
     await stopFixtureDaemons(root);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
@@ -180,11 +177,8 @@ test("CLI presets show host availability and execute configured paths", async ()
     aider: { enabled: false },
   } }));
   save({});
-  const server = await createServer({ root: desktop, optimizeDeps: { entries: ["tests/fixtures/terminal-recovery/index.html"] }, cacheDir: path.join(root, "vite-cache"), server: { host: "127.0.0.1", port: 0, strictPort: false } });
-  await server.listen();
-  const url = server.resolvedUrls?.local[0];
-  if (!url) throw new Error("Terminal fixture renderer did not start");
-  const app = await electron.launch({ executablePath: runtimeRequire("electron"), args: [path.join(desktop, "tests/fixtures/terminal-recovery/main.cjs"), "--fixture-root", root, "--renderer-url", url] });
+  await buildTerminalFixture(root);
+  const app = await desktopApp.launch({ executablePath: process.execPath, fixtureRoot: root, args: ["--fixture-root", root] });
   try {
     const page = await app.firstWindow();
     await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(1);
@@ -197,7 +191,12 @@ test("CLI presets show host availability and execute configured paths", async ()
     await page.getByRole("menuitem", { name: "Resume last session", exact: true }).press("Enter");
     await expect.poll(() => existsSync(proof) && readFileSync(proof, "utf8")).toBe("saved argument\n--resume\n");
     await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
-    await expect(page.locator(".xterm-rows").last()).toContainText("host-cli-launched");
+    await page.getByRole("button", { name: "Find", exact: true }).click();
+    const search = page.getByPlaceholder("Search terminal…");
+    await search.fill("host-cli-launched");
+    await search.press("Enter");
+    await expect(page.getByText("Match found", { exact: true })).toBeVisible();
+    await search.press("Escape");
     await menu.click();
     await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("host-cli-menu.png") });
@@ -217,7 +216,6 @@ test("CLI presets show host availability and execute configured paths", async ()
     await expect.poll(() => existsSync(codexProof) && readFileSync(codexProof, "utf8").trim()).toBe(path.join(root, "a", "one"));
   } finally {
     await app.close();
-    await server.close();
     await stopFixtureDaemons(root);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }

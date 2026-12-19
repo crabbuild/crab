@@ -16,9 +16,9 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as crypto from "node:crypto";
 import Database from "better-sqlite3";
-import { TransferHistoryStore } from "../electron/ssh-transfer-history";
-import { TransferResumeHandler } from "../electron/ssh-transfer-resume";
-import type { TransferResumeState } from "../electron/ssh-types";
+import { TransferHistoryStore } from "../services/ssh-transfer-history";
+import { TransferResumeHandler } from "../services/ssh-transfer-resume";
+import type { TransferResumeState } from "../services/ssh-types";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

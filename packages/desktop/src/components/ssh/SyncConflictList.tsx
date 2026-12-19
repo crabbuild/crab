@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { SyncConflict } from "../../../electron/ssh-types";
+import type { SyncConflict } from "../../../services/ssh-types";
 import {
   ConflictResolutionDialog,
   type ConflictResolution,

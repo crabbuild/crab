@@ -8,7 +8,7 @@
  * for backward compatibility.
  */
 
-import type { Terminal } from "@xterm/xterm";
+import type { Terminal } from "@aurigax-ai/ghostty-web";
 import type { PromptMark } from "./terminal-shell-integration";
 
 // Re-export font config from the dedicated module.
@@ -20,11 +20,7 @@ export {
   applyFontConfig,
   buildFontFamily,
   fontHasKnownLigatures,
-  attachWebgl,
-  disposeWebgl,
-  rebuildWebgl,
 } from "./terminal-font";
-export type { WebglState } from "./terminal-font";
 
 // ── Drag-and-Drop Path Insertion (Task 26.2) ────────────────────────
 

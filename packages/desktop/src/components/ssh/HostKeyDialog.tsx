@@ -65,9 +65,7 @@ export function HostKeyDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) {
-          if (true) onReject();
-        }
+        if (!open) onReject();
       }}
     >
       <DialogContent

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { CircuitBreaker, type CircuitState } from "../electron/daemon/circuit-breaker";
+import { CircuitBreaker, type CircuitState } from "../services/daemon/circuit-breaker";
 
 // ---------------------------------------------------------------------------
 // Helpers

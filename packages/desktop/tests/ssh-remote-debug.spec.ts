@@ -124,9 +124,9 @@ function createMockRouter() {
 
 // ─── Import under test ───────────────────────────────────────────────────────
 
-import { RemoteDebugManager } from "../electron/ssh-remote-debug";
-import type { RpcRouter } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { RemoteDebugManager } from "../services/ssh-remote-debug";
+import type { RpcRouter } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 

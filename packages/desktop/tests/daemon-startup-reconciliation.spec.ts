@@ -4,8 +4,8 @@ import {
   parseSessionWorktreeId,
   SESSION_ID_SEPARATOR,
   type ReconcileDeps,
-} from "../electron/daemon/startup-reconciliation";
-import type { SessionInfo } from "../electron/daemon/types";
+} from "../services/daemon/startup-reconciliation";
+import type { SessionInfo } from "../services/daemon/types";
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { rpcReply } from "../electron/rpc-transport";
+import { rpcReply } from "../services/rpc-transport";
 import { call } from "../src/ipc";
 
 afterEach(() => vi.unstubAllGlobals());

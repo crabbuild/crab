@@ -1,4 +1,4 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as net from "node:net";
 import * as fs from "node:fs";
@@ -6,14 +6,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as child_process from "node:child_process";
 
-import { DaemonSpawner } from "../electron/daemon/daemon-spawner";
+import { DaemonSpawner } from "../services/daemon/daemon-spawner";
 import {
   PROTOCOL_VERSION,
   encodeFrame,
   FrameDecoder,
   type HelloMessage,
   type DaemonRequest,
-} from "../electron/daemon/protocol";
+} from "../services/daemon/protocol";
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -99,7 +99,7 @@ async function waitForServer(server: net.Server): Promise<void> {
 
 function writeReadyDaemon(dir: string): string {
   const script = path.join(dir, "ready-daemon.cjs");
-  const serverModule = path.resolve(__dirname, "../dist-electron/daemon/daemon-server.cjs");
+  const serverModule = path.resolve(__dirname, "../dist-services/daemon/daemon-server.cjs");
   fs.writeFileSync(script, `
     const path = require("node:path");
     const { DaemonServer } = require(${JSON.stringify(serverModule)});

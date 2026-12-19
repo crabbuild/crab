@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { ConnectionQualityMonitor } from "../electron/ssh-connection-quality";
+import { ConnectionQualityMonitor } from "../services/ssh-connection-quality";
 
 // ── Test helpers ─────────────────────────────────────────────────
 

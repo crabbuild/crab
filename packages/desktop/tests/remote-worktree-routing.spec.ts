@@ -30,9 +30,9 @@ import { mockStorageConnections } from "./mock-storage-connections";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { withRepositoryRuntimes } from "./repository-runtime-fixture";
-import { parseRepoId } from "../electron/ssh-types";
-import { RpcRouter } from "../electron/ssh-router";
-import { RemoteProvider } from "../electron/remote-provider";
+import { parseRepoId } from "../services/ssh-types";
+import { RpcRouter } from "../services/ssh-router";
+import { RemoteProvider } from "../services/remote-provider";
 
 // ─── Mock SSH Session Manager ────────────────────────────────────────────────
 

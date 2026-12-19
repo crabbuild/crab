@@ -33,7 +33,7 @@ import { useSyncConflictNotifications } from "../hooks/useSyncConflictNotificati
 import { publishToast } from "../lib/toasts";
 import { SshConnectionState, useStore } from "../state";
 
-// Minimal SshProfile type for the renderer (mirrors electron/ssh-manager.ts)
+// Minimal SshProfile type for the renderer (mirrors services/ssh-manager.ts)
 // Extracted to components/ssh/ssh-profile-types.ts to break circular deps.
 export type { SshProfile } from "../components/ssh/ssh-profile-types";
 

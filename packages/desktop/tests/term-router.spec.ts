@@ -10,8 +10,8 @@ import {
   type TermSpawnPayload,
   type TermSpawnResult,
   type TermSpawnError,
-} from "../electron/term-router";
-import { CircuitBreaker } from "../electron/daemon/circuit-breaker";
+} from "../services/term-router";
+import { CircuitBreaker } from "../services/daemon/circuit-breaker";
 
 // ---------------------------------------------------------------------------
 // Test helpers

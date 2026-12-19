@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { RemoteFileWatcher } from "../electron/ssh-remote-file-watcher";
+import { RemoteFileWatcher } from "../services/ssh-remote-file-watcher";
 
 // ── Test helpers ─────────────────────────────────────────────────
 

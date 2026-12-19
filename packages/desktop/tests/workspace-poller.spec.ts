@@ -9,8 +9,8 @@ import {
   StatusPoller,
   parseGitStatus,
   type RepoStatus,
-} from "../electron/workspace-poller";
-import { parseRepoId } from "../electron/ssh-types";
+} from "../services/workspace-poller";
+import { parseRepoId } from "../services/ssh-types";
 
 const execFile = promisify(execFileCb);
 

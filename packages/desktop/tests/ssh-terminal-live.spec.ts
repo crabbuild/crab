@@ -4,8 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, existsSync, rmSync 
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import type { Client } from "ssh2";
-import type { SshSessionManager } from "../electron/ssh-manager";
-import { RemoteTerminalManager } from "../electron/ssh-terminal";
+import type { SshSessionManager } from "../services/ssh-manager";
+import { RemoteTerminalManager } from "../services/ssh-terminal";
 import { terminalSshServer } from "./fixtures/ssh-terminal-server";
 
 function manager(client: Client) {

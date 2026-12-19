@@ -5,9 +5,9 @@
 
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
-import { RemoteGitManager } from "../electron/ssh-remote-git";
-import type { RpcRouter } from "../electron/ssh-router";
-import type { SshSessionManager } from "../electron/ssh-manager";
+import { RemoteGitManager } from "../services/ssh-remote-git";
+import type { RpcRouter } from "../services/ssh-router";
+import type { SshSessionManager } from "../services/ssh-manager";
 
 // ─── Mock Infrastructure ─────────────────────────────────────────
 

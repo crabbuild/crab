@@ -15,7 +15,7 @@ import {
   type DeltaEntry,
   type DeltaResponse,
   type FullStatusResponse,
-} from "../electron/ssh-status-delta";
+} from "../services/ssh-status-delta";
 
 describe("StatusDeltaTracker", () => {
   let tracker: StatusDeltaTracker;

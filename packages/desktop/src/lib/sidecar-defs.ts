@@ -1,12 +1,12 @@
 /**
  * Renderer-side metadata for each supported sidecar process.
  *
- * The actual spawn logic lives in `electron/sidecars.ts`; this module
+ * The actual spawn logic lives in `services/sidecars.ts`; this module
  * provides the UI-facing labels, icons, and install hints so views can
- * render sidecar cards without importing electron internals.
+ * render sidecar cards without importing desktop internals.
  */
 
-import type { SidecarId } from "../../electron/sidecars";
+import type { SidecarId } from "../../services/sidecars";
 
 export interface SidecarDef {
   id: SidecarId;

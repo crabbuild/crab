@@ -6,7 +6,7 @@ import {
   SHELLS_WITH_READY_MARKER,
   getBashRcfileContent,
   getZshRcfileContent,
-} from "../electron/daemon/shell-ready";
+} from "../services/daemon/shell-ready";
 
 // ---------------------------------------------------------------------------
 // ShellReadyScanner

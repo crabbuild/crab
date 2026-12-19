@@ -69,73 +69,8 @@
     -ms-overflow-style: none; /* IE/Edge */
   }
   .scrollbar-none::-webkit-scrollbar {
-    display: none; /* Chrome/Safari/Electron */
+    display: none; /* WebKit */
   }
-}
-
-/* ── Terminal scrollbar modes ─────────────────────────────────────── */
-/* Applied to the terminal container element; targets the xterm.js
-   viewport scrollable div. Three modes: native, overlay, hidden. */
-
-/* Native mode — styled to match the app design system. */
-.scrollbar-mode-native .xterm-viewport::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.scrollbar-mode-native .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgb(var(--muted-foreground) / 0.3);
-  border-radius: 3px;
-}
-.scrollbar-mode-native .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--muted-foreground) / 0.55);
-}
-.scrollbar-mode-native .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-.scrollbar-mode-native .xterm-viewport::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-/* Overlay mode — thin, semi-transparent, unobtrusive. */
-.scrollbar-mode-overlay .xterm-viewport::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.scrollbar-mode-overlay .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgb(var(--muted-foreground) / 0.3);
-  border-radius: 3px;
-}
-.scrollbar-mode-overlay .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--muted-foreground) / 0.5);
-}
-.scrollbar-mode-overlay .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-.scrollbar-mode-overlay .xterm-viewport::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-/* Hidden mode — no visible scrollbar. */
-.scrollbar-mode-hidden .xterm-viewport::-webkit-scrollbar {
-  display: none;
-}
-.scrollbar-mode-hidden .xterm-viewport {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-/* macOS "Show scroll bars: When scrolling" — auto-hide for native mode.
-   When the system preference is set to auto-hide, we make the native
-   scrollbar behave like an overlay that fades in on scroll. */
-.scrollbar-mode-native.scrollbar-autohide .xterm-viewport::-webkit-scrollbar {
-  width: 6px;
-}
-.scrollbar-mode-native.scrollbar-autohide .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgb(var(--muted-foreground) / 0.2);
-  border-radius: 3px;
-}
-.scrollbar-mode-native.scrollbar-autohide .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--muted-foreground) / 0.5);
 }
 
 /* Split pane focus indicators (Task 26.4) */
@@ -150,25 +85,6 @@
 @keyframes terminal-drop-pulse {
   0%, 100% { border-color: rgb(var(--primary) / 0.3); }
   50% { border-color: rgb(var(--primary) / 0.7); }
-}
-
-/* Font ligature support for terminal */
-.xterm-ligatures .xterm-rows {
-  font-feature-settings: "liga" 1, "calt" 1;
-}
-
-/* Terminal text rendering quality.
-   - antialiased font-smoothing on macOS gives crisper, less "bold"
-     looking glyphs in dark mode (default subpixel AA can look fuzzy).
-   - text-rendering: geometricPrecision keeps character widths stable
-     when zooming.
-   - Applied to both DOM and WebGL renderer paths via the .xterm root. */
-.xterm,
-.xterm .xterm-rows,
-.xterm .xterm-screen {
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: geometricPrecision;
 }
 
 @layer components {

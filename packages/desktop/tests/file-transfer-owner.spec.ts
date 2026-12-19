@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { FileTransferOwner } from "../electron/file-transfer-owner";
+import { FileTransferOwner } from "../services/file-transfer-owner";
 
 function pending() {
   let resolve!: (value: number) => void;

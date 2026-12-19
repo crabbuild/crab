@@ -1,55 +1,12 @@
 # Security Model
 
-Crab Desktop follows Electron security best practices with defense
-in depth across all three tiers.
-
-## Renderer Sandboxing
-
-The renderer process runs with maximum isolation:
-
-```javascript
-// BrowserWindow creation
-{
-  webPreferences: {
-    contextIsolation: true,    // Separate JS contexts
-    nodeIntegration: false,    // No Node.js in renderer
-    sandbox: true,             // OS-level sandboxing
-    preload: "preload.js",     // Only bridge to main
-  }
-}
-```
-
-The renderer cannot:
-- Access the filesystem directly
-- Spawn processes
-- Make network requests (except to load bundled assets)
-- Access Node.js APIs
-
-## IPC Whitelist
-
-The preload script exposes a narrow API surface via `contextBridge`:
-
-```typescript
-const ALLOWED_METHODS = new Set([
-  "ping", "open_local", "list", "stat", ...
-  // ~200 explicitly listed methods
-]);
-
-contextBridge.exposeInMainWorld("crab", {
-  rpc: (method: string, params: unknown) => {
-    if (!ALLOWED_METHODS.has(method)) {
-      return Promise.reject(new Error(`Method not allowed: ${method}`));
-    }
-    return ipcRenderer.invoke("agent:rpc", method, params);
-  },
-  // ... event listeners, dialogs
-});
-```
-
-Adding a new RPC verb requires updating three places:
-1. Agent `handlers.rs` (implementation)
-2. Preload `ALLOWED_METHODS` (whitelist)
-3. Renderer `ipc.ts` (typed wrapper)
+The system WebView has no Node APIs. Native Shell starts a separate
+service with a private stdin pipe. The service binds to IPv4 loopback,
+issues a single-use page URL and checks the WebSocket origin, host and
+per-page token. Reload rotates the URL and revokes the previous connection.
+The [bridge](../../services/preload.ts) exposes the renderer API. The
+service validates requests at the registered handlers. Only bundled assets
+are served from disk. Repository media uses separate handles.
 
 ## Credential Management
 
@@ -59,7 +16,7 @@ Adding a new RPC verb requires updating three places:
   Manager, Linux Secret Service)
 - Never written to disk in plaintext
 - Never logged or included in crash dumps
-- Accessed via `electron/keychain.ts` using Electron's `safeStorage`
+- Accessed via `services/keychain.ts` using the platform credential store
 
 ### AWS/Cloud Credentials
 
@@ -109,18 +66,16 @@ The Rust agent runs as a separate process with:
 Production builds are code-signed:
 - macOS: Apple Developer ID + notarization
 - Windows: Authenticode signing
-- Linux: AppImage with embedded signature
+- [Desktop updates](../native-build.md#desktop-updates) on all platforms
+  require a signed checksum list verified with the bundled Ed25519 public key.
+  The service selects a fixed GitHub repository and platform-specific filename.
+  The renderer cannot supply a URL, executable or download path.
 
 ## Content Security Policy
 
-The renderer loads only bundled assets:
-
-```html
-<meta http-equiv="Content-Security-Policy"
-  content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
-```
-
-No external scripts, fonts, or resources are loaded at runtime.
+[The transport](../../native-shell/transport.mjs) sets a per-page script
+nonce and allows bundled scripts and WebAssembly. It rejects framing and
+form submission. Media responses use a separate sandbox policy.
 
 ## Threat Model
 
@@ -129,6 +84,6 @@ No external scripts, fonts, or resources are loaded at runtime.
 | Malicious repo content | Agent validates all pointer/xorb data; renderer never executes repo content |
 | IPC injection | Whitelist + typed params; no eval or dynamic dispatch |
 | Credential theft | OS keychain; never in localStorage or logs |
-| Supply chain | Pinned dependencies; Electron auto-update with signature verification |
+| Supply chain | Pinned dependencies; signed macOS and Windows installers |
 | Local privilege escalation | Renderer sandboxed; agent has no elevated privileges |
 | Crash data leakage | Crash dumps exclude credentials; stderr ring buffer capped |

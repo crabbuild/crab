@@ -21,7 +21,7 @@ import { mainProcess, rpc } from "../ipc";
 import { selectionTransfers } from "../hooks/useFileTransfers";
 import { localPathName } from "../lib/local-path-name";
 import { formatBytes } from "../lib/format";
-import type { FileTransferSource } from "../../electron/file-transfers";
+import type { FileTransferSource } from "../../services/file-transfers";
 
 interface Props {
   open: boolean;

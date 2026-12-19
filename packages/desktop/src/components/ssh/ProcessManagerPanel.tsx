@@ -19,7 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import type { RemoteProcess } from "../../../electron/ssh-types";
+import type { RemoteProcess } from "../../../services/ssh-types";
 
 // ── Types ────────────────────────────────────────────────────────
 

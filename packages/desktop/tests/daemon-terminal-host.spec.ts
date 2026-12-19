@@ -7,9 +7,9 @@ import {
   SessionTombstonedError,
   SessionCapacityError,
   SessionNotFoundError,
-} from "../electron/daemon/terminal-host";
-import type { SubprocessHandle, StreamClient } from "../electron/daemon/types";
-import type { SubprocessSpawner, SubprocessSpawnOptions } from "../electron/daemon/subprocess-handle";
+} from "../services/daemon/terminal-host";
+import type { SubprocessHandle, StreamClient } from "../services/daemon/types";
+import type { SubprocessSpawner, SubprocessSpawnOptions } from "../services/daemon/subprocess-handle";
 
 // ---------------------------------------------------------------------------
 // Mock SubprocessHandle

@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import WebSocket from "ws";
+import { serve } from "./transport.mjs";
+
+async function fixture(t) {
+  const directory = mkdtempSync(path.join(tmpdir(), "desktop-transport-"));
+  writeFileSync(path.join(directory, "index.html"), "<head><script>init()</script></head>");
+  const server = await serve({
+    directory,
+    profile: directory,
+    invoke(channel, args) {
+      if (channel === "echo") return args.map(v => typeof v);
+      throw new Error("unregistered");
+    },
+    media: request => new Response(request.headers.get("range"), {
+      status: 206, headers: { "Access-Control-Allow-Origin": "*" },
+    }),
+    disconnected() {},
+  });
+  t.after(() => {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const { origin, host, pathname } = new URL(server.url);
+  const connect = (from = origin, key = pathname.slice(1)) => new WebSocket("ws://" + host + "/ipc", key, { origin: from });
+  return { server, origin, connect, directory };
+}
+
+test("only the private launch URL can bootstrap one same-origin client", async t => {
+  const { connect, origin, server } = await fixture(t);
+  await assert.rejects(once(connect(), "open"));
+  assert.equal((await fetch(origin + "/index.html")).status, 404);
+  const page = await fetch(server.url);
+  assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.match(await page.text(), /bridge\.js.*<script nonce=/);
+  assert.equal((await fetch(server.url)).status, 404);
+  await assert.rejects(once(connect("https://example.invalid"), "open"));
+  await assert.rejects(once(connect(origin, "wrong"), "open"));
+  await once(connect(), "open");
+  await assert.rejects(once(connect(), "open"));
+});
+
+test("service replies preserve omitted arguments, errors, events and settings", async t => {
+  const { connect, directory, server } = await fixture(t);
+  await fetch(server.url);
+  const client = connect();
+  await once(client, "open");
+  const next = async () => JSON.parse((await once(client, "message"))[0].toString());
+  client.send(JSON.stringify({ id: 1, channel: "echo", args: [null, null], omitted: [0] }));
+  assert.deepEqual(await next(), { id: 1, value: ["undefined", "object"] });
+  client.send(JSON.stringify({ id: 2, channel: "unknown", args: [] }));
+  assert.deepEqual(await next(), { id: 2, error: "unregistered" });
+  server.send("status", "ready");
+  assert.deepEqual(await next(), { channel: "status", args: ["ready"] });
+  const settings = { project: "🦀" };
+  client.send(JSON.stringify({ id: 3, channel: "native:settings", args: [settings] }));
+  await next();
+  assert.deepEqual(JSON.parse(readFileSync(path.join(directory, "renderer.json"), "utf8")), settings);
+});
+
+test("local media forwards ranges without granting cross-origin access", async t => {
+  const { connect, origin, server } = await fixture(t);
+  await fetch(server.url);
+  await once(connect(), "open");
+  const url = origin + "/media/reader";
+  const response = await fetch(url, { headers: { Range: "bytes=12-34" } });
+  assert.equal(response.status, 206);
+  assert.equal(await response.text(), "bytes=12-34");
+  assert.equal(response.headers.get("access-control-allow-origin"), null);
+  assert.equal((await fetch(url, { headers: { Origin: "https://example.invalid" } })).status, 404);
+});
+
+test("reload rotates the launch URL and revokes the prior bridge", async t => {
+  const { connect, origin, server } = await fixture(t);
+  const page = await (await fetch(server.url)).text();
+  const next = /data-reload="([a-f0-9]+)"/.exec(page)[1];
+  const first = connect();
+  await once(first, "open");
+  const closed = once(first, "close");
+  assert.equal((await fetch(origin + "/" + next)).status, 200);
+  await closed;
+  await assert.rejects(once(connect(), "open"));
+  await once(connect(origin, next), "open");
+  assert.equal((await fetch(origin + "/" + next)).status, 404);
+});

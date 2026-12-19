@@ -4,12 +4,12 @@ import {
   registerDiagnosticsUiIpc,
   type DiagnosticsSnapshot,
   type RestartResult,
-} from "../electron/daemon/diagnostics-ui-ipc";
-import type { IpcMainLike } from "../electron/daemon/ipc-bridge";
-import type { DaemonClient } from "../electron/daemon/daemon-client";
-import type { CircuitBreaker } from "../electron/daemon/circuit-breaker";
-import type { AutoRespawn } from "../electron/daemon/auto-respawn";
-import type { DaemonMetricsSnapshot } from "../electron/daemon/daemon-metrics";
+} from "../services/daemon/diagnostics-ui-ipc";
+import type { IpcMainLike } from "../services/daemon/ipc-bridge";
+import type { DaemonClient } from "../services/daemon/daemon-client";
+import type { CircuitBreaker } from "../services/daemon/circuit-breaker";
+import type { AutoRespawn } from "../services/daemon/auto-respawn";
+import type { DaemonMetricsSnapshot } from "../services/daemon/daemon-metrics";
 
 // ---------------------------------------------------------------------------
 // Mocks

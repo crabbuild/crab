@@ -1,4 +1,5 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -65,7 +66,7 @@ app.start()
   let stderr = "";
   server.stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-24_000); });
   const serverClosed = once(server, "close");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let appProcess: ChildProcess | undefined;
   let base = "";
   const request = (suffix = "", method = "GET") => fetch(base + "api/kernels" + suffix, {
@@ -88,7 +89,7 @@ app.start()
     const { id: sibling } = await siblingResponse.json() as { id: string };
     const appEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
     delete appEnv.JUPYTER_TOKEN;
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: appEnv });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: appEnv });
     appProcess = application.process();
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();

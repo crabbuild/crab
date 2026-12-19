@@ -24,6 +24,7 @@ import { useState } from "react";
 import type { SemanticFilter } from "../lib/terminal-ux-enhancements";
 
 interface Props {
+  result: string;
   query: string;
   onQueryChange: (q: string) => void;
   caseSensitive: boolean;
@@ -54,6 +55,7 @@ const TIME_PRESETS = [
 ];
 
 export function TerminalSearchEnhanced({
+  result,
   query,
   onQueryChange,
   caseSensitive,
@@ -94,7 +96,7 @@ export function TerminalSearchEnhanced({
           autoFocus
         />
 
-        {/* Toggle buttons */}
+        <span role="status" className="text-xs text-muted-foreground">{result}</span>
         <Button
           variant="ghost"
           size="compact"

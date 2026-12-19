@@ -5,8 +5,8 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { StorageConnections } from "../electron/storage-connections";
-import type { StorageConnectionInfo, StorageConnectionInput } from "../electron/storage-connection-types";
+import { StorageConnections } from "../services/storage-connections";
+import type { StorageConnectionInfo, StorageConnectionInput } from "../services/storage-connection-types";
 
 interface Frame { id: string; method: string; params: Record<string, unknown> }
 
@@ -76,11 +76,11 @@ vi.mock("node:child_process", () => ({ spawn: () => {
   const child = new NativeProcess(); configure?.(child); children.push(child);
   return child as unknown as ChildProcessWithoutNullStreams;
 } }));
-vi.mock("electron", () => ({ app: { getPath: () => "/native-test-profile" } }));
+vi.mock("../services/host", () => ({ app: { getPath: () => "/native-test-profile" } }));
 vi.mock("node:fs", () => ({ existsSync: (file: string) => file !== missingBinary, mkdirSync: vi.fn(), writeFileSync: vi.fn() }));
 
-import { Agent } from "../electron/agent";
-import { LocalProvider } from "../electron/local-provider";
+import { Agent } from "../services/agent";
+import { LocalProvider } from "../services/local-provider";
 
 describe("native agent process ownership", () => {
   let agent: Agent;

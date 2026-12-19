@@ -1,9 +1,8 @@
+import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
 import {
   test,
   expect,
-  _electron as electron,
-  type ElectronApplication,
   type Page,
 } from "@playwright/test";
 import { execFileSync } from "node:child_process";
@@ -168,7 +167,7 @@ test("Results retains an actual comparison after restart and cold remote report 
   git(repo, ["add", "."]);
   git(repo, ["commit", "-m", "Results baseline"]);
   const storage = await resultsStorageProxy(process.env.AWS_ENDPOINT_URL_S3!);
-  let app: ElectronApplication | undefined;
+  let app: NativeApplication | undefined;
   let activeHandle: Record<string, unknown> | undefined;
   const lifecycleFile = path.join(
     process.env.CRAB_RESULTS_EVIDENCE ?? root,
@@ -181,7 +180,7 @@ test("Results retains an actual comparison after restart and cold remote report 
     );
   const launch = async () => {
     recordLifecycle("launch.start", undefined);
-    app = await electron.launch({
+    app = await desktopApp.launch({
       executablePath: packagedExecutable(),
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: {
@@ -521,26 +520,16 @@ test("Results retains an actual comparison after restart and cold remote report 
     page = await launch();
     await open(page, cold);
     await checkReport(page, id);
-    await app!.evaluate(({ ipcMain }, repo) => {
-      // Electron freezes the renderer bridge. Reorder real replies at its
+    await app!.evaluate(({ registrations }, repo) => {
+      // Native Shell freezes the renderer bridge. Reorder real replies at its
       // main registration, retaining both calls to the actual sidecar.
-      const transport = ipcMain as unknown as {
-        _invokeHandlers: Map<
-          string,
-          (
-            event: unknown,
-            method: string,
-            params: Record<string, unknown>,
-          ) => Promise<unknown>
-        >;
-      };
-      const original = transport._invokeHandlers.get("crab:rpc");
-      if (!original) throw new Error("Missing Electron RPC registration");
+      const original = registrations.get("crab:rpc");
+      if (!original) throw new Error("Missing Native Shell RPC registration");
       const state = globalThis as unknown as { queueReplyOrder: number[] };
       state.queueReplyOrder = [];
       let held = false;
       let release: (() => void) | undefined;
-      transport._invokeHandlers.set(
+      registrations.set(
         "crab:rpc",
         async (event, method, params) => {
           const reply = await original(event, method, params);
@@ -714,7 +703,7 @@ test("Results retains an actual comparison after restart and cold remote report 
   } finally {
     await storage.close();
     await app?.close();
-    await closeFixtureDaemon(home);
+    await closeFixtureDaemon(path.join(root, "profile"));
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,6 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -27,14 +28,14 @@ test("SQL uses selected SQLite, WAL, LFS and Crab sources and joins cancellation
   const liveDatabase = path.join(source, "live.sqlite");
   const archiveDatabase = path.join(source, "archive.sqlite");
   const mixedDatabase = path.join(source, "mixed.sqlite");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   try {
     git(["init", "--initial-branch=main"]);
     git(["config", "filter.crab.process", `'${crab.replaceAll("\\", "/").replaceAll("'", "'\\''")}' filter-process`]);
     git(["config", "filter.crab.required", "true"]);
     writeFileSync(path.join(source, ".gitattributes"), "chunks.pq filter=crab -text\n");
     writeFileSync(path.join(source, ".gitignore"), "/.crab/\n/live.sqlite-wal\n/live.sqlite-shm\n");
-    application = await electron.launch({
+    application = await desktopApp.launch({
       executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
     });

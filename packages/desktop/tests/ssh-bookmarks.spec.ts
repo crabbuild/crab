@@ -12,7 +12,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
-import { BookmarkManager } from "../electron/ssh-bookmarks";
+import { BookmarkManager } from "../services/ssh-bookmarks";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

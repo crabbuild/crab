@@ -1,7 +1,7 @@
 /**
  * Unit tests for the SshSessionManager class.
  *
- * Mocks the ssh2 Client, keychain, fs, and electron modules to test
+ * Mocks the ssh2 Client, keychain, fs, and desktop modules to test
  * connection lifecycle, reconnection logic, keep-alive timeout
  * detection, and suspend/resume handling without real network calls.
  */
@@ -9,20 +9,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { Client, ClientChannel, SFTPWrapper } from "ssh2";
-import type { AgentDeployer } from "../electron/ssh-deployer";
-import type { CapabilityNegotiator } from "../electron/ssh-capabilities";
-import type { RpcRouter } from "../electron/ssh-router";
+import type { AgentDeployer } from "../services/ssh-deployer";
+import type { CapabilityNegotiator } from "../services/ssh-capabilities";
+import type { RpcRouter } from "../services/ssh-router";
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
-// Mock electron powerMonitor
+// Mock desktop powerMonitor
 const mockPowerMonitor = new EventEmitter();
-vi.mock("electron", () => ({
+vi.mock("../services/host", () => ({
   powerMonitor: mockPowerMonitor,
 }));
 
 // Mock keychain
-vi.mock("../electron/keychain", () => ({
+vi.mock("../services/keychain", () => ({
   getPassword: vi.fn(async () => "mock-password"),
 }));
 
@@ -70,7 +70,7 @@ vi.mock("ssh2", () => ({
   }),
 }));
 
-import { SshSessionManager, SshProfile } from "../electron/ssh-manager";
+import { SshSessionManager, SshProfile } from "../services/ssh-manager";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 

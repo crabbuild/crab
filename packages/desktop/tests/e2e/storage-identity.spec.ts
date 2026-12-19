@@ -1,16 +1,17 @@
+import { desktopApp } from "./native-app";
 import { chooseSelect } from "../helpers/select";
-import { test, expect, _electron as electron, type Page } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { readFileSync, writeFileSync, mkdtempSync, rmSync, cpSync, mkdirSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
-import type { StorageConnectionInput } from "../../electron/storage-connection-types";
+import type { StorageConnectionInput } from "../../services/storage-connection-types";
 import type { AgentEvent } from "../../src/ipc";
 import { answerConfirmation, call, packagedExecutable, prepareFixtureSsh } from "./packaged-app";
 import { sshFixture } from "./ssh-fixture";
 import type { RepoHandle } from "../../src/ipc";
-import type { FileTransferActivity, FileTransferSource } from "../../electron/file-transfers";
+import type { FileTransferActivity, FileTransferSource } from "../../services/file-transfers";
 
 type S3Profile = StorageConnectionInput & { credentials: { provider: "s3"; access_key_id: string; secret_access_key: string } };
 interface Fixture {
@@ -93,10 +94,10 @@ test("device storage identities reach SSH cold reads, replacement and saved rest
   const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
   const stats = async (index: number) =>
     (await (await fetch(source.profiles[index].endpoint + "/__fixture_stats")).json()) as { get: number; head: number; writes: number };
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   async function launch() {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-48_000); });
     const page = await application.firstWindow();
     await page.exposeFunction("recordSshStorageRuntime", (value: Runtime) => events.push(value));
@@ -446,7 +447,7 @@ test("storage settings replace local and SDK reader identities across distinct r
   const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
   const events: Runtime[] = [];
   const epoch = (repo: string) => events.filter(event => event.repo_id === repo).at(-1)?.native_session_id;
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   async function settings(page: Page) {
     await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Settings", exact: true }).click();
@@ -477,7 +478,7 @@ test("storage settings replace local and SDK reader identities across distinct r
   const stats = async (profile: S3Profile) =>
     (await (await fetch(profile.endpoint + "/__fixture_stats")).json()) as { get: number; head: number; writes: number };
   try {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((value): value is [string, string] => typeof value[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((value): value is [string, string] => typeof value[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     const page = await application.firstWindow();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -585,12 +586,12 @@ test("saved local storage identity survives a cold app restart without ambient c
   const env = isolatedEnvironment(root);
   const pointer = execFileSync("git", ["show", ":cold.safetensors"], { cwd: fixture.repositories[0], env });
   writeFileSync(path.join(fixture.repositories[0], "cold.safetensors"), pointer);
-  const launch = () => electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+  const launch = () => desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
   const stats = async () =>
     (await (await fetch(fixture.profiles[0].endpoint + "/__fixture_stats")).json()) as { get: number; head: number; writes: number };
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
-  const recordErrors = (app: Awaited<ReturnType<typeof electron.launch>>) => app.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
+  const recordErrors = (app: Awaited<ReturnType<typeof desktopApp.launch>>) => app.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
   try {
     application = await launch();
     recordErrors(application);
@@ -637,10 +638,10 @@ test("GUI snapshots at the same URL restore separate saved identities and cold c
   const root = mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "desktop-saved-snapshots-"));
   const env = isolatedEnvironment(root);
   const profile = path.join(root, "profile");
-  let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
   let stderr = "";
   async function launch() {
-    application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
+    application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
     application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
     return application.firstWindow();
   }

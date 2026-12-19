@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import type { DeployProgress as ProgressValue } from "../../../electron/ssh-deployer";
+import type { DeployProgress as ProgressValue } from "../../../services/ssh-deployer";
 /**
  * DeployProgressIndicator — self-contained component that listens for
  * `ssh:deploy-progress` and `ssh:agent-unavailable` IPC events and renders

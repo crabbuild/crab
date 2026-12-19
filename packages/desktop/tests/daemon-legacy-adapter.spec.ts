@@ -1,4 +1,4 @@
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as net from "node:net";
 import * as fs from "node:fs";
@@ -9,7 +9,7 @@ import {
   LegacyDaemonAdapter,
   detectLegacyDaemons,
   type LegacyDaemonAdapterOptions,
-} from "../electron/daemon/legacy-daemon-adapter";
+} from "../services/daemon/legacy-daemon-adapter";
 
 import {
   encodeFrame,
@@ -19,7 +19,7 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   type DaemonEvent,
-} from "../electron/daemon/protocol";
+} from "../services/daemon/protocol";
 
 // ---------------------------------------------------------------------------
 // Helpers: Fake legacy daemon server
@@ -382,6 +382,8 @@ describe("LegacyDaemonAdapter", () => {
 
       // Send an exit event
       const event: DaemonEvent = { type: "event", event: "exit", sessionId: "ws1@@abc123", payload: { code: 0 } };
+      // The next discovery poll must see the same exit as the stream.
+      daemon.sessions[0].isAlive = false;
       daemon.sendStreamEvent(event);
 
       await sleep(50);

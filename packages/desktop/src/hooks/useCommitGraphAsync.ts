@@ -3,9 +3,6 @@
  * main thread before the computation starts. This keeps the commit
  * list visible immediately while the graph computes in the background.
  *
- * We intentionally avoid Web Workers here: Electron's renderer loads
- * via `file://` and Vite's worker bundling requires a dev server or
- * specific build config that isn't guaranteed in all environments.
  * A single `setTimeout(0)` is enough to unblock the first paint —
  * the layout itself takes ~50–300 ms for large repos, which is
  * acceptable since the list is already visible.

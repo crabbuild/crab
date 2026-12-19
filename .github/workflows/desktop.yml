@@ -188,7 +188,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       DISPLAY_RUNNER: ${{ matrix.target == 'linux-x64' && 'xvfb-run -a' || '' }}
-      # Every release channel needs a stable signing identity for auto-updates.
+      # Every release channel needs a stable signing identity for distribution.
       SIGN_RELEASE: ${{ inputs.release }}
       CSC_IDENTITY_AUTO_DISCOVERY: ${{ inputs.release && 'true' || 'false' }}
     defaults:
@@ -213,15 +213,27 @@ jobs:
         with:
           toolchain: 1.97.0
           components: rustfmt
-      - name: Install Linux build and Electron dependencies
+      - name: Install Native Shell and installer dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-0 libnss3 libasound2t64 libgbm1 xvfb tmux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-4 xvfb tmux squashfs-tools
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o appimagetool
+          curl -fsSL --retry 3 https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 -o runtime
+          echo 'e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  appimagetool' | sha256sum -c -
+          echo '617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime' | sha256sum -c -
+          chmod +x appimagetool
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          echo "APPIMAGE_RUNTIME=$RUNNER_TEMP/runtime" >> "$GITHUB_ENV"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
       - name: Install macOS SSH terminal test dependency
         if: runner.os == 'macOS'
         run: command -v tmux || brew install tmux
       - name: Install desktop dependencies
-        # Electron's install script downloads its runtime outside npm's cache.
-        run: npm ci || npm ci
+        run: |
+          npm ci
+          npx playwright install --with-deps webkit
       - uses: actions/download-artifact@v4
         with:
           name: Crab-native-${{ matrix.target }}
@@ -269,9 +281,9 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run typecheck
       - name: Build desktop application
-        run: npm run build:renderer && npm run build:electron
+        run: npm run build
       - name: Test build scripts
-        run: npm run test:build:scripts
+        run: npm run test:build:scripts && npm run test:native
       - name: Check theme import and browser controls
         if: runner.os == 'Linux'
         run: |
@@ -294,32 +306,27 @@ jobs:
         run: |
           export E2E_SMOKE=1
           ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/terminal-recovery.spec.ts --project=e2e-smoke --workers=1
-      - name: Build installers and unpacked application
+      - name: Import Developer ID for the signed release
+        if: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' }}
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.MAC_CSC_LINK }}
+          p12-password: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+      - name: Build installers
         env:
-          CSC_LINK: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
           APPLE_ID: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.APPLE_ID || '' }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
           WIN_CSC_LINK: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'Windows' && secrets.WIN_CSC_LINK || '' }}
           WIN_CSC_KEY_PASSWORD: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'Windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATE_PUBLIC_KEY }}
           RELEASE_BUILD: ${{ env.SIGN_RELEASE }}
-        run: |
-          if [ "$RELEASE_BUILD" = true ] && [ "$RUNNER_OS" != Linux ]; then
-            node scripts/package.mjs --config.forceCodeSigning=true
-          else
-            # Empty certificate links are imported as the working directory.
-            # Unsigned builds must omit signing inputs entirely.
-            unset CSC_LINK CSC_KEY_PASSWORD WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
-            unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
-            # Installer tools are downloaded separately from the npm dependencies.
-            node scripts/package.mjs || node scripts/package.mjs
-          fi
+        run: node scripts/package.mjs
       - name: Verify packaged runtime, Git sources and notices
         run: |
           staged=resources/native/${{ matrix.target }}/git
           shopt -s nullglob
-          packages=(release/mac*/Crab.app/Contents/Resources/agent/git release/*-unpacked/resources/agent/git)
+          packages=(release/native-shell/mac-*/Crab.app/Contents/Resources/agent/git release/native-shell/*/resources/agent/git)
           test "${#packages[@]}" -eq 1
           packaged=${packages[0]}
           node scripts/verify-package.mjs "$packaged/../.."
@@ -331,10 +338,10 @@ jobs:
       - name: Verify signed and notarized macOS application
         if: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' }}
         run: |
-          app="release/mac${{ runner.arch == 'ARM64' && '-arm64' || '' }}/Crab.app"
+          app="release/native-shell/${{ matrix.target }}/Crab.app"
           codesign --verify --deep --strict "$app"
           xcrun stapler validate "$app"
-      - name: Verify signed Windows installer and updater publisher
+      - name: Verify signed Windows installer
         if: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'Windows' }}
         shell: pwsh
         run: |
@@ -342,15 +349,20 @@ jobs:
           if (-not $installer -or (Get-AuthenticodeSignature $installer.FullName).Status -ne 'Valid') {
             throw 'Desktop installer is missing a valid Authenticode signature.'
           }
-          node -e "const fs=require('fs'), yaml=require('yaml'); const config=yaml.parse(fs.readFileSync('release/win-unpacked/resources/app-update.yml','utf8')); if (!config.publisherName || !config.publisherName.length) throw Error('Updater publisher identity is missing');"
-      - name: Smoke packaged Electron and the real sidecar
+          $app = Get-AuthenticodeSignature release/native-shell/win-x64/Crab.exe
+          if ($app.Status -ne 'Valid' -or $app.SignerCertificate.Thumbprint -ne (Get-AuthenticodeSignature $installer.FullName).SignerCertificate.Thumbprint) {
+            throw 'Desktop launcher and installer must share a trusted publisher.'
+          }
+      - name: Smoke packaged WebKit and the real sidecar
         if: matrix.target == 'mac-x64' || runner.os == 'Linux'
-        run: ${{ env.DISPLAY_RUNNER }} npm run test:e2e-smoke
-      - name: Qualify complex workflows in packaged Electron
+        run: |
+          ${{ env.DISPLAY_RUNNER }} npm run test:e2e-smoke
+          ${{ env.DISPLAY_RUNNER }} node scripts/smoke.mjs
+      - name: Qualify complex workflows in packaged WebKit
         run: |
           export E2E_SMOKE=1
           ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/workflow-complex.spec.ts --project=e2e-smoke --workers=1
-      - name: Qualify captured database queries in packaged Electron
+      - name: Qualify captured database queries in packaged WebKit
         run: |
           export E2E_SMOKE=1
           ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/file-query.spec.ts tests/e2e/sqlite-default.spec.ts --project=e2e-smoke --workers=1

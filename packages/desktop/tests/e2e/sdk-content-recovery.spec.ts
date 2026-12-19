@@ -1,10 +1,11 @@
-import { test, expect, _electron as electron } from "@playwright/test";
+import { desktopApp } from "./native-app";
+import { test, expect } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { StorageConnectionInput } from "../../electron/storage-connection-types";
+import type { StorageConnectionInput } from "../../services/storage-connection-types";
 import type { AgentEvent } from "../../src/ipc";
 import { isNativeAgentCommand, call, packagedExecutable } from "./packaged-app";
 
@@ -36,7 +37,7 @@ for (const kind of ["crab", "lfs"] as const) {
       const env: Record<string, string> = { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")), CRAB_CACHE_DIR: cache, AWS_ACCESS_KEY_ID: "invalid-ambient-access", AWS_SECRET_ACCESS_KEY: "invalid-ambient-secret", AWS_SESSION_TOKEN: "invalid-ambient-session", AWS_ENDPOINT_URL: "http://127.0.0.1:1", AWS_ENDPOINT_URL_S3: "http://127.0.0.1:1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "gitconfig") };
       delete env.GIT_DIR; delete env.GIT_WORK_TREE; delete env.GIT_INDEX_FILE;
       writeFileSync(env.GIT_CONFIG_GLOBAL, "");
-      let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+      let application: Awaited<ReturnType<typeof desktopApp.launch>> | undefined;
       let stderr = "";
       const runtimes: Array<{ repo_id: string; native_session_id: string | null }> = [];
       const epoch = (repoId: string) => runtimes.filter(runtime => runtime.repo_id === repoId).at(-1)?.native_session_id;
@@ -58,7 +59,7 @@ for (const kind of ["crab", "lfs"] as const) {
         return entries;
       };
       const launch = async (welcome = false) => {
-        application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
+        application = await desktopApp.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${profile}`], env });
         application.process().stderr?.on("data", bytes => { stderr = (stderr + bytes.toString()).slice(-32_000); });
         const page = await application.firstWindow();
         await page.exposeFunction("recordSdkRuntime", (runtime: typeof runtimes[number]) => runtimes.push(runtime));
@@ -206,7 +207,7 @@ for (const kind of ["crab", "lfs"] as const) {
           page = await launch();
           section = await settings();
           await expect(section.getByLabel("Cache limit in MiB", { exact: true })).toHaveValue("64");
-          const resources = await application!.evaluate(() => process.resourcesPath);
+          const resources = await application!.evaluate(() => process.cwd());
           const cli = path.join(resources, "agent", process.platform === "win32" ? "crab.exe" : "crab");
           const external = JSON.parse(execFileSync(cli, ["storage", "cache", "budget", "--max-bytes", "0", "--json"], { cwd: root, env, encoding: "utf8" })) as { data: { usage: { budget_bytes: number } } };
           expect(external.data.usage.budget_bytes).toBe(0);

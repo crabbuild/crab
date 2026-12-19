@@ -1,9 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { HeadlessEmulator } from "../electron/daemon/headless-emulator";
-import { registerTerminalSessionIpc } from "../electron/terminal-reattach";
-import type { DaemonClient } from "../electron/daemon/daemon-client";
-import type { createDaemonBridge } from "../electron/daemon/daemon-bridge";
-import type { TermRouter } from "../electron/term-router";
+import { HeadlessEmulator } from "../services/daemon/headless-emulator";
+import { registerTerminalSessionIpc } from "../services/terminal-reattach";
+import type { DaemonClient } from "../services/daemon/daemon-client";
+import type { createDaemonBridge } from "../services/daemon/daemon-bridge";
+import type { TermRouter } from "../services/term-router";
 
 it("replays an attached agent screen into the alternate buffer without clearing its content", async () => {
   const source = new HeadlessEmulator({ cols: 80, rows: 24 });

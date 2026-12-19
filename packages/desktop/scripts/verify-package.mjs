@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readlinkSync, statSync } from "node:fs";
 import path from "node:path";
-import { listPackage } from "@electron/asar";
+import { readdirSync } from "node:fs";
 
 const resources = path.resolve(process.argv[2]);
-const files = listPackage(path.join(resources, "app.asar")).map(file => file.replaceAll("\\", "/"));
+const files = readdirSync(resources, { recursive: true }).map(file => "/" + file).map(file => file.replaceAll("\\", "/"));
 assert.ok(files.includes("/dist/THIRD-PARTY-LICENSES.md"), "Missing bundled renderer licenses");
 assert.ok(!files.some(file => file.endsWith(".map")), "Packaged source maps");
 assert.ok(!files.includes("/node_modules/monaco-editor"), "Packaged a second copy of Monaco");

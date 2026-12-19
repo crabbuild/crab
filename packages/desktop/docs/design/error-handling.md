@@ -25,7 +25,7 @@ Agent Error (Rust)
     ├─ Serialized as JSON-RPC error response
     │
     ▼
-Main Process (Electron)
+Main Process (the desktop service)
     │
     ├─ Parsed from JSON-RPC error frame
     ├─ Wrapped as JavaScript Error with code + message
@@ -118,7 +118,7 @@ The agent binary enforces `#![deny(clippy::unwrap_used)]`. All code
 paths return `Result<T, AgentError>`. A panic in the agent would
 corrupt the stdio stream, so it is treated as a critical defect.
 
-## Main Process Layer (Electron)
+## Main Process Layer (the desktop service)
 
 ### Agent Communication Errors
 

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { socketAddress } from "../electron/daemon/socket-address";
+import { socketAddress } from "../services/daemon/socket-address";
 
 it("connects through the platform IPC transport for a control-file path", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "crab-ipc-"));

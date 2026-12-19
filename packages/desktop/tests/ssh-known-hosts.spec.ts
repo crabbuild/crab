@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { utils } from "ssh2";
-import { KnownHostsManager, createHostKeyVerifier, hostKeyFingerprint } from "../electron/ssh-known-hosts";
+import { KnownHostsManager, createHostKeyVerifier, hostKeyFingerprint } from "../services/ssh-known-hosts";
 
 function publicKey(): Buffer {
   const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });

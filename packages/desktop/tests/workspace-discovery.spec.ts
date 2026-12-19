@@ -6,7 +6,7 @@ import * as os from "node:os";
 import {
   discoverRepos,
   type DiscoveredRepo,
-} from "../electron/workspace-discovery";
+} from "../services/workspace-discovery";
 
 describe("workspace-discovery", () => {
   let tmpDir: string;

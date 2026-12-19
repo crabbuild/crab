@@ -8,7 +8,7 @@
 
 import clsx from "clsx";
 import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
-import type { TransferEntry } from "../../../electron/ssh-types";
+import type { TransferEntry } from "../../../services/ssh-types";
 
 // ── Helpers ──────────────────────────────────────────────────────
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { CapabilityNegotiator } from "../electron/ssh-capabilities";
-import type { RpcRouter } from "../electron/ssh-router";
+import { CapabilityNegotiator } from "../services/ssh-capabilities";
+import type { RpcRouter } from "../services/ssh-router";
 
 const capabilities = { protocol: 1, version: "2.0.0-alpha.1", methods: ["capabilities", "ping", "read_range", "file_materialize"] };
 

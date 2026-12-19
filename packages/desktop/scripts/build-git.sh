@@ -13,7 +13,7 @@ ext=
 credential=""
 case $(uname -s) in
   Darwin)
-    # Match Electron’s minimum macOS version even on a newer build host.
+    # Match the minimum macOS version even on a newer build host.
     export MACOSX_DEPLOYMENT_TARGET=13.0
     options+=(USE_HOMEBREW_LIBICONV= NEEDS_GOOD_LIBICONV=)
     credential=contrib/credential/osxkeychain/git-credential-osxkeychain

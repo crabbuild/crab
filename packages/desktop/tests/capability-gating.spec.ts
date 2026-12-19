@@ -11,8 +11,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { withRepositoryRuntimes } from "./repository-runtime-fixture";
-import { RemoteProvider } from "../electron/remote-provider";
-import { fullCapabilities, noCapabilities, type CapabilitySet } from "../electron/repo-capabilities";
+import { RemoteProvider } from "../services/remote-provider";
+import { fullCapabilities, noCapabilities, type CapabilitySet } from "../services/repo-capabilities";
 
 // ── Mock factories (same patterns as remote-provider-polling.spec.ts) ──
 
@@ -91,7 +91,7 @@ describe("LocalProvider capabilities", () => {
   it("returns all capabilities as true on non-Linux platforms", async () => {
     // LocalProvider.capabilities() returns fullCapabilities() with
     // canTrash adjusted for platform. We test the fullCapabilities()
-    // helper directly since LocalProvider requires Electron's shell module.
+    // helper directly since LocalProvider requires desktop's shell module.
     const caps = fullCapabilities();
 
     expect(caps.canEdit).toBe(true);

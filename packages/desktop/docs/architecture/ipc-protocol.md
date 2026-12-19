@@ -91,8 +91,8 @@ The agent speaks newline-delimited JSON-RPC 2.0 over stdio.
 
 ## Error Codes
 
-The Electron `crab:rpc` channel carries `{ ok: true, value }` or
-`{ ok: false, error: { message, code?, data? } }`. Electron serializes thrown
+The `crab:rpc` channel carries `{ ok: true, value }` or
+`{ ok: false, error: { message, code?, data? } }`. The service transport serializes thrown
 Errors as messages only. Preload preserves the plain rejection data across
 the context bridge, and `src/ipc.ts` reconstructs a renderer `Error` with its
 classification. Renderer callers use that common client; the agent NDJSON
@@ -117,10 +117,9 @@ the original native response supplies its acknowledged terminal result.
 
 ## IPC Whitelist (Preload)
 
-The preload script (`electron/preload.ts`) exposes a `window.crab`
-object via `contextBridge`. Only methods in the `ALLOWED_METHODS` set
-can be invoked from the renderer — unknown calls are rejected before
-reaching the main process.
+The bundled bridge (`services/preload.ts`) exposes the `window.crab` API.
+A private loopback WebSocket carries calls and events to registered handlers.
+The host rejects unregistered channels before dispatch.
 
 Categories of allowed methods:
 
@@ -319,7 +318,7 @@ replayed nor served as stale cache results during reconnection.
 Native Git commands inherit the request's selected storage identity, including
 status and diff commands that invoke clean filters. They do not change the
 agent's process environment. Background work must retain its own request scope.
-Inspection suppresses Git's optional index-cache writes, matching the Electron
+Inspection suppresses Git's optional index-cache writes, matching the desktop
 inspection owner. Mandatory staging/commit locks and verified stat publication
 remain enabled.
 `git_add_paths` and `git_reset_paths` require a nonempty literal selection;

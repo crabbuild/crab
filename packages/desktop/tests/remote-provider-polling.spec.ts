@@ -10,7 +10,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { withRepositoryRuntimes } from "./repository-runtime-fixture";
-import { RemoteProvider } from "../electron/remote-provider";
+import { RemoteProvider } from "../services/remote-provider";
 
 // ── Mock factories ───────────────────────────────────────────────
 

@@ -12,7 +12,7 @@ import {
   type LiveSessionInfo,
   type HandoffSessionEntry,
   type HandoffSnapshot,
-} from "../electron/daemon/fd-handoff";
+} from "../services/daemon/fd-handoff";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -483,13 +483,13 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   type CreateOrAttachResult,
-} from "../electron/daemon/protocol";
+} from "../services/daemon/protocol";
 
 // Path to the compiled daemon entry point
 const DAEMON_MAIN_CJS = path.join(
   __dirname,
   "..",
-  "dist-electron",
+  "dist-services",
   "daemon",
   "daemon-main.cjs",
 );
@@ -609,7 +609,6 @@ function spawnSuccessor(opts: {
       detached: false,
       env: {
         ...process.env,
-        ELECTRON_RUN_AS_NODE: "1",
       },
     },
   );

@@ -9,7 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import clsx from "clsx";
 import { ArrowDownCircle, ArrowUpCircle, Inbox, Trash2 } from "lucide-react";
 import { useCallback, useMemo } from "react";
-import type { TransferEntry, TransferStatus } from "../../../electron/ssh-types";
+import type { TransferEntry, TransferStatus } from "../../../services/ssh-types";
 import { useTransferSelection } from "../../hooks/useTransferSelection";
 import type { SshEnhancedAction } from "../../state/ssh-enhanced-state";
 import { TransferBatchBar } from "./TransferBatchBar";
