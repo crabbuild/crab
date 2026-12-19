@@ -37,6 +37,7 @@ interface Source {
 }
 interface Summary extends Source {
   id: string;
+  trigger: "push" | "workflow_dispatch";
   status: string;
   execution_enabled: boolean;
 }
@@ -51,11 +52,16 @@ interface Job {
   needs: string[];
 }
 interface Detail {
-  run: Source;
+  run: Source & { push: { previous: string | null } | null };
   status: string;
   jobs?: Job[];
   executor_jobs?: string[];
   execution_enabled: boolean;
+}
+interface Preview {
+  commit: string;
+  plan_digest: string;
+  jobs: Job[];
 }
 function active(status: string) {
   return ["queued", "executing", "pending", "cancelling"].includes(status);
@@ -122,11 +128,12 @@ function Dispatch({
   commit,
 }: Props & { workflow: WorkflowFile; commit: string }) {
   const [inputs, setInputs] = useState("{}");
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<"plan" | "dispatch">();
+  const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState<string>();
   const [submission, setSubmission] = useState<string>();
   const capture = useRequestLifetime({ scope: repo.id, route: true });
-  async function dispatch() {
+  async function submit(action: "plan" | "dispatch") {
     let values: unknown;
     try {
       values = JSON.parse(inputs);
@@ -138,25 +145,31 @@ function Dispatch({
       return;
     }
     const lifetime = capture();
-    setPending(true);
+    setPending(action);
+    setPreview(undefined);
     setError(undefined);
-    // Retry a lost response with the original submission and frozen inputs.
-    const id = submission ?? crypto.randomUUID();
-    setSubmission(id);
     try {
+      // A preview must never allocate a submission or change a retry identity.
+      const id =
+        action === "dispatch" ? (submission ?? crypto.randomUUID()) : undefined;
+      if (id) setSubmission(id);
       const file = encodeURIComponent(
         workflow.path.slice(".github/workflows/".length),
       );
       const response = await lifetime.fetch(
-        endpoint(repo, `actions/workflows/${file}/dispatch`),
+        endpoint(repo, `actions/workflows/${file}/${action}`),
         {
           method: "POST",
           headers: headers(repo, csrf),
-          body: JSON.stringify({
-            submission_id: id,
-            expected_commit: commit,
-            inputs: values,
-          }),
+          body: JSON.stringify(
+            action === "plan"
+              ? { event: "workflow_dispatch", inputs: values }
+              : {
+                  submission_id: id,
+                  expected_commit: commit,
+                  inputs: values,
+                },
+          ),
         },
       );
       if (response.status === 422) {
@@ -173,6 +186,7 @@ function Dispatch({
         return;
       }
       if (!response.ok) {
+        if (action === "plan") throw new Error();
         if (response.status < 500) setSubmission(undefined);
         setError(
           response.status === 409
@@ -183,6 +197,17 @@ function Dispatch({
         );
         return;
       }
+      if (action === "plan") {
+        const plan: Preview = await lifetime.read(() => response.json());
+        if (plan.commit !== commit) {
+          setError(
+            "The default branch moved. Refresh to preview its latest commit.",
+          );
+          return;
+        }
+        setPreview(plan);
+        return;
+      }
       const result: { run: { key: { run: string } } } = await lifetime.read(
         () => response.json(),
       );
@@ -190,17 +215,19 @@ function Dispatch({
     } catch {
       if (lifetime.current())
         setError(
-          "Submission unconfirmed. Retry this request to recover the same run.",
+          action === "plan"
+            ? "Could not preview this workflow. No run was submitted."
+            : "Submission unconfirmed. Retry this request to recover the same run.",
         );
     } finally {
-      if (lifetime.current()) setPending(false);
+      if (lifetime.current()) setPending(undefined);
     }
   }
   return (
     <div className="grid gap-3 border-t p-4">
       <p className="text-sm">
         Dispatch on the default branch at <code>{commit.slice(0, 8)}</code>.
-        Execution requires an approved runner for this commit and plan.
+        Execution requires a runner approved for this source and plan.
       </p>
       <label className="grid gap-1 text-sm">
         Workflow inputs (JSON)
@@ -208,8 +235,12 @@ function Dispatch({
           className="font-mono"
           spellCheck={false}
           value={inputs}
-          disabled={!!submission || pending}
-          onChange={(e) => setInputs(e.target.value)}
+          disabled={!!submission || !!pending}
+          onChange={(e) => {
+            setPreview(undefined);
+            setError(undefined);
+            setInputs(e.target.value);
+          }}
         />
       </label>
       {error && (
@@ -217,17 +248,49 @@ function Dispatch({
           {error}
         </p>
       )}
-      <Button
-        disabled={pending}
-        className="justify-self-start"
-        onClick={dispatch}
-      >
-        {pending
-          ? "Submitting…"
-          : submission
-            ? "Retry submission"
-            : "Run workflow"}
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={!!pending} onClick={() => submit("dispatch")}>
+          {pending === "dispatch"
+            ? "Submitting…"
+            : submission
+              ? "Retry submission"
+              : "Run workflow"}
+        </Button>
+        {!submission && (
+          <Button
+            variant="outline"
+            disabled={!!pending}
+            onClick={() => submit("plan")}
+          >
+            {pending === "plan" ? "Planning…" : "Preview jobs"}
+          </Button>
+        )}
+      </div>
+      {preview && (
+        <section
+          aria-label="Job preview"
+          className="grid min-w-0 gap-2 border-t pt-3 text-xs"
+        >
+          <p role="status">Preview only. No run was submitted.</p>
+          <ul className="grid gap-2">
+            {preview.jobs.map((job) => (
+              <li key={job.id} className="grid gap-0.5 wrap-anywhere">
+                <strong>{job.id}</strong>
+                <span className="text-muted-foreground">{job.runner}</span>
+                {job.needs.length > 0 && (
+                  <span>Needs {job.needs.join(", ")}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+          <details>
+            <summary className="cursor-pointer">Plan digest</summary>
+            <code className="mt-1 block break-all select-all">
+              {preview.plan_digest}
+            </code>
+          </details>
+        </section>
+      )}
     </div>
   );
 }
@@ -323,6 +386,9 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                           <strong className="truncate text-sm">
                             {r.path.split("/").at(-1)}
                           </strong>
+                          <span className="text-xs text-muted-foreground">
+                            {r.trigger === "push" ? "Push" : "Manual dispatch"}
+                          </span>
                           <Revision source={r} />
                         </div>
                         <div className="grid gap-1">
@@ -418,6 +484,9 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                   <h2 className="wrap-anywhere text-lg font-semibold">
                     {data.run.path}
                   </h2>
+                  <span className="text-xs text-muted-foreground">
+                    {data.run.push ? "Push" : "Manual dispatch"}
+                  </span>
                   <Revision source={data.run} />
                 </div>
                 <Status
