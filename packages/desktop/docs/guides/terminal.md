@@ -37,11 +37,29 @@ The terminal detects the user's login shell:
 - Falls back to `/bin/zsh` (macOS) or `/bin/bash` (Linux)
 - Inherits the user's shell configuration (`.zshrc`, `.bashrc`)
 
+### CLI agents and custom commands
+
+Open a local repository and choose the arrow beside **Terminal** in the top
+bar. Under **Agent CLIs**, select **Claude Code → Launch Claude Code** or
+**OpenAI Codex → Launch OpenAI Codex**. The new tab starts in that checkout.
+Inside Terminal, the arrow beside **+** starts a preset in the current pane
+and uses its tracked directory when available.
+
+Install and sign in to each CLI separately. **Refresh CLI list** checks local
+executables again. Existing executable overrides, additional arguments,
+environment variables and disabled entries apply to these launches. Each CLI
+runs interactively in its shell and controls its own permissions and network
+access. Use the CLI's own resume options to continue an earlier conversation.
+
+Use **Add custom command** for other tools, shell aliases, or a specific set
+of flags. Custom commands, working directories and environment variables are
+saved locally in plain text. Keep credentials in the CLI's own credential store.
+
 ### Terminal Modes
 
 Use the mode menu beside **New terminal** to choose the lifetime of new tabs,
-splits and shell selections. **Normal** is the default;
-existing tabs keep their mode. `CRAB_PTY_MODE=daemon` explicitly selects a
+splits, presets and shell selections. **Normal** is the default.
+Existing tabs keep their mode. `CRAB_PTY_MODE=daemon` explicitly selects a
 daemon default.
 
 | Mode | Owner | Closing the tab | Closing Crab |
@@ -89,7 +107,7 @@ Configurable scrollback buffer:
 
 ### Session Recovery
 
-Ordinary local terminals run in the PTY daemon. A command started in
+Local terminals in **Daemon** mode run in the PTY daemon. A command started in
 one of these shells continues when the app closes or updates. Reopening the
 repository attaches to the same process. If an update removes the older app bundle,
 existing terminals keep their daemon and new terminals use the current runtime.

@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { TerminalView, type SshTerminalRequest } from "../views/TerminalView";
+import type { StartupCommand } from "../lib/terminal-presets";
 import type { OpenRepo } from "../state";
 
 // --- Memory API typing (Chrome/Electron only) ---
@@ -32,6 +33,8 @@ const MEMORY_PRESSURE_THRESHOLD = 0.8;
 // --- Types ---
 
 export interface TerminalKeepAliveProps {
+  startupRequest?: StartupCommand | null;
+  onStartupRequestHandled?: () => void;
   sshRequest?: SshTerminalRequest | null;
   onSshRequestHandled?: () => void;
   /** All open repos in the store. */
@@ -67,7 +70,7 @@ export interface TerminalKeepAliveHandle {
  * Repository IDs change on workspace reopen, so they cannot own terminal lifetime.
  */
 export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKeepAliveProps>(
-  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, sshRequest, onSshRequestHandled }, ref) {
+  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
     // LRU order: index 0 = most recently used, last = least recently used.
     const [lruOrder, setLruOrder] = useState<string[]>([]);
 
@@ -274,6 +277,8 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 repo={repo}
                 persistenceKey={repo.path ?? repo.repo_id}
                 visible={isActive}
+                startupRequest={isActive ? startupRequest : null}
+                onStartupRequestHandled={onStartupRequestHandled}
                 sshRequest={isActive ? sshRequest : null}
                 onSshRequestHandled={onSshRequestHandled}
               />

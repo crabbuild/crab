@@ -30,7 +30,7 @@ export interface LeafTab {
   title: string;
   shell: string;
   cwd?: string;
-  startupCommand?: string;
+  presetName?: string;
   resolvedSessionType?: "daemon" | "in-process";
   sshRemote?: {
     profileId: string;

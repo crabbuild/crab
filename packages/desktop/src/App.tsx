@@ -40,6 +40,7 @@ import {
 } from "./state";
 import { SettingsView } from "./views/SettingsView";
 import { SshView } from "./views/SshView";
+import type { StartupCommand } from "./lib/terminal-presets";
 import type { SshTerminalRequest } from "./views/TerminalView";
 import { WorkspaceDashboardView } from "./views/WorkspaceDashboardView";
 
@@ -150,6 +151,7 @@ function Shell() {
   const [terminalRepoId, setTerminalRepoId] = useState<string | null>(null);
   const terminalActive = active != null && terminalRepoId === active.repo_id;
   const [terminalActivated, setTerminalActivated] = useState(false);
+  const [startup, setStartup] = useState<{ repoId: string; preset: StartupCommand } | null>(null);
   const [sshTerminalRequest, setSshTerminalRequest] = useState<SshTerminalRequest | null>(null);
   const openTerminal = useCallback(() => {
     window.dispatchEvent(new CustomEvent("crab:open-terminal"));
@@ -558,6 +560,11 @@ function Shell() {
         onShowOverview={() => window.dispatchEvent(new CustomEvent("crab:show-repository-overview"))}
         terminalActive={terminalActive}
         onOpenTerminal={openTerminal}
+        onSpawnAgentTerminal={preset => {
+          if (!active?.path) return;
+          setStartup({ repoId: active.repo_id, preset });
+          openTerminal();
+        }}
         activityDrawerOpen={drawerOpen}
         onToggleActivityDrawer={() => setDrawerOpen((value) => !value)}
         workspaceName={workspaceActive ? (getActiveWorkspace(state)?.name ?? null) : null}
@@ -599,6 +606,8 @@ function Shell() {
                 repos={state.repos}
                 activeRepoId={terminalActive ? (active?.repo_id ?? null) : null}
                 maxKeptAlive={effectiveKeepAliveLimit}
+                startupRequest={startup?.repoId === active?.repo_id ? startup?.preset : null}
+                onStartupRequestHandled={() => setStartup(null)}
                 sshRequest={sshTerminalRequest}
                 onSshRequestHandled={() => setSshTerminalRequest(null)}
               />

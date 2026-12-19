@@ -73,6 +73,8 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { StartupCommand } from "../lib/terminal-presets";
+import { PresetDropdown } from "../components/PresetDropdown";
 import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
 import { SplitTreeRenderer } from "../components/SplitTreeRenderer";
 import { TerminalBookmarksPanel } from "../components/TerminalBookmarks";
@@ -176,6 +178,8 @@ export interface SshTerminalRequest {
 
 interface Props {
   persistenceKey: string;
+  startupRequest?: StartupCommand | null;
+  onStartupRequestHandled?: () => void;
   sshRequest?: SshTerminalRequest | null;
   onSshRequestHandled?: () => void;
   repo: OpenRepo;
@@ -224,6 +228,7 @@ interface TermInstance {
 
 /** Saved terminal profile. */
 interface TermProfile {
+  startupCommand?: string;
   name: string;
   shell: string;
   cwd?: string;
@@ -312,14 +317,16 @@ const ptyIpc = {
     extraEnv?: Record<string, string>,
     sessionType?: "daemon" | "in-process",
     ownerPath?: string,
+    startupCommand?: string,
   ) =>
-    (window.crab as any).termSpawn({
+    window.crab.termSpawn({
+      startupCommand,
       cwd,
       shell,
       env: extraEnv,
       ownerPath,
       sessionType,
-    }) as Promise<{ id: string; resolvedSessionType?: "daemon" | "in-process" }>,
+    }),
   write: (id: string, data: string) =>
     (window.crab as any).termWrite(id, data) as Promise<void>,
   resize: (id: string, cols: number, rows: number) =>
@@ -515,7 +522,7 @@ function savePasteGuardConfig(config: PasteGuardConfig) {
  * - Export output (text / HTML)
  * - Copy all output, rename tabs, search, context menu
  */
-export function TerminalView({ repo, persistenceKey, visible = true, defaultSessionType, sshRequest, onSshRequestHandled }: Props) {
+export function TerminalView({ repo, persistenceKey, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
   const initialLeaf = createLeaf();
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
   const [activePaneId, setActivePaneId] = useState(initialLeaf.id);
@@ -947,7 +954,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   // must leave the pane empty rather than immediately replacing its process.
   const spawningRef = useRef(false);
   useEffect(() => {
-    if (!initialRestoreComplete || !visible || sshRequest) return;
+    if (!initialRestoreComplete || !visible || startupRequest || sshRequest) return;
     const activeLeaf = findLeaf(splitTree, activePaneId);
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
@@ -957,7 +964,23 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [splitTree, activePaneId, initialRestoreComplete, visible, sshRequest]);
+  }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest]);
+
+  // A top-bar launch owns the initial tab. Wait for layout recovery so a late
+  // restore cannot discard the requested session or open a second shell.
+  useEffect(() => {
+    if (!startupRequest || !visible || !initialRestoreComplete) return;
+    const leaf = findLeaf(splitTreeRef.current, activePaneId) ?? getAllLeaves(splitTreeRef.current)[0];
+    if (!leaf) return;
+    spawningRef.current = true;
+    void spawnTab(leaf.id, undefined, {
+      name: startupRequest.name, shell: "", cwd: startupRequest.cwd ?? repo.path,
+      env: startupRequest.env, startupCommand: startupRequest.command,
+    }).finally(() => { spawningRef.current = false; });
+    onStartupRequestHandled?.();
+    // Only a new request or completed restore should trigger a launch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startupRequest, visible, initialRestoreComplete]);
 
   // App queues this request until the active global terminal has mounted.
   // Hidden repository terminals must never consume another terminal's request.
@@ -1024,7 +1047,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       ...(profile?.env || {}),
     };
     try {
-      const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey);
+      const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
       pendingSpawnPaneIdsRef.current.delete(paneId);
       persistenceReadyRef.current = true;
@@ -1033,12 +1056,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         profile?.name ||
         (shellPath ? (shellPath.split("/").pop() ?? "shell") : "zsh");
       const title = profile?.name || `${shellName} ${tabCounter.current}`;
-      const tab: TermTab = { id, title, shell: shellPath ?? "", cwd, resolvedSessionType };
-      // Mark this terminal as pending startup so the first data clears the loading indicator.
+      // Only the display name belongs in the tab. Reopening a dead session
+      // must never replay a startup command or its environment overrides.
+      const tab: LeafTab = {
+        id, title, shell: shellPath ?? "", cwd, resolvedSessionType,
+        presetName: profile?.startupCommand ? profile.name : undefined,
+      };
       setSplitTree((prev) =>
         updateLeaf(prev, paneId, (leaf) => ({
           ...leaf,
-          tabs: [...leaf.tabs, tab as LeafTab],
+          tabs: [...leaf.tabs, tab],
           activeTab: id,
         })),
       );
@@ -3171,7 +3198,7 @@ function TerminalPane({
         if (currentCwd && currentCwd !== lastCwd) {
           lastCwdRef.current.set(tab.id, currentCwd);
           // Only update if we're not currently showing a duration indicator.
-          if (!durationTimerRef.current.has(tab.id)) {
+          if (!durationTimerRef.current.has(tab.id) && (!tab.presetName || currentDuration !== null)) {
             const basename = currentCwd.split("/").filter(Boolean).pop() ?? currentCwd;
             onUpdateTabTitle(tab.id, basename);
           }
@@ -3249,6 +3276,12 @@ function TerminalPane({
           onCloseTab={onKillTab}
         />
         <div className="ml-auto flex shrink-0 items-center gap-1 px-1">
+          <PresetDropdown
+            onSpawnPlain={() => onSpawnTab()}
+            onSelect={preset => onSpawnTab(undefined, {
+              name: preset.name, shell: "", cwd: preset.cwd, env: preset.env, startupCommand: preset.command,
+            })}
+          />
           <Toggle
             size="icon-xs"
             pressed={scrollLocked}
@@ -3564,6 +3597,7 @@ function TerminalPane({
 
       {/* Scroll to bottom button */}
       <TerminalStatusBar
+        presetName={pane.tabs.find(tab => tab.id === pane.activeTab)?.presetName}
         shellName={pane.tabs.find((t) => t.id === pane.activeTab)?.shell?.split("/").pop() ?? "zsh"}
         cwd={trackedCwd}
         shellIntegration={

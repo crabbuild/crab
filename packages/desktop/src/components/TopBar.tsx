@@ -9,7 +9,9 @@ import {
 import clsx from "clsx";
 import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { type StartupCommand } from "../lib/terminal-presets";
 import { OpenRepo, WorkspaceRepoEntry, useStore } from "../state";
+import { TerminalPresetMenu } from "./PresetDropdown";
 
 interface Props {
   /** Whether the outer Repositories sidebar is visible. */
@@ -30,6 +32,8 @@ interface Props {
   onShowOverview: () => void;
   activityDrawerOpen: boolean;
   onToggleActivityDrawer: () => void;
+  /** Called when user selects an agent preset from the dropdown. */
+  onSpawnAgentTerminal?: (cmd: StartupCommand) => void;
   /** Workspace name (when a workspace is active). */
   workspaceName?: string | null;
   /** All repos in the active workspace (for the dropdown switcher). */
@@ -71,6 +75,7 @@ export function TopBar({
   onShowOverview,
   activityDrawerOpen,
   onToggleActivityDrawer,
+  onSpawnAgentTerminal,
   workspaceName,
   workspaceRepos,
   activeWorkspaceRelativePath,
@@ -87,6 +92,8 @@ export function TopBar({
   // Workspace repo dropdown state.
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
+
+  // Close workspace dropdown on outside click.
 
   // Update the window title to reflect the active repo/worktree context.
   useEffect(() => {
@@ -330,16 +337,59 @@ export function TopBar({
             </span>
           )}
         </Button>
-        <Button
-          variant="outline"
-          className={clsx("text-xs", terminalActive && "border-primary text-primary")}
-          onClick={onOpenTerminal}
-          title="Open Terminal (⌃`)"
-        >
-          <Terminal size={14} />
-          Terminal
-        </Button>
+        <TerminalSplitButton
+          terminalActive={terminalActive}
+          onOpenTerminal={onOpenTerminal}
+          onSpawnAgentTerminal={activeRepo?.path ? onSpawnAgentTerminal : undefined}
+        />
       </div>
     </header>
+  );
+}
+
+// --- Terminal Split Button with Agent Dropdown ---
+
+interface TerminalSplitButtonProps {
+  terminalActive: boolean;
+  onOpenTerminal: () => void;
+  onSpawnAgentTerminal?: (cmd: StartupCommand) => void;
+}
+
+function TerminalSplitButton({
+  terminalActive,
+  onOpenTerminal,
+  onSpawnAgentTerminal,
+}: TerminalSplitButtonProps) {
+  return (
+    <div className="inline-flex">
+      <Button
+        variant="outline"
+        className={clsx(
+          "text-xs",
+          onSpawnAgentTerminal && "rounded-r-none border-r-0",
+          terminalActive && "border-primary text-primary",
+        )}
+        onClick={onOpenTerminal}
+        title="Open Terminal (⌃`)"
+      >
+        <Terminal size={14} />
+        Terminal
+      </Button>
+      {onSpawnAgentTerminal && <TerminalPresetMenu
+        onSpawnPlain={onOpenTerminal}
+        onSelect={onSpawnAgentTerminal}
+      >
+        <Button
+          variant="outline"
+          className={clsx(
+            "rounded-l-none border-l-0 px-1.5",
+            terminalActive && "border-primary text-primary",
+          )}
+          aria-label="Terminal options"
+        >
+          <ChevronDown size={10} />
+        </Button>
+      </TerminalPresetMenu>}
+    </div>
   );
 }

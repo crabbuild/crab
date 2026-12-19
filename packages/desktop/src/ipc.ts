@@ -701,6 +701,8 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termAgentList: () => Promise<import("../electron/terminal-agent-command").DetectedAgent[]>;
+      termAgentCommand: (type: string, args: string[]) => Promise<{ command: string; env?: Record<string, string> }>;
       termSpawn: {
         // New object-based overload
         (opts: {

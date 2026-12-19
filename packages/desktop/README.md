@@ -7,6 +7,12 @@ the matching Crab CLI for writes, hydration, and workflow runs.
 The package includes the CLI, Git LFS, Git remote helper, NFS helper, and agent. An older
 CLI on the user's PATH cannot override the bundled runtime.
 
+## Terminal shortcuts
+
+Use the arrow beside **Terminal** to launch installed CLIs such as Claude Code
+and Codex in the current checkout. The [terminal guide](docs/guides/terminal.md)
+covers custom commands and session recovery.
+
 ## Crab Server as a Git remote
 
 Desktop works in a local checkout. Open an existing folder or choose **Clone

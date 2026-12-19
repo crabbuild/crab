@@ -17,6 +17,7 @@ import { FileTransfers, isFileTransfer } from "./file-transfers";
 import { MediaResources } from "./media";
 import { registerAppShutdown } from "./app-shutdown";
 import { StorageConnections } from "./storage-connections";
+import { registerTerminalAgentCommand } from "./terminal-agent-command";
 import { nativeBinaries, withGitLfs } from "./native-binaries";
 import { loadEnvGlobal,loadEnvLayered } from "./env-loader";
 import { getUserShellBaseEnv } from "./env/userShellEnv";
@@ -845,6 +846,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     if (process.platform === "darwin") return "/bin/zsh";
     return process.env.SHELL || "/bin/bash";
   }
+
+  registerTerminalAgentCommand(ipcMain, getDefaultShell);
 
   // --- Detect the user's real login shell environment ---
   //

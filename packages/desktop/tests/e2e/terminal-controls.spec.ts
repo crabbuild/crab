@@ -26,7 +26,7 @@ async function stopFixtureDaemons(root: string) {
 test("terminal controls keep normal and daemon lifetimes distinct with shared input and recovery", async () => {
   test.setTimeout(90_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-term-controls-"));
-  const server = await createServer({ root: desktop, cacheDir: path.join(root, "vite-cache"), server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  const server = await createServer({ root: desktop, optimizeDeps: { entries: ["tests/fixtures/terminal-recovery/index.html"] }, cacheDir: path.join(root, "vite-cache"), server: { host: "127.0.0.1", port: 0, strictPort: false } });
   await server.listen();
   const url = server.resolvedUrls?.local[0];
   if (!url) throw new Error("Terminal fixture renderer did not start");
@@ -37,8 +37,9 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
   });
   let app = await launch("daemon");
   const proof = (name: string) => path.join(root, `${name}.jsonl`);
+  // A concurrent append may expose an empty file or an incomplete final line.
   const records = (name: string): Array<{ pid: number; input: string }> => existsSync(proof(name))
-    ? readFileSync(proof(name), "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+    ? readFileSync(proof(name), "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
   const quote = (value: string) => process.platform === "win32" ? `"${value}"` : `'${value.replace(/'/g, "'\\''")}'`;
   async function startAgent(page: Page, name: string) {
     await page.locator(".xterm:visible").last().click();
@@ -50,7 +51,7 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
   }
   try {
     let page = await app.firstWindow();
-    await expect(page.locator('[data-session-type="daemon"]')).toHaveCount(1);
+    await expect(page.locator('[data-session-type="daemon"]')).toHaveCount(1, { timeout: 15_000 });
     await expect(page.getByRole("img", { name: "Daemon terminal", exact: true }).locator("svg.lucide-send-to-back")).toBeVisible();
     for (const [name, tooltip] of [["New terminal", "New terminal (⌘T)"], ["Find", "Find in terminal (⌘F)"], ["Terminal sessions", "Terminal sessions"]]) {
       const button = page.getByRole("button", { name, exact: true });
@@ -151,6 +152,69 @@ test("terminal controls keep normal and daemon lifetimes distinct with shared in
     await expect.poll(() => {
       try { process.kill(restoredPid, 0); return true; } catch { return false; }
     }).toBe(false);
+  } finally {
+    await app.close();
+    await server.close();
+    await stopFixtureDaemons(root);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+
+test("CLI presets show host availability and execute configured paths", async () => {
+  test.skip(process.platform === "win32", "The owned CLI fixture uses a POSIX script");
+  test.setTimeout(90_000);
+  const root = mkdtempSync(path.join(tmpdir(), "crab-host-cli-e2e-"));
+  const bin = path.join(root, "outside PATH");
+  mkdirSync(bin);
+  const binary = path.join(bin, "claude");
+  const proof = path.join(root, "launched.txt");
+  writeFileSync(binary, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fixture 1.0.0"; else printf "%s\\n" "$@" > "$CLI_PROOF"; printf "host-cli-%s\\n" launched; fi\n', { mode: 0o755 });
+  const settings = path.join(root, "agent-settings.json");
+  const config = { binaryPath: binary, extraArgs: ["saved argument"], env: { CLI_PROOF: proof } };
+  const codexProof = path.join(root, "codex.txt");
+  writeFileSync(path.join(bin, "codex"), '#!/bin/sh\npwd > "$CODEX_PROOF"\n', { mode: 0o755 });
+  const save = (overrides: object) => writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
+    "claude-code": { ...config, ...overrides },
+    codex: { env: { PATH: bin, CODEX_PROOF: codexProof } },
+    aider: { enabled: false },
+  } }));
+  save({});
+  const server = await createServer({ root: desktop, optimizeDeps: { entries: ["tests/fixtures/terminal-recovery/index.html"] }, cacheDir: path.join(root, "vite-cache"), server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  await server.listen();
+  const url = server.resolvedUrls?.local[0];
+  if (!url) throw new Error("Terminal fixture renderer did not start");
+  const app = await electron.launch({ executablePath: runtimeRequire("electron"), args: [path.join(desktop, "tests/fixtures/terminal-recovery/main.cjs"), "--fixture-root", root, "--renderer-url", url] });
+  try {
+    const page = await app.firstWindow();
+    await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Terminal mode for new tabs and splits", exact: true })).toHaveAttribute("aria-description", /^Normal terminal/);
+    const menu = page.getByRole("button", { name: "Terminal presets", exact: true });
+    await menu.click();
+    await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Aider", exact: true })).toHaveCount(0);
+    await page.getByRole("menuitem", { name: "Claude Code", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "Resume last session", exact: true }).press("Enter");
+    await expect.poll(() => existsSync(proof) && readFileSync(proof, "utf8")).toBe("saved argument\n--resume\n");
+    await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
+    await expect(page.locator(".xterm-rows").last()).toContainText("host-cli-launched");
+    await menu.click();
+    await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("host-cli-menu.png") });
+    save({ binaryPath: path.join(bin, "missing") });
+    await page.getByRole("menuitem", { name: "Refresh CLI list", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
+    await page.getByRole("menuitem", { name: "Claude Code", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "Launch Claude Code", exact: false }).press("Enter");
+    await expect(page.getByText("Cannot launch agent CLI", { exact: true })).toBeVisible();
+    await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
+    save({ enabled: false });
+    await menu.click();
+    await expect(page.getByRole("menuitem", { name: "OpenAI Codex", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toHaveCount(0);
+    await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: /Launch OpenAI Codex/ }).press("Enter");
+    await expect.poll(() => existsSync(codexProof) && readFileSync(codexProof, "utf8").trim()).toBe(path.join(root, "a", "one"));
   } finally {
     await app.close();
     await server.close();

@@ -17,6 +17,7 @@ import { formatDuration } from "../lib/terminal-shell-integration";
 
 interface Props {
   shellName: string;
+  presetName?: string;
   cwd: string | null;
   shellIntegration: ShellIntegrationState | null;
   scrollbackLines: number;
@@ -28,6 +29,7 @@ interface Props {
 
 export function TerminalStatusBar({
   shellName,
+  presetName,
   cwd,
   shellIntegration,
   scrollbackLines,
@@ -76,6 +78,10 @@ export function TerminalStatusBar({
         <TerminalIcon size={9} />
         <span>{shellName}</span>
       </Button>
+
+      {presetName && shellIntegration?.lastCommandDuration == null && (
+        <span className="truncate text-primary" title="Terminal preset">{presetName}</span>
+      )}
 
       {/* CWD */}
       <Button

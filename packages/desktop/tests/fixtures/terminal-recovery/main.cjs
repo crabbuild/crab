@@ -17,6 +17,9 @@ const daemonEntry = entryArg < 0 ? path.join(desktop, 'dist-electron/daemon/daem
 const urlArg = process.argv.indexOf('--renderer-url');
 const rendererUrl = (urlArg < 0 ? 'http://127.0.0.1:5178' : process.argv[urlArg + 1]).replace(/\/$/, '');
 if (!root || root === process.argv[0]) throw new Error('Pass an isolated --fixture-root');
+process.env.CRAB_DESKTOP_SETTINGS_PATH = path.join(root, 'agent-settings.json');
+const { registerTerminalAgentCommand } = require(path.join(desktop, 'dist-electron/terminal-agent-command.cjs'));
+registerTerminalAgentCommand(ipcMain, () => process.env.SHELL || '/bin/sh');
 app.setPath('userData', path.join(root, 'profile'));
 let win;
 app.whenReady().then(async () => {

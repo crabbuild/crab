@@ -352,6 +352,8 @@ contextBridge.exposeInMainWorld("crab", {
   // Legacy positional shim (kept until all call sites migrate):
   //   termSpawn(cwd, shell?, extraEnv?, startupCommand?)
   //   → same return type
+  termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),
+  termAgentCommand: (type: string, args: string[]) => ipcRenderer.invoke("crab:term-agent-command", type, args),
   termSpawn: (
     cwdOrOpts:
       | string
