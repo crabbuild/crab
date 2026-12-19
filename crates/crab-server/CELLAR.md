@@ -335,6 +335,10 @@ container ID and a disarm byte. The guard must acknowledge startup before
 submission. Worker death closes the pipe. The surviving guard then requests
 SIGKILL for that ID and retries engine failures every three seconds.
 It never deletes a container, renews a lease or changes the ledger.
+If the guard exits first, the worker refuses further renewals and
+requests a stop for the bound container immediately. The worker checks
+the original guard identity before disarming a timer. A late process
+exit cannot disarm the next lease.
 Reserve one process per active allocation. Keep clocks synchronized.
 Stopping the entire service control group can also stop its guards.
 Simultaneous loss of both processes or the host requires external fencing.

@@ -28,7 +28,7 @@ fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated Linux runsc qualification daemon"]
 async fn host_stops_sandbox_without_guest_or_parent_progress() {
-    use crate::tests::actions::image;
+    use crate::tests::actions::{docker, image};
     use ed25519_dalek::{Signer, SigningKey};
     let key = SigningKey::from_bytes(&rand::random());
     let runner = image("crab-runsc-probe");
@@ -41,36 +41,29 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     let guard = Watchdog::install("a".repeat(64), key.verifying_key(), &runner, &fence, arch)
         .await
         .unwrap();
-    let scope = format!("ActionSandbox:{}", uuid::Uuid::now_v7());
-    let docker = |args: &[&str]| {
-        let output = std::process::Command::new("docker")
-            .args(["--host", "unix:///var/run/docker.sock"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    // A stop can be retried after a lost reply. Never restart that same
+    // container for another lease, even after observing its exit.
+    let start = || {
+        let scope = format!("ActionSandbox:{}", uuid::Uuid::now_v7());
+        // No collector or agent exists in this sandbox. Only the host can stop it.
+        let id = docker(&[
+            "run",
+            "-d",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--runtime=runsc",
+            "--label",
+            "cellar.class=ActionSandbox",
+            "--label",
+            &format!("cellar.cell={scope}"),
+            "--entrypoint",
+            "/bin/sleep",
+            &runner,
+            "120",
+        ]);
+        (scope, id)
     };
-    // No collector or agent exists in this sandbox. Only the host can stop it.
-    let id = docker(&[
-        "run",
-        "-d",
-        "--network=none",
-        "--cap-drop=ALL",
-        "--runtime=runsc",
-        "--label",
-        "cellar.class=ActionSandbox",
-        "--label",
-        &format!("cellar.cell={scope}"),
-        "--entrypoint",
-        "/bin/sleep",
-        &runner,
-        "120",
-    ]);
+    let (scope, id) = start();
     let until = unix_now_ms().unwrap() + 4000;
     let sign = |scope: &str, until: i64| {
         let message = format!("crab/actions/lease/v1/{scope}/{until}");
@@ -88,7 +81,37 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         "{{.State.Running}} {{.State.ExitCode}}",
         &id,
     ]);
-    docker(&["start", &id]);
+    docker(&["rm", "-f", &id]);
+    let (scope, id) = start();
+    // End only the guard while the lease still has almost a minute.
+    // The owner must notice even a clean exit without another heartbeat.
+    let distant = unix_now_ms().unwrap() + 55_000;
+    guard.arm(&scope, &sign(&scope, distant)).await.unwrap();
+    {
+        let mut timers = guard.timers.lock().await;
+        let timer = timers.get_mut(&scope).unwrap();
+        timer.pipe.write_all(b"D").await.unwrap();
+    }
+    let stopped = async |id: &str| {
+        let mut state = String::new();
+        for _ in 0..50 {
+            state = docker(&[
+                "inspect",
+                "--format",
+                "{{.State.Running}} {{.State.ExitCode}}",
+                id,
+            ]);
+            if state == "false 137" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        state
+    };
+    let after_guard = stopped(&id).await;
+    let stopped_at = unix_now_ms().unwrap();
+    docker(&["rm", "-f", &id]);
+    let (_, id) = start();
     let mut worker = Command::new("/proc/self/exe")
         .args([
             "--exact",
@@ -108,25 +131,15 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         tokio::time::timeout(Duration::from_secs(10), ready.read_until(6, &mut ack)).await;
     let before = docker(&["inspect", "--format", "{{.State.Running}}", &id]);
     let killed = worker.kill().await;
-    let mut after = String::new();
-    for _ in 0..50 {
-        after = docker(&[
-            "inspect",
-            "--format",
-            "{{.State.Running}} {{.State.ExitCode}}",
-            &id,
-        ]);
-        if after == "false 137" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let after = stopped(&id).await;
     docker(&["rm", "-f", &id]);
     started.unwrap().unwrap();
     assert_eq!(ack.last(), Some(&6));
     killed.unwrap();
     assert_eq!(before, "true");
     assert_eq!(after, "false 137");
+    assert_eq!(after_guard, "false 137");
+    assert!(stopped_at < distant);
     assert!(wrong.is_err());
     armed.unwrap();
     renewal.unwrap();

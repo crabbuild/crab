@@ -9,6 +9,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
     sync::Mutex,
+    task::{AbortHandle, Id, JoinHandle},
     time::Instant,
 };
 
@@ -37,13 +38,16 @@ async fn signal(docker: &reqwest::Client, id: &str) -> bool {
 
 // The pipe has one writer, owned by the serving worker. Losing the entire
 // process closes it even if the worker never runs a destructor or alarm.
-async fn guard(id: &str) -> Result<ChildStdin> {
+async fn guard(id: &str) -> Result<(ChildStdin, JoinHandle<()>)> {
     use std::process::Stdio;
     let mut command = Command::new("/proc/self/exe");
     #[cfg(not(test))]
     command.arg("--actions-guard");
+    // Parallel libtest writes progress after 60 seconds. Its stdout is
+    // the readiness pipe, which the parent closes after the handshake.
     #[cfg(test)]
     command.args([
+        "--test-threads=1",
         "--exact",
         "cells::watchdog::tests::guard_process",
         "--ignored",
@@ -60,7 +64,7 @@ async fn guard(id: &str) -> Result<ChildStdin> {
         .map_err(Error::sdk)?;
     let mut pipe = child.stdin.take().ok_or(Error::Unavailable)?;
     let mut ready = BufReader::new(child.stdout.take().ok_or(Error::Unavailable)?);
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         if !child.wait().await.is_ok_and(|status| status.success()) {
             tracing::error!("Actions crash guard exited abnormally");
         }
@@ -74,7 +78,7 @@ async fn guard(id: &str) -> Result<ChildStdin> {
     if response.last() != Some(&6) {
         return Err(Error::Unavailable);
     }
-    Ok(pipe)
+    Ok((pipe, monitor))
 }
 
 /// Run the private Actions worker-loss guard without loading server credentials.
@@ -119,6 +123,7 @@ pub fn actions_guard() -> std::process::ExitCode {
 struct Timer {
     id: String,
     pipe: ChildStdin,
+    monitor: AbortHandle,
     until: i64,
     deadline: Instant,
 }
@@ -186,6 +191,7 @@ impl Watchdog {
         }
         if let Some(timer) = timers.get_mut(scope) {
             if timer.id != id
+                || timer.monitor.is_finished()
                 || timer.until <= unix_now_ms()?
                 || timer.deadline <= Instant::now()
                 || until < timer.until
@@ -201,7 +207,7 @@ impl Watchdog {
             return Ok(());
         }
         // Demand a live crash guard before acknowledging the first lease.
-        let pipe = guard(&id).await?;
+        let (pipe, monitor) = guard(&id).await?;
         if Instant::now() >= deadline {
             return Err(Error::Expired);
         }
@@ -209,6 +215,7 @@ impl Watchdog {
             scope.to_owned(),
             Timer {
                 pipe,
+                monitor: monitor.abort_handle(),
                 id,
                 until,
                 deadline,
@@ -218,12 +225,21 @@ impl Watchdog {
         let scope = scope.to_owned();
         // No invocation-local handles survive. The timer only signals the
         // same container and successful catalog destruction disarms it.
-        tokio::spawn(async move { owner.enforce(scope, deadline).await });
+        tokio::spawn(async move { owner.enforce(scope, deadline, monitor).await });
         Ok(())
     }
 
-    async fn disarm(&self, scope: &str) {
-        let timer = self.timers.lock().await.remove(scope);
+    async fn disarm(&self, scope: &str, expected: Option<Id>) {
+        let mut timers = self.timers.lock().await;
+        if let Some(id) = expected
+            && timers
+                .get(scope)
+                .is_none_or(|timer| timer.monitor.id() != id)
+        {
+            return;
+        }
+        let timer = timers.remove(scope);
+        drop(timers);
         if let Some(mut timer) = timer {
             // EOF also stops the exact ID. A lost disarm is harmless once the
             // engine confirms the stop or Cellar confirms destruction.
@@ -231,15 +247,36 @@ impl Watchdog {
         }
     }
 
-    async fn enforce(self: Arc<Self>, scope: String, mut deadline: Instant) {
+    async fn enforce(
+        self: Arc<Self>,
+        scope: String,
+        mut deadline: Instant,
+        mut monitor: JoinHandle<()>,
+    ) {
+        let generation = monitor.id();
+        let mut lost = false;
         loop {
-            tokio::time::sleep_until(deadline).await;
+            tokio::select! {
+                _ = &mut monitor, if !lost => lost = true,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
             let id = {
-                let timers = self.timers.lock().await;
-                let Some(timer) = timers.get(&scope) else {
+                let mut timers = self.timers.lock().await;
+                let Some(timer) = timers.get_mut(&scope) else {
                     return;
                 };
-                if timer.deadline > Instant::now() {
+                // Normal disarm removes the timer before closing the pipe.
+                // An early guard exit leaves a live container unprotected.
+                // A late exit from a prior guard cannot revoke a new lease.
+                if timer.monitor.id() != generation {
+                    return;
+                }
+                let now = Instant::now();
+                if lost && timer.deadline > now {
+                    tracing::error!(%scope, "Actions crash guard lost while armed");
+                    timer.deadline = now;
+                }
+                if timer.deadline > now {
                     deadline = timer.deadline;
                     continue;
                 }
@@ -248,7 +285,7 @@ impl Watchdog {
             // Signal the immutable provider ID only. The catalog still owns
             // deletion and the Repository still charges the generation.
             if signal(&self.docker, &id).await {
-                self.disarm(&scope).await;
+                self.disarm(&scope, Some(generation)).await;
                 return;
             }
             tracing::warn!(%scope,"Actions host stop pending");
@@ -328,9 +365,10 @@ impl SandboxExecutor for Watchdog {
                 if let Some(timer) = timers.get_mut(&identity.scope) {
                     timer.deadline = Instant::now();
                     let id = timer.id.clone();
+                    let generation = timer.monitor.id();
                     drop(timers);
                     if signal(&self.docker, &id).await {
-                        self.disarm(&identity.scope).await;
+                        self.disarm(&identity.scope, Some(generation)).await;
                     }
                 }
             }
@@ -343,7 +381,7 @@ impl SandboxExecutor for Watchdog {
                 result["armed"] = json!(true);
             }
             if destroy && let Some(identity) = context.identity() {
-                self.disarm(&identity.scope).await;
+                self.disarm(&identity.scope, None).await;
             }
             Ok(result)
         })
