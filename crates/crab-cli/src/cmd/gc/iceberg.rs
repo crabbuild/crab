@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -89,7 +89,7 @@ struct Reachability<'a> {
     pointers: HashSet<(ObjectId, bool)>,
     metadata: HashSet<Path>,
     avro: HashSet<(Path, bool)>,
-    live: HashSet<Path>,
+    unreferenced: BTreeMap<Path, ObjectMeta>,
 }
 
 impl Reachability<'_> {
@@ -241,7 +241,10 @@ impl Reachability<'_> {
     }
 
     fn mark(&mut self, path: Path) -> Result<()> {
-        if self.live.insert(path) && self.live.len() > WALK_LIMIT {
+        // The full fenced traversal still validates every path. Only eligible
+        // objects need a mark, independent of how many young files are live.
+        self.unreferenced.remove(&path);
+        if self.metadata.len() + self.avro.len() > WALK_LIMIT {
             return Err(corrupt(
                 &self.bucket,
                 "Iceberg GC object traversal limit exceeded",
@@ -344,7 +347,8 @@ pub(super) async fn candidates(
         .checked_sub(WRITE_GRACE.max(grace))
         .ok_or_else(|| corrupt(&identity_path, "invalid Iceberg GC provider time"))?;
     let table_root = layout.table_path("");
-    let mut aged = Vec::new();
+    let mut aged = BTreeMap::new();
+    let mut aged_bytes = 0u64;
     let mut inactive = HashMap::new();
     let mut objects = layout.store().list_stream(&table_root);
     use futures_util::TryStreamExt;
@@ -380,7 +384,10 @@ pub(super) async fn candidates(
             if aged.len() == WALK_LIMIT {
                 return Err(corrupt(&table_root, "Iceberg GC candidate limit exceeded"));
             }
-            aged.push(object);
+            aged_bytes = aged_bytes.saturating_add(object.size);
+            if aged.insert(object.location.clone(), object).is_some() {
+                return Err(corrupt(&table_root, "Repeated Iceberg GC candidate"));
+            }
         }
     }
     // Promotion stages never appear in Iceberg locations. The same repository
@@ -407,7 +414,7 @@ pub(super) async fn candidates(
         pointers: HashSet::new(),
         metadata: HashSet::new(),
         avro: HashSet::new(),
-        live: HashSet::new(),
+        unreferenced: aged,
     };
     let historical = if let Some(history) = view.root().root().history() {
         let mut roots = HashMap::new();
@@ -480,7 +487,15 @@ pub(super) async fn candidates(
         mark?;
         close?;
     }
-    aged.retain(|object| !reachability.live.contains(&object.location));
-    aged.extend(staging);
-    Ok(aged)
+    let orphan_bytes = reachability
+        .unreferenced
+        .values()
+        .fold(0u64, |total, object| total.saturating_add(object.size));
+    tracing::info!(
+        orphan_bytes,
+        history_pinned_bytes = aged_bytes.saturating_sub(orphan_bytes),
+        "Inventoried aged objects in inactive Iceberg tables"
+    );
+    staging.extend(reachability.unreferenced.into_values());
+    Ok(staging)
 }

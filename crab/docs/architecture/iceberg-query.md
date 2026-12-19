@@ -1,7 +1,9 @@
 # Server-side SQL for Crab Tables
 
-**Crab v2 preview, 15 December 2026.** The native worker supports foreground
-and background scans on up to four replicas. Dedicated worker pools and
+**Crab v2 preview, 18 December 2026.** Foreground and background queries
+can use up to 16 replicas for additive scalar scans and hash exchanges.
+See [scale qualification](iceberg-scale-qualification.md) for production gates.
+Dedicated worker pools and
 general distributed planning remain proposals. The
 [Tables workbench](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
 uses the same endpoint for both modes. A separate local preview runs DuckDB in the browser.
@@ -178,15 +180,17 @@ on the deployment and compaction schedule.
   or two lowercase aliases and 8 KiB of SQL. A shared semaphore limits
   coordinators, remote tasks and recovery attempts per server. It uses
   the smaller of CPU job credits and half the effective memory divided
-  by 544 MiB, clamped to one through four slots. With enough credits,
+  by 640 MiB, clamped to one through four slots. With enough credits,
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
   Each replica admits up to eight coordinators including waiters, two
   per account and three per organization across repositories. Accepted
-  contenders queue in arrival order for up to two seconds. Pressure,
-  queue saturation and timeouts return HTTP 503. The replica limits do
+  contenders have 12 seconds total to wait for coordination pressure
+  to clear and acquire a worker and a bulk read permit. Bulk read
+  admission can wait up to two seconds within this window. Queue
+  saturation, shutdown and timeouts can return HTTP 503. The replica limits do
   not enforce a fleet-wide CPU, scan or monetary budget.
-  It shares bulk read admission and gives planning and execution a 45-second
-  deadline. It rechecks current access before dispatch and delivery.
+  It shares bulk read admission and limits planning and execution to 45 seconds
+  in the foreground and 720 seconds with `?background=true`. It rechecks current access before dispatch and delivery.
   Disconnect cancels foreground work. Shutdown cancels both modes. A stale lease cannot release
   a successor or deliver output. A retry with changed inputs returns 409.
 - The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
@@ -204,7 +208,7 @@ on the deployment and compaction schedule.
   128 MiB operator pool and a private scratch directory with a 512 MiB
   spill reservation per native worker. Operators that support spill can
   use this directory. Other allocations can still fail. The
-  distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds.
+  distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds in the foreground and 600 seconds for background SQL.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
   More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
@@ -281,10 +285,29 @@ The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
 times retained Git view capture and query ledger commands on each node.
 If an operation is pending after a quarter of the 10-second serving lease,
 fresh plans stay local for one lease interval. After half a lease, the
-node also declines new SQL and peer work with HTTP 503 and defers recovery
-admission. The monitor refreshes these windows every quarter lease while
-the operation is outstanding. Admission reopens 3.5 seconds after the last
-stall observation. No timer runs when the node is idle.
+node also declines peer work and defers recovery admission. Public SQL
+requests with an account queue ticket wait through brief stalls without
+holding a worker or Git read permit. Foreground execution can proceed
+3.5 seconds after the last stall observation. A background submission waits
+for distributed execution to reopen so it does not lose its scan allowance
+to local fallback. The monitor refreshes these windows every quarter lease
+while the operation is outstanding. No timer runs when the node is idle.
+
+History and saved result requests use the 32-slot catalog admission
+limit. They wait up to two seconds for a general read permit, held through
+response delivery. A poll reads up to 24 receipts. A download reads one
+retained result of at most 64 KiB. Neither requires a scan worker or bulk
+read permit, so scans can occupy every bulk slot while polling continues.
+Compute grants and repository ownership are rechecked before delivery.
+
+For a transient unavailable Cell response, read-only grant, task inspection
+and history lookups can issue up to two more reads after delays of
+250 ms and one second within a shared two-second retry window. These
+requests add no direct object writes or idle polling. Access denials,
+stale task ownership, closed Cellar ingress and missing runs are terminal.
+Only the Cell client can retry mutations using their existing identity.
+Check the server log for admission timeouts, peer acknowledgement
+failures and execution deadlines.
 
 Monitoring keeps the original future alive. Accepted tasks can checkpoint
 and release, and recovery uses its original partition plan. These are load
@@ -364,15 +387,37 @@ Scans sharing an input also share its read and transfer budgets. A second
 cursor can reread the same groups. The worker buffers the final IPC result
 so a late read or decode failure cannot deliver partial rows.
 
-Per input, the planner admits up to 1,024 manifest descriptors and 1,024
-live entries in the manifests it opens, 4 MiB per manifest and 16 MiB of
-stored manifest bytes including the list. Delete planning admits 2,048
-logical reads, 32 MiB and 100,000 delete rows. These reads count toward
-the input's 16,384 logical reads and 1 GiB total. The worker pipe has a
-separate 1 GiB cumulative allowance. Each encoded frame fits 32 MiB and
-each group's expanded projected columns fit 64 MiB. Completed groups
-release their buffers before the next demand. To bound decimal accumulation,
-a scan admits up to ten billion physical rows or 100,000 per join cursor.
+The server validates up to 100,000 manifest descriptors before pruning.
+Each manifest or list must fit 4 MiB. For a selection containing only data
+manifests, it opens up to two at a time, with 128 MiB total encoded metadata
+including the list. It checks up to 100,000 entries and retains up to 16 MiB
+of selected path strings including resolved storage keys. Duplicate file
+and row allocation checks span all opened manifests, even for files later
+pruned by partition. Memory also includes per-file descriptors, identity
+hashes, row ranges and the manifest list. It still grows with file count.
+
+With selected delete manifests the verifier needs cross-manifest state.
+The 16 MiB encoded limit still applies. A separate 32 MiB estimate charges
+for each retained manifest, entry, path, partition and delete target. This
+estimate is an admission control, not a measurement of resident memory.
+Delete planning admits 2,048 logical reads, 32 MiB and one million delete
+records or vector positions per input. The scanner keeps masks compressed
+and emits offsets only for selected groups. The browser limits are separate.
+
+Planning reads count toward the task's 16,384 logical reads and 1 GiB per
+input. Distributed single-input scalar counts and integer sums have 2 GiB
+per foreground task. Each distributed background scalar task has 72 GiB.
+The worker pipe has an independent cumulative allowance of the same size.
+Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
+32 MiB and each group's expanded projected columns fit 64 MiB. Completed
+groups release their buffers before the next demand. The browser's separate
+whole-snapshot preview still admits at most 64 manifests and 64 live entries.
+
+A scan admits up to ten billion physical rows. Join cursors start with
+100,000 rows each. For direct joins on distinct inputs with an eligible
+key, if one input has fewer than 100,000 candidate rows the other may scan
+up to ten billion divided by the smaller count (at least one for division).
+This keeps the worst-case join product within the decimal SUM bound.
 I/O, memory and time limits can stop a scan much earlier. A statement
 exceeding a budget fails in full.
 
@@ -396,34 +441,68 @@ client and result delivery.
 ### Native distributed execution
 
 The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs)
-can place one file partition on the coordinator and one on each of up
-to three peers. All servers need the same server build,
-catalog storage, account authority and access to the same Repository Cells.
-The private mTLS request contains a repository UUID, attempt, task ordinal
-and destination generation. The peer obtains the statement and identity
+uses one coordinator and up to 15 peers for eligible single-input counts,
+integer sums and hash exchanges. All servers need the same server build,
+catalog storage, account authority
+and access to the same Repository Cells. The private mTLS request contains
+a repository UUID, attempt, task ordinal, destination generation and an
+optional assigned page of file paths, sizes and row counts. The peer obtains the statement and identity
 from the Cell. It checks the current durable admin role or compute grant, account
 suspension, S3 policy, placement and ownership. A session's transient group
 claims cannot authorize background reads. Only an authorized caller at the
 public endpoint can receive the final result.
 
-The coordinator samples the first eight Cellar leases on demand, with
+The coordinator samples the first 32 Cellar leases on demand, with
 a one-second deadline. Overlapping schedulers on the same server share
 one in-flight observation. The last waiter drops it so the next wave
 checks current leases and load. Peers are ordered by reported memory use.
 The receiver checks its generation, readiness, memory headroom, worker
 permit and bulk read admission. The task budget reserves half of effective
 memory for server work. Each slot reserves 512 MiB for the worker and decode buffers.
-One quarter of the remainder, capped at 8 MiB, must cover four 256 KiB
-partition payloads. A 1 GiB profile declines delegated tasks. RPCs time
-out after ten seconds inside the 45-second execution deadline.
+One quarter of the remaining per-slot allowance must cover the task
+frame, capped at 32 MiB. A 1 GiB profile declines delegated tasks.
+Foreground RPCs time out after ten seconds, or 35 seconds for assignment
+pages describing more than 1 GiB. Background RPCs have 660 seconds.
+A peer can use up to 600 CPU seconds within that window. The coordinator
+has 720 seconds including planning, dispatch and final reduction. Each
+background participant sets the pinned Git operation's wall time to the
+same 720 seconds, including during recovery and when reopening a bound
+commit. [Git completion](../../../crates/crab-remote-git/src/operation/mod.rs)
+checks its deadline even if the final Git read happened before scanning.
+The ordinary five-minute Git limit would discard completed partitions.
+Object and byte limits do not change. Lease loss, an expired retry binding, access
+revocation, disconnect on foreground work or shutdown can still stop
+the job. A new owner cannot extend the original UUID's 15-minute window.
+The request body timeout stays at ten seconds. Only the active background
+coordinator can renew the 90-second attempt lease. Every 30 seconds it
+rechecks access and renews through the Cell. Peers check access and inspect
+the same live lease. Each check has a 20-second timeout. Expired owners
+cannot renew or commit. Renewal stops at the 15-minute retry boundary.
 
 Each replica opens its own retained Git reader and resolves the pinned
 tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
 IDs and ordered paths, sizes, row counts and delete positions. A peer reads
 its share of the files directly through Crab's validated range reader.
-Each mapper verifies manifests and deletes before assigning files.
+For single-table whole-file scalar and grouped scans the coordinator
+stores per-slot assignment digests in the Cell. Each peer checks its
+pinned commit, logical plan, table UUID, schema and snapshot and verifies
+the page before opening any data source. Paths must belong to the table.
+The page includes compressed file-relative Roaring delete masks.
+When validation read a data file, the assignment binds its resolved
+storage target and strong validator or version even for an empty mask.
+The peer checks that identity on its first read and subsequent reads.
+A mismatch aborts that task. If the proof is unavailable, a page exceeds
+1 MiB, or the query joins tables, peers independently verify the manifests
+and complete physical plan. Local replays also recheck the plan.
+
+When just one file survives for an eligible scalar scan, replicas inspect
+its footer and assign disjoint selected row groups by projected bytes and
+row count. They compare the footer, tail and object validator through the
+plan fingerprint. Each participating replica reads the footer, but only
+its own groups contribute rows. File-relative delete ordinals stay intact.
+
 The [placement planner](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
-evaluates two to four slots subject to peer availability and file count.
+evaluates eligible widths up to the number of files or selected groups.
 It estimates each file's cost as bytes plus eight bytes per physical row.
 Within each input it assigns largest files first to the least loaded slot,
 carrying load across join inputs. Path order breaks ties and determines
@@ -441,10 +520,10 @@ width and verified inputs to reproduce identical assignments.
 Remote reducers bind the same Git
 commit, table schemas, SQL, aliases and optimized plan. They verify the
 logical fingerprint and consume committed Arrow buckets without reopening
-manifests or reconstructing delete masks. Per-partition data, transfer
-and row limits divide the local scan budget among N tasks. Each task
-retains the same per-group memory limits.
-Manifest and delete planning can repeat on peers. A distributed partition
+manifests or reconstructing delete masks. Each partition gets its own bounded
+read and transfer allowance. N tasks share the row limit. Per-group
+memory limits are unchanged. A 16-way scalar scan admits up to 32 GiB
+in the foreground or 1,152 GiB in the background before retries. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
 - A single-table projection of ungrouped counts and integer sums uses
@@ -452,10 +531,16 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 - A direct integer or string grouping key or a two-input, same-type
   integer or string inner equijoin can use
   [Arrow exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
-  Mappers use Euclidean remainder for integers and the first four bytes
+  Mappers mix integer keys with the SplitMix64 finalizer before taking
+  the remainder to distribute common strides. They use the first four bytes
   of the BLAKE3 digest of UTF-8 keys as a little-endian unsigned integer
-  modulo the partition count for strings. Nulls use one bucket. Each
-  reducer reapplies the original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
+  modulo the partition count for strings. Nulls use one bucket.
+  For a single table grouped on one projected key with only non-distinct
+  counts and integer sums, each mapper evaluates the filters and aggregates
+  before partitioning. Reducers group the partial rows again and add the
+  counts and widened sums. The plan fingerprint binds the key position.
+  Other shapes exchange projected rows and each reducer reapplies the
+  original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
   build side to prune a probe. A grouped join requires the same named join
   key as its grouping column. For global counts and integer sums over
   eligible joins, each reducer computes an aggregate on its complete key
@@ -469,7 +554,7 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 
 The [Repository Cell ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs)
 registers the actor, request, commit, partition count and fingerprint before
-dispatch. A stage has at most four slots. Each durable slot accepts its
+dispatch. Each durable slot accepts its
 first completion under the active lease. Slot zero belongs to the coordinator.
 On fresh execution, only its final scalar or reducer output bypasses the
 ledger and base64 encoding. A successful fenced release still precedes
@@ -498,28 +583,46 @@ died resubmits the same request ID and body to collect the result. A new
 request can reclaim sealed scratch space. Normal release deletes the
 chunks. The maintenance loop reclaims abandoned work after expiry.
 
-Each mapper reserves 512 KiB per reducer through the server's local
-staging budget. The worker writes each bucket to an anonymous file in
-that directory. It appends one Arrow IPC stream per alias and enforces
-the limit on every write. The reservation stays live until the worker
-finishes. A skewed bucket can still exceed its limit.
+Each mapper shares a 32 MiB local staging reservation across all buckets.
+One bucket may use all space left by the other streams. The worker writes
+one Arrow stream per alias to each bucket, including schema and framing in
+the allowance. It applies LZ4 when smaller and prefixes the decoded length.
+The server checks cumulative expansion before checkpointing the map.
 
-The worker reads one bucket at a time and compresses it with LZ4 when
-that shrinks the payload. Each block carries its original length and must
-fit 256 KiB including the four-byte header before checkpointing. Reducers
-validate that length before allocation and require exact decompression.
-One Cell command commits all of a mapper's buckets atomically.
-A slot with at most 3 KiB of encoded data stores
-it inline in the receipt, at most 24 KiB per job. Larger slots use
-96 KiB base64 chunks per bucket. Duplicate completions leave the winning
-receipt and chunks untouched. The coordinator gets bucket zero with the
-map receipts. Each remote reducer gets its own bucket from every mapper
-with the task description, up to 1 MiB before base64 encoding and up to
-2 MiB after decompression with four mappers.
-Scalar and reducer outputs retain their 256 KiB per-task limit. The
-largest recovered exchange retains 4 MiB of map blocks and 1 MiB of
-results per query. Four simultaneous exchanges can use 20 MiB before
-base64 encoding, about 26.7 MiB encoded, plus metadata,
+The Cell stores blocks up to the smaller of 256 KiB and 1 MiB divided
+by the partition count. Each receipt may inline 3 KiB of encoded data,
+further limited to 24 KiB divided by the total number of slots across
+both stages. Larger Cell payloads use 96 KiB base64 chunks.
+
+If any block exceeds the per-part limit, the mapper concatenates all blocks in
+one [private staging object](../../../crates/crab-server/src/iceberg/scheduler/shuffle.rs).
+A verified conditional PUT precedes the atomic Cell receipt with a fresh
+object ID and per-block lengths and digests. Only the first accepted
+completion wins. The reducer reads its own range, verifies length and
+BLAKE3 before forwarding it to the worker, then requires exact decompression.
+A reducer expands one mapper at a time, checks the schema and writes
+private IPC streams for DataFusion to read in batches. Each reducer reserves
+32 MiB per mapper for those files, up to 512 MiB in addition to the operator
+spill reservation. A hot key still belongs to a single reducer. CPU,
+scratch capacity, output skew or the mapper allowance can stop the job.
+
+For N partitions and M external mappers budget M PUTs, up to M readback
+GETs, M × N range GETs and M DELETEs on fenced release. There are no
+extra per-query HEADs or LISTs. Inline maps add none of these operations.
+At 16 slots the external payload is bounded by 512 MiB plus 1,024 bytes
+of headers per attempt before retries. A failed write acknowledgement,
+lost release reply or interrupted cleanup can leave private objects under
+`table-uploads/shuffle-v1`. The existing staging sweep includes these
+after seven days, subject to its 10,000-object listing limit. Monitor
+that prefix and orphan growth. Deferred or sealed jobs retain their
+objects for takeover until release or expiry.
+
+Reducer and scalar outputs each fit the smaller of
+256 KiB and 1 MiB divided by the number of slots. The total raw reply
+budget stays at 1 MiB. The largest Cell-only exchange retains 16 MiB
+of map blocks and 1 MiB of
+results per query. Four simultaneous exchanges can use 68 MiB before
+base64 encoding, about 90.7 MiB encoded, plus metadata,
 durability overhead and transient serialization buffers. Normal release
 removes the chunks. Recovery needs no files from the failed host.
 
@@ -536,12 +639,15 @@ mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
 two stage reads). For three partitions that saves one mutation per query,
 from six to five for scalar queries and nine to eight for exchanges. These counts
 exclude authorization, Git retention, retries and Cell replication.
-Discovery costs up to one LIST and eight lease GETs per observation,
+Discovery costs up to one LIST and 32 lease GETs per observation,
 with one observation per eligible query in the absence of overlap.
 There is no additional idle polling loop.
 Direct data reads replace forwarding Parquet bytes to peers. For cold
 metadata, budget one manifest list and the selected manifest bodies per
-planning replica. An exchange plans files N times, down from 2N − 1.
+planning replica. With direct file assignments a cold 1,025-manifest
+scan on five replicas needs 1,026 manifest GETs instead of 5,130. Four
+peer requests carry at most 4 MiB of assignment data combined. There are
+no new object writes or listings for pages. A two-table exchange plans files N times, down from 2N − 1.
 At four partitions and 16 MiB of selected manifests this totals up to
 64 MiB per input before retries, down from 112 MiB. Warm version
 checks can replace GETs with HEADs.
@@ -763,6 +869,64 @@ returned the expected IDs and counts for the full scan, `id > 1` and `id = 1`.
 Joining `v3_changes` to `upgraded_deletes` returned two matches with a sum
 of three. Multi-replica recovery and provider qualification remain separate
 gates.
+
+#### Large manifest and distributed read checks
+
+After building the worker, run the Unix five-host test. It publishes one file
+with ten row groups and another table with 1,025 one-row files in 1,025
+manifests. It verifies the sum, four acknowledged remote tasks, exact
+group coverage and logical read counts through the authenticated endpoint.
+The second query checks that only the coordinator plans the manifests.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::query::five_replicas -- --ignored
+```
+
+For a larger scan on one machine, run the ten-host test. It stages 270
+distinct object keys with shared in-memory Parquet backing, then publishes
+through the catalog and submits SQL through the authenticated HTTP route.
+It requires over 16 GiB of logical reads, all 1,080 groups, nine remote
+tasks, no replays and the exact count and sum. The fixture exercises column
+transfer and decoding. It cannot measure network or cold object storage throughput.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::query::scalar_checksum_beyond_sixteen_gib -- --ignored --nocapture
+```
+
+The two-host background test publishes 600 distinct keys with the same
+shared backing. It submits a filtered count and sum, polls the private run
+and downloads the retained Arrow result. Check the reported elapsed time,
+2,400 selected groups, over 32 GiB of reads and one peer with zero replays.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::query::scalar_checksum_beyond_thirty_two_gib_in_background -- --ignored --nocapture
+```
+
+For the byte and pruning checks start a fresh `iceberg::tests::fleet_demo_server`
+with the demo settings above and run the following in the second shell.
+The fixture writes over 1 GiB to the disposable store. It needs the Python
+dependencies of the integrated check but runs without a Spark installation.
+
+```sh
+CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
+  python3 crates/crab-server/tests/qualify_iceberg.py native-scale
+```
+
+This phase tests a point lookup and sum across 1,025 identity partitions,
+reuse of masks for 100,001 equality keys, an external shuffle of 88,500
+unique strings and a hot key repeated 1,500 times on each side, an 84,000-row
+hot key on the probe side, 9,600 integer groups with stride 12, a grouped exchange of
+3,145,728 rows with less than 64 KiB of raw mapper IPC, pinned reads
+during eight successive appends, a 100,001-row
+probe against one dimension row and a distributed count and
+sum of 18 batches of seeded 64-bit integers. DuckDB computes an independent
+reference from the input batches. The gate requires more than 1 GiB of
+measured data reads, two remote scans, no replays and 18 planned manifests.
+The writer has a 60-second S3 timeout for multipart completion. Server
+SQL retains its standard deadlines.
 
 #### Streaming and pressure qualification
 

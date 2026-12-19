@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 use crab_coordination::read_retention_runtime::{ReadRetentionPin, RetainedRead};
 use crab_metadata::capsule_protocol::MAX_CATALOG_BYTES;
-use crab_remote_git::{OperationKind, Revision};
+use crab_remote_git::{OperationKind, RepositoryOptions, Revision};
 use serde_json::Value;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -99,6 +99,15 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    pub(super) fn identity(&self) -> Result<(Uuid, i32, Option<i64>), CatalogError> {
+        let (snapshot, schema) = self.metadata.select_snapshot(self.requested)?;
+        Ok((
+            self.metadata.table_uuid,
+            schema,
+            snapshot.map(|s| s.snapshot_id),
+        ))
+    }
+
     fn frame(&self) -> Result<Vec<u8>, CatalogError> {
         let schema = self.schema_bytes()?;
         let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
@@ -134,21 +143,38 @@ fn lost() -> CatalogError {
 
 impl<'a> Pinned<'a> {
     pub(super) async fn open(catalog: &'a Catalog) -> Result<Self, CatalogError> {
-        Self::at(catalog, &catalog.reference).await
+        Self::at(catalog, &catalog.reference, false).await
     }
 
-    pub(super) async fn at(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
+    pub(super) async fn at(
+        catalog: &'a Catalog,
+        reference: &str,
+        background: bool,
+    ) -> Result<Self, CatalogError> {
+        let mut options = catalog.server.options;
+        if background {
+            // Git validates wall time again at finish, after the last group.
+            // Preserve all other limits and leave unrelated readers unchanged.
+            let mut limits = options.operation_limits();
+            limits.max_duration = Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS);
+            options = RepositoryOptions::new(options.object_limits(), limits)
+                .map_err(super::read_failure)?;
+        }
         let result = catalog
             .server
             .iceberg
             .pressure
-            .observe(Self::capture(catalog, reference))
+            .observe(Self::capture(catalog, reference, options))
             .await;
         Phase::View.end();
         result
     }
 
-    async fn capture(catalog: &'a Catalog, reference: &str) -> Result<Self, CatalogError> {
+    async fn capture(
+        catalog: &'a Catalog,
+        reference: &str,
+        options: RepositoryOptions,
+    ) -> Result<Self, CatalogError> {
         let repo = &catalog.repository;
         let server = &catalog.server;
         let revision = Revision::parse(reference).map_err(super::read_failure)?;
@@ -159,7 +185,7 @@ impl<'a> Pinned<'a> {
             .await
             .map_err(|e| super::api_failure(e.into()))?;
         let (view, git) = repo
-            .open_capsule_repository(server, server.options, &cancel)
+            .open_capsule_repository(server, options, &cancel)
             .await
             .map_err(super::service_failure)?;
         Phase::View.end();
@@ -272,6 +298,7 @@ impl<'a> Pinned<'a> {
         &self,
         mut bound: Bound,
         plan: &ScanPlan,
+        assignment: Option<(scan::Page, usize)>,
     ) -> Result<InputScan, CatalogError> {
         let repository = &self.catalog.repository;
         let metadata = &bound.metadata;
@@ -284,8 +311,17 @@ impl<'a> Pinned<'a> {
                 .as_str()
                 .is_some_and(|name| plan.columns.contains(name))
         });
-        let scan = match snapshot {
-            Some(snapshot) => {
+        let scan = match (snapshot, assignment) {
+            (Some(_), Some((page, count))) => scan::Scan::from_page(
+                repository.id,
+                &repository.layout,
+                metadata.table_uuid,
+                &bound.schema,
+                plan,
+                page,
+                count,
+            )?,
+            (Some(snapshot), None) => {
                 scan::plan_scan(
                     repository.id,
                     &repository.layout,
@@ -297,7 +333,7 @@ impl<'a> Pinned<'a> {
                 )
                 .await?
             }
-            None => scan::Scan::default(),
+            (None, _) => scan::Scan::default(),
         };
         Ok(InputScan {
             table: metadata.table_uuid,

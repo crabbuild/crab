@@ -242,8 +242,9 @@ impl Host {
     }
 
     pub(crate) async fn stop(self, mode: ShutdownMode) {
-        let NodeOutcome::Stopped(report) = self.cells.node.shutdown(mode).await.unwrap() else {
-            panic!("node was fenced");
+        let outcome = self.cells.node.shutdown(mode).await.unwrap();
+        let NodeOutcome::Stopped(report) = outcome else {
+            panic!("{} did not drain: {outcome:?}", self.cells.owner.name);
         };
         crate::cells::runtime::finish_shutdown(NodeOutcome::Stopped(report)).unwrap();
         self.stop.cancel();
@@ -543,6 +544,15 @@ pub(crate) async fn query_cluster(
     peer_memory: &[u64],
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    query_cluster_on(peer_memory, store, run).await;
+}
+
+pub(crate) async fn query_cluster_on(
+    peer_memory: &[u64],
+    store: crab_storage::Store,
+    run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
+) {
     let local = tempfile::tempdir().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
     let files = crate::tests::tls::IdentityFiles::generate();
@@ -561,7 +571,8 @@ pub(crate) async fn query_cluster(
         first.transport.stream_http.clone(),
     );
     let harness =
-        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet).await;
+        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet, store)
+            .await;
     let mut hosts = Vec::new();
     for (i, &memory) in peer_memory.iter().enumerate() {
         hosts.push(
@@ -579,9 +590,22 @@ pub(crate) async fn query_cluster(
             .await,
         );
     }
-    run(harness, &mut hosts).await;
+    // An HTTP assertion can unwind with a background scan still running.
+    // Drain tracked work before its Cellar owner so a teardown cancellation
+    // cannot obscure the original request failure.
+    use futures_util::FutureExt;
+    let server = harness.server.clone();
+    let result = std::panic::AssertUnwindSafe(run(harness, &mut hosts))
+        .catch_unwind()
+        .await;
+    server.cancellation.cancel();
+    server.receives.close();
+    server.receives.wait().await;
     for peer in hosts {
         peer.stop(ShutdownMode::Preserve).await;
     }
     first.stop(ShutdownMode::Preserve).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

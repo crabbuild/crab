@@ -737,7 +737,7 @@ async fn read_metadata(
     let key = pointer
         .metadata_key(repository)
         .ok_or_else(|| unavailable("it is outside this repository's table storage"))?;
-    let (metadata, _, _) = index
+    let (metadata, _, _, _) = index
         .load(
             layout.store(),
             &layout.table_path(&key),

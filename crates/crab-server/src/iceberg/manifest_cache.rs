@@ -63,7 +63,7 @@ impl Index {
         context: impl Serialize + Send + 'static,
         failure: impl Fn(StorageError) -> CatalogError,
         parse: impl FnOnce(&[u8]) -> Result<T, CatalogError> + Send + 'static,
-    ) -> Result<(T, u64, bool), CatalogError> {
+    ) -> Result<(T, u64, bool, Option<String>), CatalogError> {
         let source = store
             .read_prefix_target_identity(path)
             .filter(|_| self.enabled())
@@ -76,7 +76,7 @@ impl Index {
                 && current.size == hit.size
                 && hit.size <= limit
             {
-                return Ok((hit.value, hit.size, true));
+                return Ok((hit.value, hit.size, true, Some(hit.version)));
             }
         }
         let (bytes, identity) = store
@@ -85,6 +85,7 @@ impl Index {
             .map_err(failure)?;
         let size = bytes.len() as u64;
         let version = identity.version.filter(|v| immutable(v));
+        let observed = version.clone();
         let value = self
             .run(move |db| {
                 let Some(db) = db else { return parse(&bytes) };
@@ -112,7 +113,7 @@ impl Index {
                 tracing::error!(?error, "Iceberg metadata reader failed");
                 CatalogError::Internal("Iceberg metadata reader failed".into())
             })??;
-        Ok((value, size, false))
+        Ok((value, size, false, observed))
     }
 
     pub(super) fn version_hit(&self, bytes: u64) {

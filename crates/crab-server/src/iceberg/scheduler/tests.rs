@@ -53,11 +53,13 @@ pub(in crate::iceberg) async fn interrupt_after_one_partition(
         .ok()
         .unwrap();
     let job = Job {
+        background: false,
         actor,
         request: serde_json::to_string(&request).unwrap(),
         commit,
         ownership: repo.ownership_epoch,
         placement: repo.identity.placement_generation(),
+        pages: Vec::new(),
         fingerprint: prepared.fingerprint().unwrap(),
         partitions: 3,
         exchange: None,
@@ -70,6 +72,7 @@ pub(in crate::iceberg) async fn interrupt_after_one_partition(
         prepared,
         &job,
         Task {
+            background: false,
             repo: repo.id,
             lease,
             slot: 0,

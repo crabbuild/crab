@@ -66,17 +66,18 @@ pub(in crate::iceberg) async fn read(
     Query(selection): Query<Selection>,
 ) -> Result<Response, CatalogError> {
     let repo = app::repository(&server, &principal, &address).map_err(super::super::app_failure)?;
+    // Bound waiting polls before any Cell lookups, independently of workers.
+    let _ticket = server.iceberg.admit()?;
+    let permit = read_admission::acquire_history(&server)
+        .await
+        .map_err(|reason| {
+            tracing::warn!(repository=%repo.id, %reason, "SQL history admission failed");
+            CatalogError::Unavailable("SQL history read capacity is busy. Retry shortly.".into())
+        })?;
     let principal = access::require(&server, &repo, &principal).await?;
     let actor = app::actor(&principal).map_err(super::super::app_failure)?;
     let key = owner(&repo, &actor)?;
-    let _permit = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
-    let cell = app::repository_cell(&server, &repo).map_err(super::super::app_failure)?;
-    let (runs, ipc) = app::query_output(
-        cell.client
-            .query::<History>(&cell.target, None, (key, selection.result))
-            .await,
-    )
-    .map_err(super::super::app_failure)?;
+    let (runs, ipc) = super::read::<History>(&server, &repo, (key, selection.result)).await?;
     authorize(&Catalog {
         server,
         repository: repo,
@@ -86,7 +87,10 @@ pub(in crate::iceberg) async fn read(
     .await?;
     let no_store = (header::CACHE_CONTROL, "no-store");
     if selection.result.is_none() {
-        return Ok(([no_store], Json(runs)).into_response());
+        return Ok(read_admission::retain(
+            ([no_store], Json(runs)).into_response(),
+            permit,
+        ));
     }
     let missing = || {
         CatalogError::NotFound("No completed background result is retained for this account".into())
@@ -98,20 +102,23 @@ pub(in crate::iceberg) async fn read(
     if bytes.len() != run.result_bytes {
         return Err(busy());
     }
-    Ok((
-        [
-            (header::CACHE_CONTROL.as_str(), "no-store"),
-            (
-                header::CONTENT_TYPE.as_str(),
-                "application/vnd.apache.arrow.stream",
-            ),
-            ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
-            (
-                "x-crab-table-inputs",
-                run.inputs.as_deref().ok_or_else(busy)?,
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(read_admission::retain(
+        (
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store"),
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/vnd.apache.arrow.stream",
+                ),
+                ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
+                (
+                    "x-crab-table-inputs",
+                    run.inputs.as_deref().ok_or_else(busy)?,
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        permit,
+    ))
 }

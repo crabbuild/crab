@@ -114,7 +114,12 @@ fn cell_runtime_budget_rejects_insufficient_file_descriptors() {
 
 #[test]
 fn iceberg_peer_admission_preserves_server_headroom() {
-    for (memory, expected) in [(GIB, 0), (GIB + 16 * MIB, 2 * MIB), (2 * GIB, 8 * MIB)] {
+    for (memory, expected) in [
+        (GIB, 0),
+        (GIB + 16 * MIB, 2 * MIB),
+        (GIB + 128 * MIB, 16 * MIB),
+        (2 * GIB, 32 * MIB),
+    ] {
         let report =
             CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, 1024)).unwrap();
         assert_eq!(report.iceberg_task_bytes(), expected as usize);

@@ -2,43 +2,79 @@
 //! No two reducers can see the same key, including the NULL group.
 use super::{
     Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query, Result,
-    ScanPlan, execute, logical, partial, scan_plan::BUCKET_BYTES,
+    ScanPlan, execute, logical, partial, scan_plan::MAP_BYTES,
 };
 use datafusion::{
+    arrow::datatypes::SchemaRef,
     arrow::{
         array::{BooleanArray, Int32Array, Int64Array, StringArray},
         compute::filter_record_batch,
         ipc::{reader::StreamReader, writer::StreamWriter},
         record_batch::RecordBatch,
     },
-    datasource::MemTable,
+    catalog::streaming::StreamingTable,
+    error::DataFusionError,
+    execution::TaskContext,
+    physical_plan::{
+        SendableRecordBatchStream, stream::RecordBatchStreamAdapter, streaming::PartitionStream,
+    },
 };
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use std::{
-    fs::File,
+    cell::Cell,
     io::{self, Cursor, Read, Seek, Write},
     sync::Arc,
 };
 
-// Each reducer owns a file containing one complete IPC stream per alias.
-// Enforce capacity on writes, including IPC headers and stream terminators.
-struct Bucket {
-    file: File,
-    bytes: usize,
+// Include schema, padding and terminators in the shared scratch limit.
+struct Budgeted<'a, W> {
+    file: W,
+    remaining: &'a Cell<usize>,
 }
 
-impl Write for Bucket {
+impl<W: Write> Write for Budgeted<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > BUCKET_BYTES - self.bytes {
-            return Err(io::Error::other("exchange bucket full"));
+        let remaining = self.remaining.get();
+        if data.len() > remaining {
+            return Err(io::Error::other("exchange scratch full"));
         }
         let written = self.file.write(data)?;
-        self.bytes += written;
+        self.remaining.set(remaining - written);
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+// The server starts the worker inside its private staging directory.
+// Reopen a verified stream per cursor so joins cannot share a file offset.
+#[derive(Debug)]
+struct Input {
+    schema: SchemaRef,
+    file: tempfile::NamedTempFile,
+}
+
+impl PartitionStream for Input {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let reader = self
+            .file
+            .reopen()
+            .map_err(DataFusionError::from)
+            .and_then(|file| StreamReader::try_new(file, None).map_err(DataFusionError::from));
+        let rows = match reader {
+            Ok(reader) => {
+                futures_util::stream::iter(reader.map(|b| b.map_err(DataFusionError::from)))
+                    .left_stream()
+            }
+            Err(error) => futures_util::stream::once(async move { Err(error) }).right_stream(),
+        };
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), rows))
     }
 }
 
@@ -69,7 +105,10 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
         other => other,
     };
     match (scans, input, group) {
-        ([scan], LogicalPlan::TableScan(_), Some(c)) => scan.exchange = Some(c.name.clone()),
+        ([scan], LogicalPlan::TableScan(_), Some(c)) => {
+            scan.exchange = Some(c.name.clone());
+            scan.grouped_key = partial::grouped_key(plan);
+        }
         ([a, b], LogicalPlan::Join(_), key) => {
             // The optimizer proves a direct same-type equijoin. For a grouped
             // join the grouping column must be one of those exact keys.
@@ -103,7 +142,7 @@ pub(super) async fn run(
         Operation::Reduce { partitions, bucket } if exchange && bucket < partitions => partitions,
         _ => return Err("invalid exchange".into()),
     };
-    if !(2..=4).contains(&parts) {
+    if !(2..=super::scan_plan::MAX_SLOTS).contains(&parts) {
         return Err("invalid partition count".into());
     }
     if matches!(operation, Operation::Merge { .. }) {
@@ -116,34 +155,93 @@ pub(super) async fn run(
         }
         return concatenate(parts, next);
     }
+    let grouped = query.plans.first().and_then(|scan| scan.grouped_key);
     if let Operation::Reduce { .. } = operation {
-        let mut maps = (0..parts)
-            .map(|_| unpack(next()?).map(Cursor::new))
-            .collect::<Result<Vec<_>>>()?;
+        // Never materialize all mapper outputs in a MemTable. Even if every
+        // mapper sends almost its whole allowance to us, expand one at a time.
+        let remaining = Cell::new(parts * MAP_BYTES);
+        let mut writers = Vec::new();
         for name in aliases {
-            let schema = query
-                .ctx
-                .deregister_table(name.as_str())?
-                .ok_or("input")?
-                .schema();
-            let mut batches = Vec::new();
-            for map in &mut maps {
-                let stream = StreamReader::try_new(map, None)?;
-                if stream.schema() != schema {
+            let schema = if grouped.is_some() {
+                Arc::new(
+                    super::widen_sums(query.plan.clone())?
+                        .schema()
+                        .as_arrow()
+                        .clone(),
+                )
+            } else {
+                query
+                    .ctx
+                    .deregister_table(name.as_str())?
+                    .ok_or("input")?
+                    .schema()
+            };
+            let output = Budgeted {
+                file: tempfile::NamedTempFile::new_in(".")?,
+                remaining: &remaining,
+            };
+            writers.push((schema.clone(), StreamWriter::try_new(output, &schema)?));
+        }
+        for _ in 0..parts {
+            let mut map = Cursor::new(unpack(next()?)?);
+            for (schema, writer) in &mut writers {
+                let stream = StreamReader::try_new(&mut map, None)?;
+                if &stream.schema() != schema {
                     return Err("exchange schema".into());
                 }
                 for batch in stream {
-                    batches.push(batch?);
+                    writer.write(&batch?)?;
                 }
             }
-            let table = MemTable::try_new(schema, vec![batches])?;
-            query.ctx.register_table(name.as_str(), Arc::new(table))?;
+            if map.position() != map.get_ref().len() as u64 {
+                return Err("trailing exchange data".into());
+            }
         }
-        if maps
-            .iter()
-            .any(|m| m.position() != m.get_ref().len() as u64)
-        {
-            return Err("trailing exchange data".into());
+        for (name, (schema, writer)) in aliases.iter().zip(writers) {
+            let file = writer.into_inner()?.file;
+            let input = Input {
+                schema: schema.clone(),
+                file,
+            };
+            let table = Arc::new(StreamingTable::try_new(
+                schema.clone(),
+                vec![Arc::new(input)],
+            )?);
+            if let Some(key) = grouped {
+                // The mapper already evaluated filters and widened integer
+                // sums. Replaying the SQL here would count partial rows.
+                let column = |i| {
+                    Expr::Column(datafusion::common::Column::new_unqualified(
+                        schema.field(i).name(),
+                    ))
+                };
+                let sums = (0..schema.fields().len())
+                    .filter(|&i| i != key)
+                    .map(|i| datafusion::functions_aggregate::expr_fn::sum(column(i)))
+                    .collect();
+                let stream = query
+                    .ctx
+                    .read_table(table)?
+                    .aggregate(vec![column(key)], sums)?
+                    .execute_stream()
+                    .await?;
+                let result = schema.clone();
+                let reordered = stream.and_then(move |batch| {
+                    let mut columns = batch.columns().to_vec();
+                    let group = columns.remove(0);
+                    columns.insert(key, group);
+                    futures_util::future::ready(
+                        RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
+                    )
+                });
+                return super::encode(Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema, reordered,
+                    ),
+                ))
+                .await;
+            }
+            query.ctx.register_table(name.as_str(), table)?;
         }
         // Rebind the original query so all filters run against the shuffled rows.
         query.plan = logical(&query.ctx, sql, aliases, query.dataset).await?;
@@ -152,30 +250,44 @@ pub(super) async fn run(
     let Operation::Map { directory, .. } = operation else {
         return Err("invalid shuffle".into());
     };
+    let remaining = Cell::new(MAP_BYTES);
     let mut buckets = (0..parts)
         .map(|_| {
-            Ok(Bucket {
+            Ok(Budgeted {
                 file: tempfile::tempfile_in(&directory)?,
-                bytes: 0,
+                remaining: &remaining,
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
     for (name, plan) in aliases.iter().zip(&query.plans) {
-        let mut stream = query
-            .ctx
-            .table(name.as_str())
-            .await?
-            .execute_stream()
-            .await?;
+        let frame = if grouped.is_some() {
+            query
+                .ctx
+                .execute_logical_plan(super::widen_sums(query.plan.clone())?)
+                .await?
+        } else {
+            query.ctx.table(name.as_str()).await?
+        };
+        let mut stream = frame.execute_stream().await?;
         let schema = stream.schema();
-        let index = schema.index_of(plan.exchange.as_deref().ok_or("missing key")?)?;
+        let index = match grouped {
+            Some(index) => index,
+            None => schema.index_of(plan.exchange.as_deref().ok_or("missing key")?)?,
+        };
         let mut writers = buckets
             .iter_mut()
             .map(|bucket| StreamWriter::try_new(bucket, &schema))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         while let Some(batch) = stream.try_next().await? {
             let column = batch.column(index).as_any();
-            let bucket = |v: Option<i64>| v.unwrap_or_default().rem_euclid(parts as i64) as usize;
+            // Mix high bits too. Sequential IDs with a common stride otherwise
+            // collapse onto one reducer when the width divides that stride.
+            let bucket = |v: Option<i64>| {
+                let x = v.unwrap_or_default() as u64;
+                let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (x ^ (x >> 31)) as usize % parts
+            };
             let keys: Vec<_> = if let Some(a) = column.downcast_ref::<Int64Array>() {
                 a.iter().map(bucket).collect()
             } else if let Some(a) = column.downcast_ref::<Int32Array>() {
@@ -208,7 +320,7 @@ pub(super) async fn run(
     let mut output = Vec::new();
     for mut bucket in buckets {
         bucket.file.rewind()?;
-        let mut raw = vec![0; bucket.bytes];
+        let mut raw = vec![0; bucket.file.metadata()?.len() as usize];
         bucket.file.read_exact(&mut raw)?;
         let compressed = lz4_flex::block::compress(&raw);
         // Equal lengths identify an uncompressed block. Expansion is bounded
@@ -228,7 +340,7 @@ pub(super) async fn run(
 fn unpack(frame: Bytes) -> Result<Bytes> {
     let size = u32::from_le_bytes(*frame.first_chunk().ok_or("missing bucket size")?) as usize;
     let block = frame.slice(4..);
-    if size == 0 || size > BUCKET_BYTES || block.len() > size {
+    if size == 0 || size > MAP_BYTES || block.len() > size {
         return Err("invalid bucket size".into());
     }
     if block.len() == size {
@@ -277,12 +389,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buckets_share_scratch_and_reject_overflow_before_writing() {
+        let remaining = Cell::new(10);
+        let bucket = || Budgeted {
+            file: Vec::new(),
+            remaining: &remaining,
+        };
+        let (mut hot, mut cold) = (bucket(), bucket());
+        hot.write_all(&[1; 9]).unwrap();
+        assert!(cold.write_all(&[2; 2]).is_err());
+        cold.write_all(&[3]).unwrap();
+        assert_eq!(cold.file, [3]);
+        assert!(hot.write_all(&[4]).is_err());
+    }
+
+    #[test]
     fn bucket_expansion_is_bounded_and_exact() {
-        let data = vec![0; BUCKET_BYTES];
+        let data = vec![0; MAP_BYTES];
         let frame = Bytes::from(lz4_flex::block::compress_prepend_size(&data));
-        assert_eq!(unpack(frame.clone()).unwrap().len(), BUCKET_BYTES);
+        assert_eq!(unpack(frame.clone()).unwrap().len(), MAP_BYTES);
         assert!(unpack(frame.slice(..frame.len() - 3)).is_err());
-        let oversized = Bytes::copy_from_slice(&((BUCKET_BYTES + 1) as u32).to_le_bytes());
+        let oversized = Bytes::copy_from_slice(&((MAP_BYTES + 1) as u32).to_le_bytes());
         assert!(unpack(oversized).is_err());
         let raw = Bytes::from_static(b"\x03\0\0\0abc");
         assert_eq!(unpack(raw).unwrap().as_ref(), b"abc");

@@ -5,7 +5,7 @@ async fn setup() -> (Harness, Listener, Key, String, String) {
     tables(Harness::with_ci_key("iceberg-query").await).await
 }
 
-async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
+pub(super) async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;
     let s3 = serve(&h).await;
@@ -343,39 +343,121 @@ async fn populate(
     name: &str,
     files_in: &[[i64; 3]],
 ) {
+    let files = files_in.iter().map(|ids| parquet_rows(ids)).collect();
+    publish_files(h, s3, key, &format!("{path}/{name}"), files, 3, usize::MAX).await;
+}
+
+#[cfg(unix)]
+pub(super) async fn publish_files(
+    h: &Harness,
+    s3: &Listener,
+    key: &Key,
+    url: &str,
+    files: Vec<Vec<u8>>,
+    rows: i64,
+    per_manifest: usize,
+) {
     let put = async |location: &str, bytes: &[u8]| {
         let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
         let (status, body) = text(signed(h, Method::PUT, &url, bytes, key)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     };
-    let url = format!("{path}/{name}");
-    let (_, table) = call(h, key, Method::GET, &url, None).await;
+    let (_, table) = call(h, key, Method::GET, url, None).await;
     let root = table["metadata"]["location"].as_str().unwrap();
-    let mut files = Vec::new();
-    for (name, ids) in files_in.iter().enumerate() {
+    let mut paths = Vec::new();
+    for (name, data) in files.iter().enumerate() {
         let location = format!("{root}/data/{name}.parquet");
-        let data = parquet_columns("message t { REQUIRED INT64 id = 1; }", &[ids]);
-        put(&location, &data).await;
-        files.push((location, data.len() as i64));
+        put(&location, data).await;
+        paths.push((location, data.len() as i64));
     }
-    let records = files
-        .iter()
-        .map(|(location, size)| (location.as_str(), 1, 0, *size))
-        .collect::<Vec<_>>();
-    let manifest = format!("{root}/metadata/input.avro");
-    let entries = manifest_records(&records, 3);
-    put(&manifest, &entries).await;
+    let mut manifests = Vec::new();
+    for (i, chunk) in paths.chunks(per_manifest).enumerate() {
+        let records = chunk
+            .iter()
+            .map(|(location, size)| (location.as_str(), 1, 0, *size))
+            .collect::<Vec<_>>();
+        let manifest = format!("{root}/metadata/input-{i}.avro");
+        let entries = manifest_records(&records, rows);
+        put(&manifest, &entries).await;
+        manifests.push((manifest, entries.len() as i64));
+    }
     let change = append(&table, 1, None);
     let list = change["updates"][0]["snapshot"]["manifest-list"]
         .as_str()
         .unwrap();
-    put(
-        list,
-        &manifest_list_bytes(&manifest, entries.len() as i64, 0),
-    )
-    .await;
-    let (status, body) = call(h, key, Method::POST, &url, Some(change)).await;
+    let descriptors = manifests
+        .iter()
+        .map(|(path, size)| (path.as_str(), *size, 0))
+        .collect::<Vec<_>>();
+    put(list, &manifest_list(&descriptors, false, 1, 0)).await;
+    let (status, body) = call(h, key, Method::POST, url, Some(change)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts five Cell hosts"]
+async fn five_replicas_scan_disjoint_groups_and_over_a_thousand_manifests() {
+    use datafusion::arrow::{array::Decimal128Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 4], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        let session = h.json("/api/session", &alice).await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let groups: Vec<_> = (0..10).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let columns: Vec<_> = groups.iter().map(|g| [g.as_slice()]).collect();
+        let refs: Vec<_> = columns.iter().map(|c| c.as_slice()).collect();
+        let data = parquet_groups("message t { REQUIRED INT64 id = 1; }", &refs);
+        publish_files(&h, &s3, &key, &format!("{path}/first"), vec![data], 30, 1).await;
+        let files = (0..1025).map(|i| parquet_rows(&[i])).collect();
+        publish_files(&h, &s3, &key, &format!("{path}/second"), files, 1, 1).await;
+        for (name, files, groups, sum) in [("first", 1, 10, 435), ("second", 1025, 1025, 524800)] {
+            let response = h
+                .http
+                .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+                .header("cookie", &alice)
+                .header("origin", &h.origin)
+                .header("x-csrf-token", session["csrf"].as_str().unwrap())
+                .header("x-crab-repository-id", repo.id.to_string())
+                .json(&json!({
+                    "request_id": Uuid::now_v7(), "rev":"dev",
+                    "inputs":[{"alias":"t","namespace":["analytics"],"table":name}],
+                    "sql":"SELECT sum(id) AS s FROM t"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let inputs: Value =
+                serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+                    .unwrap();
+            let scan = &inputs[0]["scan"];
+            assert_eq!(scan["remote_tasks"], 4, "{scan}");
+            assert_eq!(scan["selected_files"], files, "{scan}");
+            if files > 1 {
+                assert_eq!(scan["manifests"], files, "peers must not replan: {scan}");
+            }
+            assert_eq!(scan["selected_groups"], groups, "{scan}");
+            assert_eq!(scan["reads"], if files == 1 { 5 } else { files }, "{scan}");
+            let bytes = response.bytes().await.unwrap();
+            let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(
+                row.column(0)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                sum
+            );
+            assert!(rows.next().is_none());
+        }
+        h.close().await;
+    })
+    .await;
 }
 
 #[cfg(unix)]
@@ -615,15 +697,20 @@ async fn concurrent_claims_keep_pins_when_a_retry_rejoins_a_full_pool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease() {
+async fn map_barrier_routes_and_reclaims_buckets_only_under_the_winning_lease() {
     use crate::{
         app,
         auth::Identity,
         cells::repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Select},
-        iceberg::query::change,
+        iceberg::{query::change, scheduler::shuffle},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let h = Harness::with_ci_key("iceberg-checkpoints").await;
+    let provider = std::sync::Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let h = Harness::with_ci_key_store(
+        "iceberg-checkpoints",
+        crab_storage::Store::new(provider.clone()),
+    )
+    .await;
     let repo = h
         .server
         .repositories
@@ -645,6 +732,7 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     .await
     .unwrap();
     apply(Action::Start(Job {
+        background: false,
         actor: Identity {
             issuer: "test".into(),
             subject: "actor".into(),
@@ -654,32 +742,52 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         placement: 1,
         request: "{}".into(),
         commit: "pin".into(),
-        partitions: 2,
+        partitions: 3,
         exchange: Some("e".repeat(64)),
+        pages: Vec::new(),
         fingerprint: "a".repeat(64),
     }))
     .await
     .unwrap();
     let done = |slot, buckets| Action::Complete {
+        spill: None,
         slot,
         buckets,
         metrics: "[]".into(),
     };
-    let small = vec![STANDARD.encode(b"first"), STANDARD.encode(b"second")];
+    let small = vec![
+        STANDARD.encode(b"first"),
+        STANDARD.encode(b"second"),
+        STANDARD.encode(b"third"),
+    ];
     let large = vec![
         STANDARD.encode(vec![1; MAX_PART]),
         STANDARD.encode(vec![2; MAX_PART]),
+        STANDARD.encode(vec![3; MAX_PART]),
     ];
     apply(done(0, small.clone())).await.unwrap();
-    assert!(apply(done(2, vec![small[0].clone()])).await.is_err());
+    assert!(apply(done(3, vec![small[0].clone()])).await.is_err());
     apply(done(0, large.clone())).await.unwrap();
     let oversized = STANDARD.encode(vec![3; MAX_PART + 1]);
     assert!(
-        apply(done(1, vec![oversized, small[1].clone()]))
+        apply(done(1, vec![oversized, small[1].clone(), small[2].clone()]))
             .await
             .is_err()
     );
     apply(done(1, large.clone())).await.unwrap();
+    let data = vec![9; MAX_PART + 1];
+    let spill = shuffle::store(&repo, owner.request, &[b"first", &data, b"third"])
+        .await
+        .unwrap();
+    assert_eq!(provider.take_requests(), (1, 0)); // conditional PUT readback
+    apply(Action::Complete {
+        slot: 2,
+        spill: Some(spill),
+        buckets: vec![],
+        metrics: "[]".into(),
+    })
+    .await
+    .unwrap();
     // Rejected cleanup must roll back every staged chunk deletion.
     assert!(
         change(&h.server, &repo, stale, Action::Release)
@@ -733,16 +841,16 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         )
         .unwrap()
     };
-    for (b, select) in [Select::Stage(0), Select::Task(3)].into_iter().enumerate() {
+    for (b, select) in [Select::Stage(0), Select::Task(4)].into_iter().enumerate() {
         let stage = read(select).await.unwrap();
         let parts = stage.parts.into_iter().collect::<Option<Vec<_>>>().unwrap();
         assert_eq!(parts[0].data, small[b]);
         assert_eq!(parts[1].data, large[b]);
-        assert_eq!(parts[1].bytes, MAX_PART * 2);
+        assert_eq!(parts[1].bytes, MAX_PART * 3);
     }
-    assert!(read(Select::Task(4)).await.is_none());
+    assert!(read(Select::Task(6)).await.is_none());
     apply(Action::Defer).await.unwrap();
-    assert!(read(Select::Task(3)).await.is_none());
+    assert!(read(Select::Task(4)).await.is_none());
     let next = Attempt {
         lease: Uuid::now_v7(),
         ..owner
@@ -756,24 +864,44 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     assert!(apply(Action::Release).await.is_err());
     let resumed = app::query_output(
         cell.client
-            .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+            .query::<Inspect>(&cell.target, None, (next, Select::Task(4)))
             .await,
     )
     .unwrap()
     .unwrap();
     assert_eq!(resumed.parts[1].as_ref().unwrap().data, large[1]);
+    let (id, offset, block) = resumed.parts[2]
+        .as_ref()
+        .unwrap()
+        .external
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        shuffle::read(&repo, next.request, *id, *offset, block)
+            .await
+            .unwrap(),
+        data
+    );
+    assert_eq!(provider.take_requests(), (1, 0)); // one range GET, no HEAD
+    assert!(
+        shuffle::read(&repo, next.request, *id, 0, block)
+            .await
+            .is_err()
+    );
     change(&h.server, &repo, next, Action::Release)
         .await
         .unwrap();
     assert!(
         app::query_output(
             cell.client
-                .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+                .query::<Inspect>(&cell.target, None, (next, Select::Task(4)))
                 .await
         )
         .unwrap()
         .is_none()
     );
+    let prefix = repo.layout.table_upload_prefix().join("shuffle-v1");
+    assert!(repo.store.list_prefix(&prefix).await.unwrap().is_empty());
     h.close().await;
 }
 
@@ -1294,6 +1422,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     submit(
         original,
         Action::Start(Job {
+            background: true,
             actor: Identity {
                 issuer: "test".into(),
                 subject: "actor".into(),
@@ -1305,6 +1434,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             commit: "pin".into(),
             partitions: 2,
             exchange: None,
+            pages: Vec::new(),
             fingerprint: "a".repeat(64),
         }),
     )
@@ -1416,5 +1546,223 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
     assert_eq!(runs.len(), 2);
     assert!(runs[0].id == b.lease && runs[0].state == State::Running);
     assert!(runs[1].id == a.lease && runs[1].state == State::Completed);
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts ten Cell hosts and reads over 16 GiB"]
+async fn scalar_checksum_beyond_sixteen_gib() {
+    scalar_checksum(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts two Cell hosts and reads over 32 GiB"]
+async fn scalar_checksum_beyond_thirty_two_gib_in_background() {
+    scalar_checksum(true).await;
+}
+
+#[cfg(unix)]
+async fn scalar_checksum(background: bool) {
+    use datafusion::arrow::{
+        array::{Decimal128Array, Int64Array},
+        ipc::reader::StreamReader,
+    };
+    use object_store::ObjectStoreExt;
+
+    let peers = if background { 1 } else { 9 };
+    let files = if background { 600 } else { 270 };
+    let groups = files * 4;
+    crate::server::peer_e2e_tests::query_cluster(&vec![2 << 30; peers], async |h, _| {
+        let (h, _s3, key, alice, path) = tables(h).await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let url = format!("{path}/first");
+        let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+        let root = table["metadata"]["location"].as_str().unwrap();
+        let put = async |location: &str, bytes: bytes::Bytes| {
+            let path =
+                crate::iceberg::dependencies::key(repo.id, &repo.layout, root, location).unwrap();
+            repo.store.inner().put(&path, bytes.into()).await.unwrap();
+        };
+
+        // Distinct keys share immutable Bytes in the in-memory test store.
+        // The server still requests and decodes every physical column range.
+        const N: i64 = 2 << 20;
+        let data = tokio::task::spawn_blocking(|| {
+            let ids: Vec<_> = (0..N).collect();
+            let columns = [ids.as_slice()];
+            bytes::Bytes::from(parquet_groups(
+                "message t { REQUIRED INT64 id = 1; }",
+                &[columns.as_slice(); 4],
+            ))
+        })
+        .await
+        .unwrap();
+        let paths: Vec<_> = (0..files)
+            .map(|i| format!("{root}/data/{i}.parquet"))
+            .collect();
+        for location in &paths {
+            put(location, data.clone()).await;
+        }
+        let records = paths
+            .iter()
+            .map(|path| (path.as_str(), 1, 0, data.len() as i64))
+            .collect::<Vec<_>>();
+        let manifest = format!("{root}/metadata/files.avro");
+        let entries = manifest_records(&records, N * 4);
+        let list = manifest_list_bytes(&manifest, entries.len() as i64, 0);
+        put(&manifest, entries.into()).await;
+        let change = append(&table, 1, None);
+        put(
+            change["updates"][0]["snapshot"]["manifest-list"]
+                .as_str()
+                .unwrap(),
+            list.into(),
+        )
+        .await;
+        let (status, body) = call(&h, &key, Method::POST, &url, Some(change)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = h.json("/api/session", &alice).await;
+        let start = std::time::Instant::now();
+        let mut url = format!("{}/api/repos/team/private/tables/query", h.origin);
+        let mut sql = String::from("SELECT count(*) AS n, sum(id) AS s FROM t");
+        if background {
+            url.push_str("?background=true");
+            sql.push_str(" WHERE id > 0");
+        }
+        let response = h
+            .http
+            .post(url)
+            .header("cookie", &alice)
+            .header("origin", &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+            .timeout(std::time::Duration::from_secs(60))
+            .json(&json!({"request_id":Uuid::now_v7(),"rev":"dev",
+                "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+                "sql":sql}))
+            .send()
+            .await
+            .unwrap();
+        let response = if background {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let receipt: Value = response.json().await.unwrap();
+            let id = receipt["id"].as_str().unwrap();
+            let history = "/api/repos/team/private/tables/queries";
+            tokio::time::timeout(
+                std::time::Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
+                async {
+                    loop {
+                        let runs = h.json(history, &alice).await;
+                        assert_eq!(runs[0]["id"], id);
+                        if runs[0]["state"] != "running" {
+                            assert_eq!(runs[0]["state"], "completed", "{runs}");
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            h.http
+                .get(format!("{}{history}?result={id}", h.origin))
+                .header("cookie", &alice)
+                .send()
+                .await
+                .unwrap()
+        } else {
+            response
+        };
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let inputs: Value =
+            serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
+        let scan = &inputs[0]["scan"];
+        let bytes = response.bytes().await.unwrap();
+        eprintln!("Elapsed {:?}, scan {scan}", start.elapsed());
+        assert!(
+            scan["read_bytes"].as_u64().unwrap() > (if background { 32u64 } else { 16u64 }) << 30
+        );
+        assert_eq!(scan["remote_tasks"], peers);
+        assert_eq!(scan["task_replays"], 0);
+        assert_eq!(scan["selected_groups"], groups);
+        let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        let batch = rows.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(rows.next().is_none());
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            (N - i64::from(background)) * groups
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0),
+            i128::from(N * (N - 1) / 2) * i128::from(groups)
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn successive_compactions_preserve_every_row_across_the_file_limit() {
+    let (h, s3, key, alice, path) = setup().await;
+    let (status, table) = call(&h, &key, Method::POST, &path, Some(create("events"))).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    let files = (0..130).map(|i| parquet_rows(&[i])).collect();
+    let url = format!("{path}/events");
+    publish_files(&h, &s3, &key, &url, files, 1, 130).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let settings = "/api/repos/team/private/tables/maintenance";
+    for count in [3, 1] {
+        h.write(
+            Method::PUT,
+            settings,
+            &alice,
+            json!({"reference":"refs/heads/dev","compact":true}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        crate::iceberg::maintenance::run_repository(&h.server, &repo)
+            .await
+            .unwrap();
+        let (_, result) = call(&h, &key, Method::GET, &url, None).await;
+        let summary = &result["metadata"]["snapshots"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["summary"];
+        assert_eq!(summary["total-data-files"], count.to_string(), "{summary}");
+        assert_eq!(summary["total-records"], "130");
+        assert_eq!(
+            compacted_rows(&h, &alice, "dev").await,
+            (count, (0..130).collect())
+        );
+        h.write(Method::PUT, settings, &alice, json!({"compact":false}))
+            .await
+            .error_for_status()
+            .unwrap();
+    }
     h.close().await;
 }

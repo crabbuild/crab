@@ -1,0 +1,516 @@
+# Qualifying Crab Server Tables for large teams
+
+**Recommendation.** Keep server SQL in preview. First make a selective read and a
+full scan scale independently of file layout. Next make long queries survive
+contention, disconnects and failure. Then qualify analytical SQL and branch
+writes on the same pinned data. Start the job identity and lease work alongside
+the reader. Require all three gates for a general-purpose team warehouse.
+
+For implemented limits see [native distributed execution](iceberg-query.md#native-distributed-execution).
+This proposal extends the [query design](iceberg-query.md),
+[table contract](iceberg-tables.md) and [format qualification plan](iceberg-parity.md).
+The opening sections report before and after measurements. The numbered
+sections propose acceptance criteria for a target deployment.
+
+## What failed on small inputs
+
+Tested commit `1e2b0b70e1d` through the authenticated
+`POST /api/repos/{owner}/{name}/tables/query` endpoint on one local debug
+server with its real SQL subprocess, test identity and memory-backed storage.
+Used PyIceberg 0.12 and PyArrow 26.0.1 to write v2 Parquet fixtures. Pin each
+request to the committed revision and use a fresh UUIDv7. The [server qualification suite](../../../crates/crab-server/tests/qualify_iceberg.py)
+repeats the fragmented table, small dimension and distributed read checks. These are functional observations, with no fleet or cloud
+throughput inference.
+
+| Probe | Observed response | What it isolates |
+| --- | --- | --- |
+| Identity partition by `id`, values 0–1,024, one file each, 612,950 bytes total, one manifest. Run `SELECT id FROM data WHERE id = 7 LIMIT 1`. | PyIceberg returned 7. Crab returned HTTP 400 for the file limit. | The planner counts entries in opened manifests before file pruning. |
+| Same rows and file count, two appends of 1,024 and 1 files, two manifests. Repeat for 7 and 1,024. | Both lookups succeeded with one 598-byte data read each. Full `COUNT(*)` still failed. Both operations passed with one unpartitioned file. | Manifest pruning can hide the limit. A small result cannot guarantee cheap planning. |
+| Join unique sequential IDs to a one-row table on `id`, returning only `COUNT(*)`. | 100,000 input rows returned 1. At 100,001 rows the join failed with HTTP 400. A standalone count passed on both. | Each join cursor has a selected physical row budget independent of output size. |
+| Select 8,000 then 10,000 integer IDs. Repeat in background. | 64,328 bytes worked both ways. 80,520 bytes succeeded in foreground but HTTP 202 led to `result_too_large`. Limit 10,001 failed. | Acceptance, successful computation and retrievable output are separate outcomes. |
+| Select repeated 512-byte strings. | 7,000 rows returned 3,612,360 bytes. 9,000 failed with HTTP 400. | The 4 MiB cap can bind before 10,000 rows. |
+| Fetch one saved row after 0, 23 and 24 later successful foreground submissions. | HTTP 200, 200, 404. | A repository-wide 24-entry history also controls result lifetime. Idle results can persist indefinitely. |
+| Three waves of eight simultaneous sums from one account on one replica. | Each wave returned two correct sums and six HTTP 503 responses. | The [local queue](../../../crates/crab-server/src/iceberg/query/admission.rs) includes waiters in its two-per-account limit. Multi-user capacity still needs measurement. |
+| Try `AVG(id)`, `ROW_NUMBER() OVER (ORDER BY id)` and a scalar max subquery. | All returned HTTP 400. A filtered derived table succeeded. | SQL support depends on the plan shape. The same generic error can also indicate a size limit. |
+
+## Results after the first planner changes
+
+Local debug runs on 18 December 2026 used the [five-host test and three-host
+native-scale fixture](iceberg-query.md#large-manifest-and-distributed-read-checks).
+Hosts shared one Mac, a test object store and the same process for server
+code. Each SQL worker ran in a separate process. The timings describe this
+fixture only. They exclude table creation and upload.
+
+| Operation | Checked outcome |
+| --- | --- |
+| One file with ten groups on five hosts | All ten groups contributed once. Four peers acknowledged work. Five reads fetched the small file once per participant. SUM was 435. |
+| 1,025 one-file manifests on five hosts | SUM was 524,800. The scan reported 1,025 planned manifests across the whole job and 1,025 data reads. Four peers used the assigned pages. |
+| One manifest with 1,025 identity partitions | The point lookup fetched 598 bytes in one data read. The unfiltered sum read 612,950 bytes in 1,025 data reads. |
+| Direct join with 100,001 probe rows | Joining one dimension row returned 1. A separate check with 100,001 rows on both sides returned HTTP 400 at the product bound. |
+| Three-host count and integer sum | 150,994,944 rows, 18 files, 144 groups, 180 logical reads and 1,297,292,760 data bytes. The sum matched DuckDB at −96,721,191,190,831,186,288,092. Two remote tasks processed 96 groups with no replay. Peak encoded window was 9,002,350 bytes. |
+
+The large scan took 3.129 seconds. Three further requests pinned to the
+same commit took 3.132, 2.696 and 2.540 seconds, with identical results,
+read counts and zero replays. Shutdown reported zero active reader claims.
+The first fixture attempt hit the PyIceberg writer's three-second multipart
+timeout. A fresh run used a 60-second writer timeout. No server deadline
+was relaxed.
+
+## Larger scan, shuffle, delete and maintenance trials
+
+These follow-up tests used the same local debug environment. The
+[reproduction steps](iceberg-query.md#large-manifest-and-distributed-read-checks)
+include an opt-in ten-host scan and the extended three-host fixture.
+
+| Trial | Observation |
+| --- | --- |
+| Ten hosts, 270 distinct keys, 1,080 groups | 2,264,924,160 rows and a sum of 2,374,943,983,534,080. The query reported 18,429,714,000 bytes in 1,620 logical reads, 972 remote groups, nine remote tasks, zero replays and a 17,048,872-byte peak encoded window. It took 8.674 seconds. |
+| Three hosts, four groups, 3,145,728 rows | Two remote mappers and two remote reducers. Exact counts and sums with 6,408 bytes of raw mapper IPC and 2,943 checkpoint bytes. Three data reads. The raw key column alone would have taken 24 MiB before IPC framing. |
+| Eight appends with reads pinned to the preceding commit | All nine checks including the final head returned exact groups. Each used two remote reducers with zero replays. |
+| Three hosts, 1,025 identity partitions and 100,001 global equality keys | 512 surviving odd values with sum 262,144. Across the fleet 4,109 reads fetched 4,456,589 bytes. All three hosts repeated delete planning. |
+| Versioned v2 fixture, three successive snapshots with one new manifest each | The third append used two metadata GETs and seven HEADs including inventory. A cold verification used six GETs and three HEADs. The incremental walk passed after evicting individual projections. Same-size manifest corruption and a missing retained file were rejected. |
+| Two scheduled compactions | 130 files became three, then one. All 130 row values matched after both passes. The test reconfigured the schedule between passes. |
+| Repository GC with a tagged file and an active upload | The writer fence blocked the first attempt. Three subsequent sweeps removed one, one and zero objects after aging the next orphan. The tagged row and the active table's upload survived. |
+
+The ten-host fixture uses distinct object keys sharing one immutable Parquet
+buffer in memory. Each task fetches and decodes its assigned columns. The
+reported bytes measure logical reads and exclude manifest I/O. They do not
+measure cold storage throughput or the size of a unique resident dataset.
+
+## External exchange, assignment reuse and background execution
+
+The following checks used the authenticated endpoint, real worker processes
+and local test stores on the same Mac. The tests check remote acknowledgements
+and reject local fallback or replay. The bytes below exclude Cell replication.
+
+| Trial | Observation |
+| --- | --- |
+| Two hosts, filtered background count and sum | HTTP 202, followed by completed history and a successful Arrow download in 115.67 seconds. The scan read 40,954,920,000 bytes (38.14 GiB) in 3,600 reads across 600 keys and 2,400 groups. The peer processed 1,200 groups. Excluding zero left 5,033,162,400 rows with sum 5,277,653,296,742,400. |
+| Three hosts, same 100,001 equality keys over 1,025 files | The coordinator planned two manifests once. Total reads fell from 4,109 to 2,053 and bytes from 4,456,589 to 1,894,163. The count and sum remained 512 and 262,144. Grouping returned each surviving odd ID exactly once with the same read counts. |
+| Three hosts, 88,500 unique strings and one key repeated 1,500 times per side | The join counted 2,338,500 pairs. Two peer scans and two peer reducers acknowledged work. The maps checkpointed 23,404,084 bytes, exceeding the 2,359,296-byte Cell-only limit for three slots. |
+
+The strided integer case returned 9,600 distinct groups with exact counts
+and sums. Every ID was divisible by 12. Both peer reducers acknowledged
+work. With 84,000 of 90,000 probe rows on one dimension key, the skewed
+join returned exactly 84,000 matches with 22,860,368 raw shuffle bytes and
+12,117,798 checkpoint bytes. Both queries completed without a replay.
+
+During a concurrent build, one 1.2 GiB foreground checksum returned the
+correct result in 36.37 seconds but failed the distribution check. Neither
+peer acknowledged and the coordinator replayed both tasks. Repeating
+against the same committed files took 4.83 seconds with both peers and no
+replays. A fresh full run after the build also passed, with both peers and
+no replays in 2.76 seconds. The metrics do not distinguish admission refusal from timeout
+or another peer failure. Count retries in any capacity or cost trial.
+
+The two-host scan shares immutable backing bytes like the ten-host fixture.
+It crosses the original 45-second deadline and the 90-second lease boundary.
+It provides no evidence of cold throughput or sustained multi-tenant capacity.
+The map barrier test checks one verification GET per private PUT and one
+range GET with zero HEADs for a reducer. It rejects a wrong range and checks
+that a stale owner cannot remove a successor's blocks.
+
+Distributed scalar tasks admit 72 GiB each in background jobs and 2 GiB
+each in foreground jobs before retries. Exchanges can use up to 16 slots.
+A mapper shares 32 MiB across its buckets. A 16-way reducer stages up
+to 512 MiB and returns at most 64 KiB. One hot key cannot span reducers.
+Joins, split files and oversized or unbound
+assignments can still repeat delete verification.
+
+V2 history receipts avoid merging the unchanged prefix again, while the
+number of HEADs and the inventory still grow with history. The current
+compactor can fall behind continuous writes and GC still requires table
+inactivity. These results do not satisfy the 1 TiB or 24-hour gates below.
+
+## Wide shuffle and physical scan qualification
+
+The following measurements predate the longer deadlines and queued SQL admission.
+
+All participants ran on one Mac. Each replica had a separate server context,
+mTLS transport and native worker subprocesses. The Cell and catalog used
+test storage. These are correctness and local throughput measurements.
+
+| Trial | Observed result |
+| --- | --- |
+| 16-way single-key `MIN(event), COUNT(*)` | PyIceberg wrote 16 files with 1,152 distinct seeded 8 KiB values per file and key 42 throughout. The minimum matched Python and the count was 18,432 in 7.066 and 8.231 seconds across two runs. All 15 remote maps and 15 remote reducers acknowledged without replay. |
+| 16-way background `COUNT(event), SUM(id)` | 192 files, 52,804,269,888 bytes on disk. All 3,072 groups and 100,663,296 rows matched the reference. The provider served 52,813,019,904 bytes in 6,528 range GETs over 117.059 seconds. All 15 peers acknowledged without replay. |
+| 16-way background scan, 400 files | 110,008,895,600 distinct file bytes (102.45 GiB). The aggregate over 6,400 groups returned count 209,715,200 and ID sum 21,990,232,450,662,400. The provider served 110,027,124,800 bytes in 13,600 range GETs over 211.681 seconds (495.7 MiB/s). All 15 peers acknowledged without replay. |
+
+The hot key forced more than 8 MiB per mapper into one reducer. The scan
+reported 151,272,448 bytes of raw IPC and 151,263,152 checkpoint bytes.
+At this width budget 16 private PUTs, up to 16 verification GETs, 256 range
+GETs and 16 DELETEs, excluding retries. Shutdown found no active reader
+claims or private shuffle objects. This exercises skew within a 32 MiB
+map allowance. It does not split a hot key.
+
+The physical test creates unique, allocated Parquet files on disk and links
+each once into the local provider. It publishes a snapshot via the catalog,
+submits authenticated SQL at the pinned commit, polls history and decodes
+the saved Arrow result. It checks the count and sum of consecutive IDs
+against arithmetic, then compares reported data reads and bytes with the
+provider. Each file used 34 ranges, two footer probes and two column ranges
+per group. No data HEADs or full GETs were observed. The counters exclude
+metadata and include overlapping ranges. Filesystem caching was enabled.
+
+A repeat of the 400-file scan reached 299.985 seconds in history and
+ended in the failed state with zero result bytes. A 192-file series
+completed one pass in 113.871 seconds and then received HTTP 503 while
+polling the next run. That run's final status is unknown.
+
+In a separate 21-pass trial, 13 consecutive passes over the same 192 files
+completed in 100.800–115.644 seconds each. Across those passes the provider
+served 686,569,258,752 bytes in 84,864 range requests with no replay. Pass
+14 ended in the failed state at 299.999 seconds with zero result bytes.
+The test stopped there. These runs reached the five-minute deadline
+without a more specific cause in history. The shared volume
+also served other builds, so these trials cannot isolate the cause. At
+240 seconds per background RPC a balanced 1 TiB scan needs about 4.27 GiB/s
+aggregate throughput even before skew and protocol overhead.
+
+### Concurrent accounts
+
+Two clients signed in with different identities, published distinct
+49,152-row tables in separate private repositories and queried the same
+three local replicas. Each client alternated scalar and grouped queries
+without a think interval. Every tenth request used background execution.
+Each saved result was fetched by its owner and requested again with the
+other session, which had to receive 403 or 404. Latencies include history
+polling and that denial check for background submissions.
+
+| Account | Queries | Background | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 1,191 | 120 | 426 ms | 1,186 ms | 2,058 ms |
+| Second | 1,201 | 121 | 399 ms | 1,233 ms | 2,149 ms |
+
+One 600-second run completed 2,392 exact responses, 4,784 remote scans,
+2,392 remote reductions, zero replays and 241 denied cross-account reads.
+Two earlier attempts stopped at HTTP 503 after 357 and 224 seconds of
+test time. The first overlapped corpus generation and builds. In the second,
+the second client had completed 345 queries before its foreground scalar
+request returned a capacity error in 3.2 ms. Several admission paths share
+that response. Do not assume a particular cause or treat the one successful
+trial as an availability guarantee. Reproduce with admission reason metrics
+on dedicated hosts. Separate repositories exercise account isolation but
+do not establish organization quotas, billing fairness or 24-hour stability.
+
+### Background deadlines and temporary pressure
+
+A longer coordinator deadline alone still failed the scan. All 15 peers
+returned unsuccessful responses near completion of a 363.516-second job.
+The underlying Git operation checked its own five-minute deadline when
+closing the pinned snapshot. A second issue was immediate refusal under
+brief coordination stalls or bulk-read contention. The [execution limits](iceberg-query.md#native-distributed-execution)
+and [admission behavior](iceberg-query.md#storage-pressure) describe the
+updated paths.
+
+- With 700 ms of extra latency per data request, the same 400-file
+  scan completed in 381.064 seconds after extending the background Git
+  operation. It read 110,027,124,800 bytes in 13,600 ranges with no data
+  HEADs or full GETs. All 15 peers acknowledged without replay. The saved
+  result returned count 209,715,200 and sum 21,990,232,450,662,400. The
+  artificial delay exercises deadlines and renewal, independent of disk speed.
+- A separate HTTP test injected a 5.5-second coordination stall, submitted
+  a background count, then occupied available bulk slots for 400 ms during
+  history polling. There was one run and its Arrow count was three.
+- The earlier ten-minute comparison with the small in-memory tables
+  completed 551 requests and replayed ten tasks. The earlier 503 was
+  intermittent. A GET during development returned 503 alongside
+  a cancelled Cellar actor task. That log did not identify the GET route
+  or record the node outcome. Capacity exhaustion, failed ownership checks and sustained
+  outages can still reject work.
+
+The disk-backed concurrent workload gives each private repository three
+different files and 1,572,864 rows. The clients alternate full-column
+counts and sums with selective single-key groups. The first and every
+tenth subsequent query save results. Both clients check the commit,
+numeric answer and isolation of each saved result without HTTP retries.
+Separate local test fleets share one host and volume. Within the
+three-replica fleet both accounts share the same admission and workers.
+
+Both concurrent trials below used the updated Git budget. The checksum
+fleet read the same 102.45 GiB of files as in the original test. Two
+unthrottled passes took 218.192 and 218.237 seconds. The separate
+700 ms delay trial finished in 397.562 seconds. Each pass returned
+the same exact count and sum, with 13,600 ranges, 15 acknowledged peer
+scans and zero replays. The delay applied only to the checksum fleet.
+
+| Concurrent checksum | Account | Queries | Saved | p50 / p95 / p99 (ms) |
+| --- | --- | ---: | ---: | --- |
+| Two unthrottled passes | First | 195 | 20 | 2,700 / 6,821 / 12,613 |
+| Two unthrottled passes | Second | 200 | 20 | 2,646 / 6,111 / 7,615 |
+| One delayed pass | First | 337 | 34 | 2,132 / 3,462 / 4,222 |
+| One delayed pass | Second | 336 | 34 | 2,047 / 3,294 / 4,186 |
+
+Each trial ran the two clients for 600 seconds. Across 1,068 verified
+queries there were no HTTP 503s or reported scan replays. All 108
+cross-account downloads were denied. During the unthrottled trial two
+reducer RPCs returned unsuccessful responses. A missing acknowledgement
+does not tell us whether reduction was repeated. The client tables
+accounted for 163,480,684,022 bytes in 21,575 ranges and 278,247,749,004
+bytes in 36,726 ranges respectively. Neither trial recorded data HEADs or
+whole-file GETs. These are local provider counts, including filesystem
+cache hits. A final 600-second small-table run completed 1,721 exact
+queries with 173 denied cross-account reads and no HTTP 503s or scan
+replays. The two clients recorded p99 latencies of 2,579 and 2,907 ms.
+The runs overlapped other work on the same Mac. They do not establish
+24-hour availability or a speedup over the baseline.
+
+### History under full bulk-read admission
+
+With every bulk slot held, the original server returned HTTP 503 with
+`SQL history read capacity is busy` on the authenticated history GET.
+The revised server passed the same test with both published Cellar 0.2.2
+and a local build of 0.2.2 with [Cellar #429](https://github.com/crabbuild/cellar/pull/429)
+applied. The slots stayed occupied through the Arrow download. A separate
+test closed Cell admission and verified that the next poll returned 503.
+
+The two-account test now reserves all but two bulk slots and runs a history
+poller per account alongside both clients. Each poller waits 500 ms after
+the previous response. A saturated sample means no bulk slot was free at
+the start of the GET. The test requires overlap, checks every HTTP status
+and fails on the first unexpected response. The extra polls belong to the
+fixture. The server adds no idle polling or data-object requests.
+
+Cellar 0.2.2 starts a detached actor effect and dispatches a second task
+to join it. Closing the execution domain aborts both. The join can observe
+cancellation before its own abort and panic. This is a shutdown race. It
+does not establish why a specific node closed. A closed or fenced node
+must still refuse history requests. The fixture drains tracked scans on
+assertion failure and reports the Cellar shutdown outcome. The companion
+change removes the second task in production. Crab needs a published
+release with that fix before it can ship the cancellation change.
+
+#### Ten-minute local runs
+
+The paired run used the published 0.2.2 source plus the production change
+from [Cellar #429](https://github.com/crabbuild/cellar/pull/429). Two
+accounts shared one three-replica fleet. The history totals below count
+the extra pollers only. Each background query also polled for completion,
+downloaded the saved result and checked denial to the other account.
+
+| Build and account | Exact queries | Saved | Polls | Started at full bulk capacity | History p99 (ms) | Query p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Published, first | 453 | 46 | 1,134 | 1,079 | 406 | 4,066 |
+| Published, second | 448 | 45 | 1,130 | 1,083 | 447 | 3,974 |
+| Paired, first | 186 | 19 | 912 | 841 | 2,734 | 13,163 |
+| Paired, second | 182 | 19 | 910 | 841 | 2,781 | 11,517 |
+
+The run on the published pin used the three-replica workload alone.
+It read 372,373,255,536 bytes in 49,152 ranges with no 503s or replays.
+All 91 cross-account checks denied access. Teardown logged three
+alarm-source warnings. Different competing loads prevent a direct
+performance comparison. A separate checksum on the published pin with
+the rebuilt worker passed across 16 replicas in 37.960 seconds with
+2,176 ranges and no replay.
+
+The paired clients read 151,921,870,192 bytes in 20,056 ranges. All
+38 cross-account checks denied access. Neither client received a 503.
+A separate 16-replica fleet ran eight and then twelve authenticated
+checksums on the same volume. Each pass covered 64 distinct files
+(16.39 GiB), 1,024 row groups and 33,554,432 rows. The ID sum was
+562,949,936,644,096. Every pass used 15 peers and took 21.531–35.304
+seconds. The 352,086,799,360 bytes in 43,520 ranges include rereads.
+Neither workload reported data HEADs, full GETs or scan replays.
+
+During the paired run two node renewals exceeded the 2.5-second attempt bound and returned
+ambiguous outcomes. The wide fixtures also logged four internal HTTP
+header timeouts. Cellar logged seven alarm-source warnings at teardown.
+All nodes returned successful shutdown proofs. No task cancellation panic
+was logged. These runs do not prove an availability or latency objective
+under sustained storage loss. The host also ran unrelated builds.
+
+### Repeat locally
+
+Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
+with a fresh `fleet_demo_server` and set `CRAB_ICEBERG_HOSTS=16` in both
+shells. Run the Python phase `wide-shuffle` instead of `native-scale`.
+Stop the demo with Ctrl-C to check cleanup.
+
+For the disk fixture, choose a new directory on the test volume. The
+default corpus needs about 103 GiB plus free space for staging. Use the
+same Python environment with PyArrow installed.
+
+```sh
+export CRAB_ICEBERG_PHYSICAL_DIR="$HOME/Workspace/iceberg-physical"
+export RUST_MIN_STACK=8388608
+python3 crates/crab-server/tests/iceberg_physical.py "$CRAB_ICEBERG_PHYSICAL_DIR"
+CRAB_ICEBERG_FILES=400 CRAB_ICEBERG_HOSTS=16 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::scale::physical_checksum -- --ignored --nocapture
+CRAB_ICEBERG_LOAD_SECONDS=600 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::scale::two_repository_load -- --ignored --nocapture
+```
+
+With the corpus available, run the last two commands concurrently to
+exercise disk contention. The two-account test uses the small in-memory
+fixture if `CRAB_ICEBERG_PHYSICAL_DIR` is unset. Set
+`CRAB_ICEBERG_RANGE_DELAY_MS=700` for the delayed checksum only. Use
+`iceberg::tests::preview::scale::transient_pressure` with the same test
+flags for the injected admission stall. For the 16.39 GiB variant, generate
+64 files with `--files 64`, select `CRAB_ICEBERG_FILES=64` and keep 16
+hosts. Run `CRAB_ICEBERG_RUNS=8` then `CRAB_ICEBERG_RUNS=12` on the
+checksum command while the two-account test runs.
+
+Use `--files 4096` and `CRAB_ICEBERG_FILES=4096` on a sufficiently large
+volume for a 1 TiB input. `CRAB_ICEBERG_RUNS` repeats the query against the
+same files. Count repeated bytes separately from resident data. The
+generator leaves its inputs in place for reuse.
+
+## 1. Scale snapshot planning, execution and table upkeep
+
+**Original baseline.** At 256 MiB per file, 100 GiB needs 400 files and
+1 TiB needs 4,096. Even 512 MiB files exceed the 1,024-entry ceiling at 1 TiB.
+[Manifest selection](../../../crates/crab-server/src/iceberg/dependencies/mod.rs)
+also caps manifest descriptors before pruning and allows 4 MiB per manifest
+and 16 MiB including the list. [Delete planning](iceberg-query.md#range-planning)
+has its own 100,000-row, 32 MiB and 2,048-read limits.
+[Distributed execution](iceberg-query.md#native-distributed-execution) assigns
+whole files to at most four replicas for eligible plans. Workers can repeat
+metadata and delete work. They divide the 1 GiB and 16,384 logical read budgets
+per input. The worker pipe has a separate 1 GiB cumulative limit. Global
+ordering, LIMIT and HAVING stay local. Adding replicas alone cannot admit
+a broad scan. Reading 1 TiB in 45 seconds would require 22.8 GiB/s before planning or compute.
+
+1. **Prove the reader first.** Bind all aliases once to one Git commit,
+   table UUIDs, metadata identities, schemas and snapshots. Stream validated
+   manifest descriptors and entries into bounded task pages. Prune by spec,
+   partition, file statistics and row group only when safe. Index applicable
+   deletes by sequence, partition and file. Carry field IDs, defaults, row
+   offsets and immutable object versions through splits. Reject a changed file
+   between range reads. Preserve [Iceberg scan semantics](https://iceberg.apache.org/spec/#scan-planning).
+2. **Separate compute from Git serving.** Run many independently retryable
+   row-group tasks per worker. Schedule by projected bytes and skew. Keep
+   memory, spill, network and read limits per task plus explicit job and
+   tenant budgets. Store immutable plan pages and shuffle blocks outside the
+   Repository Cell. Commit only the accepted attempt's digest and references.
+   Bound producer backlog, split hot partitions and clean abandoned attempts.
+   Recheck sum overflow proofs when lifting the join and scan row bounds.
+3. **Make steady writes sustainable.** Git versions table pointers. Managed
+   object storage holds the data. Measure publication against growing retained
+   history, including the current 100,000-reference limits. Reuse verified
+   evidence only for matching immutable objects and schema, spec, sequence
+   and delete context. Compare incremental validation against a full walk.
+   Extend compaction beyond the [scheduled v2 subset](iceberg-tables.md#maintenance-and-cleanup)
+   of 128 files and 128 MiB. Continuous writes can prevent three days of
+   inactivity, and retained readers can defer collection. Prove bounded
+   reclamation of eligible objects under continuous traffic while protecting
+   active uploads, queries, Git history, tags and restore checkpoints. Report
+   history-pinned bytes separately from garbage.
+
+**Decision before expanding the scheduler.** Compare the native DataFusion
+worker with a dedicated distributed engine reading the same pinned inputs
+through Crab. Use identical resource limits, deletes, permission checks and
+failure drills. Select one execution path for large jobs on correctness,
+cost and operational burden before investing in a general distributed shuffle.
+Keep Git resolution, authorization and publication in Crab. The trusted Spark
+maintenance identity must never execute arbitrary user SQL.
+
+**Exit gate.** Pass both fragmented fixtures, the join boundary, >1,024
+manifests and a 1 TiB physical read verified by storage counters and a
+data-dependent checksum. Match Spark with pruning enabled and disabled,
+including deletes and evolved schemas. On a recorded deployment target p95
+under 30 minutes for the cold full scan, at least 583 MiB/s aggregate, and
+at least 1.5× throughput from 8 to 16 equivalent workers on an unsaturated
+store. Show bounded coordinator memory as task count grows. Reject corruption
+and stale attempts without partial output.
+
+## 2. Make long jobs fair, recoverable and pageable
+
+**Current limits.** [Foreground and background jobs](../../../crates/crab-server/src/iceberg/query/mod.rs)
+have 45 and 720 seconds respectively. Background jobs have 600 seconds of
+Unix worker CPU and 660 seconds per peer RPC. The owner renews a
+[90-second lease within the 15-minute retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs). The local queue admits two
+coordinators per account, three per organization and eight per node.
+The repository admission limit of four active queries is independent of scan width.
+[History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
+retains only 64 KiB per background result. The
+[UI client](../../../packages/ui/src/features/repository/table-query.ts)
+buffers the response.
+
+1. **Give each submission one durable ID.** Extend the existing Cell record
+   with a fair queue, workload class, owner, cost ceiling, pinned inputs,
+   renewable reader lease, task checkpoints and fenced completion. Bound
+   interactive waiting separately from execution. Return the same ID on
+   disconnect or retry. Separate queue, task, job and result expiration.
+   Cancel through the worker and release pins, spill and permits on every exit.
+2. **Isolate teams.** Reserve capacity for Git traffic and short queries.
+   Schedule fairly across organizations, repositories and principals. Charge
+   retries and spill. Show queue position or reason, estimated scan bytes,
+   elapsed time, progress, cancellation and actionable errors in Tables.
+   Return explicit quota errors with retry guidance when the queue is full.
+   Compare [Athena workload capacity](https://docs.aws.amazon.com/athena/latest/ug/capacity-management.html).
+3. **Separate results from recent history.** Seal ordered, encrypted Arrow
+   chunks in private storage with a manifest, checksums, schema and expiration.
+   Publish once. Recheck current access and ownership on every page and export.
+   Bind opaque cursors to the result and chunk. Never rerun SQL to paginate.
+   Virtualize the grid, load only visible pages and stream downloads. Offer
+   explicit expiry, cancellation and retry states. Start with 24-hour retention
+   under a per-tenant byte quota. Compare [Databricks statement execution](https://docs.databricks.com/api/statement-execution/v1/execute-statement).
+
+**Exit gate.** Run a query past 45 seconds, close the tab, replace the
+coordinator and reopen the same job. Page and export a 1 GiB result after
+1,000 unrelated submissions. Verify exact row order for ordered SQL and
+matching row multisets otherwise. Revoke access between pages, race cancel
+with finish, lose a worker and expire a result mid-download. Require one
+terminal outcome, no unauthorized reads, no leaked permits and no duplicate
+pages. With 64 distinct users including eight heavy scans, target p95 under
+two seconds for acceptance and five seconds to first page for partition-pruned
+point lookups, including queueing. Keep Git push and fetch p95 regression
+within 10% of a Git-only run. Track starvation and rejected work explicitly.
+
+## 3. Qualify analytical SQL and branch-safe changes
+
+**Baseline.** The [SQL worker](../../../crates/crab-server/src/sql_worker/mod.rs)
+accepts a bounded read-only subset. The [catalog commit path](iceberg-tables.md#commit-protocol)
+already supports table mutations. SQL writes need a governed connection to
+that path. A compute grant alone cannot authorize publication.
+
+1. **Analytical reads.** Start with grouped and global AVG using mergeable
+   sums and non-null counts. Define null, decimal, overflow and rounding
+   behavior. Then qualify CTEs, scalar and correlated subqueries, semi/anti
+   joins and windows with partitioning, ordering, ties and explicit frames.
+   Cover skew, external sort and spill. Show supported features and precise
+   diagnostics in the editor. Never silently download physical files to
+   execute a rejected statement in the browser.
+2. **Append and DDL.** Start with INSERT and CREATE TABLE AS SELECT, then
+   branch-scoped CREATE, ALTER and DROP. Show the target branch, expected
+   head, estimated changes and destructive action confirmation. Require
+   current write grants and branch rules at submit and publish. Reject tags
+   and detached commits. Stage private outputs, validate and publish through
+   the existing Git commit and idempotency protocol. Link to the resulting
+   commit, snapshot and diff.
+3. **Row mutations.** Start UPDATE and DELETE with copy-on-write and measure
+   write amplification. Qualify MERGE and delete-file strategies separately.
+   Detect concurrent changes to affected files and predicates, including
+   newly matching rows. Reject stale plans unless safe revalidation succeeds.
+   Preserve lineage, historical reads and [Iceberg conflict semantics](https://iceberg.apache.org/docs/latest/reliability/).
+
+**Exit gate.** Compare supported SQL to Spark on nulls, duplicates, skew,
+schema changes, partition evolution and deletes. Run 1, 8 and 32 writers
+against one hot table and independent tables. Inject a lost commit response,
+branch advance, permission change and process death after staging. Require
+one visible commit per successful operation, no lost updates, explicit
+conflicts, unchanged tagged reads and eventual cleanup of unreferenced files.
+
+## Evidence required before promotion
+
+- Run release builds on the target object store. Record versions, hardware,
+  worker counts, network, region, quotas and data distribution. Compare
+  100 GiB and 1 TiB at 128–512 MiB per file plus a small-file stress case.
+  Report resident, projected, actually fetched and decompressed bytes separately.
+  A metadata count cannot certify scan throughput.
+- Run cold and warm trials plus a 24-hour mixed workload with compaction,
+  uploads, Git traffic and long reads. Report sample sizes, p50/p95/p99,
+  errors by reason, memory, spill, queue time, recovery time and cost per
+  successful job including retries. Keep the deployment in preview for
+  combinations without evidence.
+- Budget storage requests explicitly. Assuming two footer/header GETs and
+  sixteen 16 MiB range GETs per 256 MiB file, a broad scan costs about 7,200
+  data GETs at 100 GiB or 73,728 at 1 TiB. Measure metadata, deletes, HEAD,
+  paginated LIST, shuffle, retries and transferred bytes separately. A
+  selective query should read no data files outside its qualifying ranges
+  when statistics prove exclusion. Worker count should not multiply planning I/O.
+- A proposed 1 GiB result in 16 MiB chunks needs 64 chunk PUTs and one manifest
+  PUT, 65 GETs for one complete download and 65 logical deletes at expiry.
+  Target zero LIST or HEAD for a known result. At 1,000 such jobs per day
+  with 24-hour retention, budget 1,000 GiB steady state before replication,
+  temporary attempts and cleanup lag. Verify expiration under sustained load.
