@@ -667,9 +667,7 @@ declare global {
       onJupyterStatus: (listener: (event: KernelStatus) => void) => () => void;
       pickRepoDirectory: () => Promise<string | null>;
       server: {
-        open: (target: import("../electron/crab-server").ServerTarget) => Promise<void>;
-        command: (command: import("../electron/crab-server").ServerCommand | null) => Promise<import("../electron/crab-server").ServerAccount | import("../electron/crab-server").ServerCatalog | undefined>;
-        onClone: (show: (url: string) => void) => () => void;
+        command: (command: import("../electron/crab-server").ServerCommand | null) => Promise<import("../electron/crab-server").ServerAccount | undefined>;
         onCode: (show: (code: string) => void) => () => void;
       };
       pickCloneDestination: () => Promise<string | null>;
@@ -1499,9 +1497,10 @@ export const rpc = {
   cacheClean: (repo_id?: string, dry_run = false) =>
     call<CacheCleanResult>("cache_clean", { repo_id, dry_run }),
 
-  clone: (url: string, dest: string, jobId = nextJobId("clone"), token?: string, provider?: string, storage_connection_id?: string) =>
+  clone: (url: string, dest: string, jobId = nextJobId("clone"), token?: string, provider?: string, storage_connection_id?: string, lazy = false) =>
     call<{ status: number; dest: string }>("clone", {
       job_id: jobId,
+      ...(lazy ? { lazy } : {}),
       url,
       dest,
       ...(token ? { token } : {}),

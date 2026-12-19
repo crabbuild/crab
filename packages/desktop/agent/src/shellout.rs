@@ -40,21 +40,33 @@ pub(crate) fn git_command() -> Result<Command> {
     Ok(command)
 }
 
+pub(crate) fn remote_host(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        .then(|| host.to_owned())
+}
+
 fn remote_hosts(config: &[u8]) -> std::collections::BTreeSet<String> {
     String::from_utf8_lossy(config)
         .split('\0')
-        .filter_map(|entry| {
-            let (_, value) = entry.split_once('\n')?;
-            let url = url::Url::parse(value).ok()?;
-            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-                return None;
-            }
-            let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
-            host.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-                .then(|| host.to_owned())
-        })
+        .filter_map(|entry| remote_host(entry.split_once('\n')?.1))
         .collect()
+}
+
+pub(crate) async fn signed_in(url: &str) -> Result<bool> {
+    let Some(host) = remote_host(url) else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        Ok(ServerLogins::open()?.snapshot()?.contains_key(&host))
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 // Scope helpers to this Git child and exact HTTPS hosts. An empty helper
@@ -77,9 +89,16 @@ pub(crate) async fn git_network_command(work_dir: &std::path::Path) -> Result<Co
             stderr: String::from_utf8_lossy(&config.stderr).into_owned(),
         });
     }
-    let hosts = remote_hosts(&config.stdout);
+    configure_git_accounts(command.as_std_mut(), remote_hosts(&config.stdout)).await?;
+    Ok(command)
+}
+
+pub(crate) async fn configure_git_accounts(
+    command: &mut std::process::Command,
+    hosts: std::collections::BTreeSet<String>,
+) -> Result<bool> {
     if hosts.is_empty() {
-        return Ok(command);
+        return Ok(false);
     }
     let accounts = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
         let accounts = ServerLogins::open()?.snapshot()?;
@@ -92,7 +111,7 @@ pub(crate) async fn git_network_command(work_dir: &std::path::Path) -> Result<Co
     .await
     .map_err(io::Error::other)??;
     if accounts.is_empty() {
-        return Ok(command);
+        return Ok(false);
     }
     let bin = resolve_crab_bin();
     let executable = bin
@@ -115,7 +134,7 @@ pub(crate) async fn git_network_command(work_dir: &std::path::Path) -> Result<Co
             .arg("-c")
             .arg(format!("http.https://{host}.followRedirects=false"));
     }
-    Ok(command)
+    Ok(true)
 }
 
 pub(crate) async fn piped<T>(

@@ -16,8 +16,6 @@ import {
   TriangleDownIcon,
 } from "@primer/octicons-react";
 import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
   Building2Icon,
   EyeIcon,
   ListTodoIcon,
@@ -270,26 +268,6 @@ export function GlobalHeader({
     <>
       <header className="global-header">
         <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
-          {import.meta.env.MODE === "desktop" && (
-            <div className="flex items-center">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label="Go back"
-                onClick={() => history.back()}
-              >
-                <ArrowLeftIcon />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label="Go forward"
-                onClick={() => history.forward()}
-              >
-                <ArrowRightIcon />
-              </Button>
-            </div>
-          )}
           {authenticated && (
             <Button
               type="button"
@@ -391,21 +369,6 @@ export function GlobalHeader({
         </div>
 
         <div className="header-actions">
-          {import.meta.env.MODE === "desktop" && repo && (
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label="Clone in Desktop"
-              onClick={() =>
-                location.assign(
-                  `/-/desktop/clone/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`,
-                )
-              }
-            >
-              <RepoCloneIcon />
-              <span className="hidden lg:inline">Clone in Desktop</span>
-            </Button>
-          )}
           {authenticated && (
             <button
               type="button"

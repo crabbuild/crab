@@ -270,13 +270,7 @@ contextBridge.exposeInMainWorld("crab", {
   },
   pickRepoDirectory: () => ipcRenderer.invoke("crab:dialog-open-repo"),
   server: {
-    open: (target: import("./crab-server").ServerTarget) => ipcRenderer.invoke("server:open", target),
     command: (command: import("./crab-server").ServerCommand | null) => ipcRenderer.invoke("server:command", command),
-    onClone: (show: (url: string) => void) => {
-      const handler = (_event: unknown, url: string) => show(url);
-      ipcRenderer.on("server:clone", handler);
-      return () => ipcRenderer.removeListener("server:clone", handler);
-    },
     onCode: (show: (code: string) => void) => {
       const handler = (_event: unknown, code: string) => show(code);
       ipcRenderer.on("server:code", handler);

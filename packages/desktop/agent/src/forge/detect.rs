@@ -105,6 +105,11 @@ pub async fn detect_from_url(remote_url: &str) -> DetectedProvider {
         return Some(provider);
     }
 
+    // A hosted Git remote does not need forge discovery just to open local files.
+    if crate::shellout::signed_in(remote_url).await.ok()? {
+        return None;
+    }
+
     // Unknown host — probe for self-hosted instances.
     debug!(host = %host, "probing unknown host for self-hosted forge");
     probe_self_hosted(&host).await

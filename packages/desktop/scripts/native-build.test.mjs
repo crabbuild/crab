@@ -51,13 +51,7 @@ for (const platform of [Platform.MAC, Platform.WINDOWS, Platform.LINUX]) {
         isForceCodeSigningVerification: true,
         signingManager: { value: Promise.resolve({ computedPublisherName: { value: Promise.resolve(["Crab"]) } }) },
       };
-      const context = { arch: 1, appOutDir: root, packager };
-      const screens = path.join(root, "server-ui");
-      await mkdir(path.join(screens, "assets"), { recursive: true });
-      await writeFile(path.join(screens, "index.html"), '<script type="module" src="/assets/server.js"></script>');
-      await assert.rejects(configureUpdater(context), /server\.js/);
-      await writeFile(path.join(screens, "assets", "server.js"), "export {};");
-      await configureUpdater(context);
+      await configureUpdater({ arch: 1, appOutDir: root, packager });
       const actual = parse(await readFile(path.join(root, "app-update.yml"), "utf8"));
       assert.deepEqual(actual, {
         ...publish, updaterCacheDirName: "crab-desktop-updater",

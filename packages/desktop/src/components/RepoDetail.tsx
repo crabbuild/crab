@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
 import { PanelGroup, Panel } from "react-resizable-panels";
-import { ServerPullRequests } from "./CrabServer";
 import { WorkspaceShell } from "./WorkspaceShell";
 import { isSidebarView, type SidebarView } from "../lib/navigation";
 import { useSession } from "../lib/session-context";
@@ -756,7 +755,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
           onViewChange={setActiveView}
           activeView={activeView}
           hiddenViews={hiddenViews}
-          gitActions={!repo.forge_provider && <ServerPullRequests remote={repo.url} />}
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">

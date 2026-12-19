@@ -26,7 +26,6 @@ interface Props {
   /** Views to hide from the activity bar entirely (e.g. pull-requests
    *  when no forge provider is detected for the repo). */
   hiddenViews?: SidebarView[];
-  gitActions?: React.ReactNode;
   /** Badge counts to display on activity bar icons. */
   badges?: Partial<Record<SidebarView, number>>;
 }
@@ -51,7 +50,6 @@ export function WorkspaceShell({
   activeView,
   onViewChange,
   hiddenViews = [],
-  gitActions,
   badges = {},
 }: Props) {
   const lastGroupView = useRef({ files: "explorer", git: "changes" } as Record<
@@ -165,7 +163,6 @@ export function WorkspaceShell({
             {VIEW_LABELS[view]}
           </Toggle>
         ))}
-      {group === "git" && gitActions}
     </nav>
   );
 

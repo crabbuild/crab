@@ -156,7 +156,9 @@ pub async fn handle(state: &State, mut req: Request, out: SharedStdout) -> Resul
         .map(serde_json::from_value::<crate::storage_auth::Connection>)
         .transpose()
         .map_err(|_| AgentError::Other("Invalid storage connection credentials".into()))?;
-    crate::storage_auth::scope(auth, handle_request(state, req, out)).await
+    // Keep the large dispatch future off the task-local stack. A first clone
+    // can otherwise exhaust a debug worker while Git initializes its signals.
+    crate::storage_auth::scope(auth, Box::pin(handle_request(state, req, out))).await
 }
 
 // Keep discovery and dispatch in one table so an advertised method always has
@@ -3366,6 +3368,8 @@ struct JobParams {
 
 #[derive(Debug, Deserialize)]
 struct CloneParams {
+    #[serde(default)]
+    lazy: bool,
     job_id: String,
     url: String,
     dest: PathBuf,
@@ -3395,14 +3399,17 @@ async fn clone_repo(p: CloneParams, out: SharedStdout) -> Result<Value> {
     // sanitised original.
     tracing::debug!(url = %p.url, dest = %dest_str, has_token = p.token.is_some(), "clone_repo");
 
-    let status = shellout::run_streaming(
-        "clone",
-        &p.job_id,
-        None,
-        &["clone", &effective_url, &dest_str],
-        out,
-    )
-    .await?;
+    let mut args = vec!["clone"];
+    if p.lazy {
+        if !shellout::signed_in(&effective_url).await? {
+            return Err(AgentError::Other(
+                "Sign in to Crab Server before cloning with Git LFS pointers.".into(),
+            ));
+        }
+        args.push("--lazy");
+    }
+    args.extend([effective_url.as_str(), dest_str.as_str()]);
+    let status = shellout::run_streaming("clone", &p.job_id, None, &args, out).await?;
     Ok(json!({ "status": status, "dest": p.dest }))
 }
 

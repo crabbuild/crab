@@ -7,29 +7,28 @@ the matching Crab CLI for writes, hydration, and workflow runs.
 The package includes the CLI, Git remote helper, NFS helper, and agent. An older
 CLI on the user's PATH cannot override the bundled runtime.
 
-## Crab Server
+## Crab Server as a Git remote
 
-Choose **Crab Server** in the title bar. Enter your server’s HTTPS address,
-or use **HTTP on loopback** for a local server. Choose **Repositories** to
-browse, or enter `owner/repository` for direct access to code, issues, pull
-requests, projects, releases, datasets, tables and repository administration.
-**Organizations** includes team, organization project and organization settings
-screens. Available actions depend on the server configuration and your role.
+Desktop works in a local checkout. Open an existing folder or choose **Clone
+Repository → Crab Server**, paste the HTTPS Git URL, and choose a local
+destination. The clone opens in **Files**. Use **Git → Changes** to commit,
+fetch, pull and push. Repository administration, reviews, projects and datasets
+stay on the server website.
 
-Desktop builds these screens locally from `packages/ui`. Each server has a
-separate session in a sandboxed window with no access to Desktop’s filesystem,
-terminal or IPC. Use **Clone in Desktop** on a repository to choose a local
-destination. In a local checkout, **Git → Pull Requests** opens the server’s
-reviews. Use **Cmd/Ctrl+[** and **Cmd/Ctrl+]** to navigate history.
-
-For private Git access choose **Sign in for Git**, then **Authorize Git** and
-confirm the device code on your server. **Check account** verifies the active
+For private Git access, choose **Sign in for Git** and **Authorize Git**.
+Confirm the device code in your browser. Use **Settings → Integrations →
+Crab Server** to sign in for an existing checkout or check the active
 [Crab CLI account](https://crab.build/docs/cli/reference/crab-auth).
-**List repositories** accepts an optional account or organization. You can
-also start from **Clone Repository → Crab Server**. Git operations use the
-active CLI login on that host. Desktop supplies the credential helper per
-command. Signing out of Git removes saved CLI accounts for that host and is
-separate from signing out of server windows. CLI authentication requires HTTPS.
+Desktop supplies credentials per Git command for matching HTTPS hosts.
+Signing out removes local CLI accounts and the CLI’s Git helper for that host.
+
+For large files install Git LFS and run `git lfs install`. With an active
+account, choose the pointer option at clone time to defer downloads. Use
+**Hydrate** on selected files or **Crab: Hydrate All** in the command palette.
+Desktop downloads missing LFS objects from the signed-in HTTPS `origin` and
+verifies the bytes before replacing pointers. **Dehydrate** restores a
+committed pointer after checking the working file and its recoverable copy.
+The Git LFS cache stays on disk.
 
 **Crab Storage** connects directly to an object store. Choose it for serverless
 remotes such as `crab://bucket/repository`.
@@ -155,7 +154,6 @@ mkdir -p "$CARGO_TARGET_DIR"
 cd packages/desktop
 nvm use
 npm ci
-npm ci --prefix ../ui
 npm run build
 npm run start
 ```
@@ -166,9 +164,7 @@ scratch directory instead of the developer's Workspace volume.
 
 `build:agent` builds and stages the complete Rust runtime in
 `resources/native/<os>-<arch>/`. `build:renderer` emits `dist/` and
-`build:electron` emits `dist-electron/`. `build:server` compiles the shared React
-screens in Desktop mode into `server/dist/`. The package ships those assets as
-`server-ui/`. `build` runs all four.
+`build:electron` emits `dist-electron/`. `build` runs all three.
 On Linux and macOS, `build:agent` also exports checksummed CLI/agent release
 assets under `release/remote-runtime/`. The release assembler requires every
 supported SSH target and verifies both binaries against their descriptor.
@@ -199,8 +195,7 @@ The desktop logo comes from `packages/web/crab.optimized.svg`. Run
 `npm run build:icons` after changing it; this requires `rsvg-convert` and uses
 macOS `iconutil` to regenerate the checked-in `.icns` file.
 
-For live renderer development, run `npm run build:agent` and `npm run build:server`
-once, then `npm run dev`. Repeat `build:server` after editing the server screens.
+For live renderer development, run `npm run build:agent` once, then `npm run dev`.
 This compiles the Electron entry point and starts Vite and Electron together.
 
 ## Installers

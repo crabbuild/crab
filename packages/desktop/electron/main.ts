@@ -28,7 +28,8 @@ import { createInProcessBridge } from "./in-process-bridge";
 import { TermRouter } from "./term-router";
 import { registerTerminalPersistence } from "./terminal-persistence";
 import { registerKeychainHandlers } from "./keychain";
-import { registerCrabServer } from "./server-window";
+import { serverCommand } from "./server-account";
+import type { ServerCommand } from "./crab-server";
 import { registerForgeAuth } from "./forge-auth";
 import { initAutoUpdater,stopAutoUpdater } from "./updater";
 import { SshProfileManager } from "./ssh-profiles";
@@ -363,10 +364,27 @@ function extractRepoIdFromParams(params: unknown): string | null {
   return null;
 }
 
-function registerIpc(storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database) {
+function registerIpc(storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database, crab: string) {
   // Keychain handlers for secure credential storage.
   registerKeychainHandlers(ipcMain);
-  registerCrabServer(() => mainWindow);
+  let login: AbortController | undefined;
+  app.on("before-quit", () => login?.abort());
+  ipcMain.handle("server:command", async (event, command: ServerCommand | null) => {
+    if (!event.senderFrame || event.senderFrame !== mainWindow?.webContents.mainFrame) throw new Error("Use the Desktop window.");
+    if (!command) { login?.abort(); return; }
+    const controller = new AbortController();
+    if (command.action === "login") {
+      if (login) throw new Error("A sign-in is already in progress.");
+      login = controller;
+    }
+    try {
+      return await serverCommand(crab, command, controller.signal, code => {
+        if (!event.sender.isDestroyed()) event.sender.send("server:code", code);
+      });
+    } finally {
+      if (login === controller) login = undefined;
+    }
+  });
 
   // Mount IPC handlers (VFS mount management via coordinator socket).
   registerMountIpc();
@@ -1670,7 +1688,14 @@ app.whenReady().then(async () => {
     return construction;
   }
 
-  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog } = registerIpc(storageConnections, localAgent, db);
+  const runtime = nativeBinaries({
+    packaged: app.isPackaged,
+    appPath: app.getAppPath(),
+    resourcesPath: process.resourcesPath,
+    platform: process.platform,
+    arch: process.arch,
+  });
+  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog } = registerIpc(storageConnections, localAgent, db, runtime.crab);
   registerSidecarIpc(sidecarManager);
   registerLspIpc(lspManager, () => mainWindow);
   registerFileWatcher(() => mainWindow);
@@ -2016,13 +2041,6 @@ app.whenReady().then(async () => {
     const logsDir = isDev ? undefined : agentLogsDir();
     if (logsDir) fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
 
-    const runtime = nativeBinaries({
-      packaged: app.isPackaged,
-      appPath: app.getAppPath(),
-      resourcesPath: process.resourcesPath,
-      platform: process.platform,
-      arch: process.arch,
-    });
     // Main-process worktrees, Git helpers and the sidecar must use the same release.
     process.env.CRAB_BIN = runtime.crab;
     process.env.PATH = `${path.dirname(runtime.crab)}${path.delimiter}${process.env.PATH ?? ""}`;

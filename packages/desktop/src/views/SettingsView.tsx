@@ -1,3 +1,4 @@
+import { ServerConnection } from "../components/CrabServer";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
@@ -1300,8 +1301,11 @@ function ForgeAuthentication() {
   return (
     <Section
       title="Integrations"
-      subtitle="Connect to code-hosting providers for cloning private repos, viewing PRs, and managing issues. Credentials are stored securely in the OS keychain."
+      subtitle="Manage credentials for Git remotes and code-hosting providers."
     >
+      <SubSection title="Crab Server">
+        <ServerConnection />
+      </SubSection>
       {feedback && (
         <div
           className={clsx(

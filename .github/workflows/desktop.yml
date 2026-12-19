@@ -251,8 +251,6 @@ jobs:
       - name: Typecheck Desktop
         if: runner.os == 'Linux'
         run: npm run typecheck
-      - name: Build Desktop server screens
-        run: npm ci --prefix ../ui && npm run build:server
       - name: Build desktop application
         run: npm run build:renderer && npm run build:electron
       - name: Test build scripts
@@ -355,6 +353,7 @@ jobs:
       - name: Install offline Results report qualification dependencies
         if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
         run: |
+          npm --prefix ../ui ci --ignore-scripts
           npx playwright install chromium
           node ../ui/node_modules/@playwright/test/cli.js install chromium
           node ../ui/scripts/build-results-runtime.mjs --check

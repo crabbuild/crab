@@ -1,4 +1,4 @@
-import { rememberServerClone, ServerPanel } from "./CrabServer";
+import { ServerConnection } from "./CrabServer";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -111,7 +111,7 @@ const PROVIDERS: ProviderDef[] = [
     label: "Crab Server",
     icon: <Server size={20} />,
     placeholder: "https://git.example.com/team/project.git",
-    description: "Browse and clone hosted repositories",
+    description: "Clone a hosted repository to this device",
   },
   {
     id: "github",
@@ -253,11 +253,12 @@ interface Props {
   onClose: () => void;
   /** When set, the cloned repo will be added to this specific workspace. */
   targetWorkspaceRootPath?: string | null;
-  initialServerUrl?: string;
 }
 
-export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialServerUrl }: Props) {
-  const [provider, setProvider] = useState<RepoProvider>(initialServerUrl ? "server" : "github");
+export function CloneDialog({ open, onClose, targetWorkspaceRootPath }: Props) {
+  const [provider, setProvider] = useState<RepoProvider>("github");
+  const [connecting, setConnecting] = useState(false);
+  const [lazy, setLazy] = useState(false);
   const [url, setUrl] = useState("");
   const [dest, setDest] = useState("");
   const [busy, setBusy] = useState(false);
@@ -373,10 +374,9 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialSer
         authToken = pat ?? oauth ?? undefined;
       }
 
-      // Build clone args based on advanced options
-      await rpc.clone(url, finalDest, jobId, authToken, forgeId, provider === "crab" ? storageConnectionId || undefined : undefined);
+      const connection = provider === "crab" ? storageConnectionId || undefined : undefined;
+      await rpc.clone(url, finalDest, jobId, authToken, forgeId, connection, provider === "server" && lazy);
 
-      if (provider === "server") rememberServerClone(url);
       const handle = await rpc.openLocal(finalDest);
       addRepo({
         ...handle,
@@ -403,6 +403,8 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialSer
   }
 
   function resetState() {
+    setConnecting(false);
+    setLazy(false);
     setUrl("");
     setDest("");
     setError(null);
@@ -497,7 +499,11 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialSer
 
           {provider === "server" ? (
             <fieldset disabled={busy} className="mb-3 min-w-0">
-              <ServerPanel remote={initialServerUrl} onSelect={setUrl} />
+              <ServerConnection onSelect={setUrl} onBusy={setConnecting} />
+              <label className="mt-3 flex items-center gap-2 text-xs">
+                <Checkbox checked={lazy} onCheckedChange={value => setLazy(value === true)} />
+                Keep Git LFS files as pointers on clone (requires sign-in)
+              </label>
             </fieldset>
           ) : (
             <label className="mb-3 block text-xs text-muted-foreground">
@@ -586,7 +592,7 @@ export function CloneDialog({ open, onClose, targetWorkspaceRootPath, initialSer
             type="button"
 
             onClick={doClone}
-            disabled={busy || !url || !effectiveDest}
+            disabled={busy || connecting || !url || !effectiveDest}
           >
             {busy ? (
               <>

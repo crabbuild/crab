@@ -1,6 +1,3 @@
-import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
-import { CloneDialog } from "./CloneDialog";
-import { ServerPanel } from "./CrabServer";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -10,7 +7,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import clsx from "clsx";
-import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Server, Terminal } from "lucide-react";
+import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { OpenRepo, WorkspaceRepoEntry, useStore } from "../state";
 
@@ -310,7 +307,6 @@ export function TopBar({
         className="flex shrink-0 items-center gap-2"
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
-        <ServerButton remote={activeRepo?.url} />
         <Button
           variant="ghost"
           size="compact"
@@ -345,29 +341,5 @@ export function TopBar({
         </Button>
       </div>
     </header>
-  );
-}
-
-function ServerButton({ remote }: { remote?: string }) {
-  const [open, setOpen] = useState(false);
-  const [clone, setClone] = useState("");
-  useEffect(() => window.crab.server.onClone(url => {
-    setOpen(false);
-    setClone(url);
-  }), []);
-  return (
-    <>
-      <Button variant="ghost" size="compact" className="gap-1.5 text-xs text-muted-foreground"
-        onClick={() => setOpen(true)} aria-label="Crab Server" title="Crab Server">
-        <Server size={14} /><span className="hidden lg:inline">Crab Server</span>
-      </Button>
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[620px]" aria-describedby={undefined}>
-          <DialogTitle>Crab Server</DialogTitle>
-          <ServerPanel remote={remote} onClone={url => { setOpen(false); setClone(url); }} />
-        </DialogContent>
-      </Dialog>
-      {clone && <CloneDialog key={clone} open initialServerUrl={clone} onClose={() => setClone("")} />}
-    </>
   );
 }
