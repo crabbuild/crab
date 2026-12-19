@@ -1,11 +1,17 @@
 # crab init
 
-Initialize a new crab repository at a remote URL.
+Initialize a new storage remote or reapply the settings from a checked-out
+`crab.toml`. Use [clone](clone.md) for an existing remote.
+
+```text
+New remote    → crab init URL → crab setup → inspect git status
+Existing file → crab init     → inspect git remote -v
+```
 
 ## Synopsis
 
-```
-crab init [OPTIONS] <url>
+```text
+crab init [OPTIONS] [url]
 ```
 
 ## Description
@@ -41,7 +47,7 @@ the matching `.gitattributes` rules.
 
 Crab URLs follow the pattern:
 
-```
+```text
 crab://<bucket>/<repo-path>
 ```
 
@@ -112,7 +118,9 @@ Azure credentials, user config, or environment variables.
 
 Push, clone, and `git ls-remote` never create repositories. If the configured
 remote points to an empty, uninitialized prefix, Crab reports `CRAB-E0032` and
-directs the user to `crab init <REMOTE>`. If that prefix already contains data
+directs the user to `crab init <REMOTE>`.
+
+If that prefix already contains data
 but lacks a valid descriptor, init leaves it unchanged and asks the user to
 verify the URL before deleting disposable data. Malformed or unsupported
 descriptors remain corruption errors and are never replaced automatically.

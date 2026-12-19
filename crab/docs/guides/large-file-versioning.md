@@ -6,18 +6,25 @@ payload.
 
 ## Chunk Diff
 
-```python
-diff = repo.diff("model-v1", "model-v2", path="models/model.safetensors")
-for file in diff.files:
-    metrics = file.chunk_metrics
-    if metrics is not None:
-        print(file.path, metrics.reuse_ratio, metrics.changed_byte_ranges_new)
+From a checkout containing both tags, substitute your own revisions
+and tracked model path.
+
+```sh
+crab diff model-v1 model-v2 --byte-ranges -- models/model.safetensors
 ```
+
+```text
+Changed byte range → check the model header or dataset footer
+                      ├─ mapping exists → identify affected records
+                      └─ no mapping     → report byte offsets only
+```
+
+See [diff options](diff.md) for statistics and per-segment output.
 
 ## Format Hints
 
 Safetensors and Parquet examples should treat annotations as hints. Use
-`Reader.read_range`, file headers, Parquet footers, or sidecar metadata before
+verified range reads, file headers, Parquet footers, or sidecar metadata before
 claiming that a tensor, row group, document chunk, or embedding unit changed.
 
 ## RAG and Model Evaluation

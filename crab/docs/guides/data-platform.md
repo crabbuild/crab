@@ -1,44 +1,40 @@
-# ETL and Data Platform Guide
+# Pin inputs for a data pipeline
 
-Use Crab to pin repository inputs, warm caches, emit replayable lineage, and
-export catalog inventory. Table engines still own table transactions and query
-planning.
+Record the exact commit before running a job. A branch such as `main` can
+move between runs. Your table engine still owns transactions and query planning.
 
 ## Pinned Inputs and Lineage
 
-```python
-manifest = crab.prepare_etl_lineage(
-    "crab://lake/events",
-    ["tables/events/**/*.parquet"],
-    rev="main",
-    job_name="daily-events",
-    run_id="airflow-2026-07-06T00:00Z",
-    output_path="lineage.json",
-    prefetch_profile="daily-etl",
-    output_refs=["refs/heads/candidates/daily-events"],
-)
+From the Git worktree, replace `tables/events` with the dataset directory.
+The example prints an inventory. Store it with the job record outside
+the worktree.
+
+```sh
+rev=$(git rev-parse HEAD)
+crab data list tables/events --recursive --rev "$rev" --json
 ```
 
-Replay with each input's `repo_url`, `resolved_rev`, and `path`.
+Check `data.entries` for the expected files and sizes.
+
+Keep the repository URL without credentials, commit ID, selected paths
+and output revision with the job ID. Check out that commit in a clean
+worktree before replaying the job.
+
+```text
+Commit + paths → inventory → materialize selected inputs → run job
+                                                             ↓
+                                       save inputs and output revision
+```
 
 ## Catalog Export
 
-```python
-catalog = crab.export_catalog(
-    "crab://lake/events",
-    rev="daily-2026-07-06",
-    prefix="tables/events/",
-    labels={"dataset": "events", "table_format": "delta"},
-    output_path="catalog-events.json",
-)
-```
-
-Catalog exports include refs, bounded commit history, path inventory, sizes,
-pointer kinds, hash namespaces, hashes, and dataset labels.
+Use the JSON inventory for [tracked data](../design/data-commands.md).
+A table catalog also needs engine-specific information such as dataset
+labels and schema. Record those separately with the run.
 
 ## Operations
 
-- Run `auth_status()` before long scans.
-- Put SDK caches on local SSD for workers.
-- Use prefetch profiles to bound startup egress.
-- Persist lineage, catalog exports, logs, and candidate refs together.
+- Inspect imported sources with `crab data status --json`. An unchecked
+  source has no freshness guarantee.
+- Use [prefetch profiles](prefetch.md) to limit which files a worker hydrates.
+- Retain the inventory, workflow logs and output references together.

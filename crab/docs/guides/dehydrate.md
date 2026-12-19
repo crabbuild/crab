@@ -1,10 +1,16 @@
 # crab dehydrate
 
-Replace hydrated files with pointer blobs, freeing disk space.
+Free working-tree space by returning clean files to their pointer form.
+[Check hydration state](status.md) before and after the command.
+
+```text
+Clean, matching file → pointer → crab hydrate → file bytes
+Modified file        → keep local changes
+```
 
 ## Synopsis
 
-```
+```text
 crab dehydrate [OPTIONS] [GLOBS]...
 ```
 
@@ -67,7 +73,7 @@ crab dehydrate 'models/*'
 
 ## Output
 
-```
+```text
 Dehydrating 5 files...
   models/weights.bin       1.2 GB → 128 B  ✓
   models/embeddings.bin    800 MB → 128 B  ✓
@@ -135,7 +141,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab dehydrate --all --jsonl
 
-```
+```text
 {"schema":"dehydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:17.500Z","type":"file_done","data":{"path":"models/weights.bin","bytes":1288490188,"duration_ms":120,"status":"ok"}}
 {"schema":"dehydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:17.700Z","type":"file_done","data":{"path":"data/dirty.bin","bytes":0,"duration_ms":0,"status":"skipped"}}
 {"schema":"dehydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:17.900Z","type":"result","data":{"files_dehydrated":3,"bytes_freed":2336462028,"files_skipped":1,"duration_ms":400}}

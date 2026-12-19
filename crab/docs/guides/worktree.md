@@ -3,9 +3,14 @@
 Create, list, move, repair, and remove Git worktrees with Crab-aware
 hydration state.
 
+```text
+Git repository → worktree A → hydration state A
+               → worktree B → hydration state B
+```
+
 ## Synopsis
 
-```bash
+```text
 crab worktree <subcommand> [OPTIONS]
 ```
 
@@ -164,7 +169,9 @@ treats another worktree's cache as authoritative state.
 When `crab hydrate` (including post-create hydration from `crab worktree add`)
 finds the same Crab pointer already hydrated in a sibling worktree, it first
 tries a filesystem copy-on-write clone. Candidate lookup is content-addressed,
-so the paths and branches do not need to match. Crab accepts a clone only after
+so the paths and branches do not need to match.
+
+Crab accepts a clone only after
 checking its size and full BLAKE3 hash against the pointer, then preserves the
 destination mode and publishes it with an atomic rename.
 

@@ -1,25 +1,27 @@
 # crab clone
 
-Clone a crab repository in one step.
+Choose a source. For a hosted project, see the [Crab Server workflow](../../../crates/crab-cli/docs/repositories.md).
+The options below focus on direct object storage.
+
+![HTTPS uses a Crab Server account. A crab:// remote uses the Git helper and storage credentials.](../../../diagram/crab-cli/remotes.svg)
 
 ## Synopsis
 
-```
+```text
 crab clone [OPTIONS] <url> [directory]
 ```
 
 ## Description
 
-`crab clone` wraps `git clone` with automatic crab git driver setup, lazy
-checkout configuration, and optional post-clone hydration. It replaces the
-manual sequence of `git clone` → `crab init` → `crab hydrate`.
+For a `crab://` remote, Crab sets up Git drivers and checkout policy.
+Lazy checkout installs Git packs and leaves large files as pointers
+unless the hydration policy selects them for materialization.
+It does not request Git’s `--filter=blob:none` partial clone.
 
-By default, clones are lazy: files are checked out as lightweight pointer stubs
-rather than full content. This makes cloning multi-GB repositories nearly
-instant when most repository weight is in Crab-managed payloads. You can then
-selectively hydrate only the files you need. Lazy checkout is not Git partial
-clone: the wrapper does not request `--filter=blob:none`, so it installs the
-complete Git packs while deferring Crab-managed payload bytes.
+![A lazy clone and a content fetch leave a pointer on disk. Hydration writes the file bytes while Git keeps the pointer.](../../../diagram/crab-cli/lazy-checkout.svg)
+
+Use [hydrate](hydrate.md) to materialize files or [fetch](fetch.md)
+to warm the cache without changing the working tree.
 
 ## Arguments
 
@@ -56,7 +58,9 @@ After checkout, an existing `crab.toml` remains authoritative and byte-identical
 If the selected revision has none, Crab creates a minimal `crab.toml` with the
 explicit clone URL before post-clone hydration. This makes later `crab hydrate`
 and configured LFS reads resolve the same storage location without a temporary
-environment override. The new file is not staged or committed automatically;
+environment override.
+
+The new file is not staged or committed automatically;
 review it before adding it to the project. No endpoint credentials or resolved
 managed placement are stored in it.
 
@@ -75,7 +79,9 @@ Clone and hydration preserve `.gitattributes`. A pointer-shaped report imported
 as ordinary Git content keeps its exact bytes; native files are selected using
 the same captured authenticated catalog as reconstruction, even without a
 filter attribute. Earlier releases inferred extension-wide tracking rules from
-pointer-shaped file content. That convenience is removed because it could make
+pointer-shaped file content.
+
+That convenience is removed because it could make
 an ordinary report managed merely because a model shared its extension. Use
 `crab track '<pattern>'` when deliberately defining future clean policy, or the
 existing setup/add policy commands. Review and commit those policy changes.
@@ -139,7 +145,7 @@ All files are fully hydrated during checkout. This can be slow for large repos.
 
 ## Output
 
-```
+```text
 Cloning into 'my-repo'...
 Configuring crab...
 Clone complete (lazy). Files are pointer stubs.
@@ -149,7 +155,7 @@ Hydrate everything:   crab hydrate --all
 
 When `--include` patterns are provided:
 
-```
+```text
 Cloning into 'my-repo'...
 Configuring crab...
 Hydrating matching files...
@@ -196,7 +202,9 @@ the supported `--filter=...` forms: `blob:none`, `blob:limit=<n>[kmg]`,
 `sparse:oid`, and bounded repeated/combine intersections. It records the
 standard Git promisor state and fetches omitted blobs lazily. RustFS
 qualification is green, while provider and released-artifact qualification
-remain; do not treat this as a released support claim yet. If the remote lacks
+remain; do not treat this as a released support claim yet.
+
+If the remote lacks
 the generation-bound locator or visibility proof, the v2 capability is withheld
 and the filtered operation fails rather than silently becoming a complete
 clone. See [Git Integration](../architecture/git-integration.md) for the exact
@@ -236,7 +244,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab clone --jsonl crab://my-bucket/my-repo
 
-```
+```text
 {"schema":"clone.event","version":"1.0","timestamp":"2026-04-24T18:32:31.000Z","type":"progress","data":{"operation":"cloning","current":0,"total":1,"bytes":0,"total_bytes":0,"rate_bytes_per_sec":0.0}}
 {"schema":"clone.event","version":"1.0","timestamp":"2026-04-24T18:32:35.200Z","type":"result","data":{"url":"crab://my-bucket/my-repo","directory":"my-repo","lazy":true,"files_hydrated":0,"duration_ms":4500}}
 ```

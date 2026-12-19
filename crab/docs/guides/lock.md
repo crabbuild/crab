@@ -1,10 +1,16 @@
 # crab lock / crab unlock / crab locks
 
-Advisory file locking for collaborative workflows.
+Coordinate edits to a shared file. These locks are advisory.
+
+```text
+crab lock PATH → edit and publish → crab unlock PATH
+                        ↑
+              check holders with crab locks
+```
 
 ## Synopsis
 
-```
+```text
 crab lock [OPTIONS] <PATHS>...
 crab unlock [OPTIONS] <PATHS>...
 crab locks [OPTIONS]
@@ -56,7 +62,7 @@ List all active advisory file locks.
 
 Lock records are stored in the remote bucket at:
 
-```
+```text
 {repo-path}/locks/files/{blake3(path)}
 ```
 
@@ -77,7 +83,7 @@ protocol compatibility. The native `crab lock` command uses `locks/files/`.
 crab lock models/weights.bin
 ```
 
-```
+```text
 Locked models/weights.bin
 ```
 
@@ -93,7 +99,7 @@ crab lock models/weights.bin data/train.bin
 crab unlock models/weights.bin
 ```
 
-```
+```text
 Unlocked models/weights.bin
 ```
 
@@ -109,7 +115,7 @@ crab unlock --force models/weights.bin
 crab locks
 ```
 
-```
+```text
 O models/weights.bin    alice@example.com    ID:abc123
   data/train.bin        bob@example.com      ID:def456
 ```
@@ -146,7 +152,7 @@ If you try to lock a file that's already locked by someone else:
 crab lock models/weights.bin
 ```
 
-```
+```text
 error: models/weights.bin is locked by bob@example.com
 ```
 

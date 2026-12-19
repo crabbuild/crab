@@ -1,10 +1,17 @@
 # crab daemon
 
-Multi-repo daemon: shared cache, hydration pool, multiple mounts.
+A single daemon can serve several mounted repositories. Use `crab daemon list`
+to find their names before requesting per-repository status.
+
+```text
+Shared cache and hydration pool
+  ├─ models → model mount root
+  └─ data   → dataset mount root
+```
 
 ## Synopsis
 
-```
+```text
 crab daemon [OPTIONS]
 crab daemon add-repo --name <NAME> --remote <URL> --mount-root <PATH> [--backend <BACKEND>]
 crab daemon remove-repo --name <NAME>
@@ -104,6 +111,7 @@ Commit copy-on-write overlay mutations for a daemon-managed repository.
 The daemon commit path uses the repo's daemon state directory, freezes overlay
 writes during publish, checks that the tracked branch has not moved since the
 mounted snapshot, and clears the overlay only after a successful local commit.
+
 It stages the base tree directly in Git's index and materializes only changed
 overlay files, so committing a small edit does not check out every blob in a
 large or blobless repository. If `--push` fails, the local commit OID is
@@ -165,8 +173,9 @@ crab daemon commit --name ml-models -m "Update generated artifacts" --push
 
 Stable NFS writes are synced to the local overlay journal before they are
 acknowledged, and shutdown drains pending writes. Overlay edits survive a
-clean daemon restart but remain local until explicitly committed. The first
-command creates a local Git commit and keeps it mounted; the second also pushes
+clean daemon restart but remain local until explicitly committed.
+
+The first command creates a local Git commit and keeps it mounted; the second also pushes
 the commit to `origin`. If a local commit already cleaned the overlay, a later
 `commit --push` pushes that existing daemon commit instead of creating another
 commit. Use `status` to inspect dirty paths before publishing:

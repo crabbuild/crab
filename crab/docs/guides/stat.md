@@ -1,10 +1,14 @@
 # crab stat
 
-Print staging area statistics or performance counters.
+| Question | Command |
+| --- | --- |
+| How much data is staged? | `crab stat` |
+| What work has the CLI measured? | `crab stat perf` |
+| What did add prepare for a push? | `crab stat push-plan` |
 
 ## Synopsis
 
-```
+```text
 crab stat
 crab stat perf
 crab stat push-plan
@@ -26,7 +30,7 @@ operates on the default staging root (`.crab/staging`).
 crab stat
 ```
 
-```
+```text
 Staging area: .crab/staging
   Sealed segments:       3
   Current segment bytes: 1234567

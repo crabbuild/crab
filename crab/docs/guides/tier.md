@@ -1,11 +1,12 @@
 # crab tier
 
-Generate, apply, and roll back lifecycle rules that move cold xorbs to cheaper
-storage classes automatically.
+Preview how lifecycle rules would move cold xorbs to cheaper storage.
+Mutation requires provider support for conditional lifecycle writes.
+Check [the operations guide](operational-playbooks.md) before applying.
 
 ## Synopsis
 
-```
+```text
 crab tier plan [OPTIONS]
 crab tier plan --apply [OPTIONS]
 crab tier rollback <BACKUP>
@@ -132,7 +133,6 @@ Environment variable overrides follow the `CRAB_*` convention:
 | `tier.restore_tier`     | `CRAB_TIER_RESTORE_TIER`       |
 | `tier.restore_timeout_secs` | `CRAB_TIER_RESTORE_TIMEOUT_SECS` |
 | `hydrate.auto_restore`  | `CRAB_HYDRATE_AUTO_RESTORE`    |
-
 
 ## IAM Requirements
 
@@ -269,7 +269,7 @@ The age used for early-delete checks varies by provider:
 
 Every `tier plan --apply` writes a backup before modifying the bucket:
 
-```
+```text
 .crab/tier/backups/<RFC3339-ts>-pre-apply.json
 ```
 
@@ -387,7 +387,7 @@ concurrent requests.
 
 Restore progress is streamed as `"tier.event"` v `"1.0"` events:
 
-```
+```text
 {"schema":"tier.event","version":"1.0","type":"restore_submit","data":{"xorb_hash":"abc123...","class":"GlacierFlexible","restore_tier":"standard","requested_at":"2026-04-27T20:00:00Z","expected_ready_at":"2026-04-27T23:00:00Z","poll_interval_ms":30000}}
 {"schema":"tier.event","version":"1.0","type":"restore_complete","data":{"xorb_hash":"abc123...","class":"GlacierFlexible","state":"Ready","completed_at":"2026-04-27T22:45:00Z","wait_ms":9900000}}
 ```
@@ -493,7 +493,7 @@ rules never target the `.crab/audit/` prefix.
 
 ### crab tier plan --apply --jsonl
 
-```
+```text
 {"schema":"tier.event","version":"1.0","type":"backup_written","data":{"path":".crab/tier/backups/2026-04-27T20:00:00Z-pre-apply.json"}}
 {"schema":"tier.event","version":"1.0","type":"apply_success","data":{"provider":"s3","rules_applied":2,"cas_guard":"\"abc123\"","applied_at":"2026-04-27T20:00:01Z"}}
 ```

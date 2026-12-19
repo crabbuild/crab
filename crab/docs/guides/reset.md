@@ -1,10 +1,16 @@
 # crab reset
 
-Unstage files from git's index and clean crab staging data.
+Unstage files from Git’s index and remove their corresponding local
+staging data. Check `git diff --cached` before and after the reset.
+
+```text
+Undo crab add       → crab reset PATTERN
+Already reset Git?  → crab reset --sync
+```
 
 ## Synopsis
 
-```
+```text
 crab reset [OPTIONS] <PATTERNS>...
 ```
 

@@ -131,4 +131,4 @@ Check the remote URL and the latest commit before sharing it.
 |---------|-------------|
 | [`crab filter-process`](filter-process.md) | Git clean/smudge filter driver |
 | [`crab diff-driver`](diff-driver.md) | Git external diff driver |
-| [`crab recovery`](recovery.md) | Inflight operation recovery |
+| [Internal recovery](recovery.md) | Inflight operation recovery |

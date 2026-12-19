@@ -1,10 +1,17 @@
 # crab storage cache
 
-Manage the local Crab cache.
+Use `crab storage cache stats` to inspect local copies before changing
+the cache. Keep [staging](staging.md) intact until publication succeeds.
+
+```text
+Check disk use → stats
+Check locally cached bytes → verify
+Reduce the cache toward a budget → crab prune
+```
 
 ## Synopsis
 
-```
+```text
 crab storage cache stats [--json]
 crab storage cache verify
 crab storage cache clean
@@ -25,7 +32,9 @@ by the `$CRAB_CACHE_DIR` environment variable.
 Disk retention is unlimited by default. Set an optional byte cap with
 `crab config set cache.max_bytes 10737418240` (10 GiB), then `crab prune` to
 trim eligible payloads. `crab config set cache.max_bytes unlimited` clears
-the cap, including an inherited cap. Without a cap, prune removes nothing;
+the cap, including an inherited cap.
+
+Without a cap, prune removes nothing;
 explicit clean and corrupt-entry repair remain available. Stats displays
 `budget: unlimited`, or `budget_bytes: null` in JSON. This policy does not
 remove memory limits or guarantee free disk space; inspect usage regularly.
@@ -88,8 +97,9 @@ catalog accounting, cleanup, verification, and pruning use the same names.
 
 Older Base64 range layouts are not read or automatically deleted. After
 stopping all processes using the cache, move only the decoded-range directory
-to a retained backup to start fresh; Crab repopulates it from origin. Verify
-cold recovery before reclaiming that backup, and preserve any unrelated files.
+to a retained backup to start fresh; Crab repopulates it from origin.
+
+Verify cold recovery before reclaiming that backup, and preserve any unrelated files.
 Do not remove repository staging or Git state. This is disposable local-cache
 rotation, not an origin format migration or a dependency patch.
 
@@ -111,7 +121,9 @@ Object and decoded-range verification use private, pinned directories and hold a
 payload lease and parent lock through checking and removal. It also checks
 content identity for the `crab-chunk` namespace. Busy entries are skipped, not
 reported as valid; unknown names, live subtrees, databases, and unpublished
-temporaries are retained. Decoded-range prune uses the same ownership rules
+temporaries are retained.
+
+Decoded-range prune uses the same ownership rules
 and skips active readers in both preview and apply, as does object pruning.
 Object stats inspect recognized files without opening/repairing indexes.
 SQLite index cleanup and complete reservation protection remain open; these

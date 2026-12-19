@@ -1,10 +1,16 @@
 # crab storage status
 
-Report hydration state of the working tree.
+Inspect the current working tree before choosing which files to hydrate.
+
+```text
+Git changes              → git status
+Crab file hydration      → crab storage status
+Hosted issues and pulls  → crab status
+```
 
 ## Synopsis
 
-```
+```text
 crab storage status [OPTIONS]
 ```
 
@@ -28,7 +34,7 @@ would need hydration before use.
 
 ### Human-Readable (default)
 
-```
+```text
 crab storage status
   Tracked files:  42
   Hydrated:       12 (3.2 GB)
@@ -39,7 +45,7 @@ crab storage status
 
 Each line has the format:
 
-```
+```text
 <state> <path>
 ```
 
@@ -53,7 +59,7 @@ Where `<state>` is one of:
 
 Example:
 
-```
+```text
 p models/weights.bin
 h models/embeddings.bin
 m data/train.safetensors

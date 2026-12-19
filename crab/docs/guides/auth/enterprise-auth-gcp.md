@@ -1,17 +1,22 @@
 # GCP Workload Identity Federation
 
-Authenticate crab users via your corporate IdP and exchange OIDC tokens for
+Authenticate Crab users via your corporate IdP and exchange OIDC tokens for
 GCP credentials through Workload Identity Federation.
 
 ## Overview
 
-The `"gcp-workload-identity"` provider implements this flow:
+With `gcp-workload-identity`, exchange the developer’s OIDC token and
+impersonate the configured service account.
 
-```
-Developer → Corporate IdP → ID Token
-ID Token → GCP STS (token exchange) → Federated Token
-Federated Token → IAM Credentials (service account impersonation) → OAuth2 Token
-OAuth2 Token → GCS Object Operations
+```mermaid
+sequenceDiagram
+    participant C as Crab CLI
+    participant S as Google STS
+    participant I as IAM Credentials
+    C->>S: Exchange identity provider token
+    S-->>C: Federated token
+    C->>I: Impersonate service account
+    I-->>C: Short-lived OAuth access token
 ```
 
 No service account keys on developer machines. Credentials are short-lived and
@@ -19,7 +24,7 @@ scoped to the impersonated service account's permissions.
 
 ## Prerequisites
 
-- crab installed (`make install`)
+- Crab installed (`make -C crab install`)
 - An OIDC-compliant corporate IdP
 - A GCP project with GCS buckets for crab repositories
 - IAM permissions to create Workload Identity Pools (platform admin)
@@ -113,7 +118,7 @@ project_id = "my-project"
 crab storage auth login
 ```
 
-```
+```text
 Authenticated as alice@corp.example.com (gcp-workload-identity)
 ```
 
@@ -123,7 +128,7 @@ Authenticated as alice@corp.example.com (gcp-workload-identity)
 crab storage auth status
 ```
 
-```
+```text
 Provider:     gcp-workload-identity
 Identity:     alice@corp.example.com
 Token expiry: 2026-04-24T18:30:00Z (52 minutes remaining)
@@ -156,7 +161,7 @@ The WIF audience is derived automatically from the `workload_identity_pool`
 value. If the pool resource name doesn't start with `//iam.googleapis.com/`,
 crab prepends it:
 
-```
+```text
 Input:  projects/123456/locations/global/workloadIdentityPools/pool/providers/idp
 Output: //iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/pool/providers/idp
 ```

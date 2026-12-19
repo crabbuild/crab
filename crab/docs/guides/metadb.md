@@ -2,6 +2,8 @@
 
 Inspect Capsule v2 authority, verify reachable content, and maintain checkpoints.
 
+![The checkpoint and selected runs define a fixed view for Git visibility and file lookup.](../../../diagram/crab-metadata/capture.svg)
+
 ## Repository authority
 
 Metadata commands require a valid `v2/root`. They capture the root and
@@ -12,7 +14,7 @@ unrelated bucket objects.
 
 ## Synopsis
 
-```bash
+```text
 crab metadb diagnose [--deep] [--json]
 crab metadb rebuild [--json]
 crab metadb owner [--once] [--interval SECONDS] [--jsonl]
@@ -106,7 +108,9 @@ crab metadb cache stats
 Stats reports the bucket-scoped SQLite path, database-file size, chunk count,
 installed shard count, and GC generation cursor. It uses the existing read-only
 inspection API and SQL counts, without loading all chunk rows or opening a
-writer-capable shared handle. A missing file reports an absent cache; unreadable
+writer-capable shared handle.
+
+A missing file reports an absent cache; unreadable
 or invalid files return errors without replacement or repair. The size is the
 main SQLite file, excluding WAL and shared-memory sidecars.
 

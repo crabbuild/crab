@@ -1,8 +1,14 @@
 # Getting Started with Crab
 
-Crab is a serverless git extension that stores large files in your own cloud
-bucket. This guide covers the two main workflows: setting up a new repo and
-joining an existing one.
+For team hosting, start with [Crab Server](../../../crates/crab-server/README.md).
+This walkthrough uses the independent CLI and your own storage bucket.
+Replace the bucket and repository names with your own.
+
+```text
+New project          → initialize → set up tracking → preview → ship
+Existing crab:// URL → clone → inspect pointers → hydrate files
+Existing crab.toml   → initialize local drivers → check configuration
+```
 
 Provider adapters and release qualification are separate. RustFS is currently
 development-qualified; Amazon S3, GCS, and Azure remain unqualified until an
@@ -55,28 +61,34 @@ crab setup
 git status
 ```
 
-Init and setup do this:
-- Initializes git (if needed)
-- Creates `crab.toml` with your remote URL
-- Records the storage provider so collaborators inherit it
-- Auto-detects and tracks large file patterns during `crab setup`
-- Installs the filter and diff drivers
-- Checks for credentials
-- Configures a Git remote for the Crab URL
+Check that `crab.toml` records the remote and provider, and that
+`.gitattributes` tracks the patterns you intended. Initialization sets
+up Git if needed, installs the filter and diff drivers, checks credentials
+and configures the remote.
 
-Then ship your first commit:
+Preview the initial commit with `crab ship --dry-run -m "initial commit"`.
+Review the file list before publishing.
 
 ```bash
 crab ship -m "initial commit"
 ```
 
-That's the aha moment: one commit pushed through Crab stores large files in
-your bucket while Git keeps small pointer blobs. The `crab.toml` is committed
-so collaborators inherit the remote, storage provider, and tracking rules.
+Run `git log -1 --oneline` to check the commit and `git remote -v` to
+confirm the destination. Git stores pointers to the large files, and
+collaborators inherit the settings committed in `crab.toml`.
 
 ## Existing Repository (Collaborator)
 
-When you clone a repo that already has `crab.toml`:
+For a direct URL, run this from the parent directory of the new checkout.
+
+```sh
+crab clone --lazy crab://my-bucket/my-repo
+cd my-repo
+crab storage status
+```
+
+For a project hosted elsewhere with a committed `crab.toml`, use the
+following setup instead.
 
 ```bash
 git clone git@github.com:team/project.git
@@ -97,39 +109,37 @@ optional — the global git drivers auto-configure from `crab.toml`.
 
 ## Daily Workflow
 
-```bash
-# Make changes to your files
-echo "new data" > model.bin
-
-# Ship everything in one command
-crab ship -m "update model weights"
-```
-
-`crab ship` handles: staging → chunking → committing → pushing. No need to
-remember `crab add` + `git commit` + `git push` separately.
+After making your changes in the project directory, inspect what will
+be staged, committed and pushed. Without a path filter, `ship` defaults
+to the whole worktree.
 
 ### Preview before shipping
 
-```bash
-crab ship --dry-run
+```sh
+git status --short
+crab ship --dry-run -m "update model weights"
 ```
 
-Shows what would be staged, committed, and pushed without doing it.
+Only proceed when every listed change belongs in the commit.
+
+```sh
+crab ship -m "update model weights"
+git log -1 --oneline
+```
 
 ## Hydration
 
-After cloning, large files are pointers (tiny stubs). To materialize them:
+After a lazy clone, select the files your task needs. Check the result
+in the working tree.
 
-```bash
-# Hydrate everything
-crab hydrate .
-
-# Hydrate specific patterns
+```sh
 crab hydrate "*.safetensors"
-
-# Files also hydrate on read (if VFS/filter is active)
-cat model.bin  # triggers automatic hydration
+crab storage status
 ```
+
+Use `crab hydrate --all` to materialize every tracked pointer.
+Ordinary reads of a pointer file return its contents. For on-demand
+file reads, use a [virtual filesystem mount](mount.md).
 
 ## What's Next
 

@@ -1,10 +1,12 @@
 # crab staging
 
-Manage the staging area.
+Inspect unpublished chunks with `crab staging stats`. Staging can hold
+the only copy of file data needed for a push. Check [local cache usage](cache.md)
+if you only need to free space from downloaded files.
 
 ## Synopsis
 
-```
+```text
 crab staging stats
 crab staging clean [OPTIONS]
 ```
@@ -36,7 +38,7 @@ Uses a read-only (shared lock) handle so it never blocks concurrent writers.
 
 Example output:
 
-```
+```text
 Staging area: .crab/staging
   Sealed segments:       3
   Current segment bytes: 1234567
@@ -78,7 +80,9 @@ pending add claims or local prepared paths.
 When manifest CAS succeeds, push marks its recipe snapshot committed and retires
 published leases only when no open snapshot still needs them. A crash leaves
 marker/snapshot state for `crab doctor` and `crab staging clean` to report or
-prune. Writable staging open aborts unresolved preparations, removes abandoned
+prune.
+
+Writable staging open aborts unresolved preparations, removes abandoned
 stream temps, and sweeps final prepared bodies that have no SQLite inventory
 row. A staging database from a retired development layout is rejected with
 remove-and-restage guidance; there is no compatibility reader or migration.
@@ -87,7 +91,7 @@ remove-and-restage guidance; there is no compatibility reader or migration.
 
 Purge stale staging data.
 
-```bash
+```text
 crab staging clean [--force]
 ```
 
@@ -102,7 +106,7 @@ Cleaning performs:
 
 Example output:
 
-```
+```text
 Staging clean complete:
   Segments removed:      2
   Segments compacted:    1

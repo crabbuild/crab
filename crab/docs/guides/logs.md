@@ -1,10 +1,12 @@
 # crab logs
 
-Manage diagnostic log files.
+Start with `crab logs last` after a failure. Use `crab logs list`
+to find older entries and `crab logs show NAME` to inspect one.
+Review private paths and identifiers before sharing logs.
 
 ## Synopsis
 
-```
+```text
 crab logs list
 crab logs last
 crab logs show <name>
@@ -30,7 +32,7 @@ List all log files, sorted oldest to newest.
 crab logs list
 ```
 
-```
+```text
 2024-01-14.log
 2024-01-15.log
 2024-01-16.log
@@ -60,7 +62,7 @@ Delete all log files.
 crab logs clear
 ```
 
-```
+```text
 cleared /home/user/.crab/logs
 ```
 

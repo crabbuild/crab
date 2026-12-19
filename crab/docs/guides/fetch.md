@@ -1,11 +1,17 @@
 # crab fetch
 
-Pre-fetch objects from the remote into the local cache.
+Check which remote you are using before fetching. This guide covers
+the direct-storage path.
+
+```text
+Crab Server remote → fetch Git refs
+Direct storage     → warm file cache → hydrate later
+```
 
 ## Synopsis
 
-```
-crab fetch [OPTIONS]
+```text
+crab fetch [OPTIONS] [REMOTE]
 ```
 
 ## Description
@@ -78,7 +84,7 @@ crab fetch --exclude 'data/train/*'
 
 ## Output
 
-```
+```text
 fetch complete: 42 file(s), 1288490188 logical bytes verified
 ```
 
@@ -138,7 +144,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab fetch --jsonl
 
-```
+```text
 {"schema":"perf.phase","version":"1.0","timestamp":"2026-04-24T18:32:30.100Z","type":"event","data":{"command":"fetch","phase":"hydration_prefetch","duration_ms":8400,"bytes":1288490188,"items":42}}
 {"schema":"fetch.event","version":"1.0","timestamp":"2026-04-24T18:32:30.200Z","type":"result","data":{"objects_fetched":42,"bytes_downloaded":1288490188,"objects_skipped":0,"duration_ms":8500}}
 ```

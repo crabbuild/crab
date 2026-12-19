@@ -1,16 +1,22 @@
 # AWS OIDC Authentication
 
-Authenticate crab users via your corporate IdP and exchange OIDC tokens for
+Authenticate Crab users via your corporate IdP and exchange OIDC tokens for
 short-lived AWS STS credentials.
 
 ## Overview
 
-The `"aws-oidc"` provider implements this flow:
+With `aws-oidc`, a developer signs in once and receives temporary
+credentials for the configured role.
 
-```
-Developer → Corporate IdP (Okta, Entra, etc.) → ID Token
-ID Token → AWS STS AssumeRoleWithWebIdentity → Temporary S3 Credentials
-Temporary Credentials → S3 Object Operations
+```mermaid
+sequenceDiagram
+    participant C as Crab CLI
+    participant I as Identity provider
+    participant A as AWS STS
+    C->>I: Sign in
+    I-->>C: OIDC token
+    C->>A: AssumeRoleWithWebIdentity
+    A-->>C: Temporary S3 credentials
 ```
 
 No long-lived IAM access keys. Credentials expire automatically (default: 1
@@ -18,7 +24,7 @@ hour). CloudTrail logs attribute operations to the authenticated user.
 
 ## Prerequisites
 
-- crab installed (`make install`)
+- Crab installed (`make -C crab install`)
 - An OIDC-compliant corporate IdP (Okta, Azure AD, Google Workspace, Keycloak, Auth0)
 - An AWS account with S3 buckets for crab repositories
 - IAM permissions to create OIDC providers and roles (platform admin)
@@ -29,7 +35,7 @@ These steps are performed once by the platform administrator.
 
 ### Step 1: Register the OIDC provider in IAM
 
-```bash
+```text
 aws iam create-open-id-connect-provider \
   --url https://login.corp.example.com \
   --client-id-list crab-cli-prod \
@@ -162,7 +168,7 @@ crab storage auth login
 This opens your browser to the corporate IdP login page. After authenticating,
 the browser redirects back to crab and you'll see:
 
-```
+```text
 Authenticated as alice@corp.example.com (aws-oidc)
 ```
 
@@ -172,7 +178,7 @@ Over SSH or in a headless environment:
 crab storage auth login --headless
 ```
 
-```
+```text
 To authenticate, open this URL in a browser:
   https://login.corp.example.com/device
 
@@ -187,7 +193,7 @@ Open the URL on any device, enter the code, and complete authentication.
 crab storage auth status
 ```
 
-```
+```text
 Provider:     aws-oidc
 Identity:     alice@corp.example.com
 Token expiry: 2026-04-24T18:30:00Z (52 minutes remaining)
@@ -200,7 +206,7 @@ Region:       us-west-2
 crab doctor
 ```
 
-```
+```text
   ✓ auth                     aws-oidc — alice@corp.example.com, expires 2026-04-24T18:30:00Z
   ✓ credentials              bucket 'ml-models' reachable
 ```

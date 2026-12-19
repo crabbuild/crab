@@ -1,10 +1,13 @@
 # crab config
 
-Manage crab configuration.
+Inspect a setting in the current worktree with `crab config get checkout.lazy`.
+Use [project configuration](project-config.md) for settings collaborators
+should inherit. See [configuration precedence](../architecture/configuration-system.md#four-layer-precedence)
+if a value differs from the one you expected.
 
 ## Synopsis
 
-```
+```text
 crab config get <key>
 crab config set <key> <value>
 ```
@@ -20,8 +23,8 @@ project policy to `crab.toml`.
 
 Read a configuration value.
 
-```bash
-crab config get <key>
+```sh
+crab config get checkout.lazy
 ```
 
 If the key exists, its value is printed to stdout. If the key does not exist,
@@ -31,8 +34,8 @@ nothing is printed (exit code 0).
 
 Write a configuration value.
 
-```bash
-crab config set <key> <value>
+```sh
+crab config set checkout.lazy true
 ```
 
 Creates the key if it doesn't exist, or overwrites the existing value.
@@ -66,7 +69,7 @@ rather than replacing it.
 crab config get checkout.lazy
 ```
 
-```
+```text
 true
 ```
 

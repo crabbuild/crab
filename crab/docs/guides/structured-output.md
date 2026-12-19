@@ -1,13 +1,12 @@
 # Structured Output (`--json` / `--jsonl`)
 
-Crab supports machine-readable output for automation, scripting, and UI
-integration. Two modes are available:
+Choose how your script consumes results. Check the command’s `--help`
+for supported modes.
 
-- `--json` — emit a single JSON object with the full result.
-- `--jsonl` — emit a stream of newline-delimited JSON objects (progress events
-  followed by a terminal result).
-
-Default (text) output is unchanged. Structured output is opt-in.
+```text
+One result       --json    → read the envelope → inspect .data
+Progress events  --jsonl   → read one line at a time → terminal result
+```
 
 ## Mode Selection
 
@@ -51,7 +50,6 @@ Every `--json` response is wrapped in a consistent envelope:
 | `timestamp` | string | RFC 3339 UTC, millisecond precision: `"YYYY-MM-DDTHH:MM:SS.mmmZ"`. |
 | `data` | object | Command-specific payload. Present on success. |
 | `error` | object | Present on failure (see [Error Envelope](#error-envelope)). Mutually exclusive with `data`. |
-
 
 ## Error Envelope
 
@@ -121,7 +119,6 @@ Exit codes are preserved from the existing `CrabError::exit_code()` mapping:
 | 9 | Internal bug |
 | 10 | Cancelled |
 
-
 ## JSONL Streaming (`--jsonl`)
 
 Long-running commands emit a stream of newline-delimited JSON objects. Each
@@ -172,14 +169,15 @@ includes the same status and retains its `strategy` field.
 A partially failed hydration emits one terminal `result` with `error` and no
 `data`; it does not emit a success summary first. `--json` likewise emits only
 the error envelope. `error.details.failed_files` counts failed files and
-`error.details.cause` contains the first collected cause's details. Its error
-code, retryability, and source chain come from that cause. Successful files
+`error.details.cause` contains the first collected cause's details.
+
+Its error code, retryability, and source chain come from that cause. Successful files
 remain materialized, and completed JSONL rows remain available before the
 terminal error. Resolve the cause and rerun hydration for the remaining files.
 
 ### Example: `crab add --jsonl`
 
-```
+```text
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.100Z","type":"progress","data":{"operation":"staging","current":3,"total":10,"bytes":15728640,"total_bytes":52428800,"rate_bytes_per_sec":45000000.0}}
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.450Z","type":"file_done","data":{"path":"data/train.parquet","bytes":52428800,"duration_ms":340,"status":"ok"}}
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.460Z","type":"file_done","data":{"path":"data/val.parquet","bytes":10485760,"duration_ms":120,"status":"ok"}}
@@ -198,7 +196,6 @@ On SIGINT, the command attempts to emit a final `result` event with
 `"status": "cancelled"` and error code `CRAB-E0090` before exiting with
 code 10. A second SIGINT forces immediate exit and may truncate the stream.
 Consumers should tolerate incomplete final lines.
-
 
 ## Command Table
 
@@ -276,7 +273,9 @@ When retries occur, `integration_retry_stages` groups them by bounded stage
 name, such as `preflight`, `lock`, `xorb-upload`, or `ref-commit`; its counts
 sum to `integration_retries`.
 Per-ref push outcomes also include `retryable` and `retry_after_secs` when Crab
-can classify the rejection. If Crab's automatic rebase cannot integrate the
+can classify the rejection.
+
+If Crab's automatic rebase cannot integrate the
 agent's commit, the ref status is `integration-failed` with `retryable: false`.
 An unconfirmed journal or manifest commit reports `indeterminate` with `retryable: false`
 and its commit identity in the diagnostic. It requires durable outcome
@@ -307,7 +306,6 @@ The following are excluded from structured output:
 - **Daemon control**: `mount` start, `unmount`, `daemon` (foreground), `daemon
   enable/disable/fetch/remount`
 - **One-shot actions**: `install`, `uninstall`, `logs clear`
-
 
 ## Schema Versioning
 

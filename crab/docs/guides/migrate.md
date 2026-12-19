@@ -7,9 +7,15 @@ rewrite the selected refs atomically from Git's point of view. Back up the
 repository before running them; after a rewrite, collaborators must re-clone
 and the rewritten refs require a force push.
 
+```text
+Inspect large files → migrate info
+Rewrite Git history → migrate import or export → coordinate new refs
+Move DVC state      → migrate from-dvc → verify a clean clone
+```
+
 ## Synopsis
 
-```
+```text
 crab migrate info [OPTIONS]
 crab migrate import [OPTIONS]
 crab migrate export [OPTIONS]
@@ -65,7 +71,7 @@ Convert crab pointers back to full files in history.
 crab migrate info
 ```
 
-```
+```text
 Extension         Total Size    Count
 -------------------------------------
 *.bin              12.4 GB        42
@@ -89,7 +95,7 @@ Only shows files above 10 MB, top 5 extensions.
 crab migrate import --include '*.bin' --dry-run
 ```
 
-```
+```text
 migrate import (dry run):
   include: ["*.bin"]
   exclude: []

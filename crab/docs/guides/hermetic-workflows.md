@@ -7,6 +7,11 @@ through the macOS `sandbox-exec` backend when available. Unsupported platforms
 fail before launching the stage command. Hermetic cache entries include the
 sandbox policy version so policy changes do not reuse stale results.
 
+```text
+Declared input → sandboxed command → declared output
+                      └─ undeclared repository access → violation
+```
+
 ## Current Behavior
 
 ```yaml
@@ -14,6 +19,7 @@ stages:
   train:
     cmd: "python train.py"
     deps:
+      - train.py
       - data/train.csv
     outs:
       - model.bin
@@ -28,7 +34,7 @@ that includes the stage and offending path.
 Inline single-stage runs use the same enforcement:
 
 ```bash
-crab data run --name prep --deps data/raw.csv --outs data/clean.csv --hermetic -- \
+crab data run --name prep --deps scripts/prep.py --deps data/raw.csv --outs data/clean.csv --hermetic -- \
   python scripts/prep.py
 ```
 

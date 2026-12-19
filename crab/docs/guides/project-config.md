@@ -1,8 +1,14 @@
 # Project Configuration (`crab.toml`)
 
-The `crab.toml` file is a project-level configuration that travels with your
-repository. It tells Crab how the repo is configured so collaborators don't
-repeat setup steps.
+Commit `crab.toml` so collaborators inherit project settings.
+Keep machine-specific values in local configuration.
+
+```text
+Repository
+  ├─ crab.toml         shared project settings
+  ├─ .gitattributes    tracked patterns and Git drivers
+  └─ .crab/local.toml  local overrides
+```
 
 ## Synopsis
 
@@ -100,8 +106,9 @@ Configures mirror mode for GitHub/GitLab + Crab coexistence. When present,
 
 Names workflow remotes. When a workflow output declares `remote: <name>`, the
 URL must be a Crab URL and artifact bytes are routed there while stage
-manifests and remote cache refs stay on the primary `[remote]` URL. The same
-name can also back DVC-style `remote://name/path` external deps or outs; those
+manifests and remote cache refs stay on the primary `[remote]` URL.
+
+The same name can also back DVC-style `remote://name/path` external deps or outs; those
 aliases are live-hashed when the configured URL expands to HTTP(S), `file://`,
 S3, GCS, or Azure storage.
 
