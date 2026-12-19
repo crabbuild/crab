@@ -1,9 +1,14 @@
+import { formatBytes } from "@/lib/format";
 import { extension } from "./model";
 
-const SAMPLE_BYTES = 64 * 1024;
+export const SAMPLE_BYTES = 64 * 1024;
 const HEX_BYTES = 512;
 
 const formatLabels: Record<string, string> = {
+  blend: "Blender project",
+  fbx: "FBX scene",
+  uasset: "Unreal Engine asset",
+  umap: "Unreal Engine map",
   avro: "Apache Avro container",
   bin: "Binary data",
   dicom: "DICOM medical image",
@@ -22,12 +27,6 @@ const formatLabels: Record<string, string> = {
   proto3: "Protocol Buffers data",
   so: "Shared library",
 };
-
-function formatBytes(bytes: number) {
-  if (bytes < 1024) return `${bytes.toLocaleString()} bytes`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
 
 function startsWith(bytes: Uint8Array, signature: number[]) {
   return signature.every((byte, index) => bytes[index] === byte);
@@ -53,8 +52,7 @@ function signature(bytes: Uint8Array) {
   return "No known magic signature";
 }
 
-function textSample(bytes: Uint8Array) {
-  const sample = bytes.subarray(0, Math.min(bytes.length, SAMPLE_BYTES));
+function textSample(sample: Uint8Array) {
   if (sample.includes(0)) return null;
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(sample);
@@ -86,7 +84,9 @@ function hexDump(bytes: Uint8Array) {
 export function GenericFilePreview({
   bytes,
   name,
+  size,
 }: {
+  size: number;
   bytes: Uint8Array;
   name: string;
 }) {
@@ -104,7 +104,7 @@ export function GenericFilePreview({
         </div>
         <div>
           <dt>Size</dt>
-          <dd>{formatBytes(bytes.length)}</dd>
+          <dd>{formatBytes(size)}</dd>
         </div>
         <div>
           <dt>Signature</dt>
@@ -112,9 +112,7 @@ export function GenericFilePreview({
         </div>
         <div>
           <dt>Inspection</dt>
-          <dd>
-            First {Math.min(bytes.length, SAMPLE_BYTES).toLocaleString()} bytes
-          </dd>
+          <dd>First {bytes.length.toLocaleString()} bytes</dd>
         </div>
       </dl>
       {text !== null && (

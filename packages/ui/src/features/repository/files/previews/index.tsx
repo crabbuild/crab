@@ -16,10 +16,15 @@ import {
 import { archiveInventory, parseOffice, type OfficePreview } from "./office";
 import { loadGguf, loadNumpy } from "./loaders";
 import { PdfPreview } from "./pdf";
-import { GenericFilePreview } from "./generic";
+import { GenericFilePreview, SAMPLE_BYTES } from "./generic";
+import { TexturePreview } from "./texture-preview";
+import AssetInspector from "./inspect";
+import { photoshopInfo } from "./photoshop";
+import { previewBytes } from "./bytes";
 import type { CodeThemes } from "@/lib/code-theme";
 import { queryFormat } from "./data/query";
 
+const ScenePreview = lazy(() => import("./scene"));
 const DataWorkbench = lazy(() =>
   import("./data/workbench").then((module) => ({
     default: module.DataWorkbench,
@@ -28,6 +33,8 @@ const DataWorkbench = lazy(() =>
 
 type Props = {
   descriptor: PreviewDescriptor;
+  path: string;
+  reviewCsrf?: string;
   repo: Repository;
   rev: string;
   revision: string;
@@ -36,7 +43,7 @@ type Props = {
   text: string | null;
   size: number;
   blobUrl: string;
-  stored?: boolean;
+  stored?: string;
   theme: "light" | "dark";
   codeThemes: CodeThemes;
 };
@@ -47,11 +54,11 @@ type BinaryState = {
   loading: boolean;
 };
 
-function useBinary(url: string, size: number): BinaryState {
+function useBinary(url: string, size: number, length = size): BinaryState {
   const [state, setState] = useState<BinaryState>({ loading: true });
   useEffect(() => {
     const controller = new AbortController();
-    if (size > MAX_PREVIEW_BYTES) {
+    if (length > MAX_PREVIEW_BYTES) {
       setState({
         loading: false,
         error: `Interactive previews are limited to ${formatBytes(MAX_PREVIEW_BYTES)}. Download this ${formatBytes(size)} file to inspect it locally.`,
@@ -59,31 +66,26 @@ function useBinary(url: string, size: number): BinaryState {
       return () => controller.abort();
     }
     setState({ loading: true });
-    fetch(url, {
-      signal: controller.signal,
-      headers: { Accept: "application/octet-stream" },
-    })
-      .then(async (response) => {
-        if (!response.ok)
-          throw new Error(
-            `File bytes could not be loaded (${response.status})`,
-          );
-        const buffer = await response.arrayBuffer();
-        if (!controller.signal.aborted)
-          setState({ loading: false, bytes: new Uint8Array(buffer) });
-      })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted)
-          setState({
-            loading: false,
-            error:
-              error instanceof Error
-                ? error.message
-                : "File bytes could not be loaded",
-          });
-      });
+    // A replayed effect must retire before a range request reaches the server.
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      previewBytes(url, size, 0, length, controller.signal)
+        .then((bytes) => {
+          if (!controller.signal.aborted) setState({ loading: false, bytes });
+        })
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted)
+            setState({
+              loading: false,
+              error:
+                error instanceof Error
+                  ? error.message
+                  : "File bytes could not be loaded",
+            });
+        });
+    });
     return () => controller.abort();
-  }, [size, url]);
+  }, [size, url, length]);
   return state;
 }
 
@@ -260,7 +262,7 @@ export function InlineMedia({
 }
 const EMPTY_BYTES = new Uint8Array();
 
-function MediaPreview({
+function ImagePreview({
   descriptor,
   bytes,
   name,
@@ -274,43 +276,58 @@ function MediaPreview({
     descriptor.mime ?? "application/octet-stream",
   );
   const [zoom, setZoom] = useState(100);
-  if (descriptor.kind === "pdf")
-    return <PdfPreview bytes={bytes} name={name} />;
   if (!url) return null;
-  if (descriptor.kind === "image")
-    return (
-      <div className="media-preview">
-        <div className="media-preview-toolbar">
-          <label>
-            Zoom
-            <Slider
-              label="Image zoom"
-              min={25}
-              max={300}
-              step={25}
-              value={zoom}
-              onValueChange={setZoom}
-            />
-            <output>{zoom}%</output>
-          </label>
-        </div>
-        <div className="image-stage" tabIndex={0}>
-          <img
-            src={url}
-            alt={`Preview of ${name}`}
-            style={{ width: `${zoom}%` }}
-          />
-        </div>
-      </div>
-    );
   return (
-    <MediaPlayer
-      key={url}
-      src={url}
-      name={name}
-      video={descriptor.kind === "video"}
-    />
+    <div className="media-preview">
+      <div className="media-preview-toolbar">
+        <label>
+          Zoom
+          <Slider
+            label="Image zoom"
+            min={25}
+            max={300}
+            step={25}
+            value={zoom}
+            onValueChange={setZoom}
+          />
+          <output>{zoom}%</output>
+        </label>
+      </div>
+      <div className="image-stage" tabIndex={0}>
+        <img
+          src={url}
+          alt={`Preview of ${name}`}
+          style={{ width: `${zoom}%` }}
+        />
+      </div>
+    </div>
   );
+}
+
+function BufferedAudio({
+  bytes,
+  mime,
+  review,
+  name,
+}: {
+  bytes: Uint8Array;
+  mime: string;
+  review: Pick<
+    Props,
+    "repo" | "rev" | "theme" | "codeThemes" | "path" | "reviewCsrf"
+  >;
+  name: string;
+}) {
+  const src = useObjectUrl(bytes, mime);
+  return src ? (
+    <MediaPlayer
+      src={src}
+      video={false}
+      name={name}
+      review={review}
+      bytes={bytes}
+    />
+  ) : null;
 }
 
 function AsyncValue<T>({
@@ -439,6 +456,96 @@ function OfficeFilePreview({
   );
 }
 
+function PhotoshopPreview({
+  info,
+  name,
+  size,
+  url: blobUrl,
+  prefix,
+}: {
+  size: number;
+  url: string;
+  prefix: Uint8Array;
+  info: ReturnType<typeof photoshopInfo>;
+  name: string;
+}) {
+  const url = useObjectUrl(info.thumbnail ?? EMPTY_BYTES, "image/jpeg");
+  const [failed, setFailed] = useState(false);
+  const [inspect, setInspect] = useState(false);
+  const supported =
+    info.layerEnd <= 32 * 1024 ** 2 &&
+    info.depth === 8 &&
+    ["RGB", "Grayscale"].includes(info.color) &&
+    info.width * info.height <= 8388608 &&
+    Math.max(info.width, info.height) <= 16384;
+  return (
+    <div className="generic-file-preview">
+      <dl className="file-facts">
+        <div>
+          <dt>Format</dt>
+          <dd>{info.format}</dd>
+        </div>
+        <div>
+          <dt>Canvas</dt>
+          <dd>
+            {info.width} × {info.height} px
+          </dd>
+        </div>
+        <div>
+          <dt>Color</dt>
+          <dd>
+            {info.color} · {info.depth}-bit
+          </dd>
+        </div>
+        <div>
+          <dt>Channels</dt>
+          <dd>{info.channels}</dd>
+        </div>
+      </dl>
+      {supported ? (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mb-3"
+          aria-expanded={inspect}
+          onClick={() => setInspect(!inspect)}
+        >
+          {inspect
+            ? "Close layers"
+            : "Inspect layers" +
+              (info.layerEnd > prefix.length
+                ? " · read " + formatBytes(info.layerEnd - prefix.length)
+                : "")}
+        </Button>
+      ) : (
+        <p className="mb-3 text-xs">
+          Layer inspection supports 8-bit RGB or grayscale with up to 32 MiB
+          through the layer section, 8 megapixels and 16,384 pixels per side.
+        </p>
+      )}
+      {inspect ? (
+        <AssetInspector name={name} size={size} url={blobUrl} prefix={prefix} />
+      ) : info.thumbnail && !failed ? (
+        <figure className="text-center">
+          {url && (
+            <img
+              className="mx-auto max-h-96 max-w-full"
+              src={url}
+              alt={`Thumbnail of ${name}`}
+              onError={() => setFailed(true)}
+            />
+          )}
+          <figcaption className="mt-2 text-xs text-muted-foreground">
+            Embedded Photoshop thumbnail
+          </figcaption>
+        </figure>
+      ) : (
+        <p>No embedded thumbnail in the preview bytes.</p>
+      )}
+    </div>
+  );
+}
+
 function StructuredBinaryPreview({
   descriptor,
   bytes,
@@ -448,8 +555,6 @@ function StructuredBinaryPreview({
   bytes: Uint8Array;
   name: string;
 }) {
-  if (descriptor.kind === "generic")
-    return <GenericFilePreview bytes={bytes} name={name} />;
   if (descriptor.kind === "office")
     return <OfficeFilePreview bytes={bytes} name={name} />;
   if (descriptor.kind === "safetensors")
@@ -485,7 +590,14 @@ function StructuredBinaryPreview({
 }
 
 function BinaryPreview({ descriptor, blobUrl, name, size, ...props }: Props) {
-  const state = useBinary(blobUrl, size);
+  const limit =
+    descriptor.kind === "generic"
+      ? SAMPLE_BYTES
+      : descriptor.kind === "photoshop"
+        ? 1024 * 1024
+        : size;
+  const length = Math.min(size, limit);
+  const state = useBinary(blobUrl, size, length);
   if (state.error)
     return (
       <PreviewNotice error>
@@ -496,10 +608,31 @@ function BinaryPreview({ descriptor, blobUrl, name, size, ...props }: Props) {
   if (state.loading || !state.bytes)
     return (
       <PreviewNotice>
-        <Spinner /> Loading {formatBytes(size)} for a private in-browser
+        <Spinner /> Loading {formatBytes(length)} for a private in-browser
         preview…
       </PreviewNotice>
     );
+  if (descriptor.kind === "generic")
+    return <GenericFilePreview bytes={state.bytes} name={name} size={size} />;
+  if (descriptor.kind === "photoshop") {
+    try {
+      return (
+        <PhotoshopPreview
+          info={photoshopInfo(state.bytes, size)}
+          name={name}
+          size={size}
+          url={blobUrl}
+          prefix={state.bytes}
+        />
+      );
+    } catch (error) {
+      return (
+        <PreviewNotice error>
+          {error instanceof Error ? error.message : "Invalid Photoshop file."}
+        </PreviewNotice>
+      );
+    }
+  }
   if (["markdown", "delimited", "json", "notebook"].includes(descriptor.kind)) {
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(
@@ -524,9 +657,20 @@ function BinaryPreview({ descriptor, blobUrl, name, size, ...props }: Props) {
       );
     }
   }
-  if (["image", "pdf", "audio", "video"].includes(descriptor.kind))
+  if (descriptor.kind === "audio")
     return (
-      <MediaPreview descriptor={descriptor} bytes={state.bytes} name={name} />
+      <BufferedAudio
+        bytes={state.bytes}
+        mime={descriptor.mime!}
+        review={props}
+        name={name}
+      />
+    );
+  if (descriptor.kind === "pdf")
+    return <PdfPreview bytes={state.bytes} name={name} />;
+  if (descriptor.kind === "image")
+    return (
+      <ImagePreview descriptor={descriptor} bytes={state.bytes} name={name} />
     );
   if (descriptor.kind === "sqlite" || descriptor.kind === "arrow")
     return (
@@ -549,6 +693,51 @@ function BinaryPreview({ descriptor, blobUrl, name, size, ...props }: Props) {
 }
 
 export function FilePreview(props: Props) {
+  const { kind } = props.descriptor;
+  if (kind === "video" || (kind === "audio" && props.size > 8 * 1024 * 1024))
+    return (
+      <MediaPlayer
+        src={props.blobUrl}
+        name={props.name}
+        video={kind === "video"}
+        review={props}
+      />
+    );
+  if (kind === "inspect")
+    return (
+      <AssetInspector name={props.name} size={props.size} url={props.blobUrl} />
+    );
+  if (kind === "scene")
+    return (
+      <ScenePreview
+        native={props.stored === "CrabPointer"}
+        url={props.blobUrl}
+        size={props.size}
+        format={extension(props.name)}
+        name={props.name}
+        rev={props.rev}
+        repo={props.repo}
+        directory={props.directory}
+      />
+    );
+  if (
+    kind === "tga" ||
+    kind === "dds" ||
+    kind === "tiff" ||
+    kind === "hdr" ||
+    kind === "exr" ||
+    kind === "ktx2"
+  )
+    return (
+      <TexturePreview
+        kind={kind}
+        url={props.blobUrl}
+        size={props.size}
+        name={props.name}
+      />
+    );
+  if (kind === "photoshop" || kind === "generic")
+    return <BinaryPreview {...props} />;
   const textPreview = ["markdown", "notebook"].includes(props.descriptor.kind);
   if (props.stored && props.descriptor.kind !== "parquet") {
     const limit = textPreview ? 1024 * 1024 : MAX_PREVIEW_BYTES;
