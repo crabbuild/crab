@@ -558,10 +558,20 @@ A separate [signed approval](../CELLAR.md#actions-executor-enrollment)
 with `trusted_branch.on_pull_request` enables the `opened` activity,
 including draft PRs. Use only in repositories where **all branch writers
 are trusted to run code**. The base must be the approved default branch.
-Forks, reopened PRs, subsequent pushes and retargeting do not trigger
-this policy. An operator must opt in separately from push execution.
+Forks are excluded. An operator must opt in separately from push execution.
 
-Crab records the PR version and both tips when creating the PR. A worker
+The default approval covers openings only. To also run on updates,
+sign the policy with `trusted_branch.include_updates` set to `true`.
+The workflow's existing branch, activity and path filters still apply.
+
+- Reopening uses `reopened` with the current branch tips.
+- A new head commit or switching the head branch uses `synchronize`.
+- Crab also uses `synchronize` when retargeting onto the approved branch
+  or when that branch advances. This extension tests the new merge even
+  if the proposal itself is unchanged. Target-only edits do not count
+  toward the workflow's path filter.
+
+Crab records the PR version and both tips for each comparison. A worker
 builds a private two-parent merge and checks the current PR and branch
 tips before admission. Conflicts, stale comparisons and a changed
 workflow or called workflow cannot start a job. A full Actions queue
@@ -578,7 +588,9 @@ value. Git clients cannot fetch a public branch with that name.
 Open the PR’s **Checks** tab to follow the run on the proposed head.
 The check summary names the tested merge and both parents. The run links
 back to the PR. A later base change can make this comparison stale.
-These checks are advisory and cannot authorize a merge.
+For the same proposed head, the new run updates the existing check.
+Compare both parents before relying on a result. These checks are
+advisory and cannot authorize a merge.
 
 ### Native push checks
 
@@ -818,7 +830,11 @@ This tracking does not enqueue push events.
 New repositories start prepared. For an existing repository use the
 management listener's `GET /internal/repositories/{owner}/{name}/actions-state`.
 If outdated, POST `{"version":0}` there before dispatch. Ordinary requests
-never install missing repository state.
+never install missing repository state. Preparing an existing Actions
+ledger adds the open PR indexes without resetting the queue or workflow
+identities. Use fresh development Cells if you ran the unreleased
+PR-opening prototype. It stored PR events without the activity field.
+Upgrade all serving peers together before enabling updates.
 
 ## Connect a CI pipeline
 

@@ -5,7 +5,7 @@ workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
 exposes discovery, manual dispatch and plan previews. Operators can opt in to
-automatic branch pushes or same-repository PR openings. A signed
+automatic branch pushes or same-repository PR openings and updates. A signed
 [executor profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
 admits only reviewed short shell jobs. General workflow execution remains gated.
 
@@ -560,7 +560,7 @@ The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server publishes
 both roots for manual dispatch, opted-in branch pushes and private
-test merges for approved PR openings.
+test merges for approved PR openings and updates.
 An update to an opted-in branch also retains its previous tip under
 `before` so a force push cannot lose the comparison to garbage collection.
 PR updates and merge queue events still need capture.
@@ -2595,7 +2595,7 @@ patterns, including up to 64 wildcard patterns. Exact names use string
 comparisons. Passing this filter does not qualify the workflow's actions,
 runner labels or credentials.
 
-#### Advisory testing on PR creation
+#### Advisory testing on PR creation and updates
 
 [PR opening approvals](../../../crates/crab-server/docs/checks.md#pull-request-openings)
 are independent of push and manual approvals. The Repository transaction
@@ -2603,6 +2603,27 @@ reserves one queue slot and records the same-repository comparison on
 creation, including drafts. A duplicate create receipt returns before
 reservation. No browser, external webhook or GitHub request drives
 planning. One alarm per repository retries a lost hint after 30 seconds.
+
+A signed `include_updates` opt-in extends the PR approval. Reopening
+captures the current comparison under the Git leases used by single,
+comment and bulk state changes. Branch switches and retargets use the
+comparison from the same PR transaction. The public Git decision
+[records the affected PRs](../../../crates/crab-server/src/cells/repository/actions/refresh.rs)
+before ref visibility. The retirement transaction hands off work after
+materialization, including on repair. Private test merges never feed
+back into this trigger.
+
+A head push uses an open-PR index per changed branch, considering at
+most 100 matches per name and reserving at most 100 local PRs per push.
+A base push records the highest open PR number in the same decision.
+Its worker visits at most 16 open PRs per page, reading the base and
+selected heads from one Git view. No per-PR object lookup is needed
+to discover candidates. The normal merge and path checks follow for
+each candidate. A newer base replaces the sweep. Later head and reopen
+reservations mark their PR as covered. Replaying an old page cannot
+advance a newer cursor. An atomic push changing both sides uses only
+the base sweep. Crab maps base changes to `synchronize` for workflows
+that opt in, with path filters still relative to the merge base.
 
 The [worker](../../../crates/crab-server/src/server/management/action_pulls.rs)
 calls the ordinary merge builder with two parents and a deterministic
@@ -2620,8 +2641,9 @@ confirmed Git removal. Admitted runs follow ordinary source expiry.
 
 This policy trusts every same-repository branch writer. A check on the
 proposed head identifies the tested merge and both parents. It has no
-merge authority. Reopening, head updates, target movement and policy
-changes still need automatic reevaluation. A full queue skips the PR.
+merge authority. Policy changes still need automatic reevaluation.
+A full queue skips direct PR events. A base sweep retries the page
+after 30 seconds and skips candidates it already reserved.
 Conflict, skip and unsupported-plan diagnostics still need a durable
 user-visible record before required checks can rely on this trigger.
 
@@ -2634,16 +2656,27 @@ the worker immediately after publishing the private refs and confirmed
 that history was still empty. The alarm recovered the original merge SHA
 and the worker accepted a late replay without duplicating the run.
 
-The single sandbox verified both parent IDs in the shallow commit, a
-base-only file, the proposed file, the logical PR ref and the checkout
-output SHA. The PR head check linked to the run. The client observed the
-redacted log page and an expiry receipt. Both public tips were unchanged.
-The full fixture took 48.43 seconds. It used 3,702 GETs (1,419 ranges),
-272 HEADs, 749 PUTs, 210 LISTs and 26 DELETEs, reading 4,522,810 bytes
-and writing 354,200. The regression budget for this entire fixture is
-6,144 combined GETs and HEADs, 1,536 PUTs, 384 LISTs, 576 DELETEs,
-64 MiB read and 16 MiB written. The interruption covered the worker.
-Host and storage loss remain untested.
+Four sandboxes verified both parents in each shallow commit, the
+base-only file, the proposal, event activity, logical PR ref and checkout
+SHA. After observing the opening check, redacted logs and source expiry,
+the test advanced the head, closed the PR, pushed again while closed,
+reopened and advanced the base. The reopened run used the latest head.
+The base refresh updated that head's check, keeping four runs in history.
+The complete trial took 87.86 seconds.
+
+| Portion | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Five openings and rejection recovery | 4,359 (1,736) | 308 | 834 | 230 | 30 | 5,474,760 | 395,172 |
+| Updates, close and reopen, shutdown | 4,937 (2,693) | 147 | 410 | 126 | 18 | 7,236,988 | 201,163 |
+
+Each portion has its own budget of 6,144 combined GETs and HEADs,
+1,536 PUTs, 384 LISTs, 576 DELETEs, 64 MiB read and 16 MiB written.
+All four cgroups reported two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
+Cellar emitted ten wake-source warnings. The operator confirmed container
+and cgroup removal and removed two empty bridges. This trial did not
+cover host or storage loss. A separate Repository Cell test prepared
+the indexes with an existing queue, paged 17 open records, skipped a
+fork and a superseding reservation, and rejected a stale page response.
 
 #### Advisory checks on branch pushes
 
@@ -2725,8 +2758,8 @@ bridges on a normal restart. Full disk pressure and overlapping retained
 output readers on this profile still need qualification.
 
 - Qualify publication across the hosted writers. Cover
-  stock HTTP Git, browser, S3 and hosted SDK publication through their shared owner; PR
-  reopening and head changes still need canonical event capture.
+  stock HTTP Git, browser, S3 and hosted SDK publication through their shared
+  owner. Exercise multi-page PR refresh under repeated owner loss.
 - Bind required workflow policy to the trusted target definition and
   comparison. Keep advisory push results out of merge admission. Preserve
   exact-head and candidate snapshots through final Git publication.

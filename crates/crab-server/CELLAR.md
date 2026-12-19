@@ -219,6 +219,15 @@ or removing the profile. Never give a job the Docker socket or host keys.
    The selected workflow and called workflows must match the default
    branch. See [pull request openings](docs/checks.md#pull-request-openings).
 
+   To include updates, prepare the repository through the
+   [Actions state endpoint](docs/checks.md#queue-a-manual-run-for-planning),
+   then add `"include_updates":true` inside `trusted_branch` and sign the
+   new document. This requires `on_pull_request`. It covers reopening,
+   head changes and fresh comparisons against a changed default branch.
+   Confirm the workflow's `types` filter allows the desired activities.
+   Each default branch push can request a new sandbox for every open,
+   matching same-repository PR. Budget capacity before opting in.
+
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`
    to the detached 64-byte signature file path and `signing_key` to the
