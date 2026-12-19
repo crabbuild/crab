@@ -5,6 +5,15 @@ namespaces, lifecycle operations, feature boundaries, recovery, and performance
 contracts. The behavior, safety, and qualification requirements in
 [the SDK delivery plan](crab-sdk.md) are authoritative.
 
+```text
+Client.open
+  ├─ Remote locator → remote handle → snapshot at a revision
+  └─ Worktree path  → local handle  → working tree operations
+```
+
+For a first program, use the [compiled examples](../../../crates/crab-sdk/README.md).
+For interrupted writes, see [operation and recovery](#7-operation-and-recovery-model).
+
 ## 1. API model
 
 Applications open every existing repository through one `Client::open` method
@@ -274,6 +283,7 @@ logical content size and `ContentKind` (`Git`, `Crab`, or `Lfs`). It inspects
 pointer metadata without reconstructing content or decoding a large Git blob.
 `file_chunks(path, start, limit)` requires `files` and returns a `ChunkPage` of
 ordered occurrences from the pinned Crab recipe, including repeated chunks.
+
 The limit is 1–512; invalid limits/indices are rejected. Git and LFS have no
 Crab recipe and return `UnsupportedCapability`. `Chunk` and `ChunkPage` are
 exported only with `files`. Both requests use the caller's `ReadOptions`,
@@ -395,7 +405,9 @@ client.reconcile_local_push(token).await?;
 These methods return `operation::Request` builders, so callers apply
 `operation::Options` through `with_options` like every other asynchronous SDK
 operation. An opened remote interface also exposes `reconcile` so it can verify
-that a token belongs to the handle. Remote mutation and local push tokens are
+that a token belongs to the handle.
+
+Remote mutation and local push tokens are
 separate versioned types because they bind different evidence and replay
 contracts. The API does not introduce a broad token enum or infer recovery
 outcomes from current refs.
@@ -498,8 +510,9 @@ The public API is qualified only when all of the following are true:
 `SealedResult`, immutable `Report` and verified attachment bytes. This capability
 uses the repository's captured resolved store, operation lifetime, cancellation,
 deadline and storage admission; it does not require YAML or a local worktree.
-It does not grant workflow execution or expose a raw object store. Re-exported
-workflow Results values carry the SDK's semver obligations. Results roots are
+It does not grant workflow execution or expose a raw object store.
+
+Re-exported workflow Results values carry the SDK's semver obligations. Results roots are
 live discovery; use a digest-bearing `RunSelection` in `ResultsRead::Run` to pin a snapshot. Reports always pin their
 values and evidence independently of mutable experiment roots.
 
@@ -507,7 +520,9 @@ values and evidence independently of mutable experiment roots.
 `ExperimentMetadata` migration. Imported snapshots preserve recorded metrics and
 reported status, with no inferred parameters, stages, attachments or reproduction
 specification. `RunSummary.origin` supports truthful catalog labels; consumers
-must not treat reported success as captured execution. This required provenance
+must not treat reported success as captured execution.
+
+This required provenance
 field belongs to the unshipped Results contract; experiment metadata v1 is
 unchanged. SDK and generated client declarations evolve with that owner, without
 a runtime reader for retired Results shapes.
@@ -521,7 +536,9 @@ captured summary metrics. The Results grid budget is checked before imputation.
 A chart may carry missing, denied or corrupt availability alongside a usable
 specification containing the verified series. Render that specification with
 its recovery notice; scalar comparison rows remain captured values. An entirely
-unavailable chart has no specification. This applies to primary and cross-file
+unavailable chart has no specification.
+
+This applies to primary and cross-file
 coordinate sources; only revisions with their required plot inputs verified
 contribute observations. Provider diagnostics are not renderer
 data. Cancellation and read-admission rejection still terminate the operation;
@@ -545,7 +562,9 @@ or provider support.
 The existing credentialed SDK jobs also select Results publication and cold
 retrieval cases for S3, GCS and Azure. Each uses the workflow publication owner,
 retries immutable publication, discards source/local evidence, verifies a cold
-pull and recovers a report after removing run discovery. SDK report and blob
+pull and recovers a report after removing run discovery.
+
+SDK report and blob
 reads enter through a fresh `Client::open`; the test checks that the repository
 object inventory stays unchanged. Cleanup targets only the unique fixture
 repository. These transport cases use a sealed scalar/CSV observation; they do

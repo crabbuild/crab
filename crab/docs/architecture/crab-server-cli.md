@@ -16,6 +16,8 @@ login, status, logout and authenticated API requests for Crab Server.
 Hosted repository creation, listing, detail, clone and Git credential setup now have command handlers. The table also includes planned commands. Check the installed binary's help
 for availability. Git and the documented GitHub CLI workflows remain supported.
 
+![HTTPS uses a Crab Server account. A crab:// remote uses the Git helper and storage credentials.](../../../diagram/crab-cli/remotes.svg)
+
 ## Two workflows in one installation
 
 | Task | Crab Server | Serverless Git |
@@ -97,7 +99,9 @@ Use the existing [data namespace](../../../crates/crab-cli/src/cmd/data.rs).
 Its `data status` already reports source freshness. Keep that separate from
 hydration and workflow status. Keep [config get/set](../../../crates/crab-cli/src/cmd/config.rs)
 shared for existing project and local keys. Keep server account selection
-in the protected user store, outside project config. Define hosted meanings
+in the protected user store, outside project config.
+
+Define hosted meanings
 of `--hostname`, `--repo` and `-R` only on hosted parsers.
 `mount --repo` accepts a local path or storage source and local operations such as
 [pipeline execution](../../../crates/crab-cli/src/cmd/run.rs) use `-R` for recursion.
@@ -163,7 +167,9 @@ crab repo clone team/models
 For repository-scoped server commands, accept `-R/--repo [HOST/]OWNER/NAME`. Resolve an
 explicit target first, then a selected Git remote, then a single signed-in
 host if only the host is missing. Reject conflicting hosts and ambiguous
-remotes before sending a request. Never infer a service from a failed request.
+remotes before sending a request.
+
+Never infer a service from a failed request.
 Keep `--json` as Crab's structured output flag with new server-specific
 schemas. Use `--limit`, `--web`, `--title`, `--body` and `--body-file -`
 where meaningful. Reject unsupported flags before performing any write.
@@ -224,7 +230,9 @@ creates a repository with a new server-side request ID. It defaults to an
 empty repository. Use `--add-readme`, `--license` and `--gitignore` for
 initial files from the native catalog. After a lost
 reply, look up the expected name and report uncertainty about ownership of
-the write. Never retry creation blindly. Use either `--clone` or `--source DIR`.
+the write. Never retry creation blindly.
+
+Use either `--clone` or `--source DIR`.
 For an existing worktree, check the remote name and optional committed
 branch before creation. Attach the new repository as `--remote NAME`
 (default `origin`) and publish the selected commit only with `--push`.
@@ -244,7 +252,9 @@ values. Cap pages at 100. For an unfiltered full page of 30, budget one
 GraphQL request and one native catalog page. For 1,000 rows, target ten
 requests and twenty full native pages of 50, with no idle polling. Measure
 storage operations, bytes and retries against the equivalent catalog browse
-before release. Visibility, fork and archive filters run in the native catalog.
+before release.
+
+Visibility, fork and archive filters run in the native catalog.
 Each page uses at most one native request per 50 requested rows, rounded up,
 when the query omits `totalCount`. A sparse page can return no matches.
 Preserve the native continuation in `pageInfo.endCursor` even then. The CLI

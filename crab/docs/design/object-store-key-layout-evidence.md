@@ -5,6 +5,12 @@ Audited source: `e26d139038414dcb8ddc591712d726f052547131`.
 Original RustFS inspection: `2026-09-03T05:20:24.891135+00:00`.
 Follow-up LIST: `2026-09-03T06:17:44.377640+00:00`.
 
+```text
+Layout claim → source owner → pinned dependency → RustFS observation
+                                                  ↓
+                                      check remaining proof
+```
+
 ## Evidence rules
 
 The design document combines an implementation inventory with a proposal.

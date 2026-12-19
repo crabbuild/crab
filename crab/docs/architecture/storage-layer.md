@@ -86,6 +86,8 @@ Callers do not construct SlateDB child keys. They also do not probe retired
 paths to infer a layout. The canonical v1 descriptor and manifest are the only
 repository-open authority.
 
+![A range crossing two chunks requires both to be verified before returning the requested bytes.](../../../diagram/crab-read/range.svg)
+
 ## Bounded reads
 
 - Large immutable bodies are streamed with backpressure.
@@ -118,20 +120,28 @@ Use `gs://<bucket>` for GCS or
 `https://<account>.blob.core.windows.net/<container>` for Azure. Private access
 uses the Crab Auth issuer in the same trusted user config to obtain a scoped
 viewer grant. Set `approval_sha256` to the digest reviewed by the operator
-and pinned in that issuer. Crab accepts a viewer grant only when the
+and pinned in that issuer.
+
+Crab accepts a viewer grant only when the
 issuer confirms the selected entry's digest. A private binding without
 an approval digest uses the issuer's native authorization.
 Public access requires `access = "public"` and an
 `export_origin` that names a separate native bucket or container in the
-same cloud. Keep `origin` set to the live repository's storage. To enable
+same cloud.
+
+Keep `origin` set to the live repository's storage. To enable
 public acceleration, set `publication = { path = "/absolute/path/to/publication.json",
 sha256 = "<publisher-reported digest>" }` in the same trusted binding.
 Crab checks the receipt digest, source, destination, viewer URL and repository
-prefix. It uses the edge only for listed keys whose total size matches the
+prefix.
+
+It uses the edge only for listed keys whose total size matches the
 read descriptor. A binding without publication approval and an unlisted
 object both use native storage. An unreadable, invalid or mismatched receipt
 fails the read. Live metadata, writes and
-maintenance use native credentials. A ready direct
+maintenance use native credentials.
+
+A ready direct
 replica can use its own private binding for the replica's native origin and
 physical repository prefix. The issuer must authorize that same target and
 layout before Crab reads the replica's current root. Reads under a private
@@ -141,11 +151,13 @@ edge failure at its native origin.
 The direct read path covers authenticated history segments, checkpoint and
 capsule controls, layered Git pack windows, lazy Git indexes, scoped Xet shards and xorbs,
 and full LFS downloads to a local file. Pack and LFS file transfers fetch
-batches of four 8 MiB ranges and verify staged bytes before publication. Xet
-selective reads verify metadata and requested chunks from the same source.
+batches of four 8 MiB ranges and verify staged bytes before publication.
+
+Xet selective reads verify metadata and requested chunks from the same source.
 Shard reads require the file's authenticated catalog binding, exact encoded
 size, and Xet content hash. Pointer hints alone can only select origin reads.
 An allowed restart at the selected origin shares the edge attempt's deadline.
+
 File transfers cancel pending reads and drain local writes before returning.
 Historical recovery and checkpoint consolidation use the selected origin.
 Cold-clone sidecar bundles and LFS streams requiring origin validators also use

@@ -4,6 +4,8 @@ Assessment date: 2026-11-29. Scope: the self-hosted `crab-server` product and it
 embedded `packages/ui` application. This is a coverage and delivery contract,
 not a declaration of complete GitHub Enterprise parity or production readiness.
 
+![Vite proxies local requests. The production server embeds the compiled UI.](../../../diagram/crab-server/ui-build.svg)
+
 ## One product, two build units
 
 The Rust server embeds the Vite output and owns HTTP, authorization, native
@@ -17,7 +19,9 @@ of the application source, build configuration, lockfile, shared logo and every
 output asset. Cargo checks both complete file sets before embedding them and
 tracks the source inputs for rebuilds. Tailwind scans only the application
 source and HTML entry point, so browser fixtures cannot add undeclared CSS
-inputs. Stale source, altered output, injected
+inputs.
+
+Stale source, altered output, injected
 assets and symlinks fail the build. Rebuild the UI before compiling the server;
 copying an older `dist/` directory is not a qualified build. The manifest stays
 out of public assets. `cells runtime` reports its SHA-256 alongside the compiled
@@ -57,12 +61,15 @@ Team commands checkpoint the exact submission in account-bound per-tab session
 storage before HTTP effects. Reload restores the original request UUID and body;
 only its originating account can retry or cancel it. Storage failures block new
 submissions. A lost reply or unproven access denial retains the checkpoint;
-only a matching acknowledgement or canonical rejection clears it. Creation and
-settings drafts retain their fields, parent choice and original revision across
+only a matching acknowledgement or canonical rejection clears it.
+
+Creation and settings drafts retain their fields, parent choice and original revision across
 reloads. Settings restored against a newer version require explicit comparison
 before submission. Applied decisions clear only their captured draft; rejection
 and cancellation preserve it. Draft export/discard controls retain unsupported
-records until explicitly discarded. Changing the signed-in account remounts the
+records until explicitly discarded.
+
+Changing the signed-in account remounts the
 application pages so another account cannot inherit private form state.
 Application reads and in-flight response sharing are also account-bound;
 switching accounts re-reads current server permissions instead of reusing the
@@ -195,7 +202,9 @@ remains the production-binary check for persisted application state and Git.
 Local proof for this consolidation: 36 generated declarations, 29 focused
 server HTTP tests plus the contract freshness test, 18 browser scenarios and
 7 transport tests passed. UI type checking/build/formatting, architecture gates,
-server build and scoped strict Clippy passed. The checker accepted CRLF checkout
+server build and scoped strict Clippy passed.
+
+The checker accepted CRLF checkout
 text, rejected a deliberately changed role declaration, and passed again after
 restoring the generated file. The isolated production-binary RustFS smoke passed
 profile/organization persistence, mutation replay, Git push and restart recovery,

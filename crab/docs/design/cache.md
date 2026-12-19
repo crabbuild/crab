@@ -5,6 +5,11 @@ Crab can rebuild cached copies from that store. Until a push completes,
 [`crab-staging`](../../../crates/crab-staging/README.md) can hold the only
 copy of unpublished chunks. Cache maintenance must leave staging intact.
 
+```text
+Committed content → disposable cache → refill from origin
+Unpublished data  → local staging   → retain through push
+```
+
 ## Read path
 
 - [`crab-cache`](../../../crates/crab-cache/README.md) owns cache keys,

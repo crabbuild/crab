@@ -5,47 +5,149 @@ Verify checkpoint transport, artifact retention, cleanup, and cloud storage
 against your own workload before switching. The [migration contract](dvc-migration-contract.md)
 describes how Crab verifies existing DVC data.
 
-Sources: [DVC docs](https://dvc.org/doc/user-guide/pipelines),
-[DVC dvc.yaml spec](https://dvc.org/doc/user-guide/project-structure/dvcyaml-files),
-[DVC run cache](https://dvc.org/doc/user-guide/pipelines/run-cache),
-[DVC experiments](https://dvc.org/doc/user-guide/experiment-management/running-experiments),
-[DVC Hydra composition](https://doc.dvc.org/user-guide/experiment-management/hydra-composition),
-[Hydra packages](https://hydra.cc/docs/advanced/overriding_packages/),
-[DVC repro](https://dvc.org/doc/command-reference/repro),
-[DVC dag](https://dvc.org/doc/command-reference/dag),
-[DVC stage add](https://dvc.org/doc/command-reference/stage/add),
-[DVC stage list](https://dvc.org/doc/command-reference/stage/list),
-[DVCLive](https://doc.dvc.org/dvclive/live),
-[DVC freeze](https://dvc.org/doc/command-reference/freeze),
-[DVC unfreeze](https://dvc.org/doc/command-reference/unfreeze),
-[DVC exp run](https://dvc.org/doc/command-reference/exp/run),
-[DVC exp save](https://dvc.org/doc/command-reference/exp/save),
-[DVC exp clean](https://dvc.org/doc/command-reference/exp/clean),
-[DVC queue kill](https://dvc.org/doc/command-reference/queue/kill), and
-[DVC queue stop](https://dvc.org/doc/command-reference/queue/stop).
-
----
+| Before switching | Check |
+| --- | --- |
+| Translate stage definitions | [Migration rules](../workflow/migration-from-dvc.md#conversion-rules) |
+| Resume a run | [Checkpoint contract](workflow-checkpoints.md) |
+| Reproduce a result | [Captured evidence](native-results.md) |
 
 ## 1. Pipeline Definition
 
 | Aspect | DVC (`dvc.yaml`) | Crab (`crab.yaml`) | Verdict |
 |--------|-------------------|------------------------|---------|
 | Format | YAML 1.2, `deny_unknown_fields` | YAML 1.2, `deny_unknown_fields` | Parity |
-| Stage command | `cmd:` (string or list of strings); list entries execute sequentially in separate shell invocations and stop on first failure | `cmd:` shell string, DVC-style shell list with the same separate-shell fail-fast semantics, or `cmd: {argv: [...]}`; shell strings use `/bin/sh -c` on Unix and `cmd.exe /D /S /C` on Windows, while argv stays shell-free | Core parity; platform shell syntax is not translated |
-| Dependencies | `deps:` (file paths and supported external URLs/paths) | `deps:` local paths, DVC-style URL strings, DVC-style `remote://name/path` aliases through `[workflow.remotes.<name>]`, explicit `stage_out:`, pinned `url:` deps with `b3:<64-hex>` digests, and digest-less live HTTP(S), `file://`, S3, GCS, and Azure deps; schema also reserves `crab:`, `git:`, `oci:`, and SSH/HDFS-style URL forms for configured resolvers | Core parity for local, HTTP(S), file, S3, GCS, Azure, and `remote://` aliases backed by those URLs; SSH/HDFS dependency backends remain a gap |
-| Outputs | `outs:` path strings or path-key maps with `cache`, `persist`, `push`, `remote` subfields; external outputs are tracked but not cached | `outs:` path strings, DVC path-key maps, or explicit `path:` maps with `cache`, `push`, `persist`, `remote`, `kind`, `max_bytes`, and distinct `checkpoint` fields; `cache: false` disables stage-cache reads/writes as in DVC, `push: false` keeps local cache but suppresses remote stage-cache publication, and supported local/HTTP/object-store external outs are tracked when non-cached | Core parity for the documented local and object-store profile; remote output routing and SSH/HDFS/WebDAV/Drive/OSS providers remain capability-gated |
-| Parameters | Top-level params files plus stage-level dot-path keys, file-scoped keys, and whole-file refs; defaults to `params.yaml`; supports YAML, JSON, TOML, Python params files; `dvc params diff [--targets <path> ...] [--all] [--deps] [--json] [--md] [--no-path] [a_rev] [b_rev]` defaults to `HEAD` vs workspace | Same stage-level refs and params formats; Python files are parsed as safe literal top-level assignments, class constants, and `self.*` assignments inside `__init__` for hashing/status; `crab params diff` defaults to `HEAD` vs workspace, uses declared workflow/stage params before falling back to `params.yaml`, keeps same-named params path-scoped, and accepts DVC-style `--targets <path>... -- [a_rev] [b_rev]`, `--all`, `--deps`, `--json`, `--md`, and `--no-path` | Core parity for params tracking, explicit files, path-scoped output, workspace/default diff, two-ref diff, dependency-only diff, `--all`, JSON, Markdown, and no-path |
-| Metrics | Top-level and stage-level `metrics:` file lists; stage metrics may use DVC output settings; `dvc metrics show [-a] [-T] [--all-commits] [--json] [--md] [-R] [targets...]` prints declared or explicit metric files, and `dvc metrics diff [--targets <path> ...] [-R] [--all] [--json] [--md] [--no-path] [--precision <n>] [a_rev] [b_rev]` compares declared or explicit metric files, defaulting to `HEAD` vs workspace | Top-level and stage-level `metrics:` file lists; stage metric hashes are written to `crab.lock`, and structured stage metrics accept DVC `cache`, `persist`, and `push` settings; `crab metrics show` defaults to workspace metrics, uses declared workflow/stage metric paths before falling back to `metrics.json`, keeps same-named metrics path-scoped, and accepts DVC-style targets, `-R/--recursive`, `-a/--all-branches`, `-T/--all-tags`, `-A/--all-commits`, `--json`, and `--md`; `crab metrics diff` defaults to `HEAD` vs workspace and accepts DVC-style `--targets <path>... -- [a_rev] [b_rev]`, `-R/--recursive`, `--all`, `--json`, `--md`, `--no-path`, and `--precision <n>` | Core parity for declared metrics, explicit files, recursive directory targets, path-scoped show/diff output, workspace/default diff, two-ref diff, history show, JSON, Markdown, no-path, and precision |
-| Plots | Top-level or stage-level `plots:` with rich x/y/template config and render commands, plus `dvc plots show`, `dvc plots diff`, and `dvc plots templates [template]` | Top-level and stage-level `plots:` accept paths, arbitrary plot IDs, DVC multi-source `x`/`y` mappings, and DVC confusion-style plots where `x` and `y` come from different files; stage plot files/directories are hashed into `crab.lock`; top-level configs also carry `x`, `y`, `no_header`, `x_label`, `y_label`, `title`, and `template` metadata for `crab plots show [targets...] --show-vega --no-header --x-label --y-label --html-template --open`; `crab plots diff` defaults to `HEAD` vs workspace, accepts DVC-style `--targets <path-or-id>... -- <rev> [rev ...]`, `--baseline <ref>` compares that ref vs workspace, `--target <ref>` enables explicit ref overlays, and recursive image/data-series rendering is supported; `crab plots templates [template]` lists/dumps built-in and local Vega-Lite JSON templates with DVC anchors | Parity for core data-series, image, directory, plot ID, cross-file x/y, custom HTML wrapper, workspace/default diff, multi-ref diff, and template workflows; DVC still ahead on VS Code/Studio dashboard ecosystem polish |
-| DVCLive files | Modern DVCLive writes `params:`, `metrics:`, and `plots:` entries; older projects may contain stage-level `live:` sections | Modern DVCLive-generated declarations pass through; migration maps legacy `live:` paths to a directory output plus `<live-dir>/metrics.json` and the recursive `<live-dir>/plots` target, and preserves explicit DVCLive plot declarations when present | Migration parity for local DVCLive outputs; DVC still ahead on Studio/live-dashboard ecosystem polish |
-| Artifacts | Top-level `artifacts:` model/artifact metadata | Top-level `artifacts:` is validated as catalog metadata; local `crab artifacts list/show/get/version create/promote/history` is available for lockfile-backed local outputs; remote publication, clean-clone enumeration, and GC reachability remain gated | Local lifecycle preview; not replacement parity |
+| Stage command | Shell string or list | Same, plus shell-free `argv` | [Check shell behavior](#choose-how-to-run-a-stage) |
+| Dependencies | Paths and external URLs | Paths, remote aliases, stage outputs and pinned URLs | [Check the provider](#choose-inputs-and-outputs) |
+| Outputs | Paths or maps with cache and remote settings | Same, plus typed outputs, size limits and checkpoints | [Check remote routing](#choose-inputs-and-outputs) |
+| Parameters | Workflow and stage declarations | Same, with literal parsing for Python files | [Compare by file](#compare-parameters-by-file) |
+| Metrics | Workflow and stage files | Same, including recursive targets and precision control | [Compare by file](#compare-metrics-by-file) |
+| Plots | Template, axes and render commands | Data series, images, directories, plot IDs and HTML wrappers | [Compare inputs](#compare-plot-inputs). DVC also integrates with VS Code and Studio. |
+| DVCLive files | Current declarations or legacy `live:` | [Import local outputs](#import-dvclive-outputs) | DVC also provides live dashboards in Studio. |
+| Artifacts | Top-level model metadata | Local catalog for lockfile-backed outputs | [Local preview](#import-dvclive-outputs) |
 | Working dir | `wdir:` per stage; relative deps, outs, and stage params resolve from it | `wdir:` per stage, validated relative to repo root; relative deps, outs, default `params.yaml`, and file-scoped stage params resolve from it | Parity |
-| Stage authoring | `dvc stage add -n <stage> [-f] [-d path] [-p [file:]keys] [-o path] [-O path] [--outs-persist path] [--outs-persist-no-cache path] [-m path] [-M path] [--plots path] [--plots-no-cache path] [-w path] [--always-changed] [--desc text] [--run] command` writes or updates `dvc.yaml` and checks graph integrity | `crab stage add` accepts the supported core authoring flags, writes `crab.yaml`, rejects overwrites unless `--force`, validates the resulting workflow through Crab's parser and DAG graph builder, writes `checkpoint: true` explicitly for `--checkpoints`, and adds `--json` output; ordinary `run/repro` still fail closed until experiment lineage is wired | Core parity except experiment checkpoint lifecycle; Crab adds JSON |
+| Stage authoring | `dvc stage add` | `crab stage add` also offers JSON output | [Review flags and checkpoint limits](#choose-how-to-run-a-stage) |
 | Stage listing | `dvc stage list [-R] [--all] [--fail] [--name-only] [targets...]` lists stage names and descriptions from workflow files | `crab stage list [-R] [--all] [--fail] [--name-only] [--json] [targets...]` lists Crab stages, accepts DVC-style `path/to/dvc.yaml:stage` aliases, generates descriptions from `desc`, outs, metrics, plots, or deps, and adds structured JSON output | Parity; Crab adds JSON |
 | Frozen stages | `frozen: true`; `dvc freeze <stage>` and `dvc unfreeze <stage>` toggle it; `--force` does not override frozen stages | `frozen: true`; `crab freeze <stage>` and `crab unfreeze <stage>` toggle it, including DVC-style `path/to/dvc.yaml:stage` aliases; `--force` does not override frozen stages | Parity |
 | Always changed | `always_changed: true` | `always_changed: true` compatibility alias and `nondeterministic: true` native spelling; both mark status stale, skip local/remote run-cache lookup, and force execution | Parity |
 | Stage description | `desc:` field | `desc:` field | Parity |
 | Meta field | `meta:` (arbitrary ignored data) | `meta:` (arbitrary ignored data) | Parity |
+
+### Choose how to run a stage
+
+Both tools run each command in a list in a separate shell and stop on the
+first failure. Crab uses `/bin/sh -c` on Unix and `cmd.exe /D /S /C` on Windows.
+Write shell syntax for the target platform or use an argument list.
+
+```yaml
+stages:
+  train:
+    cmd: {argv: [python, train.py]}
+```
+
+Use the DVC command below as a flag reference when porting a stage.
+
+```text
+dvc stage add -n <stage> [-f] [-d path] [-p [file:]keys]
+  [-o path] [-O path] [--outs-persist path] [--outs-persist-no-cache path]
+  [-m path] [-M path] [--plots path] [--plots-no-cache path]
+  [-w path] [--always-changed] [--desc text] [--run] command
+```
+
+Both tools check the dependency graph. Run `crab stage add --help` for the
+supported flags. Crab validates `crab.yaml` and requires `--force` to replace
+an existing stage. The `--checkpoints` option writes `checkpoint: true`.
+Ordinary run and repro commands reject checkpoints without experiment lineage.
+
+### Choose inputs and outputs
+
+| Input in `deps:` | How Crab resolves it |
+| --- | --- |
+| Local path or `stage_out:` | Read a file or another stage's output. |
+| `remote://name/path` | Look up the alias in `[workflow.remotes.<name>]`. |
+| URL string or `url:` | Read HTTP(S), `file://`, S3, GCS or Azure. Supply a `b3:<64-hex>` digest to pin the content. |
+| `crab:`, `git:`, `oci:`, SSH or HDFS | Reserved for configured resolvers. SSH and HDFS backends remain unavailable. |
+
+Both tools accept output paths and path-key maps with `cache`, `persist`,
+`push` and `remote`. Crab also accepts explicit `path:` maps with `kind`,
+`max_bytes` and a separate `checkpoint` field.
+
+- `cache: false` disables stage cache reads and writes. Use it to track
+  supported external outputs without caching them.
+- `push: false` keeps the local cache and skips remote stage cache publication.
+- Check provider support before routing outputs to a remote. SSH, HDFS,
+  WebDAV, Drive and OSS remain gated.
+
+### Import DVCLive outputs
+
+Migration preserves modern `params:`, `metrics:` and `plots:` declarations.
+A legacy `live:` path expands into a directory output, `<live-dir>/metrics.json`
+and a recursive `<live-dir>/plots` target.
+
+Crab validates top-level `artifacts:` as catalog metadata. Use `crab artifacts`
+for local listing, inspection, retrieval, version creation, promotion and history.
+Remote publication, discovery in a clean clone and garbage collection support
+remain gated.
+
+### Compare parameters by file
+
+Both tools read top-level files, stage-level keys, file-scoped keys and
+whole-file references. They support YAML, JSON, TOML and Python. Crab reads
+literal assignments at module scope, class constants and `self.*` assignments
+in `__init__` for hashing and status checks.
+
+Start with a committed `params.yaml`. Change `epochs` from 1 to 2 in the
+workspace. Run `dvc params diff --json` in the original project and the
+following command from the Crab repository root.
+
+```sh
+crab params diff --json
+```
+
+Both compare `HEAD` with the workspace by default. In Crab, look for
+`data.changed["params.yaml"].epochs` with `old: 1` and `new: 2`.
+
+Crab checks declared files before falling back to `params.yaml`. Identical
+keys in different files stay separate. Use `--targets <path>... -- [a_rev] [b_rev]`
+to select files and revisions. Both tools accept `--all`, `--deps`, `--md`
+and `--no-path`.
+
+### Compare metrics by file
+
+Both tools support explicit targets, recursive directory searches, history
+and JSON or Markdown output. Use `dvc metrics show` and `dvc metrics diff`
+in the original project to check the results after migration.
+
+Declare `metrics:` files at the top level or inside a stage. Stage metric hashes are
+written to `crab.lock`, and structured stage metrics accept DVC `cache`,
+`persist`, and `push` settings.
+
+`crab metrics show` defaults to workspace metrics, uses declared
+workflow/stage metric paths before falling back to `metrics.json`, keeps
+same-named metrics path-scoped, and accepts DVC-style targets,
+`-R/--recursive`, `-a/--all-branches`, `-T/--all-tags`, `-A/--all-commits`,
+`--json`, and `--md`.
+
+`crab metrics diff` defaults to `HEAD` vs workspace and accepts DVC-style
+`--targets <path>... -- [a_rev] [b_rev]`, `-R/--recursive`, `--all`, `--json`,
+`--md`, `--no-path`, and `--precision <n>`.
+
+### Compare plot inputs
+
+Top-level and stage-level `plots:` accept paths, arbitrary plot IDs, DVC
+multi-source `x`/`y` mappings, and DVC confusion-style plots where `x` and `y`
+come from different files. Stage plot files/directories are hashed into
+`crab.lock`.
+
+Top-level configs also carry `x`, `y`, `no_header`, `x_label`, `y_label`,
+`title`, and `template` metadata for `crab plots show [targets...] --show-vega
+--no-header --x-label --y-label --html-template --open`.
+
+`crab plots diff` defaults to `HEAD` vs workspace, accepts DVC-style
+`--targets <path-or-id>... -- <rev> [rev ...]`, `--baseline <ref>` compares
+that ref vs workspace, `--target <ref>` enables explicit ref overlays, and
+recursive image/data-series rendering is supported. `crab plots templates
+[template]` lists/dumps built-in and local Vega-Lite JSON templates with DVC
+anchors.
 
 ### Templating & Iteration
 
@@ -126,6 +228,7 @@ Bare stage-level params are resolved from declared top-level params files, or
 from `params.yaml` when no top-level file list is declared. File-scoped refs
 such as `custom.yaml: [model.lr]` resolve only against that file, and a null
 file-scoped ref such as `sweep.json:` tracks every scalar value in that file.
+
 The resolved scalar values are written to `crab.lock`, included in the stage
 hash, and surfaced by `crab data workflow status --json --why` when a param-only
 change makes a stage stale.
@@ -160,7 +263,7 @@ change makes a stage stale.
 | Queue logs | `dvc queue logs [-f] task` shows running or completed task output | `crab queue logs [-f] task` reads active task logs from the isolated experiment worktree and persists completed task logs under the queue; `queue remove` deletes associated task logs | Parity |
 | Queue interrupt | `dvc queue kill [-f] [task...]` interrupts running tasks; `dvc queue stop --kill` stops queue processing and kills current tasks | `crab queue kill [-f] [task...]` writes kill requests consumed by running stage supervisors; `crab queue stop --kill` stops new work and force-kills current queue tasks. Killed tasks are marked failed and workers continue or stop according to the command | Parity |
 | Grid search | `--queue --set-param 'key=range(0.01,0.1,0.01)'`, `choice(...)`, or comma-separated choices | `crab exp run --queue -S key=range(...)`, `crab exp queue -S key=choice(...)`, and comma-separated value lists use Hydra-compatible stop-exclusive ranges and Cartesian products; non-queued `exp run` rejects sweep expressions instead of treating them as scalar strings | Parity |
-| Experiment comparison | `dvc exp show`, `dvc exp list`, `dvc exp diff` | `crab exp show` lists experiments with text, Markdown, CSV, JSON, names, messages, status, precision, sort-by-column/key, `--only-changed`, `--drop`, and `--keep` output; it accepts DVC history selectors (`-a`, `-T`, `-A/--all-commits`, `--rev`, `-n/--num`), `--no-pager`, `--param-deps`, `--sha`, `--hide-failed`, `--hide-queued`, `--hide-workspace`, and `--force`, with `--hide-failed` filtering persisted failed metadata and queued/workspace/cache flags mapping to Crab's local metadata model; `crab exp ls` and DVC-style `crab exp list` provide compact lists; `crab exp show <id>` shows full metadata; short unambiguous ID prefixes are accepted; `crab exp diff` compares params, stage hashes, and metrics with text, Markdown, precision, JSON, `--all` unchanged rows, `--no-path`, and DVC-compatible `--param-deps` | Core parity |
+| Experiment comparison | `dvc exp show`, `dvc exp list`, `dvc exp diff` | [Show experiments and compare parameters, hashes and metrics](#compare-experiment-records) | Core parity |
 | Experiment removal | `dvc exp remove <name>...`, queued ids, `--queue`, `--all`, `--keep`, `--rev`, `--num`, and `-g/--git-remote` | `crab exp remove <id-or-name>...`, `--queue`, `--all`, `--keep`, `--rev`, `--num`, `--dry-run`, and `-g/--git-remote`; accepts exact names, unambiguous local or remote experiment prefixes, pending queued experiment prefixes, and history selection by recorded base commits on first-parent history. Remote deletion resolves a Crab Git remote name or direct `crab://` URL and removes the object-store experiment refs/objects used by `exp push`/`exp pull` | Core parity, different remote transport |
 | Experiment apply | `dvc exp apply <name>` restores experiment files into the workspace | `crab exp apply <id>` overlays the captured local or pulled experiment workspace snapshot, overwrites conflicts, and removes files deleted by the experiment | Core parity |
 | Experiment save | `dvc exp save [-R] [-f] [-n name] [-I path] [-m message] [targets...]` snapshots the current workspace as an experiment | `crab exp save` snapshots the current workspace without running the DAG, persists `--name` and `--message`, accepts `-R/--recursive`, `-f/--force`, `-I/--include-untracked`, and DVC-style workflow targets such as `models/dvc.yaml`; targets filter saved stage hashes and declared metrics while Crab still captures modified, deleted, and untracked workspace files by default | Core parity; Crab captures untracked files by default |
@@ -177,6 +280,22 @@ ecosystem around queued runs. Crab keeps stage-cache reuse on
 `crab data run --pull-cache` rather than coupling it to experiment transport.
 
 ---
+
+### Compare experiment records
+
+`crab exp show` lists experiments with text, Markdown, CSV, JSON, names,
+messages, status, precision, sort-by-column/key, `--only-changed`, `--drop`,
+and `--keep` output. It accepts DVC history selectors (`-a`, `-T`,
+`-A/--all-commits`, `--rev`, `-n/--num`), `--no-pager`, `--param-deps`,
+`--sha`, `--hide-failed`, `--hide-queued`, `--hide-workspace`, and `--force`,
+with `--hide-failed` filtering persisted failed metadata and
+queued/workspace/cache flags mapping to Crab's local metadata model.
+
+`crab exp ls` and DVC-style `crab exp list` provide compact lists. `crab exp
+show <id>` shows full metadata. Short unambiguous ID prefixes are accepted.
+`crab exp diff` compares params, stage hashes, and metrics with text,
+Markdown, precision, JSON, `--all` unchanged rows, `--no-path`, and
+DVC-compatible `--param-deps`.
 
 ## 6. Observability & Output
 
@@ -294,7 +413,7 @@ ecosystem around queued runs. Crab keeps stage-cache reuse on
 
 ## 12. Architecture Comparison
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────┐
 │                         DVC Architecture                         │
 ├─────────────────────────────────────────────────────────────────┤
@@ -350,3 +469,13 @@ content-defined storage. The schema converter can preserve many DVC pipeline
 fields, but conversion is not a data migration and does not authorize deleting
 `.dvc/`. Keep DVC state until the repository-aware migration report and a
 byte-identical clean-clone verification pass.
+
+## DVC references
+
+| Topic | Documentation |
+| --- | --- |
+| Pipeline definitions | [DVC docs](https://dvc.org/doc/user-guide/pipelines), [DVC dvc.yaml spec](https://dvc.org/doc/user-guide/project-structure/dvcyaml-files), [DVC Hydra composition](https://doc.dvc.org/user-guide/experiment-management/hydra-composition), [Hydra packages](https://hydra.cc/docs/advanced/overriding_packages/) |
+| Running a pipeline | [DVC run cache](https://dvc.org/doc/user-guide/pipelines/run-cache), [DVC repro](https://dvc.org/doc/command-reference/repro), [DVC dag](https://dvc.org/doc/command-reference/dag), [DVC freeze](https://dvc.org/doc/command-reference/freeze), [DVC unfreeze](https://dvc.org/doc/command-reference/unfreeze) |
+| Stages and metrics | [DVC stage add](https://dvc.org/doc/command-reference/stage/add), [DVC stage list](https://dvc.org/doc/command-reference/stage/list), [DVCLive](https://doc.dvc.org/dvclive/live) |
+| Experiments | [DVC experiments](https://dvc.org/doc/user-guide/experiment-management/running-experiments), [DVC exp run](https://dvc.org/doc/command-reference/exp/run), [DVC exp save](https://dvc.org/doc/command-reference/exp/save), [DVC exp clean](https://dvc.org/doc/command-reference/exp/clean) |
+| Queues | [DVC queue kill](https://dvc.org/doc/command-reference/queue/kill), [DVC queue stop](https://dvc.org/doc/command-reference/queue/stop) |

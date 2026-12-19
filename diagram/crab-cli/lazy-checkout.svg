@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 366" role="img" aria-labelledby="title description">
+  <title id="title">One file in a lazy checkout</title>
+  <desc id="description">Fetching preloads file data into the local cache. Hydration writes verified bytes to the working tree. Both leave the committed pointer intact.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="366" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">One file in a lazy checkout</text>
+  <text class="label" x="140" y="81">Operation</text>
+  <rect x="30" y="100" width="220" height="52" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="140" y="132">Lazy clone</text>
+  <path d="M250 126h68" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M140 152v37" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="30" y="194" width="220" height="52" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="140" y="226">Fetch content</text>
+  <path d="M250 220h68" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M140 246v37" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="30" y="288" width="220" height="52" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="140" y="320">Hydrate</text>
+  <path d="M250 314h68" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="label" x="434" y="81">Working tree</text>
+  <rect x="324" y="100" width="220" height="52" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="434" y="132">Pointer</text>
+  <rect x="324" y="194" width="220" height="52" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="434" y="226">Pointer</text>
+  <rect x="324" y="288" width="220" height="52" rx="9" fill="#3c3023" stroke="#fbbf24"/>
+  <text class="label" x="434" y="320">File bytes</text>
+  <text class="label" x="720" y="81">Git commit</text>
+  <rect x="610" y="100" width="220" height="52" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="720" y="132">Pointer</text>
+  <rect x="610" y="194" width="220" height="52" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="720" y="226">Pointer</text>
+  <rect x="610" y="288" width="220" height="52" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="720" y="320">Pointer</text>
+</svg>

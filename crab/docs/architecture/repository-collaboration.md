@@ -3,6 +3,17 @@
 Status: all six capabilities implemented with native, HTTP, browser, and RustFS
 recovery proof. Broad runtime and cross-platform gates run in CI.
 
+Try [a draft pull request](../../../crates/crab-server/docs/collaboration.md#draft-pull-requests)
+to see where collaboration ends and Git publication begins.
+
+```text
+Draft → mark ready → request review → reviewer submits
+                                            ↓
+                                  evaluate merge policy
+                                            ↓
+                               merge publishes a ref update
+```
+
 ## Required capabilities
 
 | Capability | Durable model | Browser workflow |
@@ -23,7 +34,9 @@ publication contracts remain authoritative.
 Use typed, bounded JSON documents under `collaboration/v1/` in the repository
 Cell's native KV storage. Cellar's KV and application SQL share the same SQLite
 transaction and durability/output gate. Existing repository SQL schema and
-binary record codecs remain unchanged. New entity state is canonical native
+binary record codecs remain unchanged.
+
+New entity state is canonical native
 storage, not a process cache or a fallback reader. Existing repositories gain entities
 through explicit commands; reading optional metadata does not create data.
 
@@ -41,8 +54,9 @@ the feature is deployed; existing comments and reviews remain available.
 
 Require native Cell tests for replay, stale edits, transaction rollback, target
 validation, bounded pagination, progress transitions, and process restart.
-HTTP tests cover permissions, CSRF, archive policy, and malformed input. Browser
-proof must exercise real writes followed by reload, including error/conflict and
+HTTP tests cover permissions, CSRF, archive policy, and malformed input.
+
+Browser proof must exercise real writes followed by reload, including error/conflict and
 empty states. Existing suites and public command/record contracts must continue
 to pass. No milestone in this table is complete until its storage, API, UI, and
 verification are all present.
@@ -57,7 +71,9 @@ assignment retries. Repository route tests cover list/new/detail addresses.
 
 A dedicated server and synthetic RustFS bucket exercised browser creation,
 keyboard date entry, issue assignment, issue closure and 100% progress, stale-edit
-recovery with a retained draft, and milestone close/reopen. A graceful process
+recovery with a retained draft, and milestone close/reopen.
+
+A graceful process
 restart restored the milestone, assignment, assigned-work list, and progress;
 native Cellar objects were present in the bucket. Desktop and mobile dark views
 had no accessibility violations; the existing footer contrast check required
@@ -79,7 +95,9 @@ Browser tests exercise all seven target types, stale refresh protection, reload,
 failed writes and retry, archived counts, and light/dark accessibility. Dedicated
 RustFS-backed browser verification creates the discussion objects and adds
 reactions through the UI, including an inline thread anchored by selecting a diff
-line. Removing a reaction and reloading retains the removal. Process restart
+line.
+
+Removing a reaction and reloading retains the removal. Process restart
 proof compares saved memberships/counts with restored HTTP views and checks the
 visible reaction chips after reload.
 
@@ -95,8 +113,9 @@ their existing catalog audit.
 Each event captures the actor name and subject title at the time of the action.
 A native sequence orders events independently of wall-clock ties, and a subject
 index supports exclusive keyset pagination. Event records, indexes, sequence,
-and the originating SQL/KV changes share the native command transaction. Creation
-reservations and command replay do not duplicate events. Rejected and unchanged
+and the originating SQL/KV changes share the native command transaction.
+
+Creation reservations and command replay do not duplicate events. Rejected and unchanged
 edits do not create activity. Merge reservation and preparation do not claim that
 a merge completed; completion records the merge event.
 
@@ -119,8 +138,9 @@ A dedicated RustFS-backed browser session began with an empty feed on an
 existing repository. Reopening/closing an issue, posting a comment, removing and
 reassigning its milestone, resolving/reopening an inline thread, and submitting
 a review produced eight events. A graceful server restart preserved all eight,
-the five-event issue index, and the three-event PR index. Exclusive two-item
-pagination matched the complete feed before and after restart. The same restart
+the five-event issue index, and the three-event PR index.
+
+Exclusive two-item pagination matched the complete feed before and after restart. The same restart
 also retained milestone progress and all seven reaction memberships. A separate
 native-process qualifier verifies activity persistence and creation replay
 alongside milestone/reaction state.
@@ -129,14 +149,16 @@ alongside milestone/reaction state.
 
 An issue and a PR in the same repository have one versioned relationship. Active
 relationships appear in both subject indexes; removing one retains its version
-so a stale retry cannot overwrite a later link or unlink. Desired-state retries
-do not increment the version or create another event. Both subject indexes and
+so a stale retry cannot overwrite a later link or unlink.
+
+Desired-state retries do not increment the version or create another event. Both subject indexes and
 one canonical activity event commit with the relationship in the same native
 transaction. The event appears in both timelines and once in repository activity.
 
 Lists use bounded, exclusive keyset pages ordered by the related subject number.
 They resolve current titles and open/closed/merged states from the native SQL
 records. No historical relationship or activity is inferred from Markdown.
+
 Writers manage links, readers follow backlinks, and archived repositories reject
 fresh mutations. The browser retains failed input, requires explicit refresh
 after a conflict, and preserves backlinks in read-only and archived views.
@@ -154,7 +176,9 @@ Browser tests exercise failed writes with retained issue numbers, explicit
 conflict refresh, linking from a PR, navigating to its issue backlink, unlinking
 from the issue side, reload, read-only/archived views, and light/dark accessibility.
 The synthetic RustFS-backed browser repeats link → backlink → unlink → reload →
-relink. The process qualifier creates a real Git branch and PR, links/unlinks/
+relink.
+
+The process qualifier creates a real Git branch and PR, links/unlinks/
 relinks its issue, and restores both indexes and version 3 after restart. An old
 unlink is rejected and leaves the restored relationship and activity unchanged.
 
@@ -169,7 +193,9 @@ The original request cannot be reused for another creation mode.
 Readiness lives under `collaboration/v1/pulls/` without changing the existing SQL
 schema or binary record codecs. Absence means normal ready state; reads do not
 create documents or historical events. Native PR results load readiness and the
-PR version in the same transaction. JSON command replies include the draft flag;
+PR version in the same transaction.
+
+JSON command replies include the draft flag;
 previously stored replies without it retain their original ready semantics.
 Only the author or a repository writer can convert an open PR. The existing PR
 version orders readiness, PR edits, review decisions, and merge admission.
@@ -184,7 +210,9 @@ one actor/action event.
 Every native PR mutation checks archive inside its transaction. Existing command
 receipts replay their original decision. Merge completion and abort may recover
 admitted work after archive: the HTTP boundary defers to these guarded commands,
-and Git publication retains its own lifecycle check. An already-published ref can
+and Git publication retains its own lifecycle check.
+
+An already-published ref can
 complete metadata; an unpublished merge denied by archive clears its pending
 admission without changing Git. Other HTTP mutation families retain their existing
 preflight boundary.
@@ -211,6 +239,7 @@ writes, explicit conflict refresh, conversion, draft list badges, permissions,
 archive views, recovery of already-admitted merges, and light/dark mobile
 accessibility. Archived conversations retain merge outcomes and expose a retry
 for pending publications; abort errors offer an explicit metadata refresh.
+
 Dedicated RustFS process qualification restores a draft after restart, proves
 a draft merge leaves the base ref unchanged, marks it ready, publishes a real
 merge, and restores the merged state and activity through another restart.
@@ -226,7 +255,9 @@ bounded, exclusive opaque identity cursors.
 Authors or members with Triage access request and cancel reviews on open PRs. The author
 cannot be selected as a reviewer. The HTTP boundary resolves durable catalog
 membership for participant selection and current caller access, so background
-catalog materialization cannot re-offer a removed member. Renamed members keep
+catalog materialization cannot re-offer a removed member.
+
+Renamed members keep
 their identity; removed members remain visible on existing requests and can still
 be cancelled. Public request items expose opaque IDs and display names, not
 identity claims. Local operator mode has no other identity-provider members.
@@ -239,8 +270,9 @@ or replace branch protection's approval requirements.
 A newly submitted review fulfills its author's matching outstanding request in
 the review's native transaction. Comment-only reviews count as submitted reviews.
 Request fulfillment advances the PR version once, including for comment-only
-reviews; approval decisions and fulfillment do not advance it twice. Review
-submission replay returns the original review without fulfilling a later
+reviews; approval decisions and fulfillment do not advance it twice.
+
+Review submission replay returns the original review without fulfilling a later
 re-request. The ordinary review activity event describes fulfillment; request
 and cancellation have their own actor/action events.
 
@@ -249,6 +281,7 @@ and cancellation have their own actor/action events.
 Native tests cover qualified identity, renamed displays, concurrent duplicate
 requests, desired-state retries, stale cancellation after re-request, permissions,
 archive, exclusive pagination, merge admission, fulfillment, and native restart.
+
 HTTP tests exercise actual Git pushes and review submission, CSRF, roles,
 malformed cursors, membership rename/revocation, and cancellation after removal.
 Browser tests cover failed writes with retained choices, reload, cancellation,
@@ -259,7 +292,9 @@ A dedicated RustFS instance with two synthetic OIDC identities exercised real
 native Git pushes and browser PR creation. Alice requested, cancelled, reloaded,
 and re-requested Bob's review. Bob signed in separately and submitted an approval;
 the sidebar and activity reflected the native review. Another request survived a
-server restart at PR version 6. Bob's comment-only follow-up fulfilled it as
+server restart at PR version 6.
+
+Bob's comment-only follow-up fulfilled it as
 review 2 and advanced the PR version once to 7. Another restart preserved the
 request, both reviews, and activity. Finally, starting with an empty local Cellar
 data directory recovered that same state from RustFS. The prior directory was

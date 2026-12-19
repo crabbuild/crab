@@ -12,6 +12,13 @@ native authority design, missing capabilities and delivery sequence live in
 [GitHub collaboration on Cellar](github-collaboration-parity.md). GitHub remains
 the layout/interaction reference; Geist remains the color/typography foundation.
 
+| If you change | Check |
+| --- | --- |
+| List filters and review navigation | [Query contracts](#data-and-query-contracts) and [review relationships](#reviewer-relationships-and-navigation) |
+| Comments and state transitions | [Conversation](#unified-conversation) and [atomic actions](#atomic-comment-and-state-actions) |
+| Bulk actions | [Bounded triage](#bounded-bulk-list-triage) and [identity checks](#repository-identity-for-browser-mutations) |
+| Completion status | [Verification](#verification-and-completion) |
+
 ## Reference audit
 
 The nine supplied images show repository issue and pull request lists. They are
@@ -87,7 +94,9 @@ PR lists. It supports implicit/explicit AND, OR, up to five nested groups,
 quoted phrases, exclusions, exact case-insensitive labels (comma means OR),
 `is:`/`state:`, `draft:`, `milestone:"title"`, `no:milestone`, `no:label`, and
 `no:assignee`, `author:username`, `author:@me`, `assignee:username`,
-`assignee:@me`, `assignee:*` and explicit `assignee:actor/UUID`. Unknown qualifiers and
+`assignee:@me`, `assignee:*` and explicit `assignee:actor/UUID`.
+
+Unknown qualifiers and
 malformed syntax return input errors. Suggestions come from the authorized
 repository's native label catalog and preserve browser UTF-16 caret ranges.
 The search box supports keyboard selection, Escape, syntax feedback, URL/reload,
@@ -98,7 +107,9 @@ Issue and PR lists now query an authoritative SQLite projection and trigram
 FTS5 index. Source edits, conversation comment counts, body reaction counts,
 assignments, and index changes share the native mutation/receipt transaction.
 Counts cover the complete predicate, independent of the page; rows and selected
-label names/colors come from the same native snapshot. Created/updated,
+label names/colors come from the same native snapshot.
+
+Created/updated,
 comments, total/per-kind body reactions, and relevance sorts support both
 directions with number/kind tie breakers. Opaque cursors bind the repository,
 normalized query, kind/order, index generation and revision. Changed
@@ -113,11 +124,17 @@ fall back to scans. New empty cells initialize their index directly.
 State navigation now edits the native query instead of combining it with a
 separate state parameter. The parser preserves the spelling of non-state atoms. Global positive
 Open/Closed conjunctions get native state destinations and their counts from
-one snapshot. Arbitrary boolean, excluded-state, merged-state and unrestricted
+one snapshot.
+
+### Filter combinations
+
+Arbitrary boolean, excluded-state, merged-state and unrestricted
 queries show their matching result count, following the live GitHub reference;
 they are not rewritten into state tabs. Boolean grouping and quoted literals
 remain intact.
-Explicit searches have no hidden Open filter. An absent query defaults to open issues in the issue workspace and open PRs in
+Explicit searches have no hidden Open filter.
+
+An absent query defaults to open issues in the issue workspace and open PRs in
 the PR workspace. Explicit issue searches can return either kind. The separate state parameter and browser list addresses using it are
 rejected. Maximum-sized queries receive disabled state controls and a visible
 explanation when another qualifier cannot fit.
@@ -127,7 +144,9 @@ results share the index snapshot, counts, selected labels and output limits.
 Number and kind break sort ties; opaque cursors retain both so equally numbered
 issues and PRs cannot disappear between pages. Rows share one renderer, use
 kind-qualified React keys, preserve draft/closed/merged icons and branch metadata,
-and navigate to the correct detail route. Completion now discovers both kinds
+and navigate to the correct detail route.
+
+Completion now discovers both kinds
 and draft/merge predicates without a redundant workspace-kind input. The PR
 workspace continues to use a PR-scoped native read over the same query engine.
 This is not yet complete GitHub PR-workspace query normalization: its handling
@@ -137,7 +156,9 @@ Public actor profiles now have a separate native Directory, session-authenticate
 HTTP routes and `/-/profile`/`/-/users/{uuid}` pages. Qualified private account
 keys map to stable UUIDs; chosen handles/names can change without changing IDs
 or granting repository/organization access. Schema preparation is explicit via
-`cells initialize-directory`; reads never create it. The form handles lost
+`cells initialize-directory`; reads never create it.
+
+The form handles lost
 replies, stale versions, handle collisions and unavailable preparation without
 claiming an unsaved result. List authors now link to these profiles as described
 below; detail attribution remains separate work. Actor assignments are described
@@ -150,7 +171,9 @@ The issue/PR Author menu now searches registered public usernames through the
 native Directory and edits queries through the shared grammar. Selecting one
 username or Yourself preserves conditional OR groups, sort, diagnostics and URL
 reload while resetting cursors. Clear removes global author terms; bounded
-queries disable unusable destinations. The shared shadcn picker provides
+queries disable unusable destinations.
+
+The shared shadcn picker provides
 keyboard/focus behavior, retry and responsive light/dark layout. Directory read
 8 now returns public matches with an exact truncation flag; peers must deploy
 together, with no schema/index upgrade or previous-output reader. Non-enrolled
@@ -161,7 +184,11 @@ Directory format 2 now gives each qualified account an immutable UUID separately
 from its optional public profile. Explicit private registration supports identities
 that have not enrolled; later enrollment keeps that ID and grants no access.
 Existing profile UUIDs, versions, attributes, reservations and receipts survive
-bounded native migration, rollback and restart. Ordinary Directory operations
+bounded native migration, rollback and restart.
+
+### Directory format checks
+
+Ordinary Directory operations
 reject format 1 until the private upgrade completes; no serving compatibility
 reader is added. This is a prerequisite for actor-based assignees and participants.
 Actor-based assignments now use the explicit preparation described below. Native
@@ -176,8 +203,9 @@ projection, updated in the canonical milestone/assignment transaction. Exact,
 case-insensitive titles, exclusion, missing-milestone, boolean grouping and
 counts work for both discussion kinds. The shared dropdown searches all
 milestones, switches open/closed catalogs, indicates truncation and obtains
-valid query destinations/selection from the native grammar. Global milestone
-conjunctions are replaced; conditional OR predicates retain their grouping.
+valid query destinations/selection from the native grammar.
+
+Global milestone conjunctions are replaced; conditional OR predicates retain their grouping.
 Sort, diagnostics, URL/reload and cursor resets stay consistent. Maximum-sized
 queries disable unusable choices with an explanation. Request failures remain
 visible and retryable; rapid reopen has a new focus scope.
@@ -190,7 +218,9 @@ restart. Indexed serving never falls back to old projections or creates tables.
 Label controls now use native bounded choices from the canonical active-label
 catalog, with current colors/descriptions and selection/exclusion state. The
 shared picker supports multiple selections without closing, Alt+click/Alt+Enter
-exclusion, missing/clear actions and real query/URL navigation. Editing a name
+exclusion, missing/clear actions and real query/URL navigation.
+
+Editing a name
 in a global comma-OR clause retains other names; unrelated clauses and OR
 subtrees retain their grouping. Named choices replace a missing-label
 constraint; no-label selection replaces global label constraints. Query bounds
@@ -208,11 +238,16 @@ Issue and PR lists now share a collapsible workspace and comfortable/compact
 presentation controls. Collapse retains named icon links, current-page state,
 tooltips and keyboard focus. The collapse action measures its available height
 including optional diagnostic headers; narrow navigation wraps without clipping
-controls. Detail/create pages keep their existing full-width layout. Density
-changes spacing and title size without hiding labels, assignees, comments,
+controls. Detail/create pages keep their existing full-width layout.
+
+### Interface density
+
+Density changes spacing and title size without hiding labels, assignees, comments,
 authors or branch context, changing the query/cursor, or fetching results again.
 Both preferences persist on the current browser, shared between discussion
-lists; they are not account preferences or saved views. If browser storage is
+lists; they are not account preferences or saved views.
+
+If browser storage is
 denied, the current component still supports the interaction in memory.
 Other personal navigation, saved views, bulk selection and the rest of the
 workspace checklist remain unfinished.
@@ -222,7 +257,9 @@ current public actor summary. A bounded native Directory read resolves unique
 qualified keys for both mixed and PR-only pages. Enrolled authors link their
 current username to a stable UUID; unenrolled accounts retain plain recorded
 names. Renames do not rewrite discussions or their indexes. Authentication
-claims never appear in the author DTO. After enrichment, both HTTP handlers
+claims never appear in the author DTO.
+
+After enrichment, both HTTP handlers
 recheck durable membership. Missing Directory preparation fails visibly and can
 be retried after explicit initialization. Git credentials retain their existing
 exclusion from browser list/profile routes. The UI consumes one object contract
@@ -239,7 +276,9 @@ access. An organization/project/team lookup must not leak inaccessible work.
 
 Search must run against native authoritative data with bounded work. Counts and
 rows and state destinations must share a snapshot; each count must match its
-destination predicate and must not be inferred from one page. Sorting requires deterministic tie breakers and cursors
+destination predicate and must not be inferred from one page.
+
+Sorting requires deterministic tie breakers and cursors
 bound to the query and ordering. New indexes need explicit population/recovery
 for existing repositories; reads must not silently manufacture metadata. Do not
 add schema fallbacks or rewrite persisted formats to make a demo succeed.
@@ -276,11 +315,15 @@ The first implementation slice replaces the Primer React components and theme
 imports throughout the application. Shadcn primitives live in `components/ui/`;
 shared Markdown, editing, search, metadata, mutation and conflict behavior live
 in `components/discussion/`. Issue routing, listing, creation, detail, comments
-and models have separate modules in `features/issues/`. Pull requests separate
+and models have separate modules in `features/issues/`.
+
+Pull requests separate
 list, create, detail, conversation, commits, timeline, merge, and review owners.
 Repository browsing, refs, tree, files, commits, and diffs have distinct modules;
 preview engines and workers stay together under files. Settings separates
-general, membership, archive, and protection policy. Releases, imports, labels,
+general, membership, archive, and protection policy.
+
+Releases, imports, labels,
 and milestones own their local forms, selection controls, and helpers. Shared
 transport and routes live in `lib/`; app bootstrap and error handling live in
 `app/`. The former flat files and forwarding paths are removed.
@@ -296,7 +339,9 @@ Author predicates now bind current public usernames to qualified accounts via
 native Directory reads. Unknown handles produce no match; display names never
 select an account. `@me` uses the session identity before profile enrollment.
 Boolean/excluded filters, counts, ordering and both list kinds share the native
-predicate. Cursors include resolved bindings so handle reuse invalidates an old
+predicate.
+
+Cursors include resolved bindings so handle reuse invalidates an old
 cursor without requiring a repository write. Completion searches indexed handles
 and preserves UTF-16 offsets and query bounds. Created by me/Authored by me links
 use real queries; selection comes from a native global-conjunction flag rather
@@ -312,7 +357,9 @@ Repository roles now separate Triage from code write access. Settings → Member
 can grant/change it through the canonical revisioned catalog. Issue detail has
 an independent `can_close` capability; state actions can remain available when
 description editing is forbidden. Triage also manages existing labels,
-assignments, milestones and PR review requests. Publication and merge/readiness
+assignments, milestones and PR review requests.
+
+Publication and merge/readiness
 permissions remain separate; archive/version guards are preserved in native
 commands. Durable role reads prevent delayed routing snapshots from deciding
 these new capabilities. Native edit inputs change, requiring peers to deploy
@@ -325,7 +372,9 @@ cross-authority fencing remain incomplete.
 Each requirement needs source and executable proof, not a checked box alone.
 Native tests cover transactions, replay/stale versions, authorization, archive,
 query semantics/cursors, counts, concurrency and restart. HTTP tests prove real
-model wiring and malformed input behavior. Browser tests cover filtering,
+model wiring and malformed input behavior.
+
+Browser tests cover filtering,
 keyboard/focus, URL/reload, error/conflict states, bulk actions, details and merge
 recovery. Compare rendered issue/PR list and detail states in light/dark themes
 and narrow/wide viewports against the reference structure. Exercise real writes
@@ -339,7 +388,9 @@ verification remain explicitly incomplete until implemented and proved.
 The current list/search slice passed 18 native query/index tests, five issue
 HTTP tests, five PR HTTP tests (including real Git review/merge behavior),
 107 UI unit tests, and all 68 browser tests. UI/server builds, all-target server Clippy,
-formatting and architecture gates passed. An isolated RustFS process run created
+formatting and architecture gates passed.
+
+An isolated RustFS process run created
 an issue through the browser, verified result-count and state-tab presentations
 and their destination queries, restarted during
 preparation, resumed through the mTLS CLI, and compared unchanged source records.
@@ -350,10 +401,14 @@ parity checklist or production qualification.
 The mixed-result slice passed 20 native search/index tests, 63 API tests (one
 pre-existing ignored case), 107 UI unit tests and all 69 browser tests. Browser
 coverage includes colliding issue/PR numbers, kind-specific links/icons, query
-completion, reload, dark/mobile accessibility and PR detail navigation. The full
-browser run passed at the configured origin; an alternate-port run exposed two
+completion, reload, dark/mobile accessibility and PR detail navigation.
+
+### Browser and process tests
+
+The full browser run passed at the configured origin; an alternate-port run exposed two
 existing fixed-origin expectations, without a product failure or relaxed checks.
 UI/server builds, all-target Clippy, formatting and architecture checks passed.
+
 An isolated RustFS process run exercised mixed search through the browser,
 retained a mixed-result cursor across restart, and preserved Git/review/merge,
 replay, milestone and index-rebuild recovery. The persistent preview's two
@@ -364,25 +419,31 @@ index/domain formats, so existing prepared indexes need no rebuild.
 The profile slice passed the full isolated server suite (325 passed, five
 existing ignored), 107 UI unit tests and all 72 browser tests. Native tests prove
 qualified identity separation, concurrent handle claims, class/receipt boundaries,
-version/replay behavior, restart and mTLS owner handoff. HTTP proof covers
+version/replay behavior, restart and mTLS owner handoff.
+
+HTTP proof covers
 session/CSRF, Git-token rejection and private-claim exclusion. Browser proof
 covers enrollment/lost-reply retry, stable public URLs, edits, stale drafts,
 handle collisions, missing preparation and dark/mobile accessibility. A real
 RustFS browser run enrolled/renamed an actor and verified it after server restart
-and repository-index rebuild. UI/server builds, all-target Clippy and
+and repository-index rebuild.
+
+UI/server builds, all-target Clippy and
 architecture checks passed. The local preview preserves both repositories and
 leaves profile enrollment to its operator. The private native envelope changes
 require a coordinated fleet restart; mixed-version operation is unqualified.
 
 The milestone slice passed the full isolated server suite (329 passed, five
 existing ignored), 107 UI unit tests and all 75 browser tests. The final mobile
-collision-margin change also passed its three focused browser cases. Native and
-HTTP checks cover mixed kinds, assignment/removal, title changes, counts,
+collision-margin change also passed its three focused browser cases.
+
+Native and HTTP checks cover mixed kinds, assignment/removal, title changes, counts,
 exclusion/missing predicates, cursor invalidation, bounded catalog search,
 query destinations and revoked durable membership. UI/server builds, all-target
 Clippy, formatting and architecture checks passed. The embedded UI completed a
 real RustFS browser workflow in light/dark and mobile layouts, then retained
 milestone search/choices across process restart and interrupted index rebuild.
+
 The preview's two actual format-1 indexes reported `outdated`, upgraded through
 the CLI and preserved exact canonical issues, PRs, comments, activity, links,
 reviews, labels, milestones and assignments. No profile was enrolled in the
@@ -393,13 +454,18 @@ The label slice passed the full isolated server suite (333 passed, five
 existing ignored), 107 UI unit tests and all 80 browser tests. Native and HTTP
 proof cover bounded catalog search, colors/descriptions, include/exclude and
 no-label transitions, comma-OR and unrelated-query preservation, mixed results,
-query bounds and revoked durable membership. Browser proof covers multi-select,
+query bounds and revoked durable membership.
+
+### Selection and keyboard coverage
+
+Browser proof covers multi-select,
 keyboard exclusion, URL/reload, metadata/result failures, dark/mobile
 accessibility and a held-response regression for clicks during refresh. Shared
 list controls stay mounted; loading/count rows and the optional diagnostic
 header retain their height so completed requests cannot move a pressed choice.
 Before a measurement exists, `powerbar=1` shows an explicit unmeasured placeholder.
 UI/server builds, all-target Clippy, formatting and architecture checks passed.
+
 The embedded UI completed a real RustFS label-selection/exclusion/no-label
 workflow and retained exact issue records, choices and counts across restart.
 The persistent preview's two repositories compared unchanged across its
@@ -412,14 +478,20 @@ TypeScript/Vite and embedded server builds, and formatting checks. New browser
 proof covers mixed kinds, preserved query/cursor and metadata, no extra result
 fetch, keyboard selection and selected styling, reload/navigation, visible
 collapse actions with diagnostics, dark/mobile layouts and denied browser
-storage. The first broad run exposed a clipped mobile PR collapse action; the
+storage.
+
+The first broad run exposed a clipped mobile PR collapse action; the
 source now wraps navigation and both kinds have expanded/collapsed accessibility
 coverage. The embedded UI also exercised real RustFS-backed issue/PR lists,
-saved preferences and reload in desktop and dark mobile layouts. The live mobile
+saved preferences and reload in desktop and dark mobile layouts.
+
+The live mobile
 audit found zero violations, with contrast checks incomplete for existing
 clipped header links/footer decoration. This is not full accessibility proof.
 Both preview repositories retained their domain records across server restart
-and browser actions. Reaction observation receipts advanced with the repository
+and browser actions.
+
+Reaction observation receipts advanced with the repository
 revision; `api/reactions/mod.rs` supplies that ordering watermark rather than a
 per-target record version. Counts, membership and every other record field
 compared unchanged. No native schema, query, dependency or configuration
@@ -431,23 +503,31 @@ the maximum-length handle and toolbar/author containment with diagnostics on
 mobile. Native/HTTP proof covers qualified issuer separation, lookup bounds,
 Unicode identities, read-only receipts, current profile names, unchanged source
 records, absent preparation, scoped-token rejection and revoked durable grants.
+
 The new lookup also succeeds after native mTLS owner handoff in object and fleet
 durability modes. Both list kinds share the same HTTP owner and row renderer;
 detail/comment/review contracts retain their existing behavior and remain a
-follow-up, not a second list-author path. UI/server builds, all-target Clippy,
+follow-up, not a second list-author path.
+
+UI/server builds, all-target Clippy,
 formatting and architecture checks passed. The embedded UI completed a real
 RustFS mixed-list-to-public-profile workflow, including a 39-character username
 in dark mobile layout with diagnostics enabled. Toolbar buttons and author
-links stayed inside the panel without hidden horizontal scrolling. Attribution
-survived process restart and index rebuild alongside the existing Git, review,
+links stayed inside the panel without hidden horizontal scrolling.
+
+Attribution survived process restart and index rebuild alongside the existing Git, review,
 merge, label and milestone qualification. Both persistent preview repositories
 compared unchanged after their server update; no profile was enrolled there.
 These qualify the implemented slice, not the remaining parity checklist.
 
+### Author filters
+
 The author-filter slice passed 341 isolated server tests (five existing ignored),
 107 UI unit tests and all 88 browser tests. Focused native peer tests cover
 handle resolution/completion and authored results after mTLS owner handoff in
-object and fleet durability modes. HTTP/native cases cover qualified issuer
+object and fleet durability modes.
+
+HTTP/native cases cover qualified issuer
 separation, unknown/renamed/reused handles, cursor invalidation without a
 repository mutation, unenrolled self queries, UTF-16 completion bounds and
 revoked durable grants. Browser proof covers both personal views through state,
@@ -460,7 +540,9 @@ documentation links passed. A real RustFS process workflow exercised embedded
 personal views, Git publication/merge and author search/completion across
 restart and explicit index rebuild. Both existing preview repositories reported
 format 2 as outdated, rejected indexed reads until explicit preparation, and
-upgraded to format 3. All 18 captured canonical collaboration resources compared
+upgraded to format 3.
+
+All 18 captured canonical collaboration resources compared
 unchanged; the operator remained unenrolled and self filtering still worked.
 This does not qualify full GitHub parity or remove the Cellar 0.1.0 release
 limitations documented in `crates/crab-server/CELLAR.md`.
@@ -470,7 +552,9 @@ The Triage slice passed 344 isolated server tests (five existing ignored),
 ordering, durable promotion before routing materialization, both discussion
 kinds, rejected mixed title/state edits without a partial mutation, close/reopen,
 labels, assignees, milestone assignment, review requests, denied definition/merge/
-write-token actions and downgrade. Browser proof covers the role selector through
+write-token actions and downgrade.
+
+Browser proof covers the role selector through
 save/reload, state actions with description editing forbidden, downgrade, focus,
 dark/mobile layouts and automated accessibility checks. Builds, all-target
 Clippy, formatting, architecture gates and relative documentation links passed.
@@ -480,17 +564,23 @@ loopback GitHub OAuth provider with PKCE verification. An administrator granted
 Triage through Settings, a separate signed-in user reopened/closed another
 author’s issue, and write-token issuance was denied. Catalog grants, sessions and
 issue changes survived process restart; a subsequent Read downgrade removed the
-state controls. The existing Git, review, merge, replay, search and rebuild
+state controls.
+
+The existing Git, review, merge, replay, search and rebuild
 qualification also passed. Both persistent preview repositories retained all
 18 captured collaboration resources, apart from the newly computed `can_close`
 field; no profile was enrolled or schema/index rebuilt. Native authority fencing,
 remaining role capabilities and the full parity checklist remain unfinished.
 
+### Recheck permissions before publication
+
 Current-grant admission replaces cached routing membership across browser APIs,
 Git and LFS. Credentials alone no longer grant repository access; an admitted
 principal binds the current role to the immutable repository UUID and configured
 issuer. Global catalog reads and body-scoped token issuance resolve their targets
-explicitly. Late publication/upload checkpoints refresh the durable grant.
+explicitly.
+
+Late publication/upload checkpoints refresh the durable grant.
 Git-token format 2 also binds that UUID; older tokens require revocation/reissue
 and replicas must deploy together. This remains catalog authorization, with
 qualified persistent grants and atomic native fencing still outstanding.
@@ -505,7 +595,9 @@ retired token records with working revocation.
 Real browser sessions against native Cellar and an isolated RustFS bucket passed
 role edits and issue actions. A previously issued write token lost Git receive
 and LFS upload permission after its owner was downgraded; read access and the
-same permission decisions survived process restart. The existing Git publication,
+same permission decisions survived process restart.
+
+The existing Git publication,
 review/merge, replay, search, milestone and rebuild workflow also passed, leaving
 56 durable Cellar objects. Updating the persistent preview preserved all 18
 captured collaboration resources across both repositories exactly, without a
@@ -516,7 +608,9 @@ The Author-menu slice passed 355 isolated server tests (five existing ignored),
 107 UI unit tests and all 92 browser tests. Focused coverage includes boolean
 query destinations, exact truncation boundaries, qualified result counts,
 rename/rebinding, revoked access, private-claim exclusion, keyboard/focus/reload,
-errors/retry and narrow dark layouts. Native peer routing, strict all-target
+errors/retry and narrow dark layouts.
+
+Native peer routing, strict all-target
 Clippy, architecture gates, formatting, type checks and frontend/server builds
 also passed. The live GitHub Author control was checked for its searchable
 single-selection interaction; current contributor ordering remains a known gap.
@@ -525,18 +619,25 @@ An embedded-browser workflow used real sessions, native Cellar and isolated
 RustFS storage. A second synthetic user registered a public profile through the
 form, filtered both issue and PR lists by the existing author, selected Yourself
 to reach a truthful empty result, cleared to restore rows, and reloaded the saved
-query. Desktop/light and narrow/dark menu screenshots were inspected. Existing
+query.
+
+Desktop/light and narrow/dark menu screenshots were inspected. Existing
 Git, review/merge, replay, search, rebuild and authorization-restart qualification
 also passed, leaving 62 durable Cellar objects. The persistent preview retained
 all 18 captured collaboration records across both repositories, with no profile
-enrollment or schema/index rebuild. Five reaction ordering watermarks advanced
+enrollment or schema/index rebuild.
+
+Five reaction ordering watermarks advanced
 from 1279 to 1281; `api/reactions/` intentionally reports the repository receipt
 revision. All reaction groups, record versions and other captured fields were
 unchanged. This does not finish the full parity goal.
 
+### Private accounts and schema migration
+
 The private-account/schema-2 slice passed 359 isolated server tests (five existing
 ignored), strict all-target Clippy, all-target checking, builds and architecture
 gates. Native fixtures use an exact copy of the committed format-1 input schema.
+
 They cover issuer separation, registration idempotence without public enrollment,
 100-row progress, mid-upgrade restart/replay, preserved profiles/submission retries,
 whole-batch rollback including DDL, and maximum-width Unicode identities at the
@@ -546,7 +647,9 @@ Real-process proof started the previous binary against RustFS, then stopped it
 and started the new binary over its committed schema-1 data. Profile reads were
 rejected until the private CLI migration completed. Old UUIDs/data survived;
 private registration followed by UI enrollment kept the same ID, survived another
-restart, and gave the new user no repository access. The existing Git, review,
+restart, and gave the new user no repository access.
+
+The existing Git, review,
 merge, search and authorization qualification also passed, leaving 73 durable
 Cellar objects. The persistent preview explicitly upgraded its empty Directory
 and retained all 18 captured collaboration resources exactly across both
@@ -558,12 +661,16 @@ Current assignment candidates now resolve from durable membership, including
 additions, removals and renamed members before routing refresh. Issue and PR
 writes validate eligibility and triage permission from the same late snapshot;
 list/detail rendering uses the final membership read. The regression fails on
-the previous cached implementation and passes with this change. All 76 affected
+the previous cached implementation and passes with this change.
+
+All 76 affected
 API tests pass (one existing ignored), along with strict all-target Clippy,
 server build, formatting and architecture gates. Real RustFS browser actions
 prove visible rejection of a stale open-picker selection without an edit,
 assignment to a newly added member on both surfaces, and renamed assignments
-after process restart. The preview update preserved all 18 captured resources
+after process restart.
+
+The preview update preserved all 18 captured resources
 across two repositories. That checkpoint retained subject assignments; the actor
 upgrade below replaces them. The Assignee filter and cross-authority fencing
 remain required work.
@@ -579,7 +686,9 @@ Explicit private inventory/migration consumes qualified per-record mappings,
 checks source versions, converts eight discussions per transaction, and retains
 progress plus successful/conflicting decisions through restart. Renaming the
 assignment column and updating values in place avoids unbounded column-drop
-rewrites. The canonical binary empty-set encoding preserves the existing SQL
+rewrites.
+
+The canonical binary empty-set encoding preserves the existing SQL
 default. Format-4 search preparation renames its TEXT actor lookup and uses the
 existing bounded clear/rebuild phases. Normal serving has no retired-subject
 reader or old request-shape adapter.
@@ -602,7 +711,9 @@ A real previous-binary/current-binary RustFS upgrade converted 19 nonempty
 assignment records with explicit qualified mappings. It stopped after eight,
 restarted the process, resumed through the CLI, rebuilt format 4 and verified
 all other fields unchanged apart from monotonic reaction ordering watermarks;
-121 durable Cellar objects remained. A separate current-binary browser run
+121 durable Cellar objects remained.
+
+A separate current-binary browser run
 proved stale-selection rejection, new-member assignment on issues and PRs,
 profile enrollment keeping the assigned UUID, navigation to that public profile,
 and attribution after revocation/restart, leaving 59 durable objects.
@@ -629,8 +740,9 @@ native grant fencing, production scale or the pending SDK release prerequisites.
 Native assignee predicates use stable account IDs. Public handles resolve through
 Directory; `@me` resolves the authenticated qualified account without creating a
 profile or account. An unknown/unregistered account matches no assignments.
-`assignee:*` and `no:assignee` select assigned and unassigned work. Explicit
-`assignee:actor/UUID` supports historical or unenrolled people without exposing
+`assignee:*` and `no:assignee` select assigned and unassigned work.
+
+Explicit `assignee:actor/UUID` supports historical or unenrolled people without exposing
 provider claims. Boolean groups/exclusions, full counts, state destinations and
 cursor identity use the same predicate and resolved IDs on both list surfaces.
 Handle renames/rebinding invalidate old cursors rather than silently continuing
@@ -646,16 +758,18 @@ negated or conditional self predicates do not manufacture personal selection.
 
 Derived index format 5 adds searchable name snapshots to assignment rows. Existing
 cells require explicit `cells rebuild-search`; constant-default column additions
-leave old rows in place until bounded clear/reprojection completes. Canonical
-assignment format 2, record versions, identities and public submissions do not
+leave old rows in place until bounded clear/reprojection completes.
+
+Canonical assignment format 2, record versions, identities and public submissions do not
 change. Update native peers together for the new list bindings/output and choice
 read. This slice does not implement reviewers/involves/mentions, saved views,
 native grant authority, or complete GitHub parity.
 
-
 Verification: 372 server tests passed (five existing ignored), followed by four
 focused assignee checks covering the additional historical-choice catalog test.
-Strict all-target Clippy and architecture gates passed. All 98 browser scenarios
+Strict all-target Clippy and architecture gates passed.
+
+All 98 browser scenarios
 passed across the full run and two port-corrected checks; the full run used 5179
 while two existing assertions require 5175. No assertions were weakened.
 All 107 UI unit tests, type/build and formatting checks passed.
@@ -666,12 +780,12 @@ and actor/username predicates. Its browser stage stopped at an asynchronous
 option lookup. A separate completed current-binary RustFS browser run waited for
 loaded choices and proved issue/PR filtering after revocation, URL sort/diagnostic
 preservation, username completion and process restart; 61 durable objects remained.
+
 Mobile dark screenshots were inspected. Owned fixtures and browser sessions were
 closed. The persistent preview rebuilt both indexes to format 5 and retained all
 18 captured resources exactly, including reaction watermarks and the unenrolled
 operator profile. This qualifies the implemented slice, not full GitHub parity
 or the outstanding native authority/SDK release prerequisites.
-
 
 ## Reviewer relationships and navigation
 
@@ -686,7 +800,9 @@ identity digests keep otherwise equal subjects distinct.
 The shared shadcn Reviews filter offers requested/reviewed/involved modes,
 bounded searchable public choices and Yourself/Clear actions. It preserves query
 boolean groups and URL sort/direction/diagnostics, resets cursors, and supports
-keyboard/focus, loading/errors/retry and narrow dark layouts. The PR sidebar adds
+keyboard/focus, loading/errors/retry and narrow dark layouts.
+
+The PR sidebar adds
 Review requests based on native positive global self selection. Mixed issue search
 accepts the same predicates; its toolbar retains the issue-specific layout.
 Author and reviewer resolution/menu behavior share explicit `people/` owners,
@@ -704,7 +820,6 @@ team requests, general participants/mentions/involves, saved views and the broad
 issue/PR/project/milestone inventory. Merge-policy status is not approximated by
 review-request presence. Full GitHub and production parity remain unproven.
 
-
 Verification: 377 server tests passed (five existing ignored), followed by four
 focused checks on the final composite-key review pager. Strict all-target Clippy,
 architecture gates, frontend build/type checks, 107 UI unit tests and all 100
@@ -717,6 +832,7 @@ pending request, restarting in both the SQL-review and sparse-KV-request phases.
 The three captured detail/history/request resources matched except for 18
 reaction ordering watermarks advancing 59→63. `api/reactions/` deliberately
 reports the repository receipt revision; browse projection writes can advance it.
+
 All record versions, contents, timestamps, request state and reaction groups were
 unchanged. Read-only comparison of canonical distinct reviewers and projected
 reviewers matched, with the pending request retained. The initial strict-equality
@@ -727,7 +843,9 @@ The completed current-binary RustFS run also restarted within both rebuild sourc
 then used actual browser actions to request a review, choose sidebar/username
 filters, submit a comment review and view reviewed/involved results. Completion
 and relationship state survived another restart; 114 durable Cellar objects
-remained. Canonical/projected distinct-reviewer counts matched again after review,
+remained.
+
+Canonical/projected distinct-reviewer counts matched again after review,
 with no pending requests. Desktop and narrow dark screenshots were inspected.
 Both persistent preview repositories explicitly rebuilt to format 6 and retained
 all 18 captured resources exactly, with no profile enrollment. Owned qualification
@@ -746,14 +864,18 @@ format 10 requires explicit bounded `cells rebuild-search` preparation.
 Hidden panels pause timeline reads and close their menus/portals. Cached editors
 retain drafts and captured versions through windows, tabs and root refreshes;
 pending writes remain observable. Posting into an older focused window offers an
-explicit link without changing navigation. Review freshness follows the settled
+explicit link without changing navigation.
+
+Review freshness follows the settled
 source head; compact event actors resolve the same public profiles as cards.
 Independent comment/review REST collections remain canonical CRUD APIs; the UI
 has one history reader and one diagnostic widget behind `powerbar=1`.
 
 This slice passed 84 HTTP tests (one existing ignored), 118 native Repository
 regression tests, 107 UI unit tests and all 113 browser scenarios. Strict Clippy,
-architecture gates, Rustfmt and frontend/server builds passed. Native tests also
+architecture gates, Rustfmt and frontend/server builds passed.
+
+Native tests also
 cover serialized byte limits, indexed query plans, historical rows, cross-subject
 cursors, rebuild invalidation, relationships and inline thread events. Browser
 checks cover failed ranges, back/reload/direct links, old-window posts, lost reply
@@ -764,12 +886,13 @@ Real embedded-UI RustFS qualification reconstructed 38 comments and 56 reviews
 alongside compact events, posted from a retained draft, changed PR state, followed
 an old sidebar decision and comment, and recovered them after restart. It also
 interrupted the native `conversation` preparation phase and compared preserved
-records after resumption. Both preview repositories were explicitly upgraded;
+records after resumption.
+
+Both preview repositories were explicitly upgraded;
 18 existing resource payloads compare unchanged after accounting for the public
 activity actor DTO. No profile was enrolled, no Fern code copied, and Cloudflare
 compute remains off. Complete parity, Projects/organization authorities, advanced
 review/merge workflows, moderation, notifications and bulk/saved views remain open.
-
 
 ## Organization authority foundation
 
@@ -777,7 +900,9 @@ review/merge workflows, moderation, notifications and bulk/saved views remain op
 versions/tombstones, versioned seven-day invitations and transactional SQL/KV
 audit. Explicit private bootstrap registers the first owner's qualified account
 without profile enrollment. Native checks precede reads, writes and receipt
-replay. Invitations require the exact recipient's consent; direct member edits
+replay.
+
+Invitations require the exact recipient's consent; direct member edits
 cannot create grants, removal cannot be undone by old offers, and the final owner
 cannot be removed/demoted. Closed offers retain recipient history without
 returning current organization metadata to a former member. Collection/revision/
@@ -794,7 +919,9 @@ Verification includes 146 native Cell regression checks, 86 HTTP checks, three
 asset checks, strict all-target Clippy, architecture gates, Rustfmt, frontend/
 server builds and 107 UI unit checks. All 116 existing browser scenarios passed;
 seven final focused checks cover the nullable history response and related
-profile flows. Thirteen final native/HTTP organization checks cover current
+profile flows.
+
+Thirteen final native/HTTP organization checks cover current
 permissions, qualified identities, consent, stale versions, cancellation races,
 last-owner protection, cursors, audit and restart. Object/fleet peer qualification
 also exercised Organization alongside Repository and Directory through mTLS and
@@ -804,7 +931,9 @@ The explicitly run two-account browser/OIDC qualification exercises the actual
 embedded UI and APIs: public-profile enrollment, invitation, recipient consent,
 visible member roster, removal and access-scoped historical display. Driver
 readiness waits cover asynchronous username/offer reads; no request mocking or
-permission bypass is used. A separate final RustFS process run saved organization
+permission bypass is used.
+
+A separate final RustFS process run saved organization
 metadata through the browser, displayed the last-owner error, restarted and
 re-read the saved profile in the browser. It also retained issue/PR/Git/search/
 rebuild behavior across restart, with 79 durable native objects. Desktop and
@@ -822,7 +951,9 @@ SQLite WAL-reset release blocker remains unchanged.
 Issues now carry canonical nullable `state_reason` and `closed_at` metadata.
 Completed/not-planned closure, reason changes and reopen operations share the
 Repository transaction with the record version, milestone counts, activity,
-search revision and durable command receipt. Reopening clears the close time;
+search revision and durable command receipt.
+
+Reopening clears the close time;
 changing an already-closed reason preserves it. Authors and current triage
 members may change state/reason; stale, archived and unauthorized writes cannot
 change the metadata. Invalid reason/state combinations have a typed rejection.
@@ -830,8 +961,9 @@ change the metadata. Invalid reason/state combinations have a typed rejection.
 The shadcn split close action lives beside the comment button. Choosing an open
 issue's reason does not write until Close is pressed. Closed issues support
 reason changes and reopening. Header/list presentation distinguishes not-planned
-closures, and typed timeline events explain the change. Reason-only changes
-retain comment drafts; history reads do not disable independent state actions.
+closures, and typed timeline events explain the change.
+
+Reason-only changes retain comment drafts; history reads do not disable independent state actions.
 Delayed mutation replies cannot replace a newer issue refresh. Close/Reopen with
 a comment is delivered by the subsequent atomic submission slice below.
 
@@ -844,8 +976,9 @@ include its format so old list cursors cannot silently change meaning.
 Existing repositories require explicit `cells prepare-issue-state --owner OWNER
 --name REPO` before issue detail, mixed search and issue writes. Serving never
 creates missing lifecycle rows. Bounded frames retain both an issue cursor and
-an activity cursor; preparation resumes across restart. Immutable historical
-close/reopen events can prove dates or reopened state, while absent reasons stay
+an activity cursor; preparation resumes across restart.
+
+Immutable historical close/reopen events can prove dates or reopened state, while absent reasons stay
 unknown. An edit timestamp is never substituted for a close date. Original
 mutation outcome bytes and absent-field request digests remain unchanged.
 
@@ -856,11 +989,15 @@ inventory remain delivery work. The Cellar dependency/release limitation is
 unchanged.
 Validation: the isolated server library suite passed 418 tests (six existing
 opt-in tests ignored), the CLI passed 13, and final focused lifecycle tests passed
-six. Strict all-target Clippy, architecture gates, formatting, UI typecheck/build,
+six.
+
+Strict all-target Clippy, architecture gates, formatting, UI typecheck/build,
 107 UI unit tests and a clean 119-scenario browser run passed. The real embedded-
 UI/RustFS run exercised reason selection/changes, reopen/reclose, retained drafts,
 metadata/search restart, and the existing Git/PR/merge/milestone/index-rebuild
-workflow, leaving 87 durable native objects. Desktop/mobile captures were
+workflow, leaving 87 durable native objects.
+
+Desktop/mobile captures were
 inspected; owned test browsers/services were closed. The persistent preview's two
 repositories were explicitly prepared without an index rebuild; 18 canonical
 resource payloads were preserved, apart from proven nullable lifecycle fields
@@ -875,7 +1012,9 @@ reader, second index format or speculative date-query surface was added.
 
 The issue and PR composer now submits Close/Reopen with comment as one native
 Repository command. An empty draft changes only state; changing an already-closed
-issue's reason leaves the draft unsubmitted. The canonical issue/PR comment writers
+issue's reason leaves the draft unsubmitted.
+
+The canonical issue/PR comment writers
 are shared by plain comments and state actions, and existing state owners retain
 permission, archive, version, merge-pending and merged-state policy. A rejected
 state operation rolls back the comment, child counter, search contribution,
@@ -886,11 +1025,14 @@ Each action has a permanent, subject-scoped submission identity. Its digest bind
 qualified actor, expected version, desired state/reason and original comment.
 Display-name/current-role snapshots do not change that identity. Recovery precedes
 later archive/version/merge checks and reads the existing canonical comment; it
-cannot execute the state operation again. Terminal domain rejections are also
+cannot execute the state operation again.
+
+Terminal domain rejections are also
 persisted; a failed action cannot become executable after unarchive or a role
 change. A nested SDK transaction rolls back tentative domain work before its
 rejection is recorded. Existing issue/pull state preparation commands explicitly
 convert historical successful submissions to decision format 2 in bounded frames.
+
 Canonical records, history, digests and comment references stay unchanged. Old
 failed decisions cannot be reconstructed; drain requests, coordinate peer/UI
 updates and reload sessions at cutover. Ordinary serving has one current decoder.
@@ -899,11 +1041,15 @@ Standalone comment contracts and transport receipt bytes remain unchanged.
 The shared composer controller preserves the original action through failures,
 metadata refresh and PR tabs. A confirmed rejection permits revision after reload
 with a fresh UUID, even if the new action has identical content;
-an uncertain response offers Retry original action. Only the submitted draft is
+an uncertain response offers Retry original action.
+
+Only the submitted draft is
 cleared; newer text remains. Hidden PR responses cannot move the visible history.
 Archived repositories retain drafts and permit recovery of an existing action.
 HTTP state responses mark immutable-payload validation and authoritative native
-domain rejections with `X-Crab-Write-Outcome: rejected`. Access, routing, decoding,
+domain rejections with `X-Crab-Write-Outcome: rejected`.
+
+Access, routing, decoding,
 transport and submission-identity errors carry no such marker: an earlier attempt
 may have committed before the failing retry. The composer retains that original
 intent. Local UTF-8 body and encoded-envelope checks prevent an oversized new
@@ -921,11 +1067,11 @@ duplicate/dependency relationships, saved/bulk views and the wider PR/Projects/
 Milestones inventory remain delivery work. The published Cellar release blocker
 and dependency versions are unchanged.
 
-
 Validation: the final isolated server library suite passed 425 tests, with six
 existing opt-in qualifications ignored. CLI tests passed 13, UI unit tests 107,
 and the final clean browser suite 126. Strict all-target Clippy, architecture
 gates, Rustfmt, frontend formatting/typecheck and frontend/server builds passed.
+
 The focus regression failed before the fix; the final delayed-menu and reason-edit
 scenarios passed 30 repeated runs. Both issue and PR browser flows include lost
 responses, original-intent recovery, retained newer drafts and confirmed rejection.
@@ -934,7 +1080,9 @@ Real embedded-UI/RustFS qualification closed and reopened both kinds with commen
 verified the visible conversation and canonical records, restarted the process,
 and recovered the exact native submissions without duplication. Search, milestones,
 Git push/merge, explicit preparation/rebuild and organization safeguards remained
-working across restart, with 101 durable objects in the final run. Desktop/mobile
+working across restart, with 101 durable objects in the final run.
+
+Desktop/mobile
 captures were inspected; owned qualification services and browsers were closed.
 The persistent preview was restarted with the rebuilt assets: 18 captured resource
 payloads compare unchanged, without migrations/rebuilds or profile/organization
@@ -946,13 +1094,14 @@ controller. Plain and combined actions reuse canonical contribution/state writer
 separate UI state mutations were removed. No dependency, lockfile, SQL preparation,
 compatibility path or second search index was introduced.
 
-
 ## Bounded bulk list triage
 
 The Issues and PR workspaces now share row, Shift-range and select-page checkboxes.
 Their selected-count header offers state, label, assignee and milestone actions
 using shadcn/Geist controls. Mixed label/assignee membership is represented by an
-indeterminate checkbox. Deltas preserve other active values, historical assignees
+indeterminate checkbox.
+
+Deltas preserve other active values, historical assignees
 remain removable, and per-item limits are checked. Milestone choices search the
 complete native catalog with bounded results. Diagnostics wrap the complete bulk
 widget behind `powerbar=1`.
@@ -966,10 +1115,14 @@ The list, selection read and edit carry the stable repository UUID, preventing
 reused owner/name routes from retargeting captured items. A native selection read
 captures expected record and independent milestone assignment versions. A bounded Repository command composes canonical writers and
 commits every selected change, activity, milestone count, projection and receipt
-together. Stale/denied/invalid operations roll back earlier items. The permanent
+together.
+
+Stale/denied/invalid operations roll back earlier items. The permanent
 submission ledger recovers the original action after restart or a lost response;
 public replies contain the processed count, not copied canonical records.
-Current Triage capability governs fresh edits. The browser holds the original
+Current Triage capability governs fresh edits.
+
+The browser holds the original
 repository UUID/selection/action through uncertain replies, including later access
 or routing failures, and
 requires explicit reload after a confirmed conflict. Fresh filters/pages clear
@@ -993,7 +1146,9 @@ Validation: the isolated server library suite passed 431 tests (six existing
 opt-in qualifications ignored), CLI tests 13 and UI unit tests 107. All 139
 browser scenarios passed, including oversized UTF-8/JSON envelopes, retained
 intent after later access failure, repository UUID reuse and a pending reply after
-a query change. The mobile header alignment regression passed. Twelve final
+a query change.
+
+The mobile header alignment regression passed. Twelve final
 discussion HTTP checks included an already-signed-in reader upgraded to Triage,
 current capability/admission without a new session, UUID mismatch and unmarked
 submission-identity conflicts. Strict all-target Clippy, architecture gates,
@@ -1004,6 +1159,7 @@ its 101st item was rejected. Real embedded-UI/RustFS qualification performed all
 four bulk actions on mixed Issues/PRs, verified canonical/visible changes, restarted
 and recovered permanent native submissions. The final run retained 105 durable
 objects and preserved the existing Git/merge/search/rebuild/organization workflow.
+
 The real run caught an empty-query caller error hidden by the initial fixture;
 bulk catalog search now omits that parameter, and its regression checks the native
 contract. Driver waits bind to the loaded assignee checkbox rather than unrelated
@@ -1021,12 +1177,13 @@ page-selection/recovery/picker controls. Canonical state and metadata writers ar
 reused; no duplicated mutation policy, second database or speculative adapter was
 introduced. The new rejection marker owner serves both state and bulk handlers.
 
-
 ## Repository identity for browser mutations
 
 The shared HTTP boundary now requires a captured repository UUID on browser and
 local-trust mutations, after current authentication, CSRF and durable grants and
-before domain effects. Catalogs expose the UUID. Individual issue/PR comments,
+before domain effects. Catalogs expose the UUID.
+
+Individual issue/PR comments,
 state, metadata, review/merge, labels/milestones, settings, files, uploads, branches
 and releases all supply it. Git/status/check token scopes already bind repository
 UUIDs and keep their transport contract. No schema, preparation or dependency
@@ -1035,20 +1192,22 @@ change is required; no name-only mutation path remains for browser repository AP
 The repository subtree is keyed by UUID. Replacing an owner/name route cannot
 reuse another repository's draft/controller or retarget a queued action. Missing,
 malformed, duplicate or mismatched identity returns unmarked `repository_changed`;
-an earlier request may already have committed. State and plain-comment controllers
+an earlier request may already have committed.
+
+State and plain-comment controllers
 preserve the original action through that conflict. Current read access remains
 required to recover it. This is an unreleased API precondition, not a parallel
 membership authority or native cross-Cell authorization fence.
 
-
 A paused request-body regression initially created an issue in a replacement
 repository after the middleware check. The admitted principal now carries a
 monotonic target constraint, preserved through grant refreshes and honored by local
-trust too. Replacing routing while the body waits cannot write into the new Cell.
+trust too.
+
+Replacing routing while the body waits cannot write into the new Cell.
 The case-insensitive membership route resolves the catalog independently, so
 missing/invalid identity denies its repository capability rather than creating an
 unconstrained local or browser principal. Native role fencing remains separate work.
-
 
 Validation: 435 isolated server tests passed (six existing opt-in qualifications
 ignored), along with 141 browser scenarios and 107 UI unit tests. Strict all-target
@@ -1059,6 +1218,7 @@ case-insensitive membership, duplicate headers and lost-reply recovery are cover
 The final native binary passed real RustFS wrong-UUID rejection with no issue
 created, embedded UI bulk mutations, process restart and durable submission recovery.
 The run retained 107 durable objects; owned qualification services/browsers closed.
+
 The persistent preview preserved 18 resource payloads exactly, after accounting for
 the catalog's new UUID field from its already-published list identity. Index format
 10, profile enrollment and canonical records stayed unchanged. Read-only browser
@@ -1069,7 +1229,6 @@ catalog identity, the error contract and all repository mutation callers. Creden
 Cell data formats and dependencies stay unchanged. Native grant fencing, the wider
 Issues/PR/Projects/Milestones inventory and the pinned Cellar release blocker remain
 open; this slice does not establish complete parity or production release readiness.
-
 
 ## Repository issue pins
 
@@ -1084,14 +1243,17 @@ references. No Fern code or assets were copied.
 Native Repository `issues/pins/` owns one ordered collection with a separate
 version and permanent qualified-actor submissions. Pinning leaves issue edit
 versions untouched. Reads use at most three current issue/index point lookups;
-comment counts use the canonical transactional discussion projection. Missing
-initial KV means an empty new collection, with no SQL/index format change,
+comment counts use the canonical transactional discussion projection.
+
+Missing initial KV means an empty new collection, with no SQL/index format change,
 compatibility reader or automatic preparation. Pin/unpin events share the native
 activity/conversation transaction; pure reorder has no issue timeline event.
 
 `api/issues/pins/` composes current membership, public author enrichment and
 Write capability. Fresh changes reject archive, stale collection versions,
-nonexistent/duplicate targets and a fourth pin. Replaying an exact submission
+nonexistent/duplicate targets and a fourth pin.
+
+Replaying an exact submission
 requires current Read access and recovers its original receipt after archive or
 role change without restoring an old order. The shared archive presentation
 retains existing proven-rejection markers while leaving uncertain failures
@@ -1101,7 +1263,9 @@ unmarked. The regression covers pins and the sibling issue-state path.
 pin/unpin and keyboard/drag ordering. The three-card layout uses Geist tokens,
 full linked titles, current state/author/date and comment counts. Pending actions
 keep the last confirmed layout with controls disabled; read/access errors withdraw
-it. Lost replies preserve the original UUID, expected version and order across
+it.
+
+Lost replies preserve the original UUID, expected version and order across
 later context errors. Success/recovery reads the current collection; confirmed
 conflicts need explicit reload. Only the conversation refreshes after pinning,
 so unrelated close/reopen controls cannot steal focus. The whole pin widget is
@@ -1111,12 +1275,13 @@ Native grants/cross-Cell fencing, saved views, advanced issue relationships,
 remaining review/merge features, Projects and full Milestones parity remain open.
 The pinned Cellar release blocker is unchanged; this slice is not complete parity.
 
-
 Validation: 440 server library tests passed (six existing opt-in qualifications
 ignored), alongside 13 CLI tests and 107 UI unit tests. All five new pin browser scenarios passed,
 including lost reply plus a later unmarked context failure, explicit conflict
 reload, keyboard/drag ordering, focus, read-only controls and mobile light/dark
-accessibility. The broad run passed 145 of 146 browser scenarios; an unrelated
+accessibility.
+
+The broad run passed 145 of 146 browser scenarios; an unrelated
 organization invite contrast audit sampled a transitioning button. All four
 organization scenarios passed on the isolated rerun without source/test changes.
 Strict all-target Clippy, architecture gates, formatting and frontend/server
@@ -1136,13 +1301,11 @@ checks exercised embedded/Vite ports, the sidebar pin control, whole-widget
 timing and existing bulk selection/mobile alignment. No preview pin was changed,
 profile enrolled, organization created, index rebuilt or data migrated.
 
-
 The slice adds 964 net production lines for the native collection/receipt owner,
 its bounded public HTTP read/write contract, generated shadcn Card primitive and
 feature-local controls/recovery. Existing issue, search, activity, conversation,
 identity and permission owners are reused; no second issue store, dependency,
 lockfile, schema or compatibility path was added.
-
 
 ## PR list check and review summaries
 
@@ -1157,7 +1320,9 @@ Both PR lists and mixed issue search now include native `rollup` data. HTTP
 captures selected head refs once through the verified targeted-ref data plane;
 one native read checks all selected PR versions before returning current-head
 review decisions, requested counts and check totals. Repeated heads reuse check
-counts. Merged PRs use their recorded source head after branch deletion. Missing
+counts.
+
+Merged PRs use their recorded source head after branch deletion. Missing
 refs are explicitly unavailable; read errors withdraw the list. No stale opening
 head or failed-read fallback can paint green. This read path does not determine
 merge eligibility or change the canonical merge policy.
@@ -1165,7 +1330,9 @@ merge eligibility or change the canonical merge policy.
 Checks reuse canonical status/run readers, with latest per-name run versions.
 The status owner selects latest context numbers through its covering index before
 loading presentation fields, instead of decoding up to 1,000 historical status
-records for every row. Source bounds remain 128 contexts/100 current runs per
+records for every row.
+
+Source bounds remain 128 contexts/100 current runs per
 commit and 96 review decisions per PR; the list is at most 100 selections. No
 check log/output bodies are loaded. Request totals are indexed point reads.
 
@@ -1179,17 +1346,20 @@ No compatibility reader or automatic schema upgrade was added.
 Feature-local shadcn tooltips show full outcome/request/decision counts and source
 identity. Check links open the PR Checks tab; review links open its conversation.
 Counts distinguish success, neutral and skipped results; their fraction counts
-completed outcomes without failure. Row summaries work with density, selection,
+completed outcomes without failure.
+
+Row summaries work with density, selection,
 keyboard focus, mobile themes and the whole list `powerbar=1` widget. They make
 no additional browser requests. Review-state search, role associations, recent
 pushes, saved views, Projects and the wider parity inventory remain open.
-
 
 Validation: 444 server library tests passed (six existing opt-in qualifications
 ignored), alongside 13 CLI tests, 107 UI unit tests and all 150 browser scenarios.
 The four new browser scenarios cover both list kinds, exact check/review counts,
 keyboard tooltips/Checks navigation, advanced/deleted heads, failed-read withdrawal,
-density, mobile themes and whole-widget diagnostics. Native/HTTP cases exercise
+density, mobile themes and whole-widget diagnostics.
+
+Native/HTTP cases exercise
 latest named reruns, all check conclusions, case-insensitive status contexts,
 request fulfillment/cancellation, stale source versions, qualified-identity privacy
 and repeatable explicit preparation from format 10. Strict all-target Clippy,
@@ -1199,7 +1369,9 @@ full-row HTTP assertion was extended to assert the new captured-head summary.
 The current binary passed real embedded-browser/RustFS qualification: external
 status/check writes became visible in PR rows, pushing a new source head cleared
 old check counts, deletion showed an unavailable source, and merged PR rows kept
-the recorded source checks after source deletion and restart. Existing Git,
+the recorded source checks after source deletion and restart.
+
+Existing Git,
 merge, bulk, pin, search and organization workflows also passed. The run retained
 121 durable objects; owned qualification services and browsers closed. Desktop
 and mobile captures were inspected.
@@ -1207,12 +1379,12 @@ and mobile captures were inspected.
 The preview had stopped before its update with Cellar's node-lease watchdog fence.
 Its stopped cache was preserved, and the updated server was restored once. All
 18 captured canonical routes were read live before explicit preparation; their
-payloads and 37 canonical SQL source tables matched afterward. Both repositories
-were prepared to format 11, including the archived repository. Read-only browser
+payloads and 37 canonical SQL source tables matched afterward.
+
+Both repositories were prepared to format 11, including the archived repository. Read-only browser
 checks covered embedded/Vite ports, PR and mixed lists, mobile alignment and timing.
 No profile/organization was created and no preview issue/PR record was edited.
 The pinned Cellar release blocker and native authority fencing remain open.
-
 
 The slice adds 427 net production lines for one bounded native summary read,
 transactional request aggregate, shared source-ref composition and feature-local
@@ -1221,12 +1393,13 @@ remain canonical. Latest-status selection removes historical decoding from the
 shared reader. No dependency, lockfile, environment option or compatibility path
 was added.
 
-
 ## PR review dismissal
 
 Submitted reviews now have a native dismissal lifecycle. Write users can dismiss
 an approval or change request with a required reason; protected branches require
-Admin permission. Native commands fence review versions and pending publication,
+Admin permission.
+
+Native commands fence review versions and pending publication,
 remove only that exact active decision, advance review/PR versions, and record
 one event and permanent recovery intent in the same transaction. Older review
 dismissals cannot erase replacements or revive previous approvals. Original
@@ -1235,6 +1408,7 @@ submission receipt shapes remain unchanged.
 Review cards retain original feedback, show the dismissal actor/reason/time, and
 use an effective dismissed state. The later event links to the original review.
 Sidebar, list rollups and merge requirements use the canonical active decisions.
+
 Shadcn action menus/dialogs support cancellation, inspection of changed content,
 exact uncertain retry, responsive themes and focus return. Current Read access
 permits recovery after Write revocation or archive. The public endpoint requires
@@ -1243,7 +1417,9 @@ Directory attribution followed by a membership check.
 
 `cells prepare-review-state` explicitly prepares existing repositories. It creates
 an empty canonical SQL relation; serving does not create tables or read a retired
-shape. No discussion-index format change is needed. Native review detail/list
+shape. No discussion-index format change is needed.
+
+Native review detail/list
 reads and conversation entries return review and dismissal in one snapshot;
 complete reasons count toward bounded output pages. This contributes to the
 review-workflow checklist; review filters, custom/team dismissal restrictions,
@@ -1254,7 +1430,9 @@ ignored), alongside 13 CLI tests, 107 UI unit tests and all 157 browser scenario
 The new native cases cover exact active-decision removal, replacement reviews,
 protected-branch permissions, stale versions, pending publication, transactional
 rollback, schema preparation, immutable receipt replay and full-size reasons in
-bounded pages. HTTP coverage checks both qualified actors, membership changes,
+bounded pages.
+
+HTTP coverage checks both qualified actors, membership changes,
 archive recovery, proof headers and all public review projections. Browser cases
 cover required reasons, focus return, cancelled drafts, lost replies, explicit
 conflict inspection, narrow dark screens and accessibility. Strict Clippy,
@@ -1264,7 +1442,9 @@ Two real OIDC browser sessions qualified the embedded UI against RustFS/native
 Cellar. Dismissal removed a required approval; a simulated lost reply after the
 native commit recovered after Write revocation, archive and a server restart.
 The reason persisted and exactly one dismissal event remained. Desktop/mobile
-captures were inspected. The local preview explicitly prepared both repositories,
+captures were inspected.
+
+The local preview explicitly prepared both repositories,
 including the archived repository; all 18 captured canonical resources were
 preserved, with only additive review fields and monotonic reaction revisions.
 Embedded and Vite read-only browser checks passed. No preview profile,
@@ -1285,7 +1465,9 @@ Git publication honored configured initial branch protections, while dismissal
 treated an absent saved policy as unprotected. The prior binary reproduced a
 Write user's visible dismissal action and successful mutation for a configured
 protected branch. Native snapshot details now distinguish absent rules from an
-explicitly empty saved set and carry the exact base ref. HTTP supplies the initial
+explicitly empty saved set and carry the exact base ref.
+
+HTTP supplies the initial
 branch classification; the command applies current stored rules ahead of that
 classification in its transaction. Review controls share this precedence across
 create/edit responses, details, lists and conversation entries. The existing
@@ -1296,13 +1478,17 @@ Native and two-user HTTP regression cases prove configured denial, explicit
 clearing, saved protection overriding an unprotected seed, and recovery after
 seed/role changes. The full library suite passed 456 tests with six existing
 opt-in qualifications ignored; the seven focused dismissal cases and strict
-all-target Clippy also passed. This correction adds 27 production lines for
+all-target Clippy also passed.
+
+This correction adds 27 production lines for
 policy provenance and the shared capability composition, without changing public
 review fields, SQL storage, dependencies or receipt formats.
 
 The current binary passed the real two-account RustFS/browser scenario: configured
 protection hid the writer's action and returned a proven 403 rejection; saving an
-empty rule set exposed the action and allowed dismissal. Its lost reply recovered
+empty rule set exposed the action and allowed dismissal.
+
+Its lost reply recovered
 after Write revocation, archive and process restart, retaining the reason and one
 event. The final binary runs in the local preview, where all 18 captured canonical
 resources remained identical through restart and no profile was enrolled.
@@ -1311,8 +1497,9 @@ resources remained identical through restart and no profile was enrolled.
 
 The merge panel now uses the pull response for its protection indicator and
 ineligibility guidance. A repository catalog can still describe a previous role
-or protection set while a pull refresh already reflects the new state. Ready
-pulls without merge capability explain the Write requirement; pending merges
+or protection set while a pull refresh already reflects the new state.
+
+Ready pulls without merge capability explain the Write requirement; pending merges
 explain that recovering the original merge requires Write access. Unsatisfied
 requirements use guidance that remains true for either role. Existing publication
 and exact-submission recovery behavior remains unchanged.
@@ -1320,7 +1507,9 @@ and exact-submission recovery behavior remains unchanged.
 The regression covers a stale writable/protected catalog with an unprotected,
 read-only pull response, blocked requirements, pending recovery, mobile dark
 layout and accessibility. All 158 browser scenarios and 107 UI unit tests passed;
-formatting and frontend/server builds passed. A real two-account native
+formatting and frontend/server builds passed.
+
+A real two-account native
 Cellar/RustFS run revoked Write access after a lost dismissal reply and verified
 the corrected merge footer, hidden merge controls and current protection state.
 Recovery, archive and restart checks also passed. The final binary is running in
@@ -1332,7 +1521,9 @@ the preview; all 18 captured canonical resources remained identical at restart.
 `review:changes_requested` now execute in the shared native query for both list
 kinds, with full matching/state counts, Boolean expressions and query-bound
 cursors. Comment-only and dismissed opinions remain unreviewed while historical
-participation still matches `reviewed-by`. Approval counts use the selected
+participation still matches `reviewed-by`.
+
+Approval counts use the selected
 source head and current effective branch rule. Unresolved changes override
 approved/required and survive later pushes, matching GitHub's documented
 [required-review behavior](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/approving-a-pull-request-with-required-reviews).
@@ -1343,6 +1534,7 @@ Index format 12 stores derived base/head refs and merged source heads, decoded
 through the canonical binary codec. Explicit bounded `cells rebuild-search`
 prepares existing repositories without rewriting domain records or permanent
 submission ledgers.
+
 Head-dependent filters bind a ready verified ref epoch; missing reconciliation
 returns a visible retry state. Filtered rollups retain that epoch. Ref and rule
 changes invalidate cursors. Merged rows retain their recorded source head after
@@ -1351,7 +1543,9 @@ branch deletion, and empty repositories need no Git manifest.
 The shadcn Reviews menu uses native destinations for the four statuses and three
 personal review choices. It preserves sort, direction and timing flags, resets
 paging, restores focus after selection, and keeps deliberate focus in another
-field on outside dismissal. Keyboard retry, mobile layout, dark theme and
+field on outside dismissal.
+
+Keyboard retry, mobile layout, dark theme and
 whole-widget diagnostics use the shared components. Named reviewer predicates
 and completion remain available. The unused unshipped reviewer-picker endpoint
 and choice builder were deleted with the old picker. Team review requests are explicitly unavailable;
@@ -1361,7 +1555,6 @@ Unmerged pulls whose source branch has been deleted do not retain a proven lates
 source head. Their historical review-decision parity remains open; list summaries
 show the missing source instead of reusing the opening OID. Team review requests,
 advanced review policies and native authority fencing also remain delivery work.
-
 
 Verification: 463 native library tests passed with six existing opt-in
 qualifications ignored; 13 CLI tests and 107 UI unit tests passed. All 158 browser
@@ -1387,14 +1580,15 @@ source/policy cursor binding, consistent rollups and shadcn interactions. It
 removes the old picker, endpoint and choice builder. No dependency, lockfile,
 environment option, compatibility reader or inventory override was added.
 
-
 ## Native standalone teams
 
 Organization now owns standalone team metadata, member/maintainer roles,
 visible/secret access, creation policy and versioned direct membership. Native
 organization membership incarnations prevent removal/reinvitation from restoring
 old team access. Permanent actor/digest submission outcomes serialize normal
-writes and cancellation, including minimal recovery after revocation. Domain rejections remain terminal
+writes and cancellation, including minimal recovery after revocation.
+
+Domain rejections remain terminal
 even if names or candidate eligibility later change. Current
 content and authority checks still precede native transport receipt replay.
 Existing organizations require explicit bounded preparation; fresh private
@@ -1424,7 +1618,9 @@ wire contracts; current verification evidence follows below.
 Verification for this slice: 476 native checks pass with six existing opt-in
 qualifications ignored; all 13 CLI checks, 164 browser scenarios and 107 UI unit
 checks pass. Strict all-target Clippy, architecture gates, Rustfmt, frontend
-format checks and frontend/server builds pass. Thirteen focused native/HTTP team
+format checks and frontend/server builds pass.
+
+Thirteen focused native/HTTP team
 checks cover privacy, current authority, membership incarnations, scoped pages,
 explicit preparation, cancellation races and permanent rejection across changed
 name/candidate preconditions. The UI checks enforce strict edit DTO fields as
@@ -1434,14 +1630,18 @@ Two final isolated RustFS process runs used actual OIDC sessions and the embedde
 UI. They created a team, added/promoted a member, edited metadata, deliberately
 lost the successful edit response, removed its actor, recovered only the terminal
 result, reinvited without restoring old team access, explicitly re-added a member,
-and restarted. Cancelled and rejected creates stayed terminal after restart;
+and restarted.
+
+Cancelled and rejected creates stayed terminal after restart;
 deleting and recreating the same team name produced a new UUID without inherited
 membership. The final screenshots use the actual theme control at 390px, with no
 horizontal overflow. Owned services/browsers were cleaned up.
 
 The local preview now runs the qualified binary. Its 18 public repository
 resources and 39 canonical tables in each repository Cell are unchanged. Transport
-receipts retain normal append/24-hour expiry semantics. No organization or public
+receipts retain normal append/24-hour expiry semantics.
+
+No organization or public
 profile was fabricated in that preview. Production growth is about 2.9k lines for
 the new native authority/preparation, bounded HTTP contract and shadcn management/
 recovery UI; the existing organization and transport owners remain shared.
@@ -1452,13 +1652,14 @@ have permanent terminal decisions; this slice does not establish that stronger
 contract for every older repository workflow. That audit accompanies the remaining
 hierarchy, grants, team review requests and Projects work.
 
-
 ## Terminal close and reopen decisions
 
 The HTTP regression reproduced a correctness gap for both discussion kinds: an
 archived repository rejected a close-with-comment action with a proven-rejection
 header, but the identical public UUID closed it after unarchive. Only successful
-submissions had permanent records. State actions now persist applied and rejected
+submissions had permanent records.
+
+State actions now persist applied and rejected
 decisions; a nested SDK transaction discards tentative domain work before the
 terminal rejection commits. Replaying that UUID never reevaluates mutable domain
 conditions. Current HTTP membership remains required.
@@ -1466,7 +1667,9 @@ conditions. Current HTTP membership remains required.
 A new browser action after confirmed rejection gets a new UUID, even when its
 payload is unchanged. Uncertain retries retain the original UUID, version and
 text. Existing issue/pull state preparation explicitly converts historical
-successful submissions in eight-record frames. Keys, digests and canonical
+successful submissions in eight-record frames.
+
+Keys, digests and canonical
 comment references are preserved; ordinary state serving has one decoder and
 returns unavailable until preparation completes. Historical failed decisions
 cannot be reconstructed. Coordinate private peer/UI cutover and reload sessions.
@@ -1474,7 +1677,9 @@ cannot be reconstructed. Coordinate private peer/UI cutover and reload sessions.
 Validation: 479 native library tests passed, with six existing opt-in
 qualifications ignored; 13 CLI tests, 164 browser cases and 107 UI unit tests
 passed. Strict all-target Clippy, architecture gates, Rustfmt, frontend formatting
-and frontend/server builds passed. Native cases cover rollback, concurrent
+and frontend/server builds passed.
+
+Native cases cover rollback, concurrent
 retries, changed roles, conflicting payloads, stale preparation, corrupt input and
 failed-frame atomicity. The HTTP regression also proves a deliberate new UUID
 can succeed after the old rejected action remains fenced.
@@ -1483,7 +1688,9 @@ Real RustFS/OIDC upgrade qualification seeded twenty successful actions with the
 previous backend. Preparation paused after eight records, survived process
 restart and resumed through the CLI. All 39 canonical domain tables and public
 content/history remained unchanged, and the original actions replayed without
-duplication. A separate real embedded-UI qualification recovered a successful
+duplication.
+
+A separate real embedded-UI qualification recovered a successful
 close after losing its reply, retained a newer unsent draft, and replayed after
 restart without another comment. Rejections remained terminal after unarchive
 and restart; new deliberate actions succeeded. Desktop and mobile captures were
@@ -1502,7 +1709,6 @@ and other submission owners/controllers still require their own audit. Native
 cross-Cell authority cutover, the pinned Cellar release blocker and the wider
 Issues/PR/Projects/Milestones parity inventory remain open.
 
-
 ## Shared terminal discussion decisions
 
 The audit reproduced two more failures: a rejected pin UUID executed after
@@ -1513,7 +1719,9 @@ an already committed action. These HTTP regressions failed before the changes.
 `collaboration/submissions/` now owns one prepared journal and nested rollback
 path for state actions, bulk edits and pins. Feature owners retain their digest,
 key namespace and canonical policy. Applied/rejected outcomes remain terminal;
-identity conflicts leave the original decision intact. Bulk archive admission now
+identity conflicts leave the original decision intact.
+
+Bulk archive admission now
 defers to its native command, preserving current membership, CSRF and repository
 UUID checks. The UI already uses new UUIDs after confirmed bulk/pin rejections;
 its fixtures now enforce permanent rejected identities and unchanged-payload new
@@ -1522,8 +1730,9 @@ submissions. Uncertain actions still retain their original identities.
 Explicit preparation converts historical successful bulk counts and pin versions
 in eight-record frames, preserving keys/digests/results, including pin version
 zero. Existing state format-2 records are unchanged. Source decoding lives only
-in `submissions/preparation/`; ordinary mutations require readiness. Issue state
-preparation also prepares bulk/pins; pull state preparation also prepares bulk.
+in `submissions/preparation/`; ordinary mutations require readiness.
+
+Issue state preparation also prepares bulk/pins; pull state preparation also prepares bulk.
 The sole private route is now `discussion-submissions/{kind}`. Coordinate private
 peer/CLI updates; rejections predating a feature's ledger cannot be reconstructed.
 No discussion-index rebuild, new SQL DDL or dependency change is required.
@@ -1538,8 +1747,9 @@ frontend/server builds passed.
 
 Real RustFS/OIDC qualification restored a checksum-verified snapshot from the
 previous backend: ten legacy bulk submissions, eleven legacy pin submissions
-(including version zero) and four current state submissions. Preparation paused
-after eight bulk entries, survived restart, resumed through the CLI and preserved
+(including version zero) and four current state submissions.
+
+Preparation paused after eight bulk entries, survived restart, resumed through the CLI and preserved
 all 39 canonical domain tables and public content/history. All 25 submissions
 replayed without another effect. New rejected UUIDs stayed rejected after
 unarchive/restart; new deliberate UUIDs succeeded.
@@ -1568,7 +1778,9 @@ unchanged.
 Issue and PR label/milestone assignments now use the existing shadcn Popover,
 Input, Checkbox and RadioGroup components with Geist tokens. Labels search the
 complete repository catalog by name/description, retain selected retired labels
-for removal, and enforce the twenty-label selection limit. Milestones use the
+for removal, and enforce the twenty-label selection limit.
+
+Milestones use the
 native indexed search across the complete catalog, with open/closed choices and
 an explicit refinement notice when twenty results are insufficient. Selected
 milestones remain visible outside the current search/state results.
@@ -1578,7 +1790,9 @@ replace that draft or silently advance its compare-and-set version. Milestone
 editors no longer remount on discussion version changes; their assignment version
 is independently refreshed for presentation. Failed/conflicting writes require
 reading and reviewing the saved selection before keeping a draft or using the
-saved values. These assignment APIs use version checks, not permanent submission
+saved values.
+
+These assignment APIs use version checks, not permanent submission
 UUIDs; uncertain responses are reconciled by a read, never presented as receipt
 recovery. Keeping a draft requires a subsequent explicit save. Closed popovers
 unmount their focus scopes so rapid reopening and Escape restore focus correctly.
@@ -1604,6 +1818,7 @@ the final scroll layout. The regressions cover issue/PR draft retention,
 compare-and-set versions, explicit conflict review, lost committed replies,
 full-catalog milestone search, closed choices, focus, mobile dark layout and
 accessibility. The original label-refresh regression failed before the change.
+
 The 107 UI unit tests, 16 native milestone tests and five native label tests passed;
 production UI/server builds, formatting and diff checks passed. The native tests
 prove assignment versions, durable selections, counts, catalog search, retired
@@ -1613,7 +1828,9 @@ Real RustFS/OIDC qualification exercised both discussion kinds against the
 embedded production UI: native label conflicts saved only after explicit review,
 milestone #55 was searchable beyond the initial page, closed milestones were
 selectable, and lost committed milestone replies were reconciled without another
-write or activity event. Selections and activity survived a full server restart.
+write or activity event.
+
+Selections and activity survived a full server restart.
 The owned browser/services closed. Desktop and mobile dark captures were checked.
 The persistent preview update preserved all twenty captured public resources and
 all 39 canonical tables in each Repository Cell; no profile or organization was
@@ -1635,7 +1852,9 @@ accessibility were covered by the browser suite.
 Issue and PR create forms now share a shadcn Field/Input/Editor composition and a
 Geist metadata sidebar. Maintainers select labels, stable-ID assignees and an
 open/closed milestone before submission. Searches cover the repository catalogs;
-label descriptions and public assignee handles are searchable. Users without triage
+label descriptions and public assignee handles are searchable.
+
+Users without triage
 access cannot select initial metadata through the existing capability read.
 The PR create/draft choice is a split dropdown, and comparison selectors use the
 shared native-select primitive. Mobile places the content before metadata and
@@ -1644,7 +1863,9 @@ keeps base/head controls together.
 `components/discussion/create/` owns the shared form, local metadata draft and
 submission intent. Uncertain responses lock the exact UUID, title/body, selected
 IDs, branch refs and draft mode; retry does not read revised form values. Unmarked
-403 responses cannot release that intent. A proven native metadata rejection
+403 responses cannot release that intent.
+
+A proven native metadata rejection
 requires explicit Review inputs and a fresh UUID. This is retained form state,
 not complete cross-navigation/session draft storage; draft restoration and other
 create-form parity requirements remain open.
@@ -1654,8 +1875,9 @@ initial labels/assignees, the canonical milestone writer, progress, activity and
 search with creation. New discussions remain version one. ID-bound metadata
 rejections cannot become creations after later grants or target creation. Existing
 successful public submissions keep their digest when initial metadata is absent;
-replay returns current records without resetting subsequent assignments. A private
-PR comparison read preserves original tips for both applied and metadata-rejected
+replay returns current records without resetting subsequent assignments.
+
+A private PR comparison read preserves original tips for both applied and metadata-rejected
 submissions, so branch changes cannot redefine recovery. It returns the smallest
 shape its HTTP caller needs. These private input/read DTOs require coordinated
 peer deployment; canonical schemas and existing records are unchanged.
@@ -1672,7 +1894,6 @@ browser/server drafts and the remaining foundation checklist are still delivery
 work. This slice does not establish complete GitHub parity or resolve the pinned
 Cellar release blocker.
 
-
 Verification on 2026-10-22: 490 native library tests passed (six existing opt-in
 qualifications ignored), all 13 CLI tests, 107 UI unit tests and all 173 browser
 scenarios passed. Strict all-target Clippy, architecture gates, Rust/UI format and
@@ -1684,7 +1905,9 @@ pre-feature binary to create plain issue/PR submissions, then changed their
 metadata and upgraded. Both original public submissions replayed without resetting
 those later edits. Final embedded build run
 `6ad210af-2e0e-4226-b4dd-fd13de7ca591` created one new issue and one draft PR
-through the browser with all initial selections. A lost response followed by an
+through the browser with all initial selections.
+
+A lost response followed by an
 unmarked 403 retained identical UUID/payload across three attempts; progress was
 four open discussions, without duplicate creation. Process restart preserved
 metadata and activity. Settled desktop/mobile dark screenshots were inspected.
@@ -1693,7 +1916,9 @@ Final binary SHA-256:
 
 The same binary now serves the local preview. Its first existing-issue read after
 restart returned 503 from the Cellar LTX output durability gate; a subsequent read
-recovered without another restart. The final comparison preserved all 20 public
+recovered without another restart.
+
+The final comparison preserved all 20 public
 resources and all 39 canonical tables per Repository Cell. Only read revisions
 advanced; no profile was enrolled or organization created. This recovery is not
 proof that the pinned runtime release blocker is fixed.

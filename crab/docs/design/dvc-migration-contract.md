@@ -5,6 +5,12 @@ rename. It may write Crab pointers and workflow files, but it never deletes
 DVC state. A migration is cutover-safe only after every discovered source has a
 verified Crab representation and a clean-clone restore check.
 
+```text
+Inventory DVC state → verify Crab content → restore a clean clone
+                            ↓ failure             ↓ failure
+                         retain DVC state and resolve gaps
+```
+
 ## Source precedence
 
 For each tracked DVC output, Crab resolves bytes in this order:
@@ -58,8 +64,9 @@ The current local implementation targets DVC 2.x-compatible `.dvc` files,
 ordinary file and directory (`.dir`) cache objects, and local caches. Remote
 descriptors can be inventoried and explicitly mapped, but live remote fetch,
 push, clone, and hydrate evidence is not wired into this command yet, so the
-remote clean-clone gate always keeps `safe_to_remove_dvc` false. Legacy
-checkpoint records and unknown cache/run-cache schemas remain fatal findings
+remote clean-clone gate always keeps `safe_to_remove_dvc` false.
+
+Legacy checkpoint records and unknown cache/run-cache schemas remain fatal findings
 until Crab has true lineage semantics. The pinned fixture version and fixture
 digest must be recorded by release qualification; the source `.dvc/` tree
 remains unchanged in every fixture.

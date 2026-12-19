@@ -10,6 +10,23 @@ Both layers are performance optimizations. The object store remains the
 source of truth, and every cache path is designed to degrade to origin reads
 or normal uploads when the cache is unavailable.
 
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Cache service
+    participant O as Origin
+    C->>C: Local miss for immutable object
+    C->>S: Read object
+    alt Shared cache hit
+        S-->>C: Cached bytes
+    else Shared miss
+        S->>O: Fetch object
+        O-->>S: Object bytes
+        S-->>C: Return bytes
+    end
+    C->>C: Verify before use
+```
+
 ## Implementation Map
 
 | Area | Source | Responsibility |
@@ -99,12 +116,15 @@ to origin. They are never cached by the service.
 Git fetch pack bodies and companion indexes use the same immutable route, but
 the client streams them directly to the temporary pack file. This keeps a
 large-clone cache hit off the Rust heap and enforces the manifest's pack-size
-commitment before Git installs the result. A cache miss or cache-service error
+commitment before Git installs the result.
+
+A cache miss or cache-service error
 falls back to the origin stream without changing the correctness boundary.
 When a full response must combine multiple verified source packs, the producer
 passes their pack basenames to Git's `--stdin-packs` mode instead of building a
 repository-sized OID list; the resulting pack is still checked against the
 exact authorized selection before publication.
+
 Generated response-pack descriptors bind the same format version into their
 request-key namespace, so a descriptor-format change naturally misses older
 derived entries and regenerates them without a compatibility shim.
@@ -113,6 +133,7 @@ Range reads ask the cache service first when service caching is enabled. The
 server serves warm ranges directly from cache. On a cold range miss, the server
 fetches and caches the full immutable object from origin, then returns the
 requested slice so Crab clients do not bypass the shared cache for cold ranges.
+
 Immutable `HEAD` requests to the cache service return metadata only. Warm hits
 are answered from local cache state with `X-Cache: HIT`; misses may consult
 origin metadata and return `X-Cache: MISS`.
@@ -183,6 +204,7 @@ directory/list discovery remains mutable and goes direct to origin.
 time, and the persistent chunk-to-xorb dedup index. Byte accounting is
 idempotent: replacing an existing object updates the current byte count by the
 net size delta, not by the full incoming size.
+
 If an object metadata row outlives its on-disk cache file, the next full or
 range read miss removes the stale row before returning a miss so the byte
 budget cannot stay inflated.
@@ -235,15 +257,21 @@ warming and read-through caching for normal Crab CLI traffic must include
 the authenticated principal's `dedup` action against that repo path and then
 enforces `dedup.scope`. `all` accepts any repo, `bucket-prefix:<prefix>` accepts
 that prefix and nested repos, and `repos:<repo1>,<repo2>` accepts the listed
-repo prefixes. Known responses include `xorb_hash`, `chunk_index`, `length`,
+repo prefixes.
+
+Known responses include `xorb_hash`, `chunk_index`, `length`,
 and `cache_verified: true`; `xorb_hash` is the canonical hash used in
 `.crab/xorbs/{first-two-hex}/{hash}` paths, and `chunk_index` is the chunk's ordinal position
 in xorb metadata, not a byte offset. The service returns indexed chunks as
 unknown unless the referenced xorb is locally cached and verifies against the
-requested chunk. The CLI treats `cache_verified: true` as cache-local proof,
+requested chunk.
+
+The CLI treats `cache_verified: true` as cache-local proof,
 and the publish contract is mode-specific. In `cache+dedup`, that verified
 cache proof is authoritative and push skips duplicate xorb uploads without
-reading origin object storage. In `dedup`, the service is only an index assist,
+reading origin object storage.
+
+In `dedup`, the service is only an index assist,
 so push still verifies the returned xorb placement against origin before
 skipping upload. Use separate cache instances when dedup visibility must be
 isolated by team, tenant, environment, or regulatory boundary.

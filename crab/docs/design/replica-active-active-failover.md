@@ -15,6 +15,12 @@ Automatic write failover is therefore not a retry policy. It is a distributed
 systems protocol that must prove the old epoch is fenced before any new write
 ingress is admitted elsewhere.
 
+```text
+Regional health signal → inspect coordinator and writer
+  ├─ Hold or monitor → no change
+  └─ Fence required  → operator applies one step → check again
+```
+
 ## Decision
 
 Crab supports manual fenced failover with a read-only automation plan:
@@ -47,8 +53,9 @@ release. The machine-readable failover payload advertises a typed
 invocation, but Crab also keeps
 `automatic_write_failover_supported = false` and
 `orchestration = "manual-fence-repair-resume"` so operators and automation do
-not infer stronger behavior from the existence of fence/resume commands. A
-future autonomous controller must retain the external health and repair
+not infer stronger behavior from the existence of fence/resume commands.
+
+A future autonomous controller must retain the external health and repair
 evidence, run repeated failover ticks under supervision, and pass the live
 cross-region failover smoke before Crab can set always-on automatic failover
 support to true.

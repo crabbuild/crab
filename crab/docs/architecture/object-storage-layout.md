@@ -12,6 +12,13 @@ catalogs current implementation details, discrepancies, lifecycle contracts,
 and decisions needed to reconcile and finalize this reference. It is a draft
 for review, not a replacement normative contract.
 
+```text
+One bucket
+  ├─ .crab/        shared immutable content
+  ├─ team/app/     repository-local state for app
+  └─ team/tools/   independent state for tools
+```
+
 ## Scope roots
 
 Every repository placement has two independent object-key prefixes:
@@ -89,7 +96,9 @@ Xorbs and shards use the first two lowercase hash characters as one fan-out
 segment and have no filename extension. This gives GC 256 independent,
 discoverable partitions without provider-specific range semantics. Bucket GC
 MAY recursively scan the kind prefix as one low-cost stream or scan populated
-hash partitions concurrently. The adaptive policy starts with the recursive
+hash partitions concurrently.
+
+The adaptive policy starts with the recursive
 stream and switches to partition scans only after a provider-aware bounded
 probe shows that serial pagination is more expensive. Listing policy never
 changes object keys. Code outside the metadata owner MUST NOT construct
@@ -168,9 +177,12 @@ The opaque `git_object_catalog_db/` also contains a derived pack-slot
 membership keyspace used only by the exclusive locator writer. It maps each
 canonical OID row to its current immutable pack slot, so stale-pack cleanup is
 proportional to stale membership rows rather than the complete object catalog.
+
 The writer marks the index complete in the same SlateDB publication stream;
 rebuilds first publish an in-progress marker and only mark it complete after
-every retained pack's verified object count has replayed. A restart seeing an
+every retained pack's verified object count has replayed.
+
+A restart seeing an
 in-progress or marker-less historical catalog performs one idempotent rebuild
 before normal incremental cleanup. Readers use the canonical OID, ordinal, and
 pack rows and do not depend on this derived keyspace.
@@ -213,7 +225,9 @@ Lock values are UTF-8 JSON objects with this language-neutral schema:
 `holder` identifies one acquisition attempt. `expires_at` is an unsigned Unix
 timestamp in seconds; zero is a released tombstone. Acquisition uses
 create-if-absent. An existing tombstone or expired lease may be replaced only
-with compare-and-swap against the observed object version. Renewal and release
+with compare-and-swap against the observed object version.
+
+Renewal and release
 also use compare-and-swap after confirming the holder; release writes a
 tombstone rather than deleting the key. A malformed value blocks acquisition
 and requires repair instead of being overwritten.

@@ -9,9 +9,15 @@ when the last mount is unmounted.
 
 Source: `crates/crab-vfs/src/coordinator.rs`
 
+```text
+First mount → start coordinator → register mount
+Next mount  → reuse coordinator → share resources
+Last unmount → release resources and exit
+```
+
 ## Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────────────┐
 │  CLI Process (crab mount --repo ... --mountpoint ...)               │
 │  1. Try connect to ~/.crab/mounts/daemon.sock                       │
@@ -238,7 +244,7 @@ A bounded, LRU-evicting cache for downloaded chunks. Shared across all mounts
 so that overlapping repositories (or different branches of the same repo)
 benefit from each other's downloads.
 
-```
+```text
 ChunkCache
 ├── Storage: content-addressed on disk (~/.crab/mounts/cache/chunks/)
 ├── Index: in-memory LRU map (chunk_hash → file offset)
@@ -257,7 +263,7 @@ A shared worker pool that downloads and reconstructs file content on demand.
 All mounts submit hydration requests to the same pool, which manages
 concurrency and prioritization.
 
-```
+```text
 HydrationService
 ├── Worker Pool: N async tasks (default: 8)
 ├── Priority Queue: pending hydration requests
@@ -290,7 +296,7 @@ Each mount owns its own isolated state:
 
 ### Auto-Start
 
-```
+```text
 CLI: crab mount --repo crab://bucket/repo --mountpoint /mnt/view
   │
   ├─ Try connect to ~/.crab/mounts/daemon.sock
@@ -314,7 +320,7 @@ CLI: crab mount --repo crab://bucket/repo --mountpoint /mnt/view
 
 The coordinator maintains an active mount count:
 
-```
+```text
 mount request  → ref_count += 1
 unmount request → ref_count -= 1
                   if ref_count == 0 → initiate shutdown
@@ -343,7 +349,7 @@ If the coordinator crashes:
 
 ## Cache Layout
 
-```
+```text
 ~/.crab/mounts/
 ├── daemon.sock              # Unix domain socket for IPC
 ├── daemon.lock              # Advisory flock (prevents duplicate coordinators)
@@ -376,7 +382,7 @@ If the coordinator crashes:
 
 The `<hash>` for each repo directory is computed as:
 
-```
+```text
 hash = SHA-256(normalized_url)[0..12]  (first 12 hex characters)
 ```
 

@@ -5,6 +5,8 @@ This guide follows a file through a serverless `crab://` remote. The
 [CLI setup guide](../../../crates/crab-cli/README.md) covers installation
 and the first push.
 
+![On add, the filter stages file data and gives Git a pointer. On push, the helper uploads dependencies before updating the ref.](../../../diagram/crab-cli/git-paths.svg)
+
 ## From a working file to object storage
 
 1. [Track](../guides/track.md) a path pattern. Git uses the Crab filter for

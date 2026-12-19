@@ -12,6 +12,13 @@ authority, content-addressed global xorbs and shards, partition-ready metadata
 contracts, and bounded push work. Provider and multi-TB evidence remain release
 gates rather than implied support claims.
 
+```text
+Bound the work by the operation
+  ├─ Open a file → look up the selected recipe
+  ├─ Read a range → verify the chunks it intersects
+  └─ Push a change → prepare and publish the new dependencies
+```
+
 ## Goals
 
 - Keep payload processing streaming and bounded independently of repository

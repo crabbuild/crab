@@ -6,6 +6,12 @@ general distributed planning remain proposals. The
 [Tables workbench](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
 uses the same endpoint for both modes. A separate local preview runs DuckDB in the browser.
 
+![A revision pins table metadata. The snapshot selects manifests and data files for the query.](../../../diagram/crab-server/iceberg-read.svg)
+
+Follow [one query](#one-query-from-http-to-results), then compare the
+[scan contract](#scan-and-execution-contract) with
+[reader qualification](#reader-qualification).
+
 ## Native worker preview
 
 Deploy one `crab-server` executable. The server starts a copy of itself as
@@ -13,6 +19,7 @@ an isolated worker for each SQL execution. Both use the same protocol by
 construction. No extra build feature or worker service is required.
 Use a dedicated qualification deployment with authentication and S3 enabled.
 Server SQL requires a browser session, current table read access and S3 access.
+
 Repository admins have compute by role. They can grant it to direct members in
 **Tables → SQL compute access**. Public visibility alone and unauthenticated
 local mode cannot authorize compute. Grants persist across membership removal,
@@ -41,6 +48,7 @@ Send the [request body below](#proposed-http-contract) with a fresh UUIDv7
 to **POST** `/api/repos/{owner}/{name}/tables/query` (singular). Use the
 same session, origin, CSRF and repository UUID headers as a table change.
 Pass optional snapshot IDs as decimal strings to preserve all 64 bits.
+
 The synchronous response is an Arrow IPC stream with `Cache-Control: no-store`.
 `X-Crab-Commit` gives the full Git commit. `X-Crab-Table-Inputs` contains
 a JSON array with each alias, table UUID, schema ID and snapshot ID as a
@@ -50,7 +58,9 @@ string or null. Read the Arrow schema before decoding numeric results.
 
 Append `?background=true` to the same POST. HTTP 202 returns `{"id":"…"}`
 once the Repository Cell commits a run ID and Git binding together.
-Accepted work continues after the HTTP client leaves. Use the same
+Accepted work continues after the HTTP client leaves.
+
+Use the same
 UUIDv7 and body to retry a lost acknowledgement. A changed statement, actor,
 mode or repository generation conflicts. A retry can return an ID whose
 result has already rotated out. Start a new request for a fresh execution.
@@ -76,7 +86,9 @@ result has already rotated out. Start a new request for a fresh execution.
 For a single local query, admission and completion still use two Cell mutations.
 Each touches one metadata page. Completion adds at most one encoded result
 document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
-base64 plus a metadata document bounded by 128 KiB. This excludes Cell
+base64 plus a metadata document bounded by 128 KiB.
+
+This excludes Cell
 replication, journal and backup overhead. Opening history makes one HTTP
 request and reads no table files. An explicit result download reads one
 result document. There is no idle polling, table LIST, HEAD or GET for
@@ -257,7 +269,9 @@ The [private timing marks](../../../crates/crab-server/src/cells/timing.rs)
 are local to one process. A command answered by another process after
 an ownership change reports its entire round trip in `*_transport`.
 A retried command attributes only its final successful attempt to
-ingress, transaction and gate. The gate interval includes SDK scheduling
+ingress, transaction and gate.
+
+The gate interval includes SDK scheduling
 and delivery around the proof. It cannot isolate a single object PUT.
 Cellar still runs its ordinary output gate. No additional synchronization
 request or timing data enters the durable receipt.
@@ -268,6 +282,7 @@ It includes waits for peers and does not measure worker CPU or sum remote
 I/O. The [Spark qualification](../../../crates/crab-server/tests/qualify_iceberg.py)
 reports admission and release p95 and the mean phase times of the
 requests at or above client p95.
+
 `client` covers decoding and result checks after the HTTP client has
 buffered the response. `outside` covers transport, body transfer, outer
 dispatch and any additional forwarding hop. The forwarding replica
@@ -280,7 +295,9 @@ per-phase percentiles would mix unrelated requests.
 The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
 times retained Git view capture and query ledger commands on each node.
 If an operation is pending after a quarter of the 10-second serving lease,
-fresh plans stay local for one lease interval. After half a lease, the
+fresh plans stay local for one lease interval.
+
+After half a lease, the
 node also declines new SQL and peer work with HTTP 503 and defers recovery
 admission. The monitor refreshes these windows every quarter lease while
 the operation is outstanding. Admission reopens 3.5 seconds after the last
@@ -296,15 +313,18 @@ and retry the same request ID and statement within the retry window.
 
 On the local path the owner uses one isolated process for planning and execution.
 Process startup overlaps table lookups after the Cell claim. Only after
-authorization does the server send the SQL and pinned schemas. The process
-reuses its DataFusion session and can reuse the validated logical plan
+authorization does the server send the SQL and pinned schemas.
+
+The process reuses its DataFusion session and can reuse the validated logical plan
 when the projected schemas are unchanged and no runtime key needs binding.
 No worker state crosses requests.
 
 The [worker planner](../../../crates/crab-server/src/sql_worker/planner.rs)
 collects columns needed to resolve the original statement and filters
 DataFusion places directly above a single use of each input. An equality
-join can propagate a range on one key to both scans. Each input binds names
+join can propagate a range on one key to both scans.
+
+Each input binds names
 to its own field IDs. A shared input used twice keeps both sets of columns
 and skips predicate pushdown. A limit never authorizes earlier truncation.
 DataFusion evaluates the complete original SQL over the selected rows.
@@ -314,7 +334,9 @@ checks all manifest locations, specs and sequences before selecting reads.
 It compares data and delete manifest summaries in historical partition
 spec order. A surviving v3 delete manifest keeps every data manifest in
 the same spec for vector target validation. Unpartitioned equality deletes
-remain global. Crab then filters identity partition tuples before opening
+remain global.
+
+Crab then filters identity partition tuples before opening
 files and uses exact Parquet statistics for row groups.
 [Inclusive tests](../../../crates/crab-server/src/iceberg/dependencies/scan/predicates.rs)
 cover integers, strings, booleans, nulls, ranges and same-column equality
@@ -327,6 +349,7 @@ selected manifests reuse the
 [disposable SQLite index](../../../crates/crab-server/src/iceberg/manifest_cache.rs)
 shared with publication, with scan-specific parsing keys. A fresh HEAD must
 confirm the same transport, immutable version and size to avoid the GET.
+
 Without a stable generation, Crab downloads the bytes and can reuse parsing by
 content hash. Cache loss leaves scan limits, partition and sequence checks intact.
 
@@ -346,7 +369,9 @@ DataFusion drives the [worker stream](../../../crates/crab-server/src/sql_worker
 through a bidirectional pipe. The worker identifies an input and a forward-only
 cursor. Only the server selects objects, ranges and generations. On demand
 it opens a file, inspects its footer and sends one projected group with
-group-relative delete positions. The [sparse reader](../../../crates/crab-server/src/sql_worker/ranges.rs)
+group-relative delete positions.
+
+The [sparse reader](../../../crates/crab-server/src/sql_worker/ranges.rs)
 reuses the parsed footer for later groups in that file. A count without data
 columns still applies deletes. A limit can stop later reads after DataFusion
 has applied deletes and filters. Sorting may still require the entire scan.
@@ -354,6 +379,7 @@ has applied deletes and filters. Sorting may still require the entire scan.
 The server overlaps up to four column range reads in projection order.
 A cursor schedules up to four groups from one file, capped at 2 MiB of
 framed data or a single larger demand group within the transfer budget.
+
 During assembly, fetched chunks and output frames can coexist. The window
 limit excludes decoder buffers, the footer probe and storage client overhead.
 LIMIT disables group read-ahead. Cancellation drops queued reads with the request.
@@ -367,11 +393,14 @@ so a late read or decode failure cannot deliver partial rows.
 Per input, the planner admits up to 1,024 manifest descriptors and 1,024
 live entries in the manifests it opens, 4 MiB per manifest and 16 MiB of
 stored manifest bytes including the list. Delete planning admits 2,048
-logical reads, 32 MiB and 100,000 delete rows. These reads count toward
+logical reads, 32 MiB and 100,000 delete rows.
+
+These reads count toward
 the input's 16,384 logical reads and 1 GiB total. The worker pipe has a
 separate 1 GiB cumulative allowance. Each encoded frame fits 32 MiB and
-each group's expanded projected columns fit 64 MiB. Completed groups
-release their buffers before the next demand. To bound decimal accumulation,
+each group's expanded projected columns fit 64 MiB.
+
+Completed groups release their buffers before the next demand. To bound decimal accumulation,
 a scan admits up to ten billion physical rows or 100,000 per join cursor.
 I/O, memory and time limits can stop a scan much earlier. A statement
 exceeding a budget fails in full.
@@ -381,12 +410,16 @@ counts descriptors and `selected_manifests` counts manifests consulted.
 `manifest_bytes` includes the list and downloaded manifests. A verified
 `manifest_version_hits` entry skips the manifest body. `prefetched_groups`
 counts extra groups scheduled beyond demand and `peak_window_bytes`
-measures the largest scheduled payload. `runtime_filter` indicates that
+measures the largest scheduled payload.
+
+`runtime_filter` indicates that
 a completed join input supplied bounds before the first probe. `files` counts
 live data files in those manifests before partition pruning. `groups` counts
 row groups in files whose footers were inspected. `selected_files`,
 `selected_groups` and `selected_rows` count physical work requested across
-cursors before applying deletes and SQL filters. `peak_group_bytes` is the
+cursors before applying deletes and SQL filters.
+
+`peak_group_bytes` is the
 largest individual group payload sent over the pipe, including any footer
 and delete offsets. It excludes the length prefix and decoder allocations.
 `reads` and `read_bytes` measure data and delete object reads, including
@@ -400,7 +433,9 @@ can place one file partition on the coordinator and one on each of up
 to three peers. All servers need the same server build,
 catalog storage, account authority and access to the same Repository Cells.
 The private mTLS request contains a repository UUID, attempt, task ordinal
-and destination generation. The peer obtains the statement and identity
+and destination generation.
+
+The peer obtains the statement and identity
 from the Cell. It checks the current durable admin role or compute grant, account
 suspension, S3 policy, placement and ownership. A session's transient group
 claims cannot authorize background reads. Only an authorized caller at the
@@ -411,7 +446,9 @@ a one-second deadline. Overlapping schedulers on the same server share
 one in-flight observation. The last waiter drops it so the next wave
 checks current leases and load. Peers are ordered by reported memory use.
 The receiver checks its generation, readiness, memory headroom, worker
-permit and bulk read admission. The task budget reserves half of effective
+permit and bulk read admission.
+
+The task budget reserves half of effective
 memory for server work. Each slot reserves 512 MiB for the worker and decode buffers.
 One quarter of the remainder, capped at 8 MiB, must cover four 256 KiB
 partition payloads. A 1 GiB profile declines delegated tasks. RPCs time
@@ -422,17 +459,21 @@ tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
 IDs and ordered paths, sizes, row counts and delete positions. A peer reads
 its share of the files directly through Crab's validated range reader.
 Each mapper verifies manifests and deletes before assigning files.
+
 The [placement planner](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
 evaluates two to four slots subject to peer availability and file count.
 It estimates each file's cost as bytes plus eight bytes per physical row.
 Within each input it assigns largest files first to the least loaded slot,
 carrying load across join inputs. Path order breaks ties and determines
-the scan order within a slot. Starting at one slot, a wider layout must
+the scan order within a slot.
+
+Starting at one slot, a wider layout must
 lower the busiest slot's estimated cost by at least one eighth to justify
 extra coordination. A join with at least 32 times as many rows on one
 side stays local when both sides fit their cursor limits. This avoids
-shuffling the probe and lets eligible joins use a runtime filter. When
-the whole input fits the row budget the planner avoids splits that
+shuffling the probe and lets eligible joins use a runtime filter.
+
+When the whole input fits the row budget the planner avoids splits that
 would exceed a slot's share. Otherwise the
 planner still allows row-group pruning to establish whether the scan fits.
 The dynamic load estimate selects peers only. A takeover uses the original
@@ -442,8 +483,9 @@ Remote reducers bind the same Git
 commit, table schemas, SQL, aliases and optimized plan. They verify the
 logical fingerprint and consume committed Arrow buckets without reopening
 manifests or reconstructing delete masks. Per-partition data, transfer
-and row limits divide the local scan budget among N tasks. Each task
-retains the same per-group memory limits.
+and row limits divide the local scan budget among N tasks.
+
+Each task retains the same per-group memory limits.
 Manifest and delete planning can repeat on peers. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
@@ -471,10 +513,13 @@ The [Repository Cell ledger](../../../crates/crab-server/src/cells/repository/ic
 registers the actor, request, commit, partition count and fingerprint before
 dispatch. A stage has at most four slots. Each durable slot accepts its
 first completion under the active lease. Slot zero belongs to the coordinator.
+
 On fresh execution, only its final scalar or reducer output bypasses the
 ledger and base64 encoding. A successful fenced release still precedes
 delivery. Loss before release can cost one extra local task. Recovery
-persists all missing outputs before sealing. A reducer cannot commit until
+persists all missing outputs before sealing.
+
+A reducer cannot commit until
 every map slot is complete. The coordinator reads the committed slots even after a
 lost response. Recovery reuses a complete stage from the first read.
 It recomputes only missing partitions. A displaced worker
@@ -484,15 +529,21 @@ The S3-enabled table maintenance loop checks eight repositories per
 ten-second poll. It checks for expired jobs in the existing status read.
 A transient capacity or storage failure can yield the job immediately.
 The Cell expires the lease atomically, retaining completed slots and fencing
-late writes. If the Cell itself cannot commit the yield, crash expiry still
+late writes.
+
+If the Cell itself cannot commit the yield, crash expiry still
 applies. A disconnected foreground request releases its work. Maintenance
 prefers the oldest due lease and assigns peers to missing slots first.
 It checks readiness and memory before takeover, stage dispatch, local
-replay and final merge. After a yield or a 90-second lease expiry, an
+replay and final merge.
+
+After a yield or a 90-second lease expiry, an
 eligible server can claim the job, reauthorize the actor, reopen the original commit,
 verify the fingerprint, finish missing slots and seal the work. This
 requires an available commit and a scan of the repository before the
-15-minute request window expires. A large catalog or an unavailable
+15-minute request window expires.
+
+A large catalog or an unavailable
 worker can delay recovery beyond this window. A client whose connection
 died resubmits the same request ID and body to collect the result. A new
 request can reclaim sealed scratch space. Normal release deletes the
@@ -508,16 +559,20 @@ The worker reads one bucket at a time and compresses it with LZ4 when
 that shrinks the payload. Each block carries its original length and must
 fit 256 KiB including the four-byte header before checkpointing. Reducers
 validate that length before allocation and require exact decompression.
+
 One Cell command commits all of a mapper's buckets atomically.
 A slot with at most 3 KiB of encoded data stores
 it inline in the receipt, at most 24 KiB per job. Larger slots use
 96 KiB base64 chunks per bucket. Duplicate completions leave the winning
-receipt and chunks untouched. The coordinator gets bucket zero with the
+receipt and chunks untouched.
+
+The coordinator gets bucket zero with the
 map receipts. Each remote reducer gets its own bucket from every mapper
 with the task description, up to 1 MiB before base64 encoding and up to
 2 MiB after decompression with four mappers.
-Scalar and reducer outputs retain their 256 KiB per-task limit. The
-largest recovered exchange retains 4 MiB of map blocks and 1 MiB of
+Scalar and reducer outputs retain their 256 KiB per-task limit.
+
+The largest recovered exchange retains 4 MiB of map blocks and 1 MiB of
 results per query. Four simultaneous exchanges can use 20 MiB before
 base64 encoding, about 26.7 MiB encoded, plus metadata,
 durability overhead and transient serialization buffers. Normal release
@@ -533,15 +588,20 @@ the same `crab-server` version on every replica. Mixing versions could admit the
 For an isolated fresh N-part scalar query the coordinator and peers use
 N + 2 Cell mutations and N stage or task reads. A shuffle uses 2N + 2
 mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
-two stage reads). For three partitions that saves one mutation per query,
+two stage reads).
+
+For three partitions that saves one mutation per query,
 from six to five for scalar queries and nine to eight for exchanges. These counts
 exclude authorization, Git retention, retries and Cell replication.
+
 Discovery costs up to one LIST and eight lease GETs per observation,
 with one observation per eligible query in the absence of overlap.
 There is no additional idle polling loop.
 Direct data reads replace forwarding Parquet bytes to peers. For cold
 metadata, budget one manifest list and the selected manifest bodies per
-planning replica. An exchange plans files N times, down from 2N − 1.
+planning replica.
+
+An exchange plans files N times, down from 2N − 1.
 At four partitions and 16 MiB of selected manifests this totals up to
 64 MiB per input before retries, down from 112 MiB. Warm version
 checks can replace GETs with HEADs.
@@ -552,6 +612,7 @@ their groups in `remote_groups`, acknowledged peer reductions in
 raw shuffle IPC bytes in `exchange_bytes`, scan-stage checkpoint payload
 bytes before base64 in `checkpoint_bytes`, missing acknowledgements in
 `task_replays` and previously committed scan slots in `reused_tasks`.
+
 Exchange and checkpoint bytes are shared between aliases. Count them once.
 Scan counts describe the winning partitions. They do not measure retries
 or all metadata work by reducers.
@@ -562,7 +623,9 @@ Build `crab-server` first. The focused Unix query tests above include
 peer overload, lost completion replies, a constrained peer, a grouped
 join and automatic recovery with the real lease duration. To run the
 local three-host Spark comparison, use the same disposable settings as
-the integrated check below. Start `iceberg::tests::fleet_demo_server`
+the integrated check below.
+
+Start `iceberg::tests::fleet_demo_server`
 instead of `iceberg::tests::demo_server`, then select the `native-fleet`
 phase. The fixture runs three Cellar hosts in one process, each with a
 4 GiB admission profile and separate native worker children. A profile
@@ -570,7 +633,9 @@ sets admission limits. It does not impose an OS memory limit.
 
 The mixed run compares p95 latency for a one-commit Git history page and
 the Tables catalog before and during SQL. Each phase issues 20 reads of
-each endpoint and checks the returned Git head. These are 80 extra HTTP
+each endpoint and checks the returned Git head.
+
+These are 80 extra HTTP
 requests per drill. Compare each measurement with the deployment's latency
 budget before allowing more capacity. These probes exclude push latency
 and do not simulate a provider outage.
@@ -578,7 +643,9 @@ and do not simulate a provider outage.
 A 15 December 2026 local debug run used the account limit of two
 coordinators with four fresh requests per wave. Across 252 waves in
 300.61 seconds, 504 admitted queries matched Spark (166 scalar, 165
-grouped, 173 joined) and 504 received HTTP 503. The 216,000-row check
+grouped, 173 joined) and 504 received HTTP 503.
+
+The 216,000-row check
 exchanged 2,615,304 bytes and checkpointed 879,958 bytes. After shutdown
 the fixture reported 4,407 retention objects, 4,518,644 bytes and no
 active reader claims.
@@ -613,7 +680,9 @@ small and timings depend on other host activity.
 The mixed phase now uses four fresh request IDs per wave and requires
 more than 128 admissions in five minutes. The first two runs below
 cycled a pool of 96 IDs. A normal release retains only the pin binding,
-so a retry executes the SQL again. Each admitted query must match Spark at the
+so a retry executes the SQL again.
+
+Each admitted query must match Spark at the
 original commit, use two peer scans and, for exchanges, two peer
 reductions. The gate checks progress in every wave and requires at least
 two admissions in a wave.
@@ -648,8 +717,9 @@ and 232 grouped joins. Neither successful run needed a task replay.
 
 Growth divides the change in sampled development bucket SQLite file
 sizes, including journals, by admitted requests during mixed load. It is
-a proxy for storage overhead. It cannot isolate checkpoint bytes. In
-the ten same-ID waves, median admitted latency changed from 465 to
+a proxy for storage overhead. It cannot isolate checkpoint bytes.
+
+In the ten same-ID waves, median admitted latency changed from 465 to
 432 ms for scalar queries, 722 to 858 ms for groups and 947 to 664 ms
 for joins. One earlier baseline failed the no-replay check. Another
 baseline during concurrent builds admitted only 189 requests. Host load
@@ -661,7 +731,9 @@ The expanded three-host gate retains the 108,000-row case and adds
 a 216,000-row grouped scan over six files. The larger case matched
 Spark with two remote scans and two remote reductions. Its 2,615,304
 bytes of Arrow IPC exceeded the previous nine-bucket aggregate limit
-of 2,359,296 bytes. LZ4 reduced the checkpoint payload to 879,958
+of 2,359,296 bytes.
+
+LZ4 reduced the checkpoint payload to 879,958
 bytes before base64, including block headers. This gain depends on
 compressibility and key skew. The same gate matched Spark for an
 integer join with global COUNT and SUM and a grouped UTF-8 join
@@ -679,7 +751,9 @@ In the first three-slot run, two-second samples of the server test
 process showed about 266 MiB RSS
 at the start of mixed load, a sampled peak of 288 MiB, 225 MiB at the
 end and 225 MiB after 75 seconds idle. The earlier single-slot run grew
-from 259 to 302 MiB. The shared Mac was also compiling other programs.
+from 259 to 302 MiB.
+
+The shared Mac was also compiling other programs.
 RSS can fall under system pressure without freeing live allocations.
 Worker children were sampled separately, with up to six visible at once
 and a peak combined 214 MiB. No worker remained during the idle interval.
@@ -687,7 +761,9 @@ and a peak combined 214 MiB. No worker remained during the idle interval.
 At shutdown the in-memory repository store held 10,089 retention objects
 with 12,644,880 payload bytes and **zero live read roots**. Released
 claims remain until repository GC. Deleting them at query completion
-would bypass the retention protocol. Separately, the development Cellar
+would bypass the retention protocol.
+
+Separately, the development Cellar
 bucket's SQLite files including its journal grew from about 17.5 to
 361 MiB on disk during mixed load and stayed there through idle. File
 size does not measure live heap or production storage cost. Repeat with
@@ -696,7 +772,9 @@ traffic and reclamation through multiple GC windows before sizing nodes.
 
 In the run with request-keyed checkpoints, sampled RSS of the three-host
 test process started mixed load at 273 MiB, peaked at 322 MiB and fell to
-195 MiB after idle. At shutdown the store held 9,669 retention objects and
+195 MiB after idle.
+
+At shutdown the store held 9,669 retention objects and
 zero active roots. No worker remained. The SQLite files grew from about
 20 to 256 MiB during the mixed phase. These samples include other Cell
 activity, journals and allocation granularity.
@@ -724,7 +802,9 @@ The test suspended the coordinator's Parquet GET, killed the process and
 withheld client retries for 115 seconds. The second server recovered the
 scalar count. After the original server restarted, the second server
 still owned the repository. The test gated and killed that new owner
-during a grouped scan. The restarted server completed both stages.
+during a grouped scan.
+
+The restarted server completed both stages.
 Each first retry reused two scan partitions at the original commit and
 returned either the count of six or all six groups. The two gates matter
 because killing an HTTP forwarder disconnects the request while leaving
@@ -758,7 +838,9 @@ CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" \
 The [native-query phase](../../../crates/crab-server/tests/qualify_iceberg.py)
 seeds `dev` once. Spark reads each current and historical snapshot in the
 [four delete fixtures](#deletes-and-pruning). All **108 checks** matched on
-one in-memory server with Cellar 0.2.2. For each of 18 reads, the worker
+one in-memory server with Cellar 0.2.2.
+
+For each of 18 reads, the worker
 returned the expected IDs and counts for the full scan, `id > 1` and `id = 1`.
 Joining `v3_changes` to `upgraded_deletes` returned two matches with a sum
 of three. Multi-replica recovery and provider qualification remain separate
@@ -775,7 +857,9 @@ checks that cumulative reads cross 32 MiB while the window stays within
 A separate release build used a local RustFS bucket on a 32 GiB Mac.
 Spark wrote 3,200,000 rows in 16 files (859,853,861 bytes). A single
 server request counted every row and summed IDs to 5,119,998,400,000.
-The ID projection read 26,670,635 bytes across 416 groups. A maximum over
+The ID projection read 26,670,635 bytes across 416 groups.
+
+A maximum over
 the long string column in two partitions read 104,177,159 bytes with a
 2,047,484-byte peak encoded window. The window excludes operator memory.
 After a server restart, repeating the five workloads reused four table
@@ -784,8 +868,9 @@ new inserts. This unversioned bucket still required body downloads.
 
 Grouping by the string column with an ordered one-row result succeeded on
 1,000 rows before and after the full-cardinality query returned HTTP 400.
-A separate 10,001-row result also failed without partial rows. The generic
-worker error does not distinguish operator memory from other limits.
+A separate 10,001-row result also failed without partial rows.
+
+The generic worker error does not distinguish operator memory from other limits.
 These runs exercise admission and recovery on one machine. They do not
 establish a hard RSS bound or physical cluster scaling.
 
@@ -793,11 +878,15 @@ Two Crab processes on the same machine served four clients in 98 waves
 with a new UUIDv7 per query. All 392 results matched the Spark-checked
 range, partition, aggregate, grouping and dimension-join results in 302.35 s
 (1.30 queries/s, median 1.76 s, p95 3.80 s). A separate burst admitted
-four of eight. Replaying the initial pin succeeded after the waves and
+four of eight.
+
+Replaying the initial pin succeeded after the waves and
 changed SQL returned 409. Across these probes and waves, the Repository
 Cell recorded 891 single-operation commands, 43 pairs and 98 triples.
 That is 1,032 durable commands for 1,271 ledger operations, an 18.8%
-reduction relative to one command per operation. This counts query
+reduction relative to one command per operation.
+
+This counts query
 commands only, excluding Git retention and authorization. The sampled
 coordinator and peer RSS peaked at 240 and 144 MiB respectively, excluding
 workers. RustFS grew from a first-minute median of 450 MiB to 561 MiB
@@ -807,6 +896,7 @@ A follow-up paired latency run returned 503 on a partition scan. RustFS
 reported 17 PUTs and one GET still in flight at five seconds. Cellar
 reported ambiguous node lease renewals and fenced the coordinator with
 `NodeLeaseMismatch`. [Crab Server exits on that outcome](../../../crates/crab-server/src/server/mod.rs).
+
 The logs establish timing, not which operation caused the mismatch.
 After a manual restart the original snapshot and full count and sum
 were intact. A paired repeat passed all 50 timed requests. Median
@@ -824,7 +914,9 @@ A second probe interrupted the supervised server's storage traffic.
 Cellar reported `NodeLeaseExpired`. The child exited 22.3 seconds after
 the interruption began. The parent stayed alive and declined to restart
 while the lease was unreadable. After storage returned, a replacement
-answered HTTP requests in 16.13 seconds. Within 18.09 seconds the client
+answered HTTP requests in 16.13 seconds.
+
+Within 18.09 seconds the client
 had verified the same Git commit and Arrow rows on replay and HTTP 409
 for a changed statement. The full 3.2-million-row count and sum still
 matched Spark. The [process test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
@@ -834,7 +926,9 @@ The same proxy counted storage requests with and without claim sharing.
 Each release binary ran 20 waves of four clients per trial after one warmup.
 Each wave used fresh request IDs for a range, partition, aggregate and
 grouping query. All 640 timed responses across the four pairs matched the
-expected Git commit and Spark-checked rows. Retention descriptor PUTs
+expected Git commit and Spark-checked rows.
+
+Retention descriptor PUTs
 fell from 160 to 40 in each trial. The last two pairs limited all PUTs
 to 25 starts per second, including lease traffic, with the new binary
 first in pair 3. The original binary ran first in the other pairs.
@@ -858,6 +952,7 @@ Four paired trials used the same direct RustFS endpoint and one local
 replica. Both release builds included the phase clock. The baseline used
 the shared claim path at `96fe48426a9`. The changed build overlapped the
 two final capture writes and briefly collected claims sharing a view.
+
 Each trial restarted the server, discarded one warmup wave, then ran
 20 waves of four concurrent requests with fresh IDs. Each wave queried
 a 1,000-row range, a 200,000-row partition, an 800,000-row aggregate
@@ -883,7 +978,9 @@ phases listed in [Diagnosing slow SQL](#diagnosing-slow-sql).
 
 Durable Repository Cell receipts accounted for 320 claims and 320
 releases per build. Claim commands fell from 151 to 80, one per wave.
-Release commands fell from 164 to 160. Retention and the two Cell
+Release commands fell from 164 to 160.
+
+Retention and the two Cell
 intervals still accounted for 78% of elapsed time in the changed tail.
 Those intervals include storage waits. Average release time increased
 by 70 ms. In these trials `Outside` still included middleware and client
@@ -892,7 +989,9 @@ decoding. The follow-up measurements separate those intervals.
 Pooled p95 fell 14.8%, with one regression in four pairs. Host memory
 pressure varied. Two additional runs of the build before claim sharing
 had a pooled p95 of 2,982 ms across 160 requests. Separate proxy probes
-also saw large swings. With no injected delay, p95 was 1,931 ms on
+also saw large swings.
+
+With no injected delay, p95 was 1,931 ms on
 the baseline and 2,701 ms on the changed build during concurrent work.
 On the baseline, adding 5 ms per Parquet GET raised the mean read
 interval from 23 to 74 ms. These probes help identify the affected
@@ -902,8 +1001,9 @@ phase. They cannot establish a stable latency improvement under load.
 
 Compared the release build at `933a327e433` with the same build profile
 after adding release batching, warm local claims and HTTP timings.
-One local Crab replica served four concurrent requests per wave. Each
-workload discarded a warmup wave and used fresh UUIDv7 IDs. The binary
+One local Crab replica served four concurrent requests per wave.
+
+Each workload discarded a warmup wave and used fresh UUIDv7 IDs. The binary
 order was baseline, changed, changed, baseline with the workload order
 reversed in alternate trials. A loopback proxy connected both builds
 to the same RustFS instance.
@@ -925,6 +1025,7 @@ to the same RustFS instance.
 All 1,280 measured responses in the completed trials matched the expected
 Arrow values and Git commit. One earlier mixed trial with delayed writes
 returned HTTP 503 after a 24.7-second gap in recorded storage traffic.
+
 Cellar reported `NodeLeaseExpired` against a ten-second serving lease.
 The trace does not identify the cause. The fixture restarted the server
 and repeated that entire workload with new IDs. The table excludes the
@@ -948,7 +1049,9 @@ memory pool per worker. That budget covers tracked allocations only.
 Repository Cell receipts accounted for all 640 claims and 640 releases
 per build. Release commands fell from 320 to 186. Claim commands grew
 from 160 to 174. Average release time fell from 521 to 349 ms and
-retention from 509 to 79 ms. Average admission time in `claim` rose
+retention from 509 to 79 ms.
+
+Average admission time in `claim` rose
 from 276 to 536 ms. Completing retention earlier lets requests reach
 admission at different times. Sampling alone cannot explain how much
 of the increase came from contention.
@@ -959,6 +1062,7 @@ averaged 1,098 ms in release, 677 ms in admission and 689 ms across
 HTTP middleware. Of the middleware time, 679 ms went to
 [repository owner routing](../../../crates/crab-server/src/server/http/owner.rs),
 including the [Cell owner lookup](../../../crates/crab-server/src/cells/client.rs).
+
 The remaining client and transport time averaged 3 ms combined.
 For mixed requests without delay, owner routing averaged 1,032 ms
 in the slowest 5%. For grouping with delayed writes, release averaged
@@ -967,7 +1071,9 @@ in the slowest 5%. For grouping with delayed writes, release averaged
 Both regressions were retested in two more pairs, alternating which
 binary ran first. These 480 additional requests are separate from the
 matrix above. Mixed p95 fell from 2,234 to 1,924 ms and grouped p95 with
-delayed writes fell from 3,132 to 3,057 ms. Release commands fell from
+delayed writes fell from 3,132 to 3,057 ms.
+
+Release commands fell from
 120 to 77 and mean retention time from 492 to 80 ms. Claim time again
 rose, from 323 to 562 ms. The command reduction held across trials.
 The direction of p95 changes for individual workloads varied.
@@ -983,7 +1089,9 @@ claims on shutdown.
 The next comparison used `ad5da534ffe` as its baseline. It repeated the
 four-client protocol above in both binary orders. Each trial discarded
 one warmup wave per workload. All 1,280 measured responses matched
-the expected Arrow rows and pinned Git commit. The proxy counted 31,520
+the expected Arrow rows and pinned Git commit.
+
+The proxy counted 31,520
 Parquet GETs per build. Peak sampled aggregate worker RSS reached 171 MiB
 for scalar queries and 432 MiB for grouping on the changed build.
 
@@ -1000,23 +1108,27 @@ for scalar queries and 432 MiB for grouping on the changed build.
 
 Per-phase p95 fell from 838 to 3.2 ms for owner routing, 1,688 to
 823 ms for admission and 1,313 to 979 ms for fenced release. These
-percentiles come from separate distributions. The slowest 32 changed
+percentiles come from separate distributions.
+
+The slowest 32 changed
 requests still spent an average of 857 ms waiting for release and
 763 ms in admission. Without injected delay mean release time was
 essentially unchanged at 350 versus 351 ms.
 
 Each build recorded 640 claims and 640 releases. The number of commands
 carrying those outcomes fell from 182 to 168 for claims and from 225
-to 198 for releases. Empty-array receipts fell from 349 to 15. The
-[webhook worker](../../../crates/crab-server/src/server/webhooks.rs)
+to 198 for releases. Empty-array receipts fell from 349 to 15.
+
+The [webhook worker](../../../crates/crab-server/src/server/webhooks.rs)
 can still issue empty claims during periodic discovery. The proxy
 observed 840 versus 430 Cellar log PUTs during the timed intervals.
 Both counts include background activity.
 
 Pooled p95 fell 56%. In the baseline-first pair it fell from 4,778 to
 2,022 ms. This includes a delayed scalar wave with responses over 16 s.
-In the changed-first pair p95 fell from 3,508 to 1,884 ms. Host swap
-usage sampled at trial boundaries ranged from 5.3 to 11.3 GiB. Storage
+In the changed-first pair p95 fell from 3,508 to 1,884 ms.
+
+Host swap usage sampled at trial boundaries ranged from 5.3 to 11.3 GiB. Storage
 and CPU contention varied, and Parquet read times also fell. The comparison
 measures the combined change on one host. It cannot isolate the effect
 of each optimization or establish a production latency target.
@@ -1024,7 +1136,9 @@ of each optimization or establish a production latency target.
 Two workloads regressed in the changed-first pair without injected
 delay. Mixed p95 rose from 995 to 1,498 ms and grouped p95 from 1,651
 to 1,884 ms. Two additional pairs repeated those workloads in both
-orders. All 480 extra responses matched. Across the repeats mixed p95
+orders. All 480 extra responses matched.
+
+Across the repeats mixed p95
 fell from 1,848 to 1,684 ms and grouped p95 from 2,542 to 1,423 ms.
 Release commands rose from 69 to 81 and release p95 from 461 to 724 ms.
 Faster owner lookup and admission do not guarantee cheaper release.
@@ -1042,7 +1156,9 @@ Compared `fbc4298d57d` with `b5c97b3e14e`. Both include the same compute
 checks, per-account limits and durable run history from `6075e8a8b1c`.
 An earlier experiment with four clients on the previous base cut release
 commands from 239 to 209 for 480 requests per build, but raised release
-p95 from 59 to 72 ms. Median admission was 29 ms. Fast and slow scans
+p95 from 59 to 72 ms.
+
+Median admission was 29 ms. Fast and slow scans
 finished about 25 ms apart. Waiting for two thirds of a cheap commit
 often meant paying for both the wait and another commit. The revised
 window keeps that wait short when writes are cheap.
@@ -1051,6 +1167,7 @@ Two clients on one account submitted 40 waves per trial after a warm-up
 wave. Range and partition reads alternated with a scalar aggregate and
 a grouped count. Each query used a fresh UUIDv7. Each release binary ran
 alone against the same RustFS repository without a proxy or added delay.
+
 The client checked Arrow rows, the Git commit, local execution and all
 18 timing intervals. New Repository Cell command receipts counted the
 durable writes carrying release outcomes. A command could carry one or
@@ -1059,7 +1176,9 @@ are independent and use inclusive interpolation.
 
 Each series used six paired trials, three in each order, with 480 timed
 queries per build. The second and fourth series reversed the order of each pair in the
-preceding series. Other builds ran on this Mac. In the last two series,
+preceding series. Other builds ran on this Mac.
+
+In the last two series,
 a one-second sampler saw a Rust compiler or Clippy in 182 of 346 and
 422 of 506 samples respectively through the last trial. The host was
 shared and the runs did not impose a memory cap.
@@ -1075,7 +1194,9 @@ shared and the runs did not impose a memory cap.
 All 3,840 queries matched. Each build recorded 1,920 claims and 1,920
 accepted releases. Two-release commands rose from 442 to 672, reducing
 release commands by 15.6%. Claim commands went from 994 to 995.
-Median release fell from 132.5 to 115.8 ms. Release p95 fell in 13 of
+Median release fell from 132.5 to 115.8 ms.
+
+Release p95 fell in 13 of
 24 pairs but rose 12.4% across all requests. End-to-end p95 rose 4.7%.
 The two series with compiler sampling pooled to 580.5 versus 544.0 ms
 for release p95. The first two pooled to 411.3 versus 554.2 ms.
@@ -1091,6 +1212,7 @@ The separate three-replica gate matched Spark on all 630 admitted queries
 in 315 waves and returned 630 busy responses. Retention drained at shutdown.
 The two-replica coordinator-loss gate timed out once checking grouped
 worker readiness and stopped once at account provisioning with HTTP 409.
+
 An unchanged run with a fresh prefix recovered two tasks per retry and
 matched the original commit for both scalar and grouped queries.
 
@@ -1101,7 +1223,9 @@ builds. Each comparison below used a fresh control. Two clients on one
 account repeated the [undelayed workload](#undelayed-mixed-releases-on-local-rustfs)
 in 12 pairs of trials, six in each order. Each trial used one warm-up
 wave and 40 timed waves. The client verified the Arrow rows, Git commit,
-local execution and response timing. Stage percentiles use per-request
+local execution and response timing.
+
+Stage percentiles use per-request
 totals. Native receipts counted the accepted claims and releases.
 A process sampler checked for Cargo, Rust compilers, Clippy and other
 build tools roughly every quarter second. Detecting a build disqualified
@@ -1111,7 +1235,9 @@ This does not control other host activity or storage latency.
 The first comparison used `660eac942eb` and the instrumented server
 `2d7b321f129` before rebasing. All 1,920 queries matched across 1,595
 build checks. Admission p95 rose from 308 to 353 ms and release p95
-from 372 to 400 ms. Fourteen of 480 revised waves split the claim.
+from 372 to 400 ms.
+
+Fourteen of 480 revised waves split the claim.
 Nine hit the 12 ms deadline and five reported zero collection time.
 An opener could stop counting as a sibling before taking the queue
 lock, allowing another opener to dispatch alone.
@@ -1119,8 +1245,9 @@ lock, allowing another opener to dispatch alone.
 The follow-up `b59b1cc2a7a` closes that gap and allows up to 32 ms
 for a known sibling, or 40 ms on a full node. Against `660eac942eb`,
 all 1,920 queries matched with 1,278 build checks. All 480 waves shared
-one admission on the revised server, up from 477. Release commands
-rose from 716 to 738. The control predates the package registry changes
+one admission on the revised server, up from 477.
+
+Release commands rose from 716 to 738. The control predates the package registry changes
 on `0232b943c7f`. To isolate the enqueue change, the last comparison
 used `b2c38150827` as its control on that same base.
 
@@ -1132,7 +1259,9 @@ used `b2c38150827` as its control on that same base.
 All 1,920 queries matched in the same-base comparison, with 1,238 build
 checks. Every revised wave shared admission, up from 476 of 480. Release
 commands rose from 722 to 746. Admission p95 fell in six of twelve pairs
-and release p95 in five. Omitting one pair at a time moved the admission
+and release p95 in five.
+
+Omitting one pair at a time moved the admission
 change between an 8.2% decrease and a 0.8% increase. The 6.2% pooled
 admission improvement in this comparison does not establish a consistent
 improvement over the original control. Across the three comparisons,
@@ -1157,7 +1286,9 @@ Compared optimized builds of `5fc97ec4d31` and `636f7332c84` using the
 [build-free protocol](#build-free-mixed-sql-on-local-rustfs). We repeated
 the 12-pair series after the first series showed large swings. Each series
 ran six pairs in each order. All 3,840 timed requests in 24 accepted pairs
-matched the Arrow rows and pinned Git commit. Each local response exposed
+matched the Arrow rows and pinned Git commit.
+
+Each local response exposed
 30 non-overlapping durations. The monitor recorded 2,065 samples across
 accepted pairs. It also checked for frontend builds. Twelve interrupted
 pairs were repeated. This was a shared Mac with build-free windows.
@@ -1172,7 +1303,9 @@ Storage latency and other host activity were uncontrolled.
 Release commands fell from 1,431 to 1,003 for 1,920 completions per build.
 The number of paired releases rose from 489 to 917 of 960 waves. Admission
 commands changed from 960 to 962. Median end-to-end time fell from 188.88
-to 175.04 ms. Release p95 fell in 14 pairs and by 4.6% overall. Leaving out
+to 175.04 ms.
+
+Release p95 fell in 14 pairs and by 4.6% overall. Leaving out
 any one pair still showed a decrease between 1.6% and 14.0%. Admission
 p95 fell in 12 pairs. Leaving out one pair moved its change from a 2.5%
 decrease to a 4.0% increase. Admission remains effectively flat.
@@ -1195,7 +1328,9 @@ capture, object upload and proof notification inside Cellar.
 
 A separate loopback proxy counted RustFS requests during the timed waves.
 We repeated this check after the initial proxy reported framing errors.
-The repeat had no framing errors. It included two pairs per condition,
+The repeat had no framing errors.
+
+It included two pairs per condition,
 one in each order, with 160 verified queries per build per condition.
 The proxy added either zero or 100 ms to every LTX PUT. None of these
 640 queries contributes to the direct results above.
@@ -1250,7 +1385,9 @@ The [runner](../../../crates/crab-server/tests/qualify_iceberg_recovery.py)
 creates a loopback RustFS process with random credentials and a versioned
 bucket. It runs isolated provider, repository GC and recovery tests and checks
 the stopped prefix against a fresh copy. Copy cost scales with the entire
-fixture. Include one full source read, destination write and verification
+fixture.
+
+Include one full source read, destination write and verification
 read per object plus version listing, inventories and tags. Only run against
 disposable fixtures. Add `--crash` for the longer two-process coordinator
 kill test. Copy integrity does not prove that a restored service can reopen
@@ -1259,6 +1396,7 @@ the tables. The full release gate separately starts a fresh server.
 Two local passes on 15 December 2026 ran all 11 checks each time with
 RustFS 1.0.0-rc.1. The first verified 778 current objects (1,847,927 bytes)
 and the second verified 758 (1,819,946 bytes). Each used a fresh prefix.
+
 The checks include tag survival through compaction and repository GC,
 concurrent keyed publication, private result delivery, stale writer
 rejection, and resumption after real lease expiry. A separate process
@@ -1288,7 +1426,9 @@ The first three rows included IDs 0, 1 and 3 after deleting ID 2. The
 worker stopped after the first group. Capturing all labels would exceed
 the previous 32 MiB cumulative transfer budget. For 1,000 of these limited queries budget
 6,000 data and delete GETs and about 1.22 GB, plus 3,000 metadata GETs
-and about 21 MB for the manifest lists and manifests. The full ID scan
+and about 21 MB for the manifest lists and manifests.
+
+The full ID scan
 sent 38 group frames with a largest payload of 94,863 bytes. Read-ahead
 covered 28 groups in ten windows. The largest window used 121,311 framed
 bytes. The limited query prefetched zero extra groups.
@@ -1296,7 +1436,9 @@ bytes. The limited query prefetched zero extra groups.
 The join bound the same large file to two independent aliases. It returned
 499 matches, skipping 37 groups per side. Relative to two projected ID scans
 without a filter, data and delete reads fell from 84 to 10 and bytes from
-830,546 to 190,644. For 1,000 such joins budget 10,000 data and delete GETs
+830,546 to 190,644.
+
+For 1,000 such joins budget 10,000 data and delete GETs
 plus 6,000 manifest and list GETs, about 233 MB combined before retries.
 Using one shared alias for that self-join disabled range inference and
 scanned all 38 groups twice, with 83 data and delete reads totaling 830,047
@@ -1311,7 +1453,9 @@ On a separate four-manifest table, `dept IS NULL` with a string equality
 opened one manifest plus the list (about 13 KiB total) and read one small
 data file. A disjoint range retained the all-null manifest with missing
 bounds, then skipped all data reads. An IN list with a boolean and a null
-test opened three manifests and read two files. After a delete in department
+test opened three manifests and read two files.
+
+After a delete in department
 1, department 3 opened two of five manifests and read one data file. Department
 1 retained all five manifests to validate the vector target, then read one
 data file and its vector. With a cold index, the disjoint query saved three
@@ -1321,7 +1465,9 @@ The data and delete stage issues no HEAD,
 LIST, PUT or DELETE operations, persists no additional objects and does no
 idle polling. A two-input query pays for each scan separately. Budget one GET per
 manifest list and per selected manifest on a cold index. On a versioned
-hit substitute one HEAD per list or manifest. A stale version can cost both HEAD
+hit substitute one HEAD per list or manifest.
+
+A stale version can cost both HEAD
 and GET. For 1,000 queries with 1,024 selected manifests each, budget
 1,025,000 cold manifest GETs or 1,025,000 HEADs on fully warm versioned
 storage. The estimates exclude table metadata, Git resolution,
@@ -1334,7 +1480,9 @@ Each run used one warm-up and three timed executions per engine
 per workload, alternating engine order and checking the returned values
 each time. Timed requests reuse the warm-up request ID and recompute
 against its pinned Git commit. These are median milliseconds per run on a shared development
-machine with concurrent builds. Crab includes HTTP, process startup and
+machine with concurrent builds.
+
+Crab includes HTTP, process startup and
 Arrow decoding on a debug build. Spark includes SQL planning and collection
 in the existing local JVM. These timings are diagnostic. The gate enforces
 results and read budgets, with no latency threshold.
@@ -1347,6 +1495,7 @@ results and read budgets, with no latency threshold.
 The aggregate still took longer through Crab HTTP. To measure the worker
 separately, seven paired trials after warm-up alternated the worker from
 `6b46e06c74e` with this build on identical uncompressed Parquet input.
+
 For 250,000 Int64 values, median count and sum went from 55.25 ms to
 31.71 ms. Min and max took 30.25 ms and 30.84 ms. This comparison includes
 startup, IPC and Arrow decoding and excludes HTTP, Git, Cellar and storage.
@@ -1356,7 +1505,9 @@ startup, IPC and Arrow decoding and excludes HTTP, Git, Cellar and storage.
 Crab Server owns the public query API, identity, Git resolution, table storage
 and result delivery. Use the existing Repository Cell for durable query
 identity, state and completion. Run Apache DataFusion in a bounded worker
-managed by Crab Server. Evaluate Iceberg Rust as the scan implementation
+managed by Crab Server.
+
+Evaluate Iceberg Rust as the scan implementation
 behind a read-only provider bound to Crab's chosen schema and snapshot.
 Require the [reader tests](#reader-qualification) before allowing each format
 combination. Keep the Spark job for trusted operator workloads.
@@ -1409,6 +1560,7 @@ The probe used the real repository browser endpoints. It fetched each
 `tables/rows` response at a full commit, decoded the field by ID, removed the
 file-local deleted positions and registered the Arrow batches in DataFusion
 Python 54.1.0. Resolving the branch independently returned `(2, 1)`.
+
 Using A for both inputs and using C for both returned `(1, 0)` each time.
 This demonstrates a risk of composing separate reads. The native worker avoids this
 race by binding both inputs through one retained view.
@@ -1423,8 +1575,9 @@ exposed `id`. Both returned 41 and 42.
 With the same table metadata and file bytes, Iceberg Rust 0.11.0
 `table.scan().select(["event_id"]).build()` failed with
 `Column event_id not found`. Selecting `id` read both rows. The
-[scan builder][scan] binds names against the snapshot schema. The
-[static DataFusion provider][static] advertises the current schema for an
+[scan builder][scan] binds names against the snapshot schema.
+
+The [static DataFusion provider][static] advertises the current schema for an
 ordinary read, and its [physical scan][physical] passes projected names to the
 builder. A static provider solves catalog refresh but still needs a projection
 test at this boundary.
@@ -1432,7 +1585,9 @@ test at this boundary.
 Use [Crab's schema selection](../../../crates/crab-server/src/iceberg/metadata/mod.rs)
 for every binding. Resolve output names to field IDs, map them to the selected
 scan schema, read the required IDs, then reconstruct the requested schema.
-Apply promotions and initial defaults before evaluating SQL. A missing field,
+Apply promotions and initial defaults before evaluating SQL.
+
+A missing field,
 a stored null and a dropped name reused with a new ID are distinct. When a
 predicate cannot be translated safely, evaluate it after projection. A rename
 adapter that substitutes strings in SQL cannot handle these cases.
@@ -1457,14 +1612,18 @@ Parquet files. Sorting the IDs preserved duplicates.
 **90 of 90 comparisons matched.** The four current reads and 14 explicit
 snapshot reads each used five projections. These were full IDs, a zero-column
 row count, IDs greater than one, IDs equal to one, and a zero-column count
-filtered to one. Filtered and zero-column scans used two-row batches.
+filtered to one.
+
+Filtered and zero-column scans used two-row batches.
 The mixed-delete snapshot and its rewrite both returned IDs 0, 1, 3.
 The equality delete removed the earlier 1 and preserved the newer 1.
 
 For `v3_partitions`, Rust `plan_files()` returned 34 tasks unfiltered and one
 for `dept = 17` while projecting only `id`. The latter returned ID 17,
 matching Spark. These are task counts. The test did not measure physical
-network bytes. For `v3_evolution`, the current Parquet scan returned IDs
+network bytes.
+
+For `v3_evolution`, the current Parquet scan returned IDs
 1 and 2. Both earlier Avro snapshots failed in the Rust reader with a
 Parquet footer error. Spark had read those Avro files. Preflight historical
 files before choosing the reader.
@@ -1475,7 +1634,9 @@ A separate Rust binary registered `IcebergStaticTableProvider` per table
 or explicit snapshot in one DataFusion session.
 Of 22 native SQL queries, 17 returned the expected results. Five failed
 across three cases. The two rename queries, one historical Avro query and
-two lineage projections are detailed below. The working dependency set
+two lineage projections are detailed below.
+
+The working dependency set
 was `iceberg` and `iceberg-datafusion` 0.11.0, DataFusion 54.2.0, Arrow
 58.4.2 and Parquet 58.4.2. Mixing a pinned 54.0.0 top-level crate with
 54.2.0 physical-plan crates failed to compile at the recursive query
@@ -1497,7 +1658,9 @@ To repeat the comparison, run the demo server and use
 [the qualification script](../../../crates/crab-server/tests/qualify_iceberg.py)
 after seeding `qualification.events` with 0–3. Capture each table's
 metadata location and all objects under that test table's UUID. Preserve
-the full locations as keys when loading into memory. Build a read-only
+the full locations as keys when loading into memory.
+
+Build a read-only
 `iceberg::table::Table` per metadata file. Register
 `try_new_from_table` for current reads and
 `try_new_from_table_snapshot` for each snapshot in sequence order.
@@ -1511,6 +1674,7 @@ The reason to start with DataFusion is the combination of a replaceable
 table provider, typed Arrow batches and the measured Iceberg scan results.
 DuckDB remains a useful comparison. Crab already runs it in the browser
 and bundles a native library in the [desktop agent](../../../packages/desktop/agent/Cargo.toml).
+
 The existing [DuckDB test](../../../crates/crab-server/tests/qualify_iceberg.py)
 uses an external engine with a catalog attachment and S3 credentials. That
 test leaves per-query storage routing and cancellation inside Crab unproven.
@@ -1524,15 +1688,18 @@ delete tests without a second Iceberg implementation.
 Organization Cells, and uses the owner-routed `CellClient`. The
 [application boundary](../../../crates/crab-server/src/cells/application/mod.rs)
 runs registered synchronous `Read` and `Mutation` operations in the Cell
-storage transaction. SQL and document updates can commit together. Crab
+storage transaction.
+
+SQL and document updates can commit together. Crab
 limits a request to 4 MiB, a result to 2 MiB and a document to 128 KiB.
 The usual [client call](../../../crates/crab-server/src/cells/client.rs)
 has a 30-second budget. These are constraints on control messages.
 
 Cellar 0.2.2 adds [adaptive routing][routing] for registered queries on
 opt-in Raft Cell groups. Its default routing remains automatic. A consistency
-requirement and the choice of replica are separate decisions. Crab's current
-Cell client sends typed operations through ingress and exposes a revision
+requirement and the choice of replica are separate decisions.
+
+Crab's current Cell client sends typed operations through ingress and exposes a revision
 receipt. It does not use the Raft group query client. A Cell revision orders
 Cell state. Only a Git commit identifies the repository snapshot.
 
@@ -1564,7 +1731,9 @@ durable due index must also recover work after a restart.
 
 Use the mutation receipt as the minimum revision for a subsequent
 `CellClient::query` of the same Cell. Keep the application submission key
-across distinct HTTP requests. The transport's single retry with an identical
+across distinct HTTP requests.
+
+The transport's single retry with an identical
 mutation identity only covers an ambiguous call inside its original deadline.
 A worker attempt ID fences late writes even when the Cell owner is unchanged.
 Validate the repository's ownership and placement on every transition.
@@ -1648,7 +1817,9 @@ duplicate aliases under the engine's identifier rules and unbound relations.
 Use typed columns with stable ordinals and row arrays, including for duplicate
 output labels. Encode 64-bit integers, decimals, temporal values and snapshot
 IDs as lossless strings with logical type metadata. Distinguish null from an
-empty string. A time zone or unsupported value must never be silently coerced.
+empty string.
+
+A time zone or unsupported value must never be silently coerced.
 Use JSON for bounded browser pages and Arrow IPC for the private result.
 Keep this API separate from authorization to read the underlying objects.
 
@@ -1702,7 +1873,9 @@ A [catalog reader](../../../crates/crab-server/src/iceberg/mod.rs) pins Git
 resolution. Its lifetime alone does not establish a durable GC claim for a
 queued job. The existing [native retention path](../../../crates/crab-read/src/read_retention.rs)
 observes repository and global GC barriers, captures a view, creates a claim
-and checks the barriers again. Factor that capture so the query receives
+and checks the barriers again.
+
+Factor that capture so the query receives
 the same protected view it resolves. Opening a second current view after
 claiming the first can select a different commit.
 
@@ -1710,7 +1883,9 @@ claiming the first can select a different commit.
 additional deletion candidates while any live reader claim exists. This
 protects [table candidates](../../../crates/crab-cli/src/cmd/gc/iceberg.rs) conservatively.
 Keep waiting time short, bound concurrent claims and observe deferred cleanup.
-A query job document by itself is invisible to GC. During failover establish
+A query job document by itself is invisible to GC.
+
+During failover establish
 continuous retention or re-prove the exact reachable inputs under a fresh
 claim. If neither is possible, fail the query. Stop workers when their read
 pin is invalidated. Release only after the final source read drains. A
@@ -1765,7 +1940,9 @@ are one check. They do not establish which tables a caller may read.
 Run the worker under separate CPU, memory and scratch limits so a blocked
 decoder cannot occupy a Cell handler or starve Git publication. The server
 retains object-store credentials. A bounded, cancellable channel carries
-file reads and Arrow batches. Use one shared execution budget per node,
+file reads and Arrow batches.
+
+Use one shared execution budget per node,
 query memory accounting, a hard worker limit, and a dedicated directory
 reserved through [local staging](../../../crates/crab-server/src/local_disk.rs).
 The [spill pool][spill] covers tracked operators. Also account for decoding,
@@ -1798,8 +1975,9 @@ decoder to make types align.
 [Run on server](../../../packages/ui/src/features/repository/table-workbench.tsx)
 submits one query at a time per workbench. The browser checks the returned
 commit, aliases and snapshots before displaying Arrow results and scan metrics.
-Stopping aborts the synchronous request and discards its result. Worker cleanup
-is subject to disconnect detection and execution deadlines. **Run in background** adds a
+Stopping aborts the synchronous request and discards its result.
+
+Worker cleanup is subject to disconnect detection and execution deadlines. **Run in background** adds a
 private receipt to [query history](#background-requests-and-retention).
 Refresh on demand and open small retained results for charting and export.
 
@@ -1808,7 +1986,9 @@ Refresh on demand and open small retained results for charting and export.
 Show queued, running, cancelling, cancelled, failed, completed and expired
 states. Distinguish a successful empty result from a cancelled job. Include
 the short commit, exact snapshot IDs, scanned bytes, file counts, elapsed
-time and a link back to the pinned revision. Only promise stable ordering
+time and a link back to the pinned revision.
+
+Only promise stable ordering
 for an ordered query. Page the sealed result instead of re-executing SQL
 with an offset. Generate browser types through the existing
 [API contracts](../../../crates/crab-server/src/api/contracts.rs).
@@ -1816,7 +1996,9 @@ with an offset. Generate browser types through the existing
 Use the existing Iceberg audit identity scope. Record submission, denial,
 claim, retry, cancellation, completion and result reads with query ID,
 policy decision, outcome and measurements. Avoid raw SQL, row data and
-object paths in routine logs. Separate queue time, plan time, execution,
+object paths in routine logs.
+
+Separate queue time, plan time, execution,
 bytes requested and returned, files considered and read, spill, cache hits,
 lease losses, abandoned artifacts and GC deferral. Use bounded metric labels.
 Repository read access remains the data boundary while direct S3 reads and

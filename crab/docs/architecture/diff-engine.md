@@ -2,16 +2,20 @@
 
 ## Overview
 
-The diff engine compares crab-tracked files between git refs using only
-metadata (file-index + shards). It produces per-file reports of which chunks
-changed, bytes affected, and reuse ratio — all with zero data transfer. No
-actual file content is downloaded.
+Compare two revisions of a tracked file. The [CLI](../../../crates/crab-cli/src/diff/)
+resolves pointers and shard metadata. [crab-diff](../../../crates/crab-diff/README.md)
+compares the chunk sequences without downloading full payloads.
 
-Source: `crates/crab-cli/src/diff/`
+```sh
+crab diff HEAD~1 HEAD --byte-ranges -- models/weights.bin
+```
+
+Run this in a repository where both commits exist. Substitute a tracked
+path that changed. Look for reused chunks and affected byte ranges.
 
 ## Architecture
 
-```
+```text
 crab diff HEAD~1 HEAD
     │
     ▼
@@ -68,7 +72,7 @@ to minimize latency.
 
 Compares two ordered chunk-hash sequences to produce a diff report:
 
-```
+```text
 Old chunks: [a, b, c, d, e]
 New chunks: [a, b, X, d, e]
 
@@ -76,7 +80,7 @@ Result:
   Shared:  a, b, d, e
   Removed: c
   Added:   X
-  
+
   Chunks changed: 2 (+1 added, -1 removed)
   Delta bytes: +500 KiB
   Reuse ratio: 75%

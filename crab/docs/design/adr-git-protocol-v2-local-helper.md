@@ -4,6 +4,11 @@
 - Date: 2026-08-16
 - Scope: Git wire protocol v2 fetch and the bounded partial-clone filter matrix
 
+```text
+Git client ──stdio──> local git-remote-crab ──reads──> bucket
+                      owns upload-pack for this invocation
+```
+
 ## Context
 
 After Git selects remote-helper `stateless-connect git-upload-pack`, Git is
@@ -24,7 +29,9 @@ The first profile advertises only the proof-gated
 `stateless-connect git-upload-pack` path and supports `ls-refs`, `fetch`,
 shallow/deepen, tags, sideband, and the bounded filters `blob:none`,
 `blob:limit=<n>[kmg]`, `tree:<depth>`, `object:type={tag,commit,tree,blob}`,
-full-SHA-1 `sparse:oid`, and repeated/combine intersections. It accepts Git's
+full-SHA-1 `sparse:oid`, and repeated/combine intersections.
+
+It accepts Git's
 `thin-pack` and `ofs-delta` request options but emits a self-contained,
 non-delta pack until an external-base proof is implemented. Stateful `connect`,
 receive-pack takeover, `packfile-uris`, `object-info`, `ref-in-want`,
@@ -46,7 +53,9 @@ The layered cold-clone optimization uses classic helper fetch to
 reuse authenticated pack bodies and indexes. Git sends capabilities before filter
 options, so that optimization cannot assume an unfiltered request. Classic
 capsule fetch retains the same parsed filter AST and invokes the canonical
-upload-pack planner for filtered, shallow, and hidden-ref-constrained requests. The helper installs
+upload-pack planner for filtered, shallow, and hidden-ref-constrained requests.
+
+The helper installs
 filtered packs with `.promisor` markers; Git still owns partial-clone remote
 configuration. An unsupported filter fails closed instead of returning a
 complete pack. Footer-only discovery must load visibility before planning and
@@ -55,8 +64,9 @@ reject changed captured ref positions rather than mixing generations.
 Direct installation stages every member before exposing any pack, verifies
 the downloaded index union against the authenticated visible-object proof,
 and checks captured ref and peeled tips. Repeated objects and identical packs
-are deduplicated for proof and installation, respectively. A checkpoint-only
-candidate is ineligible when newer ref transactions exist. Native connectivity
+are deduplicated for proof and installation, respectively.
+
+A checkpoint-only candidate is ineligible when newer ref transactions exist. Native connectivity
 remains required when physical packs retain extra unreachable objects. Git's
 [single keep-file contract](https://github.com/git/git/blob/v2.50.1/connected.c)
 selects an installed pack containing every requested
@@ -68,8 +78,9 @@ direct installer cannot bypass admission or acquire separate tickets per layer.
 
 The helper session owns one Git runtime across wire and classic fetch. On EOF,
 protocol error, or cancellation it finishes or drops active operation contexts,
-then awaits runtime shutdown before exiting Tokio. Shared response-pack
-producers may outlive a cancelled waiter, but not their helper process. A lost
+then awaits runtime shutdown before exiting Tokio.
+
+Shared response-pack producers may outlive a cancelled waiter, but not their helper process. A lost
 producer or cache-reader lease cancels its child work and drains cleanup before
 holder-checked release; lease release must not race an unfinished writer.
 
@@ -77,7 +88,9 @@ An unfiltered fresh fetch of exact visible ref targets may plan directly from
 the proof's complete per-ref closure. Negotiated, shallow, filtered, tag-expanded,
 and arbitrary-object requests retain bounded traversal. Pack generation batches
 the default operation object bound for range coalescing while preserving the
-existing aggregate byte budgets. Locator batches use bounded read-ahead scans
+existing aggregate byte budgets.
+
+Locator batches use bounded read-ahead scans
 when their request density or active SST fan-out makes one ordered pass cheaper
 than independent SlateDB point lookups. Sparse batches retain the exact-key
 path, and every scan falls back to exact gets if it would read beyond the

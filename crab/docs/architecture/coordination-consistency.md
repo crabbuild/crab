@@ -2,12 +2,14 @@
 
 ## Overview
 
-Crab achieves consistency on object storage without any server or database.
-The coordination module implements distributed locking, compare-and-swap (CAS)
-loops, heartbeat renewal, and pipelined commit — all using only S3 conditional
-write primitives.
+Two writers want to update `main`. The [ref lease](../../../crates/crab-coordination/README.md)
+serializes the writers. A conditional write checks that the expected state
+still holds when the writer publishes.
 
-Source: `crates/crab-cli/src/coordination/`
+![The writer verifies Git and file dependencies before attempting a conditional ref update. A conflicting tip requires reconciliation.](../../../diagram/crab-write/conditional-ref.svg)
+
+Follow [current Capsule publication](../../../crates/crab-write/docs/publication.md).
+The pipelined manifest example below describes the separate manifest path.
 
 ## Design Principle: Immutable Data, Mutable Pointers
 
@@ -35,7 +37,7 @@ are short-TTL leases stored in the configured object store:
 The key grammar and shipped-client transition are normative in
 [Canonical Object Storage Layout V1](object-storage-layout.md#lock-namespaces).
 
-```
+```text
 Path:    {repo_prefix}/locks/{full_ref}/lock
 Content: { "holder": "pid-{pid}-{nanos}-{seq}", "expires_at": <unix_timestamp> }
 ```
@@ -46,11 +48,11 @@ and ignored after the hard cutover.
 
 ### Lock Lifecycle
 
-```
+```text
 1. Acquire:
    PUT locks/refs/heads/main/lock (PutMode::Create)
    Body: { "holder": "pid-123-1714000000000000000-0", "expires_at": now + TTL }
-   
+
    If object exists and not expired → CasConflict (another push in progress)
    If object exists and expired → CAS-update the same object to the new holder
 
@@ -60,7 +62,7 @@ and ignored after the hard cutover.
 3. Release:
    CAS-update locks/refs/heads/main/lock to { holder, expires_at: 0 }
    only if the holder still matches
-   
+
 4. Crash recovery:
    Before the ref-journal active marker, the lock expires after TTL.
    After that marker, the visible journal edit proves the holder finished its
@@ -87,11 +89,11 @@ Source: `crates/crab-coordination/src/push_lock.rs`
 The heartbeat module renews push locks periodically to prevent expiry during
 long uploads:
 
-```
+```text
 Every {interval} seconds:
   GET lock → verify holder matches our UUID
   PUT lock with extended expires_at (CAS via If-Match)
-  
+
   If holder doesn't match → lock was stolen → abort push
 ```
 
@@ -106,13 +108,13 @@ Source: `crates/crab-cli/src/coordination/heartbeat.rs`
 
 The generic CAS loop is used for all mutable object updates (manifests, refs):
 
-```
+```text
 for attempt in 0..MAX_ATTEMPTS:
   1. GET {path} → (current_value, etag)
      (or default if not found)
-  
+
   2. mutate(&mut current_value)
-  
+
   3. Conditional PUT with If-Match: {etag}
      ├── 200 OK → done
      └── 412 Precondition Failed (CAS conflict)
@@ -137,7 +139,7 @@ Source: `crates/crab-cli/src/coordination/cas.rs`
 
 The pipelined commit module orchestrates the atomic commit phase of a push:
 
-```
+```text
 1. CAS update pack-list manifest (add new pack entry)
 2. CAS update shard-list manifest (add new shard entry)
 3. CAS update commit-graph summary (append new commits)
@@ -166,7 +168,7 @@ Source: `crates/crab-cli/src/coordination/pipelined_commit.rs`
 
 ### Two Pushers to the Same Ref
 
-```
+```text
 Pusher A                    S3                    Pusher B
 ─────────                   ──                    ─────────
 Upload xorbs ──────────►                          Upload xorbs ──────────►

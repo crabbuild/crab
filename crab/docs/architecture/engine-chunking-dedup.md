@@ -2,12 +2,14 @@
 
 ## Overview
 
-The engine module implements content-defined chunking (CDC), three-tier
-deduplication, xorb packing, and the local staging area. It is the core data
-processing pipeline that transforms file content into deduplicated, compressed
-chunks ready for upload.
+Suppose the first and last pieces of a file are identical. Crab stores
+the bytes once and records both positions in the reconstruction recipe.
 
-Source: `crates/crab-cli/src/engine/`
+![The recipe reads chunks A, B and A again. Both A entries refer to the same stored bytes.](../../../diagram/crab-xet/recipe.svg)
+
+Follow [chunking and packing](../../../crates/crab-xet/README.md) and
+[local staging](../../../crates/crab-staging/README.md) before tracing
+[the CLI pipeline](../../../crates/crab-cli/src/engine/).
 
 ## Content-Defined Chunking (CDC)
 
@@ -17,7 +19,7 @@ Crab uses Gearhash-based CDC from xet-core. A rolling hash scans the input
 byte stream and declares chunk boundaries when the hash matches a specific bit
 pattern:
 
-```
+```text
 For each byte position P:
   hash = rolling_hash(window ending at P)
   if hash & MASK == 0:
@@ -62,7 +64,7 @@ Source: `crates/crab-cli/src/engine/adaptive_threshold.rs`
 During the clean filter and push pipeline, each chunk is classified into one
 of three tiers:
 
-```
+```text
 ┌─────────────────────────────────────────────────────────┐
 │  Class A (Existing): chunk already on remote            │
 │    → skip entirely (no pack, no upload)                 │
@@ -99,7 +101,7 @@ Chunks from the same source file are kept together within a xorb (run
 continuity). A run break is only allowed after accumulating at least 1 MiB.
 Dedup is accepted only when savings exceed 25% of the run's size.
 
-```
+```text
 Parameters:
   TARGET_XORB_SIZE = 64 MiB
   MIN_RUN_SIZE = 1 MiB
@@ -117,7 +119,7 @@ During push, staged chunks are fed into `XorbBuilder`, which keeps chunks from
 the same source file together when possible and seals xorbs at the configured
 target size:
 
-```
+```text
 File bytes → GearhashChunker → XorbBuilder → Xorb bytes
 ```
 
@@ -127,7 +129,7 @@ Source: `crates/crab-cli/src/storage/xorb/builder.rs`, `crates/crab-cli/src/git/
 
 Crab pointer blobs are small (~200 bytes) text files stored in Git's ODB:
 
-```
+```text
 version https://crab.build/spec/v1
 file-hash 7c1f2a3b4d5e6f...  (blake3, 64 hex chars)
 size 10737418240
@@ -153,7 +155,7 @@ written locally during clean and read during push.
 
 ### Layout
 
-```
+```text
 .crab/staging/
 ├── segments/
 │   ├── current.seg          Append-only segment file
@@ -164,7 +166,7 @@ written locally during clean and read during push.
 
 ### Segment File Format
 
-```
+```text
 ┌──────────┬──────────┬──────────┬─────┐
 │ Frame 0  │ Frame 1  │ Frame 2  │ ... │
 └──────────┴──────────┴──────────┴─────┘
@@ -212,7 +214,7 @@ truth for already-uploaded chunk data is the on-disk xorb cache.
 
 ### Lifecycle of a Staged Chunk
 
-```
+```text
  git add                git push (steps 1–12)           step 13
  ─────────              ──────────────────────           ───────
  clean filter           classify → pack → upload         post_success_cleanup
@@ -246,7 +248,7 @@ Source: `StagingAreaReadOnly::retire_file` in
 Immediately before retirement, the same `post_success_cleanup` pass warms
 the on-disk xorb cache with every xorb this push uploaded:
 
-```
+```text
 ~/.cache/crab/xorbs/{hex}        keyed by CacheKey::Xorb(hash)
 ```
 

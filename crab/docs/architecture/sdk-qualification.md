@@ -1,23 +1,33 @@
 # SDK qualification inputs and evidence
 
-Current SDK Cargo features are `remote`, `files`, `publish`, `local`, and
-`service`. The former `content`, `write`, and `managed` feature names were
-renamed to `files`, `publish`, and `service`. Historical commands and reports
-below retain the feature names used by their recorded source revision.
+Use the [SDK manifest](../../../crates/crab-sdk/Cargo.toml) for current features.
+The evidence below keeps the names and results from each revision.
 
-This record accompanies `crab-sdk.md`. The delivery inventory in
-`sdk-capabilities.json` covers all 48 section-8 cells: 45 implemented contracts
-and three explicit 1.0 exclusions. Its generated Markdown view is
-`sdk-capabilities.md`. Inventory validation proves API and test discovery, not
-execution or backend qualification. The chronological implementation evidence
-below records intermediate states; current-head CI artifacts supersede those
-states for release decisions.
+| Recorded name | Current feature |
+| --- | --- |
+| `content` | `files` |
+| `write` | `publish` |
+| `managed` | `service` |
+
+The [delivery inventory](sdk-capabilities.md) covers 48 cells in
+[the design](crab-sdk.md). It records 45 implemented contracts, including
+explicit rejections, and three exclusions from 1.0.
+
+```text
+Inventory    → Are the API and tests present?
+Test report  → Which combinations actually passed?
+Release gate → Does this build have the required evidence?
+```
+
+Use the current build's CI artifacts for release decisions.
 
 At `ca8c60759c9`, native capsule access with bucket credentials and a repository
 prefix has live isolated S3-compatible proof: ordinary/LFS/Xet reads, direct
 writes and recovery, local workflows, and native HTTP Git. Linux and macOS live
 lanes pass; Windows reads and recovery pass but cleanup failures prevent its
-write/local cases from qualifying. Credentialed AWS/GCS/Azure and real managed
+write/local cases from qualifying.
+
+Credentialed AWS/GCS/Azure and real managed
 service qualification remain outstanding. The SDK is not fully qualified.
 Implemented inventory cells include explicit rejection contracts for unsupported
 operations; they do not represent 45 supported end-to-end features.
@@ -33,6 +43,7 @@ not reaching child tools. Those are historical failures, not current behavior.
 The SDK now captures only `v2/root` through the shared capsule reader. It pins
 native Git visibility, pointer catalogs and matching optional browse indexes;
 legacy-only repositories fail and corrupt native authority is never bypassed.
+
 Initialization, local pack transfer, file/ref publication and durable recovery
 use native capsule owners. Remote tokens use version 6, local push tokens use
 version 4, and the executable storage handshake requires version 2. Existing
@@ -54,7 +65,9 @@ The isolated S3-compatible service uses disposable test credentials and its own
 bucket/data directory. It is not a credentialed AWS run against an existing user
 repository. The live read test validates ordinary, LFS and Xet bytes and ranges;
 the three live local workflows include the 1 GiB stage → commit → push → independent
-eager clone → dehydrate/hydrate cycle. The native recovery test checkpoints the
+eager clone → dehydrate/hydrate cycle.
+
+The native recovery test checkpoints the
 repository and removes the retired mutable coordinator before a fresh process
 reconciles from immutable evidence. No bucket-wide GC was run.
 
@@ -65,7 +78,9 @@ Local evidence under this worktree's external qualification directory includes
 `sdk-native-inventory.log` (48 discoverable capability cells),
 `sdk-native-architecture.log`,
 `sdk-native-shared-publication.log`, `sdk-native-live-content.log`,
-`sdk-native-live-refs.log` and `sdk-native-live-local-round-trip.log` and `sdk-native-live-local-selection-final.log`. The SDK workflow now
+`sdk-native-live-refs.log` and `sdk-native-live-local-round-trip.log` and `sdk-native-live-local-selection-final.log`.
+
+The SDK workflow now
 runs for PRs to `crab-v2` and exercises native publication, receipt and budget
 owners alongside existing sibling checks. Local logs are not hosted CI artifacts;
 new-head CI, packaging and cross-platform jobs must still complete.
@@ -75,7 +90,9 @@ The dependency boundary is deliberate: metadata-only consumers enable
 explicitly. Existing CLI, server, gateway and VFS consumers retain hydration.
 The optional opening admission charges constructor reads while retained object
 readers use the plain origin, preventing expired request budgets from poisoning
-later reads. Sibling gateway/auth-server compilation and shared reader tests
+later reads.
+
+Sibling gateway/auth-server compilation and shared reader tests
 cover the changed factory argument. Filesystem storage remains read-capable but
 cannot execute conditional publication, as required by the provider contract.
 Git's documented porcelain rejection status proves failure; its distinct remote
@@ -85,7 +102,11 @@ The committed web sources also pass production Next.js build, typecheck, lint
 (no errors), all ten web tests and rendered link validation in an isolated source
 copy on the workspace volume. Link validation covers 398 HTML pages and 4,307
 fragments (`sdk-native-web-*.log`). The prior missing-build link-check failure is
-resolved. Repository metadata exposes no configured SDK provider secrets or
+resolved.
+
+### Repository metadata
+
+Repository metadata exposes no configured SDK provider secrets or
 managed fixture variables, and no runner with the `sdk-managed` label is
 registered. Organization secret/variable listings now return HTTP 403, so their
 availability is unknown; opt-in live-backend jobs cannot be qualified here.
@@ -94,12 +115,15 @@ The follow-up dependency audit reproduced legacy lookup through the shared
 current-state file-index opener used by clean/filter/hydration and term/store
 clients. That opener now captures only native catalogs and treats a missing root
 as no bindings, without reading manifests, journals or acceleration indexes.
+
 The absent-root regression proves one root request and unchanged remote inventory;
 native scoped lookup, pinned pages and concurrent close/abandonment remain covered.
 Explicit caller-captured snapshot APIs for other consumers retain their existing
 contracts; SDK paths do not use them for protocol selection. The standalone
 manifest view helper shipped in `v1.2.4` now supplies its captured snapshot
-explicitly. Native view hydration pins the catalog from the same source capture;
+explicitly.
+
+Native view hydration pins the catalog from the same source capture;
 neither path recaptures authority during reconstruction. All 28 lookup tests and
 237 reader tests pass. The retired checkpoint test no longer needs the reader's
 direct SlateDB dev-dependency: the lockfile removes only that dependency edge,
@@ -109,7 +133,9 @@ The released manifest fsck audit (`v1.2.4`) also requires explicit snapshot
 authority. Its unchanged positive regression reproduced a false missing-index
 finding after default lookup retirement; supplying that snapshot restores the
 audit without widening native lookup. All 37 store-backed fsck tests, 57 clean
-tests and six hydration-batch tests pass. Clean fast-path fixtures now commit
+tests and six hydration-batch tests pass.
+
+Clean fast-path fixtures now commit
 native catalog bindings while retaining their binding-plus-shard checks.
 The compatible CLI rebuild and repeated isolated RustFS content/local tests also
 pass, including the 1 GiB stage/commit/push/clone/hydrate cycle
@@ -121,17 +147,23 @@ metadata protocols coexist. Preparation now selects the same native authority as
 validation, scoped views and capsule verification, including corrupt-root rejection.
 All 107 protected-helper tests pass (`sdk-native-protected-authority-after.log`),
 including native verification/commit/retry, scoped hidden-object rejection and
-filtered view reconstruction. The HTTP receiver additionally maps the new
+filtered view reconstruction.
+
+The HTTP receiver additionally maps the new
 serialization error without discarding its source; its three local fault tests
 pass (`sdk-native-http-caller-faults.log`). Strict all-target Clippy passes for
 SDK, remote, reader, metadata and protected-helper crates
 (`sdk-native-native-closure-clippy.log`); architecture, feature graphs, capability
 discovery and SDK Python checks also pass after the lookup retirement.
 
+### CI and performance baselines
+
 CI run [40080053263](https://github.com/crabbuild/crab/actions/runs/40080053263)
 passed the SDK contract/package job and Linux/macOS/Windows/current-stable tests. The
 package artifact proves four external consumer profiles and five expected
-compile failures against Rust 1.97. Its performance baseline failed before any
+compile failures against Rust 1.97.
+
+Its performance baseline failed before any
 measurement because the example still requested `repository/manifest`; it now
 uses native capture and catalog lookup. HTTP fault jobs exposed the missing
 serialization match arm. Those fixes and the remaining matrix require new-head
@@ -141,7 +173,9 @@ CI run [40085023320](https://github.com/crabbuild/crab/actions/runs/40085023320)
 at `55b0fb9bb4a` passes all eight non-opt-in SDK jobs, including packaging,
 Linux/macOS/Windows/current-stable tests, live RustFS, HTTP publication faults
 and shared publication/recovery. Its package artifact verifies four external
-consumer profiles and five required compile failures. The controlled release
+consumer profiles and five required compile failures.
+
+The controlled release
 benchmark verifies five cold/warm pairs for 1 GiB: SDK medians are 3.05 seconds
 cold and 0.63 seconds warm, with peak process-tree RSS of 418 MiB. Origin traffic
 matches the shared core: 33 cold requests and 12 warm requests. This is RustFS
@@ -151,6 +185,7 @@ Broader Linux/macOS protocol CI then reproduced two hydration failures. Their
 shared fixture invoked the retired manifest publisher; an authority probe
 confirmed a successful push with no `v2/root`. The fixture now uses the product
 capsule initializer/publisher and requires native authority without a manifest.
+
 All 88 command hydration tests pass, retaining reconstruction, disk-cache reuse,
 cancellation, typed failures and destination-preservation assertions
 (`sdk-native-command-hydration-before.log`,
@@ -162,11 +197,14 @@ reintroduced. New-head protocol CI must confirm the fixture migration.
 The ordinary Git HTTP fixtures execute Git's `http-backend`; they are not proof
 of the native Crab server. A separate opt-in test now runs the public SDK test
 binary against the actual Crab HTTP router/receive stack and real RustFS.
+
 The server host verifies that the SDK test executed exactly once, that its
 reported commit is the committed native ref, and that no manifest was created.
 This keeps server crates out of the SDK dependency graph. The local run passes,
 as does strict SDK/server all-target Clippy (`sdk-native-http-round-trip.log`,
-`sdk-native-http-clippy.log`). The original 1 GiB direct-storage and ordinary,
+`sdk-native-http-clippy.log`).
+
+The original 1 GiB direct-storage and ordinary,
 LFS and Xet content qualification remains separate from this HTTP Git check.
 Both client and server runtimes drain before assertions; the owned object
 service stops after verification. The existing native HTTP RustFS suite also
@@ -178,7 +216,11 @@ All eight non-opt-in SDK jobs pass at `229808789c0`
 Its RustFS artifact records one passed, zero failed and zero ignored tests for
 each selected live case, including native HTTP. Read-only example transport
 records 40 GETs and zero writes. The prebuilt 1 GiB local cycle peaks at 1.21 GiB,
-below its 2 GiB limit, and cleanup passes. The read-performance artifact passes
+below its 2 GiB limit, and cleanup passes.
+
+### Read performance evidence
+
+The read-performance artifact passes
 five cold/warm pairs with medians of 6.78/0.76 seconds and 457 MiB peak RSS;
 paired SDK/core latency ratios are 0.999/1.025 with identical origin traffic.
 Artifact source `31a0eae1732` is GitHub's merge of that head into `33f8e6c360d`.
@@ -192,16 +234,20 @@ remote writes, restart recovery and all three local workflows. Configure
 `CRAB_SDK_TEST_S3_BUCKET`, `CRAB_SDK_TEST_S3_ACCESS_KEY_ID` and
 `CRAB_SDK_TEST_S3_SECRET_ACCESS_KEY` secrets, the optional
 `CRAB_SDK_TEST_S3_SESSION_TOKEN` secret, and the existing `AWS_REGION` variable.
+
 Use an exclusive empty general-purpose bucket in a commercial AWS region that
 has never enabled versioning, so fixture deletions cannot retain old versions.
 The identity needs bucket versioning/list access and fixture object read/write/
 delete access. Preflight rejects populated or versioned buckets before writes.
-Tests remove repository objects. Workflow cleanup rejects unrelated keys,
+Tests remove repository objects.
+
+Workflow cleanup rejects unrelated keys,
 deletes explicitly listed shared `.crab/` and run-owned recovery objects after
 clients exit, and checks that the bucket is empty. The explicit local client
 also carries session tokens through its isolated child environment. This lane
 has no live AWS evidence yet; its functional reports include Cargo descendants
 and do not establish runtime-only memory limits.
+
 All three local workflows pass after the credential-fixture change. A live
 RustFS cleanup rehearsal removes eight retained shared objects and verifies zero
 remaining objects. Thirteen guard cases cover preflight rejection, unrelated
@@ -221,17 +267,21 @@ The expanded native HTTP content test then reproduced eager clone returning
 Crab/LFS pointers. SDK worktrees now register the validated Crab process for
 both filters, stage exact committed configuration before the first smudge, and
 run the existing post-checkout hydration command before publishing a destination.
+
 Direct/managed clones also record their known content URL in private local
 settings; an absent committed `crab.toml` no longer leaves filters unconfigured.
 Committed project settings retain their existing precedence. HTTP large-content
 proof uses that committed direct URL and matching bucket credentials.
 
+### Missing payloads and delayed filters
+
 Injecting a missing xorb exposed a separate shared delayed-filter defect:
 queued reconstruction errors fell through to inline processing of Git's empty
 retry input, producing a successful zero-byte file. The queue now distinguishes
 an unknown path from a failed queued read atomically, and dispatch propagates
-the original error. Git's
-[documented delayed-filter contract](https://git-scm.com/docs/gitattributes/2.30.0)
+the original error.
+
+Git's [documented delayed-filter contract](https://git-scm.com/docs/gitattributes/2.30.0)
 requires empty retry input and error status on failed content. The public
 `PrefetchQueue::take_result` helper shipped in `v1.2.4`; its unknown-path error
 contract remains intact through the same result owner. This preserves a public
@@ -241,8 +291,9 @@ The packet regression fails before the queue fix and passes afterward, including
 correct framing of the following request. The actual HTTP/RustFS test verifies
 exact Crab/Xet and LFS content, clean status, Git fsck, lazy pointers while content
 is missing, eager failure without a published destination, and direct content
-clone without a committed project file. Adjacent local
-SDK tests (41), filter tests (58), queue tests (5), command hydration tests (88),
+clone without a committed project file.
+
+Adjacent local SDK tests (41), filter tests (58), queue tests (5), command hydration tests (88),
 untrusted-driver checks and strict SDK/remote all-target Clippy pass locally
 (`sdk-native-http-content-*.log`, `sdk-delayed-smudge-{before,after}.log`).
 New-head hosted and cross-platform checks remain required for these follow-ups.
@@ -251,7 +302,9 @@ New local LFS publication required another correction. The staged pointer and
 payload were valid, but native SDK push did not upload the local LFS object and
 returned `NotFound`. Preparation now freezes exact SHA-256/size-verified payloads,
 binds their body digests into version-6 recovery tokens and checkpoints them
-under the native plan. Resume reloads those bounded artifacts; dry-run does not
+under the native plan.
+
+Resume reloads those bounded artifacts; dry-run does not
 write remote objects. Git blob discovery uses the shared pointer classifier,
 so ordinary empty Git blobs cannot become LFS dependencies.
 
@@ -259,10 +312,12 @@ The real RustFS regression passes stage/commit, unchanged remote inventory on
 dry-run, token resume after deleting the local payload cache, and independent
 eager-clone byte verification. The 16 MiB payload crosses multipart part
 boundaries and uses a configured LFS cache path.
+
 Shared tests cover corrupted snapshots, zero-size imported pointers, durable
 recovery and protected staging. Streamed LFS uploads now begin and complete
 through the storage facade; the raw origin handle bypassed protected routing and
 inventory. Multipart completion records the verified body digest and length.
+
 Verification receipts are rebuilt for canonical objects after promotion and
 are not staged as unreachable cache objects. The protected service regression
 also verifies, commits and retries a mixed Git/Xet/LFS capsule and reads exact
@@ -274,7 +329,11 @@ fixture because an ordinary Git-only checkout tries to initialize remote storage
 before selecting any pointers. The same failure reproduces locally against an
 unreachable endpoint. Hydration now validates configuration first and defers
 provider/auth setup until verified local recovery leaves content to fetch;
-all 89 command hydration regressions pass. The native HTTP Linux fixture also
+all 89 command hydration regressions pass.
+
+### Native HTTP on Linux
+
+The native HTTP Linux fixture also
 fails its lazy-clone operation; the retained SDK error omitted its source chain.
 That test now retains the diagnostic chain. New-head CI remains required for
 both fixes and for cross-platform LFS publication qualification.
@@ -282,7 +341,9 @@ both fixes and for cross-platform LFS publication qualification.
 Cancellation after multipart initiation reproduced a missing terminal cleanup
 operation. The shared publication owner now awaits the admitted LFS object's
 completion or abort before returning cancellation; it admits no further object
-and cannot publish a ref. This follows the SDK's owned-cleanup contract without
+and cannot publish a ref.
+
+This follows the SDK's owned-cleanup contract without
 dropping a known S3/GCS upload handle. Cancellation latency includes draining
 the current object. The deterministic observer regression passes alongside all
 14 non-opt-in capsule-preparation tests (`sdk-lfs-cancel-{before,after}.log`).
@@ -296,8 +357,9 @@ publishes it through the SDK (`sdk-empty-http-{before,after}.log`).
 The `cb9961e088a` [1 GiB performance artifact](https://github.com/crabbuild/crab/actions/runs/40107811251/artifacts/12565776452)
 passes five cold/warm pairs on Linux x86_64. SDK medians are 2.84/0.63 seconds,
 with a 420 MiB peak process-tree RSS. Paired SDK/core latency ratios are
-0.888/0.843, with identical request counts (33/12) and response bytes. Its source
-is CI merge `3598b20b2f20`, combining this head with base `33f8e6c360d`.
+0.888/0.843, with identical request counts (33/12) and response bytes.
+
+Its source is CI merge `3598b20b2f20`, combining this head with base `33f8e6c360d`.
 These paired results measure SDK overhead on that runner; separate hosted runs
 do not establish a before/after performance improvement.
 
@@ -305,12 +367,16 @@ At `cb9961e088a`, six non-opt-in SDK jobs pass; the native HTTP and Windows
 configuration-fixture jobs fail. The native HTTP diagnostic identifies the LFS
 smudge path. An isolated global LFS driver reproduces the same clone failure
 locally: the untrusted-command guard disabled the approved local process because
-it also evaluated a shadowed global value. It now normalizes Git's canonical
+it also evaluated a shadowed global value.
+
+It now normalizes Git's canonical
 keys to their effective last value before applying the existing policy, following
 the [Git configuration precedence contract](https://git-scm.com/docs/git-config).
 The regression checks approved/unapproved final values; the complete native
 HTTP/LFS fixture also passes with the shadowed driver. The host fixture now
 supplies that global configuration explicitly for all platforms.
+
+### Windows checkout failures
 
 Windows still fails the ordinary eager configuration clone after lazy provider
 admission. Its source chain is now retained. Running that same configuration
@@ -322,7 +388,9 @@ The `74fb25fbee2` hosted diagnostic reaches `git ls-files` and reports
 `error launching git: The system cannot find the path specified`. The private
 Git alias hard-linked the Windows installation wrapper away from its relative
 payload. The [upstream wrapper contract](https://gitforwindows.org/git-wrapper.html)
-requires its installation context. Private discovery now forwards to the exact
+requires its installation context.
+
+Private discovery now forwards to the exact
 selected path through the compatible Crab executable; `git-forward` is required
 by the handshake. An adjacent-support-file Unix wrapper also reproduces the
 failure before the fix. Forwarding runs before dotenv and CLI initialization,
@@ -331,10 +399,14 @@ preserving the selected credentials and all three standard streams.
 The SDK launcher now owns the process group/job rather than only its direct
 child. A deterministic cancellation regression previously hung on pipes retained
 by a descendant; it now drains before returning. Seven local-tool tests and
-four compatible-executable tests pass locally. Windows runtime proof remains
+four compatible-executable tests pass locally.
+
+Windows runtime proof remains
 required. The native HTTP fixture passes in Linux CI at `74fb25fbee2`; its later
 1 GiB local cycle fails with `LimitExceeded` at push, below the memory threshold.
-That cycle passes locally against a fresh bucket. Repeating CI's order locally
+That cycle passes locally against a fresh bucket.
+
+Repeating CI's order locally
 reproduces `dependency verification exceeds file bytes`: the earlier HTTP test
 published chunks that staging reused without retaining their payload locally.
 The SDK prepared only new local xorbs and omitted those origin-only chunks.
@@ -342,8 +414,9 @@ The SDK prepared only new local xorbs and omitted those origin-only chunks.
 Local preparation now reads reused locations from the committed staging recipe,
 verifies origin xorb framing, payload digest and identity, and checks each chunk
 before reconstructing the exact file. The existing native builder verifies the
-committed file hash and prepares the complete publication dependency set. Its
-immutable uploader retains an existing valid encoding rather than overwriting
+committed file hash and prepares the complete publication dependency set.
+
+Its immutable uploader retains an existing valid encoding rather than overwriting
 it. Origin reads share the capture's aggregate request/byte admission; neither
 limits nor corruption checks are relaxed. Verified parsers are reused within
 the preparation to avoid fetching the same origin xorb for every occurrence.
@@ -353,6 +426,9 @@ mixed Xet/LFS recovery, exact independent eager-clone bytes and unchanged dry-ru
 inventory (`sdk-shared-chunks-small-after.log`). The seeded 1 GiB local cycle also
 passes in 336.25 seconds, followed by verified owned-bucket cleanup
 (`sdk-shared-chunks-large-after.log`, `sdk-shared-chunks-fixture-after.log`).
+
+### Parser regressions
+
 Three focused tests prove parser reuse, corrupt-payload rejection and preservation
 of admission already consumed during capture (`sdk-reused-xorb-contracts.log`).
 These debug results establish correctness on isolated S3-compatible storage;
@@ -363,7 +439,9 @@ At `49563dc15d7`, focused checks pass: 64 SDK library tests (one explicitly igno
 ordinary command), seven local-tool tests and four compatible-executable tests.
 Strict SDK/remote all-target lint, minimal remote/content compilation, all ten
 dependency feature profiles, formatting and the 48-cell inventory check pass
-(`sdk-final-*.log/json`). The compatible CLI is rebuilt through `make install`.
+(`sdk-final-*.log/json`).
+
+The compatible CLI is rebuilt through `make install`.
 The `74fb25fbee2` architecture job separately rejects the new production
 `crab-remote` → `crab-lfs` edge: verified native publication uses the existing
 LFS upload owner, while the architecture allowlist omits that edge. Updating
@@ -372,7 +450,9 @@ that baseline requires explicit approval under `AGENTS.md`; it remains unchanged
 A further shutdown regression reproduces cancellation hanging after the tool
 parent exits while a descendant retains its pipes. Tool completion now keeps
 cancellation active through communication draining, then stops the same owned
-tree before returning. The regression covers both a waiting and an exited
+tree before returning.
+
+The regression covers both a waiting and an exited
 parent; a public SDK test also proves `Client::close` drains a pending local
 status operation after the selected Git wrapper exits. All seven tool tests,
 11 local-edit tests and lifecycle tests pass, alongside strict SDK/remote lint
@@ -384,8 +464,9 @@ jobs pass ([run 40118036830](https://github.com/crabbuild/crab/actions/runs/4011
 The [RustFS artifact](https://github.com/crabbuild/crab/actions/runs/40118036830/artifacts/12570527999)
 records ten selected live cases with one pass and zero failures/ignored tests
 each. Native HTTP, the seeded 1 GiB cycle and cleanup pass; the prebuilt local
-cycle peaks at 1.24 GiB against its 2 GiB limit. The
-[read-performance artifact](https://github.com/crabbuild/crab/actions/runs/40118036830/artifacts/12569908572)
+cycle peaks at 1.24 GiB against its 2 GiB limit.
+
+The [read-performance artifact](https://github.com/crabbuild/crab/actions/runs/40118036830/artifacts/12569908572)
 passes five cold/warm pairs at 2.99/0.63 seconds and 427 MiB peak RSS, with paired
 SDK/core ratios 0.931/0.830 and identical origin traffic. Artifact source
 `6f957e867c3` is GitHub's merge of this head into `33f8e6c360d`.
@@ -396,11 +477,15 @@ fails `hydration_failure_reports_new_head`: its ordinary-only fixture returns
 call. Real hydration correctly avoids provider setup without pending content.
 The fixture now supplies an invalid configured URL, making hydration fail
 deterministically after Git advances HEAD, independently of cloud credentials.
+
 Its existing failed-hydration/new-HEAD assertions are unchanged. Selecting the
 actual compatible CLI locally reproduces the original failure and passes with
 the corrected fixture (`sdk-pull-hydration-real-{before,after}.log`); direct CLI
 checks also prove ordinary no-op success and invalid-URL rejection. New-head
 Windows proof remains required; shared publication and packaging were queued.
+
+### Pull tests and log review
+
 All eight pull tests, strict SDK all-target lint and pinned workflow lint pass
 with the corrected fixture (`sdk-pull-hydration-fixture-*.log`).
 Platform and current-stable commands now use Cargo's `--no-fail-fast` so one
@@ -409,10 +494,12 @@ failed test target cannot hide later targets; any failure still fails the job.
 A log audit of the passing `18d7cd03d93` publication job finds three metadata
 commands selecting zero tests: their modules require the `storage` feature.
 The other publication/CLI tests pass, but those empty selections are not proof.
+
 A dedicated metadata step now enables `storage` and uses the existing
 qualification runner to require exactly three native-plan tests, 14 shared
 receipt tests and one restart-recovery test, with no failures or ignored cases.
 It retains JSON reports whose fixture digests bind the defining test sources.
+
 Running the exact workflow block locally passes all 18 checks; replaying the
 original featureless selection is rejected (`sdk-metadata-feature-*.log`,
 `sdk-metadata-empty-selection.json`). Test assertions and metadata code are
@@ -430,26 +517,35 @@ on macOS arm64 and Windows x86_64. The harness pins official RustFS 1.0.3 assets
 by SHA-256, isolates inherited provider selectors, creates a fresh loopback
 server and bucket, and verifies object/multipart cleanup before stopping it.
 Prebuilt tests and examples cover read-only ordinary/LFS/Xet content, remote
-writes/ref rejection, restart recovery and three local workflows. Each case
-must execute exactly once; local cases retain the existing 2 GiB process-tree
+writes/ref rejection, restart recovery and three local workflows.
+
+Each case must execute exactly once; local cases retain the existing 2 GiB process-tree
 RSS limit. The large local cycle stages both 1 GiB Xet and 32 MiB LFS content,
 checks that Git stored an LFS pointer, then verifies complete bytes through an
-independent eager clone. Linux retains its existing Docker/native HTTP lane.
+independent eager clone.
+
+Linux retains its existing Docker/native HTTP lane.
 Hosted macOS/Windows transfer reports remain required for this addition.
 The local macOS rehearsal passes all eight SDK cases; the mixed large cycle
 takes 258.74 seconds with 1.15 GiB peak RSS, and the read guard records 40 reads,
-zero writes and zero proxy failures. AWS CLI's paginator omits per-page
+zero writes and zero proxy failures.
+
+AWS CLI's paginator omits per-page
 `KeyCount`, so cleanup checks aggregated `Contents`. A separate live cleanup
 rehearsal seeds one object and one incomplete multipart upload, removes both,
 and verifies bucket removal (`sdk-native-cleanup-rehearsal.json`). Four harness
 regressions, the SDK script suite, strict changed-test Clippy, formatting and
 pinned workflow lint pass. These worktree checks do not replace hosted reports.
 
+### Scale tests and feature profiles
+
 The additional scale case publishes a native tree containing 10,000 ordinary
 4 KiB files, removes its source checkout and pack, and verifies ordered SDK
 pagination plus every streamed archive entry. Default finite traversal limits
 still reject oversized work; explicit larger limits permit the complete
-archive. The minimal remote profile and all-feature read siblings pass locally.
+archive.
+
+The minimal remote profile and all-feature read siblings pass locally.
 The native RustFS case passes in 6.42 seconds including fixture creation, at
 33 MiB process-tree RSS; owned-bucket cleanup passes (`sdk-large-tree-*.log/json`).
 This is path/tree qualification using repeated bytes, not a throughput result.
@@ -460,12 +556,16 @@ Hosted evidence at `d1e0b2a98c5` now confirms the metadata gate executes
 ([artifact](https://github.com/crabbuild/crab/actions/runs/40126916143/artifacts/12573559803)).
 Its source `0cc993a8d25` is GitHub's merge into `33f8e6c360d`. The
 [macOS native artifact](https://github.com/crabbuild/crab/actions/runs/40126916143/artifacts/12573901824)
-passes all eight then-selected live cases and cleanup. The mixed large cycle
+passes all eight then-selected live cases and cleanup.
+
+The mixed large cycle
 uses 1.21 GiB RSS against its 2 GiB limit. The
 [Windows artifact](https://github.com/crabbuild/crab/actions/runs/40126916143/artifacts/12574870653)
 passes native reads and initialization preservation; five write/local cases
 fail during S3 deletion in fixture cleanup, with native RustFS returning server
-errors. Restart recovery separately fails when its test syncs a read-only file
+errors.
+
+Restart recovery separately fails when its test syncs a read-only file
 handle. The fixture now opens that handle for writing, preserving its durable
 token assertion; production fetch/integration persistence already uses writable
 handles and directory sync is Unix-only. Windows remains unqualified.
@@ -475,7 +575,9 @@ single/bulk deletion through AWS CLI before running SDK cases. Bulk responses
 must confirm each key and contain no per-key errors: locked `object_store`
 uses `DeleteObjects` even for a single-key SDK deletion by default. The four
 upload/delete combinations preserve a retained sibling while pruning nested
-keys. They pass in an owned native service, and 24 script
+keys.
+
+They pass in an owned native service, and 24 script
 tests pass (one explicit skip), including rejected bulk acknowledgements
 (`sdk-bulk-preflight-*.log/json`, `sdk-bulk-siblings-preflight-live.json`). Failures retain sanitized
 diagnostics; native storage work uses a shorter owned temporary directory and
@@ -486,21 +588,29 @@ The minimum-Git audit reproduces local opening failure with Git 2.30.9:
 `--path-format` requires 2.31. Git paths now resolve against the queried working
 directory. The same real-Git run reproduces execution of disabled hooks/filters:
 2.30 ignores `GIT_CONFIG_COUNT`. Scoped policy now uses Git's parameter encoding,
-preserving inherited values and exact native filename units. A Git round-trip
+preserving inherited values and exact native filename units.
+
+A Git round-trip
 test covers quotes, exclamation marks, newlines, Unicode and Unix non-UTF-8 bytes.
 Pointer discovery also rejects the newer object-type filter. Its canonical path
 now batches type/size queries in bounded groups, replacing per-object metadata
 subprocesses while retaining pointer classification and payload verification.
 
+### Git object formats
+
 Older Git may reject SHA-256 HTTP clone before creating a repository. On clone
 failure only, advertised object IDs can establish the unsupported format while
 preserving the original error. Healthy clones add no request. The empty HTTP
 fixture follows Git's selected branch: Git 2.30 does not advertise unborn HEAD;
-the 2.31 protocol adds that feature. Direct capsule clones retain their captured
+the 2.31 protocol adds that feature.
+
+Direct capsule clones retain their captured
 native HEAD contract. All 44 local/HTTP tests and eight tool tests pass under
 2.30.9, including the unchanged hook/filter assertions. All nine native RustFS
 cases also pass locally with that Git: the mixed large cycle takes 274.91 seconds
-at 1.15 GiB RSS, backend preflight and cleanup pass. Current-Git HTTP tests,
+at 1.15 GiB RSS, backend preflight and cleanup pass.
+
+Current-Git HTTP tests,
 strict SDK/remote lint, 23 script tests (one explicit skip), formatting and pinned
 workflow lint pass (`sdk-min-git-*.log/json`). Linux CI now builds checksum-pinned
 Git 2.30.9 and selects these local, direct-storage and actual native HTTP gates.
@@ -514,7 +624,9 @@ verifies both the selected canonical directory and commit (`sdk-path-cr-*.log`).
 At `ca8c60759c9`, the
 [macOS native artifact](https://github.com/crabbuild/crab/actions/runs/40133023479/artifacts/12576082594)
 passes all nine selected cases, backend preflight and cleanup. Its source
-`8c8b2b29377` is GitHub's merge of that head into `33f8e6c360d`. The 10,000-file
+`8c8b2b29377` is GitHub's merge of that head into `33f8e6c360d`.
+
+The 10,000-file
 case completes in 12.08 seconds; the mixed large cycle uses 1.23 GiB RSS against
 the 2 GiB limit. The read guard confirms 40 GETs, zero writes and zero proxy
 failures. This artifact predates the additional bulk-delete preflight checks.
@@ -525,8 +637,9 @@ passes restart recovery, both read cases and initialization preservation. Five
 write/local cases still fail during cleanup, and AWS CLI cleanup independently
 returns server errors. Shorter data paths did not resolve the failure. Native
 RustFS logs `remove_dir` failures with an uncategorized error kind but no OS code;
-the underlying cause remains unproven. The
-[release read artifact](https://github.com/crabbuild/crab/actions/runs/40133023479/artifacts/12576547405)
+the underlying cause remains unproven.
+
+The [release read artifact](https://github.com/crabbuild/crab/actions/runs/40133023479/artifacts/12576547405)
 passes five 1 GiB cold/warm pairs: SDK medians 2.82/0.61 seconds, 418 MiB peak SDK
 RSS, paired SDK/core ratios 0.940/0.820 and identical origin traffic. This is
 isolated RustFS evidence, not credentialed cloud performance or a historical
@@ -538,8 +651,11 @@ passes the current-Git read/write/recovery, large-tree, HTTP and local cases.
 Its minimum-Git reports identify 2.30.9 and execute 44 local/HTTP tests, eight
 tool tests, three live local workflows and the actual native HTTP case, with
 zero failures or ignored tests. Both large local cycles remain below 2 GiB;
-the hosted cleanup step passes. The
-[package artifact](https://github.com/crabbuild/crab/actions/runs/40133023479/artifacts/12576956708)
+the hosted cleanup step passes.
+
+### Package and gateway checks
+
+The [package artifact](https://github.com/crabbuild/crab/actions/runs/40133023479/artifacts/12576956708)
 also passes: 18 archives, four external consumer profiles and five required
 compile failures. These artifacts share source `8c8b2b29377`.
 Shared publication, HTTP fault recovery and CLI caller steps also pass at that
@@ -551,8 +667,9 @@ The gateway write-soak failure is also present at the unchanged `crab-v2` base
 retains 0.776928 of early throughput; SDK head `55b0fb9bb4a` retains 0.777382.
 Both runs have zero failed writes or missing acknowledgements. The required
 0.800000 retention gate remains unchanged; this is an existing gateway
-performance issue, not evidence of passing performance qualification. All
-eight non-opt-in SDK jobs and the full protocol workflow pass at `1a7b3604d94`
+performance issue, not evidence of passing performance qualification.
+
+All eight non-opt-in SDK jobs and the full protocol workflow pass at `1a7b3604d94`
 ([SDK](https://github.com/crabbuild/crab/actions/runs/40087763473),
 [protocol](https://github.com/crabbuild/crab/actions/runs/40087763461)).
 The same gate fails at `9f36dd82363` with 0.776021 throughput retention and
@@ -604,7 +721,9 @@ all-target compilation passes (`sdk-rebase-check.log`).
 Main's storage stream framing validation now rejects short/long bodies and
 wrong response ranges before LFS validation, preserving `StorageError::CorruptObject`.
 The first LFS run reports one stale assertion expecting only the LFS hash-error
-variant (`sdk-rebase-lfs.log`). The regression now checks the exact responsible
+variant (`sdk-rebase-lfs.log`).
+
+The regression now checks the exact responsible
 error variant and object identity: hash mismatches remain LFS errors, and framing
 failures retain the storage path. All 45 object-store tests pass
 (`sdk-rebase-lfs-final.log`). Range pinning also reuses main's validator predicate,
@@ -614,6 +733,7 @@ The completed protocol job on `cc06501e35d` fails its direct CRC-error assertion
 Shared-flight completion can retain an Arc of the original error, returning
 `SharedRead` depending on scheduling. Main already checks the nested CRC cause
 and exact object ID in both sibling CRC regressions; the rebase retains that fix.
+
 The original job log is `ci-protocol-cc065.log`. This is not evidence that the
 new head has passed CI.
 Both focused CRC regressions pass (`sdk-rebase-crc.log`,
@@ -663,20 +783,26 @@ The shared owner rejects root, duplicate and overlapping byte paths, groups
 edits by ancestor, creates missing directories and prunes empty directories after
 deletion while retaining an empty root. It accepts mode/OID values rather than
 file bodies, so it is not yet the streamed file preparation boundary.
+
 The native HTTP integration passes (`sdk-tree-edit-http.log`), including fetch-based
 checks that both the deleted file and its empty parent tree are absent. Strict
 remote/HTTP library-and-test Clippy passes (`sdk-tree-edit-clippy.log`). Executable
 mode selection is retained by the HTTP adapter; no new dedicated mode test is
-claimed by that original run. The extended native HTTP fixture now uploads an
+claimed by that original run.
+
+The extended native HTTP fixture now uploads an
 executable through Git, edits it through HTTP on a proposal branch, fetches into
 a fresh bare repository and verifies both mode `100755` and the edited bytes
 (`sdk-tree-mode-http.log`). That integration passes. The Rust 1.91 object tests
-pass (`sdk-tree-batch-tests-final.log`). The execution
-fixture applies four edits under two byte-distinct prefixes, reads only the root
+pass (`sdk-tree-batch-tests-final.log`).
+
+The execution fixture applies four edits under two byte-distinct prefixes, reads only the root
 and one existing child tree, retains an untouched executable entry, and verifies
 the resulting child entries and OIDs. Insertion tests cover duplicate,
 overlapping, root and non-UTF-8 byte paths. Multi-file HTTP upload still uses its
-older recursive builder. The shared implementation adds about 30 non-test lines
+older recursive builder.
+
+The shared implementation adds about 30 non-test lines
 over the former single-path owner; that growth pays for one-pass batching, which
 avoids rereading shared ancestors and never needs to fetch newly encoded trees.
 Strict remote/HTTP library-and-test Clippy passes after the batch change
@@ -694,10 +820,13 @@ sets `source: None`, preserving its intended local synthetic failure. Logs:
 Shared `crab-git::pack_writer` now constructs full-object SHA-1 packs from sized
 readers through a 64 KiB buffer, preserving collision-detecting checksums and
 typed backend errors. Output limits include the trailer; cancellation is checked
-between input chunks. HTTP generated-object publication consumes the writer
+between input chunks.
+
+HTTP generated-object publication consumes the writer
 inside its existing drained blocking worker, using the existing 2 GiB limit.
 This removes the additional compressed-pack allocation; HTTP input objects
 remain in memory, and SDK `prepare_commit` is still absent.
+
 All six focused Rust 1.91 tests pass (`sdk-stream-pack-tests.log`), including
 native Git index/verification, exact limits, length mismatches, cancellation,
 short output writes and original I/O errors. Native HTTP push/file edits and
@@ -710,7 +839,9 @@ tree reading, tree encoding and object hashing from `crab-remote::objects`.
 The former server implementations are removed; HTTP actor normalization and
 synthetic-email policy remain in the server. Reads still use the caller's
 budgeted operation, and callers still validate and bound tree entries before
-encoding. No new dependency or storage/publication path is introduced. This
+encoding.
+
+No new dependency or storage/publication path is introduced. This
 extracts existing mechanics for SDK commit preparation; it does not implement
 the public `prepare_commit` API or streamed content edits.
 The HTTP merge-method regression and native-push/file-edit integration pass
@@ -723,7 +854,9 @@ ordered parents and exact message bytes. It validates header delimiters and
 four-digit timezone representability; timestamps are signed Git seconds.
 The existing HTTP actor normalization and trailing-newline policy remain above
 the shared encoder. Gitoxide's locked timestamp writer permits two hour digits
-and valid minutes, which supplies the offset bound. Two Rust 1.91 tests verify
+and valid minutes, which supplies the offset bound.
+
+Two Rust 1.91 tests verify
 distinct identity/time round trips, exact parent/message preservation, native
 Git hash agreement and rejection of header injection (`sdk-commit-encoding.log`).
 HTTP merge and file-edit/publication integration tests also pass
@@ -742,7 +875,9 @@ The same-token concurrency regression executes a prepared request concurrently
 with the public resume API using one serialized recovery identity. A caller
 that encounters the held operation lease receives a pre-commit conflict; any
 successful outcomes and later read-only reconciliation identify the same
-transaction. No retry loop is added. A missing historical transaction previously
+transaction.
+
+No retry loop is added. A missing historical transaction previously
 surfaced as NotFound; it now preserves the token as Indeterminate. The regression
 seeds an unresolved intent and proves resume neither recreates scratch nor
 advances its ref. Other malformed or inaccessible evidence retains typed errors.
@@ -751,7 +886,9 @@ All 40 SDK unit tests pass on Rust 1.91 (`sdk-resume-tests.log`), and strict
 write/content library and test Clippy passes (`sdk-resume-clippy.log`). The
 RustFS smoke passes in 5.00 seconds (`sdk-resume-rustfs.log`): separate processes
 initialize, prepare/save/drop, resume execution, recover while indexing, advance
-refs, and recover historical commitment. Child PATH and GIT_EXEC_PATH contain
+refs, and recover historical commitment.
+
+Child PATH and GIT_EXEC_PATH contain
 no tools. This is a small S3-compatible fixture, not full provider/performance
 qualification. New commit/content preparation and its resumption remain absent.
 
@@ -759,19 +896,24 @@ Mutation execution and reconciliation now pass the caller's selected read limits
 to the readiness reopen. Previously those reads silently used defaults. A
 regression applies a one-request limit independently to execution and recovery:
 both preserve the committed receipt and report pending readiness, then ordinary
-reconciliation proves readiness with the same transaction identity. The test
-fails before the fix and passes afterward on Rust 1.91; strict SDK write/content
+reconciliation proves readiness with the same transaction identity.
+
+The test fails before the fix and passes afterward on Rust 1.91; strict SDK write/content
 library and test Clippy also passes. This does not establish aggregate mutation
 accounting: receipt reads and catalog maintenance still need separate proof.
 
 The earlier claim that SDK catalog repair invokes Git for missing kind sidecars
 was incorrect. Both callers of the private collector always disabled kind
 population; the Git-spawning branch was unreachable. That branch and its unused
-boolean are removed. Publication continues to accept absent kind sidecars and
+boolean are removed.
+
+Publication continues to accept absent kind sidecars and
 leaves them absent; the canonical remote reader resolves object metadata. The
 catalog integration fixture now exercises both present and absent kind sidecars,
 checks their preservation, and checks exact kinds, sizes and byte-identical
-commit/tree/blob reads after publication. Both catalog cases and all eight
+commit/tree/blob reads after publication.
+
+Both catalog cases and all eight
 generation tests pass (`sdk-catalog-optional-kinds-final.log` and
 `sdk-catalog-optional-kinds.log`). This closes a fixture coverage gap,
 not a previously reachable executable dependency. Full SDK no-Git qualification
@@ -789,7 +931,9 @@ The `write` feature exposes lazy `Client::initialize_remote(locator, head)`
 requests. The canonical `crab-write::initialize` owner validates fully qualified
 branch HEADs, creates metadata roots conditionally and adopts valid existing
 roots without changing refs or HEAD. The SDK applies a finite owner deadline
-and tracks cancellation/shutdown. Initialization owns no leases or database
+and tracks cancellation/shutdown.
+
+Initialization owns no leases or database
 sessions; an interrupted conditional root create can complete remotely and a
 later initialization safely adopts it. It never creates a bucket or invokes Git.
 Filesystem development stores support these conditional creates, while ref
@@ -797,7 +941,9 @@ publication remains unsupported there.
 
 The shared owner's missing-layout HEAD and nonempty LIST could straddle a
 concurrent initializer. It now rechecks and validates canonical ownership before
-rejecting that prefix. A deterministic store hook reproduces the false corruption
+rejecting that prefix.
+
+A deterministic store hook reproduces the false corruption
 on the preceding implementation (`sdk-initialize-race-before.log`); all five
 owner tests pass after the fix. The original delayed-list fixture did not expose
 the race because InMemory captures its listing before the delay; it was replaced.
@@ -815,11 +961,13 @@ Rust 1.91, including filesystem initialization, laziness, unchanged incompatible
 prefixes, adoption after descriptor-only interruption and bounded timeout/close.
 `sdk-initialize-rustfs.log` records the five-process smoke passing: the first
 process initializes and reads an empty remote with Git absent from PATH, then
-the existing four processes verify ref mutation and historical recovery. The Git
-pack fixture still seeds commit content through shared owners; public streamed
+the existing four processes verify ref mutation and historical recovery.
+
+The Git pack fixture still seeds commit content through shared owners; public streamed
 commit preparation is not implemented. `sdk-initialize-clippy.log` records strict
-SDK/write library and test lint passing with write/content features. The lockfile
-adds only the existing async-trait dependency for the owner's test store hook.
+SDK/write library and test lint passing with write/content features.
+
+The lockfile adds only the existing async-trait dependency for the owner's test store hook.
 `sdk-initialize-cli.log` records all 30 CLI initialization regressions passing
 through the updated shared owner.
 Full aggregate initialization accounting and backend/platform qualification
@@ -830,8 +978,9 @@ remain open, alongside the other unfinished SDK phases.
 The `write` feature now exposes validated atomic ref batches, owned preparation,
 execution outcomes, versioned recovery tokens and read-only reconciliation.
 Tokens bind physical placement, repository prefix, ordered edits and policy,
-request digest, a UUIDv7 operation nonce and the derived plan ID. Explicit
-credential cache namespaces are not used as durable placement. Filesystem
+request digest, a UUIDv7 operation nonce and the derived plan ID.
+
+Explicit credential cache namespaces are not used as durable placement. Filesystem
 stores retain canonical placement for reconciliation but reject publication
 before lease admission because `object_store` 0.14.1 rejects `PutMode::Update`.
 
@@ -839,6 +988,7 @@ before lease admission because `object_store` 0.14.1 rejects `PutMode::Update`.
 read the receipt even while `open_remote` returns `Indexing`. Repository-level
 reconciliation additionally verifies the selected prefix. Neither repairs
 receipts/catalogs nor treats missing proof or current ref equality as a result.
+
 Execution uses the shared plan/ref/GC lease owners, opaque prepared artifacts,
 nonce-bound journal attribution and generation maintenance. Public read workers
 keep their existing deadline behavior; mutation workers retain terminal evidence
@@ -849,18 +999,23 @@ cover token tampering and deserialization, deadline outcome retention, exact
 remote bytes, atomic rejection after a competing writer, and historical recovery
 after refs change, plus rejection of a rewind without explicit force-with-lease.
 Delayed receipt lookup previously ignored cancellation, preventing timely close
-(`sdk-ref-reconcile-cancel-before.log`). Reconciliation now cancels that read-only
+(`sdk-ref-reconcile-cancel-before.log`).
+
+Reconciliation now cancels that read-only
 future. Shared plan admission had the same gap while holding an operation lease;
 its regression fails before the fix (`sdk-plan-admission-cancel-before.log`) and
 all nine publication tests pass afterward (`sdk-plan-admission-cancel-after.log`),
 including reacquiring the released lease. Mutation snapshot reads use the same
-pre-publication cancellation boundary inside the lease scopes. Mutation workers
-and actual writes still drain rather than being dropped.
+pre-publication cancellation boundary inside the lease scopes.
+
+Mutation workers and actual writes still drain rather than being dropped.
 `sdk-public-ref-write-rustfs.log` records a passing live test:
 an independent Git fixture seeds a fresh isolated prefix, then four processes
 with Git absent from PATH execute a tag create, recover its committed/pending
 outcome while a generation owner blocks catalog maintenance, delete the tag,
-and recover the original transaction after compaction. The client persists its
+and recover the original transaction after compaction.
+
+The client persists its
 token before execution. This exercises public SDK methods without a source
 checkout; initial seeding still uses shared owners, not public initialization.
 
@@ -868,7 +1023,9 @@ checkout; initial seeding still uses shared owners, not public initialization.
 filesystem/native-read test passing with `write,content`; three ignored
 fixture/live tests are not counted. Strict SDK library/test lint passes for
 `write` and `write,content` (`sdk-public-ref-write-clippy.log` and
-`sdk-public-ref-write-content-clippy.log`). The normal dependency gate now checks
+`sdk-public-ref-write-content-clippy.log`).
+
+The normal dependency gate now checks
 the write profile and requires its shared owners without CLI/server dependencies;
 all four profiles pass (`sdk-public-ref-feature-boundaries.log`). Cargo.lock only
 adds SDK edges to existing workspace owners and pinned serde/UUID packages.
@@ -901,7 +1058,9 @@ run nor inventory validity promotes unqualified capabilities.
 
 Manifest CAS retains both fields of the storage `UpdateVersion` through its
 existing read and update. Previously it reconstructed an ETag-only token,
-discarding the version required by GCS. A private manifest reader now preserves
+discarding the version required by GCS.
+
+A private manifest reader now preserves
 the complete token; the public ETag return and persisted snapshot format are
 unchanged, with no additional storage read. Ref-journal heads and push locks
 already preserve both fields and require no parallel implementation change.
@@ -931,7 +1090,9 @@ manifest lost-response qualification remains open.
 The shared journal outcome boundary now distinguishes proven commitment from
 an indeterminate marker attempt, retaining transaction identity and the source
 error. HTTP maps indeterminate outcomes to transport failure without per-ref
-rejection. Direct CLI journal publication consumes the same classification.
+rejection.
+
+Direct CLI journal publication consumes the same classification.
 The CLI previously labeled uncertain markers `transient`, allowing its optional
 automatic integration retry to replay them; it now emits `indeterminate` with
 `retryable: false` and calls for durable evidence reconciliation.
@@ -959,14 +1120,18 @@ This is implementation evidence, not a completed phase-2 qualification.
 HTTP currently supplies `allow_non_fast_forward: false` and prevents deleting
 the default branch. CLI can permit force or an expected-ref lease, subject to
 administrator policy. Moving the HTTP validator wholesale would change CLI
-semantics. The shared operation must receive validated caller policy, while
+semantics.
+
+The shared operation must receive validated caller policy, while
 Git validation remains in `crab-git` and durable journal mechanics remain in
 `crab-write`. The existing shared lease helpers alone do not satisfy this
 boundary or the phase-2 requirement to remove duplicated lifecycle code.
 
 The next implementation must also account for the CLI's initial-manifest
 publication branch before its journal path. A journal-only extraction cannot
-claim all CLI publication uses the shared lifecycle. Tests of the extracted
+claim all CLI publication uses the shared lifecycle.
+
+Tests of the extracted
 path must enter both callers, cover initial and existing repositories, and
 exercise policy rejection, changed-base dependency validation, marker
 uncertainty and post-commit repair failure. No new runtime or test result is
@@ -975,15 +1140,18 @@ claimed by this audit.
 The first follow-through extracts direct plan admission into
 `crab-remote::publication::with_plan`: its renewing operation lease encloses
 both the durable-attempt check and the execution callback. Native mirror push
-now calls that owner instead of assembling the check and lease itself. The
-existing managed-authority branch remains outside direct admission. This adds
+now calls that owner instead of assembling the check and lease itself.
+
+The existing managed-authority branch remains outside direct admission. This adds
 the metadata `storage` feature to publication; it does not add the local-index
 or remote-index feature, a Git executable dependency, or a new lockfile package.
 
 `sdk-plan-owner.log` records seven shared publication tests passing on Rust
 1.91.0, including a new test that writes an unresolved intent through the first
 callback, refuses a second callback, and reacquires the operation lease after
-rejection. This proves admission and cleanup, not committed same-token
+rejection.
+
+This proves admission and cleanup, not committed same-token
 concurrency or the remaining complete publication lifecycle.
 `sdk-plan-owner-cli.log` records all 26 native-push unit tests passing through
 the updated caller, including unresolved-plan refusal before ref admission.
@@ -992,6 +1160,7 @@ the updated caller, including unresolved-plan refusal before ref admission.
 on Rust 1.91.0. `concurrent_same_plan_commits_once` enters `with_plan`, holds the
 first callback open while a competing execution attempts admission, and then
 commits through `with_leases` and `crab-write::journal::commit_edits` with plan attribution.
+
 The competitor receives lease contention without entering its callback; a
 later retry receives `PlanAlreadyAttempted`. Read-only receipt lookup binds
 the resulting transaction, the current snapshot contains exactly one journal
@@ -1018,7 +1187,9 @@ This moves preparation mechanics, not HTTP authorization or branch protections.
 CLI preparation and the complete shared commit/recovery lifecycle remain open.
 The added normal dependencies are existing Git/remote-reader owners and their
 hash/object types; the lockfile adds four existing workspace edges without
-changing package versions. Default `crab-remote` features remain empty. The
+changing package versions.
+
+Default `crab-remote` features remain empty. The
 publication feature now includes remote-index support for committed visibility.
 The new error/options boundary increases code size while removing the HTTP
 implementation; it makes caller policy explicit rather than inheriting HTTP's
@@ -1048,8 +1219,9 @@ prefixes resolved the test setup error; no guard or assertion was weakened.
 metadata and visibility-evidence upload sequence. Preparation retains its exact
 validated ref updates privately; callers cannot replace the plan, pack or
 visibility map, and upload accepts no second ref-update list. HTTP consumes the
-resulting journal edits and pack entries through this owner. Dependency proof
-now runs inside `Prepared::upload` before any immutable upload, using the bound
+resulting journal edits and pack entries through this owner.
+
+Dependency proof now runs inside `Prepared::upload` before any immutable upload, using the bound
 layout, validated pointer set, admitted snapshot and caller-selected limits.
 Authorization/lifecycle revalidation, snapshot checks and journal commit
 remain in the caller. Upload alone never changes refs and may leave unreferenced
@@ -1072,7 +1244,9 @@ The dependency step adds the existing `crab-read` owner to the publication
 feature without introducing new package versions. The HTTP push regression
 now first sends a valid Git graph containing an LFS pointer with absent content,
 requires rejection with no refs or uploaded pack objects, and then successfully
-publishes ordinary Git content. `sdk-shared-dependencies-http.log` records three
+publishes ordinary Git content.
+
+`sdk-shared-dependencies-http.log` records three
 local receive/fault tests passing. `sdk-shared-dependencies-live.log` records the
 same native push fixture passing against a fresh RustFS prefix. Five dependency
 owner tests pass on Rust 1.91 (`sdk-shared-dependencies-owner.log`), including
@@ -1083,7 +1257,9 @@ missing Crab/LFS content, corruption, invalid batches, and cancellation.
 Preparation now checks that its supplied layout uses the reader's exact
 in-process transport and repository/global prefixes before reading graph proof.
 The prepared result retains that layout privately; upload no longer accepts a
-replacement store or destination. `RemoteGitRepository::matches_store_layout`
+replacement store or destination.
+
+`RemoteGitRepository::matches_store_layout`
 compares transport handles and both prefixes, without exposing raw storage or
 treating an application namespace string as proof of physical placement.
 HTTP supplies its admitted layout when preparing the request.
@@ -1093,6 +1269,7 @@ or provider identity comparison across independently constructed clients.
 Ref/snapshot and authorization revalidation before commitment remain required.
 The owner regression covers matching clones and mismatched repository prefix,
 global prefix and transport (`sdk-prepared-placement-owner.log`, Rust 1.91).
+
 `sdk-prepared-placement-http.log` records three local receive/fault tests
 passing; two live tests were not executed in that run.
 `sdk-prepared-placement-pulls.log` records the merge-method regression passing,
@@ -1116,7 +1293,9 @@ merge-method regression passing. These checks do not qualify SDK writes.
 The uploaded artifact result is opaque and borrows its validated preparation
 and admitted snapshot. Its consuming `commit` method performs the reader
 freshness check and calls the shared journal owner using the retained placement,
-edits and packs. HTTP can no longer replace those values between upload and
+edits and packs.
+
+HTTP can no longer replace those values between upload and
 commit. Authorization, archive status, HEAD policy, leases and post-commit
 readiness remain above this boundary; complete lifecycle extraction is open.
 
@@ -1137,7 +1316,9 @@ publication check. No public SDK mutation is exercised by these tests.
 Opaque uploaded artifacts now accept the journal owner's `CommitOptions`, so
 planned publication preserves attribution rather than constructing unplanned
 options at the final boundary. HTTP supplies its existing TTL/cancellation;
-direct mirror and CLI callers already supply this owner type. Reusing it keeps
+direct mirror and CLI callers already supply this owner type.
+
+Reusing it keeps
 one commit path, with no extra storage request, dependency or persistent format.
 Planned callers still hold `with_plan` outside their ref leases and GC fences.
 
@@ -1145,6 +1326,7 @@ Planned callers still hold `with_plan` outside their ref leases and GC fences.
 dependency checks, upload and attributed commitment. HTTP generation maintenance
 compacts its journal; the remote reader verifies the exact file bytes and receipt
 lookup retains the transaction identity. Same-plan admission then rejects replay.
+
 The existing local HTTP fault matrix also passes. This proves the owner binding,
 not the still-missing public SDK token or fresh-process/scoped-GC qualification
 with referenced content.
@@ -1157,6 +1339,7 @@ publication selects `CommitOptions::with_plan`; ordinary CLI and HTTP commits
 use the same validation and namespace path without attribution. The separate
 plan entry point and context wrapper are removed. No release tag contains the
 removed API's introducing commit, and the owner crate is unpublished.
+
 Version-one persisted intent and receipt contracts are unchanged.
 `sdk-canonical-journal-owner.log` records ten journal and eight publication tests
 passing on Rust 1.91, including same-plan serialization and receipt proof.
@@ -1210,7 +1393,9 @@ target compilation with `gix-transport`; existing fixture warnings remain.
 That broader check exposed a missed mirror schema fixture: it still used format
 one and omitted the required nonce. The fixture now constructs format two, and
 the committed JSON schema requires `operation_nonce` and matches the current
-Rust descriptions. The original schema validation failure is retained in
+Rust descriptions.
+
+The original schema validation failure is retained in
 `sdk-mirror-nonce-schema.log`; the corrected validation passes in
 `sdk-mirror-nonce-schema-after.log`. All committed schemas match their generated
 Rust definitions (`sdk-mirror-nonce-schema-drift.log`). No assertions were relaxed.
@@ -1236,7 +1421,9 @@ Use an explicitly configured private bucket/container and a new prefix
 `sdk-qualification/v1/<source-sha>/<run-uuid>/<case>/`. Validate SHA and UUID
 components before constructing the prefix. Never adopt an existing prefix.
 Record created objects for cleanup; restrict cleanup to that exact owned case
-prefix. Never run bucket-wide GC. Keep external Git repositories read-only.
+prefix.
+
+Never run bucket-wide GC. Keep external Git repositories read-only.
 Generated checkouts, spool files and build artifacts live on the external
 Workspace volume in directories owned by the current run.
 
@@ -1345,26 +1532,33 @@ The `remote` feature now contains an internal operation tracker. Its two tests
 pass on Rust 1.91.0: dropping a request signals cancellation while close waits
 for worker cleanup, closed admission rejects new work, and typed error results
 survive the worker channel. The three value tests also pass with that feature.
+
 The tracker is now wired into an incomplete public filesystem client:
 `open_remote`, pinned refs, snapshot creation, raw blob reads, refresh and client close.
 Commit metadata, paginated trees and history now use the same tracked owner
 operations. SDK cursors bind repository identity, generation and commit, with
-owner traversal checks retained. The native-Git fixture verifies tree/history
+owner traversal checks retained.
+
+The native-Git fixture verifies tree/history
 continuation and rejects a cursor after a generation change even when the
 commit is unchanged. The Unix non-UTF-8 path extension also passes: Git's index
 creates the raw-byte tree entry without requiring the host filesystem to
 represent that name, and SDK tree/blob reads preserve it after source removal.
 Cursor serialization is not implemented.
+
 Owner operations finish before their worker returns; refresh creates a separate
 repository handle. All eight SDK tests pass on Rust 1.91.0, including a real
 filesystem-backed empty repository open and closed admission through retained
 handles. A native-Git pack fixture now proves raw bytes after deleting the
 source checkout and preserves old snapshot bytes after a ref/catalog update.
+
 That test exposed an owner gap: new operations reopened the latest catalog.
 Repository handles now capture the immutable catalog identity and operations
 reopen that exact checkpoint. The existing catalog-free publication path is
 unchanged. Expanded ref/reachability assertions and six owner operation
-regressions pass. All 17 owner repository-open tests pass after replacing the
+regressions pass.
+
+All 17 owner repository-open tests pass after replacing the
 old rejection assertion with the required immutable-catalog success contract.
 Cloud provider
 configuration, remaining read methods, full operation options/progress,
@@ -1383,7 +1577,9 @@ observations, not final packaging or cross-platform feature-closure proof.
 pinned repository/snapshot. The operation owns its limits for deadlines,
 budgets, accessors and batch admission. Default callers and caller-pinned
 publication snapshots still use their configured limits through the same
-constructor. Six focused operation tests pass, including warm-cache limits,
+constructor.
+
+Six focused operation tests pass, including warm-cache limits,
 deadline expiry, cancellation and shutdown cleanup. Formatting and whitespace
 checks pass. HTTP/CLI consumer proof and SDK-level lifecycle tests remain due.
 
@@ -1392,12 +1588,14 @@ delivered bytes in one body request, partial streams bind verification to a
 strong object version, and reads do not publish verification receipts. Final
 bytes are withheld until framing and full-file integrity are proven, so an
 HTTP Content-Length consumer cannot finish before observing corruption.
+
 Seven focused fault-injection tests pass on Rust 1.91.0, including one-body
 full reads, zero receipt writes, version-bound ranges, invalid bounds,
 corruption and incomplete framing. All 29 existing object-store regressions
 also pass, including selected-replica fallback and multipart integrity checks.
 All five focused HTTP LFS handler tests pass, including read-only downloads,
 corrupt-body failure, admission cleanup and existing upload/batch behavior.
+
 The native Git LFS push/clone smoke also passes with Git LFS 3.7.1 against the
 loopback HTTP server: a 10 MiB file uploads, clones and matches byte-for-byte.
 Generated repositories are isolated on the workspace volume, with the test
@@ -1408,10 +1606,13 @@ The Crab hydration owner has an unqualified exact-range writer API with
 caller-owned cancellation and lookup lifetime. It shares full reconstruction's
 output-size and destination-lifetime checks, while retaining chunk-only
 verification for ranges. The VFS-facing buffer API preserves clamping and now
-delegates to that path. The first hydration run passed 34 tests and failed the
+delegates to that path.
+
+The first hydration run passed 34 tests and failed the
 new pending-source cancellation test: Xet's writer join waited on a source
 future that did not observe cancellation. The read adapter now receives the
 operation token and cancels download admission, availability and chunk reads.
+
 All 35 hydration tests pass after that fix. The expanded pending-source test
 also passes for cancellation and drop through both range and full-file callers.
 The SDK's bounded stream bridge remains unimplemented.
@@ -1419,7 +1620,9 @@ The SDK's bounded stream bridge remains unimplemented.
 To reproduce, create an external standalone Cargo workspace with this manifest,
 replacing each `REPO` with the checkout location. Copy the workspace lockfile
 before resolving; compare every resolved dependency's name, version, source
-and checksum with that lockfile before compiling. Only the consumer root may
+and checksum with that lockfile before compiling.
+
+Only the consumer root may
 be new. Run Cargo metadata without `--locked` once to remove unused workspace
 members, then use `--locked` for the probe. Do not update the source lockfile.
 
@@ -1448,7 +1651,9 @@ The source-deleted filesystem fixture now exercises public SDK diff and blame
 against two real Git commits. It checks exact text replacement bytes and line
 coordinates, binary classification, complete first-parent line attribution,
 binary blame rejection, and rejection of a diff base outside the old snapshot's
-pinned roots. Both operations finish their shared owner operation before
+pinned roots.
+
+Both operations finish their shared owner operation before
 returning SDK-owned values. This establishes local wiring only; cloud,
 resource-limit, cancellation and performance qualification remain outstanding.
 
@@ -1464,14 +1669,18 @@ The SDK's Git-mode archive now uses the shared owner's explicitly closable
 HTTP ZIP consumers retain their current stream interface and traversal semantics.
 The SDK worker retains one queued entry plus one producer entry, bounded by the
 owner's object/aggregate limits, and observes the owner cancellation/deadline
-token while backpressured. It is registered with the same admission/tracker
+token while backpressured.
+
+It is registered with the same admission/tracker
 path as ordinary request workers. Tokio's locked channel contracts establish
 that cancelling a borrowed receive does not consume a message; terminal results
 remain on a separate oneshot until observed.
 
 Focused owner archive tests pass (3 tests): exact traversal semantics, cancelled
 stream finalization, and explicit close before/after the first entry without
-additional pack reads. The SDK suite passes (9 tests), including source-deleted
+additional pack reads.
+
+The SDK suite passes (9 tests), including source-deleted
 archive bytes with Unix raw paths, EOF, early close, drop, client shutdown with
 an unread stream, and a deadline expiring while the consumer is idle. Logs are
 `archive-reader.log` and `sdk-archive.log` in the external target directory.
@@ -1501,6 +1710,7 @@ pointers. With the source checkout removed, public SDK tests verify exact
 ordinary bytes, delivery chunk bounds, early close before/after consumption,
 deadline expiry with an idle receiver, client shutdown with unread archive and
 content streams, exact raw pointer reads, and explicit hydration rejection.
+
 The nine-test SDK remote suite passes (`sdk-content.log`). The rejection is an
 unfinished capability boundary, not completion of the planned content feature.
 
@@ -1515,6 +1725,7 @@ end-to-end performance evidence. No delivery phase or capability is promoted.
 ordinary `open_file`. Reversed bounds fail at construction; resolved file bounds
 reject overflow/past-EOF requests while allowing empty ranges through EOF.
 Commit, tree, history, diff, blame and archive reject range-bearing options.
+
 The source-deleted fixture compares varied binary bytes for whole, edge, empty,
 interior and chunk-boundary ranges. Both raw and streaming entry points reject
 invalid ranges, including `u64::MAX`. All ten SDK tests pass (`sdk-ranges.log`).
@@ -1539,7 +1750,9 @@ and the five inventory-verifier tests also pass for this increment.
 
 The incomplete `content` feature now connects `Snapshot::open_file` to
 `crab-lfs::LfsObjectStore::get_stream`. Standard LFS pointers produce logical
-bytes, while metadata-only builds still reject hydration. The same owner
+bytes, while metadata-only builds still reject hydration.
+
+The same owner
 operation holds the Git session through content EOF/error, charges declared
 logical output to its response budget before opening LFS storage, observes its
 cancellation/deadline during opening, delivery and backpressure, and preserves
@@ -1550,7 +1763,9 @@ The source-deleted fixture publishes a valid 192 KiB LFS object without a
 verification receipt. Public tests check exact full/range/empty-range bytes,
 invalid bounds, early close, idle deadline, client shutdown with unread LFS,
 same-size corruption, corrupt partial reads, truncated storage, missing objects,
-and absence of newly created verification receipts. All ten SDK tests pass with
+and absence of newly created verification receipts.
+
+All ten SDK tests pass with
 `remote,content` (`sdk-lfs.log`). This is focused filesystem wiring evidence,
 not the planned 32 MiB RustFS/live-cloud qualification.
 
@@ -1585,7 +1800,9 @@ The locked Tokio-util `TaskTracker::spawn_blocking` implementation acquires its
 tracking token before spawning and drops it after the job returns. A gated
 worker test proves session close remains pending after its join handle is
 dropped, rejects further work, and finishes only after the worker is released
-(`lfs-read-session.log`). An owner streaming test verifies that both full and
+(`lfs-read-session.log`).
+
+An owner streaming test verifies that both full and
 partial verification paths route jobs through the session. All 40 focused LFS
 object-store tests pass (`lfs-session-regressions.log`), including writes,
 receipts, multipart transfers, corruption and version-bound ranges.
@@ -1652,7 +1869,9 @@ Added SDK-owned `ReadLimits` and validated `ReadOptions::with_limits`.
 All fourteen aggregate dimensions map to the canonical Git operation budget;
 per-object safety bounds remain independent. Numeric defaults are documented
 in public field rustdoc and checked against explicit expected values and the
-owner defaults. Zero fields, zero duration, and overflowing duration are rejected
+owner defaults.
+
+Zero fields, zero duration, and overflowing duration are rejected
 before operation admission. Existing timeout/range selection remains independent.
 The source-deleted filesystem fixture now proves that warmed raw/blob file reads
 reject a one-byte response budget and that a later default-budget read succeeds.
@@ -1669,7 +1888,9 @@ Transport admission remains unresolved. Source audit found that
 before `Store` methods; `Store` retries below those charges. Cache-aware
 ObjectStore paths sometimes call `origin().inner()` directly. Locked
 `object_store` 0.14.1 additionally retries inside its HTTP client
-(`client/retry.rs`, `RetryConfig` and `send_retry`). A facade observer or a single
+(`client/retry.rs`, `RetryConfig` and `send_retry`).
+
+A facade observer or a single
 ObjectStore call counter cannot prove a bound on physical HTTP attempts.
 The eventual transport boundary must count retries, preserve typed rejection,
 prevent body overrun, and share the operation budget across Git and hydration
@@ -1680,8 +1901,9 @@ without charging one request twice. No transport coverage is claimed here.
 Added storage-owned `ReadAdmission` for GET/HEAD attempts. The wrapper sits
 under `Store` retries and on configured read routes, including raw `inner()`
 access. It reserves the advertised body length before payload polling, checks
-exact response framing, and preserves coalesced range reads. Reservations are
-conservative and are not refunded after failure or cancellation. Typed
+exact response framing, and preserves coalesced range reads.
+
+Reservations are conservative and are not refunded after failure or cancellation. Typed
 `ReadRejected` errors remain fatal through storage, cache and I/O wrappers;
 auth-message heuristics cannot relabel them. Writes and listings are unchanged.
 
@@ -1728,7 +1950,9 @@ reconstruction or retry implementation.
 The audit also exposed an unqualified no-shard-hint path:
 `StoreClient::resolve_file_index` opens the current `FileIndexLookupSession`
 and logs rather than returns close failures. An unscoped reader may write
-SlateDB checkpoints. SDK hydration must inject the existing bounded,
+SlateDB checkpoints.
+
+SDK hydration must inject the existing bounded,
 snapshot-bound, write-free `FileIndexLookupSession::for_snapshot` path and
 prove no-hint reads against the pinned repository inventory, including
 failures and zero write attempts. Current fixture proof covers shard hints;
@@ -1746,8 +1970,9 @@ fallback from stale hints, and explicitly closes it before Git finalization.
 search without opening SlateDB or reading a latest manifest. Initialization is
 lazy so valid hints avoid an index fetch. It enforces shard cardinality before
 reading index segments. The normal segment-reading implementation is shared;
-only the caller-specific limit error is checked above it. Hydrator composition
-retains its existing metadata cache, transport admission and shared resource
+only the caller-specific limit error is checked above it.
+
+Hydrator composition retains its existing metadata cache, transport admission and shared resource
 controls. This replaces the SDK's use of the current-state file-index opener;
 other owners that deliberately request current-state acceleration keep their
 existing contract.
@@ -1756,7 +1981,9 @@ Missing reconstruction recipes now preserve `ReadError::NotFound` through the
 Xet adapter. An indexed shard lacking its file is a typed corruption failure.
 Locked Xet 1.6.0 `retrieve_file_term_block` propagates adapter errors with `?`
 and treats `Ok(None)` as a past-EOF request; missing recipes must remain errors
-to avoid silent empty output. The owner regression now checks the typed cause
+to avoid silent empty output.
+
+The owner regression now checks the typed cause
 instead of a diagnostic substring. Invalid pinned hash parsing also retains
 its source as invalid-data I/O, classified as corruption by the SDK.
 
@@ -1792,7 +2019,6 @@ pending, complete physical transport/retry accounting, 1 GiB resource and
 performance gates, cloud backends and the remaining SDK phases. This increment
 does not establish the complete phase-one lifecycle or release gates.
 
-
 ## Pending origin cancellation and metadata parser drain
 
 The content admission adapter now observes its operation token while waiting
@@ -1815,7 +2041,9 @@ close waits for detached parsers before closing the reader or returning; the
 SDK already awaits this close before operation finalization. The parser
 regression occupies the only blocking worker, times out the parser's join,
 verifies close remains pending, then releases the worker and observes completion
-(`metadata-parser-drain.log`). The locked Tokio utility implementation acquires
+(`metadata-parser-drain.log`).
+
+The locked Tokio utility implementation acquires
 its task token before scheduling and releases it after the blocking closure
 returns. The added optional metadata dependency uses the existing workspace
 version; no dependency versions changed.
@@ -1827,19 +2055,21 @@ Surrounding validation passed: all 24 file-index lookup tests
 (`metadata-parser-drain-all.log`), all 15 SDK content-feature tests including
 the source-deleted native repository fixture (`sdk-parser-drain.log`), and both
 cancellation/deadline cases in the owner fixture. Formatting, whitespace, all
-48 inventory cells and five inventory-verifier tests passed. The file-index-only
-configuration retains the previously recorded unrelated dead-code warning.
+48 inventory cells and five inventory-verifier tests passed.
+
+The file-index-only configuration retains the previously recorded unrelated dead-code warning.
 The small production increase owns cancellation at the existing transport
 boundary and parser lifetime at the existing lookup session; neither introduces
 an alternative reconstruction or lookup implementation.
-
 
 ## Unobserved SDK worker failures at client close
 
 `Client::close` now returns `Result<()>`. After worker and Git-runtime drain it
 reports the first unobserved worker failure since the previous completed close.
 The retained diagnostic is bounded to one error; this is not an exhaustive error
-history. Ordinary drop cancellation is ignored only when it has no secondary
+history.
+
+Ordinary drop cancellation is ignored only when it has no secondary
 cleanup error. Errors already received by an operation/stream future are not
 reported again. The diagnostic is consumed after all asynchronous cleanup so
 cancelling close does not lose it at a later await.
@@ -1847,7 +2077,9 @@ cancelling close does not lose it at a later await.
 The previous worker discarded a failed oneshot send. It also lost an error when
 send succeeded immediately before an unread receiver was dropped. Workers now
 retain failed deliveries, while receiver drop closes admission to the oneshot
-then takes any completed result. Locked Tokio documentation and implementation
+then takes any completed result.
+
+Locked Tokio documentation and implementation
 establish that close prevents later successful sends and `try_recv` observes a
 preceding send/close without spurious failure, including the already-consumed
 case. SDK callers were updated to observe close's result; no released SDK API
@@ -1865,17 +2097,20 @@ The metadata-only remote configuration also passed all 17 tests
 (`sdk-unobserved-close-remote.log`). Formatting, whitespace, capability inventory
 and its five verifier tests passed. The SDK directory remains untracked in this
 uncommitted implementation, so Git numstat does not include it; the runtime is
-305 lines including tests. The production increase is the bounded diagnostic
+305 lines including tests.
+
+The production increase is the bounded diagnostic
 slot and the two delivery paths that feed it. Public operation cancellation,
 progress, identity and the remaining phase-one/full-plan gates remain open.
-
 
 ## Public cancellation and absolute deadlines
 
 SDK-owned `Cancellation` and `OperationOptions` now expose shared caller
 cancellation, an absolute monotonic deadline and validated aggregate limits.
 Repository open, refs, refresh and snapshot take operation options directly;
-file/metadata/archive reads use `ReadOptions::with_operation`. `ReadOptions` is
+file/metadata/archive reads use `ReadOptions::with_operation`.
+
+`ReadOptions` is
 now Clone rather than Copy because it owns the shared control handle. Existing
 callers explicitly clone reused options. Ref results check their returned names,
 SHA-1 IDs and entry count against response/entry limits before copying entries.
@@ -1883,7 +2118,9 @@ SHA-1 IDs and entry count against response/entry limits before copying entries.
 All entry points use the same tracked worker admission. A pre-cancelled or
 already-expired call does not invoke its worker. In-flight interruption signals
 the worker token and awaits its result, preserving cleanup rather than dropping
-the worker future. A deadline maps cancelled results to Timeout without removing
+the worker future.
+
+A deadline maps cancelled results to Timeout without removing
 secondary cleanup diagnostics; other owner errors remain their original kind.
 Successful worker cancellation outcomes retain their owner-defined meaning,
 including explicit stream close. Dropping one operation does not cancel the
@@ -1895,7 +2132,9 @@ tests; `sdk-operation-controls-remote.log` records 18 metadata-only tests. Nativ
 fixture checks cover pre-cancelled/expired commit, blob, content and archive
 calls, cancellation of an opened content stream, and a subsequent unaffected
 read. Public repository tests cover open cancellation, expired refs/refresh/
-snapshot and a cached-ref response limit. A gated runtime test proves both caller
+snapshot and a cached-ref response limit.
+
+A gated runtime test proves both caller
 cancellation and deadline wait for cleanup and preserve its typed secondary
 error. The previous abandoned-result fixture now waits for actual worker entry
 before dropping the task: cancellation before entry correctly performs no work
@@ -1909,11 +2148,12 @@ The final targeted runtime run passed seven tests
 (`sdk-operation-controls-runtime.log`). It exposed an ignored nested close
 result in the existing native fixture's timeout wrapper. That caller now checks
 both timeout and close results; the native fixture passed again without the
-warning (`sdk-operation-controls-close.log`). Formatting, whitespace, all 48
+warning (`sdk-operation-controls-close.log`).
+
+Formatting, whitespace, all 48
 inventory cells and five verifier tests passed. No dependency changes were
 needed. Production growth adds one operation-options module and extends the
 existing worker lifecycle; read/reconstruction owners remain canonical.
-
 
 ## SDK operation identity
 
@@ -1925,7 +2165,9 @@ validation before admission has no operation identity.
 
 The tracked runtime attaches identity to worker errors, admission failures and
 oneshot receive failures. Deferred client-close reporting retains the original
-identity, including the secondary cleanup error. Content/archive streams expose
+identity, including the secondary cleanup error.
+
+Content/archive streams expose
 their ID after opening and retain it after EOF; stream-synthesized cancellation
 and early-opening failures use the producing task's identity. Fallible commit,
 tree, history and blame result conversion now stays inside the tracked worker,
@@ -1940,12 +2182,12 @@ Validation passed: 21 content-feature tests (`sdk-operation-identity.log`),
 20 metadata-only tests (`sdk-operation-identity-remote.log`) and three default
 value tests (`sdk-operation-identity-values.log`), with no compiler warnings.
 Formatting, whitespace, all 48 inventory cells and five verifier tests passed.
+
 The small production increase supplies the identity value and propagation at
 existing error boundaries; no dependencies or alternate execution paths were
 added. Progress, cloud configuration, default-feature builders, complete
 transport accounting, large-file/performance qualification and later phases
 remain incomplete.
-
 
 ## Bounded typed progress
 
@@ -1953,8 +2195,9 @@ remain incomplete.
 watch channel to the existing SDK worker. Events carry operation identity and
 report Started, Cancelling and cumulative consumer-delivered bytes/items.
 Content chunks and archive entries update counts only when returned by public
-`next`; no payloads, paths or credential context enter events. Shared destinations
-coalesce across operations; independent channels retain independent latest
+`next`; no payloads, paths or credential context enter events.
+
+Shared destinations coalesce across operations; independent channels retain independent latest
 values. Channels close when all destination handles are dropped, not when an
 operation succeeds. Terminal results remain on operation/stream futures.
 
@@ -1969,6 +2212,7 @@ The coalescing regression publishes 10,000 updates without a receiver read and
 then verifies only the latest remains, including after sender drop. Native
 content and archive fixtures leave progress unread until actual EOF, then
 compare reported cumulative bytes/items and identity with delivered results.
+
 Gated lifecycle tests observe Started/Cancelling for caller cancellation and
 deadline; dropping the progress receiver leaves typed operation errors intact.
 `sdk-progress.log` records 22 passing content-feature tests. A final targeted
@@ -1977,13 +2221,13 @@ runtime run (`sdk-progress-runtime.log`) covers the strengthened lifecycle tests
 The final runtime run passed eight tests; metadata-only remote passed 21 tests
 (`sdk-progress-remote.log`). No compiler warnings. Formatting, whitespace,
 48 capability cells and five verifier tests passed. No dependencies changed;
-the new progress module is 95 lines including its coalescing regression. Its
-single-slot ownership is shared by the existing operation and stream paths.
+the new progress module is 95 lines including its coalescing regression.
+
+Its single-slot ownership is shared by the existing operation and stream paths.
 This establishes lifecycle/consumer-delivery reporting, not per-operation
 network metrics: owner metrics lack SDK operation correlation. Cloud support,
 complete transport accounting, default-feature builders, large-file/performance
 qualification and later phases remain unfinished.
-
 
 ## Direct cloud environment-chain selection
 
@@ -2004,7 +2248,9 @@ so the public repository client retains operation composition responsibility.
 Locked object_store 0.14.1 source was checked for all three `from_env` builders
 and construction paths. Environment-chain construction uses their existing
 semantics; this does not promise the full separate AWS SDK credential chain or
-add explicit refresh-provider injection. A subprocess test clears its inherited
+add explicit refresh-provider injection.
+
+A subprocess test clears its inherited
 environment, uses an isolated home and synthetic construction credentials, then
 builds all three stores and compares the SDK namespace to the owner's identity.
 No remote requests are made. A separate table rejects URL/path/credential-shaped
@@ -2033,14 +2279,18 @@ Endpoint: local port 9000. Dedicated bucket: `crab-sdk-1abf-qualification`.
 The opt-in `s3_read` integration test publishes an empty manifest through the
 storage owner into a unique process/time prefix, then builds the public SDK S3
 client, opens the repository, verifies symbolic HEAD and empty refs, and checks
-that resolving the unborn branch returns typed NotFound. After client close,
+that resolving the unborn branch returns typed NotFound.
+
+After client close,
 object keys, sizes and ETags equal the pre-read inventory. The test deletes only
 objects it created. A subsequent bucket listing returned zero objects.
 
 `sdk-rustfs-empty-read.log` records the successful remote-feature test on
 Rust 1.91.0: one passed, 0.17 seconds of test execution. The test is ignored by
 default because it requires an explicitly configured dedicated bucket; the
-recorded run used `--test s3_read -- --ignored`. No container, other repository
+recorded run used `--test s3_read -- --ignored`.
+
+No container, other repository
 prefix or unrelated data was removed. The initial `KeyCount` listing field was
 absent in RustFS's response; the subsequent query counted the actual Contents
 array instead.
@@ -2056,7 +2306,9 @@ tests passed. No production code or dependency changes in this increment.
 
 The native Git fixture now has an opt-in S3 destination. It requires an empty
 dedicated bucket, copies closed published objects there and selects the public
-SDK S3 client. The original Git source and pack file are removed before reading.
+SDK S3 client.
+
+The original Git source and pack file are removed before reading.
 It reuses the fixture's generation-pinning, commit/tree/history/diff/blame,
 raw/file ranges, Git archive, cancellation/deadline, limits and progress checks.
 This run enables `remote` without `content`: cloud pointer hydration remains
@@ -2066,7 +2318,9 @@ The first live attempt exposed a fixture mistake: Store::put is create-only and
 correctly rejects changed mutable manifest bytes. The snapshot copier now uses
 the owner's explicit overwrite method; this test does not exercise production
 CAS publication. A second run completed its read checks but left two earlier
-catalog checkpoint files during cleanup. Cleanup had used the publisher's final
+catalog checkpoint files during cleanup.
+
+Cleanup had used the publisher's final
 inventory, which no longer included every copied generation. The fixture now
 records every copied key, rejects any final destination key not in that ledger,
 and removes its complete publication set. This verifies fixture ownership of
@@ -2086,7 +2340,6 @@ five verifier tests passed. Cloud hydration, read-only policy/audit proof,
 large-file/performance tests, full transport accounting and remaining phases
 are still unqualified; no capability cell was promoted by this narrow smoke.
 
-
 ## Live RustFS Crab and LFS hydration
 
 The S3 variant of the source-deleted native fixture now runs with `content`.
@@ -2101,6 +2354,7 @@ local Store. No production read or provider implementation changed.
 bytes, chunk-size bounds, idle deadlines, early close, transport admission
 limits, corrupt/truncated/missing LFS, absence of LFS receipts, corrupt xorb,
 and missing/stale Crab hint lookup pinned across generation advancement.
+
 The inherited Git read, archive and lifecycle checks also run. Fixture objects
 are restored for subsequent reads and its complete copied-object ledger is
 removed at the end; the final bucket-empty assertion passed.
@@ -2109,7 +2363,9 @@ Local content regression passed in 3.40 seconds
 (`sdk-content-fixture-storage-regression.log`); local metadata-only regression
 passed in 1.47 seconds (`sdk-content-fixture-remote-regression.log`). No compiler
 warnings. Formatting, whitespace, 48 capability cells and five verifier tests
-passed. These are small-fixture correctness smokes, not the specified 1 GiB Crab
+passed.
+
+These are small-fixture correctness smokes, not the specified 1 GiB Crab
 and 32 MiB LFS memory/performance qualification. Read-only policy/audit proof,
 complete transport accounting, cross-provider/cross-OS gates and later SDK
 phases remain open. No capability cell was promoted.
@@ -2119,6 +2375,7 @@ phases remain open. No capability cell was promoted.
 Added the required `examples/remote_read.rs` and `examples/remote_archive.rs`.
 Both are feature-gated example targets requiring `remote`, accept explicit S3
 bucket/repository/branch arguments and use only the public SDK read surface.
+
 The read example reports raw bytes' commit, length and BLAKE3; the archive
 example consumes Git-mode entries through EOF. Invalid argument shape/encoding
 returns errors. Output failures propagate through a result scope that still
@@ -2127,7 +2384,9 @@ awaits client close; simultaneous primary/cleanup failures report both.
 Rust 1.91.0 built both executables (`sdk-read-examples.log`). The live RustFS
 fixture invoked them after removing its source repository and after publication
 advancement. It checked the read command's exact commit/length/hash output and
-the archive command's expected byte-path/size entry. The combined fixture passed
+the archive command's expected byte-path/size entry.
+
+The combined fixture passed
 in 4.51 seconds (`sdk-read-examples-rustfs.log`) and cleaned its published keys.
 Both commands also rejected missing arguments with nonzero exit and usage text.
 Formatting, whitespace, 48 capability cells and five verifier tests passed.
@@ -2136,18 +2395,20 @@ The API audit identified two unresolved contract items. Hydrated archives are
 still rejected in Snapshot::archive; the current ArchiveEntry owns whole-entry
 Bytes, so merely enabling hydration would violate large-file streaming intent.
 Its replacement must preserve one archive operation's aggregate budget and
-cleanup lifetime while delivering bounded content chunks. Also, current read
+cleanup lifetime while delivering bounded content chunks.
+
+Also, current read
 methods require explicit options arguments; the plan's default read-builder
 ergonomics remain missing, independently of the already-recorded default-feature
 builder gap. These findings are not waived by passing examples or smokes.
-
 
 ## Default read request builders
 
 Public repository and snapshot read calls now return lazy, directly awaitable
 Request builders. Defaults require no options argument; `with_options` supplies
-OperationOptions for repository calls and ReadOptions for snapshot reads. The
-old signatures were removed, and SDK tests plus both executable examples were
+OperationOptions for repository calls and ReadOptions for snapshot reads.
+
+The old signatures were removed, and SDK tests plus both executable examples were
 updated. Private execution methods still use the same tracked worker path,
 limits, operation identity, cancellation and cleanup. No compatibility path was
 retained for this unpublished API.
@@ -2155,15 +2416,17 @@ retained for this unpublished API.
 The request test drops a builder and a converted-but-unpolled future without
 entering its operation, then verifies the last selected options are used exactly
 once on await. Existing public tests cover default and configured calls across
-all methods, including cancellation/deadline and range errors. The implementation
-uses bounded boxed factory/future storage; this introduces fixed per-call
+all methods, including cancellation/deadline and range errors.
+
+The implementation uses bounded boxed factory/future storage; this introduces fixed per-call
 allocation overhead that remains subject to the planned performance gates.
 It does not buffer content or create another runtime.
 
 The content suite passed 24 tests (`sdk-read-builders.log`); metadata-only remote
 passed 24 including the new laziness test (`sdk-read-builders-remote.log`). The
-initial content build found unused example imports, which were removed. Scoped
-Rust 1.91 Clippy (`--lib --no-deps -- -D warnings`) passed after simplifying the
+initial content build found unused example imports, which were removed.
+
+Scoped Rust 1.91 Clippy (`--lib --no-deps -- -D warnings`) passed after simplifying the
 repeated future type and removing a redundant must_use attribute
 (`sdk-read-builders-clippy.log`). The toolchain's Clippy component was installed
 because it was absent; no project dependency changed.
@@ -2185,7 +2448,9 @@ boundary; implementation methods and owner algorithms remain canonical.
 ClientBuilder, DirectStoreOptions and RepositoryLocator are now available with
 `default = []`. They retain SDK-owned configuration values; constructing provider
 stores and Client read APIs still requires `remote`. There is no placeholder
-client or runtime fallback. Cloud target validation moved into the selector
+client or runtime fallback.
+
+Cloud target validation moved into the selector
 constructors, which now return Result before credential resolution. Existing
 callers and examples observe those results. Actual provider construction still
 uses the canonical storage owner when the feature is enabled.
@@ -2204,7 +2469,9 @@ tests (`sdk-default-builders-remote.log`), excluding nested subprocess duplicate
 counts. The existing provider construction/identity test and native filesystem
 fixture remain green. Default-feature scoped Clippy with warnings denied passed
 (`sdk-default-builders-clippy.log`), as did formatting, whitespace, 48 capability
-cells and five verifier tests. No dependency changes were required. The moved
+cells and five verifier tests.
+
+No dependency changes were required. The moved
 builder/value code now sits at its feature boundary; provider mechanics remain
 unchanged. Hydrated archives, large-file/performance and read-only audit gates,
 complete transport accounting and later SDK phases remain open.
@@ -2214,8 +2481,9 @@ complete transport accounting and later SDK phases remain open.
 SDK archives now emit Entry metadata (including representation size), Data frames
 of at most 64 KiB, and EndEntry only after content delivery succeeds. With the
 content feature, the existing Crab and LFS readers hydrate pointer entries under
-one archive operation and aggregate logical-byte accounting. Symlink targets
-remain literal Git bytes. The shared Git archive reader retains its default raw
+one archive operation and aggregate logical-byte accounting.
+
+Symlink targets remain literal Git bytes. The shared Git archive reader retains its default raw
 representation for existing consumers. Reconstruction and forwarding are joined
 so consumer disconnect drops the internal receiver and drains reader cleanup.
 
@@ -2316,7 +2584,9 @@ The ignored `large::publish_large_qualification_repository` fixture publishes
 verified deterministic inputs to an empty dedicated S3 bucket. It packs 64 KiB
 chunks through the normal XorbBuilder, drains completed xorbs while building,
 writes multi-xorb shard terms and native Git pack/catalog metadata, and removes
-the temporary source checkout before returning. The persistent task-owned bucket
+the temporary source checkout before returning.
+
+The persistent task-owned bucket
 `crab-sdk-1abf-large` is retained for repeated isolated reader measurements.
 This focused large-file fixture does not replace the planned 10,000-file matrix.
 
@@ -2360,6 +2630,7 @@ Dependency inspection: Xet FileReconstructor acquires the custom semaphore by
 logical term size; AdjustableSemaphore clamps oversized requests to total
 permits. StoreClient holds its download permit while CachingStore reads a
 complete compressed xorb, verifies its payload and decodes selected ranges.
+
 The semaphore therefore cannot be interpreted as a total physical-memory cap.
 Next diagnosis should inspect simultaneous compressed/decoded allocations and
 cache retention, preserving throughput as well as correctness. Linux and
@@ -2378,7 +2649,9 @@ Source evidence narrows the next fix: Xet `XorbBlock::get_data` clones decoded
 Bytes into a detached cache-put task after StoreClient returns. Reconstruction's
 logical buffer permit can be released independently of that clone. The owner
 cache-completion wrapper waits for cache Arcs at EOF but does not constrain
-bytes retained by those writes. Cache absence materially reduces observed peak
+bytes retained by those writes.
+
+Cache absence materially reduces observed peak
 without comparable throughput loss. This supports investigating cache-write
 admission/lifetime coupling, while the remaining 620 MiB also requires analysis
 of compressed and decoded buffers. No dependency modification was made.
@@ -2388,7 +2661,9 @@ of compressed and decoded buffers. No dependency modification was made.
 `cache_fill_finishes_before_decoded_bytes_leave_admission` exercises the real
 hydrator with a controlled pending cache put and an observed writer. It releases
 the cache and drains the operation before asserting, so failure does not leave
-its test task running. Current code writes 131,072 bytes while the cache fill is
+its test task running.
+
+Current code writes 131,072 bytes while the cache fill is
 still pending; expected zero under the intended coupled-admission ordering.
 `sdk-cache-admission-regression.log` records the failing test. This regression
 is intentionally unresolved pending the owner fix; this worktree is not ready
@@ -2453,7 +2728,9 @@ The qualification contract compares SDK overhead against the same shared-core
 baseline across five cold/warm runs, not against these earlier diagnostic
 variants. An optimized Rust 1.91.0 reader build was started with the restored
 source (`sdk-optimized-reader-build.log`); its completion and measurements
-must be checked before citing optimized results. The existing debug example
+must be checked before citing optimized results.
+
+The existing debug example
 binary still contains the last diagnostic budget and must be rebuilt before
 using it as a baseline. No diagnostic source override remains.
 
@@ -2505,6 +2782,7 @@ Started task-owned container `crab-sdk-1abf-linux` from pinned image
 `sha256:feaf6897eff114cb7db2d204f8444d8133c1c9bc2b9d6e1b07f9f5726232d1a4`.
 Actual tools are Rust/Cargo 1.91.1 (the image's tag alone is not a version proof).
 Architecture is Linux ARM64, with four CPUs and a 4 GiB container memory limit.
+
 The source checkout is read-only at `/workspace`; Cargo's writable Linux target
 is `/Volumes/Workspace/crabbuild-target/crab-1abf-sdk/linux-target`. The native
 linker is selected as `cc` for the container; repository config is unchanged.
@@ -2512,6 +2790,7 @@ RustFS is reachable at `host.docker.internal:9000`.
 
 The release SDK example build is in progress (`sdk-linux-release-build.log`).
 Do not count it as a completed Linux build until its terminal result is checked.
+
 `crab/scripts/measure-sdk-read.py` prepares one fresh-process Linux measurement:
 it launches only the SDK reader, checks exact expected stdout/exit status, and
 reports child peak RSS, CPU and elapsed time. CLI help runs inside the container.
@@ -2528,7 +2807,9 @@ verified=false. Its RSS is not successful-read evidence.
 Installed GDB in the task container (`sdk-linux-debugger-install.log`, including
 package updates recorded there). A debugger run reusing that cache completed
 with exact bytes (`sdk-linux-sigbus-gdb.log`), but a new empty cache reproduced
-SIGBUS (`sdk-linux-sigbus-cold-gdb.log`). The fault is BUS_ADRERR at
+SIGBUS (`sdk-linux-sigbus-cold-gdb.log`).
+
+The fault is BUS_ADRERR at
 0xfffff686bfc0, inside a 32 KiB shared mapping of `.catalog.sqlite-shm` on the
 host VirtioFS bind mount. GDB showed two mappings of that file. Its size after
 termination was 32,768 bytes. `/dev/shm` was empty, ruling out simple exhaustion
@@ -2548,7 +2829,9 @@ not disk-cache performance qualification.
 An independent two-descriptor OFD-lock probe on the host bind mount confirms a
 broken prerequisite (`sdk-linux-ofd-probe.log`): after descriptor A acquires a
 shared lock at the SQLite dead-man byte, descriptor B's F_OFD_GETLK reports
-F_UNLCK and its exclusive F_OFD_SETLK succeeds. Both should conflict. Thus the
+F_UNLCK and its exclusive F_OFD_SETLK succeeds.
+
+Both should conflict. Thus the
 filesystem can let another opener reset an existing mapped SHM file, explaining
 the cold-start SIGBUS mechanism. Native SQLite's upstream initialization also
 requires this lock exclusion before truncating abandoned SHM to three bytes.
@@ -2561,6 +2844,7 @@ filesystem-wide safety from an exclusion probe on one file.
 `sdk-linux-guard-strace.log` explains the distinction: independently reopened
 main database descriptors report the expected read lock and reject an exclusive
 probe with EAGAIN. Newly created SHM descriptors can instead report no conflict.
+
 The standalone probe uses newly created files, explaining its different result.
 This traced read happened to complete; debugger and untraced cold runs still
 reproduce the crash. Tracing changes timing and is not a regression pass.
@@ -2581,8 +2865,9 @@ Untraced cold reads also succeed: `sdk-linux-shm-guard-cold.json` records exact
 bytes, exit 0, 6.36 seconds and peak RSS 356,352,000 bytes. Native tmpfs with the
 same executable succeeds in 6.42 seconds at 429,633,536 bytes
 (`sdk-linux-native-shm-guard.json`). These are focused crash-regression evidence,
-not the five-run disk-cache/shared-core performance qualification. Both cache
-features together pass all 24 private-database tests and owner-library clippy
+not the five-run disk-cache/shared-core performance qualification.
+
+Both cache features together pass all 24 private-database tests and owner-library clippy
 with warnings denied (`sdk-shm-guard-tests.log`, `sdk-shm-guard-clippy.log`).
 Three additional independently empty bind-mount caches also return the exact
 1 GiB result without a signal (`sdk-linux-shm-guard-cold-2.json` through
@@ -2618,6 +2903,7 @@ and metadata access after client close. Both remote-only and remote/content
 profiles pass their two public-client tests on Rust 1.91.0
 (`sdk-capabilities-remote.log`, `sdk-capabilities-content.log`). No dependency
 or feature-closure changes are involved.
+
 SDK-library clippy with `--no-deps` and warnings denied passes
 (`sdk-capabilities-clippy-scoped.log`), as do formatting and diff checks.
 Dependency-wide clippy stops on `nonminimal_bool` in unchanged
@@ -2630,7 +2916,9 @@ Dependency-wide clippy stops on `nonminimal_bool` in unchanged
 HTTP proxy that forwards GET/HEAD and rejects/counts mutation methods. Unknown
 verbs also invalidate qualification. It verifies exact expected example output,
 requires observed read traffic for each case, records per-case request counts,
-and fingerprints both the executable and case inputs. It never logs HTTP
+and fingerprints both the executable and case inputs.
+
+It never logs HTTP
 headers or signed request targets. Proxy transport failures invalidate the run;
 request threads drain before final counters are reported.
 
@@ -2651,7 +2939,9 @@ The existing RustFS fixture passes all three cases in
 
 All expected commit IDs and BLAKE3 digests match. Total: 158 GETs, no HEADs,
 zero write attempts and zero proxy failures. The ordinary fixture digest was
-independently computed with `b3sum`. Crab uses a fresh explicit local cache;
+independently computed with `b3sum`.
+
+Crab uses a fresh explicit local cache;
 local cache writes are permitted and do not pass through the remote guard.
 The first input omitted that mandatory cache and correctly failed InvalidInput;
 the failed report is retained as `sdk-read-only-live-diagnostic.json`.
@@ -2667,8 +2957,9 @@ Added the required `crates/crab-sdk/tests/remote_read.rs` target with
 `read_only_open_never_repairs`. It creates generation-2 manifest/inventory
 metadata with either no locator or generation-1 locator coverage. Public
 `Client::open_remote` returns typed `Indexing`; client cleanup succeeds and the
-complete sorted object-name/byte inventory is unchanged afterward. The fixture
-intentionally needs no pack payload: readiness must be diagnosed before Git
+complete sorted object-name/byte inventory is unchanged afterward.
+
+The fixture intentionally needs no pack payload: readiness must be diagnosed before Git
 object reads. This follows the owner's existing absent/stale coverage contract
 while verifying its SDK error translation and lifecycle.
 
@@ -2707,7 +2998,9 @@ Reports: `sdk-indexing-absent-guard.json`, `sdk-indexing-stale-guard.json`;
 matching case files record the exact expected diagnostic. Both guard processes
 exit successfully. Object key/size/ETag inventories were unchanged after each
 open, then only uploaded fixture keys were deleted. The qualification bucket
-was verified empty after cleanup. These reports identify the same read-example
+was verified empty after cleanup.
+
+These reports identify the same read-example
 binary as the successful-read guard record; they do not qualify other backends
 or complete the remaining phase-1 contracts.
 The fixture target's scoped clippy passes (`sdk-indexing-fixture-clippy.log`),
@@ -2726,10 +3019,13 @@ A dedicated Linux SDK suite was started with `cargo test -p crab-sdk --locked
 --features content`, external per-worktree target and fixture directories, in
 `crab-sdk-1abf-linux`. `sdk-linux-suite.log` records a link failure with SIGKILL;
 the container memory controller reported `oom_kill 2` under its 4 GiB limit.
+
 The run exited 101 before tests. A retry of the same suite with `-j 1` passed
 (`sdk-linux-suite-serial.log`): 28 top-level tests passed, four opt-in tests
 ignored, zero failures. The unit suite also launches a one-test subprocess;
-that nested result is not counted twice. Doc tests contain zero cases. Build
+that nested result is not counted twice.
+
+Doc tests contain zero cases. Build
 time was 9m20s; the container OOM counter did not increase during the retry.
 Opt-in live tests skipped by this command must be accounted for separately.
 
@@ -2738,7 +3034,9 @@ binaries, using the dedicated RustFS bucket:
 `s3_pack_reads_survive_source_removal_and_keep_snapshots_pinned` passed one test
 with zero ignored in 6.87 seconds (`sdk-linux-live-native.log`), and
 `sdk_s3_read_preserves_empty_manifest` passed one test with zero ignored
-(`sdk-linux-live-empty.log`). The qualification bucket was verified empty after
+(`sdk-linux-live-empty.log`).
+
+The qualification bucket was verified empty after
 both tests. The two fixture-publication helpers remain intentionally excluded
 from normal suite counts; their separate publication evidence is recorded above.
 This is Linux SDK read/lifecycle integration evidence, not a performance baseline
@@ -2755,8 +3053,9 @@ read owners must also be present, preventing empty/incomplete trees from passing
 
 The Rust 1.91.0 check passes: 38 default, 411 remote and 438 content packages,
 with no forbidden or missing packages (`sdk-feature-boundaries.json`). Negative
-regressions pass for forbidden dependencies and missing owners. The architecture
-workflow runs the check and regressions; both push and PR path filters include
+regressions pass for forbidden dependencies and missing owners.
+
+The architecture workflow runs the check and regressions; both push and PR path filters include
 the new scripts. Workflow YAML parsing and diff checks pass. This is source
 wiring and local gate evidence, not a completed GitHub Actions run or cross-OS
 compilation result.
@@ -2770,7 +3069,9 @@ explicit credentials and `build_s3_object_store_with_provider` for refreshable
 S3 credentials. Neither is a complete environment-independent SDK configuration
 path as-is: the refreshable constructor starts from `AmazonS3Builder::from_env`,
 and the shared `default_client_options` reads `AWS_ALLOW_HTTP` even for explicit
-credential construction. SDK-owned validated inputs must compose the owner
+credential construction.
+
+SDK-owned validated inputs must compose the owner
 while making that transport policy explicit. Raw object-store handles must stay
 internal, as the plan requires. The following increment addresses static S3
 credentials; caller-supplied refresh and explicit GCS/Azure SDK inputs remain gaps.
@@ -2847,6 +3148,7 @@ after selecting the dependency's `AzureConfigKey::SasKey` string parser.
 The locked object_store 0.14.1 source supplies the contract: Azure builder
 `resolve_sas_token` calls `split_sas` for the string form; request authorization
 passes the resulting pairs to the form serializer. No dependency changes.
+
 Auth-store's `azure_authorization` passes SAS strings unchanged to this common
 owner, so it receives the same correction. S3/GCS and Azure bearer branches are
 unchanged. The previously exported `parse_sas_query_pairs` remains untouched;
@@ -2856,7 +3158,9 @@ it exists in release tag v1.1.0 but is no longer used by provider construction.
 `sdk-azure-sas-auth-consumer.log`: auth-store consumer check passes on installed
 stable. `sdk-azure-sas-clippy.log`: scoped storage/remote SDK library lint passes.
 Formatting and diff checks pass. The wire regression proves local HTTP encoding,
-not Azure authorization or backend qualification. Explicit Azure SDK options
+not Azure authorization or backend qualification.
+
+Explicit Azure SDK options
 remain outstanding. Its bearer implementation also requires input validation:
 the dependency constructs the authorization header with `HeaderValue::from_str`
 followed by `unwrap`, so invalid header bytes must not reach that path.
@@ -2896,7 +3200,9 @@ Rust 1.91.0 proof:
 The initial transport fixture incorrectly returned 404 for the first request,
 which was a container list rather than a manifest read. The dependency source
 confirmed the list response schema; the corrected fixture returns an empty
-listing first. No product error classification was weakened to pass the test.
+listing first.
+
+No product error classification was weakened to pass the test.
 Temporary source-chain diagnostics were removed. Full live Azure/GCS and
 cross-platform qualification remain outstanding; this is not backend acceptance.
 
@@ -2957,7 +3263,9 @@ implementation. No dependencies or lockfile entries changed in this increment.
 The public owner now wraps repository opening in one scoped deadline/cancellation
 driver. It cancels and awaits the handshake on caller cancellation, runtime
 shutdown or configured duration expiry, including pending transaction listings.
-The scope uses no detached timer task. Its temporary cancellation token is not
+The scope uses no detached timer task.
+
+Its temporary cancellation token is not
 retained in successful repository handles. Error normalization recognizes typed
 and wrapped cancellation while retaining real failures and typed close errors;
 semantic-operation finishing uses the same normalization for expired deadlines.
@@ -2992,12 +3300,13 @@ contract and avoid requiring Debug on repository handles.
 `sdk-open-deadline-content.log` passes the native Git/Crab/LFS fixture after
 successful opening, proving the opening cancellation scope does not poison
 later reads. `sdk-open-deadline-http-consumer.log` records a passing HTTP consumer
-build on installed stable. The new lifecycle target also passes scoped lint
+build on installed stable.
+
+The new lifecycle target also passes scoped lint
 (`sdk-open-lifecycle-clippy.log`). Production growth implements the missing
 whole-handshake scope and shared typed error normalization; most additional
 repository/error lines are focused regressions. No public signature or
 dependency changes were required.
-
 
 ### Locator and shallow-closure admission
 
@@ -3030,7 +3339,9 @@ Current scoped evidence under the checkout-specific external target directory:
 
 The aggregate-fetch regression now applies its one-byte limit to the operation
 being tested, after opening with default limits; its zero pack-read assertion
-remains intact. Hydration tests find the exact minimum request/byte budget that
+remains intact.
+
+Hydration tests find the exact minimum request/byte budget that
 admits the raw pointer, then require hydration to fail under that same budget.
 This accommodates actual catalog overhead without granting content-read headroom.
 It is a behavioral budget regression, not a performance baseline.
@@ -3040,7 +3351,6 @@ pagination/internal retries and listing payload accounting remain to be audited.
 Framing-corruption retry behavior and constructor cancellation/session cleanup
 also remain separate proof obligations. Full SDK phase and performance gates
 are not complete.
-
 
 ### Terminal response-framing errors across retry boundaries
 
@@ -3060,7 +3370,9 @@ as `Corruption`, not `UnsupportedCapability`.
 `sdk-framing-terminal-before.log` records the failing short/oversized-body
 regression before the envelope fix. `sdk-framing-terminal-after.log` records
 12 passing storage admission tests, including exact two-attempt request and
-advertised-byte accounting for a persistently short body. These tests exercise
+advertised-byte accounting for a persistently short body.
+
+These tests exercise
 the real Store facade and injected object-store payloads; the SlateDB retry
 classification claim is supported by the locked dependency source, not a new
 end-to-end malformed-catalog fixture. `sdk-framing-error-kind.log` records four
@@ -3072,7 +3384,6 @@ full physical I/O and SDK qualification remain incomplete.
 lint with content enabled, `--no-deps` and warnings denied. Workspace formatting
 and diff whitespace checks pass. The added production source walk replaces the
 admission-only lookup and preserves typed corruption without a new public API.
-
 
 ### Pack stream transport admission
 
@@ -3086,6 +3397,7 @@ the physical byte charge. No stream buffering or second download path was added.
 claiming 32 bytes caused a 64-byte response to be charged as 32. After the fix,
 `sdk-pack-stream-admission-after.log` records three passing stream tests, covering
 actual response reservation and the existing incremental identity verifier.
+
 `sdk-pack-stream-reuse.log` records five passing native integration tests for
 canonical reuse, index/content corruption, response-limit preflight and blocked
 download cancellation. Sidecar streams share the admitted Store boundary; their
@@ -3102,7 +3414,6 @@ incremental dependency-graph ENOENT; volume writability was confirmed before the
 retry, and no artifacts were deleted. Formatting and whitespace checks pass.
 Production changes replace manual stream charges with the existing admission
 boundary; the main added lines are the response-size regression.
-
 
 ### Operation-owned range admission
 
@@ -3136,14 +3447,15 @@ with warnings denied and incremental compilation disabled. Formatting and diff
 whitespace checks pass. Production growth attaches the shared admission policy
 and preserves preflight checks; no new public API or retry loop was added.
 
-
 ### Open defect: shared producer inherits the initiating operation budget
 
 The concurrent native regression
 `shared_blob_read_does_not_inherit_another_operations_budget_failure` holds one
 cold base-blob GET open, starts a second read of the same pinned blob, then
 releases the producer. The first operation allows one inflated byte; the second
-uses default limits. Both currently receive the first operation's
+uses default limits.
+
+Both currently receive the first operation's
 `LimitExceeded { actual: 65547, maximum: 1 }`.
 `sdk-shared-budget-diagnostic.log` records both typed errors. This is an open
 correctness defect, not passing qualification or a supported behavior.
@@ -3161,6 +3473,7 @@ Shared work must admit each participating operation independently, return budget
 rejection only to that participant, and keep work alive for other admitted
 waiters. Retry request/byte admission and pre-decode inflation must use the same
 ownership model; late joiners must be admitted against work already reserved.
+
 Cancellation must remove only the cancelled participant, while runtime shutdown
 still drains the producer. Splitting flights by operation identity would avoid
 the symptom by losing cross-operation coalescing and is not sufficient delivery.
@@ -3174,14 +3487,15 @@ and a bounded 100 ms window for the second waiter; it does not yet instrument
 waiter registration directly. This failing regression is intentionally retained
 as unfinished work and must pass before delivery.
 
-
 ### Shared packed-entry participant admission
 
 The preceding shared-budget defect is repaired for packed-entry producers.
 `budget/shared.rs` maintains independent participant budgets and rejection
 channels. Request attempts, advertised response bytes and pre-decode allocation
 are charged to participating operations; an exhausted participant receives its
-own typed failure while admitted participants continue. Joining an existing
+own typed failure while admitted participants continue.
+
+Joining an existing
 producer replays its prior reservations once per operation. A producer with no
 admitted participants retires; fresh callers start a replacement, and retirement
 checks producer identity so an older task cannot remove that replacement.
@@ -3220,7 +3534,6 @@ lint with content enabled, warnings denied and `--no-deps`. Formatting and diff
 whitespace checks pass. This is scoped lint and runtime proof, not a broad
 workspace or cross-platform qualification result.
 
-
 ### Unified immutable-read flight admission
 
 Pack-index HEAD and body reads now use participant admission for every facade
@@ -3255,10 +3568,11 @@ Global performance qualification and the remaining SDK phases are incomplete.
 content, read-only indexing and lifecycle cleanup; three explicit live/publisher
 tests remain ignored in that invocation. `sdk-index-admission-clippy.log` records
 passing scoped remote Git/SDK library lint with content enabled, warnings denied
-and `--no-deps`. Formatting and diff whitespace checks pass. No dependencies or
+and `--no-deps`.
+
+Formatting and diff whitespace checks pass. No dependencies or
 public signatures changed; the new shared flight module replaces duplicated
 coordination loops rather than adding another execution path.
-
 
 ### Independently runnable phase-one read contracts
 
@@ -3267,7 +3581,9 @@ The required `remote_read` target now contains `snapshot_stays_pinned`,
 `byte_paths_round_trip` (Unix), alongside its existing read-only indexing case.
 The required `lifecycle` target now contains `warm_cache_respects_limits`.
 These are independent public SDK scenarios, not aliases for the large smoke
-test. Their shared fixture creates two real Git commits, publishes immutable
+test.
+
+Their shared fixture creates two real Git commits, publishes immutable
 packs and locator metadata, removes the source checkout before SDK opening,
 and advances publication only through fixture-owned metadata operations.
 
@@ -3282,6 +3598,7 @@ in the native content fixture.
 across `remote_read`, `lifecycle` and the native smoke target, with three explicit
 publisher/live tests ignored. `sdk-named-read-remote-only.log` records eight
 passing tests without content (two explicit publisher/live tests ignored).
+
 `sdk-named-read-clippy-after.log` records passing scoped lint for all three test
 targets with content enabled and warnings denied. Redundant Copy clones and an
 invalid-range literal representation were cleaned up without changing test
@@ -3294,7 +3611,6 @@ explicit close. A deterministic fault/completion fixture is still required;
 a sleep-based assertion or relabeling the broad smoke test is not completion.
 Real-backend and full performance qualification remain separate open gates.
 
-
 ### Explicit close preserves an unobserved integrity failure
 
 The required `stream_close_reports_integrity_failure` lifecycle case now runs
@@ -3302,7 +3618,9 @@ through the public SDK against a real Git/LFS filesystem fixture. It replaces
 LFS bytes with same-size corrupted content, consumes only nonterminal chunks,
 and synchronizes on the owner's structured error-completion span field. The
 owner records this field after retaining the semantic result and closing the
-locator session. A bounded test barrier holds completion after that record until
+locator session.
+
+A bounded test barrier holds completion after that record until
 the consumer stops polling, so explicit stream close must return `Corruption`.
 Client close then succeeds, proving the already-observed failure is not reported
 again as abandoned work. No sleep-based completion assumption or production test
@@ -3312,7 +3630,9 @@ hook was added.
 remote reads and the existing native Git/Crab/LFS smoke, with three explicit
 publisher/live cases ignored. The initial focused run is recorded in
 `sdk-stream-close-integrity.log`; the combined run uses the final span-field
-observer rather than a debug event. The test-only tracing dependencies reuse
+observer rather than a debug event.
+
+The test-only tracing dependencies reuse
 versions already locked in the workspace. A before/after lockfile comparison
 shows only the SDK's two dependency links added, with no version or checksum
 changes. `sdk-stream-close-features.json` verifies unchanged normal dependency
@@ -3320,8 +3640,9 @@ counts (38 default, 411 remote, 438 content) and no forbidden dependency edges.
 
 Public close documentation and the plan now distinguish cleanup from full-file
 verification: early close cancels unread work and reports unobserved finalization
-errors; successful EOF is required to claim full-file integrity. This clarifies
-existing behavior rather than changing delivery or cancellation semantics.
+errors; successful EOF is required to claim full-file integrity.
+
+This clarifies existing behavior rather than changing delivery or cancellation semantics.
 All named phase-one read/lifecycle cases now exist on their applicable feature
 and platform configurations. This is not full phase-one acceptance: broader
 lifecycle, real-backend, memory and performance qualification remain open.
@@ -3334,8 +3655,9 @@ The next unresolved lifecycle boundary is the last waiter of an immutable read
 flight. Source inspection shows `ReadFlights::run` uses runtime shutdown tokens
 for producers, while caller cancellation exits its wait loop. `SharedBudget`
 checks participant cancellation when charging subsequent work, but has no
-participant-drop notification while origin I/O is pending. The existing
-`cancelling_one_cold_waiter_does_not_cancel_shared_origin_work` regression proves
+participant-drop notification while origin I/O is pending.
+
+The existing `cancelling_one_cold_waiter_does_not_cancel_shared_origin_work` regression proves
 survivor behavior; it does not establish last-waiter cleanup. A deterministic
 pending-origin reproduction and a fix preserving survivor coalescing remain
 required before claiming the plan's no-owned-tasks acceptance condition.
@@ -3351,7 +3673,9 @@ The reproduction is recorded in `sdk-last-waiter-before.log`.
 admission when the last lease leaves; cancellation uses a child token, preserving
 the runtime and unrelated flights. `ReadFlights` retains the initial lease before
 spawning, releases it on every exit, and joins terminal cleanup for the last live
-caller. A dropped future cancels through the lease guard while the runtime keeps
+caller.
+
+A dropped future cancels through the lease guard while the runtime keeps
 the task tracked. The producer releases admission before publishing completion.
 A concurrently completed semantic failure remains observable during cancellation.
 
@@ -3359,6 +3683,7 @@ The same owner covers packed entries, pack-index bodies and index-size HEADs.
 All three reader closures use its cancellation token for origin admission and
 pending storage calls. Generated publication packs retain their separate
 cross-process producer-lease contract and do not use this immutable-read owner.
+
 Tokio-util's child-token contract explicitly guarantees cancellation does not
 propagate to the parent; Tokio watch sender closure identifies departed budget
 participants. No dependency versions or public API types changed.
@@ -3373,7 +3698,9 @@ reservations avoid taking the operation budget lock.
 integration tests passing before the final interrupted-admission ledger check.
 The native cases prove zero active pack calls and object flights before runtime
 shutdown for the last cancelled reader, successful surviving-reader bytes, and
-independent budget rejection with one shared origin read. The test backend's
+independent budget rejection with one shared origin read.
+
+The test backend's
 active-call counter now uses a drop guard so cancellation is measured correctly.
 The subsequent `sdk-last-waiter-ledger-contracts.log` records nine unit and three
 native integration cases passing, including interrupted admission followed by
@@ -3384,7 +3711,6 @@ rejoining and continued charging. That run began before rebasing onto
 rebased source: ten passing lifecycle, remote-read and native Git/Crab/LFS cases,
 with three explicit publisher/live cases ignored. These results do not establish
 complete phase-one, cross-platform or performance qualification.
-
 
 ### Post-rebase lint and LFS extension delivery
 
@@ -3399,7 +3725,9 @@ the SDK's internal dependencies through workspace declarations.
 The public fixture now includes a valid LFS pointer with an extension alongside
 ordinary Git and standard LFS files. `sdk-lfs-extension-contracts.log` records
 six remote-read and four lifecycle tests passing, with one explicit fixture
-publisher ignored. The new case verifies raw pointer access, typed rejection of
+publisher ignored.
+
+The new case verifies raw pointer access, typed rejection of
 full/ranged hydration, and archive failure without Data or EndEntry for the
 extension-bearing file. This exercises Git classification, content dispatch,
 error mapping and cleanup rather than only the pointer validator. No extension
@@ -3423,7 +3751,9 @@ not removed.
 invocations against the persistent RustFS fixture: 4 KiB ordinary Git, 1 GiB
 hydrated Crab with a fresh local cache, and 32 MiB hydrated LFS. Each returned
 the expected pinned commit, byte count and BLAKE3 digest specified in
-`sdk-pr160-read-only-cases.json`. The rejecting proxy observed 154 GET requests,
+`sdk-pr160-read-only-cases.json`.
+
+The rejecting proxy observed 154 GET requests,
 zero write attempts and zero proxy failures, transferring 1,109,411,359 response
 body bytes. The executable SHA-256 was
 `3052dd923cb846bc9db0667b21e070254c8f23e319f76c744853503d1d151667`.
@@ -3437,7 +3767,9 @@ PR 160's Rust suite exposed a failure in
 Xet 1.6.0 `FileReconstructor::run` explicitly returns `Ok(0)` for cancellation
 when its run state contains no error. The shared hydrator previously checked
 cancellation only after an upstream error, allowing this successful upstream
-return to become a hash or size mismatch. It now checks cancellation after
+return to become a hash or size mismatch.
+
+It now checks cancellation after
 upstream success and output-owner cleanup, before integrity validation. Existing
 writer-error handling retains precedence on the error path. Full and ranged
 reconstruction share this adapter, including SDK and VFS consumers.
@@ -3456,8 +3788,9 @@ source and baseline proof.
 The retained Git-current logs contain nonzero `operation_summary` counters:
 the full-clone command totals 245,266 fetched bytes and the filtered-clone command
 92,851. The protocol collector currently reads only `storage_request` events,
-while the large-repository collector also consumes summaries. This establishes
-an observer mismatch, not yet a corrected performance result: shared-flight
+while the large-repository collector also consumes summaries.
+
+This establishes an observer mismatch, not yet a corrected performance result: shared-flight
 participant charging and sidecar events need an accounting review before using
 summed operation budgets as physical transfer measurements.
 
@@ -3472,7 +3805,9 @@ diff whitespace checks pass.
 Completed range reads now emit byte observations inside the producer, after
 the Store facade returns bytes and before caller cancellation or decoding.
 Packed-entry and index shared flights emit once; cache hits and budget replay
-emit nothing. Completed pack and sidecar streams use the same observation
+emit nothing.
+
+Completed pack and sidecar streams use the same observation
 target. This measures delivered pack/index payload at the reader boundary,
 not HTTP framing, hidden provider retries, metadata traffic or partial failed
 streams. The read-only proxy remains the independent wire-level check.
@@ -3487,7 +3822,9 @@ observation counts.
 
 The large-repository collector enables the scoped storage target and no longer
 adds operation budget reservations to transfer totals. It retains semantic work
-and timing summaries. `sdk-transfer-collector-tests.log` records 39 passing
+and timing summaries.
+
+`sdk-transfer-collector-tests.log` records 39 passing
 qualification tests, including both collectors counting one 123-byte read once
 despite eight participant summaries. These changes restore measurement rather
 than relaxing the filtered-transfer assertion; a fresh real lifecycle run is
@@ -3506,6 +3843,7 @@ This run used macOS, Apple Git 2.50.1 and task-local AWS CLI 1.46.1, matching th
 CLI version in the retained CI report. The debug Crab binary was built with
 default features plus `gix-transport` using Rust 1.97.0. Its SHA-256 was
 `ae6eba4040b2208f80f773c29adb294f895426b7136f23479cf80ef675068407`.
+
 The source was HEAD `814d74b3827f24213b036c0e520ebed05783a540` plus the frozen
 patch recorded in `sdk-protocol-source.patch` and fingerprinted by
 `sdk-protocol-source.json`; the report explicitly records a dirty worktree.
@@ -3514,7 +3852,9 @@ unwind-table linker warning. This is not release-mode performance qualification.
 
 Earlier attempts remain retained: run 1 used a non-private host cache; run 2's
 system AWS CLI lacked conditional PUT support; run 3's runner override disabled
-the isolated Git pack hook. Run 4 used a private external cache, the verified
+the isolated Git pack hook.
+
+Run 4 used a private external cache, the verified
 task-local AWS CLI and the fixture's XDG Git hook configuration. Neither product
 assertions nor expected results were weakened. A fresh CI run on committed
 source, including the other Git versions and release artifact, remains required.
@@ -3524,7 +3864,9 @@ source, including the other Git versions and release artifact, remains required.
 Publication-owner auditing found that the persisted-receipt fast path validated
 the receipt's own plan ID and history without binding it to the requested key.
 Copying a valid receipt between plan keys in the same repository could therefore
-return another operation's commit. Mirror's caller compares ref edits but that
+return another operation's commit.
+
+Mirror's caller compares ref edits but that
 does not distinguish different operations with equal edits. The intent-list path
 already checks key/body identity; this correction applies the same invariant to
 the terminal receipt lookup before following its intent.
@@ -3532,7 +3874,9 @@ the terminal receipt lookup before following its intent.
 `sdk-receipt-key-storage-before.log` records the new regression failing because
 the lookup returned the copied receipt. `sdk-receipt-key-after.log` records all
 13 receipt tests passing after the fix, including historical recovery after
-compaction, managed receipt recovery and repository isolation. The first command
+compaction, managed receipt recovery and repository isolation.
+
+The first command
 without the storage feature executed zero matching tests and is not proof.
 No persisted keys, versions or fields changed. This fix follows the successful
 protocol lifecycle build above, so that binary does not contain it; consumer
@@ -3541,7 +3885,9 @@ and CI validation on the combined source remain required.
 The storage-only lint run exposed an unused catalog-read type and a nonminimal
 visibility condition. The type and its import now use `remote-index`, matching
 their only constructor and public export; the condition uses the equivalent
-`is_none_or` form. `sdk-receipt-key-clippy-final.log` records successful library
+`is_none_or` form.
+
+`sdk-receipt-key-clippy-final.log` records successful library
 and test lint with warnings denied, and `sdk-visibility-storage-tests.log`
 records all 27 storage-feature visibility tests passing. No warning suppression
 or expected-result changes were used. `sdk-visibility-remote-index-tests.log`
@@ -3567,6 +3913,7 @@ documented as insufficient to prove rejection.
 compaction case proves read-only recovery leaves the terminal receipt absent,
 then the repairing API recreates it. Both APIs reject a copied receipt under a
 different plan key and return no proof for an unrelated plan with matching refs.
+
 `sdk-read-only-receipt-clippy.log` records successful storage-feature owner lint
 with warnings denied. The additional owner code distinguishes persisted proof
 from committed intent so callers share validation without duplicated reads or
@@ -3578,6 +3925,7 @@ Publication attribution types now use `PlanCommit`, `PlanIntent`, `PlanReceipt`
 and journal plan attribution; metadata, journal, CLI/mirror and protected-receive
 consumers move together without compatibility aliases. Version-one serialized
 fields, authority tags, persistent paths and digest domains are unchanged.
+
 `sdk-publication-types-tests.log` records 14 passing receipt tests, including
 explicit direct/manifest serialization contracts, and
 `sdk-publication-journal-tests.log` records all ten journal tests passing.
@@ -3608,7 +3956,9 @@ read readiness and drained cleanup. No complete SDK write capability is qualifie
 `crab-remote` now has an opt-in `publication` feature owning sorted ref leases,
 global/repository GC writer fences and awaited cleanup. HTTP receive calls this
 owner and retains authorization, request validation, immutable uploads, journal
-commit and readiness. The former HTTP ref-lease implementation is removed;
+commit and readiness.
+
+The former HTTP ref-lease implementation is removed;
 default-branch publication also uses the shared ref-lease owner. Its manifest
 lease and readiness outcome handling still need extraction. CLI admission has
 additional wait/successor/reclamation policy and has not moved yet.
@@ -3648,7 +3998,9 @@ The browser default-branch regression now holds each GC sweep fence while
 attempting a HEAD change. Against `4c5d1428d83`, the global-fence case fails:
 the response reports failure but journal HEAD has already changed to
 `refs/heads/feature/browser`. `sdk-default-branch-gc-before.log` records that
-failure. The shared owner path passes the same regression for global and
+failure.
+
+The shared owner path passes the same regression for global and
 repository fences, then successfully publishes after their release
 (`sdk-default-branch-gc-after.log`). This proves the previous response error did
 not imply rejection and that admission must precede the journal mutation.
@@ -3657,7 +4009,9 @@ Default-branch publication now holds sorted ref and GC writer admission through
 read-generation reopening. Its manifest lease uses `with_internal_lease` and
 releases before generation maintenance reacquires the manifest lock. Both ref
 and internal resources use one private renewal worker; the public standalone
-`RefLease` API is removed. Internal renewal failure signals the callback's token
+`RefLease` API is removed.
+
+Internal renewal failure signals the callback's token
 without replacing its recorded result during release. This adds 23 net Rust
 production lines to share internal-resource ownership and remove caller cleanup.
 
@@ -3697,7 +4051,9 @@ publication. Against `75d6439708c`, the caller test returns 503 instead of the
 expected successful acknowledgement (`sdk-committed-readiness-before.log`). With
 the shared completion policy, all five fault cases pass: lost marker reply,
 rejected marker, cancellation after a prepared head, failed readiness after the
-marker, and cancellation after the marker. Known commits are acknowledged;
+marker, and cancellation after the marker.
+
+Known commits are acknowledged;
 unproven attempts do not emit per-ref rejection. The fixture checks persisted
 refs, released GC admission and exact content after a fresh server starts.
 
@@ -3736,7 +4092,9 @@ Local reproduction on `16c96b4e859` gives the same 78-pass/one-failure result;
 the telemetry test passes when run alone. A separate 19-line reproduction with
 no Crab calls also loses the event: install one scoped subscriber, first use a
 callsite on another thread without that subscriber, then emit on the subscribed
-thread. `tracing-core` 0.1.36's single-dispatcher callsite registration consults
+thread.
+
+`tracing-core` 0.1.36's single-dispatcher callsite registration consults
 the registering thread's dispatcher and caches its lack of interest. Diagnostics
 confirm the Crab producer uses the correct subscriber thread and dispatcher;
 thread migration is not the cause of this failure.
@@ -3753,7 +4111,9 @@ or production tracing workaround has been applied.
 
 Native mirror pushes now enter the shared internal lease scope for their plan ID
 before discovery and ref admission. Protected publication retains its server
-authority boundary. A pre-acquired ref-lease handoff with a direct plan is rejected
+authority boundary.
+
+A pre-acquired ref-lease handoff with a direct plan is rejected
 after draining those leases, because accepting it would invert admission order.
 The production CLI caller that hands off ref leases does not supply a mirror plan
 ID; the mirror remote-helper caller supplies no pre-acquired leases.
@@ -3780,7 +4140,9 @@ ordering; it does not simulate process death or prove post-expiry replay safety.
 The receipt compaction test now commits an attributed transaction, removes its
 terminal receipt, compacts, advances the same ref and compacts again. It exports
 the resulting storage objects and starts a fresh test process to perform the
-public read-only lookup. The parent deserializes the child's returned receipt,
+public read-only lookup.
+
+The parent deserializes the child's returned receipt,
 checks its original transaction identity, and verifies that the missing receipt
 was not repaired. The existing same-process lookup and authorized repair checks
 remain in place.
@@ -3799,15 +4161,18 @@ The five-trial facade comparison now has an initial shared-core executable,
 with Rust 1.91.0 (`sdk-core-baseline-check.log`) and reconstructs the retained
 1 GiB RustFS fixture correctly, but has not been used for the five-trial comparison. It accepts
 the measurement runner's arguments and currently requires a Crab pointer.
+
 The tracked `remote_read` example enters `Client::open_remote`, resolves a snapshot,
 opens a logical file, consumes its complete stream into a Blake3 hash, closes
 the stream, and closes the client. A baseline must include equivalent Git
 snapshot/pointer lookup and cleanup, not only time the reconstruction call.
+
 For Crab content the current SDK composes `ReadRuntimeBuilder`, a 512 MiB cache,
 the snapshot's shard index and generation, operation-scoped read admission,
 file-index lookup, and `reconstruct_to_writer_with_cancel`. Both paths must
 use the same bounds and storage/cache conditions; the baseline may deliver
 directly to its hashing writer to measure the facade's channel overhead.
+
 Neither the single-run measurement script nor a repetition wrapper alone
 proves the required request/byte or wall-time regression threshold. Measure
 origin traffic independently for each path and retain both failed and
@@ -3816,7 +4181,9 @@ successful trials before computing separate cold/warm medians.
 `sdk-core-baseline-linux-build.log` records its Linux release build.
 `sdk-core-baseline-cold.json` records one fresh-process read using a new cache
 on the container's native overlay filesystem: 1,073,741,824 verified bytes,
-7.964 seconds, and 406,122,496 bytes peak RSS. The report binds the executable
+7.964 seconds, and 406,122,496 bytes peak RSS.
+
+The report binds the executable
 SHA-256 and exact expected commit/content digest. This is Linux ARM64 diagnostic
 evidence, not the required Linux x86_64 release profile or a five-trial median;
 it does not yet include independently counted origin requests and bytes.
@@ -3827,7 +4194,9 @@ Source `7c307c3fdc67afbaf7ee01b526b2496f4ba3af20`, Rust 1.91.1,
 Python 3.11.2. `sdk-paired-read-build.log` records both release examples built
 together. `paired-read-7wwq_0iy/` retains all 20 individual measurement reports,
 stdout/stderr and `summary.json`; `sdk-paired-read-run.log` retains execution
-progress. Five trials each run core and SDK in alternating order, with separate
+progress.
+
+Five trials each run core and SDK in alternating order, with separate
 new native-overlay cache directories and an immediate reused-cache read.
 One read-only proxy counts origin traffic independently for all runs, with
 stable endpoint identity so reopening a cache does not change its namespace.
@@ -3843,6 +4212,7 @@ Every run verified the exact 1 GiB result and commit, with no observed writes or
 origin failures. Maximum RSS across all runs was 434,032,640 bytes. The observed
 wall-time/request/byte ratios are within the 10% facade threshold; cold SDK
 median RSS was 16.4% above core, while remaining below the absolute 512 MiB bar.
+
 Reusing the application cache did not reduce origin traffic in this experiment;
 do not claim cache effectiveness from these measurements. Host OS caches were
 not flushed, and this ARM64 diagnostic does not qualify the required x86_64
@@ -3851,8 +4221,9 @@ release profile or replace the complete qualification runner.
 The measurement process completed all 20 reads but its final source-SHA lookup
 failed because the container cannot resolve the host worktree's Git pointer.
 The aggregate was reconstructed from the retained reports using the host SHA
-recorded during the run, without rerunning or dropping trials. A permanent
-runner must capture provenance before measurement and accept the host checkout
+recorded during the run, without rerunning or dropping trials.
+
+A permanent runner must capture provenance before measurement and accept the host checkout
 identity explicitly when its Git directory is unavailable inside the container.
 
 Read-only inspection of the ten retained cache catalogs found 6–8 decoded-range
@@ -3860,7 +4231,9 @@ entries per cache, totaling 336,285,788–470,380,644 bytes, with no outstanding
 leases or reservations. Both example paths therefore populate the decoded
 cache. `ReadRuntimeBuilder::build` attaches that cache to the reconstruction
 client; `CrabRangeCache::put` reserves catalog capacity and maintains the budget
-after writes. The 512 MiB budget cannot retain the full 1 GiB working set.
+after writes.
+
+The 512 MiB budget cannot retain the full 1 GiB working set.
 These observations make eviction a plausible cause of unchanged repeated-read
 traffic, but do not prove the cause of every miss. A larger-cache control is
 still required before changing cache policy or claiming warm-cache efficiency.
@@ -3870,11 +4243,14 @@ The subsequent larger-cache control is retained in
 now accept an optional trailing `CACHE_BYTES`, forwarded by the measurement
 runner's `--cache-bytes`; omission retains the 512 MiB example budget. This
 exercises the existing SDK cache-budget API and changes no product cache policy.
+
 With 2 GiB budgets and new separate caches, all four reads verified. Each cold
 read made 63 requests and transferred 1,075,802,004 bytes; each reused-cache read
 made 45 requests and transferred only 25,508 bytes. Core times were 8.263/1.785
 seconds (cold/reused), SDK times 7.397/1.175 seconds. All four stayed below
-512 MiB RSS. This supports capacity-driven eviction as the explanation for the
+512 MiB RSS.
+
+This supports capacity-driven eviction as the explanation for the
 earlier whole-file misses, rather than an unattached SDK cache. It is one
 control pair per implementation, not a five-trial performance claim. Reports
 retain executable hashes because this control used the cache-argument changes
@@ -3883,7 +4259,9 @@ before committing them.
 The isolated Linux read measurement runner now emits `terminal_state` and retains
 timing, RSS and partial output when its child times out. A timeout has no exit
 code, remains unverified even if a complete success line was emitted, and makes
-the runner exit unsuccessfully. Python's `subprocess.run` kills and waits for the
+the runner exit unsuccessfully.
+
+Python's `subprocess.run` kills and waits for the
 child before raising `TimeoutExpired`, so usage is sampled after that cleanup.
 The timeout regression and real-process success/mismatch test pass in the
 dedicated Linux container. This fixes failed-run evidence retention; it does not
@@ -3900,7 +4278,9 @@ success/mismatch cases in the dedicated Linux container (three tests total).
 `crab-coordination::RenewingPushLock` now owns the renewal worker and awaited
 release used by both the publication owner and `crab-write`'s namespace gate.
 The namespace gate retains acquisition/retry policy and its callback outcome;
-the publication owner retains ref and GC admission order. Both callers drain
+the publication owner retains ref and GC admission order.
+
+Both callers drain
 the same lease implementation after the operation finishes, including when
 renewal fails after a known commit. This removes the namespace outcome slot and
 its impossible missing-result branch without introducing a dependency edge.
@@ -3912,13 +4292,14 @@ tests passing, including abandonment and cancellation-drain ordering. These
 checks cover the shared mechanics; durable request/replay binding and full CLI
 publication extraction remain incomplete.
 
-
 ### Direct plan replay admission
 
 The native direct mirror-plan path now checks durable attempt evidence while
 holding its operation lease and before acquiring ref leases. The metadata-owned
 check refuses both existing receipts and unresolved intents: missing commitment
-proof cannot authorize another execution. A typed `PlanAlreadyAttempted` error retains the plan identity and requests
+proof cannot authorize another execution.
+
+A typed `PlanAlreadyAttempted` error retains the plan identity and requests
 reconciliation; it is not mapped to Git stale-ref or transient-network errors.
 The low-level receipt preparation mechanics and managed finalize authority are
 unchanged.
@@ -3929,7 +4310,9 @@ compilation passing with existing fixture warnings.
 `sdk-unresolved-plan-cli-siblings.log` records all 26 native-push tests passing
 with the typed replay refusal, including pre-ref admission, plan-lease cleanup
 and ordinary multi-ref publication. `sdk-unresolved-plan-metadata-clippy.log`
-records strict metadata library/test lint passing. The broader CLI lint command
+records strict metadata library/test lint passing.
+
+The broader CLI lint command
 fails with 529 diagnostics (`sdk-unresolved-plan-clippy.log`); its diagnostic in
 `push_native.rs` is the unchanged nine-argument input constructor, outside the
 new admission path. This broad gate is not passed or waived.
@@ -3938,7 +4321,6 @@ compilation passing. Formatting and whitespace checks pass.
 This check does not implement the SDK request digest, fresh nonce, public recovery
 token or typed mutation outcomes.
 
-
 ### Combined receipt retention qualification
 
 The repository GC receipt fixture now deletes the terminal receipt, compacts the
@@ -3946,19 +4328,22 @@ original attributed transaction, advances the same ref and compacts again. It
 runs the production repository-scoped destructive sweep and requires an
 unreferenced pack to be deleted. The remaining journal and manifest objects are exported
 to a filesystem store and a new process must recover the original transaction
-without repairing the receipt. Conditional publication and GC use InMemory;
+without repairing the receipt.
+
+Conditional publication and GC use InMemory;
 LocalFileSystem is used only for read-only process reopening because it does not
 implement conditional updates. The first run completed deletion but failed when exporting transient lock keys
 that overlap as filesystem file/directory names; that log is retained as
 `sdk-receipt-compaction-gc-restart-export-failure.log`. The corrected export
-contains recovery metadata only. The corrected test passes in
+contains recovery metadata only.
+
+The corrected test passes in
 `sdk-receipt-compaction-gc-restart.log`, including explicit checks that the first
 active marker is absent and current refs identify the successor. All five sibling
 reachability tests pass in `sdk-receipt-gc-sibling-roots.log`, including
 history-only pack retention and corrupt-history rejection. This proves
 conditional-store receipt retention across the combined sequence, not live
 backend, referenced-content or process-kill qualification.
-
 
 ### Canonical publication identity
 
@@ -3971,6 +4356,7 @@ The plan ID binds that digest and a 16-byte nonce under the separate
 New mirror-plan files use format 2 and a fresh UUIDv7 nonce; apply-time validation
 reuses the stored nonce. Existing request-binding regressions use one fixed
 nonce so they still prove payload binding instead of passing due to randomness.
+
 After fetching tags, no release tag contains the mirror-plan introducing commit
 `500bea2e677dc4dab51b8accdbc88dea7050c8da`. Unexecuted old unreleased plan files must be
 regenerated; attempted plans retain their original IDs for receipt lookup. Persistent version-1 intent/receipt fields, paths and dependency
@@ -3981,7 +4367,9 @@ passing on Rust 1.91.0. `sdk-publication-identity-canonical-order.log` records
 all 11 receipt/identity tests passing with serde_json object-order preservation
 enabled, including fixed encoding/domain checks. All 15 plan-receipt tests pass
 in `sdk-publication-identity-receipt-compat.log`; strict metadata library/test lint
-passes in `sdk-publication-identity-clippy.log`. All 26 mirror reconciliation
+passes in `sdk-publication-identity-clippy.log`.
+
+All 26 mirror reconciliation
 tests pass in `sdk-publication-identity-mirror.log`, including two command
 invocations that save distinct nonces and the lost-success receipt recovery path. The SDK recovery-token API and complete write
 execution remain unimplemented; these primitives do not advertise SDK writes.

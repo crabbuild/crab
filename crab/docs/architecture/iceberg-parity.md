@@ -7,6 +7,13 @@ scanning more metadata on every commit as history grows. Keep the
 [preview designation](iceberg-tables.md#preview-status) until the correctness
 and recovery tests below pass on the target deployment.
 
+```text
+Table change
+  ├─ Format        Can another engine read the same values?
+  ├─ Maintenance   Do those values survive a rewrite?
+  └─ Query service How many files and metadata pages were read?
+```
+
 ## What to compare
 
 Treat format correctness, managed operations and query service as separate
@@ -96,11 +103,32 @@ record the revision, actual engine versions, provider and skipped cases.
 | --- | --- | --- |
 | Creation and upgrade | V2 by default, v3 on request. Spark upgrades v2 position and equality deletes, adds vectors and reads earlier snapshots. DuckDB checks the upgraded rows. | Upgrade tables carrying evolved partitions, tags and staged snapshots. Race the upgrade with a v2 writer. Reject downgrade and stale publication without moving the Git head. |
 | [Deletion vectors](https://iceberg.apache.org/spec/#deletion-vectors) | Publication checks target, uniqueness, partition field IDs and values, sequence, [Puffin descriptors](https://iceberg.apache.org/puffin-spec/), disjoint ranges, checksum, bitmap cardinality and positions against record counts reconciled with Parquet metadata or decoded Avro. Retained parent edges preserve prior position deletes on unchanged files. | Check cross-schema rewrites and equality keys with complex defaults. Exercise malformed vectors through every promotion path. Prove the upgrade boundary after history expiration. |
-| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | Publication checks allocations, stored ID bounds, update sequences and effective ID uniqueness under deletion vectors and equality predicates for Parquet and Avro. Replacements compare live values, partitions, IDs and update sequences across retained v3 parents using field IDs for scalar values and matching physical shapes for complex values. Spark checks stable row IDs and update sequences through MERGE and partitioned rewrites. | Qualify nested schema evolution, complex format conversions and changes to partition specs. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
-| Defaults and schema evolution | The catalog checks typed defaults, retained field identity and schema promotions. Spark rewrites Avro to Parquet after a rename, numeric promotions and an initial default. DuckDB inserts with write defaults. Spark rewrites and aggregates nested structs, arrays, maps and decimals. The browser projects by field ID and distinguishes missing fields from stored nulls. Spark 4.0.3 has limitations on defaulted SQL writes. | Qualify collection defaults, map key evolution and missing required values across writers against Java. Check provenance when imported histories omit schemas. |
+| [Row lineage](https://iceberg.apache.org/spec/#row-lineage) | [Check allocation, uniqueness and replacement across snapshots](#verify-row-identity) | Qualify nested schema evolution, complex format conversions and changes to partition specs. Verify unchanged, updated, inserted and deleted IDs under both write modes, compaction, concurrent retries and rollback. |
+| Defaults and schema evolution | [Test typed defaults and field identity across engines](#verify-schema-changes) | Qualify collection defaults, map key evolution and missing required values across writers against Java. Check provenance when imported histories omit schemas. |
 | V3 logical types | Spark writes and reads variant. The suite includes DuckDB and Trino nanosecond values. Java and PyIceberg parse geometry, geography and unknown. The Java scan fixture checks geometry and geography as Avro WKB bytes. The pinned generic writer rejects spatial columns. | Round-trip real values across writers and readers, including time zones, precision, spatial reference systems and null-only unknown fields. Record unsupported combinations explicitly. |
 | Encryption | Wrapped key metadata round-trips through Java. The catalog refuses active manifest encryption. | Define key ownership, rotation, revocation and restore. Decrypt and validate under bounded resources before publication and GC. Prove inaccessible keys fail safely on every replica. |
 | Layouts and statistics | Spark exercises partition evolution. The server verifies referenced statistics objects and sizes. Browser SQL and native compaction require compatible Parquet. | Test evolved transforms, sort orders, partition statistics and column bounds under nulls, NaNs and truncation. Qualify Avro and ORC data separately from the Avro manifest reader. |
+
+### Verify row identity
+
+Publication checks allocations, stored ID bounds, update sequences and
+effective ID uniqueness under deletion vectors and equality predicates for
+Parquet and Avro. Replacements compare live values, partitions, IDs and update
+sequences across retained v3 parents using field IDs for scalar values and
+matching physical shapes for complex values.
+
+Spark checks stable row IDs and update sequences through MERGE and partitioned
+rewrites.
+
+### Verify schema changes
+
+The catalog checks typed defaults, retained field identity and schema
+promotions. Spark rewrites Avro to Parquet after a rename, numeric promotions
+and an initial default. DuckDB inserts with write defaults. Spark rewrites and
+aggregates nested structs, arrays, maps and decimals. The browser projects by
+field ID and distinguishes missing fields from stored nulls.
+
+Spark 4.0.3 has limitations on defaulted SQL writes.
 
 ## P0 — Protect published results and scale publication
 
@@ -150,7 +178,9 @@ record the revision, actual engine versions, provider and skipped cases.
 The [native SQL preview](iceberg-query.md#native-worker-preview) binds up to
 two tables to one retained Git view. The Repository Cell records the commit
 for retries. The owner plans the query and requests selected
-Parquet groups as needed. The server bounds parallel reads and reuses
+Parquet groups as needed.
+
+The server bounds parallel reads and reuses
 version-checked manifest entries. [Native distributed aggregation](iceberg-query.md#native-distributed-execution)
 supports up to four file partitions, durable task recovery, integer groups
 and direct integer equijoins.
@@ -186,8 +216,9 @@ distributed joins and shuffles.
 Run the same seeded workload cold and warm with one and two replicas. Start
 with 1, 8 and 32 writers on one hot table and on independent tables, then
 repeat with 64 range readers and 16 simultaneous uploads. Sweep history depth
-and file count up to the admission boundary and one step beyond. Include a
-small-file workload, a partition-selective query and a delete-heavy rewrite.
+and file count up to the admission boundary and one step beyond.
+
+Include a small-file workload, a partition-selective query and a delete-heavy rewrite.
 Capture p50/p95/p99 commit and query latency, conflicts, retries, peak memory,
 temporary disk, provider calls and bytes, and recovery time. Report cost per
 successful commit and per scanned GiB. Set service targets from these results.

@@ -2,25 +2,23 @@
 
 ## Overview
 
-Crab uses a four-layer configuration system that merges settings from
-multiple sources with clear precedence rules. Configuration is stored in TOML
-format and resolved at process start.
+For the CLI, follow [the configuration loader](../../../crates/crab-cli/src/core/config.rs)
+to see where a value came from. Inspect the result in a configured worktree.
 
-Source: `crates/crab-cli/src/core/config.rs`
+```sh
+crab config get checkout.lazy
+```
 
 ## Four-Layer Precedence
 
-```
-Highest priority:
-  1. Remote config (JSON from S3, repo-level overrides)
-  2. Repository TOML (.crab/local.toml)
-  3. User TOML (~/.config/crab/config.toml)
-  4. Compiled defaults
-Lowest priority
-```
+For settings shared by these layers, the first defined value wins.
 
-Each layer can override any setting from the layer below. Missing keys fall
-through to the next layer.
+```text
+Remote JSON overlay
+  └─ missing → repository .crab/local.toml
+                 └─ missing → user ~/.config/crab/config.toml
+                                └─ missing → compiled default
+```
 
 ## Config Struct
 

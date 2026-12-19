@@ -1,12 +1,20 @@
 # Git protocol v2 and partial-clone boundary
 
-Crab's Git wire protocol v2 implementation is client-side. Git starts the
-local `git-remote-crab` process, sends the terminal
-`stateless-connect git-upload-pack` command, and then speaks protocol v2 over
-the same stdio. The helper reads the pinned repository directly from the
-configured object store. Crab does not deploy an upload-pack listener,
-receive-pack service, HTTP smart endpoint, callback, queue, or protocol
-gateway.
+For a `crab://` remote, Git talks to a local helper over standard input
+and output. For HTTPS on Crab Server, use [the server Git reference](../../../crates/crab-server/docs/git.md).
+
+```mermaid
+sequenceDiagram
+    participant G as Git
+    participant H as Local helper
+    participant S as Object storage
+    G->>H: stateless-connect git-upload-pack
+    H-->>G: Enter protocol v2
+    G->>H: Request refs and objects
+    H->>S: Read the pinned repository
+    S-->>H: Selected metadata and pack ranges
+    H-->>G: Protocol response on the same stream
+```
 
 This document describes the implemented profile on the current development
 line. The machine-readable support authority is
@@ -41,8 +49,9 @@ The helper supports `git push --dry-run`, including atomic mixed create,
 force-update, and deletion previews. Git checks its advertised ref snapshot,
 ancestry, and lease expectations before submitting the proposed batch. Crab
 returns preview statuses before opening staging, preparing protected write
-sessions, acquiring write locks, uploading objects, or publishing refs. A
-preview is not a commit receipt or a guarantee of later authorization or
+sessions, acquiring write locks, uploading objects, or publishing refs.
+
+A preview is not a commit receipt or a guarantee of later authorization or
 concurrency outcomes. User-installed client hooks still follow Git's own
 execution rules; this does not promise to undo their side effects.
 
@@ -50,8 +59,9 @@ Push publication requires complete remote ancestry. Local shallow markers,
 grafts and replacement refs cannot change pack contents, visibility evidence or
 fast-forward checks. A commit with missing parents cannot become a remote root.
 A first push with unavailable ancestors fails before refs change. An incremental
-push can reuse ancestry already published at its excluded remote tip. Crab leaves
-local Git history settings unchanged. With retained literal Git evidence, a
+push can reuse ancestry already published at its excluded remote tip.
+
+Crab leaves local Git history settings unchanged. With retained literal Git evidence, a
 shallow fast-forward checks new trees and committed attributes before reusing
 only a locally checksum-verified commit boundary present in the same captured
 remote visibility. Shallow markers and retained pack entries alone grant no
@@ -75,6 +85,7 @@ git -c protocol.crab.allow=always clone --recurse-submodules crab://bucket/team/
 "All commands" is not a support claim. Signed push certificates, push options
 intended for server-side hooks, and remote archive service need separate protocol contracts.
 Signed commits/tags are Git objects and are distinct from signed push requests.
+
 PRs, CI execution, and mandatory server-side hooks cannot execute inside a
 passive bucket. Clients with unrestricted bucket write credentials can bypass
 client-side policy; mandatory branch protection needs a separate trusted
@@ -85,16 +96,20 @@ authorization boundary and is not part of the bucket-only deployment promise.
 Repository discovery requires an authenticated Capsule v2 root. A Crab pack v1
 layout or manifest cannot substitute for that authority. Replica readiness also
 requires primary and replica Capsule views, including when reusing readiness
-cache entries; missing roots never select manifest/index probing. Initialized
-empty Capsule repositories remain valid. Classic Git helper
+cache entries; missing roots never select manifest/index probing.
+
+Initialized empty Capsule repositories remain valid. Classic Git helper
 fetch commands remain available for authenticated layered cold clones; Git's
 wire protocol version is independent of Crab's stored repository format.
 Read routing retains the selected store, layout and verified Capsule root
-together. A root captured from primary before replica selection cannot supply
+together.
+
+A root captured from primary before replica selection cannot supply
 the replica's upload-pack view: it can name replaced checkpoint objects absent
 from a replica that has passed current-state readiness. Primary push discovery
 keeps its own captured authority. Classic helper discovery and fetch retain
 one validated ref-head/activation capture with their selected repository.
+
 Complete metadata and cold multi-run installation reuse it, including shallow
 and promisor requests; Root identity alone cannot pin mutable ref heads. A
 capability probe retains a new capture only when its cached direct view will
@@ -129,7 +144,9 @@ are rejected before pack production.
 The filter forms are parsed and planned before object bytes are read.
 `blob:limit` uses Git's binary `k`, `m`, and `g` suffixes and retains blobs
 strictly smaller than the limit. `tree:<depth>` retains tree/blob entries
-whose tree-relative depth is smaller than the requested depth. `sparse:oid`
+whose tree-relative depth is smaller than the requested depth.
+
+`sparse:oid`
 accepts only a full 40-hex SHA-1 for a visible blob containing the
 sparse-checkout specification. Repeated `filter` arguments and `combine:` use
 intersection semantics; parser input is bounded to 4 KiB, 16 members, and
@@ -154,12 +171,16 @@ Fresh, unfiltered fetches of exact visible ref targets use the visibility
 proof's complete per-ref closure directly. Each monotonic ref update retains a
 bounded transition from recent prior tips to the current tip, so an unfiltered
 incremental fetch can select the proven `want - have` closure without walking
-the complete object graph. A rewrite or deletion without an exact transition,
+the complete object graph.
+
+A rewrite or deletion without an exact transition,
 shallow or depth request, filter, or want that is not an exact ref target uses
 the bounded traversal planner. Pack generation reads up to the operation's default
 10,000-object bound as one locator batch so adjacent pack ranges can be
 coalesced; fetched-byte and inflated-byte budgets remain the memory and I/O
-bounds. Locator batches spanning at least one exact-read wave and at least half
+bounds.
+
+Locator batches spanning at least one exact-read wave and at least half
 of the pinned pack inventory use one ordered SlateDB scan, clipped to the
 requested SHA-1 range. The scan abandons itself and returns to exact reads if
 stale rows would make it examine more than twice the requested object count,
@@ -168,7 +189,9 @@ so sparse and stale-heavy repositories remain bounded.
 For a layered capsule's ordinary unfiltered fetch, the same authenticated
 transition chain can end negotiation as soon as it covers every visible want
 from client haves. The helper sends `ready` with the pack, but no individual
-ACK for a historical have that may no longer be visible. Hidden, unknown,
+ACK for a historical have that may no longer be visible.
+
+Hidden, unknown,
 ambiguous, or incomplete chains do not grant early completion; shallow,
 filtered, and tag-expanded requests retain their existing complete-admission
 path. The response still requires full pack planning and budget checks.
@@ -185,7 +208,9 @@ keeps request rejections distinguishable from truncated pack generation.
 Each wire session captures its physical origin, authenticated root and stable,
 epoch-filtered ref heads with their committed multi-ref activations. Discovery
 reads that ref state without requiring checkpoint or capsule payloads. Fetch
-opens its metadata only when requested. Ordinary layered fetches can keep the
+opens its metadata only when requested.
+
+Ordinary layered fetches can keep the
 large visibility body cold; a request needing complete visibility promotes from
 the same capture. A concurrent push may advance a ref without changing root
 generation, so the root digest alone cannot pin this transition.
@@ -194,7 +219,9 @@ Every requested OID is admitted from the captured visibility proof before
 object traversal or response-pack production. Complete proofs retain one binary
 SHA-1 dictionary with sparse-or-bitmap ref closures. Ordinary tip-bound fetches
 use authenticated transitions only under the exact advertised-tip and request
-shape restrictions above. Missing dependencies and corrupt metadata fail the
+shape restrictions above.
+
+Missing dependencies and corrupt metadata fail the
 fetch; upload-pack does not read a manifest-only layout, repair a locator,
 compact a ref journal, or migrate old visibility keys.
 
@@ -202,14 +229,17 @@ Upload-pack admission is repository-scoped and distributed: each helper
 process must hold one of the fixed object-store read leases for the duration
 of its session. A rotated, jittered retry probes one slot at a time, leases
 renew while the session is active, and normal completion or cancellation
-releases the slot through the existing holder-checked lock path. A crashed
-helper leaves a bounded TTL lease for reclamation. This bounds aggregate
+releases the slot through the existing holder-checked lock path.
+
+A crashed helper leaves a bounded TTL lease for reclamation. This bounds aggregate
 provider pressure across helpers while retaining the per-process remote-Git
 object and range-read budgets.
 
 Git owns the local promisor/filter configuration and installs the initial
 protocol-v2 response. For a later raw-OID request, Git re-enters Crab through
-the line-oriented helper fetch command. Crab pins one authenticated capsule
+the line-oriented helper fetch command.
+
+Crab pins one authenticated capsule
 view, authorizes the OID against visible-ref closure, generates the selected
 pack, and uses Git's standard pack layout with an atomically installed
 `.promisor` sidecar; it does not invent a second repository configuration or
@@ -218,7 +248,9 @@ object format.
 Complete, incremental, filtered, shallow and promised-object fetches resolve
 the common Git directory before installation. Linked worktrees share its object
 database, pack-install lock, configuration and shallow boundary; their private
-Git directories retain worktree-specific index and HEAD state. This also applies
+Git directories retain worktree-specific index and HEAD state.
+
+This also applies
 to lazy policy-file reads from a VFS publication worktree.
 Push staging and incremental state derive their shared root from that selected
 metadata too, including GIT_DIR-only invocations from another repository.
@@ -226,7 +258,9 @@ metadata too, including GIT_DIR-only invocations from another repository.
 Rollback qualification accepts one of two explicit outcomes from the
 immediately prior Crab binary: it services an authorized promised raw OID with
 byte identity, or it rejects the request before writing response bytes,
-`.pack`, or `.promisor` files. A downgrade that takes the refusal path must
+`.pack`, or `.promisor` files.
+
+A downgrade that takes the refusal path must
 hydrate or unfilter the repository while a compatible binary is still
 available; it must never silently install a complete fallback pack.
 
@@ -252,15 +286,18 @@ can request one of the supported filter forms directly.
 Protocol qualification separates ref discovery from fetch admission and
 steady-state filter reads. A fresh clone must read the published Capsule state
 without first repairing canonical storage. Fetching back into the writer is
-insufficient: Git may skip transfer when a tip is already local. Filter reads
-leave canonical object counts and bytes unchanged; generated response-pack
+insufficient: Git may skip transfer when a tip is already local.
+
+Filter reads leave canonical object counts and bytes unchanged; generated response-pack
 cache and coordination objects are accounted for separately. Read admission
 and response caching still use their existing object-store permissions.
 
 The add/commit/push RustFS smoke exercises the current physical fault boundary:
 loss of a published capsule and corruption confined to its embedded Git pack
 or index range. Each rejection probe uses an empty cache and requires no local
-HEAD or checked-out payload. It compares the remote root and ref-head bytes
+HEAD or checked-out payload.
+
+It compares the remote root and ref-head bytes
 before and after the fault; discovery can itself reject a damaged capsule,
 so successful `ls-remote` is not the mutation oracle.
 
