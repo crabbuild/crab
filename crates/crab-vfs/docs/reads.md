@@ -1,26 +1,36 @@
 # Reading mounted files
 
-Git LFS pointer blobs expose their declared payload size and verified content.
-Snapshot walking and late blob classification share one typed content identity;
-Crab BLAKE3 and LFS SHA-256 addresses cannot share a read-window entry. Ordinary
-Git bytes retain their existing object-ID verification.
+Start by checking what the Git blob represents. A small pointer can
+describe a much larger file. The mounted size for an LFS pointer comes
+from its declared payload length.
 
-Mounted Git file and symlink reads also check the grant and retention claim of
-their captured snapshot before reading the Git object and again before delivery.
+```text
+Captured snapshot
+  ├─ Ordinary file or symlink → verify Git object ID
+  ├─ Crab pointer             → reconstruct Xet chunks
+  └─ Git LFS pointer          → verify SHA-256 and size
+```
+
+Snapshot walking and later blob classification use the same typed identity.
+Even matching hash bytes cannot make a Crab BLAKE3 window satisfy an LFS
+request. Git reads check the snapshot's grant and retention claim before
+reading and again before delivery.
 
 ## Select and verify LFS content
 
-LFS reads use canonical `crab-read`/`crab-lfs` verification. A selected local
-payload must pass complete SHA-256 and exact-size verification; only absence
-selects the captured remote store. Git storage configuration is resolved before
-native callbacks start, including common-directory and existing storage
-overrides. Remote streams must reach verified EOF before their bytes enter the
-immutable window cache.
+Resolve Git's common directory and storage overrides before native callbacks.
+Then follow the [hydration tests](../src/hydration_tests.rs) for each case.
 
-Cached Xet and LFS windows are keyed by bound native target and scope, and
-delivery checks the current grant and retained catalog claim. COW streams these
-same windows to owned backing storage. Shared shutdown drains admitted LFS
-verification jobs before releasing cache ownership.
+| Local payload | Result |
+| --- | --- |
+| Present and valid | Use the local bytes after full SHA-256 and size verification. |
+| Absent | Read the captured remote through `crab-read` and `crab-lfs`. Verify through end of stream before caching. |
+| Present but corrupt or unreadable | Return an error even if the remote has a valid copy. |
+
+Cached windows belong to a specific target and scope. Recheck the current
+grant and catalog claim before delivery. Copy-on-write streams the same
+verified windows to local backing storage. Drain LFS verification jobs
+before releasing the cache.
 
 LFS extensions require a smudge implementation and are rejected explicitly. Cold
 local windows reuse session-owned block proofs after complete initial SHA-256

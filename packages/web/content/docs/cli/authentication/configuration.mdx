@@ -13,14 +13,10 @@ Crab separates shared project policy from machine-specific settings.
 `crab.toml` is committed at the repository root; `.crab/local.toml` is local
 and must not be committed.
 
-```mermaid
-flowchart TD
-    Default[Built-in Defaults] --> User["User config"]
-    User --> Local[".crab/local.toml"]
-    Local --> Project["crab.toml"]
-    Project --> Env[Environment Variables]
-    Env --> CLI[CLI Flags]
-    CLI --> Effective[Effective Value]
+```text
+Shell     CRAB_LOG=debug
+Command   crab --log-level info status
+Result    info (the explicit flag wins)
 ```
 
 ## Settings Hierarchy

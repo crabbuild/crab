@@ -1,10 +1,17 @@
 # Cloudflare Containers with R2
 
-Single-operator cloud evaluation profile: one container with 1 vCPU, 3 GiB RAM,
-20 GB ephemeral disk, and object-durable Cellar state in a private R2 bucket.
-Cloudflare Access authenticates the operator; Crab uses its existing loopback
-operator identity. Everyone allowed by Access has full operator access. This
-profile does not provide Crab's per-user membership enforcement.
+Use this profile for a single-operator evaluation. **Everyone allowed
+through Cloudflare Access has full operator access.** Crab uses its local
+operator identity for those requests.
+
+```text
+Operator → Cloudflare Access → one container → private R2 bucket
+                                     │                 │
+                               scratch disk      durable state
+```
+
+The container has 1 vCPU, 3 GiB of memory and 20 GB of ephemeral disk.
+Cellar persists application state in object storage.
 
 The native runtime's [release gates](../../CELLAR.md) still apply. Cellar 0.2.2
 carries the SQLite WAL-reset fix; provider, fault and resource qualification
@@ -76,11 +83,15 @@ The container sleeps after 30 minutes without requests. Cold requests wait for
 native repository recovery and a successful catalog read. The native server is
 PID 1 and receives SIGTERM directly so it can drain and close Cells.
 
+### Exercise the Access policy
+
 An Access service token can be granted a separate Service Auth policy for
 automated qualification. Send its client ID and secret only to this hostname.
 Authenticated `GET /__cloudflare/status` reports the container lifecycle state.
 `POST /__cloudflare/restart` additionally requires a service-token identity and
-sends SIGTERM. Poll until stopped, then request the repository again and verify
+sends SIGTERM.
+
+Poll until stopped, then request the repository again and verify
 Git refs, collaboration writes, and LFS bytes survive the fresh disk. Remove or
 expire temporary verification tokens after use.
 

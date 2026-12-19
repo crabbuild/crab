@@ -1,13 +1,22 @@
 # Indexed remote reads: implementation and qualification
 
-Current native capsule formats use version **1**. See the
-[canonical codec contract](../../../crates/crab-metadata/README.md#capsule-roots-and-catalogs).
-This resets experimental schema numbers and removes their compatibility readers
-and conversion command. Existing experimental data requires its original binary
-or republishing into fresh storage; do not relabel stored bytes. Numbered format
-and measurement records below are historical, not the current reader contract.
-Git/Xet/LFS dependency formats and the protocol-v2 namespace are unchanged.
-Fresh final-build qualification remains required.
+Start with the [root and catalog rules](../../../crates/crab-metadata/docs/roots.md).
+New roots and pointer catalogs use format 2. Checkpoints still use format 1.
+Other baseline and experimental numbers
+below belong to the measured revisions. Experimental bytes require the
+original binary or republication into fresh storage. Never relabel them.
+
+![The checkpoint and selected runs define a fixed view for Git visibility and file lookup.](../../../diagram/crab-metadata/capture.svg)
+
+| Question | Read |
+| --- | --- |
+| How much work can a lookup do? | [Measurement contract](#measurement-contract) |
+| How can I repeat the test? | [Reproducible qualification](#reproducible-qualification) |
+| Which reader owns the path? | [Consumer coverage](#ownership-and-consumer-coverage) |
+| What still needs proof? | [Validation limitation](#current-validation-limitation) |
+
+Git wire protocol v2 and the Xet/LFS payload formats are independent.
+A final build still needs fresh qualification.
 
 Status: implementation in progress. This document tracks the entire initiative;
 passing one delivery gate does not establish completion of the later gates.
@@ -47,6 +56,7 @@ Xet files and unified local staging are subsequent workstreams.
 Development slices are consolidated into one integration PR targeting `crab-v2`.
 Earlier component PRs and revision-specific results below remain historical
 evidence; they are not separate merge prerequisites or proof for the final tree.
+
 The combined source must satisfy the outstanding gates before landing. Tests
 alone are insufficient: user operations against a real S3-protocol store must
 produce independently verified results. Representative cloud latency remains a
@@ -57,7 +67,9 @@ separate cell from local RustFS correctness.
 `qualify_remote` opens capsule-v2 state, attaches only state-matching published
 browse indexes, and executes one named query twice. Each workload has a fresh
 runtime; its second query is warm. Opening is reported independently before and
-after the query. The cold query includes required snapshot/path setup so those
+after the query.
+
+The cold query includes required snapshot/path setup so those
 reads cannot disappear into unreported preparation. It is cold relative to the
 captured handle: opening may already load inline pack/index data, which belongs
 to the opening measurements.
@@ -66,6 +78,7 @@ The backend observer includes reads through `Store::inner()`, including locator
 SST/manifest access. It reports logical backend invocations and consumed bytes;
 provider HTTP retries and listing pages require the separate HTTP meter. Decoder
 observations count verified graph/path-state blocks and their encoded input bytes.
+
 The frozen baseline counted layers. The paged path-state format counts individual
 verified pages; paged graphs count verified pages too, while the released eager
 graph format counts layers. Do not relabel decoded bytes as
@@ -75,7 +88,9 @@ boundary.
 The HTTP meter records requests and request/response bytes by bounded object
 class. Capsule/run/checkpoint objects can contain both control and Git payload
 ranges: report that class as mixed rather than pretending its bytes are entirely
-metadata or payload. Standalone index, pack and xorb classes can be reported
+metadata or payload.
+
+Standalone index, pack and xorb classes can be reported
 separately. Raw request paths are disabled in the scaling harness. Timing and
 counts contain no raw paths, OIDs, endpoints, content or credentials; separate
 oracle evidence contains the paths/OIDs needed to prove correctness.
@@ -98,14 +113,18 @@ The [combined RustFS report](../benchmarks/v2-read-hardening-rustfs-2026-11-19.m
 records the implemented seek history, metadata preview, shared blame, resident/
 CPU ownership and authorized HTTP revalidation changes. The final native matrix
 passes 1,440 Git query checks; combined HTTP proof passes 43 checks and an enforced
-1-CPU/1-GiB functional run passes 25. Frozen latency/throughput gates and broader
+1-CPU/1-GiB functional run passes 25.
+
+Frozen latency/throughput gates and broader
 lifecycle qualification remain open. This does not close the initiative's later
 delivery gates or establish hosted-provider latency.
 
 The `history-pages` qualifier selection measures first-parent pages 1, 10 and
 100 with a fixed 100-commit page size, where those pages exist. It prepares the
 actual opaque continuations in a separate runtime, records that work as
-`prepare-history-pages/setup`, and shuts that runtime down. Each selected page
+`prepare-history-pages/setup`, and shuts that runtime down.
+
+Each selected page
 then gets its own fresh runtime and independently reported cold/warm opening and
 query measurements. The native Git verifier checks every applicable page,
 ordering, continuation, coordinates, and complete cold/warm evidence. A missing
@@ -134,10 +153,13 @@ The server's existing private management metrics include:
 CLI. It uses native Git from an explicitly supplied read-only fixture to verify
 file/preview bodies, raw blob hashes, first-parent history and every blame line.
 Each offered client has one bounded synchronous connection per replica; excess
-server responses are recorded rather than retried away. Raw bodies are hashed
+server responses are recorded rather than retried away.
+
+Raw bodies are hashed
 as streams. JSON responses are capped at 8 MiB. The driver retains a request
 journal and summaries for offered attempts, successful throughput, all failures/429s, TTFB and
 completed-request latency; p99 requires at least 1,000 successful observations.
+
 TTFB here means the first response body byte after headers; header receipt time
 is separately journaled. Offered rate is the closed-loop attempt count divided
 by measured duration. It fails rather than silently truncating a case at its
@@ -190,8 +212,9 @@ Each state receipt binds its `cache` state to `replicas` containing unique
 `process_start_identity`, matching `server_binary_sha256`, and `cache_counters`.
 The orchestrator establishes and samples those actual processes. Cold/restart
 cases cannot reuse previously sampled starts. Cache labels describe the case's
-initial state, not every later request. Cold cases forbid a warm-up. For cold
-deep history, prepare the cursor before starting the measured process and supply
+initial state, not every later request. Cold cases forbid a warm-up.
+
+For cold deep history, prepare the cursor before starting the measured process and supply
 a workload `cursor_receipt` containing `repository`, `commit`, `page_size`,
 `page_depth`, and `cursor`. It must continue under the shared signing-key
 contract. Ordinary warm cursor preparation is journaled as separate setup work.
@@ -213,7 +236,7 @@ substitute for exercising the actual Crab server and store.
 Use the existing per-checkout target on the mounted workspace volume; set it on
 all compiling invocations. No local `target/` or external-source mutation.
 
-```sh
+```text
 CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-ios-abf8fc00-push-audit" \
   cargo build -p crab-remote --features publication --release --examples --locked
 
@@ -233,8 +256,9 @@ a representative dedicated dataset. Run the existing large-file harness with
 
 The scaling fixture fixes the selected file at 50 lines and 20 content edits,
 and the directory page at 100 entries. It changes a separate path in every
-commit. Commit timestamps and data generation are deterministic. Fixtures are
-published separately; native Git independently verifies every query. Initial
+commit. Commit timestamps and data generation are deterministic.
+
+Fixtures are published separately; native Git independently verifies every query. Initial
 history cells exercise unrelated commit growth; distinct Xet chunk history,
 ref-count growth and long uncompacted frontiers remain mandatory later cells.
 
@@ -246,7 +270,9 @@ qualification records cold/warm distributions, CPU, memory and maintenance cost.
 
 Local RustFS baseline `baseline-r1`: 100/1,000/10,000 commits, three isolated
 process runs per workload, ten workloads, 90 native Git query comparisons,
-450 checked blame lines, and 207 harness checks. All passed. Complete browse/archive oracles also passed at 100 and 10,000
+450 checked blame lines, and 207 harness checks. All passed.
+
+Complete browse/archive oracles also passed at 100 and 10,000
 commits, checking 102 entries/blobs and 50 blame lines in each; 1,100 commit
 records were checked across those runs. Receipts and exact
 binary/fixture hashes remain under the external qualification root; they are not
@@ -298,6 +324,7 @@ Audit performed against upstream peeled release commits, not local tag names:
 All listed commits contain `split_commit_graph.rs`; none contain the capsule
 protocol module or `path_state.rs`. The local v1.2.4 tag differs from upstream;
 upstream was fetched into a separate audit ref without overwriting the local tag.
+
 Paged path-state/capsule formats can replace their unreleased predecessors.
 Split graph migration must additionally inspect tagged producers, descriptor
 bindings and repair paths before changing its published format. File absence
@@ -309,7 +336,9 @@ The released graph producer/consumer audit also reads CLI push's
 `load_base_split_commit_graph`, remote-helper manifest loading and the published
 metadata crate manifest at upstream v1.2.4. Both consumers bind the graph to the
 manifest generation, pack index, validation digest and committed roots. Manifest
-maintenance retains its version-1 encoding. Capsule browse has no released graph
+maintenance retains its version-1 encoding.
+
+Capsule browse has no released graph
 contract and now writes paged descriptor version 2 through its generation owner.
 Public Rust descriptor structs gain optional identity/page fields; workspace
 literal consumers are updated, while version-1 serialization omits the additions.
@@ -344,7 +373,9 @@ Path-state descriptor version 5 replaces the unreleased whole-layer predecessor.
 Each layer remains one immutable content-addressed object; its descriptor commits
 to record, node and component-name page roots. Pages use a canonical binary
 format with typed keys, authenticated byte ranges, exact key bounds and subtree
-counts. Internal directories are paged as well. Typical pages target 32 KiB;
+counts.
+
+Internal directories are paged as well. Typical pages target 32 KiB;
 a single admitted long component or summary may use a page up to the hard 2 MiB
 bound. Directory keys remain fixed-width regardless of component length.
 
@@ -358,7 +389,9 @@ compaction retain their graph/ordinal binding and verified checkpoint behavior.
 Full maintenance decoding verifies the complete layer content hash, every page,
 component use and contiguous physical byte coverage. It rejects overlapping,
 conflicting or unreferenced page regions. Lazy reads verify their authenticated
-page chain and selected records against the captured graph. They do not claim
+page chain and selected records against the captured graph.
+
+They do not claim
 full validation of unrelated payload entries; maintenance/fsck retain that role.
 A missing required page or malformed routing is an error, never a deduplication
 or attribution miss. Root pages are verified before accepting out-of-range keys.
@@ -367,6 +400,7 @@ or attribution miss. Root pages are verified before accepting out-of-range keys.
 queries, and reads only dependency pages through the caller's admitted clone of
 the same origin store. It caches verified parsed pages with an 8 MiB accounted-data
 bound and at most 256 cached pages; cache identity includes layer, offset, kind and complete routing metadata.
+
 Each query admits unique encoded page bytes before consulting cache or launching
 bounded concurrent I/O. Cache locks do not cover network waits. The caller keeps
 its captured graph and authorization boundary; index hits add no ref visibility.
@@ -376,7 +410,9 @@ generation/count/digest fields cannot substitute different positional records.
 Pages are ranges within the layer object, so existing GC marking of every retained
 layer object also retains all referenced pages, including resumable construction
 checkpoints. Publication verifies the complete immutable object before publishing
-its descriptor/readiness pointer. No separate page-key scan, new authority object,
+its descriptor/readiness pointer.
+
+No separate page-key scan, new authority object,
 or old-format reader is introduced. Before GC or readiness accepts an index, its
 version and descriptor roots must validate; retired derived indexes are rebuilt
 under existing ownership and CAS rules.
@@ -394,11 +430,15 @@ Projection ingestion now has a streaming implementation. Its full
 maintenance scan verifies layer hashes, authenticated pages and physical coverage
 before EOF, retaining a current-layer dictionary/audit rather than the complete
 index. The importer consumes verified summaries instead of resolving retained
-ordinals through foreground Git visibility. An append-only application migration
+ordinals through foreground Git visibility.
+
+An append-only application migration
 preserves summaries and epoch membership while removing unconsumed commit fields.
 Focused proof: 26 path-state tests, 30 HTTP maintenance tests, 17 projection tests
 and 73 Cell/router/scheduler/release tests pass; three credential-dependent Cell
-tests remain ignored. These slices overlap and their counts must not be summed.
+tests remain ignored.
+
+These slices overlap and their counts must not be summed.
 A cancellation
 negative control reproduced a skipped record in the old scan cursor; the fixed
 cursor advances only after page I/O succeeds. Rewind proof confirms retained
@@ -408,11 +448,15 @@ Live `stream-projection-r1` published the 1,000-commit fixture through native HT
 receive into a dedicated RustFS bucket. An initial attribution response succeeded,
 but that alone does not prove the configured Cell projection was ready: canonical
 attribution is an existing readiness path. Process restart qualification failed
-twice at the verifier's attribution timeout. Instrumentation showed the state
+twice at the verifier's attribution timeout.
+
+Instrumentation showed the state
 query finished and then waited to drain a cold activation while background
 ingestion held the Cell operation guard. The second run's metrics showed 30,120
 attribution rows and 192 summaries submitted, zero completed reconciliations and
-projection readiness zero. The fix gives projection work the same runtime-owned
+projection readiness zero.
+
+The fix gives projection work the same runtime-owned
 Cell lifetime as ordinary collaboration requests. Scheduler cleanup releases a
 cold activation only when exclusive operation access is immediately available;
 an active borrower leaves ownership with the bounded runtime. Explicit migration
@@ -423,7 +467,9 @@ summaries and 105,121 attribution rows. Its selected-source readiness gauge was
 one before and after independent native Git verification of 102 attribution
 entries, author/time/message fields, file bytes, 50 blame lines and 30 sampled
 historical commits. One hundred foreground attribution/metrics polls continued
-during ingestion; the largest combined poll took 2.084 seconds. This includes a
+during ingestion; the largest combined poll took 2.084 seconds.
+
+This includes a
 private metrics subprocess and is not a standalone HTTP latency percentile.
 `process-proof-r3` then passed the same native oracle on two process starts, with
 clean shutdowns. Failed r1/r2 receipts remain preserved. These runs use a local
@@ -452,11 +498,15 @@ The transition fixture passed both all ten read workloads and complete
 browse/archive verification after deletion/recreation, file/tree replacement,
 force-push to a side branch and rewind to the original root. It includes raw-byte
 names in Git objects, independent of filesystem Unicode support, and checked
-300 blame-line origins across six reader runs. Publication first exposed an
+300 blame-line origins across six reader runs.
+
+Publication first exposed an
 existing UTF-8 failure in visibility enumeration; [PR #525](https://github.com/crabbuild/crab/pull/525)
 requests OIDs only, matching candidate enumeration. The new regression reproduced
 the old failure before the fix, and all 18 visibility tests plus the original live
-push passed afterward. These transitions qualify canonical reads; configured
+push passed afterward.
+
+These transitions qualify canonical reads; configured
 Cell projection has the separate ingestion/restart proof above and owner tests
 cover the same rewind visibility boundary. Concurrent retained readers during
 compaction/GC and broader interrupted-build qualification remain later gates.
@@ -468,7 +518,9 @@ pages, with the existing positional digest in its descriptor. Maintenance full
 loading checks that digest, OID/record agreement, parent ordering and corrected
 generations, layer hashes and contiguous physical page coverage. Unchanged layers
 are reused; carries also enforce the 32-layer directory bound for decreasing
-append sizes. Removing this carry reproduces a rejected 33-layer descriptor in
+append sizes.
+
+Removing this carry reproduces a rejected 33-layer descriptor in
 the regression test; restoring it passes. The source was restored before final
 qualification. Lazy graph loading rejects the released eager format rather than
 falling back to it. The full loader retains that format for the shipped manifest
@@ -482,8 +534,9 @@ reader state. Record presence supplies no visibility proof.
 
 Focused proof: 19 graph tests, 21 path-state tests and five shared-codec properties
 pass; a ten-test page filter overlaps those slices. Capsule browse publication
-and non-commit-tag maintenance pass the existing integration test. Metadata
-payload-only compilation and strict storage-feature library Clippy pass; the
+and non-commit-tag maintenance pass the existing integration test.
+
+Metadata payload-only compilation and strict storage-feature library Clippy pass; the
 remote qualifier diagnostic Clippy run permits only the existing coordinator
 `unfulfilled-lint-expectations` baseline. Remote-Git test targets compile, Python
 scaling tests pass and architecture guardrails pass. The native verifier rejects
@@ -505,6 +558,7 @@ are not a bounded-opening or release-image qualification.
 This debug-host run has substantial latency variation, including the 1,000-commit
 cell; deterministic page/work limits are the format proof. Final foreground,
 process-resource, release-image and representative S3 latency gates remain open.
+
 Receipts, failed negative controls, source hashes and binary hashes remain outside
 the checkout. Stage 4 still requires explicit visible ancestry proof, lazy
 foreground conversion, removal of full positional-digest work and bounded control
@@ -516,7 +570,9 @@ Unreleased capsule graph version 3 replaces version 2 with a dense commit-to-set
 root directory and a content-addressed node directory in each existing layer
 object. Persistent binary interval trees share immutable children, collapse full
 ranges and omit unary branches. Exact DAG unions preserve both merge parents and
-disconnected history. Full readback recomputes every set from verified positional
+disconnected history.
+
+Full readback recomputes every set from verified positional
 records, verifies canonical node bytes and first-use layer placement, and rejects
 extra or missing nodes. Removing recurrence validation makes a re-signed forged
 set pass; restoring it rejects that set. This proves why authenticated pages alone
@@ -525,7 +581,9 @@ are insufficient for visibility. Released manifest graph version 1 is unchanged.
 `CommitGraphReader::ancestry_membership` reads the selected root and batched node
 dependencies, preserves duplicates, checks self membership and rejects missing
 nodes and malformed interval routing. Its caller must supply roots authorized by
-the captured ref view. It does not authorize a root from record presence. The
+the captured ref view.
+
+It does not authorize a root from record presence. The
 foreground repository still uses the materialized graph and pinned bitmap; their
 replacement and lazy path-state graph binding are the next implementation slice.
 
@@ -533,10 +591,13 @@ replacement and lazy path-state graph binding are the next implementation slice.
 100, 1,000 and 10,000 commits, plus separate attribution checks. HTTP observation
 and whole-process CPU/RSS accompany opening and query measurements. At 10,000
 commits, the sampled record/OID/membership component reads at most 411,872 bytes;
-all warm component queries read zero backend bytes. Its cold p95 is 60.388 ms on
+all warm component queries read zero backend bytes.
+
+Its cold p95 is 60.388 ms on
 the debug host, so these receipts do not establish a final foreground latency pass.
 Maintenance writes 47,483 / 649,672 / 8,238,957 backend bytes, with 0.15 / 1.03 /
 13.49 process CPU seconds; these include migration/build work, not just set union.
+
 The prototype's encoded membership storage test stays below 3x on each doubling
 from 1k to 8k for linear, eight-branch, criss-cross and disconnected shapes. This
 is fixture qualification, not a worst-case complexity claim.
@@ -560,8 +621,9 @@ restored; final source/binary hashes and receipts are retained externally.
 
 Capsule foreground handles now retain the paged graph reader and captured ref
 roots. OID resolution, ordered parent validation, generation lookup and membership
-are asynchronous and use the operation's admitted store and cancellation. Path-state
-binds the paged descriptor's positional identity and validates consumed records
+are asynchronous and use the operation's admitted store and cancellation.
+
+Path-state binds the paged descriptor's positional identity and validates consumed records
 through batched graph reads, without recomputing the complete ordinal digest.
 The released manifest format still receives full graph validation; its membership
 work charges metadata entries rather than the raw-history budget.
@@ -570,10 +632,13 @@ The final-source repository-index run passes nine tests, including rejection of 
 graph-layer body reads, admission on warm results and dependency-page cancellation.
 The retained-OID public resolution check passes. The shallow-fetch caller is now
 async, and the native Git tag fixture passes for both formats.
+
 The resolve qualifier now checks full-OID visibility
 after obtaining the selected ref's commit; older resolve timings therefore measure
 less work and are not direct comparisons for this expanded workload. Four Python
-oracle regressions and architecture guardrails pass. Real-store foreground scaling,
+oracle regressions and architecture guardrails pass.
+
+Real-store foreground scaling,
 build-cost and consumer qualification are recorded below. Broad CI remains
 required; this is not a completed stage-4 gate. Outer control opening and later
 history/catalog/lifecycle/blame stages remain open.
@@ -581,7 +646,9 @@ history/catalog/lifecycle/blame stages remain open.
 Release audit: the synchronous `commits_reachable_from` introduced at
 `acf0408de89` is reachable from v1.0.1 and v1.2.0 through v1.2.4. Its conversion
 to asynchronous I/O is a Rust source API change; callers now await the proof.
-The current crate still declares 0.1.0. A breaking crate-version transition and
+The current crate still declares 0.1.0.
+
+A breaking crate-version transition and
 consumer migration remain required before publication; the passing architecture
 version-alignment check is not proof of that migration. Version-1 stored graphs
 retain complete validation and native protocol consumers use the async proof.
@@ -589,11 +656,14 @@ retain complete validation and native protocol consumers use the async proof.
 `foreground-graph-r1` passes 20 isolated cold/warm attribution comparisons at
 each of 100/1k/10k commits and a full-OID resolution comparison at each size.
 Native Git verifies all results. At 10k, query reads reach at most 138,597 bytes
-and decoded graph/path pages reach at most 110,104 bytes. Graph opening decodes
+and decoded graph/path pages reach at most 110,104 bytes.
+
+Graph opening decodes
 at most 35,764 bytes; the outer opening still downloads up to 6,094,562 bytes.
 Cold attribution p95 is 45.792 / 31.149 / 54.412 ms on the shared debug host.
 These pass the frozen local fixture bounds but are not release/cloud latency
 qualification or direct comparisons with earlier release-binary receipts.
+
 Final-source checks pass nine repository-index tests, the native Git tag/retention
 fixture for both formats, 22 path-state tests, four Python oracle tests and
 architecture guardrails. The qualifier builds with real consumer dependencies.
@@ -603,7 +673,9 @@ Build-qualifier Clippy also passes. No dependency or lockfile changes were neede
 `graph-build-cpu-r1` records 20 samples for each of four graph shapes at
 1k/2k/4k/8k commits: 320 component builds. At the two largest sizes, process CPU
 growth stays at most 2.358x and complete encoded index growth at most 2.179x per
-doubling. The 8k criss-cross fixture uses 1.29 median CPU seconds, 7,228,939 encoded
+doubling.
+
+The 8k criss-cross fixture uses 1.29 median CPU seconds, 7,228,939 encoded
 bytes and 62,357,504 median RSS bytes. Synthetic OIDs isolate the builder; these
 are debug component receipts, not native Git integrity, release-image performance
 or whole-publication measurements. Release/provider and broader lifecycle gates
@@ -614,7 +686,9 @@ remain open. Fixtures, source/binary hashes and raw receipts remain external.
 The existing complete-metadata checkpoint capture is now named
 `open_view_from_root_with_metadata`. HTTP browsing, S3 read views, CLI remote
 reads, index builders and the foreground qualifier use it before and after
-checkpoints. It verifies full visibility, pointer catalogs and transaction/ref
+checkpoints.
+
+It verifies full visibility, pointer catalogs and transaction/ref
 ordering, rather than substituting the narrower ordinary-fetch footer view.
 Complete body views remain available for embedded-pack and candidate installers.
 Origin-backed installation now handles uncheckpointed metadata source ranges;
@@ -624,7 +698,9 @@ Final-source metadata checks pass five tests, including snapshot/catalog and
 activation/visibility equivalence, absence of whole-run body GETs and preservation
 of typed missing-dependency errors. Native delta-chain installation passes both
 complete and metadata-only views, including repeated installation and native Git
-byte comparisons. Architecture guardrails, strict read/remote-Git library Clippy,
+byte comparisons.
+
+Architecture guardrails, strict read/remote-Git library Clippy,
 CLI, S3 gateway and HTTP consumer checks pass; the frontend build ran before the
 HTTP check. The initial PR image qualification failed because ECR rejected all
 five attempts to pull its pinned AWS CLI image with a registry data-limit error.
@@ -634,7 +710,9 @@ This remains a CI qualification gap rather than a passing image result.
 1,000 commits. At 10,000 commits opening reads 2,182,079 bytes, compared with
 6,094,562 in `foreground-graph-r1` on the same fixed RustFS fixture. Full-OID
 resolution returns the correct native Git result but reads 1,057,066 cold-query
-bytes, exceeding the unchanged 1-MiB qualification bound. An independent replay
+bytes, exceeding the unchanged 1-MiB qualification bound.
+
+An independent replay
 reproduces this failure: its pack-index range is 844,460 bytes, its commit entry
 148 bytes, and graph pages account for another 212,458 bytes. Cold attribution
 independently passes at 985,949 backend bytes and 110,104 decoded graph/path bytes;
@@ -645,7 +723,9 @@ The pre-fix captured-tip regression fails with two entry charges against a
 one-entry budget. Its implementation now reuses the root verified during opening,
 charging one entry and checking cancellation without rereading ancestor pages.
 The focused suite passes ten tests, including the new root proof, retained-history
-denial, merge parents and dependency-page cancellation. The qualifier rebuild
+denial, merge parents and dependency-page cancellation.
+
+The qualifier rebuild
 passes. Other commit IDs keep exact ancestry checks; arbitrary batch roots retain page verification and
 in-flight cancellation tests. Pack-index and historical-control work still scales, so
 this local optimization cannot establish the bounded-opening gate: directories,
@@ -655,7 +735,9 @@ inventories and ref/frontier capture require indexing and further scaling proof.
 20 cold/warm attribution runs at each of 100/1k/10k commits and one full-OID
 resolution run at each size. At 10k, cold resolution reads 844,608 bytes and no
 graph pages; cold attribution reads at most 985,949 bytes and decodes 110,104
-graph/path bytes. All warm queries read zero backend bytes. The unchanged fixture
+graph/path bytes. All warm queries read zero backend bytes.
+
+The unchanged fixture
 byte bounds pass. Cold attribution p95 is 259.152 / 187.268 / 460.314 ms on this
 shared debug host, within its frozen relative bound; these timings do not establish
 release/provider performance. Full pack-index reads still scale with repository
@@ -668,7 +750,9 @@ The measured 10k cold-resolution query previously read an 844,460-byte pack-inde
 range to locate its 148-byte commit. Physical lookup now uses authenticated
 OID-to-placement, pack-offset-to-OID and pack-inventory pages. Offset lookup is
 required for delta reconstruction; paging only OIDs would retain a hidden full
-reverse-index read. Every physical alias remains represented. Primary placement
+reverse-index read.
+
+Every physical alias remains represented. Primary placement
 prefers a self-contained encoding; logical facts agree across aliases while
 encoding-specific delta-base facts remain attached to their own placement.
 
@@ -676,7 +760,9 @@ The capsule owner constructs complete physical coverage from authenticated sourc
 sidecars, admits encoded output before upload, and verifies full readback before
 publishing readiness. Path completion retains that descriptor hash. Maintenance
 can repair missing or corrupt derived bytes; provider/authentication failures
-propagate. Foreground readers bind the descriptor to captured state, transport and
+propagate.
+
+Foreground readers bind the descriptor to captured state, transport and
 storage prefixes, use operation-admitted stores, and return definitive misses
 without probing whole indexes. Catalog ordinals and visible-ref authority remain
 with their existing owners. GC retains the descriptor and its immutable page
@@ -692,11 +778,14 @@ three browse-record tests, two publication-fence tests, the CLI error-source tes
 and the GC sweep regression. The offset-delta runtime fixture contains no IDX/REV
 sidecars and reconstructs exact verified bytes. Removing OID/offset agreement
 fails the forged-directory regression; the initial zero-test negative-control run
-is excluded. Existing shared consumers pass 21 path-state and 27 graph tests; the
+is excluded.
+
+Existing shared consumers pass 21 path-state and 27 graph tests; the
 qualification observer passes two tests. Strict Clippy passes for the four touched
 orchestration/read crates with `--no-deps`. The broader invocation fails six
 pre-existing coordination lint expectations unchanged from the PR base. CLI test
 compilation, HTTP/auth-server/SDK checks and both qualification-tool builds pass.
+
 A strict CLI-wide invocation reports 605 lint errors; JSON diagnostics contain no
 primary error span on modified CLI lines compared with the stacked base. This is
 not a clean CLI-wide lint result. The missing CLI conversion for the new error
@@ -717,14 +806,17 @@ binary hashes, native oracles, request traces and checked receipts remain extern
 
 Warm fixed queries read zero backend bytes. At 10k, cold resolution falls from
 844,608 to 87,518 bytes and attribution from 985,949 to 392,549 bytes. The fixed
-queries stay below the frozen 512 KiB decoded / 1 MiB transferred limits. These are
-shared-host debug timings on local RustFS, not representative S3/release latency.
+queries stay below the frozen 512 KiB decoded / 1 MiB transferred limits.
+
+These are shared-host debug timings on local RustFS, not representative S3/release latency.
 The traversal change from sixteen to four concurrent path-page reads is included
 in these measured fixed-directory cells; other workloads remain unqualified.
 
 Maintenance takes 2.345 / 5.080 / 22.581 seconds and peaks at 34.5 / 53.7 / 245.6 MiB
 process RSS in these fixtures. The 10k physical body is 7.73 times the old pack-index
-range. That storage amplification remains an optimization gate: dictionary/row
+range.
+
+That storage amplification remains an optimization gate: dictionary/row
 compaction and batch-request behavior must be measured before calling the design
 fully efficient. Outer control/ref/inventory opening, the complete stage-4 edge
 matrix, old-reader lifecycle, representative provider and source-API release gates
@@ -734,7 +826,9 @@ remain open. Stages 5–8 and the separate unified-staging workstream are not co
 
 Unreleased physical descriptor version 2 replaces version 1. OID rows contain a
 pack-slot/offset pointer and logical facts. Packed-entry ranges, CRCs and delta
-base facts occur only in physical offset rows. Metadata stores presence flags and
+base facts occur only in physical offset rows.
+
+Metadata stores presence flags and
 only fields that are present; known zero sizes and all-zero base IDs retain their
 presence, rather than becoming missing facts. The existing metadata codec validates
 flags and object-kind codes after compact decoding.
@@ -749,7 +843,9 @@ flags and object-kind codes after compact decoding.
 Slots are canonical in encoded pack-hash order. Both dictionary directions are
 authenticated and joined against the caller's pinned inventory; queries do not
 scan the entire dictionary to translate a pack ID. Slot pages use the shared dense
-positional coverage checks. Full verification reconstructs all four directories
+positional coverage checks.
+
+Full verification reconstructs all four directories
 and compares canonical descriptor and body bytes. Point reads cross-check OID
 pointers with the physical entry's OID; offset reads also verify the primary
 placement and compatible logical facts without moving delta-base facts between
@@ -760,7 +856,9 @@ owner rebuilds them into version 2 before publishing the new hash. No release ta
 contains the version-1 implementation. Readiness remains version 3; graph, path,
 released catalog formats and reference authorization retain their existing rules.
 The reader and row codec now have separate modules to keep construction, I/O and
-wire validation inspectable. Fifteen component tests cover compact-field presence,
+wire validation inspectable.
+
+Fifteen component tests cover compact-field presence,
 truncation/reserved flags, dictionary disagreement, pack/entry permutations and
 retired-format rejection alongside the original coverage and binding tests. The
 exact forged-pointer negative control fails when OID agreement is removed and
@@ -782,7 +880,9 @@ storage receipts above describe the prior format.
 
 The 10k body is now 3.15 times the old 844,460-byte Git index, down from 7.73 times.
 Cold fixed-query traffic is 37,365 / 66,534 / 72,285 bytes for resolve and
-61,880 / 273,003 / 377,318 bytes for attribution. Compact dictionaries introduce
+61,880 / 273,003 / 377,318 bytes for attribution.
+
+Compact dictionaries introduce
 an extra authenticated join on larger fixtures: resolve uses 5 / 7 / 7 requests;
 attribution uses 61 / 50 / 26. These costs remain part of provider/batch qualification,
 not a claim that every workload improves. Construction, storage and layout changes
@@ -807,10 +907,11 @@ samples per cold/warm cell. Its cold p95 measurements are:
 These timings regress against the prior-format local run despite lower transfer
 and storage. In particular, the 1k attribution p95 rises from 110.685 to 509.871 ms.
 The two runs are on a shared host rather than a controlled paired release build;
-the cause is not established. Repeated authenticated dictionary joins and page
+the cause is not established.
+
+Repeated authenticated dictionary joins and page
 traversal need profiling, followed by controlled provider/release qualification.
 This is an unresolved performance gate; smaller index bytes do not close it.
-
 
 ## Remove redundant compact-directory traversal
 
@@ -818,20 +919,26 @@ Offset-delta lookup previously read pack ID → slot, then slot → pack, then t
 same pack ID → slot again. The first forward row is already authenticated and
 checked against captured inventory. Both lookup directions now share one typed
 slot-row reader; offset lookup joins its original forward row directly to that
-reverse row. The reverse pack identity check remains mandatory. OID lookup still
+reverse row.
+
+The reverse pack identity check remains mandatory. OID lookup still
 checks both directions, and all reads retain the same aggregate work admission.
 This changes no stored bytes, descriptor version, public API or configuration.
 
 A stronger re-signed-directory test redirects a pack to another existing valid
 slot with equal size/count. Point and offset lookup reject it. Removing only the
 reverse identity comparison makes offset lookup accept another pack's object;
-the exact one-test negative control fails and restored source passes. All 15
+the exact one-test negative control fails and restored source passes.
+
+All 15
 physical-index tests, five runtime regressions, metadata strict Clippy and both
 qualification-tool builds pass. Temporary probes are removed from source.
 
 Twenty interleaved in-memory samples of 1,000 warm joins compare the actual new
 helper with the redundant third traversal. Median times are 35.700 versus
-40.805 ms (12.5% lower); the optimized path is faster in 14/20 pairs. Its p95 is
+40.805 ms (12.5% lower); the optimized path is faster in 14/20 pairs.
+
+Its p95 is
 156.667 versus 108.873 ms, so the noisy shared-host experiment does not establish
 an improved latency tail or a completed end-to-end performance gate. Other
 worktree compilers were observed using CPU during diagnosis. Earlier preliminary
@@ -842,7 +949,9 @@ The remaining opening audit identifies a distinct boundary:
 complete checkpoint, then constructs its visibility index to order ref controls.
 `control_is_ready` checks new-branch base membership in that index; the complete
 capsule sibling applies the same rule. Footer-only fetch deliberately has a
-narrower admission contract. Bounded opening therefore needs authenticated
+narrower admission contract.
+
+Bounded opening therefore needs authenticated
 visibility/catalog lookups and transaction reconciliation, not a silent switch
 to the fetch loader. Existing metadata-view tests cover snapshot equivalence,
 multi-ref activation and missing dependencies; those invariants must remain in
@@ -864,7 +973,6 @@ The fixed-query byte bounds pass. These noisy shared-host debug timings do not
 close the latency gate. Opening still reads 2,183,801 bytes at 10k and process
 memory/CPU grow with history; correctness proof is not bounded-opening proof.
 
-
 ## Indexed opening without redundant placement hints
 
 `git_repository_from_store` previously copied every ordinal admission into an
@@ -872,6 +980,7 @@ intermediate OID vector and built another per-object placement dictionary even
 when a complete physical index was attached. `lookup_batch_for_read` returns from
 that index before consulting any placement hints. Opening now borrows ordinal
 admission directly and retains hint dictionaries only for unindexed reads.
+
 Source/member range checks, hash parsing and capsule-run admission/count validation
 remain unconditional. Ref reconciliation, visibility proofs, catalog ordinals,
 thin-pack client-base authorization and reconstruction checks are unchanged.
@@ -879,7 +988,9 @@ The refactor removes nine production lines and adds no format/config/API surface
 
 Two metadata-view equivalence/activation tests, five runtime regressions and the
 unindexed admitted-source lookup test pass. Read-library strict Clippy and both
-qualification-tool builds pass. The final-source RustFS replay passes 61 native-Git
+qualification-tool builds pass.
+
+The final-source RustFS replay passes 61 native-Git
 processes: all ten queries at 100 commits plus 20 cold/warm opening and resolve
 samples at 100/1,000/10,000 commits. Warm resolve queries read zero backend bytes;
 measurements finish with no active backend work. Source/binary receipts and checked
@@ -898,7 +1009,6 @@ latency result. Metadata transfer is unchanged. Complete visibility decoding,
 transaction reconciliation and source/ref inventory capture still scale; this
 cleanup does not satisfy bounded opening or finish stage 4.
 
-
 ## Paged run admission: format work in progress
 
 The frontier fixture opens from capsule runs, not a checkpoint. Its 10k transport
@@ -908,7 +1018,9 @@ checkpoint visibility would therefore miss the measured source of linear opening
 Run footer/admission version 2 commits two existing-engine page trees: OID-to-member
 lists and dense per-member object counts. Full readers authenticate the entire
 sidecar, cross-check its page descriptor against the footer and reconstruct canonical
-bytes, including counts. Member lists retain ordering, aliases and bounds; zero-count
+bytes, including counts.
+
+Member lists retain ordering, aliases and bounds; zero-count
 members remain represented. Explicit page-kind discriminants prevent Cargo feature
 selection from changing wire bytes. Pure page decoding remains payload-only; the
 existing qualifier now counts capsule-admission page decoding separately.
@@ -924,7 +1036,9 @@ The introducing capsule commit has no containing release tag, consistent with th
 recorded upstream release audit. Released v1 manifest/catalog formats are unchanged.
 Retired run prefixes must be republished; no compatibility reader is added. An
 isolated `make install` passes for FUSE/NFS/cache-server binaries without changing
-global installations. Fresh-prefix RustFS proof passes 63 harness checks and 45
+global installations.
+
+Fresh-prefix RustFS proof passes 63 harness checks and 45
 commands: Crab pushes 100/1,000-commit fixtures, two index-maintenance processes
 finish, and all 20 native-Git query processes pass. Source/binary hashes and receipts
 remain external. This establishes a real publication/read smoke for the new format.
@@ -936,7 +1050,9 @@ opening or finish the initiative.
 Git read consumers now use `open_git_view_from_root`. Metadata authenticates the
 run footer against its captured pointer and validates paged member counts against
 the pack directory. It keeps the OID admission body cold and omits eager frontier
-placement-hint dictionaries. Complete maintenance/publication readers still verify
+placement-hint dictionaries.
+
+Complete maintenance/publication readers still verify
 the entire admission sidecar and its canonical trees. Reference reconciliation,
 visibility edits, catalog precedence and source/member ranges retain their owners.
 The wire format is unchanged from the preceding version-2 format slice.
@@ -956,8 +1072,9 @@ cold during opening; exact lookup and complete inspection reject that damage.
 
 The final-source RustFS replay reuses the preceding format slice's immutable
 100/1,000-commit fixtures. It passes 41 qualifier processes: all ten supported
-queries at 100 commits and 20 cold/warm resolve samples per history. Native Git
-oracles pass, warm resolve reads fetch zero backend bytes, and every measurement
+queries at 100 commits and 20 cold/warm resolve samples per history.
+
+Native Git oracles pass, warm resolve reads fetch zero backend bytes, and every measurement
 ends without active backend work. Opening reads 78,142/471,334 backend bytes and
 decodes one admission count page at 100/1,000 commits. Source/binary hashes,
 transport receipts and results remain external; frozen fixtures are unchanged.
@@ -965,7 +1082,9 @@ transport receipts and results remain external; frozen fixtures are unchanged.
 This removes full run-OID decoding from these read opens, not all linear opening
 work. Checkpoint visibility/catalog decoding, ref/source inventories and transaction
 reconciliation remain eager. The unindexed pack-index path remains existing product
-behavior. HTTP/S3 service E2E, 10k version-2 scaling and representative-provider
+behavior.
+
+HTTP/S3 service E2E, 10k version-2 scaling and representative-provider
 latency qualification are still missing for this slice. Stages 5–8 and unified
 native/Git staging remain separate work. The PR stays draft and is not merged.
 
@@ -975,17 +1094,22 @@ Full-capsule and control-only readiness/application now share borrowed checks.
 The old four implementations cloned entire added/removed OID lists to remove ref
 keys from a temporary map. Canonical transaction encoding/decoding already proves
 unique refs, so counting matched borrowed rows preserves rejection of uncommitted
-evidence. Ref-tip matching, deletion checks, cross-ref base readiness and prior
+evidence.
+
+Ref-tip matching, deletion checks, cross-ref base readiness and prior
 closure validation remain unchanged. The production refactor removes 74 lines;
 complete JSON visibility decoding remains eager.
 
 All 36 capsule-read tests and strict all-target read Clippy pass. A new paired
 full/control regression rejects extra/missing evidence, deleted-ref evidence and
 wrong old/new tips. Removing the unmatched-row guard makes its exact test fail;
-restoring the source passes the suite. Both qualifier builds pass. Final-source
+restoring the source passes the suite.
+
+Both qualifier builds pass. Final-source
 RustFS replay passes 121 qualifier processes: all ten queries at 100 commits,
 plus 20 cold/warm resolve and attribution samples at each of 100/1,000/10,000
 commits. Warm query backend bytes are zero; source hashes match the receipts.
+
 Opening bytes are 78,142/471,334/1,341,201, with one admission count page decoded
 at every history size. These shared-host debug results do not establish a
 representative-provider latency target or bounded total opening.
@@ -994,19 +1118,22 @@ The fresh 10k fixture was published through the format slice's isolated installe
 CLI; the read qualifier contains the current lazy-opening source. The complete
 ten-query 10k qualification **fails** at path history: tree traversal charges
 100,010 entries against the unchanged 100,000-entry budget. The failed report is
-retained outside the checkout. Resolve/attribution proof does not override that
+retained outside the checkout.
+
+Resolve/attribution proof does not override that
 failure. Path history still visits unrelated commits/trees and needs the planned
 change-point traversal; absent/deleted paths require explicit change records
 because the current path-state trie drops deleted children. Limits were not raised
 and no baseline or expected-failure file was changed.
-
 
 ## Paged visibility delta format and lookup work in progress
 
 Capsule visibility delta version 3 replaces flat JSON OID lists with a paged
 ref directory and separately authenticated added/removed OID sets. The shared
 pager uses explicit kind codes 14/15. Empty sets have no root, and identical
-sets may share immutable pages. Existing visibility byte/ref/object bounds
+sets may share immutable pages.
+
+Existing visibility byte/ref/object bounds
 admit the format; complete decoding also charges logical OID references so
 shared roots cannot expand into unbounded repeated output. Complete inspection
 authenticates the body, validates edit invariants and reconstructs canonical
@@ -1016,6 +1143,7 @@ Run footer version 3 commits each visibility descriptor. Visibility pages always
 remain in their capsule section; the previous small-table footer copy is removed.
 Full control readers compare descriptors against the original sections before
 exposing edits. Catalog's existing bounded inline/detached policy is unchanged.
+
 The stored visibility snapshot, released v1 proof formats, root pointers and
 manifest/catalog contracts are unchanged. Upstream release refs still match the
 recorded audit and none contains capsule-protocol code. Retired run prefixes
@@ -1025,7 +1153,9 @@ must be republished; no automatic migration is provided.
 span for one authenticated capsule. Batched OID changes preserve duplicates and
 order. Absent refs, absent changes and missing/corrupt pages remain distinct.
 Replacement edits must admit their new tip; an OID in both loaded sets is an
-error. Warm pages retain their encoded-work charge, and the smallest budget
+error.
+
+Warm pages retain their encoded-work charge, and the smallest budget
 fails before I/O. Visibility changes alone never authorize a want: prior closure
 and ref reconciliation remain separate required proofs.
 
@@ -1034,7 +1164,9 @@ capsule tests, all 36 read-side capsule tests, strict metadata Clippy, both
 qualifier builds, observer tests and HTTP/S3 consumer checks after the frontend
 build. A 10k-OID lookup opens its footer below 4 KiB, stays below a 128 KiB
 query budget, returns verified misses, reads zero warm backend bytes and rejects
-corruption. Separate tests cover removed/unchanged OIDs, empty edits, shared
+corruption.
+
+Separate tests cover removed/unchanged OIDs, empty edits, shared
 roots, wide ref directories, normalized edit properties and re-signed overlap.
 Removing canonical byte comparison makes the exact authenticated-unclaimed-byte
 negative control fail; restored source passes. The retired footer-version test
@@ -1045,11 +1177,12 @@ Final-source isolated `make install` passes for CLI/FUSE/NFS/cache-server and th
 Git helper. Fresh-prefix RustFS qualification passes 63 checks and 45 commands:
 real Crab pushes publish 100/1,000-commit fixtures, both index-maintenance processes
 finish, and all 20 supported-query/native-Git comparisons pass. Source/binary
-hashes match the receipts and remain external. One sample per query establishes
+hashes match the receipts and remain external.
+
+One sample per query establishes
 publication/read smoke, not the final 20-sample performance cells. Complete
 repository opening still materializes visibility and catalog state. This format/lookup work does not yet satisfy bounded
 opening, the remaining stage-4 gates, the 10k path-history gate or stages 5–8.
-
 
 ## Lazy frontier visibility reconciliation
 
@@ -1062,13 +1195,16 @@ ordering, exact final refs and peeled refs, and uncommitted/deleted-ref checks.
 The read owner represents closures as immutable parent/edit layers. A new ref
 selects the same first visible inherited base as complete reconciliation. Moving
 the source ref later cannot change that captured parent. Prior tips and removals
-are checked through membership lookup; removed OIDs cannot also be added. The
-historical dictionary retains removed objects without making them visible.
+are checked through membership lookup; removed OIDs cannot also be added.
+
+The historical dictionary retains removed objects without making them visible.
 Captured layers retain selected membership without constructing a temporary
 global dictionary. Expected-old links, new-tip inclusion and all removal checks
 remain mandatory. Complete visibility-index construction owns dictionary union
 and its existing distinct-object limit; each stored section also retains its
-byte/ref/object bounds. Paged capture does not enumerate unrelated additions for
+byte/ref/object bounds.
+
+Paged capture does not enumerate unrelated additions for
 accounting. Native Xet publication opens metadata's captured catalog lookup
 directly. Shared/protected publishers keep their existing authorized view, so
 upload preparation cannot widen or recapture those refs.
@@ -1076,7 +1212,9 @@ upload preparation cannot widen or recapture those refs.
 Bulk `git_visibility_index`, `candidate_git_visibility` and `tip_bound_transitions`
 are asynchronous and materialize the same captured controls only on request.
 Immutable section hashes, descriptors and canonical bytes are checked before
-bulk visibility is exposed. Tip-bound planning retains its complete captured
+bulk visibility is exposed.
+
+Tip-bound planning retains its complete captured
 transition source, independent of the controls still needed for current refs.
 CLI, HTTP, protected-service and checkpoint callers await that proof. Diagnostic
 formatting excludes the captured credential-bearing transport. The wire format
@@ -1086,11 +1224,14 @@ Focused proof passes 46 capsule-read tests, 38 checkpoint integration tests,
 86 payload-only and 94 storage/remote-index capsule tests, strict metadata/read
 Clippy and CLI/HTTP/S3/protected-service consumer checks after a frontend build.
 The 10k-OID regression opens below 64 KiB while leaving complete visibility
-unloaded. Layer tests match complete edits, preserve inherited bases and reject
+unloaded.
+
+Layer tests match complete edits, preserve inherited bases and reject
 removals outside the prior closure. Replacing ref membership with dictionary
 presence makes the exact retained-invisible-object test fail; restored source
 passes. Final-source RustFS replay passes 41 qualifier processes: all ten queries
 at 100 commits and 20 cold/warm resolve samples per 100/1,000-commit history.
+
 Warm resolve backend bytes remain zero, and receipts match the qualified source.
 Opening bytes change from 31,888/121,857 to 31,292/79,065 at 100/1,000 commits.
 These are local debug observations, not a representative-provider latency target.
@@ -1105,18 +1246,21 @@ The fresh 10,000-commit corpus publishes successfully, but its full query run
 fails path-history admission: 100,010 entries exceed the 100,000-entry maximum.
 That failed report is retained. Separate final-source resolve and attribution
 qualification passes 20 samples each against the same corpus; opening reads
-81,743 bytes and warm query backend bytes remain zero. Source hashes match both
+81,743 bytes and warm query backend bytes remain zero.
+
+Source hashes match both
 replay receipts. These targeted results do not turn the full-query failure into
 a pass. Receipts remain on the mounted qualification volume, outside the PR.
 
 Parent PR #547 CI remains failed after attempt 2. The original effect-delivery
 cancellation reservation failure passes on retry; an activity-lease-expiry test
 then leaves 74,168 local-disk bytes reserved after shutdown. The cleanup cause
-remains unresolved. No test, baseline or expected-failure assertion is weakened.
+remains unresolved.
+
+No test, baseline or expected-failure assertion is weakened.
 Checkpoint visibility/catalog decoding, ref/source capture and broader frontier
 amplification remain open. The 10k path-history budget failure, stages 5–8 and
 unified staging remain unresolved; this slice does not complete the initiative.
-
 
 ## Path-history and blame change points in progress
 
@@ -1124,6 +1268,7 @@ The 10,000-commit path-history failure comes from walking every first-parent
 commit despite available path-state attribution. The entry maximum remains
 100,000. First-parent path history now looks up candidate changes, verifies raw
 candidate/parent commits and tree entries, and resumes pagination at the parent.
+
 Blame uses the same lookup to skip unchanged versions while retaining existing
 line comparisons, mode-only behavior and deletion boundaries. Historical paths
 below a blob ancestor are absent; direct entry lookup retains its component-kind
@@ -1133,7 +1278,9 @@ Path-state descriptor version 6 retains deletion/type-reset ordinals and old
 trie descendants. Reset markers mask older visible values without rewriting old
 roots or expanding every deleted subtree. Missing descendants can have covering
 reset candidates, so raw entry comparison remains required before reporting a
-change. The paged reader shares visible attribution and candidate lookup through
+change.
+
+The paged reader shares visible attribution and candidate lookup through
 one interpreter. A missing/corrupt advertised page remains an error. Complete
 loads, compaction, resumable prefixes and maintenance scans retain the markers.
 HTTP projection keeps visible-node attribution: its sole caller supplies paths
@@ -1156,7 +1303,9 @@ result cache from substituting for indexed execution.
 
 Fresh-prefix RustFS publication, maintenance and all ten queries pass at 100,
 1,000 and 10,000 commits: 87 checks / 64 commands. The original failed 10k report
-remains retained. Final-source replay passes 123 processes: all ten queries per
+remains retained.
+
+Final-source replay passes 123 processes: all ten queries per
 history and twenty cold/warm path-history plus twenty blame samples per history.
 Receipts match the current Rust source hashes, native Git results and completed
 backend operations. Warm query origin reads remain zero. Cold read bytes are:
@@ -1170,7 +1319,9 @@ backend operations. Warm query origin reads remain zero. Cold read bytes are:
 The raw commit walk is eliminated for indexed exact paths. Cold page/range
 amplification remains visible in these measurements and needs further tuning;
 these are local debug/RustFS observations, not representative-provider targets.
-CLI link build passes before publication. This is not complete stage-5
+CLI link build passes before publication.
+
+This is not complete stage-5
 proof: comparison caching and the complete parity matrix remain outstanding,
 alongside stage-4 opening/lifecycle/provider gaps and later stages. First-parent
 blame remains a bounded supported subset; Git's automatic whole-file rename
@@ -1180,7 +1331,6 @@ PR #549 CI now also reports a container Compose recovery/cluster qualification
 failure. The failed log is retained; cause remains unresolved and no assertion
 or baseline has been weakened. This work has not landed and the goal remains
 active.
-
 
 ## Captured graph failures and rejected page-size experiment
 
@@ -1202,7 +1352,9 @@ A 4 KiB derived-leaf experiment completed 186 source-matched RustFS processes
 across 100/1,000/10,000 commits, including twenty cold/warm samples each for
 resolve, history and blame. Native Git comparisons passed, operations drained,
 and warm queries reread no origin bytes. At 10k, history query bytes fell from
-4,691,860 to 1,909,743, but requests rose from 696 to 958. Median cold history
+4,691,860 to 1,909,743, but requests rose from 696 to 958.
+
+Median cold history
 latency was 4926.67 ms versus the prior 1,779.36 ms; blame was 4832.20 ms versus
 3,036.64 ms. These local debug timings are not representative-S3 targets.
 The page-size policy is rejected: no experimental codec versions or leaf
@@ -1210,7 +1362,6 @@ limits are published. Receipts remain in the dedicated qualification volume.
 
 Checkpoint visibility/catalog opening, comparison caching, provider/lifecycle
 proof and later stages remain incomplete. The initiative remains active.
-
 
 ## Checkpoint admission ownership and measured duplicate decoding
 
@@ -1229,7 +1380,9 @@ Source/member ordinal bounds now belong to the checkpoint metadata decoder,
 which checks its own source inventory before frontier sources are appended.
 Previously an out-of-range checkpoint source could alias a newer frontier
 source in the combined inventory. The new regression fails against the prior
-decoder, then passes with the source fix. Complete view capture still checks
+decoder, then passes with the source fix.
+
+Complete view capture still checks
 the source-catalog digest and closure proof. With verified physical readiness,
 repository opening skips the second decode used only to construct placement
 hints. Unindexed placement retains that needed admission map; ordinary fetch
@@ -1247,8 +1400,9 @@ origin bytes remain zero. The measured change is decode work, not I/O:
 
 Proof: 15 checkpoint codec tests with storage and 15 payload-only tests; 46
 capsule-read tests; qualifier instrumentation tests; strict selected-owner
-Clippy (`--no-deps`, all targets); qualifier and CLI link builds. A broader
-dependency-inclusive Clippy probe still fails six pre-existing coordination
+Clippy (`--no-deps`, all targets); qualifier and CLI link builds.
+
+A broader dependency-inclusive Clippy probe still fails six pre-existing coordination
 lint expectations; this is not a green workspace-lint claim. These expectations
 are present on this stack and absent on current `origin/main`; no main-only
 unrelated-failure claim is made. CI remains a separate gate.
@@ -1256,11 +1410,11 @@ unrelated-failure claim is made. CI remains a separate gate.
 Opening still reads and decodes the entire checkpoint proof once. The next
 implementation must page the retained OID dictionary, source/member bindings,
 ref closures and transition histories through authenticated footer roots, then
-wire lazy initial reconciliation and explicit bulk materialization. Retained
-but invisible OIDs must stay separate from ref membership. Footer/source/ref
+wire lazy initial reconciliation and explicit bulk materialization.
+
+Retained but invisible OIDs must stay separate from ref membership. Footer/source/ref
 inventory costs, historical Xet catalog paging, comparison caching, lifecycle
 and provider proof and fuller blame semantics remain incomplete.
-
 
 ## Checkpoint visibility pages in progress
 
@@ -1274,7 +1428,9 @@ The implementation replaces the flat ordinal-body codec with authenticated
 dictionary, ref-closure and transition pages. Footer roots bind the body region,
 retained-object count and source-catalog digest. Normal Git capture loads the
 footer and initial ref headers; reconciliation queries dictionary retention and
-actual ref membership separately. Explicit bulk inspection verifies the entire
+actual ref membership separately.
+
+Explicit bulk inspection verifies the entire
 section against those captured roots and its canonical encoding. Source/member
 bounds are checked by both producer and reader against checkpoint sources.
 
@@ -1293,8 +1449,9 @@ Current proof: targeted capsule suites pass for metadata (96), read (47), and
 write (22), including the added captured-catalog regression. Metadata includes
 four lazy-reader tests: a 50k-object lookup within
 128 KiB despite a body over 2 MiB, retained-but-invisible denial, warm zero origin
-reads, full-materialization parity, and corrupted/missing page failure. Shared
-read/write/remote compile checks, the CLI link build, protected-receive all-target
+reads, full-materialization parity, and corrupted/missing page failure.
+
+Shared read/write/remote compile checks, the CLI link build, protected-receive all-target
 compile check and 84 payload-only capsule tests pass. Strict owner-crate
 Clippy passes with `--no-deps --all-targets` for metadata/read/write/remote.
 Format-specific fixtures use v6 without changing their epoch/visibility
@@ -1306,7 +1463,9 @@ Fresh-prefix RustFS proof passed under
 unchanged Git fixtures, then the actual checkpoint publisher and index builder
 ran before comparison. All three cells (100, 1,000 and 10,000 commits) pass
 20 cold/warm samples for
-resolve, file history and blame, plus all ten query oracles. The 189 processes
+resolve, file history and blame, plus all ten query oracles.
+
+The 189 processes
 include six maintenance runs and prove 210 native query comparisons and 3,150
 blame-line origins. Every measured operation drains backend work; warm history
 and blame queries read zero origin bytes.
@@ -1324,10 +1483,13 @@ inventories. Loopback RustFS latency is not representative hosted-S3 latency.
 A subsequent commit and native push passes all ten native Git query
 comparisons. The first small-text harness invoked `crab add` without a tracking
 pattern, so that command correctly skipped the edit; its commit changed only
-other staged metadata. This did not qualify a committed text edit. The helper
-probe subsequently staged the text with `git add`, checked committed bytes and
+other staged metadata. This did not qualify a committed text edit.
+
+The helper probe subsequently staged the text with `git add`, checked committed bytes and
 pushed the actual edit through the installed Git helper. Removing only the physical-index readiness field also
-passes, then the exact readiness record is restored. Tampering with its retained
+passes, then the exact readiness record is restored.
+
+Tampering with its retained
 dictionary page fails capture with a page-integrity error and zero active
 backend operations; restoring the object restores native Git parity. A focused
 catalog regression passes: a captured Git view materializes its original
@@ -1339,24 +1501,28 @@ Git-helper fetch/hydration and live lifecycle qualification; independently grow
 ref count, source inventory and uncompacted history. The standard Makefile
 installer completed into an isolated workspace prefix. Its Git helper passes
 clone and strict fsck, actual text-edit push/fetch, annotated tag push/fetch/
-delete, force-push/fetch and shallow clone/fsck. A fresh empty client rejects
+delete, force-push/fetch and shallow clone/fsck.
+
+A fresh empty client rejects
 the removed commit with upload-pack policy error CRAB-E0060; an already-populated
 client is not a valid oracle for that denial. The fixture main is restored. Source
 inventory/ref capture, comparison caches, catalog indexing, lifecycle/provider
 qualification, unified staging and fuller blame remain incomplete.
-
 
 ### Ref and physical inventory qualification
 
 The existing qualifier passed 20 cold/warm samples each for resolve, object point
 and object batch reads, plus its full native-oracle set, at 1/10/100/1,000 refs.
 All refs point to the same fixed history; selected query output stays unchanged.
-The 252 processes prove 280 native query comparisons. Complete repository
-opening reads 20,588/34,934/175,073/1,577,466 bytes with 12/22/114/1,028 backend
+The 252 processes prove 280 native query comparisons.
+
+Complete repository opening reads 20,588/34,934/175,073/1,577,466 bytes with 12/22/114/1,028 backend
 operations. Its fixed resolve query reads 37,365 bytes at every ref count. This
 exposes full ref-head capture cost; it does not establish bounded single-ref
 opening. The existing selected-ref API separately passes 20 cold/warm samples per
-cell. Its query reads 1,442/1,985/1,989/1,993 bytes in 2/3/3/3 backend operations.
+cell.
+
+Its query reads 1,442/1,985/1,989/1,993 bytes in 2/3/3/3 backend operations.
 Root loading is measured separately and reads 1,312/2,734/16,955/159,158 bytes;
 this is not constant total opening cost. Native push and import already consume
 this selected-ref API; the qualifier now exercises it directly.
@@ -1364,12 +1530,12 @@ this selected-ref API; the qualifier now exercises it directly.
 A second 252-process/280-query matrix holds the final 164 commits and 613 Git
 objects fixed while varying publication schedules. Actual pack counts are
 1/8/32/64; capsule-run rollup makes actual source counts 1/8/1/1. Logical
-checkpointing reads/writes zero pack-body bytes. Opening reads
-26,951/45,215/59,169/83,443 bytes, and resolve reads
+checkpointing reads/writes zero pack-body bytes.
+
+Opening reads 26,951/45,215/59,169/83,443 bytes, and resolve reads
 54,283/55,067/57,755/61,339 bytes. Peak process RSS for resolve stays below
 35 MB. These cells expose member-inventory and publication-history growth;
 they do not prove independent scaling to 64 source objects.
-
 
 The direct commit-visibility probe publishes a distinct commit on a temporary
 ref and resolves its immutable OID successfully. After deletion and index
@@ -1380,7 +1546,9 @@ separately from Git-helper upload-pack's default want policy.
 The existing large-file harness passed against the isolated Makefile-installed
 v6 binary in a fresh RustFS bucket. It uses two actual 10 GiB files with
 deterministic entropy, 5,000 code files and four versions, alternating native
-add and Git clean. It checks pointer staging, incremental upload, fresh-cache
+add and Git clean.
+
+It checks pointer staging, incremental upload, fresh-cache
 historical hydration and integrity after removing source authority. All 49 checks
 pass; earlier v5 or small-file receipts are separate evidence.
 
@@ -1399,20 +1567,25 @@ After version 1 staging, segments retain 10,739,857,220 bytes alongside
 10,744,916,848 bytes in prepared push plans. This reproduces the duplicate local
 payload problem when switching staging paths; efficient incremental remote
 uploads do not establish unified local staging. Source authority and source
-cache were removed before reconstruction. Cold hydration of both 10 GiB files
+cache were removed before reconstruction.
+
+Cold hydration of both 10 GiB files
 takes 604.4 / 549.4 / 488.0 / 502.8 seconds for versions 0–3. All eight SHA-256
 checks pass. Strict native Git fsck and deep remote integrity pass, with zero
-errors and repair failures. The binary fingerprint remains unchanged. Receipts
+errors and repair failures.
+
+The binary fingerprint remains unchanged. Receipts
 live under `qualification-large-v6/large-v6-live-r1`; the report records the
 binary, source revision, source patch and harness fingerprints. These receipts
 qualify the frozen v6 binary, not the new paged pointer-catalog encoding.
-
 
 ### Blame comparison cache
 
 The next branch adds reuse of first-parent Myers line mappings across immutable
 blob pairs. Attribution and comparison entries share one bounded LRU and its
-existing configuration. Ordered blob IDs, repository identity and an explicit
+existing configuration.
+
+Ordered blob IDs, repository identity and an explicit
 semantics version identify comparisons; full attribution also includes commit,
 raw path and generation. The caller still reads/verifies both blobs, charges the
 comparison-cell budget and checks cancellation before using a retained mapping.
@@ -1421,7 +1594,9 @@ The qualifier's `blame-history` case requests ten successive first-parent
 snapshots and checks each range against native Git. Hit/miss instrumentation is
 separate from graph/path-page decode counts. Two focused cache isolation/capacity
 tests, five blame integration tests and two qualifier counter tests pass,
-including rejection under a stricter comparison budget. The 11 snapshot-index
+including rejection under a stricter comparison budget.
+
+The 11 snapshot-index
 contract tests pass, including caller/shutdown/deadline cancellation of graph
 and path pages. Strict Clippy passes for both changed owner crates with
 `--all-targets --no-deps -D warnings` and the publication feature.
@@ -1429,7 +1604,9 @@ and path pages. Strict Clippy passes for both changed owner crates with
 The dedicated RustFS comparison run passes cache-enabled and disabled queries at
 100, 1,000 and 10,000 commits, with 20 process samples per cell and native Git
 line-origin checks on ten successive snapshots. All 120 processes pass 60,040
-native line-origin comparisons. Cold comparison misses fall from 192 to 21 at
+native line-origin comparisons.
+
+Cold comparison misses fall from 192 to 21 at
 100 commits and from 191 to 20 at both larger sizes, with 171 hits per query.
 Warm queries read zero origin bytes and all measured backend work drains.
 
@@ -1460,6 +1637,7 @@ The next branch replaces the monolithic JSON catalog codec with `CRBPCP01`
 authenticated page trees for files, shards, xorbs and reverse chunk placements.
 Shard closures and positional xorb chunk lists have nested page roots, so a wide
 dependency list cannot inflate one row or the bounded top-level descriptor.
+
 Normal lookups will use authenticated misses and loaded dependency closure;
 complete inspection retains body-hash, canonical-layout and full closure proof.
 This branch only supplies the format foundation through existing real catalog
@@ -1469,10 +1647,13 @@ The codec preserves the original hex ordering rather than Xet's raw hash byte
 ordering. The locked xet-core-structures 1.6.0 implementation encodes its hex
 identities by little-endian u64 words; using raw bytes as ordered keys changes
 placement precedence. A wide-catalog regression caught this during development.
+
 All 19 local release tags lack the pointer/run/layered source modules. Retired
 catalog JSON is rejected; no fallback or legacy format reader is introduced.
 Payload-only capsule tests pass 91 cases; storage-enabled capsule tests pass
-103 cases, including the new wide/adversarial catalog cases. The CLI compile
+103 cases, including the new wide/adversarial catalog cases.
+
+The CLI compile
 check passes through read, write, remote and VFS consumers. A separate official
 Makefile installation completed for fresh-prefix RustFS qualification. The
 older installed binary remains pinned to its separate 10 GiB receipts. This
@@ -1485,7 +1666,9 @@ fresh-cache checkpoint clone/hydration, alternate-path edits after checkpointing
 a second checkpoint, exact edited/duplicate hashes and deep remote integrity.
 The captured checkpoint bodies contain `CRBPCP01`. The test pins the artifact
 SHA-256 `10fa04219b2099cc1940f39225500c8e27c7c52b62e424c936c8df77278504b1`
-and verifies unchanged Rust/manifest fingerprints. Its version metadata names
+and verifies unchanged Rust/manifest fingerprints.
+
+Its version metadata names
 the dirty build's base `0ac1c27d4c8`; this is not a clean-head release receipt.
 The final installed no-FUSE binary separately passes the same 96-command,
 71-check suite in `pointer-pages-live-r1`, with its own binary fingerprint.
@@ -1495,7 +1678,9 @@ catalog scans, run aggregation and the remaining stage-6 gates remain unfinished
 Run aggregation must retain capsule membership, not just merge every physical
 catalog into one map. `assemble_layered_control_view` trims each ref's run history
 after its compacted transaction, deduplicates root transactions and applies only
-required journal capsules in validated publication order. A selected run can
+required journal capsules in validated publication order.
+
+A selected run can
 therefore contain a checkpoint-covered prefix that must not override a newer
 checkpoint file binding. A whole-run aggregate without that selection proof
 would widen the catalog and change precedence.
@@ -1506,7 +1691,9 @@ across those roots. Run-level key aggregation must retain enough occurrence
 membership to select only admitted positions and preserve the existing global
 capsule order. Shared immutable descriptors may be deduplicated only after
 conflict validation; file bindings retain their consistent size and ordered
-shard changes. Qualification must include a checkpoint cut through a compacted
+shard changes.
+
+Qualification must include a checkpoint cut through a compacted
 run, overlapping multi-ref transactions and incomparable ref histories, besides
 the fixed-recipe/increasing-history request and decode bounds. Root frontiers
 allow eight runs, ref frontiers 64 and each run 512 capsules; reading each
@@ -1516,7 +1703,9 @@ capsule separately would retain excessive lookup amplification.
 
 The catalog-source audit found a prerequisite defect in the unmerged capsule
 stack. The same multi-ref capsule can be retained as a leaf for one ref and
-inside a compacted run for another. Control construction copied the entire
+inside a compacted run for another.
+
+Control construction copied the entire
 run's pack directory into every capsule and compared visibility readers using
 their physical origins. Complete reads deduplicated identical capsule bytes;
 metadata and paged Git views instead reported conflicting transaction content.
@@ -1546,12 +1735,13 @@ against that same real Git/RustFS repository. Canonical browse-index maintenance
 now publishes physical and path-attribution readiness. Ten operations, each cold
 and warm, match native Git for the captured main tip: revision, commit, tree,
 blob, object point/batch, history, path history, tree attribution and every blame
-line. All measured backend operations drain before completion. Receipts live
+line.
+
+All measured backend operations drain before completion. Receipts live
 outside the checkout under `capsule-origin-fixed-live-r1/` in the dedicated
 qualification directory. The qualifier exercises the shared metadata reader
 used by maintenance; a newly installed CLI `metadb owner` invocation and broader
 CI remain pending. No indexed-catalog performance claim follows from this fix.
-
 
 ### Selected checkpoint catalog lookup
 
@@ -1566,7 +1756,9 @@ The metadata owner batches requested file hashes, reverse chunk keys and xorb
 identities. One page cache and aggregate query byte budget cover file rows,
 shard closures, xorb recipes and reverse-placement validation. Missing keys
 remain misses; missing pages, invalid ranges, mismatched chunk ordinals and
-conflicting immutable descriptors fail. File bindings preserve publication
+conflicting immutable descriptors fail.
+
+File bindings preserve publication
 order and consistent declared sizes. Page cache hits still consume admission.
 Pages remain embedded in the existing checkpoint object, so its retention
 already retains every catalog page without a new GC object namespace.
@@ -1575,6 +1767,7 @@ The read view constructs lookup from its captured checkpoint and exactly the
 same selected/deduplicated ordered capsule deltas used by full materialization.
 CLI `prepare_delta` uses the paged Git view and selects outgoing file and chunk
 closures, then checks only its candidate xorb descriptors against the base.
+
 The native and Git remote-helper publication path share this preparation.
 Protected receive/shared remote preparation, hydration/file-index wiring and
 maintenance migration still need their own consumer proof before the gate can
@@ -1584,7 +1777,9 @@ This is a checkpoint lookup slice, not the complete historical-catalog gate.
 Deltas are still materialized and their chunk suffix is still scanned. Run-level
 key aggregation must retain exact selected-capsule membership and publication
 order; whole-run overlays would replay checkpoint-covered capsules or widen
-visible state. Until that is implemented and qualified, unrelated uncheckpointed
+visible state.
+
+Until that is implemented and qualified, unrelated uncheckpointed
 history can still increase opening and query work. No end-to-end constant-work
 or latency claim is justified yet.
 
@@ -1592,7 +1787,9 @@ The next run-index slice must batch each requested key once per captured run,
 then filter descriptor occurrences by the exact selected capsule set. Immutable
 shard/xorb variants need occurrence membership so an unselected conflicting
 capsule cannot change the selected catalog; equivalent descriptors can share
-one recipe even when their physical page offsets differ. File bindings choose
+one recipe even when their physical page offsets differ.
+
+File bindings choose
 the last selected occurrence in the view's reconciled publication order. Required
 negative fixtures include checkpoint-covered run prefixes, overlapping multi-ref
 runs, conflicting selected variants and retained but unselected variants. These
@@ -1600,8 +1797,9 @@ are implementation requirements, not completed qualification.
 
 The first CLI publication test pass reached eight tests: seven passed, while the
 old JSON corruption fixture panicked during UTF-8 conversion before calling
-production. The fixture also exists on the paged-format parent branch. It is
-retired in favor of known-pointer tests that corrupt an actual chunk-page byte
+production. The fixture also exists on the paged-format parent branch.
+
+It is retired in favor of known-pointer tests that corrupt an actual chunk-page byte
 or truncate the catalog trailer inside an otherwise authenticated capsule.
 Both must produce a typed catalog corruption error before staging is consulted;
 no JSON reader or production validation bypass is introduced.
@@ -1609,11 +1807,15 @@ no JSON reader or production validation bypass is introduced.
 `catalog-lookup-fixed-live-r1` published format 7 and matched selected file,
 shard, xorb and reverse-chunk metadata against complete inspection on RustFS.
 Opening decoded no catalog pages. Cold lookup fetched six ranges (9,132 bytes),
-while warm lookup fetched zero origin bytes. The run exposed duplicate decode
+while warm lookup fetched zero origin bytes.
+
+The run exposed duplicate decode
 instrumentation in the cache wrapper; the shared page decoder already emits
 that event. `catalog-lookup-fixed-live-r2` passes after removal: exactly six
 cold page decodes (9,132 bytes) and zero warm decodes, with the same transport
-counts and zero active backend work at completion. The corrected executable's
+counts and zero active backend work at completion.
+
+The corrected executable's
 SHA-256 is `22157c5a665a9a063b1aa81c2fdc1b10c339e9827e66ff524e376aa0a98500ca`.
 The raw root/checkpoint footer and object fingerprints confirm format 7 and its
 catalog roots; frozen Rust/manifest fingerprints remain unchanged. Receipts are
@@ -1624,7 +1826,9 @@ not the required 10-GiB/increasing-history performance gate.
 Validation passes: 110 storage-enabled metadata capsule tests, 92 payload-only
 metadata capsule tests, 48 read capsule tests, 22 writer capsule tests, all eight
 CLI publication tests, the six final lookup regressions and both qualification
-counter tests. Strict metadata/read/remote Clippy with all targets and publication
+counter tests.
+
+Strict metadata/read/remote Clippy with all targets and publication
 features passes, as do CLI compilation, formatting and diff checks. The CLI test
 binary emits an Apple linker warning about unwind-table size; the eight tests
 still complete successfully. Installed CLI push/hydration and representative S3
@@ -1633,7 +1837,9 @@ latency qualification remain separate required proof.
 
 Run footer version 4 stores one embedded catalog index after capsule/index-pool
 bytes and before admission pages. Its descriptor commits four paged key roots,
-the exact capsule source-body extents, byte count and body hash. File, shard,
+the exact capsule source-body extents, byte count and body hash.
+
+File, shard,
 xorb and reverse-chunk records retain disjoint capsule occurrence lists for each
 logical value variant. Equal shard/xorb values share a recipe even when their
 original catalog pages occupy different offsets. Distinct values keep separate
@@ -1642,7 +1848,9 @@ membership, including conflicts in unselected capsules.
 Full verification reconstructs the canonical index from the original nested
 catalogs and checks exact bytes and roots; footer-only validation checks region
 coverage and source bindings without fetching index pages. An absent index must
-correspond to absent or canonically empty capsule catalogs. Tests cover relocated
+correspond to absent or canonically empty capsule catalogs.
+
+Tests cover relocated
 equal descriptors, conflicting file bindings, empty sections, compacted control
 parity, omitted roots and re-signed occurrence changes. This is a format/producer
 slice still under validation. Foreground lookup remains eager for deltas until
@@ -1652,7 +1860,9 @@ Producer validation: 117 storage-enabled capsule tests, 98 payload-only capsule
 tests, 48 read-side capsule tests and 22 publication tests pass. Strict metadata
 Clippy with storage/remote-index features passes. These checks establish encoding,
 compaction and existing consumer integration; they do not establish lazy run
-lookups or the fixed-edit history-scaling gate. CLI publication qualification is
+lookups or the fixed-edit history-scaling gate.
+
+CLI publication qualification is
 pending. Its corrupt-catalog fixture currently attempts to publish malformed
 catalog bytes, which the new producer validates earlier; that boundary needs
 explicit qualification before this format change is ready to land.
@@ -1662,6 +1872,7 @@ from already authenticated run footers. Selected queries retain exact logical
 capsule order across physical sources. File bindings select the latest visible
 occurrence with consistent size; shard/xorb conflicts include every selected
 variant; reverse chunks select the lowest xorb and its first occurrence.
+
 All selected pages, including nested original recipes and warm cache hits,
 share one query byte budget. Nested shard/xorb values must match the aggregate
 semantic commitment after expansion.
@@ -1678,19 +1889,26 @@ physical order, equal variants reusing an unselected source, repeated chunks,
 page corruption, and fixed requests against 100 versus 20,000 catalog entries.
 A read-view integration test holds one file query fixed against 100 versus
 10,000 entries and checks bounded opening/query bytes, warm origin silence and
-the full maintenance oracle. The storage-enabled metadata capsule suite passes
+the full maintenance oracle.
+
+The storage-enabled metadata capsule suite passes
 123 tests, including selected-run queries and corruption. A separately added
 regression proves one aggregate page budget applies across two runs even when
 the first run is warm. Metadata/read compilation and strict all-target Clippy
-with storage/remote-index features pass. The additional control-identity case
+with storage/remote-index features pass.
+
+The additional control-identity case
 also passes from the newly compiled metadata test binary: complete and paged
 controls compare equally, explicit materialization matches the catalog, and a
 changed catalog commitment is unequal. These establish 125 distinct metadata
-checks. The 49 read-side and 22 writer capsule tests pass, including the new
+checks.
+
+The 49 read-side and 22 writer capsule tests pass, including the new
 read-view integration. The payload-only suite passes 99 tests; it exposed one
 new unused catalog-field warning. That internal field is now storage-gated,
-while pure decoding still validates the catalog before discarding it. The
-minimal-feature suite passes all 99 tests again after that correction; strict
+while pure decoding still validates the catalog before discarding it.
+
+The minimal-feature suite passes all 99 tests again after that correction; strict
 metadata/read all-target Clippy with storage/remote-index also passes. Four
 other payload-only warnings predate this slice. A source guard covers 445 Rust
 files in the CLI, metadata and read crates; the feature-gating correction is
@@ -1700,6 +1918,7 @@ The producer-only CLI run completed with seven passing tests and one setup
 failure: the corrupt-catalog fixture attempted publication, and the producer
 rejected it before `prepare_delta`. Its replacement exercises publication
 directly and checks both the root digest and visible refs remain unchanged.
+
 Selected-reader corruption remains covered independently. The replacement CLI
 test passes in the fresh CLI run: all eight publication tests pass. The old
 producer-only failure remains a rejected receipt, not a passing gate. The fresh
@@ -1710,8 +1929,9 @@ test binary reports the existing Apple unwind-table-size linker warning.
 Normal `make install` completed from frozen revision `8090eb68df1` with a
 private installation prefix. It built the no-FUSE CLI, FUSE helper, cache
 server and remote-helper symlink. Both installed CLI variants pass the 4-MiB
-native/Git managed-file workflows: 74 commands and 58 checks each. Coverage
-includes staging/push, clone/hydration, Git/remote fsck, checkpoint publication
+native/Git managed-file workflows: 74 commands and 58 checks each.
+
+Coverage includes staging/push, clone/hydration, Git/remote fsck, checkpoint publication
 and independent cold checkpoint hydration with byte-identical payloads. Raw
 stored root/checkpoint inspection confirms format 7 and nonempty catalog roots
 for both workflows. All 1,215 guarded Rust/manifest files remain unchanged.
@@ -1730,12 +1950,15 @@ The separate default broad harness stopped after 50 commands and 38 checks at
 initializer publishes only the capsule `/v2/root`. The initializer contract is
 explicitly tested by `remote_initialization_publishes_only_the_capsule_root`;
 listing still succeeds through the intact v2 authority. The broad run remains
-failed and requires canonical-root corruption fixtures. Its expectation has
+failed and requires canonical-root corruption fixtures.
+
+Its expectation has
 not been weakened or suppressed, and the focused receipts do not replace it.
 A separate canonical-root live probe passes 34 commands and 18 checks. Listing
 and clone reject missing roots with `CRAB-E0032` and corrupt roots with
-`CRAB-E0020`; restoring each exact root restores the original branch tip. Its
-receipt is `catalog-root-failures-live-r2/receipt.json`. The first probe stopped
+`CRAB-E0020`; restoring each exact root restores the original branch tip.
+
+Its receipt is `catalog-root-failures-live-r2/receipt.json`. The first probe stopped
 on a driver assertion against unborn `HEAD`; the corrected probe commits and
 pushes a real fixture before fault injection. Neither probe changes the broad
 harness's failed status.
@@ -1745,6 +1968,7 @@ harness's failed status.
 Fetch-only views retain physical pack/visibility evidence while intentionally
 omitting reconciled logical delta controls. Treating their missing controls as
 an empty suffix would let either catalog API return a checkpoint-only result.
+
 The guard represents catalog capture as an optional source set:
 `None` means incomplete; `Some(empty)` means a complete capture with no indexed
 delta contribution. Both selected lookup and full inspection reject incomplete
@@ -1753,7 +1977,9 @@ conversion retains this typed failure in its standard source chain.
 
 The regression covers unborn and populated fetch-only views, verifies no I/O
 on rejection, and contrasts both with an authenticated miss from a complete
-Git metadata view. All 50 read-side capsule tests pass, including this guard,
+Git metadata view.
+
+All 50 read-side capsule tests pass, including this guard,
 and strict read all-target Clippy passes. The CLI source-chain regression
 and CLI compile check also pass. This guard is not included in the frozen run-v4
 installation build at commit `2d78b341010`.
@@ -1771,7 +1997,9 @@ Independent inspection confirms both stored publication runs use footer v4
 and contain `CRBRCG01` indexes with nonempty roots. Both resulting checkpoints
 use format 7 with file-catalog roots. The binary SHA-256 remains
 `5171cfee26d393c0121cc3fb02891312f5825b8f22b4434db8abbc7b37cd07c8`,
-and all 1,218 guarded source/manifest files are unchanged. External receipt:
+and all 1,218 guarded source/manifest files are unchanged.
+
+External receipt:
 `run-catalog-fuse-live-r1/receipt.json`. The incomplete-capture guard above is
 not part of this frozen binary. Normal installation, fixed edits against
 increasing history, new 10 GiB qualification, consumer/lifecycle integration
@@ -1785,7 +2013,9 @@ Its unit logs include the catalog-history growth regression, read-view lazy
 catalog regression, shared cross-run warm budget regression and complete/paged
 control identity regression. The workflow also passes native Git compatibility
 for 2.30, 2.40, 2.45 and current Git, macOS/Windows protocol contracts, and the
-released-shape RustFS partial-clone lifecycle. Architecture Gates at the same
+released-shape RustFS partial-clone lifecycle.
+
+Architecture Gates at the same
 head also pass. These results cover the published revision; they do not cover
 the local incomplete-capture guard or replace the remaining 10 GiB,
 history-scaling, consumer and lifecycle acceptance gates. The external log and
@@ -1797,7 +2027,9 @@ revision-bound receipt are `run-catalog-ci-protocol-unit.log` and
 `run-catalog-fixed-edit-r1` holds a 4 MiB file and 4 KiB edit fixed against
 16 versus 1,024 unrelated 64 KiB managed files. The 16-file case passes cold
 byte-identical reconstruction, strict Git integrity and remote fsck with zero
-errors. The larger case fails during its history push at the 900-second
+errors.
+
+The larger case fails during its history push at the 900-second
 command deadline; it never reaches the fixed edit. This is a failed scaling
 qualification, not evidence that the new catalog passes its acceptance gate.
 
@@ -1805,7 +2037,9 @@ Two stack samples and offline symbolization identify the observed hot path:
 `CacheCatalog::reserve_sync` drops its private database, rusqlite closes the
 connection, and SQLite checkpoints the last WAL connection. The second sample
 records 753 of 788 blocking-worker samples in `fcntl`; disassembly identifies
-`File::sync_all` using macOS `F_FULLFSYNC`. The pinned SQLite source documents
+`File::sync_all` using macOS `F_FULLFSYNC`.
+
+The pinned SQLite source documents
 this default close/checkpoint behavior. These observations identify cache
 close cost during the failure; a bounded session/checkpoint fix still needs a
 deterministic regression, security/lifetime proof and a full rerun. No sync
@@ -1815,14 +2049,16 @@ A fresh read after timeout confirms the 1,024-file repository's published ref
 still names its initial commit (`run-catalog-timeout-inspection-r1`, eight
 commands/fourteen checks). Failed logs, samples, symbols and dependency proof
 remain in `run-catalog-fixed-push-diagnostic.json` and the original run report.
+
 The separate `codex/cache-catalog-io` change retains WAL at all three catalog
 writer boundaries. Its regression fails before the fix and passes afterward;
 46 catalog and 128 private-filesystem/lifecycle/local-cache tests pass, as does
 strict local-cache all-target Clippy. The full failed workload still needs a
-rerun. The pinned SQLite 3.49.1 is also affected by the upstream WAL-reset
+rerun.
+
+The pinned SQLite 3.49.1 is also affected by the upstream WAL-reset
 race. The server now uses published Cellar 0.1.0; its linked SQLite dependency
 and required fix are recorded in the [native runtime contract](../../../crates/crab-server/CELLAR.md). Remaining consumer, lifecycle and 10 GiB gates still apply.
-
 
 ## Prepared reuse retains payloads before recipe sealing
 
@@ -1843,7 +2079,9 @@ lines at the owner boundary; tests cover actual payload survival and release.
 The regression streams real bytes through CDC and the prepared-Xorb writer,
 selects them for another preparation, and rolls back their original recipe.
 Both abort and seal/publish/release branches verify byte-identical reads while
-owned and absence after final retirement. A separate transaction regression
+owned and absence after final retirement.
+
+A separate transaction regression
 injects an insertion failure and a later size conflict; neither leaves pins,
 and the insertion error retains its typed SQLite cause. The pinned rusqlite
 0.34.0 transaction implementation defaults to rollback on drop.
@@ -1859,6 +2097,7 @@ This slice is a prerequisite, not completion of unified staging. Segment-backed
 reuse needs separate retention, lookup and compaction proof: claims consult
 `chunk_payloads`, while ordinary readers still consult committed/pending
 occurrence rows. Git-clean retains its separate streaming implementation.
+
 Unifying ingestion requires preserving every occurrence, native rollback and
 clean flush-before-pointer ordering, followed by the alternating 10-GiB
 multi-edit/push/read qualification. Representative S3 qualification and the
@@ -1882,12 +2121,14 @@ all ordered occurrences, including repeats, independently of physical deduplicat
 Compaction counts and copies each retained physical payload once, moves inventory
 and committed/pending locators in one transaction, and retires the old segment
 registry entry before unlink. Output allocation is provisional within that
-transaction; failures cannot publish a second current segment. Durable output
-installation precedes locator transfer. Exclusive-open recovery removes orphan
+transaction; failures cannot publish a second current segment.
+
+Durable output installation precedes locator transfer. Exclusive-open recovery removes orphan
 compaction bodies only when neither registry nor canonical inventory references
 them; a referenced unregistered body fails as corruption and remains intact.
-Current-segment recovery includes retained recipe payload boundaries. Segment
-handles are captured with locators before releasing the owner lock, so compaction
+Current-segment recovery includes retained recipe payload boundaries.
+
+Segment handles are captured with locators before releasing the owner lock, so compaction
 and reader-pool eviction cannot invalidate captured reads. No synchronous guard
 crosses an await. Abandoned cleanup preserves writer-to-index lock ordering.
 
@@ -1895,7 +2136,9 @@ Release inspection confirms staging layout v1 and the old compactor in v1.2.4.
 Layout v2 repairs stale inventory from the committed/pending locators released
 readers used, with committed precedence, then updates admission atomically.
 Both writable and shared handles can perform this metadata-only upgrade under
-their existing SQLite serialization contract. Old binaries reject v2 admission.
+their existing SQLite serialization contract.
+
+Old binaries reject v2 admission.
 Tables, index inventories, payload encoding and public Rust APIs are unchanged.
 Upgrade failures retain v1 admission and old locators; missing retained segment
 dependencies fail explicitly. Normal v2 opening does not repeat the migration
@@ -1903,8 +2146,9 @@ scan. Migration cannot reconstruct bytes already deleted by an older binary.
 
 The released corrupt-prepared-plan repair contract still uses surviving segment
 occurrences. Coalesced planning preserves that source preference with batched hash
-lookups, while prepared-only source groups stay bounded to one Xorb. Canonical
-inventory retention is not confused with the presence of those old occurrence
+lookups, while prepared-only source groups stay bounded to one Xorb.
+
+Canonical inventory retention is not confused with the presence of those old occurrence
 rows. The stricter recipe-page occurrence proof used by product plan repair is
 unchanged; it is not a new permissive fallback or a claim of unified ingestion.
 
@@ -1912,7 +2156,9 @@ Real file cases cover recording versus sealed reuse, current versus compacted
 segments, original rollback, ordered repeated chunks, captured reads after pool
 eviction/unlink, close/reopen and final release. SQLite cases cover two recording
 owners, incomplete transfer rollback, writable/shared released-shape upgrade and
-early/late upgrade failure with typed causes. A real failed-compaction case checks
+early/late upgrade failure with typed causes.
+
+A real failed-compaction case checks
 one current segment, byte-identical recovery and orphan cleanup. The existing
 compaction property fixture follows the changed private transaction API; its
 read assertions are preserved. Failed receipts remain recorded.
@@ -1921,7 +2167,9 @@ Proof: the final staging run passes 233 cases with the existing manual RSS case
 ignored. Selected formatting and all-targets Clippy pass with the repository's
 existing unfulfilled-expectation exception. Seven product push-plan cases pass,
 including corrupt-body segment repair, stale remote placements, global dedup and
-prepared reuse without rereading. The minimal CLI consumer profile emits its
+prepared reuse without rereading.
+
+The minimal CLI consumer profile emits its
 existing disabled-feature warnings; this is not a clean CLI-wide lint claim.
 Production code before test modules shrinks by 146 lines across the three changed
 Rust modules. Public dependency manifests, lockfiles and gate inventories are
@@ -1937,7 +2185,9 @@ history/catalog/lifecycle/blame gates also remain open.
 Native descriptor staging now delegates to an `AsyncRead + Unpin` ingestion
 engine. `stage_reader_streaming` exposes that same engine for non-seeking byte
 sources; it does not open or stat its logical lease path. Native wrappers retain
-descriptor/path identity validation and changed-file detection. CDC, hashing,
+descriptor/path identity validation and changed-file detection.
+
+CDC, hashing,
 ordered recipes, preparation ownership and failure cleanup stay in one engine.
 Pending segment authority flushes before the returned version lease is recorded.
 The result retains an open batch; callers still own publication or rollback.
@@ -1945,8 +2195,9 @@ The result retains an open batch; callers still own publication or rollback.
 A bounded pipe test covers both segment and prepared-Xorb modes, closes no
 staging handle before recovery, and verifies reconstructed bytes, file identity
 and absent source metadata. Cancellation of a pending read previously timed out;
-the retained negative receipt is `unified-stream-cancel-negative.log`. A token
-branch now wakes that read and runs attempt cleanup. Tokio 1.53.1 documents
+the retained negative receipt is `unified-stream-cancel-negative.log`.
+
+A token branch now wakes that read and runs attempt cleanup. Tokio 1.53.1 documents
 `read_buf` as cancellation-safe when another `select!` branch wins. The focused
 stream run passes 31 cases with the existing manual RSS case ignored.
 
@@ -1969,7 +2220,9 @@ Filter success therefore cannot attest to index publication.
 Publication recovery now belongs to `crates/crab-cli/src/git/index.rs`, shared by native
 add and push. It uses gix-lock 23.0.1's non-writing Marker to acquire the exact
 index lock, reads the index and fresh intent list under that lock, and keeps the
-marker until staging publication/rollback finishes. Lock acquisition fails
+marker until staging publication/rollback finishes.
+
+Lock acquisition fails
 immediately to avoid waiting in the inverse Git-index/staging order used by
 Git and its filter child. The typed lock error remains an I/O source. Drop
 releases only the marker acquired by recovery; no index replacement is written.
@@ -1979,10 +2232,13 @@ No schema, path encoding, intent format or dependency changes are required.
 The regressions cover both exclusive and shared staging handles. A real Git
 child pauses inside a controlled clean filter: recovery must retain the recipe
 and payload until Git finishes installing its pointer, then publish on retry.
+
 The test releases its filter and reaps Git on exit. Two publication-focused
 runs each pass 26 tests, including both handle variants and the real Git child.
 The production Clippy contract from `.github/workflows/rust.yml` passes with
-the minimal consumer profile and existing warnings. The broader all-test
+the minimal consumer profile and existing warnings.
+
+The broader all-test
 invocation fails on existing test lint debt; new test `expect` calls were
 corrected without changing assertions or adding suppressions. Both successful
 and failed receipts remain retained. This fixes the recovery boundary; routing
@@ -1996,7 +2252,9 @@ Production Git-clean now routes ordinary bytes and changed prepared streams thro
 Packet adaptation consumes exactly one filter request and preserves its terminal
 flush. It restores typed framing errors after ingestion cleanup. The synchronous
 filter runs on its existing blocking thread; this does not promise interruption
-of a stalled underlying blocking stdin read. Short reads coalesce before CDC to
+of a stalled underlying blocking stdin read.
+
+Short reads coalesce before CDC to
 avoid retaining a full read allocation per small packet. Exact prepared inputs
 are verified without CDC or rewriting payloads. Changed inputs replay bounded
 verified chunks from a pinned recipe, then continue with the supplied stream.
@@ -2005,18 +2263,24 @@ Late edits still pay prefix reread/CDC cost; no speedup is claimed without measu
 Git's filter success precedes its index installation. A new durable handoff owner
 therefore distinguishes externally delegated leases from active native batches
 and published path heads. Git-clean and native `--defer` delegate only complete,
-verified recipes with durable payloads. Native atomic index publication retains
+verified recipes with durable payloads.
+
+Native atomic index publication retains
 its existing intent and rollback protocol. Pointer discovery precedes batched
 published/delegated recipe selection in push. Snapshots capture exact eligible
 leases and retire only captured owners after remote publication, preserving active
-native owners and handoffs created after capture. Both direct and intent publication
+native owners and handoffs created after capture.
+
+Both direct and intent publication
 supersede only published leases; another caller's open lease remains its property.
 The old test requiring deletion of an open prepared owner was removed because its
 behavior violated this invariant; the new regression covers both publication paths.
 
 Layout v3 adds the handoff table with a cascading composite lease foreign key.
 Released v1 schema creation, locator repair and admission update commit together;
-upgrade failure preserves the released shape. The unreleased v2 prototype is
+upgrade failure preserves the released shape.
+
+The unreleased v2 prototype is
 rejected rather than receiving a compatibility reader. The released v1.2.4 public
 custom `ChunkStager` API retains its adapter until a breaking library release;
 production local ingestion uses the canonical engine. No dependency or lockfile
@@ -2031,7 +2295,9 @@ The final expanded local clean consumer run passes 57 tests. The six-version
 crossover exercises both native/Git orders, an unchanged transition, middle/tail
 edits, append and truncation. It compares physical prepared-body names and sizes
 on the unchanged transition and bounds retained physical growth for small edits,
-besides reconstructing every ordered recipe exactly. Staging passes 238 tests
+besides reconstructing every ordered recipe exactly.
+
+Staging passes 238 tests
 with one existing manual RSS test ignored. Packet/push/publication and lint
 receipts remain pending; these local cases do not establish the 10-GiB gate.
 
@@ -2045,7 +2311,9 @@ without Git's terminal flush returns the original typed EOF error, retains the
 prior prepared recipe and leaves exactly its original batch/lease ownership.
 Both the temporary prepared-prefix pin and reader attempt are released. This
 adds failure proof through the production adapter, rather than only a mocked
-stager or packet reader. Two packet tests, one delegated push-admission test,
+stager or packet reader.
+
+Two packet tests, one delegated push-admission test,
 seven prepared-plan tests and 26 publication tests also pass. Staging all-targets
 Clippy passes with the existing unfulfilled-expectation exception. The minimal
 product consumer passes the CI correctness/suspicious lint profile with existing
@@ -2064,11 +2332,15 @@ markers in the same transaction that installs canonical path heads.
 `crab staging clean` now checks delegated batches under Git's existing immediate
 index lock. It reloads immutable lease identities under that lock and retains the
 lock through promotions. Every batch path must have a regular-file index entry
-whose verified pointer blob matches its file hash and size. Object headers reject
+whose verified pointer blob matches its file hash and size.
+
+Object headers reject
 large raw blobs before loading their body; loaded small blobs are checked against
 their Git object ID and parsed with the shared pointer contract. Gix 0.83.0's
 `find_header` uses gix-odb 0.80.0's fixed loose-header buffer; locked gix-pack 0.70.0
-probes delta headers in 32 bytes. Header inspection does not prove full packed
+probes delta headers in 32 bytes.
+
+Header inspection does not prove full packed
 base reconstruction cost, and this is explicit maintenance rather than a new
 foreground query. Typed dependency causes are retained. Cancellation drops the
 owned Git lock and preserves batches not yet promoted.
@@ -2083,6 +2355,7 @@ Proof: the staging library passes 242 tests with one existing manual RSS test
 ignored. The Git-index module passes four tests, including three new real-Git
 cases covering acceptance, held index locks, complete multi-path batches, shared
 native ownership, invalid small blob identities and oversized raw-blob headers.
+
 The public occurrence regression also passes after the final ownership-query
 change. Consumer checks remain in progress at draft publication. The separate
 qualification worktree and release artifact remain pinned to #566.
@@ -2092,7 +2365,9 @@ list for a real prepared-only, verified open version: the public readers selecte
 only published recipes, then consulted segment rows. The negative receipt is
 `retained-recipe-visibility-negative-r1.log`. Both writable and shared hash/size
 readers now use any retained verified immutable recipe, including native/delegated
-leases and push snapshot pins. Recipe conflicts still fail, and publication/push
+leases and push snapshot pins.
+
+Recipe conflicts still fail, and publication/push
 eligibility remains a separate, unchanged query. Unsealed segment enumeration
 keeps its released staging contract. The public regression compares against direct
 CDC, retains repeated occurrences and covers before/after delegation on both
@@ -2123,6 +2398,7 @@ The follow-up moves the existing published/delegated merge rule into
 `crates/crab-cli/src/git/push_staging.rs`, shared by pipeline admission and capsule assembly.
 Capsule assembly requires a selected verified recipe with the pointer's exact
 size, reads its ordered pages, and batches prepared authority by recipe identity.
+
 It reads remote authority from that same recipe. Physical xorbs still undergo
 body, logical-hash and placement verification before they become dependencies.
 There is no admission path for an unrelated active native lease.
@@ -2136,7 +2412,9 @@ The historical catalog scan in `prepare_delta` remains stage 6 work.
 The caller audit confirms `crates/crab-cli/src/cmd/push.rs` and the remote helper both use
 `capsule_push::run`. Neither those success paths nor capsule publication currently
 captures or retires staging push snapshots. The legacy pipeline's snapshot tests
-therefore do not qualify capsule lifecycle. A separate follow-up must bind exact
+therefore do not qualify capsule lifecycle.
+
+A separate follow-up must bind exact
 selected owners before publication and release only proven committed owners,
 including cancellation, partial/ref-CAS failure and concurrent readers. Until that
 is implemented and tested, local post-push reclamation is not qualified.
@@ -2158,7 +2436,9 @@ abort, shared native ownership, sibling deferral and local journal failure.
 Native publication-intent recovery now runs in capsule push before snapshot
 admission. Recovery uses Git's immediate index lock. If the complete prior index
 state is restored, a bounded-memory local Git object walk checks refs and reflogs
-before native rollback. Recipes still referenced there acquire canonical history
+before native rollback.
+
+Recipes still referenced there acquire canonical history
 owners before native leases are released. Cancellation or an incomplete history
 walk fails without authorizing rollback. Ordinary pushes without unresolved
 intents do not perform this history scan; this does not replace the historical
@@ -2205,14 +2485,14 @@ subsequent v2 native push, with 2,216,109 and 2,133,870 incremental xorb bytes.
 The full workload is still running; cold historical reconstruction is unproven.
 This artifact precedes the lifecycle and finalize-contract changes above.
 
-
 The 10-GiB harness also selects `--first-ingestion native|git`, covering both
 native→clean→native and clean→native→clean. Receipts include the selected order
 and each add's ingestion path. After each add, the harness rejects local
 segment/prepared storage (including temporary stream bodies) beyond one initial
 representation, cumulative edited
-bytes and metadata allowance (10% of source size, at least 32 MiB). This detects
-the observed extra full 10-GiB representation; it is not a latency target or a
+bytes and metadata allowance (10% of source size, at least 32 MiB).
+
+This detects the observed extra full 10-GiB representation; it is not a latency target or a
 claim that all allowed overhead is necessary. Existing runs retain their
 original harness identity and cannot prove these newly added checks.
 
@@ -2221,7 +2501,9 @@ missing reflog commit and an omitted expected pointer. Git reports that partial
 walk only through diagnostics; its
 [reflog traversal implementation](https://github.com/git/git/blob/v2.30.0/revision.c)
 confirms that contract. Recovery therefore requires a diagnostic-free successful
-walk before accepting absence. A warning retains the unresolved intent and its
+walk before accepting absence.
+
+A warning retains the unresolved intent and its
 payloads; there is no log-message matching or alternate deletion path. Both a
 missing reflog tip and a missing referenced tree are regression cases. Earlier
 consumer builds do not qualify this tightened scanner until rerun.
@@ -2230,14 +2512,17 @@ An extracted-source probe compiles the exact helper and canonical subprocess
 owner against the frozen release's actual error/dependency types. The old helper
 accepts the incomplete walk (negative runtime exits 1); the tightened helper
 preserves the healthy reflog result and rejects the missing tip (positive runtime
-exits 0). Source hashes are recorded with both probes. This is function-level
-runtime proof; the full updated consumer still needs its own Cargo/CLI run.
+exits 0).
 
+Source hashes are recorded with both probes. This is function-level
+runtime proof; the full updated consumer still needs its own Cargo/CLI run.
 
 Reduced crossover qualification passes with the frozen #570 release: Git-first
 repeated data and native-first zero data, each with two 128-MiB files, four
 versions, source removal, eight cold file digests and remote fsck. Each run records
-71 commands and 53 passing checks. An older debug binary fails the new storage
+71 commands and 53 passing checks.
+
+An older debug binary fails the new storage
 assertion after its first native-to-clean switch: 67,156,162 prepared bytes plus
 68,224,532 segment bytes exceed the 102,760,448-byte bound for its 64-MiB input.
 These runs qualify the order/storage oracle; they do not qualify the final
@@ -2249,7 +2534,9 @@ native cutover push's retirement check, then stops at the old missing-manifest
 fixture. It deleted a retired key while `v2/root` remained authoritative. Missing
 and corrupt fixtures now initialize a healthy repository, attest the live root,
 and verify their deletion/overwrite took effect before requiring list/clone to
-fail. Corruption still requires the integrity error; expectations were not
+fail.
+
+Corruption still requires the integrity error; expectations were not
 relaxed. Both updated fixtures pass against the unchanged #570 root consumer
 (23 commands, 23 checks), and the 11 source-isolation tests pass. The explicit
 v1 upgrade/reset fixtures remain separate. Full final-source canary proof is
@@ -2268,7 +2555,9 @@ Proven fast-forwards and rewrites with an available prior tip keep incremental
 visibility. Rewrites lacking that tip publish the
 existing authenticated replacement-closure representation, walking only the
 new tip. This removes old objects from that ref's authorization without reading
-discarded history. Pack generation and LFS publication already exclude only
+discarded history.
+
+Pack generation and LFS publication already exclude only
 remote tips present in the local object database. Both native CLI and Git
 remote-helper publication use this capsule owner.
 
@@ -2287,7 +2576,9 @@ The same failure reproduces locally after `git repack -ad`.
 
 The fixture now exports its small disposable source history and unpacks it into
 an empty object database before injection. Healthy packed duplicates cannot
-mask the corrupt loose blob. The original object database is moved aside and
+mask the corrupt loose blob.
+
+The original object database is moved aside and
 restored in `finally`; the success check compares every original object-file
 hash, the pointer, source/remote refs and working bytes. The caller deliberately
 packs its source first so the previous failure remains a regression case.
@@ -2317,7 +2608,9 @@ Managed smokes, committed-history smokes and the multi-edit harness share the
 same assertion for heads, leases, unpublished batches, reclaimable ownership,
 snapshot journals and payload references. Existing check names remain intact.
 The stronger oracle passes 83 commands and 65 checks with the frozen #572
-release. Its negative control rejects #570 after a successful publication:
+release.
+
+Its negative control rejects #570 after a successful publication:
 two path heads, two leases, 65 payload records and 4,194,304 retained segment
 bytes remain. These receipts establish the oracle and staging component; they
 do not qualify the new integrated binary or catalog format.
@@ -2325,6 +2618,7 @@ do not qualify the new integrated binary or catalog format.
 The combined release binary compiled and the focused RustFS smoke passed
 163 commands and 84 checks, including exact retirement, committed restaging
 before first push, both cold versions, force/ref updates and invalid roots.
+
 The integrated native-first entropy 10-GiB run passes 75 commands and 57 checks:
 all four pushes, exact retirement, eight cold historical SHA-256 checks, Git
 integrity and remote fsck with zero errors or repairs.
@@ -2333,7 +2627,9 @@ Those receipts bind the earlier integrated source, not subsequent reader changes
 Pinned hydration/mount lookup uses captured catalog pages in PR #581. PR #584
 extends this to current-state file lookup and shares ref ordering and captured
 visibility with Git readers. Metadata tests pass (458), as do all 47 read capsule-protocol tests after
-preserving corruption classification at the read boundary. CLI, runtime and
+preserving corruption classification at the read boundary.
+
+CLI, runtime and
 retained-root lifecycle checks are required before readiness.
 A reproduced independent-ref fixture also requires complete inspection to
 validate dependencies after assembling the visible set, while publication-time
@@ -2344,8 +2640,9 @@ current-state lookup session. The argument uses Xet `MerkleHash::hex()` encoding
 not the pointer wire format’s raw-byte hex. Hydration converts parsed pointer
 bytes with `MerkleHash::from(pointer.file_hash)` before lookup; the qualifier
 accepts that catalog identity directly. Opening, cold queries and warm queries are separate; the full
-inspection oracle runs after measured queries and explicit session close. This
-keeps unrelated catalog decoding out of cold-query preparation. Use a quiescent,
+inspection oracle runs after measured queries and explicit session close.
+
+This keeps unrelated catalog decoding out of cold-query preparation. Use a quiescent,
 dedicated fixture so the post-query full oracle has the same visible authority.
 Compare these
 receipts across fixed small edits and increasing distinct historical chunks,
@@ -2360,7 +2657,9 @@ fuller blame and representative S3 gates remain open.
 
 The GC regression passes with both existing cleanup tests (three tests total).
 It captures a 20,000-file checkpoint catalog without a file query, replaces it,
-and sweeps past the grace period. Actual orphan deletion is required; the old
+and sweeps past the grace period.
+
+Actual orphan deletion is required; the old
 reader then fetches cold pages and resolves duplicated file requests, while a
 new session observes the replacement. Both checkpoints have a valid physical
 source descriptor/body. This is an in-memory metadata lifecycle proof, separate
@@ -2370,7 +2669,9 @@ Current-state qualification against the four-version, two-file 10-GiB entropy
 history passes with the updated reader. Opening uses 28 backend operations and
 149,860 bytes. The duplicate-file cold query uses 497 range reads and 7,434,846
 bytes; the warm query repeats all 497 reads. Both results match full inspection,
-operations drain and no writes occur. These are one local debug-profile sample,
+operations drain and no writes occur.
+
+These are one local debug-profile sample,
 not cloud latency or independent history-scaling proof. Repeated recipe metadata
 reads are a measured remaining performance gap, not a successful warm-cache gate.
 The first attempted receipt remains failed: it supplied pointer-wire hex where
@@ -2380,7 +2681,9 @@ A differential run of the same qualifier binary against a real 4-MiB file passes
 five cold ranges / 3,755 bytes and zero warm backend operations. Combined with
 the unchanged captured lookup and the existing 256-page / 8-MiB FIFO page cache,
 this supports recipe-page eviction as the cause of repeated large-file warm
-reads. A bounded cache of already-verified file bindings is the next candidate;
+reads.
+
+A bounded cache of already-verified file bindings is the next candidate;
 it must preserve the initial complete dependency proof, immutable capture,
 ordered duplicates/misses, error retry and shared close/cancellation contracts.
 
@@ -2393,19 +2696,21 @@ from the combined branch is carried forward with exact post-push retirement.
 The complete current-source RustFS CLI smoke remains failed (152 commands,
 61 checks). Its shallow-since case supplies an ISO date; the helper treats the
 remote-helper option as an integer wire timestamp and rejects it before clone.
-The harness still expects the earlier unsupported-option diagnostic. Git's
-remote-helper boundary passes date text through, while wire fetch uses a
+The harness still expects the earlier unsupported-option diagnostic.
+
+Git's remote-helper boundary passes date text through, while wire fetch uses a
 normalized timestamp. Fixing that adapter and qualifying dated boundaries
 against native Git are required; changing the expected message alone would
 hide the missing behavior. No full CLI E2E pass is claimed from this receipt.
-
 
 ## Capsule chunk authority and exact staged reuse in progress
 
 PR #593 publishes rebuildable global chunk candidates after capsule ref
 publication. Each candidate names a source shard in the source repository's
 current authenticated catalog and a canonical origin receipt in the caller's
-trusted global scope. A physical xorb alone is insufficient: its catalog shard
+trusted global scope.
+
+A physical xorb alone is insufficient: its catalog shard
 must retain the payload through the existing GC contract. Direct CLI publication
 and protected receive share the metadata encoder and writer. Protected receive's
 80 native-Git/in-memory tests pass; this is not real-S3 qualification.
@@ -2413,7 +2718,9 @@ and protected receive share the metadata encoder and writer. Protected receive's
 The follow-up stores each placement under its immutable digest as well as the
 replaceable chunk head. Push re-reads the exact add-time placement and origin
 IDs, validates source membership, and requires current provider identity even
-with warm payload caches. Its read-only proof session closes before publication
+with warm payload caches.
+
+Its read-only proof session closes before publication
 opens the global writer. Verified source descriptors and original receipts stay
 caller-owned, with one retained-metadata byte allowance across source repositories.
 Conflicting descriptors or physical assertions fail explicitly.
@@ -2421,7 +2728,9 @@ Conflicting descriptors or physical assertions fail explicitly.
 A regression measured one redundant full xorb GET after otherwise successful
 source/origin proof. Adopting the authenticated descriptor removes that GET:
 the first before/after pair fails at one versus zero body reads, then passes the
-unchanged zero-read bound. Final-source validation passes all 10 focused CLI/Xet tests, including partial
+unchanged zero-read bound.
+
+Final-source validation passes all 10 focused CLI/Xet tests, including partial
 add-time hints and mixed stale/fresh origin assertions. The cold source fixture
 uses native Git and real staging with an in-memory object store.
 Released v1.2.4 manifest receipts lack these capsule descriptors and still require
@@ -2432,7 +2741,9 @@ source-proof event and its matching adoption event. It checks exact planned,
 indexed, matched, source-verified and payload-verified counts, with zero stale,
 mismatched or globally reclassified chunks. Five oracle tests pass; the original
 substring oracle rejected valid capsule proofs and accepted counters assembled
-from different events. This representation correction is not product E2E proof.
+from different events.
+
+This representation correction is not product E2E proof.
 Payload-only run tests pass (28), candidate/key-codec/writer tests pass (19),
 existing origin/range siblings pass (12), and strict minimal and remote-index
 metadata Clippy pass. The production CLI binary build also passes.
@@ -2442,7 +2753,9 @@ checks at 4 MiB (`capsule-exact-proof-r2-c6a202ae`, code head `098859c02f1`).
 The source worktree is clean, and its recorded source hashes remain unchanged
 throughout the run. Consumer add retains neither segment nor prepared payload;
 push revalidates all 58 exact placements with zero stale, mismatched or globally
-reclassified chunks and uploads no new xorb. Add and push each read two xorb
+reclassified chunks and uploads no new xorb.
+
+Add and push each read two xorb
 ranges totaling 2,658 bytes (footer and chunk metadata), with no full xorb GET.
 A separate empty clone cache then performs a real remote payload GET during
 hydration and produces the original SHA-256. This is one local debug-profile
@@ -2456,7 +2769,6 @@ the report SHA-256 is
 The shared `crab-remote` preparation consumer, final 10-GiB qualification,
 history scaling, provider latency, lifecycle and full blame semantics remain
 open gates.
-
 
 ## Shared capsule preparation in progress
 
@@ -2472,6 +2784,7 @@ Four regressions failed before the change and pass afterward: one redundant
 historical-catalog read for a Git-only upload; Xet-word-order formatting of a raw
 body digest; acceptance of rewritten xorb/shard scratch bodies after inspection;
 and no shared chunk candidate index after a successful native-content commit.
+
 The initial Git-only fixture sent an all-history pack containing an old pointer;
 its corrected incremental pack excludes the advertised tip before measuring.
 No weakened assertion or production failure is inferred from that fixture issue.
@@ -2479,7 +2792,9 @@ No weakened assertion or production failure is inferred from that fixture issue.
 Six public-API integration tests and strict all-target Clippy pass. The tests use
 native Git packs, real Xet artifacts, explicit publication leases, exact origin
 and source-anchor checks, complete file reconstruction, and a noncanonical index
-fault that must leave committed refs successful. The SlateDB test dependency uses
+fault that must leave committed refs successful.
+
+The SlateDB test dependency uses
 the same pinned 0.15.0 release already used by metadata; the lockfile adds only
 that test dependency edge. Production dependency versions do not change.
 
@@ -2501,12 +2816,13 @@ large-file, growth and latency cells.
 The final combined 10-GiB matrix, unrelated-history/ref/frontier scaling, broader
 lifecycle/provider proof and fuller blame semantics still prevent completion.
 
-
 ## Combined catalog/staging qualification and HTTP fault boundaries
 
 The combined revision carries selected publication, verified catalog bindings,
 source/browse retention, retained-source fsck, exact capsule chunk reuse and
-shared native-content preparation. Focused checks passed: 558 metadata tests,
+shared native-content preparation.
+
+Focused checks passed: 558 metadata tests,
 81 protected-receive tests, six shared-preparation tests, 242 staging tests,
 26 CLI integration tests, 57 CLI siblings, 20 origin/lease tests and eight HTTP
 receive/fault tests. Explicit live tests remain separately qualified; these
@@ -2517,6 +2833,7 @@ corrupt-descriptor case, where the corruption oracle required 503. Readiness
 can become visible before the publishing repair worker finishes. A diagnostic
 assertion with a one-second delayed generation-owner release response proved
 that the fixture could inject its next fault while that worker was active.
+
 The shared native HTTP fixture now awaits maintenance completion before each
 fault, reloads the current descriptor and checks its snapshot identity. All
 original status, error-code, recovery and Git assertions remain intact. The
@@ -2532,7 +2849,6 @@ representative S3 latency, additional history/ref scaling and fuller Git blame
 semantics remain open gates. Earlier component receipts retain their original
 source identities and are not final combined-source proof.
 
-
 ### Co-located visibility proof reads
 
 The isolated current-catalog opening fixture holds one ref, one physical run and
@@ -2547,6 +2863,7 @@ pool and before the aggregate catalog. Only compacted runs duplicate those
 sections; leaf readers keep their original section coordinates. Full inspection
 verifies the pool digest and each section against the original capsule identity.
 Footer-only readers validate exact region coverage and original section lengths.
+
 Their shared page cache reads 64 KiB blocks clipped to that proof-only region,
 with one 8 MiB / 256-entry budget for opaque blocks and authenticated decoded
 pages. Every selected page verifies its existing root commitment. Cold and warm
@@ -2555,7 +2872,9 @@ query admission charges the complete block spans before starting I/O.
 This change preserves visibility reconciliation, including expected-old values,
 borrowed captured closures, removal validity, canonical transaction/catalog
 ordering and the ten-million-distinct-object proof limit. It removes the isolated
-per-edit request pattern for compacted small proofs. It does not yet remove
+per-edit request pattern for compacted small proofs.
+
+It does not yet remove
 logical control replay, full addition enumeration for distinct dictionary counts,
 or growth in the number of physical runs. Those remain required opening and
 history-scaling work; a passing request-count test is insufficient to close them.
@@ -2563,10 +2882,10 @@ history-scaling work; a passing request-count test is insufficient to close them
 A fresh release audit inspected the six published tag objects and 19 known local
 tag objects. None contains the current capsule-run modules or magic values.
 Published `v1.2.4` differs from the untouched local tag; both objects were checked.
+
 The unshipped run footer versions 1 through 4 are rejected without a fallback.
 Published v1 storage formats are unaffected. Runtime, corruption, resource-budget
 and affected-consumer validation must accompany this format change before push.
-
 
 ### Independent checkpoint catalog lifetime
 
@@ -2579,7 +2898,9 @@ reads visibility and commitments; full catalog materialization is explicit.
 The shared writer verifies newly encoded catalog bytes before checkpoint or
 history publication and before root CAS. Logical ref-only checkpoints and
 physical repacking carry the existing catalog commitment when no selected
-capsule has a catalog delta. They do not read, decode, re-encode or upload that
+capsule has a catalog delta.
+
+They do not read, decode, re-encode or upload that
 body. A selected catalog delta still invokes ordered full assembly: this slice
 establishes ownership and unchanged-catalog reuse, not bounded changed-catalog
 maintenance or bounded repository opening.
@@ -2588,6 +2909,7 @@ GC marks the catalog from current and historical checkpoints. Retained browse
 record format 2 records the complete checkpoint pointer and catalog identity.
 Maintenance authenticates the checkpoint footer and rejects omitted or
 mismatched catalog/source dependencies before trusting the retention paths.
+
 A retained catalog survives replacement or deletion of its original checkpoint;
 its lifetime belongs directly to each referencing checkpoint or retained root.
 Full fsck and history verification authenticate the complete catalog body, and
@@ -2607,12 +2929,13 @@ publication failures; and current/history/retained-only catalog survival through
 GC with the existing grace period and fences. No format-8 10 GiB or hosted-S3
 performance acceptance is established by the earlier combined-format run.
 
-
 ### Copy-on-write checkpoint catalog: format 9 under qualification
 
 Checkpoint format 9 (`CRBCKP09`) replaces the monolithic format-8 catalog with
 an authenticated descriptor (`CRBCAT02`, at most 4 KiB) and content-addressed
-`CRABOP01` page objects. The existing `v2/catalogs/` namespace holds both;
+`CRABOP01` page objects.
+
+The existing `v2/catalogs/` namespace holds both;
 the descriptor binds four independently paged trees: file bindings, shard
 recipes, xorb recipes and reverse chunk placements. Nested recipes also use
 paged trees. Directories carry bounded child references, including ordering,
@@ -2622,7 +2945,9 @@ The checkpoint writer folds selected capsule deltas in captured publication
 order. It validates changed file sizes and immutable shard/xorb descriptors,
 resolves selected dependencies, and rewrites only affected tree paths. An
 unchanged catalog carries its existing descriptor with zero catalog object
-I/O. New pages are persisted and verified before the new descriptor, then the
+I/O.
+
+New pages are persisted and verified before the new descriptor, then the
 checkpoint/history records, then the visible root transition. The caller keeps
 its GC fence across this sequence. Abandoned immutable pages remain ordinary
 grace-period orphans; they never advertise a partially published catalog.
@@ -2631,6 +2956,7 @@ One aggregate byte budget admits packed-delta reads, object-page reads and new
 page writes. A separate logical-expansion counter allows four times the encoded ceiling
 for vector/string overhead and simultaneous row/typed values. It charges every
 visit/result copy, even when physical pages are deduplicated or cached.
+
 Incoming catalog row payload is admitted before recipe/assembly duplication;
 writers also enforce final encoded size. The object reader caps its decoded
 cache at 8 MiB/256 entries and shares four I/O lanes across recursive edits.
@@ -2639,21 +2965,27 @@ GC authenticates page closures for current checkpoints, historical checkpoints
 and retained browse captures. A coordinator-protected descriptor key does not
 count as a verified closure. Missing/corrupt descendants abort maintenance.
 Catalog-object marking scans each authenticated page once and reduces bounded
-relation batches through private local spill files. A point-join implementation
+relation batches through private local spill files.
+
+A point-join implementation
 was rejected: a 1,000-xorb/128,000-distinct-chunk fixture read 2,698,130,639 bytes
 versus 15,818,115 for a cold full scan. Spill reduction reads 15,818,115 bytes on
 that same fixture while retaining bounded row windows and physical page identities.
 These are in-memory backend byte counts; complete test durations (80.81 seconds
 before, 13.34 after) include fixture construction and the full-scan comparison.
+
 They do not establish hosted latency or query-only RSS. Disk admission precedes
 spill growth; cleanup drains blocking workers. The existing temporary-directory
 setting controls placement, with no new config/env surface or dependency.
 Historical fsck uses the same streaming integrity inspection before checking
-pack sources, including catalogs replaced by an empty current catalog. It does
-not retain complete historical recipe maps. GC shard discovery now streams a
+pack sources, including catalogs replaced by an empty current catalog.
+
+It does not retain complete historical recipe maps. GC shard discovery now streams a
 captured checkpoint and folds selected publication deltas through the same
 private spill reducer. Capture rank selects the final file binding; all file
-size and immutable descriptor conflicts still fail. A deferred relation join
+size and immutable descriptor conflicts still fail.
+
+A deferred relation join
 checks final file-to-shard and shard-to-xorb closure before returning any shard
 roots, including dependencies supplied by later refs. The checkpoint's physical
 integrity inspection runs first, including reverse placement and alias checks.
@@ -2663,62 +2995,84 @@ The checkpoint reader retains page identities and bounded row windows, plus
 one decoded recipe at a time. Complete physical admission precedes logical
 reduction; each live recipe has separate materialization admission because its
 copies are released before the next recipe. Normal materializers keep their
-aggregate row budgets. Sorted runs use 512 KiB/4,096-row blocks (one
+aggregate row budgets.
+
+Sorted runs use 512 KiB/4,096-row blocks (one
 larger recipe may occupy its own block), binary merge levels and a live spill
 ceiling of sixteen times the admitted catalog byte limit. The returned shard
 list remains output-sized. This is bounded external reduction, not constant
 space: physical page identities, spill handles, the largest recipe and output
-roots still consume memory. Each selected packed delta still uses its existing
+roots still consume memory.
+
+Each selected packed delta still uses its existing
 format-bounded decoder individually; streaming those deltas remains follow-up
 work. Replica readiness now retains that verified local run and streams full
 shard/xorb descriptors through the shared physical body verifiers. No body probe
 starts before the final metadata proof; all returned paths close the cursor,
-including provider errors and sample limits. Pending reads advance only after
+including provider errors and sample limits.
+
+Pending reads advance only after
 verified I/O and decoding, so cancellation followed by resume cannot skip a block.
 Deep reachable-dependency verification now streams that same proof and physical
 body checks before batching reachable file bindings from the captured roots.
 Metadata diagnosis and rebuild summaries consume verified cardinalities without
-a separate materialization. Recovery's assembled replacement catalogs share the
+a separate materialization.
+
+Recovery's assembled replacement catalogs share the
 same Git scan and whole-file/LFS verification owner. Current fsck also streams
 its complete metadata proof. A private external reduction groups final file
 bindings by shard, so one shard body and its dependency metadata serve batches
-of 64 bindings. Xorb decoded-chunk checks, exact shard/xorb metadata comparisons,
+of 64 bindings.
+
+Xorb decoded-chunk checks, exact shard/xorb metadata comparisons,
 file headers, sizes and reconstruction term validation remain required. The
 subsequent canonical Git/whole-file/LFS phase does not repeat the weaker physical
 descriptor pass. Constructor admission completes and closes its own inspection;
 a later full-data phase opens a fresh inspection of the same pinned sources.
+
 This can scan metadata twice, but avoids retaining operation spill across checker
 phases and prevents an unrelated phase from reporting success before full proof.
 Ordinary GC and replica readiness do not perform shard grouping. Historical
 verification uses the same streamed complete catalog/body proof plus checkpoint-
 bound file lookups, preserving checked dependency counts and byte accounting.
+
 The complete inspection also retains authenticated checkpoint catalog object/byte
 counts. Historical accounting consumes those totals instead of repeating the
 physical catalog walk. Empty durable catalog descriptors remain counted.
 Recovery verifies selected file-index mappings in batches of 64 against one
-captured lookup, including each selected dependency closure. Unrelated catalog
-corruption is outside that selected check; complete inspection remains the
+captured lookup, including each selected dependency closure.
+
+Unrelated catalog corruption is outside that selected check; complete inspection remains the
 integrity boundary. Post-fetch shard discovery streams complete inspection from
 the same metadata control-capture owner, retaining shard identities instead of
 all file and xorb recipes. Per-ref head movement still disables generation-only
 shard-list caching.
+
 Shard compaction authenticates the complete stored shard, including its optional
 bloom trailer, before passing only the native Xet body to the private merge
 loader. Xet locates its footer relative to EOF; feeding the bloom bytes to that
-loader rejects valid native-push shards. The merge input's local content hash
+loader rejects valid native-push shards.
+
+The merge input's local content hash
 may differ from the complete stored object's identity; source authentication
 and retained-root ownership continue to use the complete object.
 Restore unions durable catalogs by streaming their authenticated columns through
 copy-on-write edits. Both input closures and every edit share one encoded-page
-budget; unchanged subtrees keep their identities. Newer file bindings win only
+budget; unchanged subtrees keep their identities.
+
+Newer file bindings win only
 when declared sizes agree; shard/xorb descriptor conflicts remain errors. Reverse
 placements retain the lowest xorb and its first occurrence across both inputs.
 Immutable nested recipes are compared by framed ordered-row digests, independent
-of page partitioning. Digests are retained only for this merge and cached after
+of page partitioning.
+
+Digests are retained only for this merge and cached after
 complete scans; each distinct root pays logical-work admission before I/O.
 Before checkpoint or ref visibility changes, restore verifies historical Git
 pointers against the final winning union bindings and hashes their complete
-bytes at origin. Verifying only the old checkpoint would miss a broken newer
+bytes at origin.
+
+Verifying only the old checkpoint would miss a broken newer
 replacement recipe. The merge does not retain either full recipe map; complete
 metadata proof and the largest selected recipe still consume resources. Current
 uncheckpointed deltas retain their bounded materializer, and other catalog-rewrite
@@ -2728,8 +3082,9 @@ callers retaining recipe copies.
 Release audit: all six upstream published tag objects were checked again before
 this change; none contains the capsule codec. Unshipped checkpoint formats
 through 8 are rejected rather than interpreted through an alternate reader.
-Earlier format-7/8 benchmark receipts remain historical evidence. Format-9
-acceptance requires changed-catalog byte bounds, old/new cold reconstruction,
+Earlier format-7/8 benchmark receipts remain historical evidence.
+
+Format-9 acceptance requires changed-catalog byte bounds, old/new cold reconstruction,
 corruption/admission tests, GC/retention coverage and a new real RustFS run.
 The earlier 10 GiB matrix does not qualify this new format. RustFS results do
 not establish representative hosted-S3 latency.
@@ -2755,7 +3110,9 @@ performance evidence.
 Current writers emit `CRBCKP11`. A checkpoint may include at most 8 MiB and
 16,384 captured native ref-head bodies with their observed ETags/versions. The
 root pointer and footer authenticate the same range, hash and physical-origin
-binding. Committed and prepared states are retained exactly; activation outcomes
+binding.
+
+Committed and prepared states are retained exactly; activation outcomes
 are never cached. The cache is omitted if it would exceed publication's aggregate
 metadata budget. It remains inside the ordinary checkpoint object, so existing
 history, reader retention, replication and GC ownership protect its lifetime.
@@ -2763,8 +3120,9 @@ history, reader retention, replication and GC ownership protect its lifetime.
 Every capture still performs before/after ref inventories. A body is reused only
 when a fresh inventory carries its matching strong ETag or non-null version,
 under the same transport target, ref prefix, repository and authority epoch.
-Scoped routes without prefix-wide physical target proof disable reuse. Changed,
-new or unidentified heads are downloaded; activations are always resolved afresh.
+Scoped routes without prefix-wide physical target proof disable reuse.
+
+Changed, new or unidentified heads are downloaded; activations are always resolved afresh.
 Missing or corrupt selected cache bytes fail closed. Restore rejects the old
 epoch before demanding its activation dependencies. Physical maintenance retains
 the old receipt without changing its ref snapshot.
@@ -2780,11 +3138,14 @@ Capsule add and push use `CapsuleChunkIndex`, owned by `crab-metadata`.
 The version-2 `{global-prefix}/capsule-chunk-index` descriptor commits to
 size-tiered immutable sorted runs under `capsule-chunk-pages/`. Each run packs
 its authenticated record pages and blocked Bloom filter into one content-addressed
-object. Current heads, immutable placement IDs and source anchors share these
+object.
+
+Current heads, immutable placement IDs and source anchors share these
 runs, so replacing a head preserves the assertion recorded by an already-staged
 plan. Writers omit unchanged rows, merge colliding size tiers in memory, verify
-only the final packed replacement, then conditionally publish its root. A
-successful uncontended publication writes at most two objects. Per-row sequences
+only the final packed replacement, then conditionally publish its root.
+
+A successful uncontended publication writes at most two objects. Per-row sequences
 preserve head precedence across mixed-size compaction; a run's tier or creation
 time cannot substitute for its rows' sequences. Conditional conflicts reload the
 root and rebase the complete incoming publication.
@@ -2793,7 +3154,9 @@ Authenticated filter blocks avoid unrelated record-page reads. They use 16 bits
 per key and eight probes in 512-bit blocks; a negative requires authenticated
 block coverage. Missing, malformed or corrupt blocks are errors. Full compaction
 and GC reads authenticate the entire object, page closure, row identities and
-filter contents. The root has at most 32 size tiers, each run retains the 2 GiB
+filter contents.
+
+The root has at most 32 size tiers, each run retains the 2 GiB
 catalog bound, and operations retain aggregate read/materialization admission.
 Compaction remains synchronous and bounded; this is not a billion-entry latency
 qualification.
@@ -2802,7 +3165,9 @@ These records remain advisory. A hit must still prove membership in a captured
 current source catalog and match fresh canonical-origin identity. Index presence,
 old exact IDs and cache-service observations grant no independent payload
 lifetime. An absent index permits local packing. Corrupt or missing pages under
-an unchanged root are errors, rather than negative hits. A read-only query whose
+an unchanged root are errors, rather than negative hits.
+
+A read-only query whose
 page disappeared may restart its entire advisory lookup only after observing a
 different root, with three attempts and one aggregate byte budget. This does
 not rebase a pinned repository or require write grants from managed readers.
@@ -2811,7 +3176,9 @@ All three producers—CLI capsule push, shared remote preparation and protected
 receive—use the same metadata writer after visibility and before releasing GC
 writer admission. Cancellation before hint-root publication leaves collectible
 immutable pages; it cannot advertise incomplete hints or reject a ref already
-committed. Protected receive propagates GC-fence cancellation to publication,
+committed.
+
+Protected receive propagates GC-fence cancellation to publication,
 drains its operation before releasing fences, and rechecks cancellation after
 immutable preparation and before visibility. Namespace renewal loss joins that
 same pre-publication check. Once publication starts, its exact outcome is awaited.
@@ -2831,7 +3198,9 @@ available in normal discovery.
 The released v1.2.4 tag contains version-1 staged plans with opaque placement and
 origin IDs. A target explicitly advertising the v1 layout therefore retains its
 manifest receipt-reader path. Capsule targets and fresh repositories do not open
-that database during discovery. Push resolves exact capsule IDs first; only
+that database during discovery.
+
+Push resolves exact capsule IDs first; only
 unresolved released staged assertions enter the v1 migration reader. This
 boundary is a released local-data contract, not an error-driven fallback from a
 corrupt capsule index.
@@ -2839,10 +3208,12 @@ corrupt capsule index.
 Deterministic tests cover selected edits against 100, 10,000 and 100,000 unrelated
 chunks, read-only lookup concurrent with root replacement/page reclamation,
 competing root creates, cancellation before root publication, and GC retention.
+
 Scattered-history tests additionally bound each publication to two object writes
 and 64 object reads across twelve 3,000-chunk publications. Incremental catalogs
 must omit unchanged rows; migration, mixed-size head precedence, exact IDs,
 corrupt filter rejection and failed run readback have separate regression proof.
+
 The fixed edit must stay below 512 KiB for both bytes read and written; its lookup
 has a 256 KiB budget. These are encoded-request bounds, not latency claims.
 Full-source RustFS, cache-service, protected receive and final 10 GiB acceptance
@@ -2863,8 +3234,9 @@ coordinator operation starts, the operation resolves its outcome before cleanup.
 
 CLI GC-admission cleanup may report late cancellation or a release failure after
 a successful ref transition. That is repair work, not a rejected push: preserve
-the committed outcome and finish local staging retirement. Uncertain publication
-and ordinary rejection remain distinct. Import consumes the same terminal
+the committed outcome and finish local staging retirement.
+
+Uncertain publication and ordinary rejection remain distinct. Import consumes the same terminal
 publisher outcome; a second cancellation check after the return cannot revoke an
 acknowledged ref or leave a completed import looking retryable.
 
@@ -2892,11 +3264,12 @@ Repository capsule GC uses the shared bounded deletion executor. Cancellation
 stops admission of subsequent batches; every admitted provider response drains
 before the root fence and repository sweep lease release. Delete-time HEAD checks
 still protect identity, size and grace, and retained candidates do not count as
-reclaimed bytes. The regression holds an accepted delete independently of its
+reclaimed bytes.
+
+The regression holds an accepted delete independently of its
 client future, cancels on a sibling deletion and requires admission to remain
 fenced until the held response completes. Successor writer admission must then
 be available after the cancelled sweep returns.
-
 
 ## Auth-issued view-local hint maintenance
 
@@ -2909,11 +3282,12 @@ and managed-grant builder issue that prefix pair.
 Destructive sweeps acquire the view-local global lease before the repository
 lease, matching all hint publishers. They authenticate the current hint root and
 every page before selecting garbage, preserve live pages and exact placement IDs,
-and retain immutable-object grace even with force. Missing or corrupt current
+and retain immutable-object grace even with force.
+
+Missing or corrupt current
 pages abort before deletion. Admitted delete responses drain before either
 lease releases; failed repository admission still releases the global lease.
 Default shared-global hints remain owned by bucket maintenance.
-
 
 ## Release-mode mixed payload qualification
 
@@ -2929,8 +3303,9 @@ Lifecycle mode repeats cold historical byte checks after checkpoint publication,
 Xet shard compaction, repository GC respecting reader grace, and historical
 restore preview/apply. Its retained reader captures authenticated catalog roots
 through the shared read runtime, then waits between storage requests. Another
-clone compacts Xet shards and publishes a replacement checkpoint. Qualification
-requires a new shard object, a changed root, unchanged Git refs, and repository
+clone compacts Xet shards and publishes a replacement checkpoint.
+
+Qualification requires a new shard object, a changed root, unchanged Git refs, and repository
 GC before the captured reader resumes. The old catalog must still support cold
 reconstruction with full-file hash verification and no root recapture. The
 lookup is closed before the helper exits. Storage's 300-second request deadline
@@ -2939,7 +3314,9 @@ is unchanged.
 Build the `qualify_retained_reader` release example beside the Crab release
 binary and pass it with `--retained-reader-bin` when using `--lifecycle`. Use a
 Cargo target directory unique to the checkout on the mounted workspace volume.
-Example builds include dev-dependency features. Build the CLI separately with
+Example builds include dev-dependency features.
+
+Build the CLI separately with
 its default features and keep its binary fingerprint separate from the helper.
 The helper uses the existing `SharedFileIndexLookup` and `ReadRuntimeBuilder`;
 it adds no production test hook or alternative reconstruction path.
@@ -2966,7 +3343,9 @@ The source repository and caches are removed before independent reconstruction.
 Each historical version verifies both Xet files, its LFS bytes and every small
 code/text file. Lifecycle mode previews and applies both the oldest and newest
 retained checkpoints, checks preview immutability and new restore epochs, then
-repeats history verification from a new independent clone. Strict Git fsck and
+repeats history verification from a new independent clone.
+
+Strict Git fsck and
 remote integrity checks without repairs finish the run. A workload is qualified
 only after its source/binary-bound receipts pass; planned sizes are not completed
 evidence.

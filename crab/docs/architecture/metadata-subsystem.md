@@ -1,8 +1,20 @@
 # Metadata Subsystem
 
+For a current repository, begin with [Capsule metadata](../../../crates/crab-metadata/README.md).
+The manifest and SlateDB sections below describe the older storage design.
+A manifest cannot establish a current ref or authorize a push.
+
+![The checkpoint and selected runs define a fixed view for Git visibility and file lookup.](../../../diagram/crab-metadata/capture.svg)
+
+| Task | Current contract |
+| --- | --- |
+| Open a repository | [Roots and catalogs](../../../crates/crab-metadata/docs/roots.md) |
+| Find a file recipe | [Catalog lookup](../../../crates/crab-metadata/docs/catalogs.md) |
+| Test Git object visibility | [Visibility](../../../crates/crab-metadata/docs/visibility.md) |
+
 ## Overview
 
-Crab's remote metadata layer is built on two purpose-specific SlateDB
+The manifest design used a remote metadata layer built on two purpose-specific SlateDB
 instances plus a retained two-tier local cache. Each SlateDB has a scope
 chosen for its role; nothing else in the system is a SlateDB.
 
@@ -19,7 +31,9 @@ API. Writes compose through a single in-memory `Transaction` that carries
 put/delete ops tagged with a `DbTarget` (either `FileIndex` or
 `ChunkIndex`); committing the transaction splits it into one
 `slatedb::WriteBatch` per database, and the two batches run in parallel
-via `tokio::try_join!`. Each batch is atomic per database. There is no
+via `tokio::try_join!`.
+
+Each batch is atomic per database. There is no
 cross-database transaction — the manifest CAS is the linearization point
 for a push.
 
@@ -28,15 +42,16 @@ one of them on every exit path (normal return, error, cancellation,
 panic, SIGINT/SIGTERM). Fresh SlateDB instances come into being on first
 write via `Db::open` (create-if-missing); there is no bootstrap command.
 
-Source: `crates/crab-cli/src/metadata/metadb/`
+Historical source location: `crates/crab-cli/src/metadata/metadb/`
 
 ### ZeroFS lineage
 
 The `Db` + `Transaction` shape is a direct port of ZeroFS's
 `zerofs/src/db.rs` façade pattern: one `Db` wrapper over a SlateDB
 handle, one `Transaction` that records ops and splits into batches at
-commit time, the caller never touches `slatedb::Db` directly. The
-"one SlateDB per logical database, many prefix-keyspaces inside"
+commit time, the caller never touches `slatedb::Db` directly.
+
+The "one SlateDB per logical database, many prefix-keyspaces inside"
 convention is the same — crab has two logical databases, so crab
 has two `Db` handles per session.
 
@@ -46,7 +61,7 @@ See [Canonical Object Storage Layout V1](object-storage-layout.md) for the norma
 scope, key grammar, ownership, and cross-language interpretation. The tree
 below focuses on the two metadata databases.
 
-```
+```text
 s3://{bucket}/
 ├── .crab/                          ← global, cross-repo
 │   ├── chunk_index_db/               ← ONE SlateDB instance
@@ -95,7 +110,7 @@ metadata, mirroring the ZeroFS key-codec convention.
 
 **Content keys (33 bytes):**
 
-```
+```text
 file_index_db    key  = 0x01 ‖ file_hash[32]
                  val  = shard_hash[32]                           (32 bytes)
 
@@ -106,7 +121,7 @@ chunk_index_db   key  = 0x01 ‖ chunk_hash[32]
 
 **System keys (per database):**
 
-```
+```text
 0xFF "sys:format_version"   u32 LE    schema version (currently 1)
 0xFF "sys:epoch"            u64 LE    write-batch counter
 0xFF "sys:created_at"       u64 LE    unix milliseconds
@@ -124,7 +139,7 @@ Source: `crates/crab-cli/src/metadata/metadb/key_codec.rs`
 
 The crate layout under `crates/crab-cli/src/metadata/metadb/`:
 
-```
+```text
 metadb/
 ├── mod.rs          # MetaDb session facade + MetaDbConfig + CacheDriftOutcome
 ├── db.rs           # Thin Db wrapper over slatedb::Db
@@ -201,8 +216,9 @@ pub struct ChunkIndexStore {
 The only accessor for the global `chunk_index_db`, and the only place
 the three cache tiers are glued together. `get` and `get_batch` are
 cache-first: in-memory → persistent, when available → remote, with
-remote hits writing back to every available local tier. The persistent
-SQLite tier is advisory: if the local warm tier cannot be opened or updated,
+remote hits writing back to every available local tier.
+
+The persistent SQLite tier is advisory: if the local warm tier cannot be opened or updated,
 `ChunkIndexStore` still serves from memory and the remote `chunk_index_db`
 instead of disabling global dedup lookup. `save_batch` and `delete` push ops
 into a caller-owned `Transaction`.
@@ -292,7 +308,9 @@ remote `chunk_index_db` (one read, not a fan-out), compares to the
 local `cache_gc_generation`, and — if the remote is ahead by more
 than `cache_gc_grace` (default 3) generations — calls
 `PersistentChunkIndex::clear_entries()` and swaps the in-memory
-`ChunkIndex` for a fresh one. The check is called explicitly by push
+`ChunkIndex` for a fresh one.
+
+The check is called explicitly by push
 / clone / pull; it is not implicit on `chunk_index()` because that
 would force the remote open eagerly.
 
@@ -398,5 +416,5 @@ No code path reads, writes, LISTs, or scans anything under
 `{repo_prefix}/file-index/`. Any stale pre-spec objects there are
 garbage and are ignored.
 
-Source: `crates/crab-cli/src/metadata/metadb/`, `crates/crab-cli/src/git/push.rs`,
+Historical source location: `crates/crab-cli/src/metadata/metadb/`, `crates/crab-cli/src/git/push.rs`,
 `crates/crab-cli/src/cmd/{hydrate,mount,clone,pull,fetch,gc,fsck,metadb,doctor}.rs`

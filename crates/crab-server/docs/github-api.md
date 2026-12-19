@@ -1,11 +1,16 @@
 # GitHub API and the GitHub CLI
 
-Crab serves a GitHub Enterprise-compatible API so GitHub clients work without
-new tooling: GraphQL at `/api/graphql`, REST at `/api/v3`, and smart HTTP Git
-at GitHub's `https://HOST/OWNER/NAME.git` layout as well as `/git/`. The GitHub
-CLI addresses any non-github.com host this way. Each operation is translated
-into native API requests that pass the same boundary as the browser, so
-repository grants, rulesets, archive state, and audit apply unchanged.
+Point the GitHub CLI at the Crab Server hostname. Requests use the
+same repository grants, rulesets, archive policy and audit as the browser.
+
+| Client operation | Path |
+| --- | --- |
+| GraphQL | `/api/graphql` |
+| REST | `/api/v3` |
+| Smart HTTP Git | `https://HOST/OWNER/NAME.git` or the `/git/` route |
+
+Replace `HOST`, `OWNER` and `NAME` with the server and repository you use.
+Check the supported operations below before relying on a GitHub workflow.
 
 ## Create a personal access token
 
@@ -34,7 +39,9 @@ at most50 reservations exist per account.
 A token acts as its account, but carries no identity-provider group claims:
 only individual, organization, and team grants apply. Issuance pins the
 account's lifecycle revision, so suspension or a SCIM deactivation revokes
-the token for good, like browser sessions. Tokens authenticate only the
+the token for good, like browser sessions.
+
+Tokens authenticate only the
 `Authorization` header of GitHub API requests (`token`, `Bearer`, or Basic),
 the Basic password of Git transport with any username, and `Bearer` requests
 to the [Hugging Face listener](huggingface.md). Cookies never
@@ -60,9 +67,12 @@ that is already pushed, so scripts run `git push -u origin BRANCH` first.
 introspecting the schema. GraphQL validates documents before execution: a
 field Crab does not serve fails with GitHub's own message, such as `Field
 'projectItems' doesn't exist on type 'Issue'`, which gh already tolerates.
+
 Node IDs are opaque and embed the repository UUID, so a stale ID never acts on
 a repository that reuses the same address. Numeric REST IDs are stable,
-JavaScript-safe, and only comment IDs are addressable. Lists use cursor
+JavaScript-safe, and only comment IDs are addressable.
+
+Lists use cursor
 pagination: follow the `Link` header (`after=`); page numbers beyond the first
 are rejected rather than walked. Rate-limit headers report an unused
 allowance because Crab enforces none per token.
@@ -85,7 +95,9 @@ After a lost response, a caller with read access can use
 `GET /api/v3/repos/{owner}/{name}?crab_request_id={uuid}`. The returned
 `crab_creation_verified` flag compares the repository UUID with the catalog
 reservation derived from that namespace and request. This check adds no
-catalog reads. For initial files, also supply the original options as
+catalog reads.
+
+For initial files, also supply the original options as
 `crab_readme=true`, `crab_gitignore` and `crab_license` where applicable.
 After a reservation match, `crab_initial_commit_verified` compares the
 default branch tip with the commit rebuilt from the templates, repository
@@ -118,7 +130,9 @@ These GET routes require the `repo` scope. They delegate to the
 [native read APIs](repository-apis.md) and preserve their page boundaries,
 access checks, indexing responses and cursor validation.
 The three repository browse routes use the exact repository authorized
-at ingress. They bind the delegated read to its UUID and recheck current
+at ingress.
+
+They bind the delegated read to its UUID and recheck current
 membership before returning the response. They do not list the catalog
 or load branch settings to resolve an address.
 
@@ -243,7 +257,9 @@ These GitHub CLI workflows are exercised end to end by
 status`, `auth setup-git`, `api`, `repo create`, `repo clone`, `repo view`,
 `repo list`, `label create` and `list`, `issue create`, `list`, `view`,
 `comment`, `close`, and `reopen`, and `pr create`, `list`, `view`, `diff`,
-`review`, `checkout`, and `merge --delete-branch`. REST covers users,
+`review`, `checkout`, and `merge --delete-branch`.
+
+REST covers users,
 organizations, repositories, README, branches, branch deletion, labels,
 issues, comments, pull requests, diffs, files, and merges. REST pull request
 listings omit `requested_reviewers`, `requested_teams`, and `auto_merge`;

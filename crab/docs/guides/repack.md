@@ -2,9 +2,14 @@
 
 Consolidate the physical Git pack sources selected by one captured Capsule v2 view.
 
+```text
+Capture one view → plan consolidation → replace physical packs
+                                        preserve logical Git history
+```
+
 ## Synopsis
 
-```bash
+```text
 crab repack [--dry-run] [--json | --jsonl]
 crab optimize packs [--dry-run] [--json | --jsonl]
 ```

@@ -66,6 +66,25 @@ commit compares with an empty tree. Selected comparisons keep their version
 selector through native recovery and refresh their content after the repository
 reopens.
 
+### What if you type while a save is running?
+
+```mermaid
+sequenceDiagram
+    participant View as Editor
+    participant Buffer as Shared buffer
+    participant Writer as File writer
+    View->>Buffer: Edit version A
+    Buffer->>Writer: Save A
+    View->>Buffer: Edit version B
+    Writer-->>Buffer: A saved
+    Buffer->>Writer: Save B
+    Writer-->>Buffer: B saved
+```
+
+A late acknowledgement for A must leave B pending. The
+[buffer tests](../tests/file-buffer-store.spec.ts) exercise this with
+two views sharing one writer.
+
 Clean local text/Markdown buffers refresh too; pending edits remain visible
 until saving finishes. Local save failures retain the buffer and offer **Retry
 saving**. Quit offers **Keep editing** or **Discard edits** while edits are

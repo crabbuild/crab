@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 324" role="img" aria-labelledby="title description">
+  <title id="title">From a push to a visible branch</title>
+  <desc id="description">A single-ref push prepares Git objects and file data, checks both under publication protection, then conditionally advances the ref. A failed precondition leaves the candidate unpublished.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="324" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">From a push to a visible branch</text>
+  <rect x="26" y="69" width="196" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="124" y="99">Git objects</text>
+  <text class="note" x="124" y="123">Commits and trees</text>
+  <rect x="26" y="205" width="196" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="124" y="235">File content</text>
+  <text class="note" x="124" y="259">Chunks and recipes</text>
+  <path d="M222 105H253V241H222" stroke="#94a3b8" stroke-width="2" fill="none"/>
+  <path d="M253 173H288" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="294" y="137" width="218" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="403" y="167">Verify inputs</text>
+  <text class="note" x="403" y="191">Under the ref lease</text>
+  <path d="M512 173H555V105H596" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M555 173V241H596" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="602" y="69" width="232" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="718" y="99">Ref still matches</text>
+  <text class="note" x="718" y="123">Publish conditionally</text>
+  <rect x="602" y="205" width="232" height="72" rx="9" fill="#3c3023" stroke="#fbbf24"/>
+  <text class="label" x="718" y="235">Ref has changed</text>
+  <text class="note" x="718" y="259">Stop and reconcile</text>
+</svg>

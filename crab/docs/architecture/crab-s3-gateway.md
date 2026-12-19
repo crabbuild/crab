@@ -6,9 +6,11 @@ virtual-host routing; broader
 cross-client, cross-provider, failure-injection, and deployment qualification
 remains a release gate. The frozen delivered surface and deliberate limits are
 recorded in `s3-gateway-contract.md`.
+
 Depends on the [SDK delivery plan](crab-sdk.md), especially remote writes,
 publication recovery and backend qualification. This document does not mark any
 SDK capability delivered beyond the shared contracts used by the gateway.
+
 Where this phased plan retains proposed or future work, the frozen contract is
 the authority for the currently delivered behavior.
 
@@ -31,7 +33,9 @@ to the repository catalog; clients address logical repository names.
 serving; its private authentication and receive handlers are not a reusable S3
 service. Its `src/server.rs` composes storage and remote reads, while
 `src/receive/publish.rs` integrates repository policy and publication. Reuse
-shared owners beneath these handlers, not the handlers themselves. The gateway
+shared owners beneath these handlers, not the handlers themselves.
+
+The gateway
 must not depend on the UI server or reproduce journal publication, hydration,
 locks or GC fencing. Shared authorization policy needs one owner before both
 servers can write the same protected repositories.
@@ -81,11 +85,14 @@ before they become part of this grammar. Writes target branches only.
 Encode REF as one URI segment. Proposed example: branch `feature/data` uses
 `crabfs://my-repo/feature%2Fdata/file.parquet`. Its logical S3 key is
 `feature%2Fdata/file.parquet`; the HTTP client escapes the literal percent sign
-when constructing the signed request. Verify the signature over the original
+when constructing the signed request.
+
+Verify the signature over the original
 wire request, decode HTTP encoding once, split the logical key, then decode the
 ref segment once. Never normalize paths before signing or repeatedly decode
 object keys. Literal percent signs, encoded slashes, Unicode and copy-source
-headers need end-to-end vectors. Finalize this grammar before implementing it.
+headers need end-to-end vectors.
+Finalize this grammar before implementing it.
 
 Repository-only listings need a defined ref namespace: proposed root listings
 expose authorized branch prefixes, and object traversal requires a ref prefix.
@@ -179,7 +186,9 @@ Do not reuse backend upload IDs as authorization or recovery tokens.
 Successful writes must be durable and visible to subsequent reads across gateway
 instances. The UI server's short-lived ref cache is not sufficient proof of this
 contract. Preserve known committed outcomes through cancellation and readiness
-failures; use SDK receipts for reconciliation. A retried ordinary PutObject has
+failures; use SDK receipts for reconciliation.
+
+A retried ordinary PutObject has
 no universal S3 idempotency token, so do not claim exactly-once commit history
 across ambiguous client retries. Multipart completion has an upload identity
 that can bind its recovered outcome.
@@ -189,6 +198,7 @@ HEAD/LIST must not hydrate payloads. Range reads should reconstruct only needed
 data while preserving the underlying integrity contract. Qualification must
 measure same-branch small-write contention, large multipart transfers, large
 prefix listings, concurrent copies, cold/warm reads, metadata growth and GC.
+
 Do not assume one commit per PUT meets throughput goals without measurements;
 do not silently batch acknowledged writes into a later commit.
 
@@ -198,7 +208,9 @@ Start with immutable temporary part objects and a shared durable catalog. Native
 provider multipart may transport an individual large part, but is not the
 client-visible session. Existing `crab-storage/src/multipart.rs` describes an
 outbound upload with known total size and fixed part sizing;
-`crab-staging/src/multipart_resume.rs` supplies its local SQLite journal. Neither
+`crab-staging/src/multipart_resume.rs` supplies its local SQLite journal.
+
+Neither
 is the incoming S3 session catalog. Do not stretch those contracts to pretend
 client-selected, replaceable parts are a fixed outbound plan.
 
@@ -222,7 +234,9 @@ Aborted
 
 Before freeze, an invalid completion leaves Open unchanged. After freeze, a
 proven rejected completion becomes terminal only after execution is fenced; it
-does not reopen underneath an old worker. An uncertain outcome stays Completing. An abort which loses to Completing cannot erase its recovery proof;
+does not reopen underneath an old worker. An uncertain outcome stays Completing.
+
+An abort which loses to Completing cannot erase its recovery proof;
 reconcile first and return the documented S3 outcome. The state transition is
 conditional on the current revision, never a read followed by an unconditional
 write.
@@ -230,7 +244,9 @@ write.
 For UploadPart, stream bytes to a unique immutable object, check integrity, then
 register it under the upload's current Open state. A short upload-scoped lease
 or transactional equivalent serializes registration against freeze/abort;
-network transfer holds no branch lease. A losing registration leaves an orphan
+network transfer holds no branch lease.
+
+A losing registration leaves an orphan
 for cleanup. Replacement swaps the registered object identity, preserving any
 older object still referenced by an in-flight completion. A part is acknowledged
 only after its bytes and registration are durable.
@@ -238,11 +254,15 @@ only after its bytes and registration are durable.
 Complete validates the submitted ascending part list and exact ETags/checksums,
 freezes those immutable identities, and reads only those parts as a continuous
 stream. Use the canonical SDK chunker across part boundaries; validate total
-content integrity and preserve byte order. Do not sort an invalid request into
+content integrity and preserve byte order.
+
+Do not sort an invalid request into
 validity, assume every uploaded part was selected, or use a whole-file buffer.
 The publication binds the frozen request and the SDK recovery token. Retried
 completion with a different part list must not execute the original upload as a
-new mutation. Successful publication exposes the whole file atomically.
+new mutation.
+
+Successful publication exposes the whole file atomically.
 
 ListParts and ListMultipartUploads use ordered, paginated catalog records.
 Their retention and authorization policy must survive restart and multiple
@@ -258,11 +278,15 @@ reclamation and preservation of every reachable object.
 
 The implementation adds durable temporary part storage and, for newly published
 large content, two full selected-part reads during completion. The first pass
-validates every part and computes full-object digests. The second streams the
+validates every part and computes full-object digests.
+
+The second streams the
 same frozen parts into verified LFS publication; LFS rechecks the byte count and
 SHA-256 before completing its backend upload. Objects through the repository's
 configured `git_blob_max_bytes` limit retain the single-pass local-spool path;
-the default is 1 MiB and the supported range is 1 byte through 64 MiB. Larger
+the default is 1 MiB and the supported range is 1 byte through 64 MiB.
+
+Larger
 objects do not create a local spool proportional to the assembled size. An
 already verified LFS object may skip the second read. Record staging and replay
 bytes explicitly in benchmarks. A future single-pass content-addressed recipe
@@ -343,7 +367,9 @@ Use credentials through the test environment's secret injection; never command
 arguments, report contents or logs. No default production endpoint or repository.
 The runner must refuse destructive tests without an isolated fixture identity,
 return nonzero for failures/timeouts, and record unsupported/skipped cells as
-incomplete. Reports include source SHA, dirty state/diff digest, backend/client
+incomplete.
+
+Reports include source SHA, dirty state/diff digest, backend/client
 versions, fixture hash, suite, assertion counts, request/byte counts, latency,
 RSS, disk usage and terminal state. Run independent Git/SDK reads to verify
 visible results, not only gateway responses.
@@ -394,7 +420,9 @@ HTTP repository configuration and the linked AWS specifications.
 phase-1 persistence. Every requested operation maps to a later phase; every
 excluded feature has an explicit rejection contract. Human-readable vectors
 show logical URI, S3 Bucket/Key, raw signed path, decoded ref and key, and expected
-result, including adversarial encoding. The selected release scope has a fixed
+result, including adversarial encoding.
+
+The selected release scope has a fixed
 client/backend matrix. Missing product decisions block dependent writes, not
 specification work or independent read qualification.
 
@@ -429,7 +457,9 @@ re-preparation policy that preserves unrelated file edits and conditions.
 **Acceptance criteria.** Real SDK create/update/delete/copy-equivalent edits are
 visible through independent Git and SDK reads. Metadata and content never expose
 mismatched versions. Lost commit replies reconcile after restart and compaction;
-known commits are not relabeled rejected by cleanup errors. Concurrent unrelated
+known commits are not relabeled rejected by cleanup errors.
+
+Concurrent unrelated
 writes both survive; failed conditions and revoked/protected writes publish
 nothing. Git-originated edits exercise the specified metadata projection. GC
 preserves every content and attribute dependency. SDK phase-2/3 proof is linked,
@@ -454,19 +484,16 @@ per box. Keep small related handlers together until splitting improves clarity.
 
 ### 2.1 Server boundary and request admission
 
-```mermaid
-flowchart LR
-    C[AWS client] --> T[TLS listener or qualified proxy]
-    T --> W[Preserved raw request]
-    W --> B[Size and admission bounds]
-    B --> R[Classify S3 operation]
-    R --> A[Verify signature and resolve principal]
-    A --> N[Decode logical namespace]
-    N --> P[Authorize repo and operation]
-    P --> H[Catalog or object handler]
-    H --> S[SDK and shared owners]
-    H --> E[S3 response encoder]
-    E --> C
+```text
+AWS client → TLS listener or qualified proxy → raw request
+  ↓
+Enforce limits → classify operation → verify signature and principal
+  ↓
+Decode namespace → authorize repository and operation
+  ↓
+Catalog or object handler ↔ SDK and shared owners
+  ↓
+Encode S3 response → AWS client
 ```
 
 Preserve raw path, raw query and signed headers before URI decoding. Request
@@ -539,14 +566,11 @@ storage endpoints. Backend credential refresh must go through the shared owner.
 
 ### 2.4 Runtime lifecycle and implementation order
 
-```mermaid
-stateDiagram-v2
-    [*] --> Starting
-    Starting --> Ready: Configuration and mandatory dependencies validated
-    Starting --> Stopped: Startup fails with resources closed
-    Ready --> Draining: Shutdown begins
-    Draining --> Stopped: Admitted work drained or durably recoverable
-    Stopped --> [*]
+```text
+Starting → validate configuration and required dependencies
+  ├─ Failure → close resources → stopped
+  └─ Ready → shutdown → draining
+                └─ Work finished or durably recoverable → stopped
 ```
 
 Initialize configuration, identity/catalog access, SDK runtime and listeners with
@@ -592,23 +616,22 @@ and S3 listing projection without creating another hydration implementation.
 
 ### 3.1 Snapshot and read pipeline
 
-```mermaid
-flowchart TD
-    R[Authorized object request] --> V[Resolve ref to accessible immutable commit]
-    V --> M[Resolve path and version-bound attributes]
-    M --> C{HTTP conditions permit response?}
-    C -->|No| N[Conditional response without payload read]
-    C -->|Yes| H{HEAD request?}
-    H -->|Yes| O[Headers only]
-    H -->|No| G[Validate range against logical length]
-    G --> F[SDK logical content stream]
-    F --> B[Backpressure and cancellation]
-    B --> D[Client bytes]
+```text
+Authorized request → pin accessible commit → resolve path and attributes
+  ├─ HTTP condition prevents delivery → respond without reading bytes
+  ├─ HEAD → return headers only
+  └─ GET → validate range against logical length
+             ↓
+           SDK stream → client bytes
+             ↑
+           Backpressure and cancellation
 ```
 
 Resolve a mutable branch freshly enough to satisfy the selected post-write
 contract, then pin the commit for the request. Never obtain attributes from one
-commit and bytes from a newer branch tip. Immutable content caching may reuse
+commit and bytes from a newer branch tip.
+
+Immutable content caching may reuse
 verified data; authorization and mutable ref resolution are not permanently
 cached along with it. Missing path visibility follows the selected permission
 contract, including distinctions between access denial and absence.
@@ -616,27 +639,36 @@ contract, including distinctions between access denial and absence.
 The implemented repository read view requires a verified Capsule root and keys
 reuse by its authenticated root/per-ref state digest. Missing, malformed or
 incomplete Capsule authority fails closed; stored pack-v1 manifests and journals
-are never selected. Explicit initialization creates Capsule authority only in
+are never selected.
+
+Explicit initialization creates Capsule authority only in
 an empty prefix and idempotently adopts an existing root.
 Concurrent refreshes and branch-tip
 snapshot resolution use singleflight cells; Git trees reuse the generation-bound
-remote-read cache, and attributes are cached per immutable commit. The gateway
+remote-read cache, and attributes are cached per immutable commit.
+
+The gateway
 shares GET and HEAD object-attribute cells keyed by commit, path, and blob OID,
 so an attributed GET need not replay unrelated attribute history. The gateway
 invalidates its mutable-ref view after publication. HEAD and attributed LIST
 resolve size and ETag from committed attributes without opening blob payloads.
+
 Authenticated Capsule pack inventories remain readable before optional derived
 index publication completes. Gateway mutations embed the
 generated pack sidecars and exact visibility edit in one capsule, upload S3
 attributes before ref visibility, and commit through the per-ref head CAS.
+
 Multipart completion uses deterministic v2 intent/receipt recovery. Idle
 gateway and HTTP-server maintenance share the same root-pinned, verified
 complete-pack checkpoint implementation. Warm per-ref state checkpoints after
 the native 500-transaction roll-up window or at 1 GiB of physical frontier runs.
+
 The shared writer compacts those runs within the unchanged 64-segment and
 512-transaction-per-run ceilings; original transactions are not run segments.
 The gateway charges exact prepared successor bytes after publication and rejects
-a successor above its 2 GiB read budget before the ref CAS. This bounds continuously
+a successor above its 2 GiB read budget before the ref CAS.
+
+This bounds continuously
 active frontiers without rebuilding full-history checkpoints every few dozen
 transactions. Serving requires native Capsule root authority; an absent or
 corrupt root fails.
@@ -648,13 +680,19 @@ remain unsupported unless full S3 versioning was selected and qualified.
 
 For Crab/Xet pointers, a partial GET or copy-source range uses the shared Xet
 range reconstructor and prunes the reconstruction recipe to chunks overlapping
-the selected logical byte interval. Cold, low-coverage reads fetch bounded xorb
+the selected logical byte interval.
+
+Cold, low-coverage reads fetch bounded xorb
 ranges; the cache may fetch and retain a complete verified xorb when the
-selected chunks cover most of it. The selected bytes stream through one bounded
+selected chunks cover most of it.
+
+The selected bytes stream through one bounded
 backpressure slot, so the gateway does not hydrate the complete logical file,
 retain the requested range in memory, or reserve scratch proportional to the
 response. Copy-source ranges stream directly into their upload spool without
-another reconstructed temporary file. Dropping the response cancels
+another reconstructed temporary file.
+
+Dropping the response cancels
 reconstruction. Every Xet stream withholds its terminal chunk until exact length
 and successful EOF are proven; a complete GET also verifies the pointer hash.
 
@@ -682,22 +720,25 @@ Missing or corrupt Capsule authority never selects a stored pack-v1 manifest or
 journal. Reachable complete commit IDs use the canonical immutable Git
 listing path rather than being mistaken for missing branch names.
 
-```mermaid
-flowchart LR
-    Q[Prefix and listing options] --> A[Authorize and resolve view]
-    A --> T[Ordered bounded repository traversal]
-    T --> F[Apply visible key prefix and marker]
-    F --> G[Emit object or grouped CommonPrefix]
-    G --> P[Bound page and continuation position]
-    P --> X[Encode reusable S3 keys and XML]
-    X --> C[Client]
+```text
+Prefix + options → authorize and resolve view
+  ↓
+Walk in bounded key order → apply visible prefix and marker
+  ↓
+Object or CommonPrefix → limit page and record continuation
+  ↓
+Encode reusable keys in S3 XML → client
 ```
 
 Use the full visible S3 key, including encoded ref prefix, as the ordering and
 marker domain. Git tree order or naive recursive depth-first traversal is not
-proof of S3 lexical order. Establish a bounded traversal/seek algorithm with
+proof of S3 lexical order.
+
+Establish a bounded traversal/seek algorithm with
 ordering tests for names such as `a-1`, directory `a/`, and `a0`; do not load and
-sort the entire repository for every page. The gateway implementation projects
+sort the entire repository for every page.
+
+The gateway implementation projects
 the ref prefix into that full-key domain, binary-seeks each visited raw Git tree,
 and stops after `MaxKeys` plus one lookahead. Only blobs on the returned page may
 require metadata fallback; listing must never hydrate Crab/Xet or LFS payloads.
@@ -796,120 +837,151 @@ commit across independent client retries.
 A known committed result survives readiness/response failures. Unknown outcomes
 stay recoverable and are never automatically re-prepared under a new token.
 Shared admission must retire an old token before any replacement can execute.
+
 Re-preparation is bounded and allowed only for a proven pre-publication conflict;
 recheck object conditions on the new destination view. Never resolve contention
 with a blind forced branch update or replacement of an entire stale tree.
 
-The implemented mutation owner admits same-ref requests through a bounded FIFO
-queue. After a 10 ms collection window it drains at most 32 compatible requests
-or 32 MiB of Git mutation payload; a larger request proceeds alone and multipart
-completion is always isolated with its durable publication plan. The owner loads
-one immutable starting view, evaluates conditions sequentially against an
-in-memory evolving tree and attribute manifest, and builds one commit per
-successful state change. It deduplicates the generated objects into one pack,
-preparing independent append-only leaf trees on a process-wide CPU bound.
-Prepared tree reuse requires the same verified base identity and exact suffix
-bytes; conditions and commits remain FIFO, and unused preparation expires with
-the batch. Full tree identities remain collision checked, and immutable verified
-buffers avoid repeated full hashing during pack preparation. The owner
-spools those trusted objects once before producing the canonical pack and
-checksummed standard sidecars, encodes caller-proven successive tree versions
-as bounded OFS deltas within a batch and REF deltas across warm batches, and
-uploads the pack with every commit-bound attribute delta and one visibility
-proof, then acquires the ref lease. Cross-pack bases are explicit immutable Git
-object IDs. Preparation accepts them only with collision-checked decoded bytes
-and a verified prior depth, and emits a full entry after a cold
-start, unknown depth, or depth eight. Crab readers resolve those IDs across
-canonical packs. Repack preserves the complete object universe even when a base
-moves into a replacement pack, fetch materializes external dependencies into a
-self-contained client response, and GC retains the current and historical pack
-inventories that supply reachable object IDs. The quarantine has
-already reconstructed and hash-verified every
-object; preparation records each generated entry's offset and CRC while writing
-it, then emits standard Git v2 and reverse indexes without decoding the pack a
-second time. Locator, checksum, object-inventory, and kind-sidecar checks remain
-mandatory before upload, with native Git as the compatibility oracle in tests.
-Generated pack bytes, sidecars and visibility edits are embedded in one Capsule.
-Under the ref lease, publication revalidates the expected parent and advances
-one ref through the canonical head CAS, or releases and rebuilds its bounded
-batch. A confirmed Capsule transaction is the acknowledgement point. One ref worker may
-retain the global and repository GC-writer fences across at most eight
-consecutive ordinary batches. Every batch still reacquires its ref lease,
-revalidates its parent, emits its own pack and transaction, and preserves one
-commit per successful S3 state change. Planned multipart completion is removed
-from the burst and executes only after those shared fences are released. This
-removes repeated provider fence round trips while bounding how long a hot ref
-can delay GC. Catalog compaction and commit-graph maintenance run asynchronously
-because the
-repository read view consumes committed journal transactions directly. The
-object-store ref journal, immutable active marker, and lease are authoritative;
-SlateDB remains a rebuildable derived index and is not part of admission or
-acknowledgement. At most 256 warm branch queues may retain a materialized
-Git directory state and attribute manifest between batches under a shared
-128 MiB process budget. A warm batch prepares optimistically, then revalidates
-its cached parent under the object-store ref lease before publication; a
-competing writer forces a cold rebuild. Idle states remain reusable until memory
-pressure requires eviction; capacity pressure or restart falls back to immutable
-repository objects. An unborn branch bypasses the object catalog because it has
-no starting Git tree, while publication still rechecks absence under its ref
-lease. Cold publication marks a full, commit-identified attribute checkpoint;
-warm state does the same after each 64 publication batches. After
-validating the parent under the ref lease, publication commits the journal and
-acknowledges without serializing or uploading the derived checkpoint. The winning
-commit's immutable version-2 delta carries optional checkpoint and slot fields;
-a bounded background scheduler receives the exact committed in-memory manifest,
-coalesces pending work per ref, serializes outside the async runtime, and
-conditionally replaces the branch slot only when ancestry proves it is newer.
-During one process lineage, the scheduler carries the manifest's proven
-predecessor checkpoint. The repository caches up to 16 confirmed slot versions,
-retaining both provider ETag and version tokens from successful writes. A matching
-predecessor can therefore advance with one conditional replacement, without
-downloading and decoding its previous namespace or replaying intervening deltas.
-CAS conflict, cache eviction, restart, or divergent Git history rereads and
-validates the current checkpoint through the canonical ancestry-validation
-path. It does not reread the preceding delta chain merely
-to build derived state. A
-crash, shutdown, or checkpoint-write failure leaves a missing or stale slot,
-which readers ignore while replaying immutable deltas. This requires neither
-migration nor a schema-version bump. New checkpoints are gzip encoded, retain
-the existing 32 MiB stored-object bound, and decode under a 128 MiB limit;
-earlier plain JSON checkpoints remain readable. A manifest above that decoded
-limit keeps its authoritative delta chain and skips checkpoint cloning and
-serialization.
-The hot path rechecks the maintained size estimate after each later batch so
-deletions can restore eligibility, instead of failing or periodically copying an
-oversized manifest. Drained batches run
-under gateway ownership so disconnecting the caller
-that acquired local admission cannot abandon peer requests. A new foreground
-write cancels a scheduled maintenance pass. An admitted pass drains under its
-existing ownership, with later write epochs scheduling follow-up work. After a
-five-second local quiet window, the gateway runs the shared root-pinned Capsule
-checkpoint and verified physical pack maintenance. Foreground writers separately
-bound the frontier before appending, so continuous traffic does not depend on
-this idle pass or a v1 catalog scheduler.
+#### Follow a batch of writes to one ref
+
+The gateway owns each drained batch. If the caller that acquired admission
+disconnects, work continues for the other callers.
+
+```text
+FIFO queue → one starting view → apply edits in arrival order
+  ↓
+One commit per successful change → one deduplicated pack
+  ↓
+Upload → acquire ref lease → check expected parent
+  ├─ Changed → release lease and rebuild bounded batch
+  └─ Same    → advance head by CAS → confirm Capsule transaction
+```
+
+| Limit | Behavior |
+| --- | --- |
+| Collection | Wait 10 ms. Drain up to 32 compatible requests or 32 MiB of Git mutation payload. A larger request runs alone. |
+| Multipart completion | Run alone with the durable plan after releasing shared fences. |
+| GC writer fences | Hold global and repository fences for at most eight consecutive ordinary batches. This bounds how long a hot ref can delay GC. |
+| Warm state | Up to 256 branch queues share a 128 MiB process budget for materialized trees and attribute manifests. |
+
+Each batch takes its own ref lease, checks its own parent and publishes
+its own pack and transaction. A confirmed Capsule transaction acknowledges
+the write. The object-store ref journal, immutable active marker and lease
+are authoritative. SlateDB is a rebuildable index.
+
+#### Build and verify the pack
+
+1. Evaluate conditions in FIFO order against the evolving in-memory tree
+   and attribute manifest. Prepare independent append-only leaf trees under
+   the process CPU limit.
+2. Reuse a prepared tree only for the same verified base and exact suffix
+   bytes. Check full tree identities for collisions. Expire unused work
+   with the batch.
+3. Spool trusted objects once. Immutable verified buffers avoid repeated
+   hashing. Encode proven successive trees as OFS deltas within a batch
+   and REF deltas across warm batches.
+4. Record offsets and CRCs while writing. Quarantine already reconstructed
+   and verified each object, so Git v2 and reverse indexes need no second
+   decoding pass.
+5. Check locators, checksums, object inventory and kind sidecars before
+   upload. Native Git supplies the test oracle.
+6. Embed the generated pack, sidecars and visibility edits in one Capsule.
+   Upload the pack with all commit-bound attribute deltas and one
+   visibility proof before acquiring the ref lease.
+
+Cross-pack bases use immutable Git object IDs. Require collision-checked
+decoded bytes and verified depth. Emit a full entry after a cold start,
+at unknown depth or at depth eight.
+
+| Consumer | How it preserves dependencies |
+| --- | --- |
+| Reader | Resolve IDs across canonical packs. |
+| Repack | Preserve all objects even when a base moves to another pack. |
+| Fetch | Include external dependencies in the self-contained client response. |
+| GC | Retain current and historical pack inventories supplying reachable IDs. |
+
+#### Reuse a warm branch
+
+Prepare optimistically and validate the cached parent under the ref lease.
+A competing writer forces a cold rebuild. Idle state stays reusable until
+eviction. After memory pressure or restart, rebuild from immutable objects.
+
+An unborn branch skips catalog lookup because it has no starting tree.
+Check that the branch is still absent under its lease.
+
+#### Save an attribute checkpoint
+
+A cold publication marks a full checkpoint identified by commit. A warm
+branch does so every 64 publication batches. Acknowledgement never waits
+for the derived checkpoint to serialize or upload.
+
+1. The winning commit's immutable version-2 delta carries optional
+   checkpoint and slot fields.
+2. A bounded scheduler takes the exact committed in-memory manifest,
+   coalesces pending work per ref and serializes outside the async runtime.
+3. Replace the branch slot conditionally only when ancestry proves the
+   new checkpoint is newer.
+
+Within a process lineage the scheduler carries the proven predecessor.
+The repository caches up to 16 confirmed slot versions with provider ETag
+and version tokens. A match allows one conditional write without downloading
+the prior namespace or replaying intervening deltas.
+
+| Event | Recovery |
+| --- | --- |
+| CAS conflict, eviction, restart or divergent history | Read the current checkpoint and validate ancestry. Building derived state alone requires no replay of the preceding delta chain. |
+| Crash, shutdown or write failure | Readers ignore missing or stale slots and replay immutable deltas. No migration or schema change is required. |
+| Manifest over 128 MiB decoded | Skip cloning and serialization. Keep the authoritative deltas and recheck the size estimate after each batch so deletions can restore eligibility. |
+
+New checkpoints use gzip. The stored limit stays at 32 MiB. Readers
+also accept earlier plain JSON checkpoints.
+
+#### Schedule maintenance
+
+The repository reads committed journal transactions directly. Catalog
+compaction and commit-graph maintenance can run asynchronously.
+
+After five quiet seconds, the gateway runs the shared root-pinned Capsule
+checkpoint and verified physical pack maintenance. A foreground write
+cancels scheduled work. Admitted work drains under its existing owner,
+and later write epochs schedule follow-up work.
+
+Foreground writers bound the frontier before appending. Continuous traffic
+can proceed without the idle pass or a v1 catalog scheduler.
 
 When an attribute delta ancestry proves that a branch began empty and every
 commit came from the gateway, its checkpoint is also a complete materialized S3
-namespace index. `ListObjects` binds that index to the current Capsule-projected
+namespace index.
+
+`ListObjects` binds that index to the current Capsule-projected
 ref and pages the sorted checkpoint plus the per-commit deltas from at most 63
 newer publication batches under normal checkpoint publication, without opening
-SlateDB or walking Git trees. A missing delta, legacy checkpoint, or Git-authored
+SlateDB or walking Git trees.
+
+A missing delta, legacy checkpoint, or Git-authored
 ancestor removes the coverage proof and routes the request through canonical Git
 traversal. For that fallback, each read binds the newest catalog whose immutable
 pack inventory is a proven subset of its snapshot, then searches only the
-remaining pack tail. This remains valid while manifest compaction and catalog
+remaining pack tail.
+
+This remains valid while manifest compaction and catalog
 publication briefly differ and keeps common object lookup bounded without waiting
 for an idle window; a complete pack scan remains the fallback when no catalog
 inventory can be proven as a subset or the derived catalog cannot open.
+
 Commit-graph maintenance still requires a
 five-second quiet window.
 
 Generation-owner repack runs ahead of graph maintenance only when the exact
 object catalog already covers the pinned manifest. A stale catalog advances in
-its own bounded cycle first. For overlapping selected pack inventories, repack
+its own bounded cycle first.
+
+For overlapping selected pack inventories, repack
 scans REF_DELTA headers, materializes only those base objects through the pinned
 catalog, repairs each selected thin pack, and rewrites the exact selected OID
-set into a self-contained replacement. Stable-prefix pack bodies remain remote;
+set into a self-contained replacement.
+
+Stable-prefix pack bodies remain remote;
 publication retains manifest CAS and full object-set verification.
 
 ### 4.2 PUT and DELETE execution rules
@@ -930,16 +1002,15 @@ Do not acknowledge success while content remains visible only in local scratch.
 
 ### 4.3 COPY source ownership and destination publication
 
-```mermaid
-flowchart LR
-    A[Authorize source read] --> S[Pin source commit and attributes]
-    S --> P[Protect source dependencies during preparation]
-    P --> R[Read logical source or prove safe immutable reuse]
-    R --> D[Prepare destination-owned content]
-    M[COPY or REPLACE metadata directive] --> D
-    W[Authorize destination write] --> D
-    D --> J[Publish destination atomically]
-    J --> G[Source may later be deleted and collected]
+```text
+Source       Authorize read → pin commit and attributes
+             Protect dependencies → read or prove immutable reuse
+                                          ↓
+Destination  Authorize write → prepare destination-owned content
+                                          ↑
+Metadata                            COPY or REPLACE
+
+Publish destination atomically → source can later be collected
 ```
 
 Parse copy-source encoding separately from the destination key using the pinned
@@ -950,7 +1021,9 @@ copied. Retain source dependencies through preparation, not merely the source OI
 The initial generic path streams logical source content through the destination
 SDK preparation. Reuse immutable content only when shared storage owners prove
 destination reachability, integrity and independent retention; a pointer into a
-source repository's collectible namespace is not a completed copy. Apply COPY
+source repository's collectible namespace is not a completed copy.
+
+Apply COPY
 or REPLACE metadata semantics, self-copy restrictions and supported header
 behavior from the exact operation contract. Long-copy response framing must
 handle embedded errors where applicable, as completion does.
@@ -966,8 +1039,11 @@ an authorized sibling must not grant access to another key/ref.
 Use bounded canonical per-key mutations. Each admitted deletion owns its durable
 outcome; aggregate only proven successes/errors into the XML result. The
 same-branch mutation owner may group compatible edits into one publication while
-retaining one FIFO commit and result per successful state change. Do not promise
-cross-ref or whole-request atomicity. If the response is lost after partial progress, a client
+retaining one FIFO commit and result per successful state change.
+
+Do not promise
+cross-ref or whole-request atomicity.
+If the response is lost after partial progress, a client
 retry re-evaluates missing-key semantics; it does not reverse prior deletions.
 Unknown per-key publication outcomes must not be labeled definite rejection.
 [S3 multi-delete contract](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)
@@ -1010,18 +1086,12 @@ cleanup. Protocol upload IDs and backend transport IDs remain distinct.
 
 ### 5.1 Session and part ownership
 
-```mermaid
-flowchart LR
-    A[Gateway instance A] --> U[Shared upload catalog]
-    B[Gateway instance B] --> U
-    A --> P[Immutable temporary part objects]
-    B --> P
-    U --> R[Ordered registered part references]
-    R --> P
-    U --> L[Upload listing index]
-    U --> C[Phase 6 freeze and completion]
-    U --> G[Fenced cleanup]
-    G --> P
+```text
+Gateway A and B share the upload catalog and temporary objects
+  ├─ Ordered part references → immutable temporary parts
+  ├─ Listing index → uploads
+  ├─ Phase 6 → freeze and complete
+  └─ Fenced cleanup → released temporary parts
 ```
 
 | Record | Required consistency contract |
@@ -1079,7 +1149,9 @@ alone is not proof that a part is absent.
 
 A client retry of the same part number is a replacement request; use a new
 immutable payload identity and atomically swap the registered mapping. Concurrent
-replacements are serialized by registration, not by starting order. A response
+replacements are serialized by registration, not by starting order.
+
+A response
 can describe a part version that a later concurrent request has already replaced;
 completion validates the currently frozen mapping. Preserve this distinction in
 tests rather than promising permanent ETag stability under concurrent replacement.
@@ -1092,19 +1164,19 @@ in a copy header. The part becomes durable under destination upload ownership.
 
 ### 5.3 Part lifecycle, abort and cleanup
 
-```mermaid
-stateDiagram-v2
-    [*] --> Reserved
-    Reserved --> Transferring: Capacity and retention acquired
-    Transferring --> Durable: Complete verified temporary object
-    Durable --> Registered: Open-state registration wins
-    Durable --> Orphan: Registration loses or request abandoned
-    Transferring --> Orphan: Transfer fails and writer is fenced
-    Registered --> Retained: Phase 6 freezes this version
-    Registered --> Orphan: Replaced or upload aborted
-    Retained --> Orphan: Completion releases temporary ownership
-    Orphan --> Deleted: Grace and final ownership recheck
-    Deleted --> [*]
+```text
+Reserved → acquire capacity and retention → transferring
+  ↓ verify complete temporary object
+Durable → register while upload is open → registered
+  ↓ phase 6 freezes this version
+Retained → completion releases ownership → orphan
+  ↓
+Grace period and final ownership check → deleted
+
+Other paths to orphan
+  Transferring → failed transfer with fenced writer
+  Durable      → lost registration or abandoned request
+  Registered   → replacement or abort
 ```
 
 An Orphan label means eligible for evaluation, not unconditional deletion.
@@ -1116,7 +1188,9 @@ Abort conditionally changes Open to Aborted before starting deletion. Registrati
 arriving afterward fail; in-flight transfers may finish physically but cannot
 become registered. Fencing and transfer records allow their bytes to be reclaimed
 later. Aborting Completing uses phase 6's arbitration and cannot erase a frozen
-selection or execute token. Do not wait for deletion of every byte to invent a
+selection or execute token.
+
+Do not wait for deletion of every byte to invent a
 synchronous atomic abort across workers; return the selected logical outcome and
 track cleanup completion separately.
 
@@ -1138,7 +1212,9 @@ Reserve bounded transfer capacity before reading request bytes, including active
 upload count, temporary bytes, concurrent requests and local scratch. Reconcile
 reservations after crash against active ownership and durable records. Unknown
 content lengths need streaming enforcement; a declared Content-Length is not a
-substitute for counting actual bytes. Persist expiry policy with the session or
+substitute for counting actual bytes.
+
+Persist expiry policy with the session or
 a versioned policy binding so a configuration change cannot unexpectedly collect
 active work. Progress/renewal is meaningful activity, not just a client keeping
 a connection open indefinitely.
@@ -1193,20 +1269,14 @@ state fields and test targets below are design requirements, not existing APIs.
 
 ### 6.1 Boundaries and data flow
 
-```mermaid
-flowchart LR
-    C[Existing S3 client] --> H[CompleteMultipartUpload handler]
-    H --> U[Shared upload catalog]
-    U --> F[Frozen ordered part selection]
-    F --> R[Bounded continuous reader]
-    P[Immutable temporary parts] --> R
-    R --> S[SDK preparation and execution]
-    S --> J[Canonical publication journal]
-    J --> V[Committed file and attributes]
-    J --> Q[Durable recovery evidence]
-    Q --> U
-    U --> H
-    H --> C
+```text
+S3 client → CompleteMultipartUpload → shared catalog
+  ↓
+Freeze ordered selection → bounded reader ← immutable parts
+  ↓
+SDK preparation and execution → publication journal
+  ├─ Committed file and attributes
+  └─ Recovery evidence → catalog → handler → S3 client
 ```
 
 The handler verifies signatures, authorizes, bounds/parses XML and translates
@@ -1232,7 +1302,9 @@ between them makes a crash recoverable; it does not make them one transaction.
 
 Use separate domains for the client request digest and the SDK mutation digest.
 The latter includes the actual prepared commit, expected old OID and placement.
-A retry must match the former and recover the selected latter. Never derive a
+A retry must match the former and recover the selected latter.
+
+Never derive a
 new operation nonce merely because a request reached a different gateway node.
 A stored token must reference durable artifacts or permit safe reconstruction
 from frozen inputs; it cannot depend on the previous node's spool directory.
@@ -1246,34 +1318,31 @@ claim that AWS retains completed uploads indefinitely.
 
 ### 6.3 State machine and irrevocable boundaries
 
-```mermaid
-stateDiagram-v2
-    [*] --> Open
-    Open --> Open: Invalid request rejected before freeze
-    Open --> Frozen: Conditional freeze of exact selected parts
-    Open --> Aborted: Abort wins admission
-    state Completing {
-        Frozen --> Prepared: Persist selected SDK token
-        Prepared --> Executing: SDK fenced execution admission
-        Executing --> Unknown: Reply lost or evidence unavailable
-        Unknown --> Committed: Reconciliation proves commit
-        Executing --> Committed: Commit receipt obtained
-        Committed --> Ready: Read generation available
-    }
-    Frozen --> Rejected: Proven failure and worker fenced
-    Prepared --> Rejected: Token retired before execution
-    Executing --> Rejected: SDK proves rejection and closes execution
-    Unknown --> Rejected: SDK proves rejection and closes execution
-    Ready --> Completed: Persist response binding
-    Aborted --> [*]
-    Rejected --> [*]
-    Completed --> [*]
+```text
+Open
+  ├─ Invalid request → stay open
+  ├─ Abort wins admission → aborted
+  └─ Freeze exact parts → frozen → persist SDK token → prepared
+       ↓ fenced execution admission
+     Executing
+       ├─ Commit receipt → committed
+       └─ Lost reply or missing evidence → unknown
+            └─ Reconciliation proves commit → committed
+
+Committed → read generation ready → persist response → completed
+
+Rejection requires proof
+  Frozen      → failure proven and worker fenced
+  Prepared    → token retired before execution
+  Executing or unknown → SDK proves rejection and closes execution
 ```
 
 Completing is the durable parent state; its substates record progress. Committed
 is irreversible even while readiness is pending. Rejected is terminal for that
 frozen completion; a corrected upload starts a new session. This deliberately
-avoids reopening a prepared upload underneath a stale executor. Before freeze,
+avoids reopening a prepared upload underneath a stale executor.
+
+Before freeze,
 malformed or invalid requests leave Open unchanged. Do not infer rejection from
 an absent receipt, an expired lease or a branch that now points elsewhere.
 
@@ -1356,18 +1425,16 @@ new one. Otherwise an old and new executor could both publish.
 
 ### 6.5 Streaming and integrity
 
-```mermaid
-flowchart LR
-    P1[Selected part 1] --> B[Bounded ordered prefetch]
-    P2[Selected part 2] --> B
-    PN[Selected final part] --> B
-    B --> I[Verify each part size and digest]
-    I --> A[Continuous byte stream]
-    A --> H[Full object integrity accumulator]
-    H --> K[Canonical Crab chunker]
-    K --> W[Staging and immutable content]
-    W --> M[Prepared file and attributes]
-    X[Unselected uploaded parts] -. excluded .-> O[Later cleanup]
+```text
+Selected parts 1 … N → bounded prefetch in order
+  ↓
+Verify each size and digest → one continuous stream
+  ↓
+Accumulate whole-object integrity → canonical Crab chunker
+  ↓
+Stage immutable content → prepare file and attributes
+
+Unselected parts → excluded from the stream → later cleanup
 ```
 
 Chunker state survives part boundaries. Ordering is by the accepted selection,
@@ -1400,7 +1467,9 @@ Keep the short upload-state critical section separate from long preparation and
 publication ownership. Freeze, part registration and Open-state abort never wait
 for a branch lease while holding that critical section. Execution admission
 rechecks token eligibility while holding the SDK operation lease; retirement
-uses the same order. The SDK then owns sorted ref leases, GC fences and namespace
+uses the same order.
+
+The SDK then owns sorted ref leases, GC fences and namespace
 publication. Document and test this lock order across all actual call paths.
 
 A terminal status update is not by itself permission to delete data. For Completed,
@@ -1429,9 +1498,12 @@ upload's objects; source-copy content may still have other owners.
 Choose response framing before writing headers. Early validation errors use the
 normal S3 error status/body. For a long accepted completion, the handler may send
 S3's initial 200 header and whitespace while work continues; once headers are
-sent, a later error is encoded in the terminal XML body. The selected framing and
+sent, a later error is encoded in the terminal XML body.
+
+The selected framing and
 proxy timeouts must be tested with AWS clients; HTTP 200 alone is not completion
-proof. [AWS completion response contract](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html)
+proof.
+[AWS completion response contract](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html)
 
 Do not send success XML while readiness is pending. If the connection or budget
 ends, retain the committed/unknown distinction and the resumable work; a retry
@@ -1489,17 +1561,23 @@ filesystem framework or create a FUSE filesystem.
 **Implementation.** Expose the selected authenticated repository endpoints using
 SDK refs/history/diff and expected-OID ref updates. Implement one canonical URI
 parser/formatter shared by actual consumers. Add `tests/repository.rs` and
-client examples translating crabfs addresses to S3 Bucket/Key. If a specific
+client examples translating crabfs addresses to S3 Bucket/Key.
+
+If a specific
 filesystem library integration is selected, implement that adapter and its
 native filesystem contract in this phase; do not invent an unsolicited language
 package. Keep branch/tag protection and immutable snapshot reads consistent with
-Git HTTP and CLI. Explicit commits/merges require their separately qualified
+Git HTTP and CLI.
+
+Explicit commits/merges require their separately qualified
 shared APIs if selected in phase 0.
 
 **Acceptance criteria.** Create a branch through the repository API, upload using
 an unchanged S3 client's methods, read both branches and an earlier commit,
 inspect history/diff, and perform a guarded ref update/delete. Stale OIDs and
-protected updates reject without mutation. Branch/tag ambiguity and encoded
+protected updates reject without mutation.
+
+Branch/tag ambiguity and encoded
 slash refs round-trip through real clients and copy headers. Git observes the
 same refs and content. Documentation distinguishes working S3 calls, repository
 extension calls and any selected filesystem integration; unsupported merge or
@@ -1517,7 +1595,9 @@ also be complete if they belong to the release scope.
 **Implementation.** Add CI and dedicated live-backend suites with fault injection,
 client-default checksums/streaming, process termination and repository-scoped GC.
 Use AWS CLI, Boto3 and one additional chosen language SDK at pinned versions;
-legacy SigV2 gets separate protocol-vector/compatible-client evidence. Qualify
+legacy SigV2 gets separate protocol-vector/compatible-client evidence.
+
+Qualify
 S3/RustFS, GCS and Azure only where selected and actually tested. Define server
 OS/architecture separately from client OS support. Exercise reverse proxy/TLS
 path preservation and virtual hosting if advertised.
@@ -1526,6 +1606,7 @@ Implement five cold and five warm trials against a frozen direct-SDK baseline
 on the same runner/backend/fixtures. Proposed release budgets, to freeze before
 measurement: 1 GiB GET peak server RSS <= 512 MiB; a single 1 GiB multipart
 completion <= 512 MiB; median large-read time <= 110% of direct SDK time.
+
 Track backend bytes/requests separately; multipart's staging write and read-back
 are expected costs, not hidden in the baseline. Phase 0 freezes the runner size,
 network placement and these proposed additional workload budgets before testing:
@@ -1547,10 +1628,13 @@ reporting numbers without the corresponding comparison.
 and backend matrix with retained source/fixture/version evidence. Timeout,
 skipped and missing cells fail advertised support. Large listings include at
 least 10,000 files and mixed prefixes; mutations include sustained same-branch
-contention and independent branches. Verify memory/spool bounds under concurrent
+contention and independent branches.
+
+Verify memory/spool bounds under concurrent
 uploads, cancellation cleanup, denied cross-repo/path access, restart, lost
 replies, compaction and GC during active/completing uploads. GC removes known
 orphans while retaining historical/copied/current data and recovery records.
+
 Five-trial performance reports pass frozen budgets; failures require an
 implementation fix or an explicit contract decision, never a silent threshold
 edit. CI and affected sibling gates pass at the exact candidate commit.
@@ -1566,7 +1650,9 @@ are part of the product, not a follow-up to packaging.
 architectures, cluster/platform versions and deployment tool versions. Qualify
 backend credential discovery and automatic refresh through Crab's actual storage
 adapter before claiming EKS Pod Identity or ECS task-role support; a platform
-providing credentials is not proof the current SDK consumes them. Complete this
+providing credentials is not proof the current SDK consumes them.
+
+Complete this
 shared credential capability first if it is missing. Production infrastructure
 and release actions require user authorization; writing and validating the
 assets in an isolated test environment is part of this phase.
@@ -1593,39 +1679,55 @@ Create `crates/crab-s3-gateway/deploy/` with:
 
 Current implementation covers the locked `deploy/Dockerfile`, example and
 Compose configurations, liveness/readiness contract, packaged-image RustFS
-smoke and Compose multipart recovery across container replacement. It also
+smoke and Compose multipart recovery across container replacement.
+
+It also
 includes the canonical Helm chart, values schema, EKS example and CI validation
 against Kubernetes 1.29 schemas, plus `deploy/ecs/crab-s3-gateway.yaml` and its
 parameter example for an immutable-image, two-task Fargate service with Secrets
 Manager references, least-privilege backend access, bounded scratch, and an
-internal TLS ALB. The ECS template passes cfn-lint and checked contract
+internal TLS ALB.
+
+The ECS template passes cfn-lint and checked contract
 invariants; live Fargate deployment and replacement evidence remain separate.
 The private management listener exports
 bounded-cardinality Prometheus HTTP, response-stream, admission-pressure,
 content-scratch, logical object-store latency/outcome/byte, and aggregate
 multipart-reconciliation metrics, with
 packaged-image qualification proving the scrape contract and that request or
-credential identities are absent. The same endpoint reports the process view
+credential identities are absent.
+
+The same endpoint reports the process view
 of scratch-filesystem total, free, and available capacity, plus explicit probe
 health; failed probes clear stale capacity. Request-body spools, Xet range
 reconstruction, and generated Git packs now share atomic pre-write capacity
-admission. Declared bodies reserve before consumption, unknown streams reserve
+admission.
+
+Declared bodies reserve before consumption, unknown streams reserve
 in bounded increments, and a 10% headroom policy bounded to 64 MiB–1 GiB turns
-pressure or mount loss into retryable `SlowDown`. Cache usage and failure
+pressure or mount loss into retryable `SlowDown`.
+
+Cache usage and failure
 telemetry are implemented with fixed cache-layer/outcome counters,
 verified-hit byte counters, local-persistence failures, and coalesced read-only
 catalog usage/health probes. The Helm chart now includes opt-in, release-scoped
 PodMonitor and PrometheusRule resources backed by syntax validation and healthy
-and faulting rule tests. Live Prometheus selection, Alertmanager receiver
+and faulting rule tests.
+
+Live Prometheus selection, Alertmanager receiver
 delivery, Kubernetes policy-quota telemetry, live EKS, external TLS, independent
 Git-history proof, provider wire-attempt metrics, and live ECS remain
-requirements, not qualified deployment support. The checked operations runbook
+requirements, not qualified deployment support.
+
+The checked operations runbook
 now binds every
 alert to a trigger, bounded diagnosis/action, and recovery proof, and covers
 scaling, credential rotation, repository maintenance, backup/restore, and
 upgrade/rollback without claiming unqualified platforms. One explicitly
 placed, startup-probed, byte-bounded local cache is shared across every
-repository in a process and mounted separately from scratch. Provider-native
+repository in a process and mounted separately from scratch.
+
+Provider-native
 or load-balancer telemetry must cover wire attempts because the application
 metrics intentionally measure logical object-store calls across their complete
 response-stream lifetime. Kubelet telemetry remains authoritative for an
@@ -1636,7 +1738,9 @@ Build a locked, multi-stage image with the executable as PID 1, non-root user,
 read-only root filesystem, explicit writable scratch/cache directories and
 SIGTERM handling. Publish only architectures proven in phase 8. Record source
 SHA, image digest, dependency inventory and scan results; deployment references
-an immutable digest, not `latest`. Verify image contents and runtime behavior
+an immutable digest, not `latest`.
+
+Verify image contents and runtime behavior
 in CI using the existing HTTP server image workflow as a repository precedent.
 
 Keep the repository catalog, credential authority, upload/part catalog and
@@ -1649,7 +1753,9 @@ Define separate liveness, readiness and startup checks. Liveness measures proces
 health; transient backend failure must not trigger an endless restart cycle.
 Readiness gates admission when initialization/recovery or mandatory dependencies
 prevent safe service. Expose probes/metrics on an internal management listener;
-S3 requests retain their original signed Host, path, query and headers. Choose
+S3 requests retain their original signed Host, path, query and headers.
+
+Choose
 and test one TLS/load-balancer mode per deployment, including large streamed
 bodies, idle timeouts and S3 completion framing. Do not promise arbitrary proxy
 configurations will preserve signing.
@@ -1809,6 +1915,7 @@ Exercise actual TLS/load-balancer paths with SigV2/SigV4, presigned requests,
 encoded refs/keys and large streaming bodies. Prove secrets are absent from
 images/logs/reports, resource limits hold, monitoring detects an injected failure,
 and a backup/restore drill meets the declared RPO/RTO without missing data.
+
 Rejected requests must not mutate state; cleanup must not remove live parts.
 README and operations examples run successfully, all advertised compatibility
 cells link to exact evidence, and operational limits are documented. No EKS/ECS

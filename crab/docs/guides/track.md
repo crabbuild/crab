@@ -1,10 +1,16 @@
 # crab track / crab untrack
 
-Manage `.gitattributes` entries for crab file tracking.
+Choose a pattern before adding new files. Quote globs to prevent
+your shell from expanding them.
+
+```text
+crab track '*.bin' → .gitattributes → future adds use Crab
+Existing Git blobs → crab adopt     → review the staged changes
+```
 
 ## Synopsis
 
-```
+```text
 crab track <glob>
 crab untrack <glob>
 ```
@@ -33,7 +39,7 @@ a pattern that isn't tracked are safe no-ops.
 
 Adds a line to `.gitattributes` in the current directory:
 
-```
+```text
 <glob> filter=crab diff=crab merge=crab -text
 ```
 
@@ -74,7 +80,7 @@ Check `.gitattributes` to see all tracked patterns:
 cat .gitattributes
 ```
 
-```
+```text
 *.bin filter=crab diff=crab merge=crab -text
 *.safetensors filter=crab diff=crab merge=crab -text
 ```

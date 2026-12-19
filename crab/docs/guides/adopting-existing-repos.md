@@ -5,15 +5,20 @@ converts them to Crab pointer blobs without requiring a full history rewrite.
 
 ## The Problem
 
-You have a repo with 5 GB of model files committed as regular git blobs. Clones
-are slow, `.git` is bloated, and branches are painful. You want Crab's chunking
-and deduplication, but the files are already in history.
+Suppose earlier commits contain 5 GB of models. Adopting the current
+files lets new versions use Crab storage. Old commits still contain the
+original Git blobs, so a full clone can still download that history.
 
 ## The Solution: `crab adopt`
 
-`crab adopt` converts large files in your working tree to pointer blobs and
-stages the original content as xorbs in your cloud bucket. By default it only
-affects the current HEAD — no history rewriting, no force-push needed.
+```text
+Before     commit A (full file) → commit B (full file)
+After      A → B → new commit (pointer)
+                                 └─ file data staged for push
+```
+
+Use [history migration](migrate.md) only if you need to replace earlier
+blobs and can coordinate a rewrite with collaborators.
 
 ## Migration Flow
 
@@ -24,7 +29,7 @@ crab adopt --dry-run
 ```
 
 Output:
-```
+```text
 Would convert 12 files (4.7 GB total):
 
 PATH                              SIZE      EXT

@@ -2,9 +2,15 @@
 
 Import LFS-format object-storage trees into Crab-native large-file content.
 
-Status: implemented for explicit `fail`, `skip`, and `resolve` modes on
-`crab import`. This is not the Git LFS compatibility command group; it is the
-migration path for source buckets that already contain LFS pointer files.
+Use this for a bucket containing LFS pointers. For repository-based
+transfers, see [Git LFS](lfs.md).
+
+```text
+Source contains LFS pointers
+  ├─ fail     → stop before importing them
+  ├─ skip     → import the remaining paths
+  └─ resolve  → verify each LFS object → store native Crab content
+```
 
 ## Commands
 

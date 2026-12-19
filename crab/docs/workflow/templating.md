@@ -4,6 +4,12 @@ Crab supports `${expr}` variable substitution in `crab.yaml`. This
 lets you reference parameters, variables, and environment values directly
 in stage definitions without duplicating values.
 
+```text
+Variable value        train.epochs = 5
+Stage expression      train --epochs ${train.epochs}
+Resolved command      train --epochs 5
+```
+
 ## Table of Contents
 
 - [Syntax](#syntax)
@@ -173,7 +179,9 @@ assignments inside `__init__`, including scalars, lists, dicts, and
 `dict(key=value)` values for stage hashing and status. Dynamic Python
 expressions are ignored, so a tracked dynamic key is reported as missing.
 Experiment overrides rewrite YAML, JSON, TOML, and Python literal params
-files. For custom params files, prefix the key with the file path:
+files.
+
+For custom params files, prefix the key with the file path:
 `crab exp run --set-param custom.yaml:model.dropout=0.2` or
 `crab exp queue -S custom.yaml:model.dropout=0.2`. Python
 write-back updates the same safe literal subset Crab tracks, including
@@ -329,7 +337,7 @@ stages:
 
 ### Undefined reference
 
-```
+```text
 Error: WorkflowTemplateUndefined
   key: "model.learning_rate"
   field: "cmd"
@@ -346,7 +354,7 @@ stage. When possible, it suggests similar keys that do exist.
 
 ### Undefined environment variable
 
-```
+```text
 Error: WorkflowTemplateUndefined
   key: "env.DEPLOY_TARGET"
   field: "cmd"
@@ -360,7 +368,7 @@ Error: WorkflowTemplateUndefined
 
 ### Index out of bounds
 
-```
+```text
 Error: WorkflowTemplateUndefined
   key: "data.files[5]"
   field: "deps"

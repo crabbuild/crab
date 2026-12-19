@@ -21,12 +21,10 @@ Use `crab config set cache.max_bytes unlimited` to remove the cap. Explicit
 `crab storage cache clean` can remove eligible payloads without a cap; it preserves
 unknown files, live owners, and retained metadata rather than wiping the root.
 
-```mermaid
-flowchart TD
-    Walk[Walk local cache objects] --> Sort[Sort by last access time]
-    Sort --> Check{Within budget?}
-    Check -->|Yes| Keep[Keep cache]
-    Check -->|No| Remove[Evict oldest chunks, xorbs, shards]
+```text
+Compare local usage with the cache budget
+  ├─ Within budget → keep cached objects
+  └─ Over budget   → evict least recently used objects first
 ```
 
 ## How Pruning Works

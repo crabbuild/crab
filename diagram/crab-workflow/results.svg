@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 294" role="img" aria-labelledby="title description">
+  <title id="title">One run, two kinds of state</title>
+  <desc id="description">An experiment ID links the current queue and label information to captured results. Historical comparisons pin the snapshot digest, even after the working files change.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="294" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">One run, two kinds of state</text>
+  <rect x="28" y="131" width="188" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="122" y="161">Experiment</text>
+  <text class="note" x="122" y="185">Run ID</text>
+  <path d="M216 167H264V101H306" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M264 167V233H306" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="65" width="238" height="72" rx="9" fill="#3c3023" stroke="#fbbf24"/>
+  <text class="label" x="431" y="95">Queue and labels</text>
+  <text class="note" x="431" y="119">Live state</text>
+  <rect x="312" y="197" width="238" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="431" y="227">Result snapshot</text>
+  <text class="note" x="431" y="251">Pinned by digest</text>
+  <path d="M550 101H596" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M550 233H596" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="602" y="65" width="230" height="72" rx="9" fill="#3c3023" stroke="#fbbf24"/>
+  <text class="label" x="717" y="95">Current status</text>
+  <text class="note" x="717" y="119">Can change later</text>
+  <rect x="602" y="197" width="230" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="717" y="227">Run comparison</text>
+  <text class="note" x="717" y="251">Captured evidence</text>
+</svg>

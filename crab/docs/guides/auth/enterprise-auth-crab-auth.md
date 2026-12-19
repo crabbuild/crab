@@ -1,31 +1,25 @@
 # Crab Auth Endpoint
 
-Authenticate crab users via your corporate IdP and obtain scoped credentials
+Authenticate Crab users via your corporate IdP and obtain scoped credentials
 from a custom authorization service.
 
 ## Overview
 
-The `"crab-auth"` provider is the most flexible option. It lets your
-organization implement arbitrary authorization logic (RBAC, ABAC, policy
-engines) without crab needing to understand the policy model:
+The `crab-auth` provider lets your service evaluate the user’s identity
+and requested operation before issuing temporary cloud credentials.
 
-```
-Developer → Corporate IdP → ID Token
-Read/maintenance operation → /v1/credentials → Scoped credentials
-Path-scoped read → filtered repository view → scoped credentials
-Push preflight → /v1/push/prepare → staging-only credentials
-Staged push bundle → /v1/push/finalize → Service-owned manifest CAS
-```
+| Task | Route | Scope |
+| --- | --- | --- |
+| Read or maintain | `/v1/credentials` | Requested repository and operation |
+| Read selected paths | Filtered repository view | Authorized paths only |
+| Prepare a push | `/v1/push/prepare` | Staging uploads only |
+| Finalize a push | `/v1/push/finalize` | Service verifies and publishes the bundle |
 
-The Crab Auth endpoint receives the user's identity (via ID token) and the
-requested operation, evaluates your policies, and returns short-lived
-cloud-native credentials scoped to the specific repository and operation. Push
-is the exception: the CLI can only upload staged immutable data, and crab-auth
-verifies the staged bundle before committing the canonical manifest.
+![Crab Auth grants staging access to the client and verifies the bundle before publication.](../../../../diagram/crab-auth-acl/protected-push.svg)
 
 ## Prerequisites
 
-- crab installed (`make install`)
+- Crab installed (`make -C crab install`)
 - An OIDC-compliant corporate IdP
 - A Crab Auth HTTP service (you build and host this)
 - Cloud storage buckets for crab repositories
@@ -38,7 +32,7 @@ This is a public specification. Implement it in any language or framework.
 
 ### Request
 
-```
+```text
 POST /v1/credentials HTTP/1.1
 Host: crab-auth.corp.example.com
 Content-Type: application/json
@@ -152,19 +146,25 @@ Push uses a receive-pack-style flow. The CLI first asks for a staging prefix,
 uploads immutable push data under that prefix, then asks crab-auth to finalize.
 The service verifies changed paths server-side and commits `{repo}/manifest`
 with service-owned cloud credentials.
-Verification hashes every staged object. Finalization validates the staged
+Verification hashes every staged object.
+
+Finalization validates the staged
 layout again, then re-hashes each body at its canonical promotion boundary;
 it does not perform a separate full-candidate download immediately beforehand.
 Verification also materializes source refs and Git visibility once, stores the
 result under the service-owned protected-push session prefix, and returns its
-content hash as the authorization token. Finalization requires that exact
+content hash as the authorization token.
+
+Finalization requires that exact
 plan-, source-generation-, and prepare-bound evidence instead of rebuilding a
 second temporary Git object database. Session evidence is removed after a
 successful commit or by the staging TTL cleanup.
-The same verified workspace publishes immutable pack indexes. Post-commit
-locator publication reads those indexes and the 20-byte pack trailer, not the
+The same verified workspace publishes immutable pack indexes.
+
+Post-commit locator publication reads those indexes and the 20-byte pack trailer, not the
 new pack body again. Canonical v1 repositories require complete reverse-index
 evidence; missing `.rev` evidence fails closed and requires reinitialization.
+
 Path-scoped push rules require at least one server-verified changed path; use a
 non-path-scoped push rule for intentional ref-only or metadata-only updates.
 Protected push accepts branch ref updates only. The receive helper rejects
@@ -173,7 +173,7 @@ rewrite branch history unless a future explicit policy operation is added.
 
 ### Prepare
 
-```
+```text
 POST /v1/push/prepare HTTP/1.1
 Host: crab-auth.corp.example.com
 Content-Type: application/json
@@ -206,7 +206,7 @@ contract.
 
 ### Finalize
 
-```
+```text
 POST /v1/push/finalize HTTP/1.1
 Host: crab-auth.corp.example.com
 Content-Type: application/json
@@ -282,7 +282,7 @@ auth_endpoint = "https://crab-auth.corp.example.com/v1/credentials"
 crab storage auth login
 ```
 
-```
+```text
 Authenticated as alice@corp.example.com (crab-auth)
 ```
 
@@ -292,7 +292,7 @@ Authenticated as alice@corp.example.com (crab-auth)
 crab storage auth status
 ```
 
-```
+```text
 Provider:     crab-auth
 Identity:     alice@corp.example.com
 Token expiry: 2026-04-24T18:30:00Z (52 minutes remaining)

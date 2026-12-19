@@ -1,5 +1,7 @@
 # Virtual Filesystem
 
+![A mount combines the captured repository with local changes in an overlay.](../../../diagram/crab-vfs-architecture/overlay.svg)
+
 ## Overview
 
 The VFS module presents crab-tracked files with on-demand content
@@ -17,7 +19,7 @@ Source: `crates/crab-vfs/src/` (compiled with `--features nfs` and/or
 
 ## Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────────────┐
 │  User Process                                       │
 │  cat /mnt/repo/model.safetensors                    │
@@ -171,7 +173,7 @@ rename/remove operations, and drains the remaining set before the
 
 ### Mount Lifecycle (`mount.rs`, `nfs_mount.rs`)
 
-```
+```text
 crab mount /mnt/repo
   1. Select backend (`auto` prefers NFS)
   2. Resolve the target git ref (default: HEAD)
@@ -211,7 +213,9 @@ For large crab-tracked files, publish avoids copying the file through the
 temporary worktree when `.gitattributes` is unchanged. It streams the overlay
 backing file directly into the Crab staging pipeline, writes the resulting
 pointer into the Git index, and uploads chunked xorb data through the same
-streaming path used by `crab add`. If `.gitattributes` changed in the overlay,
+streaming path used by `crab add`.
+
+If `.gitattributes` changed in the overlay,
 publish falls back to applying the worktree first so Git attributes are resolved
 against the new tree.
 
@@ -226,7 +230,7 @@ ref name, and overlay fingerprint still match the live overlay.
 The daemon manages multiple repository mounts with a shared cache and
 hydration pool:
 
-```
+```text
 Daemon
 ├── Registry: registered repos with mount config
 ├── Mount Pool: active mounts

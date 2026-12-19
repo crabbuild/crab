@@ -1,5 +1,10 @@
 # LFS Compatibility Layer
 
+For ordinary Git LFS over HTTPS, start with [Crab Server](../../../crates/crab-server/docs/git.md#git-lfs-transfers).
+This matrix covers the independent direct-storage CLI.
+
+![Git holds a small pointer. The LFS object holds the corresponding payload.](../../../diagram/crab-lfs/pointer.svg)
+
 ## Overview
 
 Crab provides two independently supported ways to manage Git LFS pointers.
@@ -23,7 +28,7 @@ Source: `crates/crab-cli/src/lfs/`
 | `crab-native` | Crab filters and porcelain | Crab CLI; `git` | Direct object storage selected by Crab | Supported and tested |
 | `git-lfs-standalone-direct` | Git LFS custom transfer agent | Git LFS 3.7.x | Direct object-storage credentials available to Crab | Supported for qualified storage providers |
 | `git-lfs-standalone-managed` | Custom transfer agent with managed grants | Unmodified Git LFS | Protected, repository-scoped grants | Not supported until managed-transfer qualification passes |
-| `git-lfs-http` | Standard Batch/basic/File Locking HTTP APIs | Unmodified Git LFS | Requires an external LFS server | Not supported; Crab does not expose or require a deployable LFS gateway |
+| `git-lfs-http` | Standard Batch/basic/File Locking HTTP APIs | Unmodified Git LFS | Requires an external LFS server | Outside the standalone CLI profile. Use Crab Server for HTTP. |
 
 Compatibility claims are profile-specific. The standalone-direct and
 Crab-native profiles have separate client, authorization, and storage
@@ -50,7 +55,9 @@ Both modes store objects in the same location.
 Push discovery excludes published history only when the boundary object is
 present in the local Git object database, including alternates and linked
 worktrees. Other developers' advertised tips may be absent in a single-branch
-clone. Omitting those negative boundaries scans more history; it never omits
+clone.
+
+Omitting those negative boundaries scans more history; it never omits
 required dependencies. Missing required tips and corrupt pointers remain errors.
 The pre-push hook, native publication and mirror collector share this rule.
 
@@ -58,7 +65,7 @@ The pre-push hook, native publication and mirror collector share this rule.
 
 ### Detection Logic
 
-```
+```text
 classify(blob):
   1. If blob > 1 KB → NotAPointer
   2. Read first line
@@ -71,7 +78,7 @@ classify(blob):
 
 ### LFS Pointer Format
 
-```
+```text
 version https://git-lfs.github.com/spec/v1
 oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393
 size 12345
@@ -79,7 +86,7 @@ size 12345
 
 ### Crab Pointer Format
 
-```
+```text
 version https://crab.build/spec/v1
 file-hash 7c1f2a3b4d5e6f...  (blake3, 64 hex chars)
 size 10737418240
@@ -92,7 +99,7 @@ Source: `crates/crab-cli/src/lfs/detect.rs`, `crates/crab-git/src/lfs_pointer.rs
 
 LFS objects live in a dedicated namespace:
 
-```
+```text
 Remote:  {prefix}/lfs/objects/{oid[:2]}/{oid[2:4]}/{oid}
 Local:   .git/lfs/objects/{oid[:2]}/{oid[2:4]}/{oid}
 ```
@@ -118,7 +125,7 @@ Source: `crates/crab-lfs/src/object_store/mod.rs`
 
 The standalone transfer agent communicates with `git-lfs` via JSON lines:
 
-```
+```text
 client → agent:  {"event":"init","operation":"upload","concurrent":true,...}
 agent → client:  {}
 
@@ -163,7 +170,7 @@ Source: `crates/crab-cli/src/lfs/batch.rs`
 LFS locks prevent concurrent edits to binary files. Since crab is serverless,
 locks are stored as JSON objects in S3 managed via CAS:
 
-```
+```text
 Path:    {prefix}/lfs/locks/{blake3(filepath)}
 Content: {"path":"models/large.bin","owner":"user@example.com","id":"...","locked_at":...,"released_at":null}
 ```
@@ -203,7 +210,7 @@ Source: `crates/crab-cli/src/lfs/migrate.rs`
 LFS configuration follows Git's effective config precedence while preserving
 Git LFS's lower-priority tracked `.lfsconfig` behavior:
 
-```
+```text
 1. Environment variables (GIT_LFS_*)
 2. Git config (local → global → system, including Git-managed includes)
 3. .lfsconfig (repository root)

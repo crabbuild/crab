@@ -9,6 +9,8 @@ want the FUSE implementation.
 Mounts are read-write by default; use `--read-only` when you only want to
 browse a snapshot.
 
+![A mount combines the captured repository with local changes in an overlay.](../../../diagram/crab-vfs-architecture/overlay.svg)
+
 ## Quick Start
 
 ```bash
@@ -202,7 +204,7 @@ By default, `crab mount` refuses to mount inside an existing git or crab
 working tree. This prevents `git status` from seeing thousands of virtual
 files as untracked content.
 
-```
+```text
 $ crab mount --repo crab://bucket/repo --mountpoint ./vfs
 error: mountpoint is inside a git repository. Mount outside the repo to
 avoid git seeing virtual files as untracked.
@@ -254,7 +256,7 @@ crab mount list
 
 Displays a table:
 
-```
+```text
 NAME        MOUNTPOINT      SOURCE                  REF     STATE    PID    UPTIME
 ml-models   /mnt/models     crab://bucket/ml-mod…   main    running  12345  2h 15m
 local-view  /tmp/view       /home/user/my-repo      dev     running  12345  10m
@@ -357,7 +359,9 @@ volume sync or ordinary file fsync does not close this gap.
 For Crab- and Git LFS-tracked files, commit resolves the effective attributes
 against the prepared Git index, including nested rules and attribute edits.
 It streams backing content directly to the corresponding local staging/object
-store, then writes the pointer into Git. LFS payloads are installed before their
+store, then writes the pointer into Git.
+
+LFS payloads are installed before their
 pointers; mount clones do not need an external LFS filter driver. Commit without
 push retains local payloads for reads and remount. LFS extensions are unsupported
 in VFS; publication fails while preserving the ref and overlay when extension
@@ -505,7 +509,7 @@ and synthetic `.git` protections, then unmounts the drive.
 
 ### FUSE not installed
 
-```
+```text
 error: FUSE prerequisites not met.
 ```
 

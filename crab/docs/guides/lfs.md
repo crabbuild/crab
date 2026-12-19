@@ -1,10 +1,13 @@
 # crab lfs
 
-Git LFS compatibility commands.
+For standard HTTPS transfers, see [Git LFS on Crab Server](../../../crates/crab-server/docs/git.md#git-lfs-transfers).
+For direct storage, choose [a subcommand](#subcommands-overview) below.
+
+![Git holds a small pointer. The LFS object holds the corresponding payload.](../../../diagram/crab-lfs/pointer.svg)
 
 ## Synopsis
 
-```
+```text
 crab lfs <subcommand> [OPTIONS]
 ```
 
@@ -14,7 +17,8 @@ crab lfs <subcommand> [OPTIONS]
 without a centralized LFS server. The CLI supports the repository-scoped
 standalone transfer-agent profile, which requires Git LFS to be configured to
 invoke Crab and requires Crab to have access to the selected object store.
-Crab does not provide or require a deployable Git LFS HTTP gateway. An
+
+The standalone transfer agent needs no Git LFS HTTP gateway. An
 unmodified `git-lfs` installation can still use Crab's standalone custom
 transfer agent: `crab lfs install` configures Git LFS to invoke the local Crab
 binary, and Crab accesses the configured object store directly.
@@ -33,7 +37,9 @@ when sharing a cache with an unmodified Git LFS client.
 Remote setup for push, object-ID push, pre-push, fetch and pull uses the
 command's cancellation token. Named-remote Git lookups stop and join their
 owned subprocess on cancellation; cancellation is not reported as a missing
-remote or reinterpreted as a revision. Captured lookup stdout and stderr are
+remote or reinterpreted as a revision.
+
+Captured lookup stdout and stderr are
 bounded independently at 64 MiB. Pending client setup also stops before
 transfer discovery when cancelled. Conversion and remote-verified pruning
 pass their existing cancellation token through the same setup owner.
@@ -83,13 +89,11 @@ continue to use the existing public setup entry points.
 | `dedup` | Deduplicate checked-out LFS files with the local LFS object store |
 | `logs` | Display Git LFS-style error logs |
 
----
-
 ## crab lfs install
 
 Configure git to use crab for LFS filters and transfers.
 
-```bash
+```text
 crab lfs install [--local|--worktree|--system] [--force] [--manual] [--skip-smudge] [--skip-repo]
 ```
 
@@ -132,13 +136,11 @@ With `--skip-smudge`, `filter.lfs.smudge` is set to
 `/path/to/crab lfs smudge --skip -- %f`, so checkout leaves pointers in place
 until a later `crab lfs pull` or `crab lfs checkout`.
 
----
-
 ## crab lfs uninstall
 
 Remove crab LFS filter and transfer configuration.
 
-```bash
+```text
 crab lfs uninstall [--local|--worktree|--system] [--skip-repo]
 ```
 
@@ -153,13 +155,11 @@ Without a scope flag, install and uninstall operate on the current
 repository's local Git config. Use `--system` only when intentionally managing
 an explicit system-wide installation; it can affect unrelated repositories.
 
----
-
 ## crab lfs update
 
 Update git hooks and filter configuration for LFS.
 
-```bash
+```text
 crab lfs update [--force] [--manual]
 ```
 
@@ -168,13 +168,11 @@ crab lfs update [--force] [--manual]
 | `--force` | Overwrite existing hooks even if modified |
 | `--manual` | Display commands instead of modifying configuration |
 
----
-
 ## crab lfs clone
 
 Deprecated Git LFS clone compatibility wrapper.
 
-```bash
+```text
 crab lfs clone [GIT_CLONE_OPTIONS] <repository> [directory]
 ```
 
@@ -187,19 +185,18 @@ skips installing local LFS hook and filter configuration.
 This command uses Crab's object-store LFS backend. It is not a generic Git LFS
 HTTP clone replacement.
 
----
-
 ## crab lfs completion
 
 Generate a shell completion script for Crab commands, including `crab lfs`.
 
-```bash
-crab lfs completion <bash|zsh|fish|powershell>
+For Zsh, use the command below. Substitute `bash`, `fish` or `powershell`
+for a different shell.
+
+```sh
+crab lfs completion zsh
 ```
 
 The generated script is printed to stdout.
-
----
 
 ## crab lfs ext
 
@@ -215,13 +212,11 @@ configuration and prints the same fields as Git LFS. Configured extensions run
 in the clean pipeline in ascending priority order, and pointer extension
 metadata runs the matching smudge commands in reverse order.
 
----
-
 ## crab lfs track / untrack
 
 Track or untrack files with LFS.
 
-```bash
+```text
 crab lfs track [OPTIONS] [pattern...]  # Track patterns, or list tracked patterns
 crab lfs untrack <pattern...>  # Stop tracking one or more patterns
 ```
@@ -248,18 +243,16 @@ crab lfs untrack '*.bin' '*.psd'
 
 Output when listing:
 
-```
+```text
     *.bin (filter=lfs diff=lfs merge=lfs -text)
     *.safetensors (filter=lfs diff=lfs merge=lfs -text)
 ```
-
----
 
 ## crab lfs fetch
 
 Download LFS objects from the remote store.
 
-```bash
+```text
 crab lfs fetch [OPTIONS] [REMOTE] [REF...]
 ```
 
@@ -312,13 +305,11 @@ crab lfs fetch --dry-run
 crab lfs fetch --refetch --json origin main
 ```
 
----
-
 ## crab lfs pull
 
 Fetch LFS objects and replace pointers in the working tree.
 
-```bash
+```text
 crab lfs pull [--include <PATTERN>] [--exclude <PATTERN>] [REMOTE]
 ```
 
@@ -327,13 +318,11 @@ equivalent to `crab lfs fetch [REMOTE]` followed by `crab lfs checkout`, so
 checkout updates only missing files or matching LFS pointer placeholders from
 the local LFS cache.
 
----
-
 ## crab lfs push
 
 Upload LFS objects to the remote store.
 
-```bash
+```text
 crab lfs push [OPTIONS] [REMOTE] [REF...]
 ```
 
@@ -348,7 +337,9 @@ crab lfs push [OPTIONS] [REMOTE] [REF...]
 
 Ordinary push includes historical versions replaced or deleted before the
 selected tip, excluding objects reachable from the selected named remote's
-local tracking refs. Other remotes do not narrow the upload. A direct URL or
+local tracking refs. Other remotes do not narrow the upload.
+
+A direct URL or
 Crab's configured default has no named tracking set, so no tracking-history
 exclusion is applied. Omitted refs defaulting to `HEAD` is a Crab extension;
 [Git LFS 3.8](https://github.com/git-lfs/git-lfs/blob/v3.8.0/commands/command_push.go)
@@ -358,6 +349,7 @@ Use `--all` to scan complete selected history without remote-tracking
 exclusions, including when restoring missing remote payloads. Its omitted-ref
 scope excludes remote-only refs and detached history; select those explicitly.
 This differs from `crab lfs fetch --all`, whose omitted-ref scope is all refs.
+
 Both upload modes inspect local Git objects only: missing promised blobs,
 corrupt objects or conflicting pointer sizes fail instead of returning a
 partial inventory or implicitly fetching source history.
@@ -370,7 +362,9 @@ does not yet check local payload availability.
 
 `--stdin` accepts one ref or object ID per line, including CRLF and a final
 line without a newline. Empty lines are ignored; other whitespace is preserved.
-Invalid UTF-8 and control bytes are errors. Command-line refs/IDs cannot be
+Invalid UTF-8 and control bytes are errors.
+
+Command-line refs/IDs cannot be
 mixed with stdin; incompatible flags are rejected before waiting for input.
 Empty input is a successful no-op, except `--all` still selects local branches
 and tags. It never implicitly changes object-ID mode into a `HEAD` upload.
@@ -378,12 +372,12 @@ and tags. It never implicitly changes object-ID mode into a `HEAD` upload.
 Push and fetch share fixed admission limits: 1 MiB per encoded line, 64 MiB
 total encoded input, and a separate 64 MiB logical operand-inventory budget
 (string descriptors plus operand bytes). Line terminators count toward encoded
-limits. Exceeding a limit rejects the whole request; no partial operand list
+limits.
+
+Exceeding a limit rejects the whole request; no partial operand list
 is transferred. These are admission bounds, not a total process RSS guarantee.
 Cancellation is checked between reads; a producer holding an incomplete line
 open can still block the reader. Interruptible idle input remains unqualified.
-
----
 
 ## crab lfs pre-push
 
@@ -400,14 +394,12 @@ It requires a valid Capsule root; a missing or corrupt root fails before LFS
 payload transfers. Manifest refs and a missing-root empty history are not
 publication authority. Initialize a fresh remote with `crab init <url>` first.
 
----
-
 ## crab lfs post-checkout / post-commit / post-merge
 
 Hook handlers invoked automatically by Git after checkout, commit, and merge.
 Not intended for direct user invocation.
 
-```bash
+```text
 crab lfs post-checkout <old-ref> <new-ref> <branch-checkout>
 crab lfs post-commit
 crab lfs post-merge <squash-merge>
@@ -417,13 +409,11 @@ These hooks ask Git which tracked files have both `filter=lfs` and `lockable`.
 Files with an active LFS lock owned by the current Git user remain writable;
 other lockable LFS files are made read-only.
 
----
-
 ## crab lfs checkout
 
 Replace LFS pointers in the working tree with actual content.
 
-```bash
+```text
 crab lfs checkout [PATH...]
 crab lfs checkout --to <OUTPUT> (--base|--ours|--theirs) <CONFLICT_PATH>
 ```
@@ -439,13 +429,11 @@ crab lfs checkout --to <OUTPUT> (--base|--ours|--theirs) <CONFLICT_PATH>
 Like Git LFS, checkout uses objects already present in the local LFS cache.
 Use `crab lfs fetch` or `crab lfs pull` first when objects are missing.
 
----
-
 ## crab lfs lock / unlock / locks
 
 Advisory file locking for LFS-tracked files.
 
-```bash
+```text
 crab lfs lock [OPTIONS] <path>
 crab lfs unlock [OPTIONS] [path]
 crab lfs locks [OPTIONS]
@@ -461,6 +449,7 @@ crab lfs locks [OPTIONS]
 `locks --local` reads Crab's local LFS lock cache and does not contact the
 remote store. `locks --cached` reports the last unfiltered remote `locks`
 result for the selected remote.
+
 `locks --verify` contacts the remote store, marks locks owned by the current Git
 identity with `O`, and marks stale local cache records missing from the remote
 with `X`/`broken`; JSON output includes `ours`, `local`, and `broken` fields.
@@ -471,13 +460,11 @@ These are Crab's direct object-storage lock commands. They do not implement
 the Git LFS File Locking HTTP API, so stock `git lfs lock`, `git lfs unlock`,
 and `git lfs locks` require an external LFS server.
 
----
-
 ## crab lfs ls-files
 
 List LFS-tracked files and their status.
 
-```bash
+```text
 crab lfs ls-files [OPTIONS] [REF]
 crab lfs ls-files [OPTIONS] <REF> <REF>
 ```
@@ -496,13 +483,11 @@ crab lfs ls-files [OPTIONS] <REF> <REF>
 | `--include`, `-I` | Include only paths matching a pattern list |
 | `--exclude`, `-X` | Exclude paths matching a pattern list |
 
----
-
 ## crab lfs status
 
 Show staged and modified LFS-tracked files.
 
-```bash
+```text
 crab lfs status [--json|-j] [--porcelain|-p]
 ```
 
@@ -511,13 +496,11 @@ crab lfs status [--json|-j] [--porcelain|-p]
 | `--json`, `-j` | Output as JSON |
 | `--porcelain`, `-p` | Machine-parseable output |
 
----
-
 ## crab lfs fsck
 
 Verify LFS pointers and local LFS objects.
 
-```bash
+```text
 crab lfs fsck [REVISION|A..B] [--pointers] [--objects] [--dry-run]
 ```
 
@@ -534,13 +517,11 @@ referenced LFS object exists locally and matches its SHA-256 OID.
 Corrupt local object files are moved to `.git/lfs/bad` unless `--dry-run` is
 set. Missing objects and non-canonical pointers are reported but not moved.
 
----
-
 ## crab lfs prune
 
 Remove unreferenced LFS objects from local storage.
 
-```bash
+```text
 crab lfs prune [OPTIONS]
 ```
 
@@ -574,8 +555,9 @@ With `--verify-remote`, Crab matches Git LFS and defaults
 `--when-unverified` to `halt`. Without remote verification, the option defaults
 to `continue` because no remote check can fail. When neither CLI override is
 present, `lfs.pruneverifyremotealways` and
-`lfs.pruneverifyunreachablealways` supply the verification defaults. Remote
-checks are bounded by `lfs.concurrenttransfers` and processed in bounded
+`lfs.pruneverifyunreachablealways` supply the verification defaults.
+
+Remote checks are bounded by `lfs.concurrenttransfers` and processed in bounded
 batches. Git revision and index discovery streams fixed-size object batches,
 and `cat-file --batch-check` excludes non-blob and oversized objects before
 their contents are read.
@@ -586,13 +568,11 @@ custom storage directory. Crab locks concurrent prune runs, rejects malformed
 or incomplete Git scans, validates each content-addressed object immediately
 before unlinking it, and exits nonzero if any deletion fails.
 
----
-
 ## crab lfs convert
 
 Convert files between LFS and crab-native pointer formats.
 
-```bash
+```text
 crab lfs convert --from lfs --to xet <PATH>
 crab lfs convert --from xet --to lfs <PATH>
 crab lfs convert --rollback
@@ -602,7 +582,9 @@ Direct conversion requires a clean worktree and updates only indexed paths that
 match both the pattern and source pointer format. It preserves executable index
 modes. LFS-to-Crab conversion streams and verifies the LFS object bytes, writes
 them atomically into the working tree, and runs the native Crab add path so
-chunk data and metadata are staged together. Crab-to-LFS conversion streams and
+chunk data and metadata are staged together.
+
+Crab-to-LFS conversion streams and
 verifies hydrated bytes, atomically installs the local LFS object, uploads it to
 the configured LFS store, and stages the LFS pointer without collecting a large
 file in memory.
@@ -613,19 +595,21 @@ conversion replaces the prior completed conversion manifest. A failed
 conversion automatically rolls back. `crab lfs convert --rollback` preflights
 all affected files, refuses to overwrite post-conversion user edits, then
 restores exact `.gitattributes` bytes, index blobs, executable modes, and source
-pointer checkouts from the latest manifest. Candidate discovery streams the
+pointer checkouts from the latest manifest.
+
+Candidate discovery streams the
 Git index in fixed-size batches and prefilters non-pointer-sized blobs before
 reading content; memory still scales with the matching files retained in the
 rollback manifest, not with every indexed file.
-
----
 
 ## crab lfs migrate
 
 Rewrite history to convert files to/from LFS pointers.
 
 By default, Crab matches Git LFS by operating on the current branch and only on
-commits that are not reachable from any remote-tracking ref. Crab refreshes Git
+commits that are not reachable from any remote-tracking ref.
+
+Crab refreshes Git
 remote refs before selecting commits for `migrate import`, `migrate export`,
 and `migrate info`; use `--skip-fetch` when the local remote-tracking refs are
 already current. `--everything` includes all refs, while explicit
@@ -634,7 +618,7 @@ exclusions.
 
 ### crab lfs migrate import
 
-```bash
+```text
 crab lfs migrate import [--include <PATTERN> [--exclude <PATTERN>] | --above <SIZE> | --fixup] [--object-map <PATH>] [--everything] [--include-ref <REF>] [--exclude-ref <REF>] [--skip-fetch] [--yes] [--verbose] [--from-crab] [BRANCH...]
 crab lfs migrate import --no-rewrite [--message <MESSAGE>] [--yes] [--verbose] <FILE>...
 ```
@@ -660,7 +644,7 @@ crab lfs migrate import --no-rewrite [--message <MESSAGE>] [--yes] [--verbose] <
 
 ### crab lfs migrate export
 
-```bash
+```text
 crab lfs migrate export --include <PATTERN> [--exclude <PATTERN>] [--object-map <PATH>] [--remote <GIT_REMOTE>] [--everything] [--include-ref <REF>] [--exclude-ref <REF>] [--skip-fetch] [--yes] [--verbose] [--to-crab] [BRANCH...]
 ```
 
@@ -686,7 +670,7 @@ tracking instead.
 
 ### crab lfs migrate info
 
-```bash
+```text
 crab lfs migrate info [--above <SIZE>] [--include <PATTERN>] [--exclude <PATTERN>] [--fixup] [--everything] [--include-ref <REF>] [--exclude-ref <REF>] [--skip-fetch] [--top <N>] [--unit <UNIT>] [--pointers[=<MODE>]] [BRANCH...]
 ```
 
@@ -708,13 +692,11 @@ crab lfs migrate info [--above <SIZE>] [--include <PATTERN>] [--exclude <PATTERN
 | `--pointers` | Legacy Crab shorthand: list existing LFS pointers in HEAD |
 | `BRANCH...` | Branches or refs to analyze; prefix with `^` to exclude |
 
----
-
 ## crab lfs pointer
 
 Generate, validate, or inspect LFS pointers.
 
-```bash
+```text
 crab lfs pointer [OPTIONS]
 ```
 
@@ -735,13 +717,11 @@ crab lfs pointer --check --strict < pointer.txt
 crab lfs pointer --check --no-strict < pointer.txt
 ```
 
----
-
 ## crab lfs clean / smudge
 
 Standalone filter operations (stdin → stdout).
 
-```bash
+```text
 crab lfs clean [PATH]       # Clean filter: content → pointer
 crab lfs smudge [PATH]      # Smudge filter: pointer → content
 crab lfs smudge --skip      # Pass pointer through unchanged
@@ -753,11 +733,10 @@ These are invoked by git's filter driver, not typically by users directly.
 `lfs.fetchexclude`. When a path does not pass the include/exclude filters, the
 pointer is copied to stdout unchanged instead of reading the local cache or
 downloading from the remote store.
+
 The clean filter only writes the verified object to the local LFS cache;
 remote publication is performed by `crab lfs pre-push` or `crab lfs push`, so
 `git add` remains usable without remote access.
-
----
 
 ## crab lfs filter-process
 
@@ -765,7 +744,7 @@ Long-running Git filter process endpoint for LFS-compatible clean/smudge
 operations. It speaks Git's packet-line process filter protocol on stdin/stdout
 and is intended to be run by Git, not directly by users.
 
-```bash
+```text
 crab lfs filter-process [--skip]
 ```
 
@@ -779,14 +758,12 @@ the local LFS cache or Crab's configured LFS object store. `--skip` and
 `GIT_LFS_SKIP_SMUDGE` force lazy smudge behavior. `lfs.fetchinclude` and
 `lfs.fetchexclude` also apply to process-filter smudge requests.
 
----
-
 ## crab lfs merge-driver
 
 Git LFS merge driver endpoint for text LFS files. It is intended to be invoked
 by Git's merge driver configuration, not directly by users.
 
-```bash
+```text
 crab lfs merge-driver \
   --ancestor <path> \
   --current <path> \
@@ -800,8 +777,6 @@ Crab resolves pointer inputs from the local LFS cache or configured Crab LFS
 object store, runs the merge program, then cleans the merged result back to an
 LFS pointer in `--output`. Without `--program`, Crab uses Git LFS's default
 merge command: `git merge-file --stdout --marker-size=%L %A %O %B >%D`.
-
----
 
 ## crab lfs standalone-file
 
@@ -817,8 +792,6 @@ Crab's `install` command configures Git LFS to call `crab lfs-transfer-agent`
 for normal operation; `standalone-file` is provided for Git LFS command-surface
 compatibility and uses the same transfer protocol implementation.
 
----
-
 ## crab lfs env
 
 Print LFS diagnostic environment information, including the direct Crab
@@ -829,8 +802,6 @@ report or require an HTTP LFS endpoint.
 crab lfs env
 ```
 
----
-
 ## crab lfs version
 
 Print crab LFS version information.
@@ -838,8 +809,6 @@ Print crab LFS version information.
 ```bash
 crab lfs version
 ```
-
----
 
 ## crab lfs dedup
 
@@ -861,7 +830,9 @@ crab lfs dedup --crab-cache [--dry-run]
 Default dedup follows Git LFS semantics: it requires a clean working tree, no
 configured LFS extensions, and filesystem support for copy-on-write file
 cloning. It re-creates checked-out LFS files as copy-on-write clones of their
-objects under the configured LFS storage directory. Before any replacement,
+objects under the configured LFS storage directory.
+
+Before any replacement,
 Crab verifies every cache object and checkout against the indexed SHA-256 and
 size and rejects symlinks and non-regular files. `--dry-run` performs the same
 preflight without modifying files or requiring a copy-on-write probe.
@@ -870,17 +841,17 @@ With `--crab-cache`, Crab runs its older cache cleanup mode. That mode removes
 only local LFS cache objects whose path SHA-256 matches their contents, whose
 size and Blake3 hash match a Crab pointer reachable from the index or local
 refs, and whose bytes are reconstructed identically from the local Crab staging
-area. Unverified objects are skipped and remain in the local LFS cache.
+area.
+
+Unverified objects are skipped and remain in the local LFS cache.
 Deletion failures make the command fail instead of reporting a partial cleanup
 as successful.
-
----
 
 ## crab lfs logs
 
 Display Git LFS-style error logs from `.git/lfs/logs`.
 
-```bash
+```text
 crab lfs logs
 crab lfs logs last
 crab lfs logs show <file>

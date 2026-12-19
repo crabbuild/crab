@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 288" role="img" aria-labelledby="title description">
+  <title id="title">Which stages can run together?</title>
+  <desc id="description">Prepare creates one dataset. Training and forecasting both depend on it. Evaluation also needs the model, so it waits for training.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="288" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Which stages can run together?</text>
+  <rect x="28" y="113" width="202" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="129" y="143">Prepare</text>
+  <text class="note" x="129" y="167">Write dataset</text>
+  <rect x="328" y="62" width="208" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="432" y="92">Train</text>
+  <text class="note" x="432" y="116">Fit model</text>
+  <rect x="328" y="184" width="208" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="432" y="214">Forecast</text>
+  <text class="note" x="432" y="238">Predict demand</text>
+  <rect x="630" y="62" width="202" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="731" y="92">Evaluate</text>
+  <text class="note" x="731" y="116">Score model</text>
+  <path d="M230 149H277V98H323" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M277 149V220H323" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M536 98H625" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="label" x="680" y="209">Two ready stages</text>
+  <text class="note" x="680" y="236">can share a worker pool.</text>
+</svg>

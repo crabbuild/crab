@@ -1,40 +1,18 @@
 # crab version
 
-Print version information.
+Capture the version and revision when reporting a CLI issue.
 
 ## Synopsis
 
-```
+```sh
 crab version
 ```
-
-## Description
-
-`crab version` prints the crab version string, git commit SHA, and build
-timestamp. This is useful for bug reports, verifying which version is installed,
-and ensuring compatibility.
 
 ## Output
 
-```
-crab 0.5.0 (abc1234)
-built at 2024-01-15T10:30:00Z
-```
-
-## Examples
-
-### Check installed version
-
-```bash
-crab version
-```
-
-### Include in a bug report
-
-```bash
-crab version
-crab env
-```
+The first line contains the Crab version and Git revision. The second
+shows when the binary was built. For configuration issues, include
+reviewed output from `crab env`.
 
 ## Related Commands
 

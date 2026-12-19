@@ -10,7 +10,9 @@ hold the earlier format-2 tables must be recreated.
 
 The browse projection answers `tree-attribution` (last commit per path) from
 the Repository Cell. The earlier layout copied the whole path-state index into
-a new epoch after every push. On ripgrep (2,289 commits) one push rewrote about
+a new epoch after every push.
+
+On ripgrep (2,289 commits) one push rewrote about
 144,000 rows: 127,000 edges, 12,000 nodes, 2,300 commits and 2,300 roots. That
 was 82-83 MB of LTX in 255-285 Cell transactions, each costing one LTX PUT and
 one `own.json` GET, even when the push added one commit.
@@ -19,6 +21,12 @@ Path-state is already incremental. A push appends one immutable layer, and
 size-tiered compaction rewrites only a suffix of layers (fan-in 4, at most 32
 layers). Format 2 mirrors those layers in the Cell, so a push imports only the
 layers the Cell does not already hold.
+
+```text
+Before push      A   B   C
+After push       A   B   C   D     import D
+After compaction A   B   E         import E for the merged suffix
+```
 
 ## Path-state recap
 
@@ -73,7 +81,9 @@ pages across the whole tree in every transaction.
 
 Foreign keys point only to owners: row tables to `git_projection_layers`,
 membership to both owners, refs to epochs. Every check then uses a primary-key
-prefix or the membership `layer_id` index. There are deliberately no foreign
+prefix or the membership `layer_id` index.
+
+There are deliberately no foreign
 keys from `child_layer` or `root_layer` to nodes. Without an index on those
 columns, SQLite would scan every edge to check each deleted node. Write-time
 validation and sealing protect those references instead (see below).
@@ -136,7 +146,9 @@ checks:
 The seal proves completeness. Its commit and node counts must equal the
 layer's declared counts, and the rows held must equal the sealed counts,
 including the streamed edge count. The primary keys and range checks above
-mean equal counts imply every index is present. Sealing also requires the
+mean equal counts imply every index is present.
+
+Sealing also requires the
 previous member layer to be `ready`, so a ready layer always has ready
 ancestors. Every reference in a ready layer therefore resolves, without
 cross-layer foreign keys.
@@ -144,7 +156,9 @@ cross-layer foreign keys.
 ## Reads
 
 `GetProjectionAttribution` answers only when the ready epoch's source token
-equals the request's token; otherwise `indexing`. It loads the epoch's layers
+equals the request's token; otherwise `indexing`.
+
+It loads the epoch's layers
 once, finds the start commit with the `commit_oid` index joined to membership
 (`stale` if absent), walks edges with primary-key lookups from the root, reads
 the node's `last_change_ordinal`, and finds the commit summary in the layer
@@ -195,7 +209,9 @@ Invariants:
 Measured on ripgrep with one debug node, local RustFS and an S3 metering
 proxy, until maintenance settled: a one-commit push to the default branch made
 18 Repository Cell writes and 0.2 MB of LTX, against 263 writes and 83 MB with
-the earlier layout. A new branch made 24 writes and 0.2 MB, against 308 and
+the earlier layout.
+
+A new branch made 24 writes and 0.2 MB, against 308 and
 95 MB. Over the whole run, which also imports the history in 17 pushes,
 Repository Cell LTX fell from 2,565 writes and 488 MB to 448 writes and 25 MB.
 

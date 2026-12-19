@@ -3,13 +3,21 @@
 Crab can serve catalog repositories to Hugging Face Hub clients:
 `huggingface_hub`, the `hf` CLI, `hf_xet`, and the libraries that load models
 and datasets through them. Clients point their Hub endpoint at Crab and sign
-in with a Crab personal access token. Downloads and uploads of large files
+in with a Crab personal access token.
+
+Downloads and uploads of large files
 use the Xet protocol, which moves only the chunks a client lacks. Every
 commit publishes natively, so repository grants, rulesets, locks, and archive
 state apply as they do to a Git push.
 
 [The design record](../../../crab/docs/architecture/crab-server-huggingface.md)
 explains each decision.
+
+```text
+hf client → HF_ENDPOINT → Hub listener → repository grants
+                               ├─ files and snapshots → verified reads
+                               └─ commits → native Git publication
+```
 
 ## Enable the listener
 
@@ -47,11 +55,13 @@ Private downloads use a Crab personal access token supplied through `HF_TOKEN`.
 
 Create a personal access token with the `repo` scope
 ([Create a personal access token](github-api.md#create-a-personal-access-token)),
-then point the client at the listener:
+then load it into `HF_TOKEN` through your secret manager. Replace the
+example endpoint and repository. The upload publishes local files, so
+inspect `./checkpoint` first.
 
 ```sh
 export HF_ENDPOINT=https://hf.crab.example.com
-export HF_TOKEN=<personal access token>
+export HF_TOKEN="${HF_TOKEN:?Set HF_TOKEN before running the Hub client}"
 hf download acme/model
 hf upload acme/model ./checkpoint
 ```
@@ -67,7 +77,9 @@ A Hub repository ID `OWNER/NAME` is the catalog repository at that address.
 After an interrupted create, the same account can retry its pending
 reservation with the same name and visibility. Organization retries recheck
 current creation permissions and use the branch from the original
-authorization. A Hub create request can also complete the first commit on an
+authorization.
+
+A Hub create request can also complete the first commit on an
 existing empty repository if the caller can write it. Hub clients
 use `main` implicitly. If there is no branch named `main`, that spelling
 selects the repository's configured default branch.
@@ -154,7 +166,9 @@ A commit stores each file by its upload mode:
 `create_repo` creates a personal or organization repository through native
 creation and publishes the default branch with initial large-file attributes
 for `*.bin`, `*.parquet`, and `*.safetensors`. Repositories are private unless
-the request asks for public visibility. `create_branch` starts at the default
+the request asks for public visibility.
+
+`create_branch` starts at the default
 branch or a selected revision. A commit with `parent_commit` fails with `412`
 when the branch has moved. Without it, a commit that loses a race to another
 writer is rebuilt on the new head and retried.
@@ -180,7 +194,9 @@ Uploaded xorbs and shards wait under
 root until a commit uses them. Shards and their file index stay a day. Xorbs
 stay 22 days, because `hf_xet` reuses the xorbs it uploaded in the previous
 three weeks without sending them again. One replica at a time streams the
-listing under a shared sweep lease. Once a sweep finishes, its receipt skips
+listing under a shared sweep lease.
+
+Once a sweep finishes, its receipt skips
 surplus scans by other replicas. The sweep logs objects scanned, objects
 removed, and bytes removed. A commit that names an expired upload fails with `400` and asks the client to upload again; clearing the client's
 Xet cache (`HF_HOME/xet`) makes it resend every chunk.
@@ -188,7 +204,9 @@ Xet cache (`HF_HOME/xet`) makes it resend every chunk.
 Each repository can hold up to 1 TiB of staged Xet data and 262,144
 staged objects, including shard index entries. Duplicate uploads of existing
 content do not consume additional quota. When new staging would exceed a
-limit, the listener returns HTTP 413. Replicas share the accounting record in
+limit, the listener returns HTTP 413.
+
+Replicas share the accounting record in
 object storage. The sweep reclaims expired capacity and reconciles uploads
 whose storage result was uncertain. The quota covers Xet staging. Native Git
 LFS objects and published repository content use their existing stores.
@@ -196,10 +214,12 @@ LFS objects and published repository content use their existing stores.
 The Hub reuses published Xet chunks. A directory Cell seals each verified
 catalog position after recording its Xet placements. The directory, each of
 the 16 data partitions per repository, and each of the 64 shared candidate
-partitions have a 5 GB (5,000,000,000-byte) budget per Cell. The budget
-covers occupied SQLite pages across all tables and indexes in the Cell.
+partitions have a 5 GB (5,000,000,000-byte) budget per Cell.
+
+The budget covers occupied SQLite pages across all tables and indexes in the Cell.
 Chunk locations, xorb descriptors, verified file identities, and copy and
 reuse records draw from the same budget in a data partition.
+
 Preupload uses verified file identities to recognize an unchanged native file
 by SHA-256. A full Cell skips new placements while previously indexed chunks
 and other prefixes remain available. The uploaded shard files and their
@@ -207,6 +227,7 @@ temporary SHA-256 index stay in object storage under the separate staging quota.
 
 A replacement owner can use the durable index as soon as it retains the
 matching catalog position. The Hub checks the destination repository first.
+
 On a miss it can offer chunks from an indexed repository in the same content
 store if the uploading credential can read that repository. At commit, Crab
 rechecks access to any source and verifies the bytes. An unavailable or
@@ -224,14 +245,18 @@ publish native Git ref edits, so repository write rules still apply. Supplying
 copy a native Xet file with a verified Hub identity using only its SHA-256
 and Xet hash. Both repositories must share a content store. The caller
 needs source read access and destination
-write access. The server records the copy for the issuing credential and
+write access.
+
+The server records the copy for the issuing credential and
 checks source access again at commit. Native publication verifies the
 existing objects and publishes the destination pointer. Crab rebuilds the
 selected file when the source shard includes data from another file.
 
 A same-repository Git LFS copy reuses its verified local LFS object.
 Classic Git LFS objects lack the Xet identity required by the pinned
-client for cross-repository copies. Convert the selected files with
+client for cross-repository copies.
+
+Convert the selected files with
 `crab lfs convert --from lfs --to xet <pattern>`, review the staged changes,
 and publish the conversion as a new revision before copying from it. The
 converter checks the source LFS SHA-256 before it stages native content.
@@ -255,8 +280,9 @@ Crab answers these with `404` or `400`:
 
 Hub writes reserve memory before reading their request bodies. The budget
 is a third of effective process memory, capped at 4 GiB. A request that
-exceeds the node's available per-request limit receives HTTP 413. A busy
-node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
+exceeds the node's available per-request limit receives HTTP 413.
+
+A busy node returns HTTP 503 and `Retry-After`. Commits hold their reservation and
 staging through publication, including after the client disconnects.
 Package registry uploads reserve from the same budget and are refused the
 same way.
@@ -265,8 +291,9 @@ Xet reads stream verified frame ranges. The v2 reconstruction response groups
 disjoint ranges from one xorb and supports single-range and multipart fetches.
 The v1 response serves older clients. Batch reconstruction accepts the v1
 JSON POST and the released clients' GET with repeated file IDs. Files in one
-batch share a single catalog capture and signed fetch table. Upload
-reconstruction limits each decode batch. An Xet grant and its signed chunk URLs recheck the PAT and repository
+batch share a single catalog capture and signed fetch table.
+
+Upload reconstruction limits each decode batch. An Xet grant and its signed chunk URLs recheck the PAT and repository
 access on each new request. Anonymous grants require the repository to
 remain public. Revocation rejects new requests using existing grants.
 Requests already admitted can finish with data they already read.
@@ -276,7 +303,9 @@ Debug logs record the operation, response status, elapsed time, and commit
 rebuild and preparation times. They omit the request path and signed query.
 The Xet reconstruction event also records logical bytes, object-store
 requests, listings, and bytes read from staged objects and reconstructed
-xorbs. Compare requests and bytes per logical GiB across workloads. The
+xorbs.
+
+Compare requests and bytes per logical GiB across workloads. The
 event excludes catalog operations and native publication.
 When the embedded Cellar stops unexpectedly, the process error includes
 its recorded outcome, such as the fence reason or a component failure.
@@ -290,7 +319,9 @@ The ignored process test runs two `crab-server` binaries behind Caddy with
 one public TLS origin and a shared, isolated RustFS bucket. Use the existing Cellar process
 fixture variables `CRAB_HTTP_CELL_TEST_BINARY`, `CRAB_HTTP_CELL_TEST_BUCKET`,
 `CRAB_HTTP_CELL_TEST_PREFIX`, and `AWS_ENDPOINT_URL_S3`, and put Caddy on
-`PATH`. Set `CRAB_HF_LEGACY_PYTHON` to Python with
+`PATH`.
+
+Set `CRAB_HF_LEGACY_PYTHON` to Python with
 `huggingface_hub==1.19.0` and `hf_xet==1.8.2`. Set `CRAB_HF_PYTHON` to
 Python with `huggingface_hub==2.6.0`, `hf_xet==1.8.2`, `datasets==5.2.0`,
 `transformers==5.27.0`, and `torch==2.15.0`. Use Linux for these clients so
@@ -307,12 +338,16 @@ Use `CRAB_HF_TEST_LARGE=warm` for the steady-state baseline and
 transfer a 2 GiB+ safetensors checkpoint and a 2 GiB+ Parquet dataset
 concurrently. In the failure run, the test stops the replica that
 initialized both repositories once both uploads have stored Xet data and
-the owner is processing Hub writes. The fixture retries interrupted
+the owner is processing Hub writes.
+
+The fixture retries interrupted
 uploads with their original Xet cache and verifies both files through the
 surviving replica. The test checks the
 downloaded SHA-256 and file format of each artifact and reports elapsed time,
 peak RSS, peak reserved Hub write memory, and the surviving node's ownership
-confirmation. Four concurrent authenticated dedup clients report probes per
+confirmation.
+
+Four concurrent authenticated dedup clients report probes per
 second, hit latency percentiles, and return statuses for each upload, commit,
 and download interval. The failure run also reports the first successful
 probe after the stop and counts unavailable metrics samples.
@@ -336,6 +371,7 @@ A separate stock-client run with `huggingface_hub==2.6.0` and
 the uploading credential could access. The destination started with a fresh
 client cache. It staged 1,073,675 bytes against a source upload of 16,788,829
 bytes, a 93.6% reduction, and the downloaded bytes matched the revised file.
+
 The same test verified that a destination writer could not discover chunks
 from a private source they could not read. A second stock-client test
 verified native copy, including repacking a file from a shard shared with
@@ -401,7 +437,9 @@ each run and uses the configured provider credential chain.
 The initial fixture targets are at least 100 warm probes/s and at most 250 ms
 warm p99, a first successful probe within 30 seconds of owner loss, and
 recovered probe throughput of at least 70% of the warm run with p99 below
-500 ms. The resumption target is zero additional Xet payload bytes for an
+500 ms.
+
+The resumption target is zero additional Xet payload bytes for an
 unchanged, fully committed folder. Report retransmitted bytes separately
 for uploads interrupted before commit. These are targets to verify, not
 throughput claims for a production backend.

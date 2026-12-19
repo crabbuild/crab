@@ -1,22 +1,30 @@
 # crab gc
 
-Run garbage collection on the remote store.
+Remote garbage collection can permanently remove data. From the
+configured repository, preview candidates first.
+
+```sh
+crab gc --dry-run
+```
 
 ## Synopsis
 
-```
+```text
 crab gc [OPTIONS]
 ```
 
 ## Description
 
-`crab gc` identifies and removes unreachable objects from the remote object
-store. Unreachable objects are xorbs, shards, and other data that are no longer
-referenced by any git ref (branch, tag, or HEAD). This reclaims storage space
-in your cloud bucket.
+For a local disk budget, use [`crab prune`](prune.md). For repository-scoped
+v2 collection, review the plan against the captured state.
 
-Garbage collection operates on the remote store, not the local cache. Use
-`crab prune` for local cache cleanup.
+```text
+Referenced or protected? → retain
+Too recent or changed?   → retain
+Unreachable and old?     → recheck identity before deletion
+```
+
+Shared xorbs and shards stay outside this repository sweep.
 
 ### Protocol-v2 repositories
 
@@ -25,15 +33,18 @@ retained history checkpoints, coordinator-protected sources, and graph/path-stat
 objects referenced by a browse-index record for the captured state. It sweeps the
 repository's capsule, checkpoint, pack-layer, history, commit-graph, and
 path-state namespaces, and selects graph/path-state descriptors from the
-repository's `manifests/` listing under the root fence and sweep lease. Shared
-xorbs and shards are outside this sweep. The mutable browse-index pointer is not
+repository's `manifests/` listing under the root fence and sweep lease.
+
+Shared xorbs and shards are outside this sweep. The mutable browse-index pointer is not
 changed by GC; corrupt referenced descriptors fail the sweep closed. Unreachable
 derived-index objects are reported separately from pack objects. This is one
 fenced operation; `--resume` is not supported for v2 repository GC.
 
 V2 retains the immutable-reader grace period even with `--force`. Both the
 initial LIST and final HEAD must establish that a candidate is old enough.
-HEAD also revalidates its ETag/version and size. A changed identity or newly
+HEAD also revalidates its ETag/version and size.
+
+A changed identity or newly
 fresh object is retained, including a same-content rewrite with an unchanged
 ETag. Real deletion counts and reclaimed bytes exclude retained candidates;
 dry runs report the eligible plan without deleting objects.
@@ -69,15 +80,19 @@ Bucket administrators can rebuild the shared GC root registry with
 `crab gc --repair-registry --bucket <bucket>`. The repair enumerates repository
 roots and retains every registered repository identity, authenticates each
 protocol-v2 Capsule pointer catalog, CAS-replaces the captured entries, and only
-then marks bucket coverage complete. A retired
-manifest marker still identifies a repository, but cannot supply its roots.
+then marks bucket coverage complete.
+
+A retired manifest marker still identifies a repository, but cannot supply its roots.
 Missing or corrupt Capsule roots abort repair before registry replacement;
 root capture, marking, and closure repair never fall back to manifest history.
-A missing marker does not deregister a known repository. Restore its root before repair;
+A missing marker does not deregister a known repository.
+
+Restore its root before repair;
 if retiring that repository, explicitly remove its registry entry with
 `crab gc --deregister <repo-prefix> --bucket <bucket>`. Repair can rebuild a
 missing or corrupt coverage marker without discarding valid repository records.
 Destructive bucket GC fails closed while the registry schema or coverage marker is incomplete.
+
 The registry stores a small record per repository and spreads each repo's
 shard roots across deterministic four-hex CAS partitions. Push contention and
 write size therefore do not grow with the number of repositories or require a
@@ -87,7 +102,9 @@ upgrade every writer, then repair the registry before destructive bucket GC.
 Bucket-global xorb and shard listing defaults to `adaptive`. Small namespaces
 complete through one recursive stream per kind. Large namespaces cross a
 bounded provider-aware probe threshold and restart as concurrent scans of only
-the populated two-hex hash partitions. The crossover waits until recursive
+the populated two-hex hash partitions.
+
+The crossover waits until recursive
 pagination costs as many calls as the complete 256-way fan-out, bounding the
 restart overhead to about 2x at the threshold. Use `cost` to minimize LIST
 calls or `latency` to prefer parallel wall time. The logged `list_requests`
@@ -97,7 +114,9 @@ additional API requests.
 Destructive bucket runs persist candidate batches and partitioned reachability
 marks under the run journal. Mark membership is loaded one hash partition at a
 time, and an interrupted planning phase is replayed from its original snapshot
-before any delete is allowed. Referenced shard closures are authoritative: a
+before any delete is allowed.
+
+Referenced shard closures are authoritative: a
 missing or corrupt closure fails closed instead of downloading an unverified
 shard body. Closure hashes are read from bounded immutable segments; orphaned
 segments from an interrupted publication are collected after the grace period.
@@ -108,7 +127,9 @@ Root walking and LIST run without blocking writers. Crab then takes a short
 exclusive fence to reconcile the exact root snapshot and a separate short
 fence for each 512-object delete batch or file-index partition. If a writer
 crosses between batches, its fence epoch invalidates the plan before the next
-delete. Each resumed candidate is HEADed under the fence and must still match
+delete.
+
+Each resumed candidate is HEADed under the fence and must still match
 its planned ETag/version and size; a recreated or newly fresh key is retained.
 After success, candidate batches, outcomes, and mark chunks are retired and
 only the small completed-run state remains.
@@ -116,15 +137,20 @@ only the small completed-run state remains.
 V1 repository runs use the same durable plan, but walk current, historical,
 journal, workflow, and pack roots directly into key-partitioned marks.
 Pack-list segments and delete outcomes are consumed in bounded batches;
-store-only deletion does not build a process-wide deleted-key list. Generated
-response-pack descriptors and their content-addressed artifacts are treated as
+store-only deletion does not build a process-wide deleted-key list.
+
+Generated response-pack descriptors and their content-addressed artifacts are treated as
 soft cache roots while they are inside the configured grace period; older
 cache pairs become repo-GC candidates, and `--force` may remove them
-immediately. A descriptor is read with a fixed body limit before its artifact
+immediately.
+
+A descriptor is read with a fixed body limit before its artifact
 is retained, so a corrupt cache descriptor fails closed instead of allowing a
 possibly referenced artifact to be collected. Bucket previews use a
 non-executable journal and remove its temporary batches and marks after
-reporting. Descriptor resolution is streamed with at most the configured
+reporting.
+
+Descriptor resolution is streamed with at most the configured
 GC list-concurrency count of reads in flight, so a large response-cache
 namespace does not create an unbounded task or descriptor backlog. Repair
 commands intentionally retain their collection-oriented behavior.
@@ -191,7 +217,7 @@ reachability and applies the grace period before deleting a pack.
 crab gc --dry-run
 ```
 
-```
+```text
 GC dry run:
   Unreachable xorbs:       42 (1.2 GB)
   Unreachable shards:      8 (45 MB)
@@ -213,7 +239,7 @@ crab gc --force
 
 You will be prompted for confirmation:
 
-```
+```text
 WARNING: --force bypasses the grace period. Objects from in-progress
 pushes may be deleted. Continue? [y/N]
 ```
@@ -282,7 +308,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab gc --jsonl
 
-```
+```json
 {"schema":"gc.event","version":"1.0","timestamp":"2026-04-24T18:32:20.400Z","type":"result","data":{"packs_deleted":0,"derived_index_objects_deleted":0,"xorbs_deleted":42,"shards_deleted":8,"bytes_reclaimed":1342177280,"dry_run":false,"cancelled":false,"partial_enumeration":false,"active_pack_bytes":2300000000,"retained_history_pack_bytes":900000000,"grace_period_pack_bytes":12000000,"collectible_pack_bytes":48000000}}
 ```
 

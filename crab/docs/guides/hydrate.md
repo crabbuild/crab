@@ -2,9 +2,11 @@
 
 Materialize pointer files into full content.
 
+![A lazy clone and a content fetch leave a pointer on disk. Hydration writes the file bytes while Git keeps the pointer.](../../../diagram/crab-cli/lazy-checkout.svg)
+
 ## Synopsis
 
-```
+```text
 crab hydrate [OPTIONS] [GLOBS]...
 ```
 
@@ -24,7 +26,9 @@ prefetch profile, post-pull hydration and init's configured auto-patterns use
 the same cloud-reader composition. Clone profiles resolve configuration and
 files from the cloned repository, not the parent directory. Restore defaults
 come from that repository's resolved configuration; explicit hydrate flags
-override them. A configured remote error is returned rather than switching to
+override them.
+
+A configured remote error is returned rather than switching to
 local staging. Local unpublished staging remains available when no remote is
 configured. Automatic clone profile failures remain warnings; retry with
 `crab hydrate --profile always` after addressing the reported cause.
@@ -32,11 +36,14 @@ configured. Automatic clone profile failures remain warnings; retry with
 `crab pull` completes Git integration before selecting post-pull hydration.
 It resolves the worktree root even when invoked from a subdirectory, compares
 checked pre/post-pull commits, and stops on Git or path-inventory failure.
-Conflicts come from the unmerged index, not progress-message text. Cancelling
-the Git phase stops its owned process tree before normal cancellation returns;
+Conflicts come from the unmerged index, not progress-message text.
+
+Cancelling the Git phase stops its owned process tree before normal cancellation returns;
 Git may already have changed HEAD, so inspect `git status` before retrying.
 `--no-hydrate` skips Crab's later hydration phase; it does not disable Git
-smudge filters during checkout. Selected Git filenames and parsed pointers go
+smudge filters during checkout.
+
+Selected Git filenames and parsed pointers go
 directly to the shared hydration pipeline, without interpreting filenames as
 patterns. An unchanged sibling matching a changed filename's glob syntax is
 not selected. Post-pull hydration retains the `hydrate` / `hydrate.event`
@@ -58,7 +65,9 @@ transformations have a narrower first-release boundary: `crab dehydrate`, `crab 
 reset` (including `--sync`), `crab lfs convert`, native-related `crab lfs migrate`
 import/export, `crab data release create` and `crab data release verify --deep` refuse
 literal-bearing repositories before reconstruction, history rewrite, staging
-retirement or publication. Repositories containing only native managed content
+retirement or publication.
+
+Repositories containing only native managed content
 remain supported by those commands. Manifest-only release inspection/export
 and explicit tracking policy commands retain their existing behavior.
 
@@ -137,7 +146,7 @@ This hydrates all tracked files except those under `data/train/`.
 
 ## Output
 
-```
+```text
 Hydrating 5 files...
   models/weights.bin       1.2 GB  ✓
   models/embeddings.bin    800 MB  ✓
@@ -186,7 +195,7 @@ ignored.
 
 ### Manifest file format
 
-```
+```text
 # CI manifest — hydrate only what the build needs
 src/main.rs
 src/**/*.rs
@@ -251,7 +260,7 @@ crab hydrate --manifest ci.txt --jsonl
 
 Each hydrated file emits a progress row, followed by a summary record:
 
-```
+```text
 {"schema":"hydrate.event","version":"1.0","type":"file_done","data":{"path":"src/main.rs","bytes":4096,"duration_ms":12,"status":"ok"}}
 {"schema":"hydrate.event","version":"1.0","type":"file_done","data":{"path":"Cargo.lock","bytes":81920,"duration_ms":45,"status":"ok"}}
 {"schema":"hydrate.event","version":"1.0","type":"result","data":{"files_hydrated":42,"bytes_hydrated":10485760,"files_skipped":3,"duration_ms":8200}}
@@ -317,7 +326,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab hydrate --all --jsonl
 
-```
+```text
 {"schema":"hydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:17.200Z","type":"progress","data":{"operation":"hydrating","current":2,"total":5,"bytes":838860800,"total_bytes":2469606195,"rate_bytes_per_sec":68000000.0}}
 {"schema":"hydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:18.100Z","type":"file_done","data":{"path":"models/weights.bin","bytes":1288490188,"duration_ms":1800,"status":"ok"}}
 {"schema":"hydrate.event","version":"1.0","timestamp":"2026-04-24T18:32:29.800Z","type":"result","data":{"hydrated":5,"bytes_written":2469606195,"skipped":3,"bytes_skipped":1048576,"failed":0,"cow_cloned":2,"bytes_cow_cloned":2147483648,"duration_ms":12300}}

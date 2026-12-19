@@ -1,33 +1,24 @@
 # Azure Entra ID Authentication
 
-Authenticate crab users via Entra ID (formerly Azure AD) for Azure Blob
+Authenticate Crab users via Entra ID (formerly Azure AD) for Azure Blob
 Storage access.
 
 ## Overview
 
-The `"azure-entra"` provider supports two modes:
+Choose how the `azure-entra` provider reaches Blob Storage.
 
-**Direct bearer** (no Crab Auth endpoint):
-```
-Developer → Entra ID → ID Token (with Storage scope)
-ID Token → Azure Blob Storage (as bearer token)
-```
-
-**With Crab Auth endpoint**:
-```
-Developer → Entra ID → ID Token
-ID Token → Crab Auth Endpoint → SAS Token or Scoped Bearer
-Token → Azure Blob Storage
+```text
+Entra ID
+  ├─ Direct    → bearer credential → Blob Storage
+  └─ Crab Auth → scoped SAS or bearer credential → Blob Storage
 ```
 
-The direct bearer mode is simpler but requires the Entra ID app registration
-to include the `https://storage.azure.com/.default` scope. The Crab Auth
-endpoint mode is more flexible and supports SAS tokens with fine-grained
-permissions.
+Direct bearer access requires the `https://storage.azure.com/.default`
+scope. Use Crab Auth when the service must restrict access with a SAS.
 
 ## Prerequisites
 
-- crab installed (`make install`)
+- Crab installed (`make -C crab install`)
 - An Azure subscription with a storage account
 - Entra ID (Azure AD) tenant with admin access (platform admin)
 
@@ -57,7 +48,7 @@ Note the **Application (client) ID** and **Directory (tenant) ID**.
 
 ### Step 4: Assign Storage Blob Data Contributor role
 
-```bash
+```text
 az role assignment create \
   --role "Storage Blob Data Contributor" \
   --assignee-object-id <user-or-group-object-id> \
@@ -107,7 +98,7 @@ auth_endpoint = "https://crab-auth.corp.example.com/v1/azure"
 crab storage auth login
 ```
 
-```
+```text
 Authenticated as alice@corp.example.com (azure-entra)
 ```
 
@@ -117,7 +108,7 @@ Authenticated as alice@corp.example.com (azure-entra)
 crab storage auth status
 ```
 
-```
+```text
 Provider:     azure-entra
 Identity:     alice@corp.example.com
 Token expiry: 2026-04-24T18:30:00Z (52 minutes remaining)
@@ -172,7 +163,7 @@ page.
 The authenticated user doesn't have the Storage Blob Data Contributor (or
 Reader) role on the storage account. Verify role assignments:
 
-```bash
+```text
 az role assignment list \
   --scope /subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<account> \
   --output table

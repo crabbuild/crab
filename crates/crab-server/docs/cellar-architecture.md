@@ -1,12 +1,13 @@
 # How Crab Server models repositories in Cellar
 
-A repository has three pieces of state. The **Crab catalog** maps a public name
-to a stable repository UUID, storage prefix, and access policy. **Crab's Git data
-plane** stores the repository's refs, objects, and large-file content. A
-**Repository Cell** owns the collaboration database for that UUID. An issue is
-a numbered record inside that database. Cellar routes, activates, and recovers
-the Cell. Its SQLite database is the transaction boundary. [Catalog record](../src/catalog/mod.rs),
-[Git publication](../DESIGN.md), [Cell classes](../src/cells/runtime.rs)
+| Question | Owner |
+| --- | --- |
+| Which repository does this URL name? | [Catalog](../src/catalog/mod.rs) maps it to a stable UUID, storage prefix and access policy. |
+| Which commit or file is visible? | [Git data plane](../DESIGN.md) stores refs, objects and large files. |
+| Where does issue #7 live? | [Repository Cell](../src/cells/runtime.rs) for that UUID, in its SQLite database. |
+
+Cellar routes, activates and recovers the Cell. The SQLite database
+defines the transaction boundary.
 
 ## Repository identity, access, and storage
 
@@ -37,7 +38,9 @@ the Cell. Its SQLite database is the transaction boundary. [Catalog record](../s
 Crab explicitly prepares a pending repository's Cell before catalog readiness.
 Serving nodes prepare new repositories through the active Cellar runtime.
 Offline CLI commands start an object-durable maintenance node and wait for
-its lease to expire after shutdown. Before installing a
+its lease to expire after shutdown.
+
+Before installing a
 catalog revision or opening public traffic at startup, the server verifies the
 ready Repository Cells. An absent collaboration schema on a ready repository is
 an error. Existing schema changes use explicit preparation. [Initializer](../src/cells/initializer.rs),
@@ -61,7 +64,9 @@ each prepared value and commit decision after its LTX state reaches storage.
 A description, topic, or attribute edit uses the repository partition's
 generation and the grant dependencies captured during authorization. A
 single-partition edit commits in that Cell. An edit on a fork also fences the
-upstream row used for its grant. The handler retries with fresh authorization
+upstream row used for its grant.
+
+The handler retries with fresh authorization
 when a dependency changes and keeps the caller's field version. Unrelated
 partition commits can proceed concurrently.
 [Metadata edit](../src/catalog/description.rs),
@@ -75,7 +80,9 @@ partition commits can proceed concurrently.
 
 A rename stages the canonical row and the affected name claims. The old
 address becomes an alias for the same UUID. Claiming an address already used
-as an alias removes that alias in the same decision. A create reserves both
+as an alias removes that alias in the same decision.
+
+A create reserves both
 the canonical name and its storage prefix before Git initialization. Prefixes
 with the same first component share an owner, so a parent prefix cannot race a
 child prefix reservation.
@@ -83,7 +90,9 @@ child prefix reservation.
 For a transaction spanning Cells, Crab prepares the participants at the
 generations it read. A busy or changed participant rejects the prepare. Only
 durable acknowledgement from every participant allows the operation's
-Decision Cell to commit. Readers use the previous values while the outcome is
+Decision Cell to commit.
+
+Readers use the previous values while the outcome is
 pending or aborted. Once the decision commits, readers use the prepared values
 as committed even while the participants are still installing them.
 
@@ -97,6 +106,7 @@ An empty repository reservation prepares the catalog header, the new UUID
 row, the name and prefix claims, and any row losing an alias. All changes to
 namespace ownership or repository count require the header. While holding it,
 the reservation rechecks the generations of the remaining UUID partitions.
+
 This catches a concurrent insert even if it left the header unchanged and
 its row is still awaiting settlement. A mismatch aborts the reservation.
 Concurrent metadata edits preserve namespace ownership and count. A rename
@@ -105,7 +115,9 @@ competing for the same name must acquire the same claim.
 The reservation commits any initial grants and the audit outbox together.
 Once the event is durable, acknowledgement updates the header and affected
 organization audit heads. Publishing the initialized empty repository checks
-its reserved UUID row. Forks, imports and changes such as revoking a grant
+its reserved UUID row.
+
+Forks, imports and changes such as revoking a grant
 across repositories prepare every populated row partition, every changed
 row and the header. Empty, unchanged rows need only a generation recheck
 while the header is held. Inserting the first record requires that header.
@@ -117,8 +129,9 @@ while the header is held. Inserting the first record requires that header.
 
 A name lookup resolves a UUID through the name partition. Request admission
 checks the address, readiness, and current grants on the UUID row. A fork
-read checks the upstream partition and revalidates both generations. Catalog
-listing and startup collect the row generations twice when assembling a new
+read checks the upstream partition and revalidates both generations.
+
+Catalog listing and startup collect the row generations twice when assembling a new
 view. Equal generations across both collects establish a consistent snapshot.
 A warm reader can reuse a previously verified view when its generations
 match. Startup verifies ready Repository Cells, and refresh reuses unchanged
@@ -179,8 +192,9 @@ grants. Cellar resolves live node ownership from the repository UUID.
 the replacement has restored the Cell, a fresh dispatch can reach the new
 owner at the next epoch. Use bounded, receipt-backed replay for eligible
 mutations with uncertain replies. Fail a disconnected upload or download
-stream and let the client restart or use its protocol's resume path. A closed
-peer stream leaves any mutation outcome uncertain. Qualify the owner fence at
+stream and let the client restart or use its protocol's resume path.
+
+A closed peer stream leaves any mutation outcome uncertain. Qualify the owner fence at
 the Git publication boundary as well as the Cell dispatch boundary. The
 publication path must prevent a displaced owner from committing a new ref
 update across takeover. Keep Git's ref leases and publication proofs in force.
@@ -191,10 +205,13 @@ update across takeover. Keep Git's ref leases and publication proofs in force.
 snapshot. A native query confirms the active Repository Cell owner and epoch.
 Named browser and API routes, UUID-addressed discussion attachment downloads,
 smart Git and LFS, and S3 object requests dispatch locally on that owner or relay
-over private mTLS. The receiving node rechecks the UUID, owner proof, original
+over private mTLS.
+
+The receiving node rechecks the UUID, owner proof, original
 credential, and current access. Bodies stream outside the Cell command envelope.
 Git ref transactions record their decision in the Repository Cell before provider
 visibility. LFS checks the admitted owner after staging and before finalization.
+
 Ref leases, conditional writes, and receipts govern materialization and recovery.
 Mirror API requests use their repository UUID for owner dispatch. A scheduled
 mirror sync runs on the owner and uses the same admitted epoch for streamed ref
@@ -208,6 +225,7 @@ ref update, or mirror ref sync stages an immutable capsule under the existing re
 leases. Through the GC writer fences those leases already hold, the publisher
 creates recovery pins in both GC domains. It then asks the Repository Cell to
 authorize that exact capsule under its captured owner epoch.
+
 The decision binds the repository UUID, placement, and ref bases. Symbolic HEAD
 retargeting uses the same decision with the expected HEAD, destination branch,
 and destination OID. After Cellar acknowledges the decision, the provider can
@@ -216,8 +234,9 @@ heads available for recovery.
 
 The active owner scans recovery pins. The next admitted writer also recovers
 pending work before proceeding. Recovery keeps the plan and ref leases while
-it checks existing commitment and repairs the transaction or receipt. The
-Repository Cell records materialization before the publisher releases the
+it checks existing commitment and repairs the transaction or receipt.
+
+The Repository Cell records materialization before the publisher releases the
 pins. A delayed provider CAS can apply an already-decided transaction or lose
 to its recovery. Displaced epochs cannot decide a new transaction. GC waits
 while an unresolved decision can still depend on staged bytes.
@@ -254,7 +273,9 @@ between repository, Git, and organization state.
 
 For example, an issue keeps an author identity and name snapshot in its row, and
 stores assignees by stable actor reference with display snapshots. Crab resolves
-current public presentation through Directory. An issue's type assignment lives
+current public presentation through Directory.
+
+An issue's type assignment lives
 in its Repository Cell and refers to a definition owned by the Organization Cell.
 The API resolves those definitions for presentation. [Issue models](../src/cells/repository/models.rs),
 [Assignment storage](../src/cells/repository/assignments/mod.rs), [Issue-type assignment](../src/cells/repository/issues/issue_type/mod.rs),
@@ -333,6 +354,7 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
 reply and payload digest. The typed client can retry an unavailable mutation
 once with the identical envelope within the original deadline. An HTTP caller
 may lose its reply after the Cell mutation commits, including during enrichment.
+
 The caller repeats the same public `request_id` and original payload. If current
 access and repository state allow the request, the issue submission reservation
 resolves the original number and reads its current record or reports that it

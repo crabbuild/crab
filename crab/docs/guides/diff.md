@@ -4,20 +4,23 @@ Chunk-level diff between two git refs.
 
 ## Synopsis
 
-```
+```text
 crab diff [OPTIONS] <ref1> [ref2] [-- <paths>...]
 ```
 
 ## Description
 
-`crab diff` compares crab-tracked files between two git refs using only
-metadata (file-index and shards). It shows which chunks changed, bytes affected,
-and dedup ratio — all with zero data transfer. Unlike `git diff`, which would
-need to download and reconstruct full files, `crab diff` operates entirely on
-lightweight metadata.
+Compare tracked files using pointer and shard metadata. A remote
+metadata read can still occur. Full file bytes stay in storage.
 
-This is especially powerful for multi-GB files where a traditional diff would be
-impractical.
+```text
+First revision    A   B   C
+Second revision   A   D   C
+                  =   ↑   =
+                    changed
+```
+
+For offset ranges, see the [large-file example](large-file-versioning.md).
 
 ## Arguments
 
@@ -77,7 +80,7 @@ crab diff v1.0 v2.0
 crab diff --stat HEAD~3
 ```
 
-```
+```text
  models/weights.bin    | 423 chunks changed (+312, -111), +1.2 GB
  data/train.bin        | 12 chunks changed (+12, -0), +45 MB
  2 files changed, 435 segments, +1.245 GB delta
@@ -89,7 +92,7 @@ crab diff --stat HEAD~3
 crab diff --name-only v1.0 v2.0
 ```
 
-```
+```text
 models/weights.bin
 data/train.bin
 ```

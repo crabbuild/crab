@@ -1,22 +1,17 @@
 # crab-auth-store
 
-`crab-auth-store` composes the credential contracts from
-[`crab-auth`](../crab-auth/README.md) with the canonical storage abstraction
-from [`crab-storage`](../crab-storage/README.md). It is the narrow adapter to
-use when a caller has resolved credentials and needs a correctly configured
-`Store`.
+Turn credentials or a transfer grant into a scoped `Store`. A grant for
+one repository path must keep that restriction when the client refreshes
+its credentials.
 
-## Why it exists
+| Question | Owner |
+| --- | --- |
+| Which credentials and scopes apply? | [crab-auth](../crab-auth/README.md) |
+| Where can this grant read or stage a write? | [crab-auth-store](src/lib.rs) |
+| How does a request reach the provider? | [crab-storage](../crab-storage/README.md) |
 
-Credential resolution and object-store construction have different ownership:
-auth decides *which* credentials and scopes are valid; storage decides *how*
-to talk to S3, GCS, Azure, or a compatible endpoint. This crate keeps that
-composition in one place, including provider identity, Azure authorization
-forms, scoped read routes, staging write routes, and refresh-on-auth-failure.
-
-Without this boundary, every read, push, and service entry point would need to
-duplicate credential-to-builder conversions and could accidentally widen a
-path-scoped grant.
+For a first change, follow a read through the [managed reader](src/managed_read.rs)
+and check the [managed read tests](src/managed_read_tests.rs).
 
 ## Architecture
 
@@ -59,27 +54,39 @@ when the provider reports refresh is needed; a generic error currently qualifies
 when its message contains both `expired` and `token`. A fresh permission denial
 is returned directly. The wrapper does not provide a background refresh task.
 
+### Select an Azure credential by prefix
+
 Azure split credentials are intentionally accepted only by
 `build_protected_push_store`: read prefixes use their read tokens and the
 exact prepared upload prefix uses the write token. A mismatched prefix is an
 authorization error, not a fallback to a broader store.
 
+### Renew a direct read
+
 For direct reads negotiated with Crab Auth and managed v2 direct reads, the
 origin store and viewer route share one credential generation. Concurrent
 refreshes share the same issuer request and result, including when a waiter
-cancels. A replacement must preserve the provider target, physical view,
+cancels.
+
+A replacement must preserve the provider target, physical view,
 deployment and permissions. If refresh fails, the bound read store requires
 fresh resolution. The same origin refresh works without a viewer grant.
 Viewer renewal starts up to 15 seconds before expiry, using at most half the
-grant's remaining lifetime at capture. This leaves time to use short grants.
+grant's remaining lifetime at capture.
+
+This leaves time to use short grants.
 Online cache readers share the bound store's renewal check. A warm cache can
 reuse verified bytes while its grant is current and retains the captured view.
+
+### Keep the original login identity
 
 Managed grant renewal uses the installed login's original OIDC issuer and
 subject. It refreshes an expiring access token before requesting a new grant.
 The token cache accepts a refresh response only if that login is still current.
 The grant request is issued once. Managed viewer grants cover repository-local
 object families.
+
+### Configure CDN access
 
 The `operator-cdn` feature composes trusted per-repository deployments for
 services that already have independently authorized native storage. It

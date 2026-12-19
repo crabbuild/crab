@@ -22,14 +22,12 @@ Default features are empty. Enable only the surface the caller needs:
 
 ## Read path
 
-```mermaid
-flowchart TD
-    read[CacheKey + origin fetch closure] --> lookup[LocalCache::get_or_fetch]
-    lookup -->|verified hit| bytes[Return verified bytes]
-    lookup -->|miss or corrupt entry| fetch[Fetch and validate origin bytes]
-    fetch -->|fetch or validation failure| error[Return error]
-    fetch -->|valid| publish[Attempt local publication]
-    publish -->|stored or cache write failed| bytes
+```text
+LocalCache::get_or_fetch(key, fetch)
+  ├─ Verified hit → return bytes
+  └─ Miss or corrupt entry → fetch from origin
+       ├─ Fetch or validation failed → return error
+       └─ Verified → try local write → return verified bytes
 ```
 
 - Chunks, shards, and xorbs use content identities. Manifests use names and
@@ -46,6 +44,8 @@ flowchart TD
 - Manifest body/ETag publication is not an atomic pair. Logical manifest and
   stage-content validation belongs to the caller.
 
+### Store packs and LFS files
+
 Native Git packs use file-only `put_git_pack_file` and
 `copy_git_pack_if_present`, keyed by plain BLAKE3 under `git-packs/aa/<hash>`.
 Fills use bounded streaming rather than whole-pack `Bytes`. Hits verify length
@@ -57,21 +57,29 @@ Complete LFS objects use `lfs/aa/<sha256>` and the same root catalog, budget,
 temporary journal, leases and cleanup. `begin_lfs_fill` streams and checks exact
 size/SHA-256 before publication. `open_lfs_file` captures a private descriptor;
 the consuming LFS reader must verify complete identity and delivered ranges.
+
 It releases its verification descriptors before `finish` retires the read.
 Neither a matching filename nor a size check establishes a verified hit.
 LFS storage is disposable retention, not an offline pin or an origin receipt.
+
+### Reserve and publish a fill
 
 Fills reserve capacity and publish
 privately through the shared catalog. Before writing payload bytes, reserved
 files durably record their exact temporary identity before exposing a writer.
 Saved root budgets use the same FULL WAL synchronization policy; disposable
-accounting retains NORMAL synchronization. The private publication owner flushes
+accounting retains NORMAL synchronization.
+
+The private publication owner flushes
 file contents before rename and the captured parent afterward. Parent creation,
 unlink and journal retirement after observed absence also require directory
 flushes. HTTP completion keeps exact journal authority for `responses/` scratch
-until its final handle closes. Full filesystem power-loss recovery
-remains a separate qualification gate.
-The family participates in stats,
+until its final handle closes.
+
+### Recovery limits
+
+Full filesystem power-loss recovery
+remains a separate qualification gate. The family participates in stats,
 health, prune, verification, and cleanup. Git structure, sidecars, visible
 object closure, and authorization are reader responsibilities.
 
@@ -137,6 +145,8 @@ Payloads live under `namespaces/<64-hex>/` and share one root catalog, budget an
 lease authority. `clean_cache` traverses those fixed layouts under the captured
 root, retaining unknown siblings, databases and workspaces. Range handles and
 maintenance receive that same explicit catalog owner.
+
+### Set a retention budget
 
 `CacheCatalog::set_retention_budget` persists the host-root limit. Each admission
 and maintenance pass combines it with its caller ceiling; zero stops new

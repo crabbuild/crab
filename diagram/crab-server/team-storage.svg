@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 368" role="img" aria-labelledby="title description">
+  <title id="title">How a team shares one storage root</title>
+  <desc id="description">The TLS edge routes requests to Crab Server replicas. Each replica uses the same identity provider and durable storage root.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="368" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">How a team shares one storage root</text>
+  <rect x="26" y="70" width="216" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="134" y="100">Clients</text>
+  <text class="note" x="134" y="124">Browser, Git, LFS, CI</text>
+  <rect x="293" y="70" width="208" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="397" y="100">TLS edge</text>
+  <text class="note" x="397" y="124">Load balancer</text>
+  <rect x="553" y="70" width="279" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="692" y="100">Crab Server</text>
+  <text class="note" x="692" y="124">3+ replicas on Kubernetes</text>
+  <path d="M242 106H288" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M501 106H548" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="26" y="180" width="216" height="72" rx="9" fill="#3c3023" stroke="#fbbf24"/>
+  <text class="label" x="134" y="210">Identity provider</text>
+  <text class="note" x="134" y="234">OIDC sign-in</text>
+  <path d="M693 142V216H247" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="293" y="252" width="539" height="92" rx="10" stroke="#c4b5fd" fill="#292548"/>
+  <text class="label" x="562" y="286">Shared object storage</text>
+  <text class="note" x="562" y="317">Catalog   •   Sessions and Git tokens   •   Repositories</text>
+  <path d="M693 216V247" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+</svg>

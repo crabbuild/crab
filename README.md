@@ -88,14 +88,31 @@ for other platforms. [CLI and server releases](RELEASING.md) use separate tags.
 
 ## Development
 
-| Area | Start here |
+New to Crab? Follow a file from the demo repository to the code that displays it.
+
+```text
+Open crab/hello in the browser
+  └─ Select a file
+       ├─ React asks for file-preview
+       ├─ Crab Server checks access and returns a commit
+       └─ The viewer reads that revision for the preview
+```
+
+1. [Start the demo](#try-crab-server-locally) and open a file. Look for
+   `file-preview` in the browser's Network panel.
+2. Find the request in [FileView](packages/ui/src/features/repository/files/index.tsx).
+   Compare the response with the [server preview tests](crates/crab-server/src/api/tests/preview.rs).
+3. Change a label locally and follow the [UI development guide](packages/ui/README.md#development)
+   to see it in Vite.
+
+| If you want to change… | Start with |
 | --- | --- |
-| Crab Server | [Build from source](crates/crab-server/README.md#from-source) and [server architecture](crates/crab-server/docs/architecture.md) |
-| Web UI | [Run the React app](packages/ui/README.md#development) or [find the owning component](packages/ui/README.md#ownership) |
-| Desktop | [Build the Electron app and Rust sidecar](packages/desktop/README.md#build) |
-| Crab CLI | [CLI development and local testing](crates/crab-cli/README.md#development) |
-| Shared Rust crates | [Architecture and ownership](crab/docs/architecture/README.md) |
-| Website and published docs | [Web project](packages/web/README.md) |
+| Sign-in, APIs or Git hosting | [Server build](crates/crab-server/README.md#from-source) and [request routing](crates/crab-server/docs/architecture.md) |
+| Browser behavior | [UI ownership](packages/ui/README.md#ownership) |
+| Desktop app | [Electron and the Rust sidecar](packages/desktop/README.md) |
+| CLI commands | [Development and local tests](crates/crab-cli/README.md#development) |
+| File storage and reads | [Metadata](crates/crab-metadata/README.md), [reconstruction](crates/crab-read/README.md) and [crate map](crab/docs/architecture/README.md) |
+| Website or published docs | [Web project](packages/web/README.md) |
 
 ## Contributing
 

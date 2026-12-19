@@ -4,6 +4,8 @@ For Git LFS over HTTP, see [Crab Server Git access](../../../crates/crab-server/
 This guide describes direct object storage through the CLI. See the
 [Git LFS commands](../guides/lfs.md) for configuration and usage.
 
+![Git holds a small pointer. The LFS object holds the corresponding payload.](../../../diagram/crab-lfs/pointer.svg)
+
 ## Contents
 
 - [1. Overview](#1-overview)
@@ -69,7 +71,7 @@ crab-native pointers (`filter=crab`, Blake3) and LFS pointers
 
 ## 2. Key Architectural Difference: Serverless LFS
 
-```
+```text
 Official git-lfs:
 ┌──────┐     ┌──────────────┐     ┌─────────────────┐
 │  Git │────►│  git-lfs     │────►│  LFS Server     │────► Object Storage
@@ -107,7 +109,7 @@ the version line prefix of existing pointers.
 
 ### LFS Pointer Format (spec v1)
 
-```
+```text
 version https://git-lfs.github.com/spec/v1
 oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393
 size 12345
@@ -122,7 +124,7 @@ size 12345
 
 ### Crab Pointer Format (existing)
 
-```
+```text
 version https://crab.build/spec/v1
 file-hash 7c1f2a3b4d5e6f...  (blake3, 64 hex chars)
 size 10737418240
@@ -131,7 +133,7 @@ shard-hint a1b2c3d4...  (optional)
 
 ### Detection Logic
 
-```
+```text
 classify(blob: &[u8]) → PointerKind
 
   1. If blob > 1 KB → NotAPointer (fast reject)
@@ -154,7 +156,7 @@ classify(blob: &[u8]) → PointerKind
 LFS objects live in a dedicated namespace within the same object store
 bucket used for xorbs and shards:
 
-```
+```text
 {prefix}/lfs/objects/{oid[0:2]}/{oid[2:4]}/{oid}
 ```
 
@@ -165,7 +167,7 @@ performance issues on object stores with prefix-based listing.
 
 Local LFS objects mirror the remote layout under `.git/lfs/`:
 
-```
+```text
 .git/lfs/
 ├── objects/
 │   ├── ab/
@@ -195,14 +197,14 @@ The existing crab filter-process (`git filter protocol v2`) is extended
 to handle LFS-tracked files natively. The routing decision is based on
 `.gitattributes`:
 
-```
+```text
 *.bin    filter=lfs diff=lfs merge=lfs -text     ← LFS path (SHA-256)
 *.sft    filter=crab diff=crab merge=crab  ← Crab path (Blake3 + CDC)
 ```
 
 ### Clean (git add)
 
-```
+```text
 Working Tree File (e.g. weights.bin, 500 MB)
     │
     ▼  Git sends content to filter-process ("clean" command)
@@ -226,7 +228,7 @@ Working Tree File (e.g. weights.bin, 500 MB)
 
 ### Smudge (git checkout)
 
-```
+```text
 Pointer Blob from Git ODB
     │
     ▼  Git sends content to filter-process ("smudge" command)
@@ -255,7 +257,7 @@ JSON lines on stdin/stdout.
 
 ### Protocol Flow
 
-```
+```text
 ┌──────────┐                              ┌─────────────────────────┐
 │  git-lfs │  stdin/stdout JSON lines     │  crab                   │
 │  client  │◄────────────────────────────►│  lfs-transfer-agent     │
@@ -295,7 +297,9 @@ The installed transfer agent sets `lfs.customtransfer.crab.concurrent=true`,
 so Git LFS distributes object transfers across up to
 `lfs.concurrenttransfers` Crab processes. Each process handles its protocol
 requests serially, as required by the custom-transfer contract, while each
-object uses bounded multipart part concurrency. A configured transfer
+object uses bounded multipart part concurrency.
+
+A configured transfer
 bandwidth cap and per-process byte budget are enforced by the coordinator.
 Setting the custom-agent option to `false` selects one Crab process; standard
 Git LFS still sends that process one object at a time, so this mode is useful
@@ -314,7 +318,9 @@ boundaries.
 ### Resume for Large Objects
 
 Uploads stream through 8 MiB multipart parts with at most four parts in flight,
-and downloads stream into a unique temporary file. Retries are bounded and
+and downloads stream into a unique temporary file.
+
+Retries are bounded and
 restart the current object transfer; the standalone agent does not persist
 multipart upload IDs or download offsets across process restarts. This keeps
 the direct profile provider-neutral and bounded, while cross-process resume
@@ -331,7 +337,7 @@ by comparing local and remote state, then drives concurrent transfers.
 
 ### Push Flow
 
-```
+```text
 git push
     │
     ▼  pre-push hook fires
@@ -353,7 +359,7 @@ git push
 
 ### Fetch Flow
 
-```
+```text
 crab lfs fetch [--include *.bin] [--exclude docs/*]
     │
     ├── Walk reachable commits from HEAD (or --all / --recent)
@@ -387,7 +393,7 @@ cloud storage, managed via compare-and-swap (CAS).
 
 ### Lock Storage
 
-```
+```text
 Path:    {prefix}/lfs/locks/{blake3-hash-of-filepath}
 Payload: { "path": "models/large.bin",
            "owner": "user@example.com",
@@ -401,7 +407,7 @@ avoids special characters in object store paths.
 
 ### Lock Lifecycle
 
-```
+```text
 User A                              S3                          User B
 ───────                             ──                          ───────
 
@@ -435,7 +441,9 @@ warns the user and requires `--force` to proceed.
 Direct repositories use `crab lfs` commands. The standalone custom-transfer
 protocol covers uploads and downloads. Hosted repositories expose the Git LFS
 File Locking API through `crab-server`. Direct LFS lock changes acquire the
-same repository lease as hosted publication. If renewal fails, subsequent
+same repository lease as hosted publication.
+
+If renewal fails, subsequent
 conditional writes are refused. An already submitted write finishes before
 the caller returns. Forced unlock by ID rechecks
 that ID before writing the release tombstone.
@@ -451,7 +459,7 @@ and non-LFS-tracked files, using gitoxide for tree rewriting.
 
 Converts large files to LFS pointers:
 
-```
+```text
 crab lfs migrate import --include "*.bin" [--everything]
 
 For each reachable commit:
@@ -468,7 +476,7 @@ For each reachable commit:
 
 Converts LFS pointers back to regular files:
 
-```
+```text
 crab lfs migrate export --include "*.bin"
 
 For each reachable commit:
@@ -484,7 +492,7 @@ For each reachable commit:
 
 Analyzes the repository without modifying anything:
 
-```
+```text
 crab lfs migrate info [--above 10mb] [--include "*.bin"]
 
 Output:
@@ -494,7 +502,7 @@ Output:
 
 ### Crab ↔ LFS Conversion
 
-```
+```text
 crab lfs migrate import --from-crab --include "*.sft"
   → Converts crab pointers (Blake3) to LFS pointers (SHA-256)
   → Updates .gitattributes: filter=crab → filter=lfs
@@ -625,7 +633,9 @@ One `rev-list --objects` traversal feeds the same bounded, checksum-verifying
 batch reader as other LFS discovery. Historical promised blobs may be fetched;
 publication and mirror inspection retain local-only access. Git's reported
 object name is only a display hint (possibly empty or newline-normalized),
-not a canonical path or complete alias list. Unnamed reachable pointer blobs
+not a canonical path or complete alias list.
+
+Unnamed reachable pointer blobs
 are included. Bulk fetch has no path filtering: explicit include/exclude and
 recent flags conflict with `--all`, and configured include/exclude paths do
 not narrow it. Default/recent fetch and pull retain path-preserving tree scans.
@@ -636,7 +646,9 @@ budgets and conflicting pointer sizes fail before LFS payload transfers.
 verified batch reader, with local-only Git object access. With no explicit
 refs, upload roots are local branches and tags (`--branches --tags`), not
 fetch's broader `--all` scope. Remote-only and detached histories require
-explicit operands. Replaced and deleted versions are included; missing
+explicit operands.
+
+Replaced and deleted versions are included; missing
 promised blobs fail without fetching from a source remote. The operation
 owns both root selection and access policy, preventing upload from inheriting
 fetch's transport permission. A bounded OID/size inventory rejects conflicting
@@ -665,7 +677,9 @@ Recent commit selection resolves each requested revision to one commit before
 walking its history. Each tip supplies its own cutoff; prune adds
 `lfs.pruneoffsetdays` only when the commit window is enabled. One streamed
 topological walk visits shared ancestry once, propagating the widest applicable
-cutoff to each parent. Pending graph entries and deduplicated results share
+cutoff to each parent.
+
+Pending graph entries and deduplicated results share
 the existing scan budget; each input record is bounded separately. Missing selected
 revisions, malformed timestamped commit records and cancelled Git queries
 fail rather than returning an incomplete successful selection.
@@ -674,7 +688,9 @@ Fetch scans current selected trees, then the old sides of changes in the
 selected recent commits. The previous blob is included even when its parent
 commit predates the cutoff. A non-recursive raw Git log emits NUL-framed old
 object IDs and paths; the shared bounded batch reader verifies the actual
-blob bytes before interpreting pointers. No patch-text pointer parser or
+blob bytes before interpreting pointers.
+
+No patch-text pointer parser or
 whole-parent-tree scan is used. Each merge parent is compared separately;
 rename heuristics and content transforms are disabled. Display settings cannot
 silently suppress merge parents. Historical aliases remain distinct until
@@ -688,7 +704,7 @@ qualification; fetch's previous-object proof does not certify prune safety.
 
 ### Configuration Precedence
 
-```
+```text
 Highest priority:
   1. Environment variables (GIT_LFS_*)
   2. Git config (local → global → system, including Git-managed includes)
@@ -704,7 +720,7 @@ writes or prune deletion outside the repository's Git directory.
 
 ### Transfer Agent Config (set by `crab lfs install`)
 
-```
+```text
 [filter "lfs"]
     clean = /path/to/crab lfs clean
     smudge = /path/to/crab lfs smudge
@@ -724,7 +740,7 @@ writes or prune deletion outside the repository's Git directory.
 
 After LFS operations, the remote object store contains:
 
-```
+```text
 s3://{bucket}/{prefix}/
 │
 ├── xorbs/                          ← crab chunk aggregates
@@ -824,7 +840,7 @@ before Crab deletes the local copy; missing remote objects are kept locally.
 
 ### Transfer Size Comparison (2 GB File)
 
-```
+```text
                         git-lfs         crab (LFS mode)    crab (native mode)
 First push:             2.0 GB          2.0 GB               ~1.2 GB (zstd compressed)
 10% changed (update):   2.0 GB          2.0 GB               ~200 MB (only changed chunks)
@@ -843,7 +859,7 @@ Blake3/size, and byte-identical reconstruction from local Crab staging.
 
 ### Setup
 
-```
+```text
 $ crab lfs install
   → sets filter.lfs.clean = /path/to/crab lfs clean
   → sets filter.lfs.smudge = /path/to/crab lfs smudge
@@ -861,7 +877,7 @@ $ crab lfs track "*.safetensors"
 
 ### Add and Commit
 
-```
+```text
 $ cp ~/models/llama-7b.safetensors .
 $ git add llama-7b.safetensors
 
@@ -877,7 +893,7 @@ $ git commit -m "add llama-7b model"
 
 ### Push
 
-```
+```text
 $ git push origin main
 
   pre-push hook fires:
@@ -894,7 +910,7 @@ $ git push origin main
 
 ### Clone (Another Machine)
 
-```
+```text
 $ git clone crab://bucket/repo
   → clones git objects (commits, trees, LFS pointers)
   → filter-process smudges LFS pointers:
@@ -912,7 +928,7 @@ $ crab lfs pull --include "*.safetensors"
 
 ### Lock and Edit
 
-```
+```text
 $ crab lfs lock llama-7b.safetensors
   → CAS-creates lock record in s3://bucket/repo/lfs/locks/{hash}
   → "Locked llama-7b.safetensors"

@@ -1,15 +1,17 @@
 # Cache Service Implementation
 
-This is the internal engineering reference for the Crab cache service. Public
-operator-facing docs live under `packages/web/content/docs/cli/cache-service/` and
-should avoid source paths and implementation details.
+Trace a read from [the client wrapper](../../../crates/crab-cache-store/src/lib.rs)
+to [the HTTP handlers](../../../crates/crab-cache-server/src/handlers.rs).
+For deployment, start with the [operator guide](../../deploy/cache-service/README.md).
+
+![Immutable reads can hit the cache. Mutable reads and repository writes go to the origin in strict mode.](../../../diagram/crab-cache-mechanism/routes.svg)
 
 ## Source Map
 
 | Area | Source | Notes |
 |------|--------|-------|
 | Client HTTP API | `crates/crab-cache/src/cache_client/mod.rs` | Calls `/v1/health`, `/v1/{path}`, and `/v1/dedup/query`. |
-| Client store wrapper | `crates/crab-cli/src/cache/caching_store.rs` | Routes immutable reads through local cache, remote cache service, then origin. |
+| Client store wrapper | `crates/crab-cache-store/src/lib.rs` | Routes immutable reads through local cache, remote cache service, then origin. |
 | Path classification | `crates/crab-cache/src/path_class.rs` | Shared immutable/mutable path contract for client and service. |
 | Active probe | `crates/crab-cache/src/active_probe.rs` | Shared cache-service readiness probe used by `crab doctor` and onboarding. |
 | Server bootstrap | `crates/crab-cache-server/src/server.rs` | Opens the cache database, rebuilds dedup index, starts HTTP server. |
@@ -82,10 +84,13 @@ The response partitions the request by input index:
 
 `xorb_hash` uses the canonical `MerkleHash::hex()` form used by
 `.crab/xorbs/{first-two-hex}/{hash}` object paths. `chunk_index` is the chunk's ordinal
-position inside the xorb metadata, not a byte offset. The service only returns
+position inside the xorb metadata, not a byte offset.
+
+The service only returns
 a chunk in `known` after the referenced xorb is present in the local cache, the
 cached xorb parses with the expected aggregate xorb hash, and the referenced
 chunk index, hash, and uncompressed length match the xorb metadata and payload.
+
 Indexed chunks without this local cache proof are returned in `unknown`, so
 clients repack them instead of trusting index-only entries. Push treats every
 `cache_verified` response as a candidate: before shard metadata references an
@@ -125,7 +130,9 @@ Versioned SlateDB metadata paths:
 
 Xorb and shard identities must be 64 hex characters. Pack names can be
 non-hex; the cache store derives an internal storage ID from object type plus
-URL pack name. SlateDB metadata is keyed by a hash of the full object-store
+URL pack name.
+
+SlateDB metadata is keyed by a hash of the full object-store
 path and stored as generic metadata, not as the removed Crab `/file-index`
 object type. Directory/list discovery under `file_index_db` and
 `chunk_index_db` stays mutable and goes to origin.
@@ -302,21 +309,38 @@ reading the shared chunk index.
 
 ## Verification Commands
 
-```bash
-cargo test -p crab-cli --lib cache_service
-cargo test -p crab-cache --lib active_probe::tests
-cargo test -p crab-cli cache:: --lib
-cargo test -p crab-cli --lib cmd::doctor::tests
-cargo test -p crab-cache-server --lib preflight::tests
-cargo test -p crab-cache-server --test cache_service_integration
-cargo test -p crab-cache-server --test cache_server_preflight_cli
-cargo check -p crab-cache-server --bin crab-cache-server
-python3 scripts/e2e/run_cache_service_mtls_smoke.py
-python3 scripts/e2e/run_cache_service_rustfs_smoke.py
-python3 scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report <report.json>
-CACHE_SERVICE_RUSTFS_REPORT=<report.json> make cache-service-verify-smoke-report
-crab-cache-server evidence verify --report <report.json> --json
-crab-cache-server evidence summarize --report <report.json> --json
+Run from the repository root. Start with the component you changed.
+
+```sh
+cargo test -p crab-cli --locked --lib cache_service
+cargo test -p crab-cache --locked --lib active_probe::tests
+cargo test -p crab-cli --locked --lib cache::
+cargo test -p crab-cli --locked --lib cmd::doctor::tests
+cargo test -p crab-cache-server --locked --lib preflight::tests
+cargo test -p crab-cache-server --locked --test cache_service_integration
+cargo test -p crab-cache-server --locked --test cache_server_preflight_cli
+cargo check -p crab-cache-server --locked --bin crab-cache-server
+```
+
+### Run the service tests
+
+Use an isolated test deployment. Check [the cache service workflow](../../../.github/workflows/cache-service.yml)
+for binary paths and prerequisites.
+
+```sh
+python3 crab/scripts/e2e/run_cache_service_mtls_smoke.py
+python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py
+```
+
+### Check a saved report
+
+Set `REPORT` to the absolute path of the RustFS report.
+
+```sh
+python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report "$REPORT"
+CACHE_SERVICE_RUSTFS_REPORT="$REPORT" make -C crab cache-service-verify-smoke-report
+crab-cache-server evidence verify --report "$REPORT" --json
+crab-cache-server evidence summarize --report "$REPORT" --json
 ```
 
 For end-to-end verification, start a real object-store origin, start

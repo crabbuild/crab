@@ -3,9 +3,15 @@
 Export one resolved Crab snapshot as raw, materialized files in object
 storage.
 
+```text
+Repository + revision → select paths → materialize raw files
+                                         ↓
+                                 destination prefix
+```
+
 ## Synopsis
 
-```
+```text
 crab export <repo> --to <raw-url> [paths...]
 crab export --from <repo> --to <raw-url> [paths...]
 
@@ -34,7 +40,7 @@ not Git history, packs, Crab pointer files, or a Crab repo backup.
 
 Exported object names preserve repo-relative paths:
 
-```
+```text
 repo path:  crab/large-files/model.bin
 --to:       s3://crab/export-demo/
 object:     s3://crab/export-demo/crab/large-files/model.bin

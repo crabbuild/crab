@@ -15,15 +15,11 @@ private to one operating-system user.
 
 ## How the Cache Works
 
-```mermaid
-flowchart LR
-    A["crab hydrate 'model.bin'"] --> B{Chunks in cache?}
-    B -->|Yes| C["Read from disk"]
-    B -->|No| D["Read from remote"]
-    D --> E["Verify data"]
-    E --> F
-    E --> G["Cache reusable ranges when possible"]
-    C --> F["Reconstruct file"]
+```text
+crab hydrate model.bin
+  ├─ Cache hit  → read local chunks → reconstruct file
+  └─ Cache miss → fetch and verify  → reconstruct file
+                       └─ Cache reusable ranges when possible
 ```
 
 Cached xorbs and shards are content-addressed and verified before use. Decoded

@@ -5,10 +5,13 @@ and repository UI features.
 
 Crab Server can serve Apache Iceberg tables from its repositories. Engines use
 the standard Iceberg REST catalog and Crab's S3 interface, and each catalog
-commit is a Git commit. A branch therefore isolates table writes, a pull
+commit is a Git commit.
+
+A branch therefore isolates table writes, a pull
 request promotes tables together with the code that produced them, and a tag
 reproduces both. This document records the design, the reasons for each
-decision, and the delivery milestones. It builds on
+decision, and the delivery milestones.
+It builds on
 [multi-tenant S3 access](crab-server-s3.md).
 
 ## Preview status
@@ -16,10 +19,13 @@ decision, and the delivery milestones. It builds on
 The preview serves one workflow: an engine creates a table on a branch,
 appends to it, and reads any snapshot, and every catalog change is a Git
 commit on that branch. It needs `[s3]`; without it the catalog answers 404.
+
 It is not for production data. See the [parity assessment](iceberg-parity.md)
 for engine coverage, operational limits, and proposed release criteria.
 The [native SQL preview](iceberg-query.md#native-worker-preview) runs bounded
-joins at one Git commit in a separate DataFusion process. It requires a
+joins at one Git commit in a separate DataFusion process.
+
+It requires a
 signed-in repository admin or direct member with a compute grant and current
 table access. The server launches its own executable
 as the worker.
@@ -160,7 +166,9 @@ spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
 Use a trusted SQL file that returns one row per violation, for example
 `SELECT id FROM crab.analytics.sales WHERE id IS NULL`. The checker requests
 a single constant if a violation exists. A scheduled runner can collect
-the JSON status, SQL digest and elapsed milliseconds from stdout. Exit 0
+the JSON status, SQL digest and elapsed milliseconds from stdout.
+
+Exit 0
 means pass, 2 indicates a violation on a completed check, and an engine
 exception fails the job. Command-line errors also exit 2, so require the
 JSON status. Keep SQL and exception logs restricted to operators.
@@ -178,6 +186,7 @@ Trino uses the coordinator's preconfigured Crab catalog. Install the
 workflow's Trino client and provide `TRINO_JWT` from the operator's secret
 store. Use a read-only identity and HTTPS. Schedule these commands in an
 external scheduler with concurrency one, a timeout and a scan budget.
+
 Even a one-row violation check may read the full selected snapshot.
 Crab does not install a timer or run operator jobs with browser credentials.
 
@@ -193,7 +202,9 @@ progress is disabled. On a conflict, inspect the new snapshot before retrying.
 Use fully qualified names such as `crab.analytics.sales` in one trusted SQL
 statement. Omit `--explain` to execute and display up to 1,000 rows. The
 operator controls Spark resources and cancellation. SQL executes with the
-operator's privileges and can change data. Never route untrusted browser SQL
+operator's privileges and can change data.
+
+Never route untrusted browser SQL
 to this entry point. For large scans review Iceberg's
 [planning options](https://iceberg.apache.org/docs/latest/configuration/)
 and compare selected file counts with an unfiltered scan at the same snapshot.
@@ -208,15 +219,19 @@ scans across branch updates. Spark owns task assignment and retries.
 Use the [native query fixture](iceberg-query.md#reproducing-the-integrated-check)
 on a fresh disposable server, replacing `native-query` with `distributed-query`.
 This starts two local executor JVMs with one core each and checks actual
-executor IDs in the scan stage. The fixture reads 16 partitions at the
+executor IDs in the scan stage.
+
+The fixture reads 16 partitions at the
 snapshot after a v3 delete and excludes an insert made after that snapshot.
 It exercises the operator path. The separate
 [native check](iceberg-query.md#native-distributed-execution) exercises
 DataFusion on up to four Crab replicas.
+
 The engine gate exercises a one-partition selection across 34 files, a
 delete-bearing rewrite with stable row identity and a nested decimal join.
 For spatial values the gate uses [Iceberg's Avro mapping](https://iceberg.apache.org/spec/#avro)
 to check geometry and geography WKB bytes through Java file planning.
+
 Spark SQL support for these types and spatial predicate evaluation remain open.
 
 Admitted catalog mutations, maintenance, credential issuance, REST table loads
@@ -307,20 +322,13 @@ branch is read unchanged on every branch and tag that inherits it.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Engine["Spark · Trino · PyIceberg · DuckDB"]
-    Catalog["Iceberg REST catalog<br/>/api/iceberg"]
-    Files["S3 listener<br/>table storage buckets"]
-    Publish["Native Git publication"]
-    Store["Repository storage"]
-
-    Engine -->|Load and commit tables| Catalog
-    Engine -->|Write and read table files| Files
-    Catalog -->|Write metadata files| Store
-    Catalog -->|Advance the branch| Publish
-    Files -->|Create-only objects and byte ranges| Store
-    Publish -->|Pointer commit| Store
+```text
+Spark, Trino, PyIceberg or DuckDB
+  ├─ Load or commit a table → /api/iceberg
+  │    ├─ Write metadata files → repository storage
+  │    └─ Publish Git pointer commit → advance branch
+  └─ Read or write files → S3 table bucket
+       └─ Create-only writes and range reads → repository storage
 ```
 
 The catalog and the S3 listener share the server's repository admission
@@ -362,7 +370,9 @@ branch.
 `GET /v1/config?warehouse=...` resolves the warehouse and returns a `prefix`
 that binds the repository UUID and the full ref name, so a running engine
 survives a repository rename. The prefix uses only letters, digits, `-`, `_`,
-and `.`, because clients differ in how they encode it into request paths. A
+and `.`, because clients differ in how they encode it into request paths.
+
+A
 catalog that is configured with a repository's earlier name resolves through
 the catalog's retained name claims, which recheck the account's grant
 (`crates/crab-server/src/server/repository_route.rs:17`). Engines configure
@@ -485,7 +495,9 @@ Multipart uploads reuse the listener's upload store
 (`crates/crab-server/src/s3/multipart.rs`). PyArrow can stream concurrent
 parts without a declared length. Each such part reserves local disk as it
 arrives, rounded up to the next MiB. Upload quota still reserves the full
-part limit until the length is known. Completion reads the parts
+part limit until the length is known.
+
+Completion reads the parts
 back and writes them as one object, so a large data file is written twice.
 Milestone 1 measures that against passing parts through to the backing
 store's own multipart upload, and picks one.
@@ -499,7 +511,9 @@ store. Keys are stored exactly as sent. Partition segments such as
 Writes require repository write access, capped by the key's scope, and the
 organization's S3 policy. They also require that the repository is neither
 archived nor a read-only mirror. Publication enforces those two for every ref
-update (`crates/crab-server/src/git/receive/publish.rs:1753`, `:1762`). Table
+update (`crates/crab-server/src/git/receive/publish.rs:1753`, `:1762`).
+
+Table
 file writes never reach publication, so they check the same state through a
 shared owner. `src/s3/` calls that owner and holds no policy of its own.
 
@@ -513,10 +527,14 @@ Table file traffic gets its own admission. Each branch write publishes a
 commit, and branch writes share four slots across the server
 (`crates/crab-server/src/s3/mod.rs:59`). S3 reads of repository files draw on
 twelve bulk-read slots that other bulk reads share
-(`crates/crab-server/src/server/mod.rs:35`). Both answer `SlowDown` when
+(`crates/crab-server/src/server/mod.rs:35`).
+
+Both answer `SlowDown` when
 full. A table file write publishes nothing, a table file read is one byte
 range, and a single Spark stage issues hundreds of them at once, so table
-files must not draw on those pools. Milestone 1 sizes separate pools from
+files must not draw on those pools.
+
+Milestone 1 sizes separate pools from
 measurement. It also decides whether any replica may serve table reads. Today
 the S3 listener forwards each request to the replica that owns the repository
 (`crates/crab-server/src/s3/mod.rs:115`), which would send every table byte
@@ -622,9 +640,11 @@ Register a table at an unused identifier with its immutable
 location. The server checks that the table owns the metadata file, requires
 `gc.enabled=false`, and verifies referenced files through native publication.
 Registration has create semantics and rejects requests to overwrite a table.
+
 For a table in another catalog, use an engine that can read the source and
 write a new Crab table. Spark CTAS copies a selected snapshot into managed
-storage and commits it to the chosen Crab branch. The imported table starts
+storage and commits it to the chosen Crab branch.
+The imported table starts
 its own snapshot history.
 
 ```sql
@@ -885,7 +905,9 @@ A commit that Crab knows it did not publish never answers 5xx after it is
 admitted. Iceberg Java treats 500, 502, 503, and 504 on a commit as an
 unknown commit state
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java)),
-which fails the job and leaves its files in place. Branch contention
+which fails the job and leaves its files in place.
+
+Branch contention
 therefore answers 409, which clients retry after they reload the table. A 503
 is sent only before admission and always carries `Retry-After`, which Iceberg
 Java's HTTP layer retries on its own
@@ -1023,14 +1045,18 @@ features do.
 A data file written on `dev` and merged to `main` is referenced by both
 branches, by every tag that contains it, and by history. Engine-side snapshot
 expiration and orphan removal see only one branch's metadata, so they would
-delete files that other refs still read. Iceberg's own guard prevents this:
+delete files that other refs still read.
+
+Iceberg's own guard prevents this:
 with `gc.enabled=false`, `RemoveSnapshots` refuses to run, because deleting
 files may corrupt other tables
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/RemoveSnapshots.java)),
 and Spark refuses `DROP TABLE … PURGE`
 ([source](https://github.com/apache/iceberg/blob/main/spark/v4.0/spark/src/main/java/org/apache/iceberg/spark/SparkCatalog.java)).
 lakeFS likewise requires engine expiration and orphan removal to stay
-disabled. The property is advisory, so table storage also refuses every
+disabled.
+
+The property is advisory, so table storage also refuses every
 delete. Engines delete files when they clean up a failed write. Those deletes
 are refused, the files stay until cleanup, and Milestone 2 confirms that each
 engine tolerates the refusal.
@@ -1038,13 +1064,19 @@ engine tolerates the refusal.
 Administrators configure scheduled work in **Tables → Table maintenance**.
 Compaction and snapshot expiration can run together or independently. The
 schedule runs daily on the selected branch, using the repository default when
-no branch is selected. The scheduling account must retain its administrator
+no branch is selected.
+
+The scheduling account must retain its administrator
 grant, and branch rules apply at publication. A Repository Cell lease captures
 the policy, branch, and actor. A replacement worker reconciles the same native
-publication receipt before finishing the run. The repository shows the latest
+publication receipt before finishing the run.
+
+The repository shows the latest
 20 results. The Tables tab refreshes due and running jobs while visible.
 Each server polls up to eight repositories in name order per batch and runs
-maintenance on up to two of them concurrently. Settings bind to the repository's ownership and storage placement.
+maintenance on up to two of them concurrently.
+
+Settings bind to the repository's ownership and storage placement.
 
 - **Snapshot expiration** uses `remove-snapshots` to publish a new table pointer.
   It preserves the head snapshot, every named Iceberg ref, and any longer
@@ -1083,7 +1115,9 @@ maintenance on up to two of them concurrently. Settings bind to the repository's
 Cleanup applies to table storage bound to a Crab Server repository identity.
 Operators need to upgrade every writer replica before running table-aware GC.
 Unmarked tables remain protected until a participating writer records table
-activity. Future qualification covers a persistent traversal index, larger
+activity.
+
+Future qualification covers a persistent traversal index, larger
 compaction groups, partitioned tables, delete-bearing and v3 rewrites, and
 provider-specific safety under replica loss. History windows and administrative
 purge remain design work. Deleting a repository does not purge its storage.
@@ -1197,7 +1231,9 @@ The crate requires arrow `^58.4`,
 parquet `^58.4`, apache-avro `^0.21`, reqwest, and tokio; storage backends
 live in a separate crate that Crab does not need. The workspace already
 builds arrow 55 and 60 and parquet 55 and 59 (`Cargo.lock`), so the server
-would build a third arrow and parquet line. Isolating the dependency in
+would build a third arrow and parquet line.
+
+Isolating the dependency in
 `crab-iceberg` keeps it out of every other crate. The alternative is a Crab
 implementation of the table metadata rules. It avoids the dependency but makes
 Crab responsible for specification conformance across format versions.
@@ -1206,29 +1242,39 @@ The Iceberg Java 1.11 reference, through Spark 4.0.3, wrote an upgraded v3
 table with legacy and lineage snapshots and a Puffin deletion vector.
 Iceberg Rust 0.11 reproduced Java's v2-to-v3 metadata upgrade and parsed
 the same Avro files with matching row ranges and vector location, offset,
-and length. Its metadata builder also implements encryption key updates.
+and length.
+
+Its metadata builder also implements encryption key updates.
 The Rust parser accepted nanosecond timestamps and variant, and refused
 `unknown`, `geometry`, and `geography` in Java-compatible v3 schemas. Crab
 retains the schema JSON for those types.
+
 The Rust manifest reader materializes decoded entries and its file reader reads
 whole files. Crab's publication boundary needs independent limits on Avro
 blocks, expanded bytes, records, and referenced object ranges, even if the
-metadata builder is adopted later. The server keeps its bounded Avro reader
+metadata builder is adopted later.
+
+The server keeps its bounded Avro reader
 and managed-storage policy. Spark covers v3 publication, variant values,
 and historical reads. The gate verifies a v2 position delete carried into a
 v3 vector and checks replacement vectors and row identity after a merge.
+
 A second fixture upgrades a PyIceberg equality delete, reinserts the deleted
 key, adds a vector and verifies current and historical rows after a sorted
 Spark rewrite. Another fixture rewrites Avro as Parquet after a rename,
 integer, float and decimal widening and addition of a defaulted field.
+
 It rejects an attempted initial default change without moving the metadata
 pointer. Iceberg Java reads the new write default. Spark compares live
 values, nulls and lineage, then reads the old snapshot.
+
 DuckDB and Trino query Spark's v3 table with initial
 defaults and deletion vectors, and both engines round-trip a nanosecond
 timestamp. DuckDB applies the write default on insert. Spark 4.0.3 reads the
 initial default for older rows and rejects inserts that omit the defaulted
-column. Encrypted manifest lists require a key manager and bounded decryption
+column.
+
+Encrypted manifest lists require a key manager and bounded decryption
 before dependency validation.
 
 SigV4 verification needs no new dependency. `crab-server` already depends on

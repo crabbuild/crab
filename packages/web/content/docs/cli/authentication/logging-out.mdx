@@ -9,16 +9,71 @@ meta:
 
 # Logging Out
 
-Remove cached storage provider credentials.
+Use storage logout to remove tokens that Crab cached for direct access to
+cloud storage. For an account on a hosted Git service, see
+[Crab Server authentication](/docs/cli/reference/crab-auth).
 
-Run these commands in the repository whose storage credentials you want to clear.
+## Choose the scope
+
+Run this command from the repository you used to sign in. Check the
+provider name and identity before clearing anything.
 
 ```bash
 crab storage auth status
+```
+
+| Goal | Action |
+| --- | --- |
+| Switch accounts for the configured provider | Use the default logout, then sign in with the other account. |
+| Clear all local storage logins in this cache | Use `--all`. You may need to sign in again for several repositories. |
+| End a session on another machine | Use your identity provider's session controls. |
+| Stop using a static credential | Remove it from the [source that supplies it](/docs/cli/authentication/static-credentials). |
+
+A provider login can serve more than one checkout. Changing directories
+selects the repository configuration. It does not create an independent
+login for each repository.
+
+## Sign out of one provider
+
+```bash
 crab storage auth logout
 crab storage auth status
 ```
 
-On a shared machine use `crab storage auth logout --all` to clear all local provider tokens. To invalidate sessions on other devices, revoke them with your identity provider.
+For a provider with a cached token, follow the two steps separately.
 
-See the [`crab storage auth logout` reference](/docs/cli/reference/crab-logout).
+```text
+Configured provider → try issuer revocation
+                        ├─ Success → clear local token
+                        └─ Failure → clear local token
+```
+
+Crab attempts to revoke the refresh token, falling back to the ID token
+when there is no refresh token. If the issuer is unreachable, local
+deletion can still succeed. A successful logout message alone cannot
+confirm that the issuer ended your session.
+
+## Clear all storage logins
+
+**This affects every supported storage provider in the local cache.**
+Check that you intend to clear them all before running the command.
+
+```bash
+crab storage auth logout --all
+```
+
+This path skips issuer revocation. Git configuration, environment credentials
+and unrelated cache entries stay in place.
+
+## Verify the result
+
+Run `crab storage auth status` again in the original checkout. For an
+OIDC provider, expect `Not authenticated`. If you cleared multiple providers,
+repeat the check in a checkout configured for each one.
+
+For static credentials or a provider set to `none`, expect
+`No storage login required`. A remote read may still succeed through the
+environment or provider credential chain.
+
+See the [logout reference](/docs/cli/reference/crab-logout) or
+[sign in again](/docs/cli/authentication/logging-in).

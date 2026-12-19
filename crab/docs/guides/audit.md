@@ -2,6 +2,11 @@
 
 Inspect and verify Crab audit events.
 
+```text
+Inspect events → check digest and sequence → export a record
+crab audit log   crab audit verify
+```
+
 Status: local audit event records, redaction, digest and sequence verification,
 listing, and export are implemented. Release publication, repository recovery
 apply, push, replica promotion, auth token flows, tiering, xorb optimization, and

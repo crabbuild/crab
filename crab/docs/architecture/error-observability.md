@@ -2,11 +2,21 @@
 
 ## Overview
 
-Crab uses a structured error model based on `thiserror` with categorized
-exit codes, a human-readable error catalog, structured tracing, and atomic
-performance counters.
+Start with the error code printed by the CLI. For example, look up
+`CRAB-E0017` without repeating the failed operation.
 
-Source: `crates/crab-cli/src/core/`
+```sh
+crab errors CRAB-E0017
+```
+
+```text
+Typed error → CLI boundary → message and exit code
+                           → structured tracing
+Performance counters       → crab stat perf
+```
+
+See [the error catalog guide](../guides/errors.md) and
+[CLI core](../../../crates/crab-cli/src/core/).
 
 ## Error Type: CrabError
 
@@ -76,7 +86,9 @@ pub enum CrabError {
 Remote Git failures keep their typed source through the shared read diagnostic
 owner, including coalesced reads and close-after-failure wrappers. Verified
 pack/index corruption uses the existing `CRAB-E0020` integrity diagnostic; nested
-origin failures retain their storage/authentication category. Fetch planning and
+origin failures retain their storage/authentication category.
+
+Fetch planning and
 generation use the same conversion across protocol v2, classic, shallow and
 promisor paths. A failed fatal-sideband write cannot replace the original failure
 when Git disconnects. Reporting preserves the existing pkt-line framing phase.

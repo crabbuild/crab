@@ -7,6 +7,10 @@ For deployed components and operational guidance, see
 [Crab Server architecture](../../../crates/crab-server/docs/architecture.md)
 and [deployment](../../../crates/crab-server/deploy/README.md).
 
+For a first pass, follow a [push](#7-push-path) through the
+[ref transaction](#8-reference-transactions), then compare the
+[read path](#9-read-path) with the same revision.
+
 ## Table of Contents
 
 - [1. Overview](#1-overview)
@@ -244,7 +248,9 @@ GitHub's early scaling attempts kept the Rails monolith unchanged and tried to
 make the *filesystem* distributed: NFS (fastest failure), GFS2 (short-lived),
 DRBD (longer-lived, still terrible). Root cause: Git assumes local-filesystem
 semantics — locking, tearing, syncing, fsync ordering — tuned for a laptop,
-with no attention to network behavior. Combined with §3.1's random-access
+with no attention to network behavior.
+
+Combined with §3.1's random-access
 pattern, networked filesystems crawl unless the whole pack set is locally
 cached, and at six-figure repository counts caching everything is impossible.
 
@@ -533,10 +539,14 @@ Design points:
 The referenced immutable commit batch contains the expected prior head
 generation/digest, prior batch ID, and an ordered list of
 `CommittedEntryRef { sequence, operation_fingerprint, entry_id, entry_key }`. Its
-`batch_id` is the Blake3 digest of the exact serialized bytes. This object is
+`batch_id` is the Blake3 digest of the exact serialized bytes.
+
+This object is
 written before CAS; the head update is valid only if those expected prior
 fields still match. After an ambiguous write result, the writer rereads the
-head. A matching `last_batch_id` proves immediate success. If later batches
+head. A matching `last_batch_id` proves immediate success.
+
+If later batches
 already advanced the head, the writer resolves the batch at the attempted
 generation through the batch chain or sealed segment: its candidate ID proves
 success; a different selected candidate proves loss. An unchanged generation
@@ -586,7 +596,7 @@ Per-push cost on the critical path would otherwise be one sequential PUT round
 trip — on busy repositories, PUT latency caps throughput exactly as the source
 warns. Continuity batches:
 
-```
+```text
 push A ─┐
 push B ─┼─► concurrent work: upload A.pack/B.pack/A.entry/B.entry ─┐
 push C ─┘                                                          │
@@ -649,7 +659,7 @@ reused where contracts match, but the two modes do not share a mutable head.
 
 ### 7.2 State machine
 
-```
+```text
  git push
     │
     ▼
@@ -736,7 +746,9 @@ upload handle is released on success, error, cancellation, and timeout — the
 workspace-wide invariant. Concretely: receive-pack child processes are killed
 and reaped; a pre-CAS prepared Git hook is released with abort/non-zero status;
 quarantine directories are removed; and `Store::put` retries are idempotent
-only when existing bytes match the content address. After a won head CAS,
+only when existing bytes match the content address.
+
+After a won head CAS,
 cleanup never pretends to abort global truth: it quarantines the local cache
 for catch-up/rematerialization. No dropped session leaves a repository gate or
 child process behind.
@@ -825,7 +837,7 @@ operation.
 Each replica caches `(head_sequence, head_version_token)` from its last contact
 with the commit head. On any read request:
 
-```
+```text
 replica                        object store
    │  GET continuity/v1/head.json  │
    │  If-None-Match: <cached etag> │
@@ -836,7 +848,7 @@ replica                        object store
    │  → serve read from NVMe       │
 ```
 
-```
+```text
    │  GET continuity/v1/head.json  │
    │  If-None-Match: <stale etag>  │
    │ ─────────────────────────────►│
@@ -891,7 +903,7 @@ is free.
 
 ### 10.2 Gossip datagrams (managed fleet)
 
-```
+```text
 UDP, cluster-scoped, fire-and-forget:
 
 GossipDatagram {
@@ -973,7 +985,7 @@ operate").
 
 ### 11.2 Rendezvous hashing
 
-```
+```text
 score(node, repo) = blake3(node_id || repo_id)   // fixed seed order
 ranked_list(repo) = sort_desc(healthy_nodes, by score)
 preferred_writer(repo) = ranked_list[0]           // soft preference only
@@ -1000,7 +1012,9 @@ monorepos target wide placement, ephemeral repos target 1. The hint tunes
 The healthy-node set comes from the deployment platform's authenticated
 service discovery and health checks (for example, Kubernetes EndpointSlices
 or an equivalent cloud registry). Hints may accelerate convergence but do not
-authenticate membership. Split views are acceptable for correctness:
+authenticate membership.
+
+Split views are acceptable for correctness:
 disagreement can cause duplicate warming, CAS contention, or duplicate
 compaction work, never a divergent commit. Discovery requirements and maximum
 staleness are deployment contracts to qualify, not hard-coded protocol
@@ -1067,7 +1081,7 @@ carries everything: a compaction event is just another entry.
 
 ### 13.2 Preferred-writer execution
 
-```
+```text
 preferred writer (rank-1 node)                follower caches
      │
      ├─ choose cutoff seq C (all committed ≤ C)
@@ -1125,7 +1139,7 @@ triggers converge on the same event path.
 
 A node needing repo R without a local copy:
 
-```
+```text
 1. GET continuity/v1/head.json (§9.2)   → head H, frontier F
 2. GET snapshot at/below F               → base state (or genesis if none)
 3. fetch entries (F, H]; verify chain digests + pack blake3s
@@ -1222,8 +1236,9 @@ into divergence.
 
 All async tasks (gossip listener, batch windows, compaction, catch-up, GC) must
 be cancellation-safe per workspace rules: dropped futures leave no held locks,
-no half-published journal state, no un-reaped children. Group-commit windows
-in particular must treat task cancellation as "this push exits the batch",
+no half-published journal state, no un-reaped children.
+
+Group-commit windows in particular must treat task cancellation as "this push exits the batch",
 never as "batch aborts".
 GC cancellation intentionally leaves its sequenced fence active and resumable;
 it never clears the fence from a drop handler.
@@ -1418,12 +1433,15 @@ cache services are disposable accelerators.
 
 A repository records one authority mode in an immutable, operator-controlled
 mode descriptor. Serving code fails closed if it observes keys from multiple
-authority modes without a completed migration receipt. Migration requires a
+authority modes without a completed migration receipt.
+
+Migration requires a
 separate design with these minimum stages: freeze old writes, capture and
 verify one source snapshot, allocate a new Continuity repository
 identity/prefix (or design a separately versioned cutover pointer), seed
 immutable objects, create its mode descriptor and commit head exactly once,
 switch ingress, verify read-after-cutover, and retain a rollback boundary.
+
 Version 1 never rewrites `authority-mode.json` in place. Dual-write migration
 is rejected because two successful publication points cannot provide one
 linearizable history.
@@ -2219,7 +2237,7 @@ observes that operation or a later one.
 
 ### 26.2 Push — conflict path (two racing writers)
 
-```
+```text
 A: prepare(main@oid1) ──► CAS(head g1→g2) WIN
 B: prepare(main@oid1) ──► CAS(head g1→?)  CONFLICT
 B: abort local prepare → refetch g2 → expected old no longer matches → reject

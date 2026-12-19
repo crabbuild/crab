@@ -1,7 +1,21 @@
 # Repository browser and application APIs
 
-The browser and JavaScript Object Notation (JSON) API share the same authorization, snapshot, publication, and storage contracts. Browser links keep a selected branch for navigation and pin historical pages to a full commit OID.
-The blame view links commit OIDs and subjects to immutable commit details. Its attribution and source panes are separated by a pointer- and keyboard-resizable handle; arrow keys resize incrementally, Home and End select the supported bounds, and double-click restores the default.
+The browser and JavaScript Object Notation (JSON) API share the same
+authorization, snapshot, publication, and storage contracts. Browser links keep
+a selected branch for navigation and pin historical pages to a full commit OID.
+
+The blame view links commit OIDs and subjects to immutable commit details. Its
+attribution and source panes are separated by a pointer- and keyboard-resizable
+handle; arrow keys resize incrementally, Home and End select the supported
+bounds, and double-click restores the default.
+
+| If you need to | Read |
+| --- | --- |
+| Open a tree or find code | [Repository data](#browse-repository-data) and [code search](#search-repository-code) |
+| Bring in a repository | [Git imports](#git-imports) or [forks](#public-and-private-forks) |
+| Inspect large files | [Dataset queries](#discover-and-query-datasets), [previews](#asset-previews) and [downloads](#file-downloads) |
+| Edit files and retry safely | [Repository identity](architecture.md#bind-browser-mutations-to-repository-identity) and [command recovery](#browser-file-command-recovery) |
+| Control publication | [Rulesets](#manage-branch-and-tag-rulesets) and [releases](#create-and-manage-releases) |
 
 ## Scan the browser feature map
 
@@ -68,21 +82,30 @@ is still catching up, `tree-attribution` reads the exact requested paths from
 that persistent index while the recurring background projection continues.
 When path state itself has not been published, the endpoint returns HTTP 202
 with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
-the rendered tree and retries. One page is answered earlier: a maintenance pass
+the rendered tree and retries.
+
+One page is answered earlier: a maintenance pass
 that builds path state from scratch also attributes the default branch's root
 page of 100 entries with one bounded first-parent walk, running beside path
-state so complete readiness does not wait for it. The pass stores the proven
+state so complete readiness does not wait for it.
+
+The pass stores the proven
 page as an immutable object named by that capture's browse-index record, so
 every replica serves it: the producing server at once, others after their
 2-second record probe. Until complete path state replaces the record, the page
 is served with `state: "ready"` only when the reader's own listing has the page's
-commit and exact rows. Other paths, cursors, limits, revisions and later captures
+commit and exact rows.
+
+Other paths, cursors, limits, revisions and later captures
 keep the 202 contract, as does an unreadable page. A request for that page that
 finds this server's pass running waits up to 10 seconds, holding no read
-admission, and reads again once the pass publishes or ends. The browser's first
+admission, and reads again once the pass publishes or ends.
+
+The browser's first
 request after an import therefore usually returns the page instead of a 202.
 Corrupt published metadata returns HTTP 503 and
 starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
+
 Initial builds checkpoint the first 32 verified commits, then checkpoint batches
 of up to 1,024 commits subject to the buffered input threshold. An interrupted
 pass leaves a 202 indexing state and resumes the exact Git generation from its
@@ -91,15 +114,18 @@ durable checkpoint.
 Browse-reader and background source caches share a two-second change probe of
 the capsule root, a stable visible-ref capture and the bounded browse-index
 record. Ref CAS can change without changing the root ETag, and graph/path
-publication can change without moving a ref; both are checked. The projection
-sweep reuses a verified snapshot for as long as a repository has been idle,
+publication can change without moving a ref; both are checked.
+
+The projection sweep reuses a verified snapshot for as long as a repository has been idle,
 from 5 up to 60 seconds. Code-search and dataset followers act only when that
 snapshot names a source they have not finished. Pushes and maintenance on a
-node invalidate its snapshot at once, and browse reads refresh it. A push
-through another replica reaches this node's derived indexes at the sweep's
+node invalidate its snapshot at once, and browse reads refresh it.
+
+A push through another replica reaches this node's derived indexes at the sweep's
 first visit after the window: about a minute with up to 16 repositories, and
-one full sweep cycle once a cycle takes longer than that. Immutable path
-descriptors are verified on source changes, explicit invalidation and expiry of
+one full sweep cycle once a cycle takes longer than that.
+
+Immutable path descriptors are verified on source changes, explicit invalidation and expiry of
 the existing hourly scrub interval. Transport failures retain their source
 error; missing or corrupt path metadata retains the corruption response.
 
@@ -107,17 +133,22 @@ One maintenance worker runs per repository. Completion is retained only when
 the owned index pass verified the complete source and Cell promotion matched
 it. Lease contention or a superseded pass cannot establish completion. Repair
 requests and source changes reopen maintenance; unchanged completed epochs are
-not repeatedly imported between scrubs. Cell reconciliation does not preload
+not repeatedly imported between scrubs.
+
+Cell reconciliation does not preload
 tree rows: tree/blob responses continue through the verified remote Git reader.
 Attribution batches obey both row and serialized-byte limits, preserving raw
 path bytes. Epochs share unchanged path-state layers, so reconciliation imports
 only the layers the Cell does not already hold; see
-[Git browse projection, format 2](browse-projection.md). It streams their
+[Git browse projection, format 2](browse-projection.md).
+
+It streams their
 authenticated nodes, edges and summaries without assembling the complete
 path-state index or reading raw Git commits. Each layer's complete hash and
 physical page closure must validate before the scan finishes. A layer becomes
 ready only when its sealed row counts match. Partial ingestion remains a
 provisional epoch; only sealed layers and a matching source permit promotion.
+
 Maintenance retains the current layer's component dictionary, page audit and
 bounded page cache. It reads and verifies small layers once and decodes their
 pages from the same bytes. Larger layers use a streaming hash pass and bounded
@@ -141,10 +172,13 @@ Root commits compare against an empty tree. Path history follows the exact first
 For a PR comparison, call `changes` with `base`, `rev`, and `merge_base=true`.
 The response includes `base_tip` and `commit` from a single ref capture, plus
 `base`, the effective Git merge base. Pin individual `diff` requests to that
-effective `base` and `commit`. Unrelated histories return 422 `no_merge_base`.
+effective `base` and `commit`.
+
+Unrelated histories return 422 `no_merge_base`.
 When several best ancestors exist, the read selects the lowest object ID for
 stable file and review anchors. Git merge-commit generation requires a single
 best ancestor and asks the author to resolve more complex histories in Git.
+
 Per-file diffs and review anchors resolve the selected path at those commits
 and read its blob-backed content. A mode change counts as a file change even
 when both sides have the same blob ID. The complete change list has its own
@@ -162,7 +196,9 @@ Add qualifiers to the search text to narrow a query. For example,
 `src` and its subdirectories. Bare terms match file contents or paths by default.
 **Search in** can restrict them to one field. Use `repo:owner/name` to select an exact
 repository and `org:` with the organization namespace from the repository
-URL or its UUID. Use `is:fork` for forks and `is:archived` for archived
+URL or its UUID.
+
+Use `is:fork` for forks and `is:archived` for archived
 repositories. For example, `content:retry NOT (is:fork OR is:archived)`
 finds code in active repositories that have no upstream. These filters use
 current repository access. A query containing only filters lists matching file
@@ -172,11 +208,14 @@ paths.
 Use `*` or `?` within one path component and `**` across directories.
 For a root-anchored directory glob, use a leading slash, as in `path:/src/**`.
 Quotes keep wildcards literal and allow spaces, as in `path:"release notes"`.
-Adjacent terms and qualifiers are joined by `AND`. Use uppercase `AND`,
+Adjacent terms and qualifiers are joined by `AND`.
+
+Use uppercase `AND`,
 `OR`, and `NOT`. `NOT` binds first, then `AND`, then `OR`. Parentheses
 group expressions. For example, `(dial OR reconnect) NOT path:tests/` matches
 either term outside the tests directory. Separate terms can match different
 lines in the same file. Quote a phrase to require adjacent words in order.
+
 For mixed queries, `content:` and `symbol:` scope the term they prefix.
 `language:` uses the file extension and accepts C, C++, C#, CSS, Go, HTML,
 Java, JavaScript, JSON, Kotlin, Markdown, PHP, Python, Ruby, Rust, Shell,
@@ -188,7 +227,9 @@ Wrap a pattern in slashes to search with a regular expression. For example,
 `symbol:/^parse_(file|tree)$/` matches definition names, and
 `path:/^src\/.*\.rs$/` matches paths. **Search in** also applies to a bare
 `/pattern/`. Escape a slash inside the pattern with `\/`. Quotes make an
-expression literal. Content expressions see the full UTF-8 file, with
+expression literal.
+
+Content expressions see the full UTF-8 file, with
 match fragments linked to their own lines. Larger highlights are shortened.
 Match case sets the default for content and symbol terms, and an inline
 flag such as `(?-i)` can override the default. The Rust regex engine limits
@@ -201,11 +242,15 @@ optional directory `path`, `kind=any|content|path|symbol` (default `any`),
 (1–40 matching files, default 20), and an opaque `cursor`. It returns
 `{commit, items, scanned, skipped, next}`. Each file carries `path`,
 `path_hex`, `more_lines`, and up to six excerpts with `line`, `before`,
-`matched`, and `after`. Supply the same search parameters with `next`
+`matched`, and `after`.
+
+Supply the same search parameters with `next`
 to continue. A cursor binds the repository UUID, commit, and search filters.
 Subsequent pages use the pinned commit even if the selected branch advances.
 When a query uses `is:archived`, a change to the repository's archive state
-returns 409 `page_changed` on a continuation. Submit the search again to refresh it.
+returns 409 `page_changed` on a continuation.
+
+Submit the search again to refresh it.
 A query accepts up to 512 characters, 24 terms, 12 nested operators,
 and 128 characters per literal.
 Every request checks current repository access before returning any matches.
@@ -213,8 +258,9 @@ Every request checks current repository access before returning any matches.
 A direct page scans up to 128 files in canonical path order. Repository
 search can use the index for the default revision and for symbol queries
 when its tree matches the selected commit. Indexed pages open up to 128
-candidates. Large blobs
-above 256 KiB, binary or invalid UTF-8 data, separately stored Crab or LFS
+candidates.
+
+Large blobs above 256 KiB, binary or invalid UTF-8 data, separately stored Crab or LFS
 content, and files beyond the parser budget are counted as skipped for modes
 that read content. Empty pages can have a continuation. The browser retains
 earlier results when a continuation needs to be retried.
@@ -232,8 +278,9 @@ Open **Search code** from the global header, or **Search organization code**
 from an organization's repository list. Search file contents, paths, or definitions on
 default branches. Use the same qualifiers, exact directory, and **Match case**
 controls as repository search. A continuation binds the full query and the
-current readable repository scope selected by its qualifiers. Results name
-the repository and link to the exact Git commit, file, and matching line.
+current readable repository scope selected by its qualifiers.
+
+Results name the repository and link to the exact Git commit, file, and matching line.
 The workspace search URL preserves the query and filters across reloads and
 can be shared. The recipient searches with their own repository access.
 
@@ -242,11 +289,15 @@ can be shared. The recipient searches with their own repository access.
 and `cursor`. It returns `groups`, `scanned` paths, `skipped` files,
 `verified` content candidates checked against Git, and `next`. Groups carry
 `id`, `owner`, `name`, `commit`, and matching `files`. Path matches use
-the Git tree and have no excerpts. Each page examines up to four repositories
+the Git tree and have no excerpts.
+
+Each page examines up to four repositories
 and returns up to 20 matching files. A Git scan considers up to 32 paths per
 repository. An indexed content or symbol search can consider all indexed paths
 and checks up to 32 candidates per repository. Follow `next` with the same
-parameters, including after an empty page. A repository in progress keeps
+parameters, including after an empty page.
+
+A repository in progress keeps
 the same commit until its scan finishes.
 When a query uses `is:archived`, each page checks current archive settings for
 the repositories it visits. A change to those settings while the page runs,
@@ -257,7 +308,9 @@ An indexed Boolean or regex query examines at most 4,096 path rows per
 repository per page. Follow the continuation even after a page with no
 matches.
 For literals and regular expressions, Crab checks trigrams required by every
-possible match. It derives the required byte runs from the parsed expression,
+possible match.
+
+It derives the required byte runs from the parsed expression,
 including alternation, repetition, inline flags, and Unicode case folding.
 Expressions without required trigrams stay eligible for exact Git verification.
 An unreadable file has unknown content, so a negated content term cannot treat
@@ -268,16 +321,22 @@ current published artifact per repository in object storage. It contains paths
 and separate trigram filters for file text and supported definition names.
 Index construction follows the verified tree and checks each blob's size
 before reconstructing its contents. Eligible objects reuse the packed bytes
-from the size check. Search uses the same bounded read to verify candidates.
+from the size check.
+
+Search uses the same bounded read to verify candidates.
 The indexer parses each page in parallel under the shared Git CPU limit
 and assembles the filters in Git path order.
 Larger files get larger text filters to reduce false positives. An
-index answers only for its exact Git tree. Crab verifies returned paths, text,
+index answers only for its exact Git tree.
+
+Crab verifies returned paths, text,
 and definition locations against Git. During a cold build it makes filters
 once per Git blob and parsing language, even when the file appears at several
 paths. It also reuses filters from the previous tree for incremental builds.
 Short literals and other terms that the
-filter cannot rule out remain candidates. The page reports `indexed_repositories`,
+filter cannot rule out remain candidates.
+
+The page reports `indexed_repositories`,
 `scanning_repositories`, and `limited_repositories`. Crab scans Git while a
 matching index is unavailable or exceeds the artifact or memory limit.
 The server rebuilds the new index format in its own storage slot, so replicas
@@ -292,18 +351,24 @@ The opt-in search corpus test uses pinned snapshots of Next.js, Neovim,
 ripgrep, TanStack Query, and Zod. It publishes their trees with stock Git,
 checks search before and during index builds, and runs four concurrent
 path, literal, regex, and Boolean content-and-symbol searches after the indexes
-are ready. It exhausts result pages, opens a commit-pinned result in Chromium,
+are ready.
+
+It exhausts result pages, opens a commit-pinned result in Chromium,
 and checks continuation invalidation after grant removal. With
 `agent-browser` and the built UI available, set
 `CRAB_SEARCH_CORPUS_DIR` to the directory containing the source repositories
 and `CARGO_TARGET_DIR` to the per-checkout build directory. Provide
 `CRAB_HTTP_CELL_TEST_BUCKET`, `CRAB_HTTP_CELL_TEST_ENDPOINT`,
 `CRAB_HTTP_CELL_TEST_PREFIX`, and fixture-only AWS credentials for an isolated
-RustFS bucket on loopback. Run the test with
+RustFS bucket on loopback.
+
+Run the test with
 `cargo test -p crab-server --lib --locked workspace_search_indexes_and_checks_a_real_repository_corpus -- --ignored --nocapture`.
 The test reports index build time, p50 and p95 page latency, observed backend
 read operations, and Git content verifications. The fixture pauses unrelated
-browse indexing while it measures search. An earlier local RustFS run examined
+browse indexing while it measures search.
+
+An earlier local RustFS run examined
 38,135 path rows across three repositories. A selective literal went from
 1,235 content verifications over 38 pages to 110 over four pages.
 Its regex equivalent verified 110 files,
@@ -313,8 +378,9 @@ read zero file bodies.
 The five-repository run covered 42,479 paths. The first scoped search while
 the index was absent took 78 and 405 ms across two pages. The largest index
 built in 152 seconds after publication. Search and construction together
-accounted for 57,511 observed backend reads during the build phase. Once the
-indexes were ready, four concurrent query streams completed 81 pages without
+accounted for 57,511 observed backend reads during the build phase.
+
+Once the indexes were ready, four concurrent query streams completed 81 pages without
 an HTTP error and used 1,325 observed backend reads. Per-mode p95 page
 latency was 87 ms for path, 168 ms for literal, 101 ms for regex, and 116 ms
 for Boolean content and symbols. These are measurements from one unoptimized
@@ -339,16 +405,22 @@ at `/-/new`), or **Import from Git** to open the standalone
 `/-/repositories/import` page (also available at `/-/import`). Pick the owner,
 either your personal account or an organization that allows you to create
 repositories. The page provisions an empty Git repository with `main` as its
-default branch. Your profile username names your personal namespace, so a
+default branch.
+
+Your profile username names your personal namespace, so a
 repository is addressed as `username/repository`. Without a username, Crab uses
 the `user-<id>` namespace derived from your verified issuer and subject; set a
 username in **Settings → Profile** to use it for new repositories. Personal
-forks and transfers to your account use the same namespace. The catalog binds
+forks and transfers to your account use the same namespace.
+
+The catalog binds
 each personal repository to the verified account, not to the username. A
 repository keeps its address when you rename your username. The former
 username stays reserved for your account while it still holds your
 repositories, and one owner address never mixes repositories of different
-accounts. Usernames cannot match a server route such as `api` or `git`, an
+accounts.
+
+Usernames cannot match a server route such as `api` or `git`, an
 organization or account-derived namespace, or `local`. The local operator uses
 the `local` namespace. User sessions can import into their own personal
 namespace.
@@ -357,7 +429,9 @@ namespace.
 `POST /api/repos/creation` accepts `{request_id, name, description}` and
 returns the cataloged `{id, owner, name}`. It requires a browser session and
 CSRF protection. The creator receives repository Admin access. Conflicting
-names are checked case-insensitively. The catalog reserves the name before Git
+names are checked case-insensitively.
+
+The catalog reserves the name before Git
 and Cell initialization and exposes it after Cell readiness. Retry an
 interrupted request with its original UUID and fields to reuse the reservation
 and repository UUID. The form retains those fields and the UUID in session
@@ -373,7 +447,9 @@ Renaming the organization leaves repository URLs and IDs stable.
 Current organization owners inherit repository Admin access. This grant is
 resolved from the current organization role for browser and Git requests,
 including requests made with an existing Git token. Git tokens retain their
-original repository and read/write limits. Ordinary organization members can
+original repository and read/write limits.
+
+Ordinary organization members can
 receive baseline access from organization policy. Outside collaborators
 require repository-specific grants. Removing an owner
 removes their inherited access. Separately assigned repository grants follow
@@ -383,7 +459,9 @@ their own lifecycle.
 destination when current policy allows creation. `POST` accepts the same body
 as personal creation. The Organization Cell checks the current role and policy
 before recording or replaying the submission. A member who creates a repository
-receives its direct Admin grant. Current organization owners inherit Admin.
+receives its direct Admin grant.
+
+Current organization owners inherit Admin.
 A retry uses the same account, submission ID, and fields. Organization imports
 require a current owner.
 `GET /api/repos?organization={organization}` lists only repositories the
@@ -397,10 +475,13 @@ and configure it in **Settings → Member privileges**. Updates carry the saved
 (`null`, `read`, `write`, or `admin`), `default_branch` (a short Git branch name),
 and `s3_access` ([S3 access](s3.md#turn-s3-access-off) to the organization's
 repositories, on by default).
+
 By default only owners can create, transfer, or delete repositories, and
 members have no base access. Owners review changes to base repository permissions
 before saving them in the browser. Current organization members receive those
-permissions in existing and new repositories. Attached private forks and forks
+permissions in existing and new repositories.
+
+Attached private forks and forks
 detached within the same organization retain the base permission captured when
 they were published. Outside collaborators keep their repository grants. The
 highest applicable organization, repository, and group role applies subject to
@@ -428,6 +509,7 @@ the creation request. Omitting it selects private, subject to current policy.
 `member_creation_visibility` in the organization policy accepts `private`,
 `public`, or `any`. Organization creation checks policy under the same
 lease used for policy changes and binds the choice to the exact reservation.
+
 The catalog makes a new public repository visible when its Git and Cell setup
 are ready. A creation retry retains the original visibility choice and never
 overwrites a subsequent visibility change.
@@ -441,7 +523,9 @@ Public repositories appear in **Public repositories** at `/-/public` and
 support signed-out code browsing, source archives, and HTTP Git clone and
 fetch. Visitors can also browse published issues, pull requests,
 conversations, attachments, and
-available same-repository pull request comparisons. Repository access is still
+available same-repository pull request comparisons.
+
+Repository access is still
 required for writes, draft reviews, settings, checks, and Git LFS transport.
 Large files linked from published code can be downloaded through the browser.
 Changing back to private removes public access on subsequent requests. Copies
@@ -450,11 +534,14 @@ already downloaded remain available to their recipients.
 Publishing a repository detaches its existing private forks in the same
 catalog update. A fork in the same organization keeps its repository grants
 and captured base permission. A fork in another organization keeps its
-destination owner and loses inherited upstream grants. A detached personal
+destination owner and loses inherited upstream grants.
+
+A detached personal
 fork belongs to its individual owner. All detached forks stay private.
 Pending fork jobs must settle before the repository can become public.
-Making a public upstream private separates its existing public forks. The
-oldest ready fork becomes the upstream of their public network. The same
+Making a public upstream private separates its existing public forks.
+
+The oldest ready fork becomes the upstream of their public network. The same
 promotion happens when an organization deletes the public upstream. The
 surviving repositories keep their UUIDs, addresses, and access.
 Unpublished public fork reservations are released when the upstream leaves
@@ -471,8 +558,9 @@ visibility changes.
 
 The home page's **All accessible** view searches every repository you can read.
 Choose **Personal** to search your own namespace, or open an organization's
-**Repositories** tab to search that organization's repositories. Search treats
-words case-insensitively and matches the name,
+**Repositories** tab to search that organization's repositories.
+
+Search treats words case-insensitively and matches the name,
 qualified owner/name, or description. Exact names and name prefixes appear
 before description matches. The organization tab keeps the search scoped to
 that organization. Search terms and the current page are in the URL.
@@ -480,7 +568,9 @@ that organization. Search terms and the current page are in the URL.
 `GET /api/repos?limit=32` returns `{repositories, next}`. Each result has
 `id`, `owner`, `name`, `description`, and `archived`. A result includes
 `can_admin: true` when the caller has current repository Admin access. Provide
-optional `q` (up to 200 characters) and `organization` (UUID). Pages accept a
+optional `q` (up to 200 characters) and `organization` (UUID).
+
+Pages accept a
 `limit` from 1 to 50 and return `next: null` on the last page. Send the
 returned continuation as `after` with the same search and organization.
 Crab binds it to the signed-in account and rechecks current repository
@@ -500,7 +590,9 @@ repositories under a former username are still included.
 of the team and returns readable repositories with a grant for that team. The
 response includes `team_access` per row, including source grants inherited by
 forks. `can_manage_team_access` appears on directly managed rows for current
-organization owners. Use the existing repository Team access settings to edit
+organization owners.
+
+Use the existing repository Team access settings to edit
 grants. The scoped endpoints share `q`, `after`, and `limit` and bind their
 continuations to the viewer, search, and repository scope.
 
@@ -510,6 +602,7 @@ Repository administrators can change the name in **Settings → General**.
 Crab keeps the repository UUID, storage placement, Git refs, collaboration
 records, and access grants. Existing links and smart HTTP Git remotes
 continue to resolve to the current name while their old address is available.
+
 Crab checks current access before redirecting. Claiming a former name for a
 different repository replaces its redirect. Git tokens retain their original
 repository UUID and permission ceiling after a rename.
@@ -519,6 +612,7 @@ repository UUID and permission ceiling after a rename.
 the captured `version`, and a UUID `request_id` with `PUT` on the same path.
 Use the same input and request ID to recover a lost response. The current
 name version prevents a stale submission from overwriting a newer rename.
+
 Archived repositories must be unarchived before renaming.
 If an active organization name rule protects the current name, renaming
 returns HTTP 403 with `repository_name_protected` unless the administrator
@@ -540,7 +634,9 @@ repository page and catalog use the published description.
 Send a new description with that version to `PUT` on the same route. An
 outdated version returns HTTP 409 when the submitted text differs from the
 current description. Retry the same text to recover a lost response while it
-is still current. An archived repository requires unarchiving before editing.
+is still current.
+
+An archived repository requires unarchiving before editing.
 If another change advances the catalog during a description, topics, or
 attributes edit, Crab makes a bounded retry with fresh grants and archive
 state. The submitted field version still determines whether the edit conflicts.
@@ -570,17 +666,23 @@ In **Settings → General**, a repository administrator can create an offer for 
 personal account by profile handle. For an organization, choose an eligible one
 by name or enter its link or ID. The requester must have creation permission
 in the destination. A transfer that changes the repository name requires an
-owner of the destination organization to make the request. Confirm the current
+owner of the destination organization to make the request.
+
+Confirm the current
 repository name before creating the offer. Share the private offer link with
 the recipient. The named account or a current owner
 of the destination organization sees eligible offers in **Notifications →
 Repository transfers** and must sign in and accept within 24 hours. The bell
-also signals a pending offer. A current source administrator can cancel a
+also signals a pending offer.
+
+A current source administrator can cancel a
 pending offer. The recipient can
 also decline it. Organization owners can allow current members with direct,
 team, or group Admin access to transfer organization repositories. Crab checks
 source and destination permissions when the offer is created and again at
-acceptance. Tightening either policy blocks outstanding offers from members
+acceptance.
+
+Tightening either policy blocks outstanding offers from members
 who lose permission. Archived repositories and repositories in a private fork
 network are ineligible for transfer.
 If the offer changes a protected repository name, acceptance also checks
@@ -591,6 +693,7 @@ collaboration records, and direct collaborators. Former organization team and
 SSO group grants are removed. The destination organization uses its current
 access policies, or the destination personal account gains administrator
 access. A personal destination is the recipient's username named in the offer.
+
 If the recipient changes that username first, acceptance fails and the
 requester creates a new offer. Existing URLs redirect after checking current
 access until the former address is reclaimed. Issue a fresh Git token for the destination owner after
@@ -603,11 +706,15 @@ A `POST` to that route submits `version`,
 `request_id`, destination `name`, and `recipient` (`{kind:"account",handle}` or
 `{kind:"organization",id}`). `GET /api/repository-transfers/{id}` reads the
 private offer. `PUT` on that path takes `decision` (`accept`, `decline`, or
-`cancel`). `GET /api/repository-transfers/incoming` returns up to 20
+`cancel`).
+
+`GET /api/repository-transfers/incoming` returns up to 20
 recipient-authorized pending offers and a `next` cursor to pass as `before`.
 Resolved, expired, and superseded offers leave the incoming list. The bell
 reports `pending_transfers: true` when there is a pending offer and no unread
-discussion notification is taking priority. The browser endpoints use the session and the usual CSRF protection.
+discussion notification is taking priority.
+
+The browser endpoints use the session and the usual CSRF protection.
 Retry a lost response with the same request ID or decision. A changed source
 address, a competing catalog update, or a claimed destination blocks acceptance.
 
@@ -622,7 +729,9 @@ upstream repository available.
 Organization owners can restore an eligible repository and its private forks
 for 90 days under **Settings → Deleted repositories**. Restoration keeps the
 repository UUID, refs, and collaboration history. Team grants need to be
-assigned again. The original repository and fork names must be available.
+assigned again.
+
+The original repository and fork names must be available.
 An individually deleted fork cannot be restored on its own. The catalog
 retains a storage reservation after expiry. This workflow does not purge data
 from the configured object store.
@@ -647,8 +756,9 @@ session. The workflow accepts a public or private repository from an
 allowlisted Git host and creates a new Crab repository with the source's
 branches (`refs/heads/*`), tags (`refs/tags/*`), and default branch. Other
 namespaces, such as provider pull-request refs (`refs/pull/*`) and notes, are
-not imported, and history reachable only from them is never fetched. Git LFS
-payloads named by imported pointer files are copied from the source's LFS batch
+not imported, and history reachable only from them is never fetched.
+
+Git LFS payloads named by imported pointer files are copied from the source's LFS batch
 API and verified by SHA-256 and size before any ref becomes visible.
 Crab checks up to 16 distinct LFS object IDs concurrently for existing payloads
 and downloads up to four missing payloads at a time.
@@ -663,31 +773,59 @@ An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
 A pack smaller than the 16 MiB multipart part size is staged in one write.
+
 For packs up to 256 MiB, the worker reuses the upload buffers for verification
 and publication. It can verify these bytes while acquiring publication leases.
 Larger packs stream from staging. Both paths apply the same object rules as a
-push and publish the pack with its deltas intact. A resumed new-format job
+push and publish the pack with its deltas intact.
+
+A resumed new-format job
 verifies its saved snapshot once before contacting the source and reuses a
 complete staged pack without rediscovering refs. The same 256 MiB limit applies
 when retaining bytes from the recovery scan. A published import deletes the
-staging pack. The immutable snapshot contains the
+staging pack.
+
+The immutable snapshot contains the
 complete selected branch/tag map, default branch and peeled tag targets; its
 hash/length descriptor is pinned by the leased job CAS before destination
 reservation or staging. It is limited to 100,000 refs and 32 MiB encoded bytes;
 heartbeats and status retain the existing 144 KiB job-document bound and never
-load the full map. If cached bytes are missing, a retry requests the exact saved
+load the full map.
+
+If cached bytes are missing, a retry requests the exact saved
 OIDs under current source authority. Provider refusal, revoked access, unreachable
 old tips or missing Git/LFS/native backing objects retain the original intent
 and fail visibly. A saved snapshot does not grant historical source access.
 Stock-Git forks rebuild only these saved refs and HEAD in their isolated bare
-mirror. Initial pull mirrors use the same recovery contract; later syncs continue
+mirror.
+
+Initial pull mirrors use the same recovery contract; later syncs continue
 following the upstream's new refs. An import accepts packs up to
 64 GiB with at most 10 million objects of up to 256 MiB each, and holds at most
 about 1 GiB of cached delta bases and pack bytes while it reconstructs objects.
 
+### Start an import
+
+Send the browser session CSRF token with `POST /api/imports/git`.
+The job runs asynchronously.
+
+```text
+Required    source, owner, name
+Optional    request_id, description, visibility, token, mirror
+```
+
+- `visibility` defaults to `private`. Set it to `public` for a public repository.
+- `source` accepts an HTTPS clone URL, GitHub `owner/repository` shorthand
+  or a GitHub SSH URL fetched over HTTPS. The host must appear in
+  `import.allowed_hosts`. Only loopback permits plain HTTP.
+- Crab sends the token as a bearer header over HTTPS or to a loopback host.
+  A one-time import keeps the token in memory.
+- `mirror: true` creates a read-only pull mirror. If you supply a token,
+  the server seals it for future syncs. Configure `auth.state_key_file` first.
+
 | Endpoint | Contract |
 | --- | --- |
-| `POST /api/imports/git` | Starts an asynchronous import. The JSON body is `{request_id?, source, owner, name, description?, visibility?, token?, mirror?}`. `visibility` is `private` (default) or `public`. `source` is an HTTPS clone URL, GitHub `owner/repository` shorthand, or a GitHub SSH URL (fetched over HTTPS), whose host appears in `import.allowed_hosts`. Plain HTTP is accepted only for a loopback host. Tokens are sent as bearer headers over HTTPS or to a loopback host. An import keeps its token in memory only. `mirror: true` keeps the repository as a read-only pull mirror; with a `token`, the server seals it for later syncs, which requires `auth.state_key_file`. Browser requests require the session CSRF token. An exact request UUID replay returns the existing job. |
+| `POST /api/imports/git` | Start an import. Replaying the exact request UUID returns the existing job. |
 | `GET /api/imports/git/{id}` | Reads the caller's job from object storage on any serving replica. States are `queued`, `running`, `succeeded`, `failed`, `interrupted`, and terminal `abandoned`. A typed `recovery` reason can be `legacy_snapshot_unavailable` or `unpublished_proof_unsupported`; it never authorizes replacing the original request. The response includes the saved `visibility`, `mirror` when set, `resumable`, and the destination link after success. |
 | `POST /api/imports/git/{id}/resume` | Resumes a failed or interrupted job as the original account. Send the session CSRF token and a JSON body of `{}` or `{"token":"…"}` for a private HTTPS source. An active or completed job returns its existing status. |
 | `GET /api/repositories/{repository}/mirror` | Reads a pull mirror's upstream `source`, whether it holds a sealed token (`authenticated`), and its last sync `status`: `checked_at_ms`, `synced_at_ms`, `updated_refs`, and `error`. Requires read access. |
@@ -700,8 +838,9 @@ People with repository creation permission use **Import from Git** in the
 organization's **Repositories** tab or from the repository owner picker.
 Import visibility follows the organization's repository creation policy. The scoped endpoint
 `/api/organizations/{organization}/repositories/imports/git` takes the same
-fields except `owner`, which is derived from the organization UUID. Its
-`/{id}` and `/{id}/resume` endpoints are available to the current member who
+fields except `owner`, which is derived from the organization UUID.
+
+Its `/{id}` and `/{id}/resume` endpoints are available to the current member who
 started the job and the current organization owners. An owner can resume the
 same job even after the member's creation permission ends. A member who
 creates a repository by importing receives Admin access to it, like other
@@ -730,16 +869,20 @@ canonical `refs/` names accepted by Git receive, including notes. A default-bran
 fork selects one branch. Recovery preserves that exact selection without widening
 current source access or substituting today's refs.
 
-#### Legacy imports and offline unpublished retirement
+### Legacy imports and offline unpublished retirement
 
 Older durable jobs stored only a default branch and ref digest. They cannot
 reconstruct the original ref namespace from a pack or today's advertisement,
 even if a guessed map has a matching digest. Such jobs do not execute Git,
-re-pin a new snapshot, or reserve replacement bytes. A matching already-ready
+re-pin a new snapshot, or reserve replacement bytes.
+
+A matching already-ready
 catalog record can reconcile its historical success read-only once the job is
 terminal or its worker lease expires. Live queued/running jobs retain their
 progress while the worker installs the local serving runtime; normal terminal
-success follows that installation. Committed-outcome recovery does not promise
+success follows that installation.
+
+Committed-outcome recovery does not promise
 instant serving readiness on every replica, whose catalog refresh is independent.
 A pending already-committed destination is retained for separate reviewed completion;
 it is never eligible for unpublished retirement.
@@ -750,6 +893,7 @@ root, physical ref-head and activation records. Each root read retains its
 existing 8 MiB bound. Physical heads and referenced activation records share a
 cumulative 16 MiB body budget and at most 100,000 heads; their capture and final
 root revalidation have a 10-second deadline.
+
 They do not read checkpoint caches or immutable Git/native payloads, acquire
 reader admission, or repair markers. Failed or unsupported capture never becomes
 `no_visible_refs`; that observation alone also proves nothing about retirement.
@@ -780,6 +924,7 @@ The account digest is the original durable job's scope, derived from its qualifi
 issuer/subject by the jobs owner. Organization jobs use
 `{"kind":"organization","id":"ORGANIZATION_UUID"}`. Select the original
 job and catalog UUID from retained storage evidence; a handle is not identity.
+
 Inspection returns `eligible` with observations, `ineligible` with positive
 publication/ownership evidence, or `unsupported` when proof is missing or
 ambiguous. It performs zero writes, lease acquisition, clock probes, upgrade,
@@ -791,8 +936,9 @@ Execution input has the same `target`, a fresh nonnil `request_id`, exact
 `expected_inventory_blake3`, and `expected_writer_epoch`. Execution repeats
 inspection, obtains the existing exclusive repository admission, validates its
 backend lifetime before and after pure inspection, and compares the complete
-writer history and unchanged non-coordination inventory. Released read-lock
-ledgers may coexist with an absent GC domain; only the actual owned zero-writer
+writer history and unchanged non-coordination inventory.
+
+Released read-lock ledgers may coexist with an absent GC domain; only the actual owned zero-writer
 initialization can transition that absence. Existing incarnations/history must
 match. Temporary coordination writes are permitted; retirement's sole product
 authority is one catalog CAS, reconciled by exact operation/input after a lost
@@ -802,7 +948,9 @@ Eligibility requires the exact unmodified pristine origin, matching job/scope/
 UUID/prefix/HEAD, no active import, and two bounded complete inventories with
 stable provider identities. It rejects any ref head across every epoch,
 transaction/marker, checkpoint/history/catalog/plan, unknown control, unreleased
-coordination or unsupported ancestry. Missing roots, LFS receipts, and an unborn
+coordination or unsupported ancestry.
+
+Missing roots, LFS receipts, and an unborn
 format upgrade with only a predecessor digest are unsupported. An empty current
 ref map or expired heartbeat alone proves nothing. Do not upgrade a legacy
 pending root before this inspection; this slice accepts no backup manifest as
@@ -812,6 +960,7 @@ A successful retirement removes only the pending catalog reservation and stores
 its original record plus typed `offline_operator` event in `retired_imports`.
 Its UUID and physical prefix remain permanently reserved and non-restorable.
 Original job bytes, staging, root/ref epoch and payloads remain unchanged.
+
 Tombstones count toward the catalog's 10,000-record/8 MiB bound and have no
 automatic expiry or cleanup. Status/replay/resume/claim consult the catalog
 terminal authority even if the retained job still says failed/running. Delayed
@@ -820,7 +969,9 @@ procedure, not online cancellation or support for mixed old executables.
 
 The browser retains the original nonsecret intent for export and links to its
 status through reload/access loss. Only an authoritative `abandoned` outcome
-permits an explicit reviewed fresh import. The fresh submission uses a distinct
+permits an explicit reviewed fresh import.
+
+The fresh submission uses a distinct
 request UUID, repository UUID and physical prefix, even when the same owner/name
 is chosen. Source credentials must be re-entered. No timeout, denial or missing
 status automatically changes the original request identity.
@@ -830,10 +981,13 @@ status automatically changes the original request identity.
 An import with `mirror: true` keeps following its upstream. Every 15 minutes,
 and on request, a sync lists the upstream's branches and tags, fetches only the
 objects the mirror lacks, and moves each changed ref to the upstream's value.
+
 New refs are created, rewritten refs are replaced, and refs deleted upstream
 are deleted. The default branch follows the upstream `HEAD`. Like the initial
 import, a sync uses no local disk. It stages the incremental pack in object
-storage and parses each object once as the pack is reread. It then validates
+storage and parses each object once as the pack is reread.
+
+It then validates
 those objects with the same graph, policy, and exact visibility rules as a
 push, against the mirror's visible history, and publishes them in one capsule
 after copying new Git LFS payloads. Syncs do not send push webhooks, record
@@ -851,7 +1005,9 @@ derived from `auth.state_key_file`. The seal is bound to the mirror's repository
 UUID and source URL, so it cannot be replayed for another mirror or host. Only
 the sealed form is stored, in
 `.crab/http-server/v1/git-mirrors/{repository}/credential.json`, next to the
-sync status in `status.json`. Every serving replica needs the same key file.
+sync status in `status.json`.
+
+Every serving replica needs the same key file.
 After the key changes, syncs report that the stored token cannot be read until
 an administrator sets it again. Upgrade every serving replica before creating
 the first mirror: earlier builds cannot read a catalog that records one.
@@ -860,10 +1016,13 @@ Status records live under `.crab/http-server/v1/git-imports/` within the configu
 root. A worker updates the record every 15 seconds. After 60 seconds without
 an update, an unfinished job reports `interrupted`. The browser stores only
 the last job UUID for that account in the current tab and resumes status polling
-after a reload. Choose **Resume import** to continue with the same destination
+after a reload.
+
+Choose **Resume import** to continue with the same destination
 and job ID. If Git publication already committed, Crab can finish without
 contacting the source. Otherwise, it lists the source again and requires the
 same default branch and ref tips if the original attempt already pinned them.
+
 Supply a fresh source token if the fetch needs one. Jobs from before resumable
 import support remain readable and have `resumable: false`. Upgrade serving
 replicas together before starting new imports.
@@ -877,7 +1036,9 @@ allowed_hosts = ["github.com", "gitlab.com", "git.example.internal"]
 
 Hosts are exact, lower-case matches. The server fetches HTTPS clone URLs;
 GitHub SSH URLs and shorthand map to their HTTPS form, and plain HTTP, with or
-without a token, is accepted only for loopback hosts. SSH URLs for other hosts, file paths,
+without a token, is accepted only for loopback hosts.
+
+SSH URLs for other hosts, file paths,
 `git://`, embedded credentials, query strings, and fragments are rejected.
 Git fetches do not follow redirects; LFS downloads follow at most five HTTPS
 redirects. Keep outbound network policy enabled as a second boundary for
@@ -887,16 +1048,22 @@ On success, the importing identity is the new repository's administrator for
 account-scoped imports in an authenticated deployment. A local-trust deployment
 uses the local operator. Crab pins the default branch and ref tips, reserves a
 destination, and checks organization rules before publishing every ref in one
-capsule. While the destination is hidden, an empty repository can install
+capsule.
+
+While the destination is hidden, an empty repository can install
 multiple refs and their peeled targets in one conditional root write under
 the pinned default branch lease. A conservative 64 KiB ref-map budget bounds
 later root reads. Single refs, larger maps, and resumed jobs use
-individual ref leases. The catalog exposes the repository after it
+individual ref leases.
+
+The catalog exposes the repository after it
 verifies all refs and finishes Cell initialization. Git browse indexes and
 attribution are then rebuilt in the background. Each server allows four
 concurrent imports. A stalled source fails after two minutes without data. A
 job that reserved a name retains that reservation for future resumes. Imports
-from external hosts use no local disk. Forks of Crab repositories still copy
+from external hosts use no local disk.
+
+Forks of Crab repositories still copy
 through the runtime image's `git`: they reserve up to 8 GiB from the Cell
 local-disk budget while cloning, shrink the reservation to the measured mirror
 plus a command margin, and have a 30-minute command deadline. The server needs
@@ -922,25 +1089,33 @@ When both policies allow forking, a signed-in reader can choose **Fork
 repository** in the source's Code view and select **Personal**. Organization
 members who can create private repositories can also select an eligible
 organization. Enter an
-optional description and choose whether to copy only the default branch. The
-browser selects **Copy only the default branch** initially. Clearing it copies
+optional description and choose whether to copy only the default branch.
+
+The browser selects **Copy only the default branch** initially. Clearing it copies
 all advertised refs. A fork writer can bring in additional branches later on
 the fork’s **Branches** page with **Copy from upstream**. Crab copies the
 selected history through the native Git service and keeps the source repository
-UUID as the fork's lineage. Before
-publishing refs, Crab copies and verifies reachable Git LFS payloads. For native
+UUID as the fork's lineage.
+
+Before publishing refs, Crab copies and verifies reachable Git LFS payloads. For native
 Crab Xet files, it verifies the shared shard and xorb data and writes the
 selected file bindings into the fork's own catalog. If content is missing or
-corrupt, repair it in the source and resume the fork job. The ready fork's
+corrupt, repair it in the source and resume the fork job.
+
+The ready fork's
 Code view links back to the source when you can read it. The repository detail
 sets `fork: true` for an attached fork and includes `forked_from` only when the
 viewer can read the source. You can clone the fork and push independent
 changes with its own repository-scoped Git token.
 
+### Organization-owned forks
+
 Forks owned by the upstream organization inherit current source members, OIDC
 groups, and organization team grants. Personal forks are listed under the
 account's personal repositories.
-They inherit source organization and group access. The fork owner has at least
+They inherit source organization and group access.
+
+The fork owner has at least
 Write access while they have a qualifying fork grant. Direct grants to other
 individual collaborators apply to the source repository. The upstream
 organization's rulesets govern its same-organization and personal forks,
@@ -949,7 +1124,9 @@ including initial Git publication.
 Private forks capture the source repository's effective base
 permission when the fork becomes available. The captured permission applies to
 current organization members. Forks published before this field existed have
-no captured base permission. Current team and individually applicable grants
+no captured base permission.
+
+Current team and individually applicable grants
 continue to be evaluated on each request. Sync, comparison, and pull request
 actions that read upstream data also require current read access to the
 upstream repository.
@@ -957,7 +1134,9 @@ upstream repository.
 Removing a member retires their personal private forks of that organization's
 repositories. An accepted **Restore previous access** invitation brings back
 eligible forks under the same UUID and address when the source is still private
-and in the same ownership incarnation. **Start fresh** discards eligibility for
+and in the same ownership incarnation.
+
+**Start fresh** discards eligibility for
 those archived forks. Shared organization forks stay available through current
 source grants. Making an upstream repository public detaches its existing
 personal forks as private repositories owned by their individual accounts.
@@ -966,16 +1145,23 @@ An organization owner can enable **Allow private forks in other organizations**
 in **Settings → Member privileges**. The upstream repository must also permit
 private forks, and the creator needs upstream read access and permission to
 create private repositories in the destination. The destination administers
-the fork and applies its branch and tag rulesets. Upstream organization owners have
+the fork and applies its branch and tag rulesets.
+
+Upstream organization owners have
 Read access. Other upstream members retain their applicable team and captured
 base permissions. Individual upstream grants and OIDC group grants do not
 carry over, and the destination's base permission does not grant read access
-to an attached fork. A member who creates an organization fork receives Write
+to an attached fork.
+
+A member who creates an organization fork receives Write
 access while they are a destination member and can read the source. The
 access inspector shows this grant when it can verify the source access from
 durable repository and organization grants. Mentions, assignments, review
-requests, and watch notifications use the same creator grant. Group-based
-creator access requires current signed evidence to show notifications in the
+requests, and watch notifications use the same creator grant.
+
+### Check creator access
+
+Group-based creator access requires current signed evidence to show notifications in the
 inbox or send email. Destination owners retain Admin
 access when an individual creator loses upstream access. Publishing the
 source detaches the fork as a private repository in its destination and
@@ -987,17 +1173,20 @@ the source repository ID header and browser CSRF token. Set `default_branch_only
 to `true` to copy the default branch and its history. Omitting it copies all
 advertised refs. A retry or resume uses the original description and branch
 selection.
+
 `destination` is `personal` or `organization` and defaults to `organization`.
 With an organization destination, `organization` may specify the destination
 UUID. Omitting it uses the upstream organization. When the upstream policy
 allows this choice, the fork form lists organizations where you can create
 private repositories.
 Personal forks use the caller's `/api/imports/git/{id}` status and resume routes.
+
 Organization forks use the destination organization import routes and require
 a current destination owner or the member who started the job. Viewing or
 resuming an organization fork job also requires current upstream read access.
 Jobs verify the pinned refs, source
 access, and policies before making the fork visible.
+
 **View forks** on the upstream repository or a fork opens the upstream
 repository's **Forks** page. It lists readable direct forks, newest first, with
 search, archive filters, and sorting. `GET /api/repos/{owner}/{name}/forks`
@@ -1013,6 +1202,7 @@ server on all replicas before using these policies.
 On the fork's **Code** view, select a branch and choose **Sync fork**. Crab
 compares it with the upstream branch of the same name. Writers can choose
 **Update branch** when it can fast-forward to the previewed upstream commit.
+
 A divergence preserves the fork's commits and can be resolved in Git. The
 update uses the fork's branch protections and rulesets, and transfers the new
 commits and their required LFS and Xet content.
@@ -1021,15 +1211,20 @@ commits and their required LFS and Xet content.
 branch relationship, both commit IDs, and `upstream_repository_id` (the source
 UUID). When the branch only exists upstream, it returns `fork_missing` and a
 `null` fork tip. `POST` requires `{branch, fork_oid, upstream_oid,
-upstream_repository_id, request_id}` for both fast-forward and copy. Copying a
-missing branch uses `fork_oid: null`; every new intent requires its own nonnil
+upstream_repository_id, request_id}` for both fast-forward and copy.
+
+### Copy a missing branch
+
+Copying a missing branch uses `fork_oid: null`; every new intent requires its own nonnil
 request UUID. Reuse the exact request ID, source and tips to recover a lost reply.
 A deliberate later operation uses a fresh UUID, even with identical tips after
 a reset; historical recovery never republishes into the reset branch.
 
 The required source UUID fences the original upstream before receipt lookup or
 publication. Public-network reparenting cannot redirect a retry to a new upstream
-with identical tips. Publication holds the source and destination policy owners
+with identical tips.
+
+Publication holds the source and destination policy owners
 in stable UUID order and checks current lineage/grants inside those leases,
 including when staging overlaps a visibility change. Current access is checked
 before receipt recovery; a later denial does not prove an earlier request had
@@ -1039,7 +1234,9 @@ The browser checkpoints the original destination/source UUIDs and exact command
 in account-scoped session storage before HTTP. The header's **Saved fork
 submission** panel supports manual recovery and export after reload or access
 loss. Retries never rebuild the command from current tips; no automatic replay
-occurs. Storage failure blocks a new request, and failed acknowledgement cleanup
+occurs.
+
+Storage failure blocks a new request, and failed acknowledgement cleanup
 retains the original checkpoint.
 Unreadable records remain exportable until deliberate exact-byte discard; that
 action does not undo or disprove an earlier server-side effect.
@@ -1060,15 +1257,21 @@ For the comparison API, send `GET /api/repos/{owner}/{name}/changes` with
 `merge_base=true`, and `upstream={source-repository-uuid}`. Crab verifies
 the UUID against the fork's lineage and applies the current inherited access
 rules. The response identifies the ancestor as `base`, the upstream tip as
-`base_tip`, and the fork tip as `commit`. File diff requests can pin `base`
+`base_tip`, and the fork tip as `commit`.
+
+File diff requests can pin `base`
 and `commit` in the fork. Both `changes` and `commits` also accept exact
 commit IDs in `base` and `rev` for a repeatable comparison.
+
+### Open a pull request upstream
 
 Contributors can open a regular or draft pull request from the comparison
 with Write access to the fork and Read access upstream. A recent push to a
 personal fork offers **Compare & pull request**. Crab rechecks both grants
 and the inspected tips at creation. The request stores the fork UUID, branch
-name and both inspected commit IDs. The upstream owns the conversation, reviews,
+name and both inspected commit IDs.
+
+The upstream owns the conversation, reviews,
 CODEOWNERS and merge requirements. Files and commits are read from the fork.
 The base and head may have the same branch name. API clients post to the
 upstream `pulls` route with `head_repository` set to the fork UUID, and supply
@@ -1078,8 +1281,9 @@ For Crab commit statuses and check runs on a fork-only head, use the upstream
 endpoint with `?pull={number}`. Crab checks that the commit is the current
 head of that pull request. The records use the upstream's check provider and
 permission rules. Approved changes can use the upstream's enabled merge
-methods, including merge commits, squash, rebase, and fast-forward. Publication
-checks both refs under leases and copies the required Git, LFS, and native Xet
+methods, including merge commits, squash, rebase, and fast-forward.
+
+Publication checks both refs under leases and copies the required Git, LFS, and native Xet
 content. Squash and rebase transfer only dependencies reachable from their
 result, preserving the chosen upstream commit history. Fork pull requests can
 also receive [CI pipeline results](checks.md#connect-a-ci-pipeline) for their exact
@@ -1091,7 +1295,9 @@ head through the upstream's configured connection.
 read by case-insensitive repository address or description. Repositories with a
 valid dataset descriptor on their default branch appear in `items`. Each item
 contains repository `id`, `owner`, `name`, `description`, the exact `commit`, and counts for
-`configurations` and `splits`. Discovery checks a window of up to 16 matching
+`configurations` and `splits`.
+
+Discovery checks a window of up to 16 matching
 repositories in address order. Pass the returned `next` as `after` until it is
 null, including through empty pages. `unavailable` counts candidates whose
 manifests could not be checked. Refresh the page to retry them. Signed-out
@@ -1102,7 +1308,9 @@ it derives a version-1 descriptor from `README.md` front matter or conventional
 split layouts. No file or commit is written. A declared mapping error stops
 discovery. The `configs` list accepts `config_name`, optional `default`,
 `data_dir` and `data_files`. Files can be paths, a path list for train, or
-a list of `split` and `path` pairs. A path can use repository-relative globs.
+a list of `split` and `path` pairs.
+
+A path can use repository-relative globs.
 Matches are sorted within each declared pattern. Implicit discovery checks
 the root, data and split directories. It recognizes train/training,
 validation/valid/val/dev and test/testing/eval/evaluation. Discovery is
@@ -1129,7 +1337,9 @@ Pass `conditions` as a URL-encoded JSON array of up to eight comparisons
 `[{"column":"id","op":"ge","value":3},{"column":"active","op":"eq","value":true}]`.
 All comparisons must match. Version-2 filters apply to the indexed integer
 field. For SQLite indexes, pass `sort` with a column name and optionally
-`descending=true`. Sorting works with or without predicates. Missing and
+`descending=true`.
+
+Sorting works with or without predicates. Missing and
 non-scalar keys come last. Source ordinals break ties. Sorted offsets count
 matching rows in sort order, while `row_idx` remains the source ordinal.
 For columnar or version-2 sorting use the SQL workbench.
@@ -1137,7 +1347,9 @@ For columnar or version-2 sorting use the SQL workbench.
 Otherwise `offset` is a zero-based source row ordinal. Each response contains `commit`,
 `config`, `split`, `rows` with `row_idx` and a JSON object in `row`, and
 `next_offset`. Use `next_offset` for the next request with the same query
-and commit. For SQLite indexes it points to the next matching source row if one exists. For columnar indexes it points to the next unexamined source row. A null
+and commit. For SQLite indexes it points to the next matching source row if one exists.
+
+For columnar indexes it points to the next unexamined source row. A null
 continuation means the query reached the end. Pass the predicate value as JSON, for example
 `value=42`, `value=true`, or `value=%22Caf%C3%A9%22`. Missing columns and type
 mismatches match no rows. Null and boolean filters support equality operations.
@@ -1146,6 +1358,7 @@ mismatches match no rows. Null and boolean filters support equality operations.
 4 MiB of row data per page. Rows come from the published index. For SQLite indexes, text search
 uses a trigram index and scalar predicates use an ordered index. The server
 verifies and caches the immutable index locally when it is first opened.
+
 Address nested object keys with JSON pointers, escaping `~` as `~0` and
 `/` as `~1`. Literal top-level keys take precedence. The SQLite index
 visits up to eight object levels and 1,024 fields per row. Nested paths
@@ -1156,17 +1369,20 @@ column and evaluates the pointer on decoded rows, including list indexes.
 observed type counts, separate counts of nulls and absent fields, numeric
 minimum and maximum as exact strings, and up to ten histogram bins. For text
 and boolean columns, it also returns the ten most frequent eligible values.
+
 Text values longer than 128 UTF-8 bytes are excluded from the category list.
 Profiles cover up to 256 column names of up to 256 UTF-8 bytes and set
 `truncated` if any are omitted. Counts cover every row in the split.
 
-#### Worker capacity and background exports
+### Worker capacity and background exports
 
 The optional top-level server setting `dataset_workers` sets the number of
 concurrent preparation, helper, background SQL and export jobs on one
 replica. The default is 2. Set 1–4 slots per compute replica. In fleet
 mode only, set 0 on HTTP replicas and keep at least one worker replica
-running against the same Cells and storage. Keep dedicated compute replicas
+running against the same Cells and storage.
+
+Keep dedicated compute replicas
 outside public ingress. The executable still serves HTTP. Foreground
 requests and repository maintenance use separate admission. Memory, CPU
 and storage bandwidth remain shared. The dispatcher offers one job per
@@ -1191,7 +1407,9 @@ tenant at a time on each replica.
 One active export and four retained jobs per repository bound stored data
 to 64 MiB. Each job gets up to three 180-second leases and a 150-second
 execution deadline per attempt. Expiry blocks downloads 24 hours after
-submission, even when workers are offline. A worker deletes the object
+submission, even when workers are offline.
+
+A worker deletes the object
 after revocation, expiry or failure once active leases end. Physical
 deletion depends on running workers and storage availability. The Cell
 retains the latest 16 records across actors, evicting removed jobs first.
@@ -1202,7 +1420,9 @@ The existing 15-second reconciliation loop reads one extra bounded Cell
 document per idle repository check. It adds no object-store enumeration.
 An export uses prepared page reads (up to 1,000 rows per page), one
 conditional PUT of at most 16 MiB, one bounded GET per download and one
-DELETE on cleanup. An ambiguous PUT can add a verification GET per retry.
+DELETE on cleanup.
+
+An ambiguous PUT can add a verification GET per retry.
 No artifact HEAD or LIST is needed. The history panel polls every five
 seconds only while open with queued or running jobs.
 
@@ -1212,15 +1432,18 @@ The background worker prepares eligible default-branch splits. Dataset reads
 and polling leave preparation state unchanged. To prepare another reachable
 commit, a caller with current Write access sends `POST /datasets/jobs` with
 `operation: "prepare"`, the full `rev`, `config`, `split`, and a UUID
-`request_id`. The response is HTTP 202 with the job and a `Location` header.
+`request_id`.
+
+The response is HTTP 202 with the job and a `Location` header.
 Retry the same command with the same UUID to recover its job. Reusing the UUID
 with different content for the same caller and repository returns HTTP 409.
 
 Repository readers can poll `GET /datasets/jobs/{job}` for queued, running,
 retrying, ready, failed, or cancelled state and the verified shard count when
 available. `GET /index` and the data endpoints return HTTP 202 with
-`{"state":"pending","job":...}` and `Retry-After` while work is pending. The
-`job` field is null before admission. Failed and cancelled jobs are returned
+`{"state":"pending","job":...}` and `Retry-After` while work is pending.
+
+The `job` field is null before admission. Failed and cancelled jobs are returned
 in that envelope with HTTP 200 and their terminal state. HTTP 429 indicates
 queue backpressure.
 
@@ -1240,10 +1463,13 @@ Each managed organization admits one active dataset preparation across its
 repositories and server replicas. Each replica rotates its dispatch order
 across organizations and personal namespaces, then through repositories within
 each tenant. Discovery runs independently of execution. Queued jobs maintain
-their pinned revision and progress while capacity is occupied. A normal
-attempt can work for up to five minutes. At a sealed checkpoint, a worker
+their pinned revision and progress while capacity is occupied.
+
+A normal attempt can work for up to five minutes. At a sealed checkpoint, a worker
 returns unfinished work to the queue after 1,024 new shards or four fifths
-of its work window. Another replica may claim the next turn. Only a lease
+of its work window. Another replica may claim the next turn.
+
+Only a lease
 holder that advanced the durable cursor can yield without spending a retry.
 Upgrade all replicas before enabling the new worker transition.
 After an interrupted attempt, the
@@ -1254,7 +1480,9 @@ The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
 array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
 JSON conversion preserves consistently typed scalars and uses Parquet's JSON
 logical type for nested or mixed columns. Row JSON retains the original shapes
-for indexing and pagination. The SQLite worker admits up to 384 MiB of source files
+for indexing and pagination.
+
+The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
 index, profile, and any conversion together after the artifacts are complete.
@@ -1265,14 +1493,18 @@ For version 1 manifests, the worker selects columnar preparation when Parquet
 sources exceed 16 MiB, 100,000 rows, 1,000,000 cells, or a row group exceeds
 128 MiB uncompressed. Each source must be a regular file up to 512 MiB, with
 at most 4,096 row groups, 512 MiB per uncompressed group and 2 GiB total
-declared uncompressed bytes. Supported columns are signed 32/64-bit integers,
+declared uncompressed bytes.
+
+Supported columns are signed 32/64-bit integers,
 finite floats, booleans, strings, dates, timestamps and nulls. Keep field names
 unique and at most 256 bytes, with at most 128 distinct fields across the split.
 
 The worker stages one verified source at a time, including Git LFS content.
 It encodes immutable Snappy Parquet blocks of up to 65,536 rows and 16 MiB
 each. Each decoded batch is limited to 64 MiB. A file can have up to 4,096
-derived blocks. The server persists the file index, cumulative offsets and
+derived blocks.
+
+The server persists the file index, cumulative offsets and
 profile before advancing the checkpoint. A later commit can reuse the same
 source blob in this repository. A current lease holder publishes the root
 only after every file is checkpointed. All replicas must understand columnar
@@ -1282,14 +1514,18 @@ receipts before enabling preparation. Retry a previously failed split using
 A ready response from `GET /index` includes `columnar: true`. The Rows panel
 accepts one-based row numbers. API offsets remain zero-based. On a cold cache,
 one direct seek within a block reads the split root, one file index and one
-block, in addition to repository and access checks. Filtering can skip blocks
+block, in addition to repository and access checks.
+
+Filtering can skip blocks
 using integer bounds, complete text or boolean dictionaries and a sparse
 2,048-bit trigram filter for substring search. Each block has at most
-1 KiB of dictionaries and the file has a 1 MiB hint budget. Saturation,
-unsupported types or budget exhaustion disable the affected optimization.
+1 KiB of dictionaries and the file has a 1 MiB hint budget.
+
+Saturation, unsupported types or budget exhaustion disable the affected optimization.
 Decoding always checks remaining candidates. The hints are in the file
 index, so require no extra object lookups. Changed files rebuild their
 indexes. Unchanged files reuse the verified artifacts within a repository.
+
 A request examines at most eight file indexes and reads at most 16 blocks
 or 32 MiB of compressed block data. Even an empty page can have a non-null
 `next_offset`. Follow it until null. The counters
@@ -1313,7 +1549,9 @@ Use an unquoted column name with its original case. The server can answer
 `count(*)` directly. Column aggregates (`count`, `min`, `max`, `sum`),
 grouped counts and filtered counts require a complete integer histogram in
 0–511. An optional `WHERE` compares that same column to one signed integer
-using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`. Missing and null values form one
+using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`.
+
+Missing and null values form one
 group for unfiltered grouped counts. Comparisons and column aggregates
 exclude them. An empty sum, minimum or maximum returns null. Unsupported statements return HTTP 422. The browser SQL workbench
 continues to query the original files. Browser Python receives a bounded
@@ -1339,7 +1577,9 @@ queries on those cached blocks must issue zero derived-object reads.
 In a local run using the encoder on all 48 original monthly files for
 2016–2019, 6,135,700,517 source bytes produced 6,620 blocks totaling
 6,843,325,016 bytes. The encoder processed 432,101,963 rows. Retaining both
-copies requires 12,979,025,533 bytes plus metadata. With all distinct new
+copies requires 12,979,025,533 bytes plus metadata.
+
+With all distinct new
 files, budget one create per block, two per source for the file index and its
 reuse record, and one for the root. These figures exclude retries, Cell
 operations, storage-provider overhead and network latency.
@@ -1348,7 +1588,9 @@ operations, storage-provider overhead and network latency.
 
 `GET /datasets/source` accepts `split`, an optional `config` (the first
 configuration by default), and an optional `rev` (symbolic HEAD by default).
-The first request accepts a ref or a full commit ID. The response contains
+The first request accepts a ref or a full commit ID.
+
+The response contains
 the resolved `commit`, an ordered page of `files`, and a nullable `next`
 position. When `next` is present, send its `page` and `offset` with the same
 selection and the resolved commit as `rev`.
@@ -1356,7 +1598,9 @@ selection and the resolved commit as `rev`.
 Append each file entry to the repository's `/datasets/content/` URL. These
 commit-pinned URLs support GET, HEAD, and single ranges for Git, Git LFS,
 Crab-managed, and converted Parquet. Loading a split awaiting conversion
-returns HTTP 409 with `dataset_parquet_pending`. Use a repository-scoped Git
+returns HTTP 409 with `dataset_parquet_pending`.
+
+Use a repository-scoped Git
 read token with HTTP Basic authentication for private files and manifests. Data
 Studio's Python examples collect these URLs and pass them to Hugging Face's
 `datasets.load_dataset`.
@@ -1367,15 +1611,22 @@ A version-2 `crab-datasets.json` declares an ordered inventory and a schema at
 the same commit. Each split has `name`, `format: "parquet"`, `schema`, and
 `inventory`. The schema and inventory paths select ordinary Git JSON files.
 The inventory document has `version: 1` and `pages`, an ordered list of
-repository-relative JSON paths. Each page has `version: 1` and `shards`, an
+repository-relative JSON paths.
+
+Each page has `version: 1` and `shards`, an
 ordered list of objects with `path` and optional `partition` values keyed by
 field ID. The viewer supports up to 16,384 shards. Store large source shards
-as native Crab files or Git LFS objects. Ordinary Git Parquet shards can be
+as native Crab files or Git LFS objects.
+
+Ordinary Git Parquet shards can be
 up to 1 MiB. The version-1 limits of 128 files and 512 MiB per columnar
 source do not apply to version-2 inventories. Each inventory page holds up to
-1,024 paths. Keep each JSON document under 1 MiB, the total path bytes under
+1,024 paths.
+
+Keep each JSON document under 1 MiB, the total path bytes under
 16 MiB and each Parquet footer within 4 MiB. Shards can have up to 4,096
 row groups of at most 16,777,216 rows and 512 MiB uncompressed each.
+
 A single column chunk or the columns selected from one group may occupy
 at most 128 MiB uncompressed. Select fewer fields for wide groups. The
 reader skips to the requested offset within the selected group, then
@@ -1416,12 +1667,15 @@ The schema has `version: 1` and `fields`. A field has a unique positive `id`,
 logical `name`, `type`, `nullable`, and `source`, a one-component array naming
 its physical Parquet column. Types are `int64`, `utf8`, `boolean`, and
 `float64`. A nullable field absent from a shard is omitted from its row JSON.
+
 An explicit null is returned as JSON null. Signed 32-bit and 64-bit
 Parquet integers can use matching logical types or legacy `INT_32` and
 `INT_64` converted types. `int64` values are decimal strings,
 including integers outside JavaScript's exact numeric range. Set the schema's
 optional `equality` to the ID of an `int64` field to enable integer comparison
-filters. The worker verifies row-group bounds for that field by reading its
+filters.
+
+The worker verifies row-group bounds for that field by reading its
 values. The reader skips pages, shards and row groups outside these bounds.
 Partition hints are checked against the schema during preparation. Only
 bounds verified from values can exclude rows, so a bad partition hint or
@@ -1431,27 +1685,36 @@ Sharded splits set `sharded: true` on `/splits` and return declared `columns`
 and `equality_field` from the ready `/index` response. `/rows` and `/filter`
 accept `columns`, a comma-separated sequence of field IDs. `/filter` accepts
 `op` values `eq`, `ne`, `lt`, `le`, `gt` or `ge`, an indexed field's
-logical name as `column` and a JSON scalar as `value`. Signed integers
-can also use decimal strings. Use `conditions` to combine predicates with
+logical name as `column` and a JSON scalar as `value`.
+
+Signed integers can also use decimal strings. Use `conditions` to combine predicates with
 AND. Set `"profile":[2,3]` in the schema to select up to three distinct
 additional field IDs for statistics and filtering. Check `columns[].indexed`
 for eligibility. Preparation reads those columns at each row group in the
-same pass as the equality field. Shards with impossible integer ranges,
+same pass as the equality field.
+
+Shards with impossible integer ranges,
 null counts or complete categorical dictionaries are skipped. SQL planning
 still uses the designated equality field.
 Pass `next_cursor` as `cursor` with the same
 revision, projection, and predicate. The token expires after 15 minutes.
 Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
 
+#### Check Git LFS storage
+
 Git LFS shards require a canonical storage target and a strong object version
 or ETag. Preparation verifies the committed pointer, then reads the header
 and footer using a matching SHA-256 receipt. If the receipt is absent, the
 worker can hash the source once to establish one. A page never initiates that
-full read. A missing proof or changed object fails a cold read. Reverify the
+full read.
+
+A missing proof or changed object fails a cold read. Reverify the
 original LFS object before retrying. Ranges must match the proven version,
 size and requested length. The replica cache shares a 32 MiB budget across
 derived metadata, columnar blocks and verified LFS ranges. A replica reserves
-space for a pending read before starting it. Concurrent readers of the same
+space for a pending read before starting it.
+
+Concurrent readers of the same
 cached artifact or exact LFS byte range share its verified result within one
 repository, ownership epoch and storage placement. A failed or cancelled
 fetch lets another waiter retry. Each request still checks access, including
@@ -1461,32 +1724,44 @@ calls for that fetch.
 Native sharded browsing reads projected Parquet column ranges through verified
 chunk reads. Each page uses one pinned Git snapshot and checks current grants
 before returning rows. A page that reads native payloads shares one retained
-catalog and transfer admission across its shards and ranges. Each replica
-caches up to eight retained catalogs for up to ten seconds from capture.
+catalog and transfer admission across its shards and ranges.
+
+Each replica caches up to eight retained catalogs for up to ten seconds from capture.
 Reuse requires the same repository, ownership epoch, storage placement and
 origin-revalidated catalog state. Expiry retires the claim after its active
 reads drain. Each page keeps its own transfer admission, pinned pointer
-binding, cancellation, and access checks. A preparation attempt can retain
+binding, cancellation, and access checks.
+
+A preparation attempt can retain
 one catalog for its pinned snapshot for up to ten seconds from capture.
 Each shard releases its transfer permit when its reads drain. Preparation
 uses a separate catalog cache, and verified range caching stays scoped to
-pages. Dataset pages can take up to eight of the twelve bulk read slots.
+pages.
+
+Dataset pages can take up to eight of the twelve bulk read slots.
 Native projections use eight deployment
 slots independent of Git and ordinary file transfers. Each replica can use
 fewer projection slots based on its memory limit and CPU capacity.
+
 After a projection drains, its replica can hand its local permit and
 acknowledged deployment lease to one successor at a time. An idle lease stays
 reusable for at most 150 ms, and eligibility ends two seconds after acquisition.
-The local permit becomes free when the release attempt finishes. Shutdown starts
-idle releases immediately. Each successor uses its own cancellation and authorization.
+The local permit becomes free when the release attempt finishes.
+
+Shutdown starts idle releases immediately. Each successor uses its own cancellation and authorization.
 Concurrent pages can wait briefly for capacity before receiving HTTP 429.
 The `Server-Timing` response header reports page admission (`dataset_queue`),
 revision resolution (`dataset_snapshot`), and page production (`dataset_query`)
-in milliseconds. Query timings include grant checks, index reads, projection
+in milliseconds.
+
+#### Interpret query timings
+
+Query timings include grant checks, index reads, projection
 admission, retained catalog setup, pointer binding, range delivery, decoding,
 and Git operation cleanup. A stage that did not run reports zero. The header
 excludes transmission of the response body. Concurrent
 snapshot opens can share an origin probe that started after they began waiting.
+
 Preparation verifies up to two distinct shards concurrently per server.
 One coordinator owns the repository lease and, for managed repositories,
 the organization ticket. It seals pages of up to 32 verified shards in
@@ -1495,10 +1770,12 @@ can publish the root after every shard has a checkpoint.
 
 On Fleet, a page reuse miss with at least eight pending distinct inputs can
 split the inputs into three batches. The coordinator keeps the first
-batch and offers the remaining two through the Repository Cell. Together
-the offers contain at most 21 paths and 32 KiB of encoded names. The
+batch and offers the remaining two through the Repository Cell.
+
+Together the offers contain at most 21 paths and 32 KiB of encoded names. The
 existing 15-second dispatcher checks for work, so a short job may finish
 locally. The coordinator withdraws unclaimed work when its batch finishes.
+
 Each helper takes a local dataset compute permit and can claim only one slot
 for the current attempt and page before opening the exact Git commit. Its 20-second deadline
 includes claim latency and must fit inside the coordinator lease. No new
@@ -1508,10 +1785,13 @@ The helper returns ordered content digests and sizes. The coordinator
 verifies each artifact against its own schema, Git object ID and size.
 A failed or expired assignment is completed locally using any immutable
 records the helper already wrote. A page reuse hit skips delegation.
+
 An accepted assignment adds up to one derived GET per delegated shard
 for coordinator verification, plus the helper's Git metadata reads.
 At 2,048 unique shards and 64 full pages this adds at most 1,344 derived
-GETs on a cold build, excluding retries. There are no extra idle polls.
+GETs on a cold build, excluding retries.
+
+There are no extra idle polls.
 An unclaimed offer costs two Cell updates. A successful helper adds
 claim and finish commands and the coordinator reads the result with
 backoff. Deploy the same server version on all replicas before indexing.
@@ -1522,6 +1802,8 @@ the content digest, input commitment, paths and contiguous row offsets
 before reusing a page. Changed pages can still reuse individual shards.
 Changing a row count also changes subsequent page starting offsets.
 
+#### Bound interactive reads
+
 An interactive page can examine up to 16 groups and 32 MiB of source ranges.
 A signed continuation resumes at the first unexamined group when that
 budget interrupts a scan. Follow the cursor even after an empty page.
@@ -1531,7 +1813,9 @@ A group that cannot fit on a fresh page returns HTTP 422 with
 The profile reports the whole split row count. The verification pass
 collects ranges, nulls, absent values and bounded integer histograms for
 indexed fields. Up to ten categories are shown for boolean and text
-columns with at most 16 distinct values of up to 64 encoded bytes each. The server answers
+columns with at most 16 distinct values of up to 64 encoded bytes each.
+
+The server answers
 `SELECT count(*) FROM data` directly. The summary queries above require
 a complete histogram for the indexed field in 0–511 when they reference
 a column. Row filters accept the full signed 64-bit range.
@@ -1541,7 +1825,9 @@ a column. Row filters accept the full signed 64-bit range.
 Build and deploy only `crab-server`. The same executable runs each isolated
 DataFusion child with cleared environment and a private pipe. Replace all
 replicas together. Drain existing queries and index preparation before
-switching versions. A new installation can bootstrap directly. No worker
+switching versions.
+
+A new installation can bootstrap directly. No worker
 service or build feature is required. The Iceberg catalog endpoint
 retains its own authorization rules. The dataset endpoint requires the
 current repository read grant, even on cached results.
@@ -1553,7 +1839,9 @@ RUST_MIN_STACK=8388608 cargo test --locked -p crab-server --lib three_replicas_p
 ```
 
 Use the same Server SQL field or `GET /datasets/sql` route. The table
-`data` is the selected split at the pinned commit. The isolated DataFusion
+`data` is the selected split at the pinned commit.
+
+The isolated DataFusion
 worker accepts read-only projections, arithmetic, CASE, comparisons,
 BETWEEN, IN, null tests, grouping, COUNT, MIN, MAX, SUM of a column,
 AVG, ordering, LIMIT and an inner self-join. For example, with an
@@ -1569,7 +1857,9 @@ GROUP BY label ORDER BY mean_key DESC LIMIT 10
 The server reads only the needed columns. It prunes pages, shards and
 row groups using verified bounds on the indexed integer field and
 necessary comparisons from the optimized plan. Uncertain predicates
-remain for DataFusion to evaluate. The worker rechecks the original
+remain for DataFusion to evaluate.
+
+The worker rechecks the original
 expression. It cannot select a storage path. Integer and decimal results
 from the worker use decimal strings to preserve precision. Existing
 summary responses keep their numeric representation.
@@ -1592,14 +1882,18 @@ One worker pulls the projected groups at the pinned revision in order.
 Grouping, ordering and LIMIT apply across the split. The indexed row
 count bounds the scan. Each projected group is limited to 128 MiB of
 compressed input and 128 MiB of decoded column data. The wall deadline
-is 300 seconds and the Unix worker CPU limit is 240 seconds. The server reserves 512 MiB of local staging per full scan for DataFusion
+is 300 seconds and the Unix worker CPU limit is 240 seconds.
+
+The server reserves 512 MiB of local staging per full scan for DataFusion
 spill files. The operator pool remains 128 MiB. Operators that cannot spill
 can still exhaust memory. A large synchronous scan can time out. Clients and proxies must
 allow enough time for the response. The server rechecks repository
 membership during long scans and before releasing the result.
 
 Both modes limit SQL to 2,048 bytes, each self-join input to 100,000
-physical rows and output to 10,000 rows and 4 MiB. Server capacity limits concurrent SQL workers to one through four per node. A LIMIT can end a scan early. A sort or
+physical rows and output to 10,000 rows and 4 MiB. Server capacity limits concurrent SQL workers to one through four per node.
+
+A LIMIT can end a scan early. A sort or
 aggregate may need every candidate group. Exceeding the interactive
 read budget returns HTTP 422. Failed requests never return partial
 results. Arbitrary functions, mutations, external tables and multiple
@@ -1608,7 +1902,9 @@ statements are unsupported.
 A cold single-column full scan of 2,048 LFS files with two groups each
 budgets 2,048 source HEADs, 2,048 receipt GETs, 4,096 range GETs and
 4,161 derived GETs (root, 64 pages, indexes and footers). Add one range
-per additional present projected column per group. Bytes depend on
+per additional present projected column per group.
+
+Bytes depend on
 compressed column sizes. Pruning and cache hits can reduce those reads.
 The scan adds no source writes, LIST, DELETE or persistent result storage.
 These estimates exclude Git, Cell, authorization and retries.
@@ -1616,7 +1912,9 @@ These estimates exclude Git, Cell, authorization and retries.
 The local HTTP fixture runs two server instances in one process with
 separate caches, a shared Repository Cell and 12 distinct Git LFS files
 of two row groups each. The test drives the second dispatcher while the
-first is active. The helper took four files and the coordinator finished
+first is active.
+
+The helper took four files and the coordinator finished
 the unclaimed batch. Index preparation issued 12
 source HEADs, 48 range GETs and zero full source GETs. The resulting
 page crossed the coordinator/helper boundary in the original order.
@@ -1639,7 +1937,9 @@ independent Cell data directories, dispatchers, caches and loopback mTLS.
 It pauses the first source read until both helpers have claimed work.
 Each replica prepares four distinct Git LFS files (four HEADs and 88
 range GETs). The HTTP query on replica three scans 240 groups with
-4,800,000 consecutive IDs. The expected count, maximum and sum are
+4,800,000 consecutive IDs.
+
+The expected count, maximum and sum are
 4,800,000, 4,799,999 and 11,519,997,600,000. The same query without
 `scan=full` returns HTTP 422. The test also reads across both batch
 boundaries. Three background lanes each exceed the 64-group checkpoint
@@ -1666,7 +1966,9 @@ full Git commit. For example,
 HTTP 202 returns the ID. **GET** `datasets/queries/{id}` returns state,
 checkpoint count, commit and source row count. Only `complete` returns
 rows. **DELETE** on the same URL cancels the job and fences late results.
-One job can run per repository. The Cell retains that job and the last
+One job can run per repository.
+
+The Cell retains that job and the last
 eight replaced jobs, including SQL, actor, pinned root and aggregate
 state. Repeating a retained request ID with the same input is idempotent.
 The submitting administrator needs current access to read a result.
@@ -1676,7 +1978,9 @@ The existing dataset dispatcher checks for work on its regular pass.
 Up to three replicas process separate shard positions within each page.
 One replica can drain all three lanes. Each worker rechecks account access,
 opens the pinned commit and validates the merge plan. It checkpoints after
-64 projected groups or 60 seconds at a group boundary. Each attempt has
+64 projected groups or 60 seconds at a group boundary.
+
+Each attempt has
 150 seconds and a 180-second lease. Three unsuccessful attempts at the
 same position fail the job. A new worker resumes at the last committed
 group boundary after a crash. Checkpoints atomically update the integer
@@ -1687,7 +1991,9 @@ the whole job.
 The three lanes read disjoint source groups. Each can load the root and
 each candidate page once per cold pass. Compared with a single scan of
 64 pages, allow up to 130 extra cold metadata GETs before checkpoint
-reopens, cache eviction and retries. Resuming mid-file may reopen the
+reopens, cache eviction and retries.
+
+Resuming mid-file may reopen the
 index, footer and LFS receipt and repeat a HEAD. Checkpoints and status
 use the Repository Cell. No separate idle poll, result object or shuffle
 files are required for these reductions.
@@ -1697,16 +2003,19 @@ files are required for these reductions.
 For one distinct LFS shard with a valid receipt, budget a reuse lookup, a
 HEAD, a receipt GET and two range GETs. An oversized footer needs another
 range. An equality field adds one projected range per present row group.
+
 Store one footer, one verified index and one reuse record per new shard, one
 checkpoint page per 32 shards, a reuse record per multi-shard page and
 one root. For 2,048 distinct 512 MiB shards (1 TiB), that gives 6,273
 derived creates before retries and 64 extra lookup GETs on first build.
+
 An unchanged revision needs two derived GETs per multi-shard page plus
 a verification GET for a conflicting root create. At 64 full pages that
 is 129 reads and one conditional create attempt, down from 4,161 reads
 and 65 conditional create attempts. Git metadata resolution still visits
-each path. A single-block
-cold seek with one projected LFS range uses four derived reads, a HEAD, a
+each path.
+
+A single-block cold seek with one projected LFS range uses four derived reads, a HEAD, a
 receipt GET and a range GET. A repeated seek can use the cache for all seven.
 These budgets exclude Git, Cell operations, grants, recovery and retries.
 
@@ -1721,7 +2030,9 @@ HTTP 200 responses from rows, filter, search, profile and SQL include a
 `Crab-Dataset-Storage` header for those same derived and sharded LFS reads.
 For example, `get=5, head=1, range=1, bytes=1720000` describes seven read
 attempts. The byte count covers response bodies. Native payloads, Git,
-Cell and grant operations are outside these counters. A zero count can
+Cell and grant operations are outside these counters.
+
+A zero count can
 mean a cache hit or a path outside this coverage. For a read-only S3
 Standard estimate, multiply `(get + head + range) / 1000` by your effective
 regional price per thousand reads. Add applicable retrieval and network
@@ -1734,7 +2045,9 @@ RUST_MIN_STACK=8388608 cargo nextest run --locked -p crab-server --lib \
 
 The large local test uses one real 640 MiB Parquet object under 16,384 paths.
 It seeks across the 100 GiB and 1 TiB boundaries and to the final row at
-over 10 TiB of logical addressing with physical deduplication. It does not
+over 10 TiB of logical addressing with physical deduplication.
+
+It does not
 measure throughput for 10 TiB of distinct inputs. For the wide-group test,
 set `CRAB_TEST_TAXI_FILE` to the original January 2016 NYC TLC yellow taxi
 Parquet file and remove ` & !test(wide_taxi)` from the filter. The test
@@ -1769,16 +2082,20 @@ The dispatcher test holds all foreground dataset request and maintenance
 permits and leaves one background compute slot available. Two organizations
 submit three jobs across three repositories. The second organization must
 start between the two jobs from the first. Five local runs completed in
-4.53–8.33 seconds each including test setup and shutdown. From dispatch
-through readiness, the in-memory store saw 24–33 HEADs, 35–48 full GETs,
+4.53–8.33 seconds each including test setup and shutdown.
+
+From dispatch through readiness, the in-memory store saw 24–33 HEADs, 35–48 full GETs,
 no ranges, 6–7 PUTs and 12,223–15,984 response bytes per run. Counts
 include concurrent discovery and status reads. A busier concurrent
 suite run took 2.84 seconds from dispatch through readiness with 105 HEADs,
-130 full GETs, 8 PUTs and 39,306 response bytes. Polling volume varies with
+130 full GETs, 8 PUTs and 39,306 response bytes.
+
+Polling volume varies with
 elapsed time. The cold negative category tests each read two derived objects
 (root and page or file index) without opening data blocks. With repository
-lookups included each used three HEADs and five GETs (~2.6 KiB). Queuing,
-polling, replaying and downloading one JSONL row used 24 HEADs, 33 full GETs,
+lookups included each used three HEADs and five GETs (~2.6 KiB).
+
+Queuing, polling, replaying and downloading one JSONL row used 24 HEADs, 33 full GETs,
 one PUT and 8,243 response bytes including repository reads. Only one GET
 read the export itself. These checks cover dispatch order and
 bounded I/O. They do not establish latency percentiles, sustained
@@ -1808,7 +2125,9 @@ python3 -B crab/scripts/verify-dataset-scale-report.py \
 Use a new run ID and report name for each run. The verifier accepts
 `--compare` with a second report from the same build. It checks all six
 payment groups, the source byte budget, a cold and warm last-row lookup,
-and a cold wave of eight identical requests. It also requires zero source
+and a cold wave of eight identical requests.
+
+It also requires zero source
 reads for a README-only revision, less than 1% derived storage and a
 sampled test-process peak RSS of at most 1 GiB. The runner samples the
 server test process and the RustFS process separately every 500 ms. The
@@ -1850,6 +2169,7 @@ CRAB_TEST_PHYSICAL_DIR="$CRAB_TEST_PHYSICAL_DIR" RUST_MIN_STACK=8388608 \
 Use `--gib 1024` on a sufficiently large volume for the 1 TiB tier.
 The test links the original shards into an isolated filesystem store and
 verifies SHA-256 through the LFS implementation before measuring indexing.
+
 The test catalog and writable metadata use an in-memory store with
 conditional updates.
 It checks the split count and cold seeks at the start, middle and end.
@@ -1860,6 +2180,7 @@ The 100 GiB run used 200 distinct SHA-256 digests, 107,696,728,000
 physical bytes and 26,214,400 rows. The full test including initial
 hashing took 1,115 seconds. Preparation with receipts took 4.15 seconds
 and read 223,008,800 source bytes via 6,800 range GETs and 200 HEADs.
+
 Two source requests ran concurrently at peak. Each cold seek projected
 one ID using seven dataset reads, including one 32,797-byte source
 range. These timings reflect a local debug build and OS file caches.
@@ -1868,15 +2189,73 @@ range. These timings reflect a local debug build and OS file caches.
 
 Markdown README files render beneath directory listings. Recognized file views switch between source and a format-aware preview; ordinary UTF-8 Git blobs also offer blame.
 
-Rust, JavaScript, TypeScript, Python, Go, Java, C, and C++ source files offer a searchable current-file symbol outline. Selecting a definition jumps to its line, and selecting a captured token shows same-file definitions and references. The Tree-sitter runtime, language grammar, and tag queries load lazily and parse inside a dedicated browser worker; this feature does not create a server-side or repository-wide symbol index. Results are search-based rather than compiler-semantic, so cross-file resolution and type-aware disambiguation remain out of scope.
+Rust, JavaScript, TypeScript, Python, Go, Java, C, and C++ source files offer a
+searchable current-file symbol outline. Selecting a definition jumps to its
+line, and selecting a captured token shows same-file definitions and references.
 
-Preview-capable formats include raster and SVG images, PDF, common audio and video containers, CSV/TSV, JSON/JSON Lines, Jupyter notebooks, Office Open XML and OpenDocument packages, SQLite, Parquet, Arrow/Feather, NumPy/NPZ, Safetensors, GGUF, ZIP-derived packages, and TAR archives. CSV/TSV, JSON/JSON Lines, Parquet, Arrow IPC/Feather, and SQLite open in a local SQL workbench with syntax highlighting, dialect- and schema-aware completion, a searchable multi-relation schema browser, sortable and searchable paginated results, and quick charts. DuckDB queries the flat and columnar formats; SQLite runs in a dedicated browser worker against an isolated copy and exposes its user tables and views. The workbench can explain a query, generate a column profile, stop a running query, export the loaded result as CSV or JSON, and restore recent successful, failed, or stopped SQL from browser-local history. Each query returns at most 1,000 rows and renders 100 rows per page; the source can contain far more rows. Parquet uses authenticated HTTP byte ranges so projection and row-group pruning do not require a full browser download, while CSV and JSON remain full-scan formats and Arrow and SQLite load the file into browser memory. Notebooks never execute cells or HTML outputs, and model previews inspect metadata without loading or running weights. Office previews preserve document text, worksheets, and slide structure rather than promising pixel-identical desktop rendering.
+The Tree-sitter runtime, language grammar, and tag queries load lazily and parse
+inside a dedicated browser worker; this feature does not create a server-side or
+repository-wide symbol index. Results are search-based rather than
+compiler-semantic, so cross-file resolution and type-aware disambiguation remain
+out of scope.
 
-Preview parsers are loaded only for the selected format and run in the signed-in browser. Crab does not send repository contents to a third-party conversion service. Workbench results and its 15-entry-per-file run history remain in that browser; result exports are generated locally. DuckDB loads its signed Parquet and JSON WebAssembly extensions on demand from the official DuckDB extension service; the content security policy permits only that external connection. Source text is embedded in JSON only through 1 MiB; recognized larger text formats fetch their exact bytes for preview. Unrecognized binary formats use a bounded universal inspector with extension hints, magic-signature detection, a safe text sample when applicable, and a 512-byte hex/ASCII view. Whole-file interactive previews, including Arrow and SQLite workbenches, are capped at 50 MiB. The range-backed Parquet workbench is exempt because it bounds query output and can scan the source incrementally. Actual source capacity remains subject to the configured repository read budget, browser WebAssembly memory, query shape, and file encoding. Expensive joins, sorts, or aggregations can still exhaust a browser even when their output is small; use filters and projections, and prefer Parquet for repeated large-data analysis. Oversized formats without a range-backed reader retain exact raw and download actions with an explicit fallback instead of attempting unbounded parsing.
+Preview-capable formats include raster and SVG images, PDF, common audio and
+video containers, CSV/TSV, JSON/JSON Lines, Jupyter notebooks, Office Open XML
+and OpenDocument packages, SQLite, Parquet, Arrow/Feather, NumPy/NPZ,
+Safetensors, GGUF, ZIP-derived packages, and TAR archives.
+
+CSV/TSV, JSON/JSON Lines, Parquet, Arrow IPC/Feather, and SQLite open in a local
+SQL workbench with syntax highlighting, dialect- and schema-aware completion, a
+searchable multi-relation schema browser, sortable and searchable paginated
+results, and quick charts. DuckDB queries the flat and columnar formats; SQLite
+runs in a dedicated browser worker against an isolated copy and exposes its user
+tables and views.
+
+The workbench can explain a query, generate a column profile, stop a running
+query, export the loaded result as CSV or JSON, and restore recent successful,
+failed, or stopped SQL from browser-local history. Each query returns at most
+1,000 rows and renders 100 rows per page; the source can contain far more rows.
+
+Parquet uses authenticated HTTP byte ranges so projection and row-group pruning
+do not require a full browser download, while CSV and JSON remain full-scan
+formats and Arrow and SQLite load the file into browser memory.
+
+Notebooks never execute cells or HTML outputs, and model previews inspect
+metadata without loading or running weights. Office previews preserve document
+text, worksheets, and slide structure rather than promising pixel-identical
+desktop rendering.
+
+Preview parsers are loaded only for the selected format and run in the signed-in
+browser. Crab does not send repository contents to a third-party conversion
+service. Workbench results and its 15-entry-per-file run history remain in that
+browser; result exports are generated locally.
+
+DuckDB loads its signed Parquet and JSON WebAssembly extensions on demand from
+the official DuckDB extension service; the content security policy permits only
+that external connection. Source text is embedded in JSON only through 1 MiB;
+recognized larger text formats fetch their exact bytes for preview.
+
+Unrecognized binary formats use a bounded universal inspector with extension
+hints, magic-signature detection, a safe text sample when applicable, and a
+512-byte hex/ASCII view. Whole-file interactive previews, including Arrow and
+SQLite workbenches, are capped at 50 MiB.
+
+The range-backed Parquet workbench is exempt because it bounds query output and
+can scan the source incrementally. Actual source capacity remains subject to the
+configured repository read budget, browser WebAssembly memory, query shape, and
+file encoding.
+
+Expensive joins, sorts, or aggregations can still exhaust a browser even when
+their output is small; use filters and projections, and prefer Parquet for
+repeated large-data analysis. Oversized formats without a range-backed reader
+retain exact raw and download actions with an explicit fallback instead of
+attempting unbounded parsing.
 
 Relative links stay inside the selected repository revision. Relative raster images load through the signature-checked `asset` endpoint. SVG, other local formats, and external images remain links. This prevents repository content from becoming same-origin active content or forcing signed-in browsers to contact third-party hosts.
 
 ### Asset previews
+
+![The browser requests a file preview from Crab Server for the selected revision.](../../../diagram/crab-server/file-preview.svg)
 
 Open **Preview** on a Git LFS or native Crab file to inspect its stored
 content at the displayed commit. Opening the pointer alone fetches no payload.
@@ -1917,15 +2296,20 @@ Above the surface limits, the CAD worker reads no payload until **Preview
 points** is selected. It looks for STEP or IFC Cartesian points or IGES line
 and point records in that range. The sample holds at most 120,000 positions.
 If the range lacks usable coordinates the viewer reports this and stops.
+
 Within the limits, files of at least 4 MiB can show a provisional sample
 from the same region of the full GET without another request. Conversion
 can use considerably more memory than the file. The viewer admits up to
-50,000 parts, 2 million vertices and 1.5 million triangles. STEP and IGES
+50,000 parts, 2 million vertices and 1.5 million triangles.
+
+STEP and IGES
 also have a 250,000 source face limit. Models containing only curves or
 annotations have no surface preview. Unsupported elements and styles may
 be absent. STEP and IGES report import warnings and skipped faces when
 available. Raw point samples omit assembly placement and have no dimension
-readout. Measurements and XYZ extents are approximate mesh values. Section
+readout.
+
+Measurements and XYZ extents are approximate mesh values. Section
 cuts clip surfaces without filling the cut. Controls run locally. Returning
 to a completed model or texture in another repository tab reuses decoded
 data. Retrying, reopening a closed preview or resuming an interrupted load
@@ -1934,7 +2318,9 @@ can start another read.
 For large meshes, adjacent native reads can each fetch and verify a complete
 storage block. The viewer takes one contiguous sample where possible. Git
 LFS uses up to four bands to show more of a spatially ordered model.
-**Scan shape** is a separate user action. It requests the entire OBJ or
+**Scan shape** is a separate user action.
+
+It requests the entire OBJ or
 ASCII STL, all binary STL records or the first glTF position span in one
 GET. A worker keeps at most 300,000 points. Canceling terminates the worker
 and preserves the previous view. The scan can transfer gigabytes and the
@@ -1943,13 +2329,17 @@ button shows the expected size before the request.
 DDS chooses the largest available mip up to 2048 pixels per side. If the
 smallest available level is larger, it can display up to 4096 pixels per side.
 The status line gives the decoded resolution and identifies a reduced mip.
+
 **Export PNG** saves the selected channel and orientation of that preview at
 its decoded resolution. Channel inspection, rotation, flipping and zooming
 require no more reads. They leave the repository and original file unchanged.
+
 For PSD and PSB, **Inspect layers** loads the remaining bytes through the
 layer section in one range when its end is known. Otherwise it loads through
 the end of the file. This is a separate action with a 32 MiB total budget,
-including the initial prefix. Compositing supports 8-bit RGB or grayscale
+including the initial prefix.
+
+Compositing supports 8-bit RGB or grayscale
 up to 8,388,608 pixels, 16,384 per side, 512 layers and a 96 MiB decoder
 budget. The browser draws saved raster layers with opacity and supported
 blend modes. Masks, clipping, adjustments, effects and isolated groups can
@@ -1964,10 +2354,14 @@ does not supply a rendered thumbnail.
 
 These are browser GETs. Origin reads also cover authorization, Git and storage
 metadata. For each LFS range with a matching receipt, the default origin reader
-uses one object HEAD, one receipt GET and one range GET. Missing proof can add
+uses one object HEAD, one receipt GET and one range GET.
+
+Missing proof can add
 a full verification GET per range. Native Crab verifies the underlying chunks
 and cold packed Git can reconstruct the whole object. Previews perform no idle
-polling and store no derived thumbnails in object storage. For example, a
+polling and store no derived thumbnails in object storage.
+
+For example, a
 sampled LFS STL with receipts costs four object HEADs, four receipt GETs and
 four data GETs in addition to repository metadata. Payload reads do not list
 or write objects. Server coordination and background work can issue additional
@@ -1988,15 +2382,18 @@ archives serve the committed pointer text.
 `GET /api/repos/{owner}/{name}/lfs-content?rev=COMMIT&path_hex=PATH` requires
 read access, a reachable full SHA-1 commit, and a valid Git LFS pointer at
 that path. The server selects the object ID and size from the verified blob
-and streams through the Git LFS transfer budget and integrity checks. The
-response supports single byte ranges and `If-Range` with the object ETag.
+and streams through the Git LFS transfer budget and integrity checks.
+
+The response supports single byte ranges and `If-Range` with the object ETag.
 `HEAD` checks Git visibility, object existence and declared size without
 reading payload bytes or taking transfer capacity; GET verifies the bytes.
 
 `GET /api/repos/{owner}/{name}/crab-content?rev=COMMIT&path_hex=PATH` requires
 the same repository access and commit identity and a native Crab pointer.
 The server checks the file hash and logical size against the captured repository
-catalog. It retains that catalog against garbage collection during reconstruction
+catalog.
+
+It retains that catalog against garbage collection during reconstruction
 and verifies the selected chunks and output length. Full reads also verify
 the file's BLAKE3 hash. This endpoint accepts single byte ranges and
 `If-Range`. `HEAD` validates Git visibility and catalog metadata.
@@ -2005,20 +2402,27 @@ Add `download=true` to either stored-content endpoint for the browser download
 action. When `[downloads].url` is configured, the response is a non-cacheable
 307 to that separate HTTPS viewer. The encrypted ticket binds repository UUID,
 ownership epoch, exact commit/path, ETag, size and issuing session for ten minutes.
+
 The edge's viewer-request gate calls `HEAD /downloads/{delivery}/{uuid}/{epoch}/{commit}/{path_hex}?ticket=...`
 before every cache lookup. The origin reloads the session and current grants.
 The gate marks its HEAD with `X-Crab-Download-Probe: 1`; the origin's shared
 range parser returns `X-Crab-Download-Range: full` or `bytes=START-END`, or `416`.
 The edge applies this selection before cache lookup and strips internal response
-headers. Ordinary HEAD requests continue to ignore Range.
+headers.
+
+Ordinary HEAD requests continue to ignore Range.
 The ticket proves the file identity validated at issuance; cache-hit admission
 does no Git or payload I/O. Cold GETs resolve the file through the same reader.
 Public tickets require current public visibility. This endpoint also serves
-GET/ranges on cold fills. Files through 50,000,000,000 bytes use the cached
+GET/ranges on cold fills.
+
+Files through 50,000,000,000 bytes use the cached
 behavior; larger files use the same reader through an uncached CDN stream.
 The delivery policy is part of the authenticated path.
 Logout or access loss denies subsequent cache hits. Preview requests omit
-`download` and keep their existing same-origin transport. Without `[downloads]`,
+`download` and keep their existing same-origin transport.
+
+Without `[downloads]`,
 download actions use the existing origin reader. Successful stored downloads
 include a UTF-8 filename in `Content-Disposition`.
 See [the edge deployment and qualification contract](../deploy/downloads/README.md).
@@ -2067,7 +2471,9 @@ UUID-bearing command contract. A retry with changed input or qualified actor
 conflicts. Exact committed replay returns its original `request_id`,
 `repository_id`, branch, commit and result paths after current authorization,
 archive and captured ownership/placement checks, even when the branch has moved
-or the path has disappeared. First Git author/time stay frozen. Unproven attempted
+or the path has disappeared.
+
+First Git author/time stay frozen. Unproven attempted
 plans remain uncertain and must retain the original UUID/input. Private explicit
 `cells prepare-file-commands` is required on existing repositories after old writers
 stop and full-root/external-key backups; no historical tagged receipts are invented.
@@ -2093,7 +2499,9 @@ File create/update/delete and multi-file upload require one nonnil `request_id`.
 The Repository Cell freezes qualified actor, canonical input digest, catalog-relative
 placement, first Git author/time and one intended ref edit. Content stays in the
 HTTP/Git owners; no file bytes enter native command envelopes or documents.
-Only the canonical capsule plan receipt proves commitment. A matching retry checks
+Only the canonical capsule plan receipt proves commitment.
+
+A matching retry checks
 current authorization, archive and captured placement before returning the original
 commit, ahead of mutable HEAD/path checks. An attempted plan without proven
 commitment remains uncertain; never replace its UUID or infer rejection from a
@@ -2108,7 +2516,9 @@ upgrade.
 Before submission, create/edit text drafts retain their name, text, message and
 commit target in this account’s tab storage. Automatic restoration requires the
 same repository UUID, operation, branch, head, path and blob; stale-source drafts
-stay available from root recovery for review/export/discard. Unsaved text remains
+stay available from root recovery for review/export/discard.
+
+Unsaved text remains
 exportable in memory when storage fails, and no command is sent until both draft
 and submission checkpoints are durable. Exact acknowledgement clears only the
 captured draft copy, including after the editor has unmounted.
@@ -2128,7 +2538,9 @@ Each file can contain up to 900 KiB, and decoded batch content can total up to
 
 Supply content to create a file at an absent path. Add `expected_blob` with
 the parent version's full Git blob ID to replace an existing file. Supply
-`expected_blob` without content to delete the file. The server checks all paths
+`expected_blob` without content to delete the file.
+
+The server checks all paths
 and blob IDs against `expected_head` before publishing a single commit. It
 rejects duplicate or overlapping paths and leaves the branch unchanged if an
 entry fails. Base64 transfers preserve binary bytes.
@@ -2167,7 +2579,9 @@ Branch protection uses exact short branch names. A configuration can seed versio
 
 **Allow deletions** (`allow_deletions`) permits repository writers to delete an
 exact protected branch through Git or the browser. It also permits eligible PR
-head cleanup when the repository enables automatic deletion. The default branch,
+head cleanup when the repository enables automatic deletion.
+
+The default branch,
 applicable rulesets, archive state, and dependent PR checks still govern deletion.
 The branch continues to require pull requests for direct updates. The setting is
 off by default, and changes to deletion permission share the affected ref lease
@@ -2176,7 +2590,9 @@ with publication.
 **Require approval of the most recent reviewable push** is available in exact
 branch protection and in repository and organization branch rulesets. A
 currently eligible writer other than the authenticated pusher must approve
-the current head publication and comparison merge base. The rule also
+the current head publication and comparison merge base.
+
+The rule also
 applies to fork heads, auto-merge, queued merges, and final publication.
 The merge panel shows whether an independent approval is pending or the
 pusher could not be verified. Older or imported heads without authenticated
@@ -2193,7 +2609,9 @@ rules. Pull requests list the active rulesets that match their base branch.
 Choose a branch or tag target. Use short ref names and patterns such as
 `release/*` for one path segment and `release/**/*` for nested names. Use
 `~ALL` for every ref of the selected target and `~DEFAULT_BRANCH` for the
-current default branch. A ref qualifies when any include matches and no
+current default branch.
+
+A ref qualifies when any include matches and no
 exclude matches. `?` matches one character within a segment. Positive bracket
 classes such as `v[0-9]*` match character ranges.
 
@@ -2201,11 +2619,13 @@ Both targets can restrict creation, updates, and deletion independently.
 **Restrict updates** freezes existing matching refs. An eligible **Always**
 bypass can skip the rule for Git updates. A PR targeting a frozen branch
 requires an explicit, authorized bypass of each applicable freeze rule.
+
 The merge panel shows the restriction, and publication rechecks it under the
 same policy lease as ruleset changes. Branch rulesets can also
 require a pull request before an existing ref is updated, a minimum number of
 eligible approvals, code owner review, conversation resolution, named checks, and specific
 CI connections. Reviews and checks imply the pull request requirement.
+
 Matching rulesets and classic branch protection apply together. Crab applies
 the highest required approval count and includes every distinct required check
 and connection. Any applicable rule can require the head to contain the current
@@ -2216,7 +2636,9 @@ In a repository or organization branch ruleset, **Force pushes** can allow or
 block non-fast-forward updates on matching branches. Use an active allow rule
 for topic branches that contributors rebase locally. Native Git pushes require
 an explicit allow rule. A matching block takes precedence unless the pusher has
-an **Always** bypass for it. The PR and linear-history rules still apply.
+an **Always** bypass for it.
+
+The PR and linear-history rules still apply.
 Crab checks the exact advertised tip, current rules, and paths protected by Git
 LFS locks before publishing a rewrite. A block also prevents the browser from
 rebasing a matching PR head.
@@ -2234,14 +2656,18 @@ An existing merge below the previous tip can remain in place.
 
 A PR with this rule uses squash or rebase. The merge panel shows the permitted
 methods. If neither is enabled, a repository administrator can enable one in
-merge settings. Queue policy uses the configured queue method. The manual CI
+merge settings. Queue policy uses the configured queue method.
+
+The manual CI
 candidate uses the first enabled linear method and publishes the exact
 tested commit. Final publication rechecks the rule and the candidate history
 under the ref and policy leases.
 
 `GET /api/repos/{owner}/{name}/rulesets` returns the version, rulesets, and
 `can_manage`. Administrators can see disabled rulesets and replace the complete
-collection with matching `expected_version`. Each entry contains `id` (UUID),
+collection with matching `expected_version`.
+
+Each entry contains `id` (UUID),
 `name`, `target` (`branch` or `tag`), `enforcement` (`active` or `disabled`),
 `include`, `exclude`, `restrict_creations`, `restrict_updates`, `restrict_deletions`, optional `force_pushes` (`allow` or `block`),
 `require_pull_request`, `required_approvals`, `required_code_owner_reviews`, `require_last_push_approval`,
@@ -2275,11 +2701,13 @@ on the same route. Each entry contains a `ruleset` and `repositories`. The
 repository selector is `{"kind":"all"}`, `{"kind":"selected","ids":[...]}`,
 `{"kind":"name","include":[...],"exclude":[...]}`, or
 `{"kind":"properties","conditions":[{"property":"<uuid>","value":true}]}`.
+
 For name targeting, enable **Prevent renaming of target repositories** or set
 `protected: true` on the name selector. Active rules enforce this against
 the current name at catalog publication, including transfers to a different
-name. Each matching protection requires its own Always bypass. Upgrade all
-serving peers before enabling this option.
+name. Each matching protection requires its own Always bypass.
+
+Upgrade all serving peers before enabling this option.
 Property conditions use all-match semantics. A multi-select condition tests
 for one selected value. An `exclude: true` condition matches when the value is
 absent or different. A stale write returns HTTP 409.
@@ -2295,28 +2723,37 @@ Open **Organization → Properties** to define text, boolean, single-select, or
 multi-select fields. Select up to 50 repositories across search pages and
 choose **Edit properties**. The editor shows shared and mixed values. For
 each field you can keep existing values, set an override, or restore defaults.
+
 A default applies to repositories with no override, including new repositories.
 To require a property for all repositories, specify a default of the property's
 type. Repositories inherit that default until an override is set. Clearing the
 override restores inheritance.
+
 Enable **Require an explicit value** on a required property to require a choice
 from people who can set it. This applies to new repositories, organization
 Git imports and forks, transfer acceptance, and single-repository property
 saves. A bulk edit can leave an explicit property alone or set an override.
+
 Existing repositories with no override continue to inherit the default.
 Previously accepted creation requests and import jobs retain their saved
 choices on retry.
 The **New repository** dialog shows creation-time property fields. Organization
 owners can set all fields. Members can set fields delegated to repository
-administrators. The organization creation options endpoint returns the eligible
+administrators.
+
+The organization creation options endpoint returns the eligible
 `properties`. The creation request accepts initial values in a `properties`
 object keyed by definition UUID. The exact request binds these values and
 saves them before catalog publication.
-One save applies the entire selection. A stale selection prevents every write
+One save applies the entire selection.
+
+A stale selection prevents every write
 in the batch. Retry a lost response with the same submission to recover the
 original receipt. Open the repository's **Properties** tab to view its effective
 values. Public repositories publish these values to signed-out visitors.
-Organization owners manage definitions and overrides. Enable **Allow repository
+Organization owners manage definitions and overrides.
+
+Enable **Allow repository
 administrators to set this property** on a definition to delegate its value
 to each repository's current administrators, including members of teams with an
 Admin grant. On **Repository properties**,
@@ -2327,18 +2764,23 @@ organization rulesets apply.
 Select **Matching repository properties** in an organization ruleset and add
 the conditions that repositories must satisfy. Built-in **Repository type**
 matches source repositories or forks. **Repository name** matches a glob such
-as `release-*`. Combine these with custom properties in one filter. Ruleset
-checks use the cataloged repository type and name, including the reserved
+as `release-*`. Combine these with custom properties in one filter.
+
+Ruleset checks use the cataloged repository type and name, including the reserved
 destination when an import or fork is being published. In the API, built-in
 conditions use `{"system":"fork","value":true}` or
 `{"system":"name","value":"release-*"}`. Any condition may set `exclude`.
 Upgrade serving peers together because native ruleset lookups now include the
-repository type. Property changes and Git publication share the organization
+repository type.
+
+Property changes and Git publication share the organization
 policy lease. Imports hold that lease while rechecking creation restrictions and
 publishing the catalog entry. A repository transfer starts a new set of explicit
 overrides under the destination's property definitions. When a destination
 organization owner reviews an incoming transfer, the offer response includes
-the available `properties`. Send a `properties` object keyed by definition UUID
+the available `properties`.
+
+Send a `properties` object keyed by definition UUID
 when accepting. The values become visible with the new ownership. Replay the
 same values to recover a lost acceptance response.
 Organization audit events record changes to definitions and repository values.
@@ -2348,21 +2790,26 @@ definitions and `PUT` with `expected_version` and `definitions` to replace
 them. Use `GET /api/repos/{owner}/{name}/properties` for the definitions and
 versioned overrides. A repository `PUT` accepts `schema_version`,
 `expected_version`, and the complete `overrides` object keyed by property UUID.
-`editable` lists the property UUIDs the signed-in account may edit. Definitions
-use `values_editable_by` with `organization` as the default and `repository` to
+`editable` lists the property UUIDs the signed-in account may edit.
+
+Definitions use `values_editable_by` with `organization` as the default and `repository` to
 allow repository administrators. A repository administrator's save must retain
 the current overrides for organization-managed properties.
 Required definitions use `required: true` and must have a valid `default`.
 Set `require_explicit_values: true` on a required definition to enforce an
 explicit selection.
 Public-only readers receive `{properties:[{name,value}]}` with the effective
-values of set properties. The organization schema and editing controls require
+values of set properties.
+
+The organization schema and editing controls require
 their respective signed-in access.
 Organization owners can use `GET /api/organizations/{id}/repository-properties/values?repositories={uuid},{uuid}`
 to capture the schema, repository IDs, ownership epochs, value versions, and
 effective values. A `PUT` to the same path takes a `request_id`, `issued_at_ms`,
 `schema_version`, the captured `repositories`, and a `changes` map keyed by
-property UUID. Use `null` to clear an override. Reuse the same payload after
+property UUID.
+
+Use `null` to clear an override. Reuse the same payload after
 a lost response. The receipt contains the number of repositories updated.
 Remove a rule's reference before deleting a definition. Retained definitions
 keep their type and allow existing select values to remain valid.
@@ -2373,8 +2820,9 @@ Open the organization's **Repositories** tab and choose **Filter by property**
 to add a qualifier to the search. Start typing `prop` in the search box to
 choose a property and a suggested value. Use the arrow keys and Enter to
 insert a suggestion, then submit the search. You can also type a qualifier
-directly, such as `props.regulated:false` or `props.location:"US East"`. Prefix
-a qualifier with `-` to exclude repositories with that value. Combine qualifiers
+directly, such as `props.regulated:false` or `props.location:"US East"`.
+
+Prefix a qualifier with `-` to exclude repositories with that value. Combine qualifiers
 with name or description terms. Every qualifier must match. Property names and
 boolean values ignore case. Text and choice values match exactly. A multi-select
 qualifier matches one selected option. Defaults apply when no override exists.
@@ -2383,6 +2831,7 @@ Use `GET /api/repos?organization={id}&q={query}` to run the search. The scope is
 one organization. `GET /api/organizations/{id}/repository-properties/filters`
 lists the definitions available through current repository access. The catalog
 checks readability before resolving properties and again before returning results.
+
 The server considers up to 512 candidate repositories per page in batches of
 128. Follow `next` even after an empty page. Continuations bind the account,
 query, property revision, and readable candidates. If they change, start at the
@@ -2428,6 +2877,7 @@ Ruleset administrators can grant bypass access to repository administrators,
 repository writers, organization owners, and non-secret teams already granted
 repository access. The actor must have current write access. A grant in
 **Always** mode can bypass that ruleset during direct Git and browser writes.
+
 **Pull requests only** applies to branch rulesets and requires explicit
 confirmation on the PR merge panel. Other matching rulesets, classic branch
 protections, repository merge methods and Git publication checks still apply.
@@ -2481,7 +2931,9 @@ The preview route accepts a full `target_oid` and an optional `previous_tag`.
 Omitting `previous_tag` selects the highest-numbered published release whose
 tag still points to its recorded commit and whose commit is a strict ancestor
 of the target. An empty string includes all history. An explicit tag must
-resolve to the target commit or an ancestor. The response returns the pinned
+resolve to the target commit or an ancestor.
+
+The response returns the pinned
 `target_oid`, the selected `previous_tag` and `previous_oid` (both null for
 all history), the selected `configuration_file` or null, and the Markdown
 `body`. Crab checks merged pull requests in pages against the pinned Git
@@ -2511,7 +2963,9 @@ changelog:
 Global exclusions remove pull requests from all sections and from the
 contributor list when they have no other included pull requests. The first
 eligible category wins. Category exclusions let the pull request match a
-later category. Use `"*"` to include changes that match no earlier category,
+later category.
+
+Use `"*"` to include changes that match no earlier category,
 or omit `categories` to keep the default list. Label names match current
 repository labels case-insensitively. Author selectors use current Crab
 profile handles, with an optional leading `@`. The configuration is limited
@@ -2542,8 +2996,9 @@ name, declared byte size and lowercase SHA256. Native reservations bind those
 bytes before canonical storage writes. Existing repositories require explicit
 `cells release-assets-status --owner OWNER --name REPO` and
 `cells prepare-release-assets --owner OWNER --name REPO`: stop every old writer
-and back up the complete root plus external keys first. Preparation converts
-attached receipts in bounded frames and permanently retires old unbound Pending
+and back up the complete root plus external keys first.
+
+Preparation converts attached receipts in bounded frames and permanently retires old unbound Pending
 IDs; it does not reconstruct requests deleted by an older version or fence an
 old binary. New repositories initialize prepared. Current reads/downloads remain
 authorized independently of preparation.
@@ -2553,7 +3008,9 @@ preparation is required), containing only ID, name and original expected version
 The existing asset DELETE can cancel unfinished or not-yet-arrived requests by
 ID using a reviewed current release version. Metadata-only cancellation releases
 the filename and capacity without changing the release version or emitting an
-asset event. Attached removal retains permanent request identity. Old UUIDs never
+asset event.
+
+Attached removal retains permanent request identity. Old UUIDs never
 recreate removed/cancelled uploads; a deliberate replacement uses a new UUID.
 Active and Pending reservations share the 96-asset bound. Content-addressed bodies
 are not blindly deleted by cancellation/removal because other assets may share them.
@@ -2576,22 +3033,31 @@ restart can resume it without exposing incomplete attribution as ready.
 
 When a readable generation lacks its split commit graph, the server builds that derived index from bounded remote commit reads and attaches it before retrying deep blame. This process downloads no full packs and creates no checkout.
 
-Catalog maintenance also repairs a missing standard Git pack sidecar. It downloads the canonical pack only when `.idx` or `.rev` is absent, verifies the manifest size, pack trailer, BLAKE3 identity, and object count, and rebuilds both sidecars with Gitoxide in temporary storage. The immutable store accepts the regenerated bytes only through content-addressed create semantics. Existing malformed sidecars fail closed, and pack bytes never stand in for journal-owned visibility evidence.
+Catalog maintenance also repairs a missing standard Git pack sidecar. It downloads the canonical pack only when `.idx` or `.rev` is absent, verifies the manifest size, pack trailer, BLAKE3 identity, and object count, and rebuilds both sidecars with Gitoxide in temporary storage.
+
+The immutable store accepts the regenerated bytes only through content-addressed
+create semantics. Existing malformed sidecars fail closed, and pack bytes never
+stand in for journal-owned visibility evidence.
 
 The management listener exposes the separate `GET /integrityz` contract. One
 server replica acquires a renewable deployment-wide storage lease, runs the
 background pass without blocking readiness, and publishes one bounded
 CAS-protected aggregate report. Other replicas reuse that report instead of
-redownloading every dependency. The pass repeats hourly, with at most two
+redownloading every dependency.
+
+The pass repeats hourly, with at most two
 repositories active and a twelve-minute cooperative budget per repository.
 Adoption and integrity scrubbing admit up to 8 GiB of complete Git source
 bodies and, separately, 8 GiB of installed pack input, matching the native
-receive/import intake budget. Capsule control metadata and the uncheckpointed
+receive/import intake budget.
+
+Capsule control metadata and the uncheckpointed
 frontier retain their separate 2 GiB limits.
 These are independent phase limits; source framing counts toward the complete
 source-body budget.
 Each successful proof records the exact v2 state digest and counts for
 Git-reachable Crab pointers, LFS objects, catalog files, shards, and xorbs.
+
 Missing or corrupt dependencies return `503` from this endpoint while
 `/readyz` continues to enforce only the bounded serving-readiness contract.
 `202` means that no complete proof exists yet or the inspected state changed

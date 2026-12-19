@@ -385,16 +385,25 @@ and `crab` for the CLI command.
 | Procedure | Numbered steps in execution order, ending with the expected result |
 | Choices, limits or ownership | Compact table with short cells |
 | Commands or configuration | Short, language-tagged code fences. State the working directory and explain placeholders. |
-| Directory tree or short flow | ASCII diagram in a `text` fence that fits a narrow screen |
+| Directory tree, decision or short flow | ASCII in a narrow `text` fence |
+| Calls between participants over time | Mermaid `sequenceDiagram` only. Keep participants and messages short. |
 | Architecture with several components | Reuse an SVG when possible. Add meaningful alt text and label the relationships. |
 
-Use diagrams to explain relationships. Avoid repeating the diagram in prose.
+For new contributors, trace one real action from entry point to observable
+result. Link the owning source and a focused test. Define unfamiliar terms
+where they first appear.
+
+Use SVG or ASCII for architecture and flows. Reserve Mermaid for sequences.
+For short flows in MDX, reuse [DocsPathDiagram](packages/web/components/docs/docs-path-diagram.tsx).
+Avoid repeating the diagram in prose.
 Follow existing conventions in `diagram/` and `packages/web/app/diagrams/`.
 
 ### Verify documentation
 
 - Check commands, defaults, paths and configuration keys against source and tests. Update docs and comments with behavior and API changes.
-- Preview rendered Markdown. Check tables, code fences and diagrams. After moving content, verify relative links, images and incoming heading links.
+- Preview rendered Markdown, including tables and code fences.
+- Render SVGs and Mermaid. Check labels and arrows at reading width.
+- After moving content, verify relative links, images and incoming heading links.
 - For website changes, follow the [web checks](#packagesweb). Match adjacent blog posts and frontmatter in `packages/web/content/blog/`.
 - Include relevant [published documentation](https://crab.build/docs) URLs in docs handoffs.
 

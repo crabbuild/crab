@@ -1,10 +1,15 @@
 # crab errors
 
-Look up a crab error code.
+Use the exact code from a failed command. You can look it up without
+rerunning that command.
+
+```sh
+crab errors CRAB-E0017
+```
 
 ## Synopsis
 
-```
+```text
 crab errors [code]
 ```
 
@@ -39,7 +44,7 @@ crab errors
 
 ### After encountering an error
 
-```
+```text
 ERROR: CRAB-E0017: failed to acquire push lock
 ```
 

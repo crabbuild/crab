@@ -128,7 +128,9 @@ Metrics use bounded `method`, `outcome`, and `class` labels. They never include
 repository names, paths, principals, request IDs, or storage keys. Request
 duration and in-flight gauges retain ownership through the response body, so a
 long Git, LFS, archive, or release stream remains visible after its handler has
-returned. Body errors and client aborts have separate counters.
+returned.
+
+Body errors and client aborts have separate counters.
 The `git_transfer` available-permit gauge describes the current process's
 fast-path guard. The `crab_server_transfer_admission_rejections_total`
 counter distinguishes deployment-wide `capacity` rejection from
@@ -169,20 +171,13 @@ returns to the previous release state.
 
 The ECS Fargate task definition remains an evaluation profile. Fargate limits a container stop timeout to 120 seconds, which can interrupt Crab operations that run for up to ten minutes. Prefer the Kubernetes chart until abrupt-process-crash qualification closes that gap.
 
-```mermaid
-flowchart LR
-    EKS[EKS + Pod Identity]
-    GKE[GKE + Workload Identity Federation]
-    AKS[AKS + Workload ID]
-    Helm[One Helm chart]
-    ECS[ECS/Fargate task role]
-    S3[(S3)]
-    GCS[(GCS)]
-    Azure[(Azure Blob)]
-    EKS --> Helm --> S3
-    GKE --> Helm --> GCS
-    AKS --> Helm --> Azure
-    ECS --> S3
+```text
+One Helm chart
+  ├─ EKS + Pod Identity                 → S3
+  ├─ GKE + Workload Identity Federation → GCS
+  └─ AKS + Workload ID                  → Azure Blob
+
+ECS/Fargate task role                   → S3
 ```
 
 See `deploy/README.md`, `deploy/terraform/README.md`, `deploy/helm/crab-server/README.md`, and `deploy/operations.md`. Lambda is intentionally excluded from the full data plane because Git and LFS require long streaming requests, large bodies, and bounded scratch that do not preserve the same contract through Lambda/API Gateway buffering and limits.

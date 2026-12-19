@@ -49,26 +49,38 @@ and SQL. See [draft recovery](recovery.md) for editor-specific behavior.
 ## File workspace
 
 ```text
-Branch / path / Copy path                          Top
-Explorer   │ Code / Blame                      │ Symbols
-           │ Source                            │ Outline
+main / src / app.ts                            Copy path
+┌────────────┬─────────────────────────┬────────────────┐
+│ Explorer   │ Code  Blame         Top │ Symbols        │
+│ src/       │  1  export function     │                │
+│   app.ts   │  2    start() {         │ start       2  │
+│   util.ts  │  3    …                 │                │
+└────────────┴─────────────────────────┴────────────────┘
+             ↑                         ↑
+        resize tree              resize outline
 ```
 
-[The workspace](../src/features/repository/files/workspace.tsx) measures
-the sticky navigation row. Keep toolbar borders separate from body borders
-and the resize gutter transparent. Breadcrumbs scroll independently of Copy path.
+Start in [the workspace](../src/features/repository/files/workspace.tsx).
+Open a long file and jump to a symbol. The page should move vertically
+without resetting horizontal source scroll.
 
-- Use Primer light/dark colors, blue focus, neutral hover, thin borders and
-  6px corners. Joined actions keep their outline on hover.
-- Both panes start at 320px. Use 16px viewer gutters, 32px search fields
-  and rows, and 28px file actions. Both searches share the same input.
-- Keep headers reachable above the footer. Tablets retain the tree column.
-  Narrow panes stack Symbols below source. Phones put the tree above it.
-- Center both 3×24px grips in the viewport. Preserve 24px mouse and 44px
-  touch targets, tree scrollbar access and the pointer's grab offset.
-- Use layout offsets for Symbols to avoid fractional transforms. Keep short
-  panels compact and long outlines internally scrollable. Support arrow
-  resizing, double-click reset and pointer capture.
+| Check | Expected behavior |
+| --- | --- |
+| Scroll to the footer | Sticky headers stay reachable. The toolbar uses the measured navigation height. |
+| Narrow the viewer | Symbols stacks below source. Tablets keep the tree column. Phones put the tree above the file. |
+| Resize either pane | Both grips support arrow keys and double-click reset. The tree keeps the pointer's grab offset. |
+| Open a long path | Breadcrumbs scroll while Copy path stays visible. |
+
+### Layout measurements
+
+- Start both panes at 320px. Use 16px viewer gutters, 32px search fields
+  and rows, and 28px actions. Both searches share the same input.
+- Center 3×24px grips in the viewport. Keep 24px mouse and 44px touch targets
+  clear of the tree scrollbar. Use layout offsets to avoid fractional transforms.
+- Keep short outlines compact and scroll long ones internally. Separate toolbar
+  and body borders. Keep resize gutters transparent.
+- Use Primer light/dark colors, blue focus, neutral hover and 6px corners.
+  Joined actions keep their outline on hover.
 
 ### Find a symbol or a file
 

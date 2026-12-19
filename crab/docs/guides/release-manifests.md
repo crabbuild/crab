@@ -2,10 +2,13 @@
 
 Dataset/model release records for Crab repositories.
 
-Status: `create`, `verify`, `export`, optional `create --publish`, published
-lookup by `--name`, remote listing, deep local metadata verification, and
-deep Crab pointer byte reconstruction against the configured remote are
-implemented. Ed25519 detached signature verification is also implemented.
+```text
+Revision → create release manifest → verify locally → export
+                     └─ publish → list and look up by name
+```
+
+Deep checks cover local metadata and pointer reconstruction against the
+configured remote. Detached Ed25519 signatures can also be verified.
 
 ## Commands
 
@@ -27,7 +30,9 @@ revision while uncommitted files remain in the workspace.
 signature metadata. Unsigned manifests are valid and report signature state as
 `unsigned`. Signed manifests require `--signature <PATH>` and
 `--public-key <PATH>`; Crab verifies an Ed25519 detached signature over the
-canonical unsigned manifest identity. The public key and signature files may be
+canonical unsigned manifest identity.
+
+The public key and signature files may be
 raw 32/64-byte material or base64 text. The manifest `key_id` and
 `signature_digest` must match the Blake3 digests of those files.
 

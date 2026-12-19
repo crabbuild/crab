@@ -4,6 +4,17 @@ For team hosting, start with the [Crab Server guides](../../../crates/crab-serve
 These commands cover the [serverless CLI](../../../crates/crab-cli/README.md)
 and its Git remote helper.
 
+## Pick a starting point
+
+```text
+Existing Crab remote → clone → inspect files → hydrate as needed
+Files in a bucket    → import → inspect the resulting history
+Local files          → configure storage → add → commit → push
+```
+
+For a first local project, follow the [storage walkthrough](../../../crates/crab-cli/docs/storage.md).
+Check the remote URL and the latest commit before sharing it.
+
 ## Getting Started
 
 | Command | Description |
@@ -120,4 +131,4 @@ and its Git remote helper.
 |---------|-------------|
 | [`crab filter-process`](filter-process.md) | Git clean/smudge filter driver |
 | [`crab diff-driver`](diff-driver.md) | Git external diff driver |
-| [`crab recovery`](recovery.md) | Inflight operation recovery |
+| [Internal recovery](recovery.md) | Inflight operation recovery |

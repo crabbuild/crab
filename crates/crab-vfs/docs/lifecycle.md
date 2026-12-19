@@ -1,5 +1,31 @@
 # Mount tasks and shutdown
 
+An unmount request can arrive while a process still holds a file open.
+The mount must keep serving reads and writes until the operating system
+confirms detachment.
+
+```mermaid
+sequenceDiagram
+    participant CLI
+    participant NFS as NFS helper
+    participant OS as Kernel
+    CLI->>NFS: Request unmount
+    NFS->>NFS: Stop refresh and new controls
+    NFS->>OS: Request ordinary unmount
+    opt Mount busy
+        OS-->>NFS: Still attached
+        Note over NFS: Keep serving file operations
+        NFS->>OS: Retry unmount
+    end
+    OS-->>NFS: Detached
+    NFS->>NFS: Drain requests and flush journal
+    Note over CLI: Wait for exclusive cache access
+```
+
+The [NFS runtime](../src/nfs_mount.rs) owns serving and shutdown.
+See [hydration tests](../src/hydration_tests.rs) for a smaller example
+of a shutdown that waits for work already in progress.
+
 ## Task ownership
 
 | Task | Handle owner | Completion boundary |

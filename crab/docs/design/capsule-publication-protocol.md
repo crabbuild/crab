@@ -1,12 +1,18 @@
 # Capsule Publication Protocol
 
-The current native storage baseline is version 1 (`CRBCKP01`), including
-bounded authenticated ref-head receipts, paged catalogs and visibility. See the
-[canonical codec contract](../../../crates/crab-metadata/README.md#capsule-roots-and-catalogs).
-Experimental formats have no compatibility reader or converter; republish into
-fresh storage with a matching client. Measurements below describe their original
-source revisions and do not qualify this reset. Git's wire protocol and Xet/LFS
-payload formats remain independently specified.
+**Format scope.** Checkpoint format 1 (`CRBCKP01`) supports bounded ref-head
+receipts, paged catalogs and authenticated visibility. The [root and catalog rules](../../../crates/crab-metadata/docs/roots.md#upgrade-a-format-1-root)
+write format 2 and retain reads of tagged format 1.
+
+Experimental layouts require republishing to fresh storage with a matching
+client. The recorded results do not qualify a newer build. Git wire and
+Xet/LFS formats have independent versions.
+
+For a single-ref push, follow the [writer](#7-push-protocol) and then
+the [reader](#10-clone-and-read-protocol). A missing reply requires
+[outcome recovery](#9-failure-and-concurrency-behavior).
+
+![The writer verifies Git and file dependencies before attempting a conditional ref update. A conflicting tip requires reconciliation.](../../../diagram/crab-write/conditional-ref.svg)
 
 ## Document metadata
 
@@ -29,7 +35,9 @@ qualification contract. It supersedes the measured `CRBCKP03` complete-pack
 design, not the durable-before-visible, authorization, CAS, or GC invariants.
 
 The outer run format has been reset to `CRBRUN01` with footer version 1,
-retaining the latest layout and 500-capsule rollup behavior. Full and suffix
+retaining the latest layout and 500-capsule rollup behavior.
+
+Full and suffix
 readers reject retired formats, including `CRBRUN07`; readers and writers must
 deploy together, and old runs require republishing into a fresh repository
 prefix. There is no compatibility reader or automatic migration. Historical
@@ -39,7 +47,9 @@ Do not close the design or retire v1 yet. The latest complete
 [5,000-commit Kubernetes replay](../benchmarks/capsule-v2-kubernetes-5000-rustfs-ga.md#october-3-final-runtime-replay)
 used published runtime `18e7d618`, not the current PR head `822e88a`. It passed
 all push/fetch correctness, strict Git/Crab fsck, sampled-byte, and exact-tip
-checks. Fetch p95 was 8.581 seconds with one new pack per interval and no
+checks.
+
+Fetch p95 was 8.581 seconds with one new pack per interval and no
 stable-pack rereads; fetch request counts are diagnostic, not an acceptance
 gate. Five of ten 500-push windows still miss the one-second p95 target, and
 cold/warm clone took 53.724/20.008 seconds. The current PR head has not had its
@@ -47,7 +57,9 @@ own full replay, and no matched v1 performance comparison exists.
 
 A RustFS 1.0.0 GA 100 GiB Xet run passed 4,207/4,207 checks with zero proxy
 errors, but its frozen binary came from dirty source revision `c7c88bfd`, not
-the current PR head. It does not qualify `822e88a`. Current-head CI also has a
+the current PR head. It does not qualify `822e88a`.
+
+Current-head CI also has a
 failed Compose crash/restart qualification; 25 checks pass and 10 optional or
 provider/platform scenarios are skipped. Current-head replay, Xet, push-tail
 and clone-throughput qualification, hosted-provider/product parity, paired v1
@@ -57,7 +69,9 @@ The October 2 [bounded Xorb rewrite probe](../benchmarks/capsule-v2-kubernetes-5
 failed closed before checkpoint publication; the published root remained
 byte-identical. The shared loader now verifies complete mapped-source coverage
 instead of rejecting valid merged destinations, and the journal commits shared
-source pages atomically. All 64 focused Xorb tests and the separate October 3
+source pages atomically.
+
+All 64 focused Xorb tests and the separate October 3
 [49-check real RustFS regression](../benchmarks/capsule-v2-kubernetes-5000-rustfs-ga.md#october-3-bounded-xorb-rewrite-fixed-and-live-verified)
 pass, including exact cold hydration, retained-history integrity, restore,
 and republishing. This bounded proof does not qualify the 100 GiB workload,
@@ -133,13 +147,16 @@ The hard-cutover implementation is wired to the user-facing ordinary Git path:
 The hard cutover never falls back after a v2 root is selected. Direct
 active-active pushes place the linearizable coordinator between immutable
 capsule preparation and regional per-ref materialization; repair replays the
-exact coordinator-bound capsule in commit-sequence order. Mirror-plan intent
-travels with the coordinator-protected object set, and a repair that must use a
+exact coordinator-bound capsule in commit-sequence order.
+
+Mirror-plan intent travels with the coordinator-protected object set, and a repair that must use a
 fresh regional activation publishes a terminal receipt naming that committed
 activation. The remote
 helper still recognizes a separately initialized canonical-v1 repository at
 admission for current SDK read interoperability; it does not combine formats
-or redirect v1 writes into v2. Major terminal Git, HTTP, protected/app, mirror,
+or redirect v1 writes into v2.
+
+Major terminal Git, HTTP, protected/app, mirror,
 import, migration, and large-file paths now use v2. Active-active external
 consensus, S3 gateway, migration/history recovery qualification, and the
 remaining parity inventory in the companion design stay release blockers. No
@@ -152,7 +169,9 @@ Crab should introduce a hard-cutover protocol that publishes one immutable,
 self-contained **capsule** for an ordinary Git transaction and then atomically
 advances the affected per-ref heads. The repository root remains bounded
 checkpoint, HEAD, GC, and maintenance authority rather than a foreground
-same-repository mutex. Pointer pushes keep xorb and shard payloads in their
+same-repository mutex.
+
+Pointer pushes keep xorb and shard payloads in their
 canonical external objects and use the capsule to authenticate their dependency
 closure, as specified by the companion xorb/shard design. The writer-core
 pointer-free small-push budget after a root/view is already captured is:
@@ -398,7 +417,9 @@ The development capsule codec concatenates non-empty sections, followed by a
 bounded deterministic footer, footer length, footer BLAKE3, and `CRBCAPS1`
 magic. The first section is always the canonical ref transaction. Its BLAKE3
 must equal the footer transaction identity, and its base-root digest must equal
-the footer base. Every section has a contiguous offset, length, kind, and
+the footer base.
+
+Every section has a contiguous offset, length, kind, and
 BLAKE3 entry; gaps, overlaps, duplicate transaction sections, and corrupt
 ranges fail closed. Each Git pack descriptor binds exactly one pack section,
 standard `.idx`, deterministic `.rev`, and checksummed object kind/delta
@@ -407,7 +428,9 @@ appear outside a descriptor or be shared across descriptors.
 
 A push capsule's pack section may use `REF_DELTA` bases reachable from its
 declared base root. It is therefore not automatically a valid response for a
-fresh client. `OFS_DELTA` bases remain inside the same pack section because
+fresh client.
+
+`OFS_DELTA` bases remain inside the same pack section because
 their identity is a pack-relative byte distance. The footer records enough
 information to resolve every `REF_DELTA` base through the pinned repository
 view and to reject a missing or unauthorized base.
@@ -447,6 +470,7 @@ repository view. A `CRBCKP05` checkpoint contains:
 Git pack bodies and sidecars remain in their immutable sources. The root
 pointer authenticates checkpoint identity, size, coverage, and footer range;
 the footer authenticates the source directory and metadata section hashes.
+
 A control-only open verifies that footer without reading the complete
 visibility/catalog body or source payloads. Consumers needing those sections
 load and authenticate them explicitly; a footer-only handle cannot synthesize
@@ -457,7 +481,9 @@ stable capsule-run descriptors without copying Git bodies. Physical maintenance
 selects a weighted geometric or member-heavy suffix, publishes verified
 replacement layers, and leaves the stable prefix unchanged. Only exceeding
 the hard 64-source format bound makes admission consolidation a
-logical-publication prerequisite. That forced work uses the compressed-byte
+logical-publication prerequisite.
+
+That forced work uses the compressed-byte
 geometric cut within its 512 MiB budget, so continuous writes do not repeatedly
 rewrite an ever-growing tail behind a fixed prefix. Above the budget, only the
 minimum admission suffix is consolidated. Neither ordinary checkpointing nor repack
@@ -481,6 +507,7 @@ The coordinator-bound leaf is always written unchanged. Once 32 equal-level
 suffix runs accumulate, the writer reads the older 31 runs concurrently,
 folds them with the in-memory leaf, consumes any higher-level carries already
 named by the head in the same read wave, and writes one immutable support run.
+
 At 500 capsules, it separately coalesces only the newest bounded window into
 one CRBRUN01 run; earlier rollup identities remain stable. The published ref
 head replaces only the selected suffix. The 500-boundary write amplification
@@ -492,7 +519,9 @@ publishes one checkpoint root CAS. A later writer rebases the head onto that
 checkpoint, drops the exact compacted prefix, and retains capsules committed
 after the maintenance snapshot. A checkpoint may split a compacted run:
 readers authenticate the complete run and ignore capsules through the exact
-compacted transaction before replaying its suffix. This makes compaction safe
+compacted transaction before replaying its suffix.
+
+This makes compaction safe
 when it races a checkpoint snapshot. Runs contain at most 512 capsules and a
 ref head retains at most 64 run segments, so stalled maintenance still fails
 closed instead of creating an unbounded read contract. Server receive forces a
@@ -505,7 +534,9 @@ must preserve an equivalent ref state.
 
 The maximum delta depth is a protocol constant chosen from live clone and
 push measurements. Background construction should normally publish a new
-checkpoint before the bound is reached. If maintenance falls behind, the next
+checkpoint before the bound is reached.
+
+If maintenance falls behind, the next
 push MUST wait for or synchronously construct a checkpoint before publishing a
 root that would exceed the bound. That exceptional push has a higher request
 and byte budget; the implementation must report it separately. The bound must
@@ -546,7 +577,9 @@ provider-qualified cryptographic checksum when supported.
 
 A successful response is sufficient only when provider qualification proves
 that the endpoint validates that checksum before acknowledging durability.
-Crab MUST NOT treat an ETag as a content checksum. The current `object_store`
+Crab MUST NOT treat an ETag as a content checksum.
+
+The current `object_store`
 contract exposes atomic create/update and ETag/version tokens, but its common
 put result does not expose one portable verified checksum. The v2 storage
 adapter therefore needs an explicit verified-put capability; otherwise it
@@ -655,8 +688,9 @@ A concurrent push can reference old data without new protection only when that
 data was reachable from its base root; GC's snapshot therefore marks it. Data
 that was not reachable from the base must be uploaded or independently
 verified while holding the external-dependency GC publication guard, then
-entered into the monotonic pre-publication registry before ref publication. New
-objects are protected by age grace. A concurrent force-push may make old roots
+entered into the monotonic pre-publication registry before ref publication.
+
+New objects are protected by age grace. A concurrent force-push may make old roots
 unreachable, but that only causes conservative retention in the active GC run.
 
 Forced GC that bypasses grace MUST acquire a maintenance generation through
@@ -749,7 +783,9 @@ history needed to prove an exact prior tip-to-current-tip object delta.
 Checkpoint publication MUST NOT collapse that
 proof to final ref closures: doing so forces an incremental fetch to walk the
 complete reachable graph and turns one small fetch into per-object pack-range
-reads. The checkpoint snapshot is authenticated with the checkpoint and is
+reads.
+
+The checkpoint snapshot is authenticated with the checkpoint and is
 rebound to the current pack identity only after its history and final closures
 validate.
 
@@ -759,7 +795,9 @@ merges or rebases locally.
 Protocol-v2 negotiation is multi-round: Git may send `have` lines in several
 requests and omit them from the terminal request carrying `done`. The server
 retains a deduplicated, bounded union of those haves and gives that union to
-the tip-bound transition planner. Dropping earlier rounds silently turns an
+the tip-bound transition planner.
+
+Dropping earlier rounds silently turns an
 incremental fetch into a full authenticated graph walk; retaining them keeps
 the planner on the exact transition delta while rejecting an unbounded
 negotiation rather than dropping proof inputs.
@@ -768,7 +806,9 @@ RustFS qualification on the Kubernetes repository demonstrated the effect:
 the fresh base-to-tip fetch carried 17 negotiation rounds and 140,589 haves,
 but the authenticated transition selected 778 objects, generated a 1.48 MiB
 pack in 38 ms, and used two remote object reads (1.52 MiB fetched inside the
-remote-Git operation). End-to-end Git time was 5.91 s and connectivity fsck
+remote-Git operation).
+
+End-to-end Git time was 5.91 s and connectivity fsck
 passed; the remaining wall time was local Git negotiation/indexing, not a
 repository-wide object-store walk. A true full clone, shallow/deepen request,
 filter, or incomplete transition proof still uses its strict bounded fallback.
@@ -777,8 +817,9 @@ filter, or incomplete transition proof still uses its strict bounded fallback.
 
 Visibility schema 4 represents large multi-ref changes with one sorted OID
 dictionary, a canonical pool of 1,024-bit membership chunks, and exact set roots
-for each ref's added and removed objects. Small sets use sparse ordinals. The
-forward and reverse dictionary pages bind each ordinal to exactly one OID;
+for each ref's added and removed objects. Small sets use sparse ordinals.
+
+The forward and reverse dictionary pages bind each ordinal to exactly one OID;
 point reads check both directions before using a membership bit. Set identity
 includes the dictionary and chunk-pool roots, so equal local chunk numbers in
 different capsules cannot authorize the same objects implicitly.
@@ -792,15 +833,18 @@ preserve absent-ref results, OID misses, request order and duplicates.
 The existing schema-3 encoder and its expanded-work bound remain in place for
 list-based changes. Shared changes select schema 4; both readers enforce the
 same 512 MiB encoded ceiling, which fits the 10M-object dictionary limit at
-48 bytes per object. The retained `git/git` fixture covers 4,380 refs
+48 bytes per object.
+
+The retained `git/git` fixture covers 4,380 refs
 and 854,492 distinct objects. Its complete transaction visibility section is
 126,570,956 bytes and round-trips every canonical OID in every ref closure.
 
 Bulk captured reconciliation admits the complete shared proof once through the
 same canonical decoder, then reuses its immutable memberships. It accounts for
 the union dictionary once per proof, while still checking each edit's old tip,
-new tip and removals against that ref's captured closure. Retained dictionary
-objects never grant ref membership, including after removal or ref deletion.
+new tip and removals against that ref's captured closure.
+
+Retained dictionary objects never grant ref membership, including after removal or ref deletion.
 Preparing pending controls caches only retention from the pinned checkpoint;
 unapplied controls cannot supply new bases. Ordinary point queries continue to
 use bounded pages without downloading the complete proof.
@@ -808,7 +852,9 @@ use bounded pages without downloading the complete proof.
 Native push prepares multiple complete replacement closures with one bounded
 physical Git graph. It verifies structural checksums, handles nested tags and
 non-commit roots, excludes gitlinks and preserves physical ancestry despite
-local replacements, grafts or shallow markers. It transposes memberships
+local replacements, grafts or shallow markers.
+
+It transposes memberships
 in blocks into exact pooled chunks without expanding per-ref OID strings. The
 single-ref pack-member and fast-forward delta paths remain available. Preparation
 runs on a blocking worker with cancellation checks so runtime supervision can
@@ -836,7 +882,9 @@ pointer objects. Checkout, hydrate, mount, repository browsing, and remote
 `download`/`export` resolve file recipes through the pinned checkpoint plus
 frontier, load independently addressed shards and xorbs through the pinned
 catalog, validate shard, xorb, chunk, and file hashes, and either reproduce the
-exact file bytes or return an error. Remote snapshot reads use the authenticated
+exact file bytes or return an error.
+
+Remote snapshot reads use the authenticated
 control suffix and selective checkpoint ranges, while their snapshot handle
 retains the captured file-to-shard catalog. Native LFS traffic remains outside
 these budgets until section 18's LFS protocol decision is closed.
@@ -877,7 +925,9 @@ throughput, and boundary-push tails on the final binary and provider.
 Protocol-v2 multi-member clones first open complete authenticated metadata,
 then reuse a cached response pack or download the required source packs. Large
 source and response packs use bounded parallel ranges; cache lookup does not
-require retaining complete capsule payloads. Whole-capsule verification callers
+require retaining complete capsule payloads.
+
+Whole-capsule verification callers
 still materialize and authenticate the complete body. Partial clone, mount,
 and sparse hydration prefer coalesced ranges based on authenticated locators.
 The range planner MUST merge adjacent sections only up to a bounded overfetch

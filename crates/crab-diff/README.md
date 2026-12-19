@@ -1,31 +1,26 @@
 # crab-diff
 
-`crab-diff` compares Crab-managed files by their ordered chunk content rather
-than by storage placement. It produces structured reports for CLI output,
-machine-readable APIs, and transfer-cost estimates.
+Compare two files using their ordered chunks. Callers provide the input
+and render the report. The comparison needs no network or file reads.
 
-## Why it exists
+## Compare a one-chunk edit
 
-A file can be repacked into different Xorbs without changing its content, and
-two versions can share most bytes even when their file hashes differ. A raw
-Git diff or an Xorb-location comparison cannot answer those questions. This
-crate keeps the comparison pure and reusable: no object-store access, cache
-policy, or orchestration is hidden inside the algorithm.
-
-## Architecture
+Assume each letter represents a different four-byte chunk.
 
 ```text
-old/new pointer maps ──► pair_files
-                                  │
-old/new chunk sequences ──────────┤
-                                  ▼
-                 LCS / large-input comparison
-                                  │
-                                  ▼
-                 ChunkDiffReport + metrics/ranges
+Before   A  B  C  D
+After    A  X  C  D
+            ↑
+         remove B, add X
+
+Unchanged 12 bytes    Removed 4 bytes    Added 4 bytes
 ```
 
-The main entry points are:
+Moving the same chunks into different storage containers (xorbs) leaves
+the sequence unchanged. Compare [the sequence code](src/chunk_sequence.rs)
+with its [tests](src/chunk_sequence_tests.rs).
+
+## Choose an entry point
 
 - `pair_files` — sorted added/modified/deleted file pairs, skipping identical
   file hashes;
@@ -35,7 +30,7 @@ The main entry points are:
 - `compare_terms` — compare reconstruction terms when only Xorb ranges are
   available.
 
-`compare_terms` uses exact LCS for up to 8,192 combined terms. Larger inputs
+`compare_terms` uses an exact longest common subsequence (LCS) for up to 8,192 combined terms. Larger inputs
 use ordered greedy matching with linear memory. Each occurrence can match
 only once, and unchanged pairs retain their order; this approximation may
 report more changes than an exact LCS.

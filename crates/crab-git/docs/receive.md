@@ -1,0 +1,174 @@
+# Receive and install Git packs
+
+[Back to crab-git](../README.md)
+
+```text
+Incoming pack → private quarantine → decoded objects
+                       ↑
+Thin base lookup → authorize access before returning bytes
+```
+
+## Incoming pack boundary
+
+`delta::validate`, `delta::apply` and seekable-base `delta::copy` share one
+instruction decoder, so metadata inspection and reconstruction enforce the same
+copy ranges and output sizes. Streaming copies retain source/writer errors.
+Validation does not allocate the reconstructed object; application also checks
+the supplied base length and reserves output fallibly.
+
+`pack_writer::write_pack` streams full objects through a 64 KiB input buffer
+and zlib directly to the caller's writer. Its byte limit includes the pack
+headers and checksum trailer; it rejects truncated or oversized object readers.
+
+Call it on a blocking worker with caller-owned I/O deadlines and private output
+that is discarded on failure. It does not validate object graphs or publish
+anything. HTTP generated-object publication uses this writer, removing its
+additional compressed-pack buffer; HTTP still owns in-memory input objects.
+
+`incoming_pack::quarantine` accepts a reader, an admitted `ScratchSpace`,
+explicit resource bounds, a cancellation probe and a thin-base lookup. Invoke it
+on a blocking worker. Input reads and base lookups need caller-owned deadlines;
+base lookup must authorize access before returning bounded object bytes. The
+returned `IncomingPack` retains decoded objects in a private spool, exposes exact
+object IDs/kinds/bytes, and removes its files when dropped.
+
+### Scratch admission and generated objects
+
+`ScratchAdmission` reserves the combined live bytes before private files grow;
+quarantine and preparation share it, including bounded index sidecars. Its owner
+retains admission on refusal and releases bytes after directory cleanup. Hosts
+inject their shared disk policy; standalone and generated inputs use their
+finite `ReceiveLimits` without importing host-specific dependencies.
+
+`GeneratedObject` binds owned bytes to a collision-checked Git identity and
+exposes only immutable access. `IncomingPack::from_verified_objects` takes
+these objects without recomputing their identities. The published tuple-based
+`from_generated_objects` entry point computes identities before using the same
+bounded collector.
+
+Both check count,
+individual size, aggregate decoded bytes, and cancellation without writing and
+rereading an object spool. Preparation retains a shared immutable buffer binding
+for each verified object and rejects replaced or resized buffers before encoding,
+without repeating its collision-checked hash.
+
+Raw generated objects and quarantined
+input retain their preparation-time hash checks. `prepare`
+remains mandatory and produces the same independently readable canonical pack
+and checksummed standard sidecars. Untrusted network packs retain their bounded
+file-backed quarantine.
+
+Canonical preparation uses fast zlib compression for trees, whose object IDs
+compress poorly, while other kinds retain default compression. Full entries and
+OFS/REF deltas retain the same Git format, identity checks, and output byte limits.
+
+`prepare_with_delta_bases` additionally accepts caller-proven generated-object
+relationships. It writes only self-contained OFS deltas, caps chain depth and
+eligible object size, falls back to full entries when a base is absent or a
+delta is not smaller, and records pack offsets and entry CRCs during the one
+bounded write.
+
+Objects constructed with `GeneratedObject::append` retain their verified prefix
+relationship for direct delta encoding. Other deltas discover common prefixes
+and suffixes in blocks and size their buffers from changed bytes. Reconstruction
+retains exact Git delta semantics; object identities, base identities and pack
+checksums remain verified.
+
+`prepare_with_external_delta_bases` may instead encode a bounded
+REF delta when the caller supplies the decoded base, its immutable object ID,
+kind, and verified prior depth. Raw base identities are recomputed during
+preparation; a base retained from `GeneratedObject` carries its immutable
+identity proof across packs. Preparation falls back to a full entry for unknown,
+mismatched, over-depth, oversized, or unprofitable candidates.
+
+Such a prepared pack depends on the surrounding object
+database; a native Git transfer must materialize that closure or repair the thin
+pack with `git index-pack --fix-thin`.
+
+Preparation emits Git v2 and reverse indexes directly, then
+reopens them through the production locator to prove their checksum, pack
+identity, and exact object inventory. Tests compare these artifacts byte for
+byte with native `git index-pack`, repair external-base packs through native Git,
+and reconstruct every object with Git.
+
+### Thin-pack installation and consolidation
+
+Native thin-pack installation uses one private repair workspace and an explicit
+destination object directory for base lookup.
+`install_thin_pack_with_content_identity`
+also checks the repaired index against the caller's exact source-plus-base OID
+set, names the result by its new Blake3 hash, and verifies existing artifacts on
+repeat installation.
+
+Source hashes must not name repaired bytes. Neither this
+repair nor temporary base availability changes the remote selected pack set.
+
+Bounded consolidation structurally concatenates disjoint pack inventories. If
+selected packs overlap, callers provide the REF_DELTA bases discovered by the
+header scan; consolidation installs those verified objects temporarily, repairs
+the selected thin packs with native Git, and emits a self-contained pack whose
+index must equal the selected OID set. This preserves cross-pack deduplication
+without requiring the stable pack prefix to participate in the rewrite.
+
+Overlapping consolidation feeds Git the verified index OID union directly,
+avoiding `--stdin-packs`' revision/tree walk for optional packing name hints.
+Maintenance and response consolidation retain exact output-set checks; loss of
+those hints can change compression/layout and must be included in qualification.
+
+Complete response inventories with duplicate OIDs can also retain compressed
+entries: structural assembly emits the first occurrence and checks every source
+entry CRC, including discarded entries. Intact source bodies retain their OFS
+links byte-for-byte; bodies that lose entries rewrite them as OID-based REF
+links without recompression.
+
+This requires each overlapping source to be self-contained; mixing independently thin source
+representations could introduce a delta cycle. Disjoint sources retain the
+whole-body copy path, including proven cross-pack REF dependencies.
+
+The caller still proves that the source OID union equals the authorized response set, and
+native Git validates the received response before making its objects visible.
+
+### Receive validation and publication ownership
+
+This is an integrity boundary, not a Git publisher. It validates the complete pack
+checksum, compressed streams, entry framing and delta reconstruction. Callers
+use `receive_plan::validate` for object syntax, graph connectivity and exact ref
+checks, then prove pointer payload dependencies and publish metadata under the
+existing writer fences.
+
+Storage credentials, canonical writes and the decision to acknowledge or reject a push
+belong above this crate. HTTP push remains unavailable until those layers are
+implemented.
+
+`receive_wire` preserves command order and exact old/new SHA-1 values, limits the
+command section to 1,024 refs and 1 MiB, and rejects malformed refs, duplicate
+destinations and unadvertised capabilities. Call its synchronous reader on a
+blocking worker with a transport deadline.
+
+The caller must validate pack presence
+and completeness, authorize writes and determine the actual publication outcome
+before emitting status. An uncertain commit must fail the transport rather than
+reporting a ref rejection.
+
+Shallow pushes, certificates, sidebands and push options
+are not advertised. Framing alone does not enable HTTP push.
+
+`receive_plan::GraphSource` supplies committed objects and an optional trusted
+kind. A trusted kind must come from a generation-bound proof of the object's
+complete closure; pack/locator presence alone does not suffice. Without that proof,
+validation traverses the object.
+
+The planner checks every incoming object, supports
+raw-byte tree names and external gitlinks, and rejects malformed/sortedness/mode
+violations and protected `.git` aliases. It also preserves source lookup errors.
+
+The plan applies all old-tip comparisons before reading objects, validates the
+final ref namespace, requires commits for branch tips, checks ancestry when force
+updates are prohibited, and peels annotated tags without changing submitted OIDs.
+
+The caller supplies per-ref deletion/non-fast-forward policy; Git's wire protocol
+has no separate force flag. Returned pointer dependencies still require artifact
+storage checks.
+
+Recheck the pinned base under writer locks before publishing; a
+validated plan alone is not an atomic commit or evidence of working HTTP push.

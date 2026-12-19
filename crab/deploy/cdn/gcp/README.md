@@ -2,6 +2,11 @@
 
 The [public export fixture](public-export/README.md) uses a separate backend and export bucket.
 
+```text
+Signed read → Cloud Armor → Cloud CDN → private GCS bucket
+Native GCS credentials → writes and control reads
+```
+
 This Terraform module creates a dedicated GCS bucket and global HTTPS viewer
 endpoint for one test-owned Crab repository prefix. Cloud Armor checks the
 hostname, method, canonical key, and a single signed cookie before Cloud CDN
@@ -10,6 +15,8 @@ and URL prefix. The bucket enforces public access prevention.
 
 Use a Crab build with `--features provider-cdn-qualification` for live tests.
 Default builds serve reads from the authorized native origin.
+
+## Choose a scope
 
 The default profile covers repository-local Git and LFS objects. Setting
 `protected_view_suffix` pins the viewer routes and the GCS cache-fill policy
@@ -76,19 +83,32 @@ terraform -chdir=crab/deploy/cdn/gcp test
 For live qualification, push real Crab data to the test repository. Clone
 and download LFS from a fresh client. Check exact range framing, object
 digests and cache-hit evidence. Repeat from a second authorized client at
-the same edge. After warming the cache, require denial for missing, expired,
+the same edge.
+
+After warming the cache, require denial for missing, expired,
 duplicate and wrong-prefix cookies, and for an unmatched host, invalid key
 shape, mutable route or query. Probe direct anonymous bucket access and
 verify `Cache-Control: private, no-store` on successful warm responses.
+
 Record origin GETs and fill bytes alongside client timings. For key rotation,
 test both keys during the overlap and the old key after deletion.
 Use `collect_cdn_viewer_requests.py --gcp-logging` on the protected
 worker to collect viewer and origin records for the approved forwarding
-rule. The active `gcloud` identity needs permission to list log entries in
-the fixture project. [Cloud Logging entries.list](https://docs.cloud.google.com/logging/docs/reference/v2/rest/v2/entries/list)
+rule.
+
+### Collect access logs
+
+The active `gcloud` identity needs permission to list log entries in
+the fixture project.
+[Cloud Logging entries.list](https://docs.cloud.google.com/logging/docs/reference/v2/rest/v2/entries/list)
 For each object, the benchmark counts linked origin GETs and requires at
-least one GET when a viewer record reports a fill. Several viewer records
-can describe the same origin transfer. [Cloud CDN logging](https://docs.cloud.google.com/cdn/docs/logging)
+least one GET when a viewer record reports a fill.
+
+Several viewer records
+can describe the same origin transfer.
+[Cloud CDN logging](https://docs.cloud.google.com/cdn/docs/logging)
+
+### Check the protected fixture
 
 For the protected fixture, hydrate projected Xet content and require denial
 for keys from a different scope or generation, the source repository, and the

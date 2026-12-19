@@ -1,18 +1,32 @@
-# Cache-Service Enterprise Onboarding Bundle
+# Cache service onboarding bundle
 
-This bundle is a copy-first starting point for one enterprise cache-service
-instance. It assumes TLS and network identity are enforced by a trusted load
-balancer, ingress, or service mesh, and keeps `crab-cache-server` in strict
-mutable-path mode so only immutable/cacheable Crab objects use the service.
+Use this bundle for one cache service behind a trusted TLS load balancer,
+ingress or service mesh. Strict mode sends mutable reads to the origin.
 
-Files:
+```text
+Secret manager
+  ├─ Raw pre-shared key (PSK) → client environment
+  └─ BLAKE3 hash of PSK       → server configuration
+```
 
-- `server-config.toml`: minimal strict-mode server config.
-- `policy.yaml`: least-surprise PSK policy for `.crab` and one org prefix.
-- `client-config.toml`: Crab client `[cache]` settings.
-- `client.env`: process env for the cache URL, PSK, and useful cache logging.
+| File | Use |
+| --- | --- |
+| `server-config.toml` | Strict mode and the server's PSK hash |
+| `policy.yaml` | Allowed object prefixes for that key |
+| `client-config.toml` | Client cache settings |
+| `client.env` | Service URL, PSK and logging |
 
-Generate a customized copy instead of hand-editing placeholders:
+## 1. Render secrets and configuration
+
+Generate the PSK **before** rendering the bundle. Keep the raw value
+in your secret manager. The checked-in example key is a placeholder.
+
+```sh
+export CRAB_CACHE_PSK="$(openssl rand -base64 48)"
+```
+
+Replace the origin URL, service URL and organization prefix below.
+Run from a directory where you can create the output bundle.
 
 ```bash
 crab-cache-server onboarding render \
@@ -23,18 +37,11 @@ crab-cache-server onboarding render \
   --psk-hash "$(printf '%s' "$CRAB_CACHE_PSK" | b3sum | cut -d' ' -f1)"
 ```
 
-## 1. Render Secrets
+Run the following bundle checks from the generated directory.
 
-Generate a real long random PSK, then render only its Blake3 hash into
-`server-config.toml`.
-
-```bash
-export CRAB_CACHE_PSK="$(openssl rand -base64 48)"
-printf '%s' "$CRAB_CACHE_PSK" | b3sum | cut -d' ' -f1
+```sh
+cd cache-service-enterprise-onboarding
 ```
-
-The checked-in `psk_hash` matches the placeholder value in `client.env`; it is
-not a production secret.
 
 ## 2. Install Server Files
 

@@ -6,6 +6,25 @@ saved light, dark or system preference before paint.
 
 ## Choose a control
 
+Start with the [shared Button](../src/components/ui/button.tsx).
+Inside a form, only the save action should submit. For example, in a React
+component with `onSave` and `onCancel` handlers, use
+
+```tsx
+<form onSubmit={onSave}>
+  <Button variant="outline" onClick={onCancel}>Cancel</Button>
+  <Button type="submit">Save</Button>
+</form>
+```
+
+```text
+globals.css  →  semantic tokens  →  Button  →  feature form
+  all views       both themes       variant     action
+```
+
+If every outlined button needs a change, edit the shared variant.
+If one form submits unexpectedly, check its button types first.
+
 Generate shadcn additions with [components.json](../components.json).
 Review the generated source in [components/ui](../src/components/ui/).
 

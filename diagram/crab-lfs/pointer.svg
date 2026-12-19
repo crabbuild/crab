@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 306" role="img" aria-labelledby="title description">
+  <title id="title">How Git LFS verifies a download</title>
+  <desc id="description">A Git LFS pointer names an object by SHA-256 and size. The payload lives separately. Readers check both before accepting a full download.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="306" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">How Git LFS verifies a download</text>
+  <rect x="28" y="68" width="240" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="148" y="98">Git pointer</text>
+  <text class="note" x="148" y="122">Object ID and size</text>
+  <rect x="592" y="68" width="240" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="712" y="98">LFS payload</text>
+  <text class="note" x="712" y="122">Stored object bytes</text>
+  <path d="M268 104H587" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="430" y="92">Look up by ID</text>
+  <path d="M148 140V207H275" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M712 140V207H585" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="280" y="171" width="300" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="430" y="201">Verify full download</text>
+  <text class="note" x="430" y="225">Compare SHA-256 and size</text>
+  <text class="note" x="430" y="278">A matching object path alone cannot prove file integrity.</text>
+</svg>

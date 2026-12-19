@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 319" role="img" aria-labelledby="title description">
+  <title id="title">Where a desktop action runs</title>
+  <desc id="description">Electron receives renderer requests over isolated IPC. The agent uses Git locally, SDK snapshots remotely and the bundled CLI for writes.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="319" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Where a desktop action runs</text>
+  <rect x="169" y="68" width="212" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="275" y="98">React in Electron</text>
+  <text class="note" x="275" y="122">Isolated IPC</text>
+  <rect x="473" y="68" width="218" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="582" y="98">Rust agent</text>
+  <text class="note" x="582" y="122">RPC dispatch</text>
+  <path d="M381 104H468" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M582 140V178M146 178H714" stroke="#94a3b8" stroke-width="2" fill="none"/>
+  <path d="M146 178v34" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="28" y="217" width="236" height="72" rx="9" fill="#1e293b" stroke="#94a3b8"/>
+  <text class="label" x="146" y="247">Local history</text>
+  <text class="note" x="146" y="271">Git working copy</text>
+  <path d="M430 178v34" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="217" width="236" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="430" y="247">Remote reads</text>
+  <text class="note" x="430" y="271">SDK snapshots</text>
+  <path d="M714 178v34" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="596" y="217" width="236" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="714" y="247">Writes and runs</text>
+  <text class="note" x="714" y="271">Bundled Crab CLI</text>
+</svg>

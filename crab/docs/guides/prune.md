@@ -2,9 +2,15 @@
 
 Evict eligible local cache payloads toward the configured byte budget.
 
+```text
+Local cache budget → crab prune
+Unpublished input  → inspect crab staging stats
+Remote cleanup     → preview crab gc --dry-run
+```
+
 ## Synopsis
 
-```
+```text
 crab prune [OPTIONS]
 ```
 
@@ -19,7 +25,9 @@ need to download it again. This command does not replace `crab gc`.
 budget through `[cache].max_bytes`; retention is unlimited by default. Without
 a cap, prune removes nothing. Set a cap with
 `crab config set cache.max_bytes 10737418240` (10 GiB), or remove it with
-`crab config set cache.max_bytes unlimited`. `crab storage cache clean` explicitly
+`crab config set cache.max_bytes unlimited`.
+
+`crab storage cache clean` explicitly
 removes eligible payloads in either mode. Object and range
 maintenance still have separate passes, and busy entries are retained. Databases and
 other retained files can put total disk usage above the payload budget.
@@ -125,7 +133,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab prune --jsonl
 
-```
+```json
 {"schema":"prune.event","version":"1.0","timestamp":"2026-04-24T18:32:19.800Z","type":"result","data":{"objects_pruned":15,"chunks_pruned":10,"shards_pruned":3,"xorbs_pruned":2,"bytes_freed":234567890,"dry_run":false}}
 ```
 

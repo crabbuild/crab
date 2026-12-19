@@ -16,11 +16,16 @@ into a target size profile.
 
 This is different from `crab optimize packs`, which consolidates Git pack files. Xorb optimization operates on the content-addressed data layer.
 
-```mermaid
-flowchart TD
-    Source["Many small xorbs<br/>(varied sizes)"] -->|crab optimize xorbs --profile ml| Target["Fewer large xorbs<br/>(256 MiB target)"]
-    Target --> Benefits["Lower object count<br/>Reduced API costs<br/>Better throughput"]
-```
+<DocsPathDiagram
+  id="optimize-ml"
+  title="Regroup chunks for large model files"
+  caption="The ml profile targets 256 MiB per xorb. Actual sizes depend on the file and chunk boundaries."
+  steps={[
+    { label: "Before", detail: "Small xorbs", tone: "data" },
+    { label: "Group by file", detail: "ml profile", tone: "control" },
+    { label: "After", detail: "Fewer objects", tone: "store" },
+  ]}
+/>
 
 ## Built-in Profiles
 

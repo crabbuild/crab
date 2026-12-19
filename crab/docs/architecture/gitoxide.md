@@ -9,13 +9,14 @@ Gitoxide during checkout.
 [`CrabOdb`](../../../crates/crab-git/src/odb_adapter.rs) implements
 `gix_object::Find`. For each object ID it checks three sources in order.
 
-1. The in-memory cache of blobs previously returned by the xorb resolver.
-2. Git's native object database, including commits, trees, tags, and blobs.
-3. The configured xorb resolver, after a native miss. Successful resolutions
-   enter the blob cache.
-
-A native read error propagates to the caller. Only a missing object proceeds
-to the resolver. A resolver miss leaves the object unavailable.
+```text
+Object ID → resolved blob cache → hit: return bytes
+                ↓ miss
+            native Git database → error: propagate
+                ↓ missing         hit: return Git object
+            xorb resolver       → hit: cache and return blob
+                                  miss: unavailable
+```
 
 [`checkout_from_index`](../../../crates/crab-cli/src/git/checkout.rs)
 creates the working directory if needed and passes the index, a cloned

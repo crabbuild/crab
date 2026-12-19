@@ -15,10 +15,16 @@ Repacking uses Git's geometric policy to roll up smaller packs into fewer,
 progressively larger ones. Large stable packs stay in place, so maintenance
 does not repeatedly rewrite the full history.
 
-```mermaid
-flowchart LR
-    Before["15 small packs<br/>(2.4 GB total)"] -->|crab repack| After["6 balanced packs<br/>(2.3 GB total)"]
-```
+<DocsPathDiagram
+  id="pack-example"
+  title="Example of Git pack consolidation"
+  caption="Repacking changes the physical layout. The exact pack count and byte savings depend on the repository."
+  steps={[
+    { label: "Before", detail: "15 packs, 2.4 GB", tone: "git" },
+    { label: "crab repack", detail: "Combine packs", tone: "control" },
+    { label: "After", detail: "6 packs, 2.3 GB", tone: "store" },
+  ]}
+/>
 
 ## How Repacking Works
 

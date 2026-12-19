@@ -3,6 +3,13 @@
 Use provider-supported environment or workload credentials with S3, GCS, or
 Azure Blob Storage.
 
+```text
+Existing cloud environment → provider credentials → object storage
+No existing credentials    → choose a sign-in method first
+```
+
+See [enterprise authentication](enterprise-auth.md) for the available providers.
+
 ## Overview
 
 The `"static"` provider is the default. Crab reads credentials from
@@ -13,7 +20,7 @@ This guide covers how to use static credentials with each cloud backend.
 
 ## Prerequisites
 
-- crab installed (`make install` from the repo root)
+- Crab installed (`make -C crab install` from the repo root)
 - A cloud storage bucket (S3, GCS, or Azure) with appropriate permissions
 
 ## Step 1: Choose your storage provider
@@ -152,7 +159,7 @@ crab doctor
 
 Expected output:
 
-```
+```text
 crab doctor
 
   ✓ auth                     static (no crab-managed auth)

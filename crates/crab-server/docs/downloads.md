@@ -1,5 +1,13 @@
 # Downloads and CDN delivery
 
+```text
+Directory download of an LFS or Xet file
+  ├─ [downloads] configured → authorized edge redirect
+  └─ No edge configured     → stream from Crab Server
+
+Preview or S3 read          → return bytes directly
+```
+
 ## Browser downloads
 
 Browser downloads can also use the separate [logical-file CDN deployment](../deploy/downloads/README.md).
@@ -14,12 +22,15 @@ download manager. The ignored `browser_downloads_large_lfs_and_xet_without_cdn`
 qualification clicks the real directory actions against local RustFS/S3 storage,
 downloads 2 GiB + 12,345 bytes per format, checks the saved SHA-256 and filename,
 and verifies two-request range resume, HEAD metadata, invalid ranges and denied
-anonymous access. It prepares nonrepeating bytes with the native Xet publisher;
+anonymous access.
+
+It prepares nonrepeating bytes with the native Xet publisher;
 payloads are not mocked or assembled in browser JavaScript.
 
 Run with built UI assets, `agent-browser`, Docker and the AWS CLI, using this
-checkout's external Cargo directory. Allow 16 GiB of scratch space. The runner
-starts an isolated RustFS container bound only to loopback, stores its data on
+checkout's external Cargo directory. Allow 16 GiB of scratch space.
+
+The runner starts an isolated RustFS container bound only to loopback, stores its data on
 the mounted workspace, and removes its container and payload data on exit.
 It retains `browser-origin-downloads.json` and a directory screenshot in that
 target directory on success. No cloud account or CDN is needed.
@@ -59,16 +70,22 @@ Use an installed Crab Auth login for the server process that authorizes
 the exact full repository and deployment. Pin the same private approval
 digest in the issuer. Explicit `access = "public"`
 requires `export_origin` for a separate approved bucket or container in the
-same cloud. To accelerate a public binding, add `publication` with the
+same cloud.
+
+To accelerate a public binding, add `publication` with the
 absolute receipt `path` and publisher-reported `sha256`. Unlisted objects
 use native storage. Storage origins can
 be native S3, GCS, or Azure Blob Storage. Browser and native Git read
 handlers authorize the requesting user, then verified immutable Git and full
-LFS downloads can use CDN. Complete eligible LFS downloads can populate a
+LFS downloads can use CDN.
+
+Complete eligible LFS downloads can populate a
 verified disk cache within the Cellar data directory. The service reserves
 up to 512 MiB from its measured disk capacity for this cache while preserving
 capacity for a Git receive. Partial LFS requests keep their native version
-proof. Catalog and Cellar operations, ref controls, writes and maintenance
+proof.
+
+Catalog and Cellar operations, ref controls, writes and maintenance
 use the native storage paths. Container builds include `provider-cdn` and
 enable only qualified scopes. Pass the checkout's full commit as the
 `GIT_SHA` Docker build argument to capture build identity for qualification.

@@ -4,7 +4,13 @@
 > evidence and published image/chart releases remain pending. See
 > [the migration guide](../../../CELLAR.md).
 
-This chart runs `crab-server` on Amazon Elastic Kubernetes Service (EKS), Google Kubernetes Engine (GKE), or Azure Kubernetes Service (AKS). Combine one generated provider overlay with one provider-neutral team overlay, create the application and peer-identity Secrets, and install one chart. The chart renders the server configuration and manages replicas, probes, disruption budget, network policy, optional ingress, and optional autoscaling. HTTPS ingress also needs a TLS Secret, usually managed by the platform or cert-manager.
+Run Crab Server on EKS, GKE or AKS. The chart manages replicas, probes,
+disruption budgets and network policy. Ingress and autoscaling are optional.
+
+1. Combine the generated provider values with your team values.
+2. Create the application and peer identity Secrets. For HTTPS ingress,
+   provision a TLS Secret through your platform or cert-manager.
+3. Install the chart. Check that all replicas use the same storage root.
 
 > Production qualification is still incomplete. Read [Production boundaries](#production-boundaries) before serving critical repositories.
 
@@ -12,15 +18,14 @@ This chart runs `crab-server` on Amazon Elastic Kubernetes Service (EKS), Google
 
 Every pod reads one durable catalog and its repositories from the same object-storage root. Pods keep no authoritative state on their scratch volumes.
 
-```mermaid
-flowchart LR
-    Client[Browser, Git, or LFS client] --> TLS[HTTPS ingress]
-    TLS --> Service[ClusterIP Service]
-    Service --> Pods[Three or more Crab pods]
-    Pods --> Identity[OIDC provider]
-    Pods --> Storage[(S3, GCS, or Azure Blob)]
-    Kubelet[Kubelet exec and TCP probes] -.-> Management[Private mTLS port 8789]
-    Management -.-> Pods
+```text
+Browser, Git or LFS → HTTPS ingress → ClusterIP Service
+                                         ↓
+                                   3+ Crab pods
+                                     ├─ OIDC provider
+                                     └─ S3, GCS or Azure Blob
+
+Kubelet → exec and TCP probes → private management port 8789 (mTLS)
 ```
 
 The private ClusterIP Service exposes port 8788 inside the cluster. The TLS
@@ -92,12 +97,18 @@ qualification. For an isolated pilot, use the source-build instructions below.
 Once qualified, maintainer releases will publish `linux/amd64` and `linux/arm64` images to
 `ghcr.io/crabbuild/crab-server`. The release workflow accepts only an
 annotated `crab-server-vX.Y.Z` tag that matches this crate's version and is
-reachable from `main`. A push of that tag is the only publication trigger. The
+reachable from `main`. A push of that tag is the only publication trigger.
+
+The
 workflow qualifies that exact source, generates SBOM and
 provenance attestations, and publishes both the version and source-commit tags.
 The same release publishes this chart to
 `oci://ghcr.io/crabbuild/charts/crab-server` with the matching version and
-a registry-backed provenance attestation. Its GitHub Release retains the
+a registry-backed provenance attestation.
+
+### Verify the release handoff
+
+The GitHub Release retains the
 packaged chart, `crab-server-release.json`, and the manifest's offline
 attestation bundle. The JSON record is the canonical handoff from release
 maintainer to operator: it binds the tag and source commit to the exact image
@@ -153,7 +164,9 @@ Liveness executes `crab-server --config /etc/crab/http-server/server.toml health
 --liveness` over private mTLS. It observes permanent native-domain closure rather
 than treating an open TCP port as proof of health. Startup/readiness keep the
 normal `healthcheck`; catalog/readiness failure alone does not make a live native
-domain fail liveness. The630s termination grace, resource limits and probe timing
+domain fail liveness.
+
+The630s termination grace, resource limits and probe timing
 remain unchanged. This probe does not itself qualify a120s recovery objective or
 all pre-closure driver stalls; actual candidate failure/restart proof is separate.
 
@@ -221,13 +234,19 @@ than three replicas, an impossible disruption budget, soft or single-domain
 placement, a shutdown budget shorter than 630 seconds, duplicate environment
 variables, and cloud credential or storage-endpoint overrides in `extraEnv`.
 
+### Supply environment variables
+
 Use `extraEnv` only for non-credential process settings such as `RUST_LOG` or
 an organization proxy. The EKS, GKE, and AKS identity integrations inject or
 resolve their credentials after Helm renders the workload; do not copy access
 keys, bearer tokens, client secrets, identity endpoints, or provider endpoint
-overrides into a values file. `AWS_REGION` and `AWS_DEFAULT_REGION` are the only
+overrides into a values file.
+
+`AWS_REGION` and `AWS_DEFAULT_REGION` are the only
 provider-prefixed values accepted because the EKS profile needs an explicit
 region while still obtaining credentials through Pod Identity.
+
+### Keep replicas available
 
 The PodDisruptionBudget keeps the configured minimum of ready replicas during
 voluntary disruption and uses `AlwaysAllow` for unhealthy pods. A running but
@@ -241,6 +260,8 @@ only its `serviceAccount`, `podLabels`, and permitted region values into a
 separate overlay. The chart accepts exactly one configuration source. Its
 `cells.local_disk_limit_bytes` must equal `scratch.sizeBytes`; live
 qualification rejects a mismatch.
+
+### Check scratch mounts
 
 The scratch volume hides the image's pre-created directories. An unprivileged
 init container uses the same immutable server image to create its private
@@ -346,6 +367,8 @@ Mixed-version rolling upgrades and rollback against newly written state remain
 unqualified. Do not add Helm `--atomic`: an automatic image rollback cannot undo
 object-store or native schema writes. See [the runtime contract](../../../CELLAR.md).
 
+### Upgrade existing repositories
+
 If existing repositories have Git root format 1, perform the offline transition
 before restarting the serving Deployment. Follow the replacement procedure to
 drain and stop all writers, suspend autoscaling/reconciliation that could restart
@@ -363,19 +386,31 @@ crab-server --config /etc/crab/http-server/server.toml \
 ```
 
 Use a Job with `backoffLimit: 0`; retain its logs/exit status and the exact image
-digest. No public or private HTTP migration endpoint is involved. Do not use
+digest. No public or private HTTP migration endpoint is involved.
+
+Do not use
 `kubectl exec` in a serving pod, and do not restore Deployment replicas until
 every selected repository reports a successful JSON receipt containing `format`,
-`root_digest` and `ref_epoch`. The command selects the existing catalog placement
+`root_digest` and `ref_epoch`.
+
+The command selects the existing catalog placement
 without a prefix override, preserves adopted repository identity, and bounds
 authenticated metadata/frontier reads to 2 GiB. After a lost reply, an identical
-offline retry is safe: current format is a no-op. SIGINT/SIGTERM requests
+offline retry is safe: current format is a no-op.
+
+### Handle an interrupted upgrade
+
+SIGINT/SIGTERM requests
 cancellation and waits for owned cleanup. Keep all old writers stopped; the
 command does not prepare native application schemas or qualify rollback against
 newly written state. Pending creation/import entries with an existing root are
-supported without changing application or job state. The reserved import root
+supported without changing application or job state.
+
+The reserved import root
 identity is verified before effect; missing roots fail without initialization.
 After restarting compatible servers, resume the original failed import normally.
+
+### Check readiness
 
 The Deployment becomes ready only after a pod can read and validate the durable
 catalog and open the current Git view of every discovered repository. Confirm
@@ -395,7 +430,9 @@ configuration, Secret, cloud environment, and immutable image. Its
 `storage-probe` command reads the durable catalog, performs a bounded list,
 claims and releases a dedicated coordination slot with conditional writes,
 writes and deletes a unique probe object, and confirms that deletion is
-visible. It does not send traffic through ingress; use the live qualification
+visible.
+
+It does not send traffic through ingress; use the live qualification
 below for that boundary.
 
 ## Create the first repository
@@ -426,11 +463,15 @@ kubectl --namespace crab exec --stdin deployment/crab-server -- \
 Authenticated repository creation and adoption fail unless the supplied
 membership contains at least one administrator; this prevents creating a
 repository that nobody can manage or open. Create publishes and verifies the
-initial SQLite/LTX root before marking the record `cell_ready`. Every healthy
+initial SQLite/LTX root before marking the record `cell_ready`.
+
+Every healthy
 replica discovers that ready record on its next five-second catalog poll. A
 pending record fails the refresh readiness gate and is never routed. Use
 `repository adopt` when the target prefix already contains a canonical Crab Git
-repository. Adoption authenticates its capsule-v2 view, embedded Git packs, and
+repository.
+
+Adoption authenticates its capsule-v2 view, embedded Git packs, and
 complete shard/xorb closure before catalog publication; missing or corrupt data
 leaves the catalog unchanged. It creates a new empty application Cell and does
 not import old collaboration data.
@@ -483,10 +524,13 @@ the organization. For Entra ID, the OIDC subject is app-specific, so verify
 it explicitly against the SCIM payload before enabling managed sign-in.
 See the [SCIM provisioning reference](../../../docs/sign-in.md#provision-users-with-scim).
 
+### Verify provisioning
+
 When the setting is enabled, the provider must provision the initial owner
 before the owner's next sign-in. During the pilot, provision an owner and a
 test member. Have the member accept the organization invitation, link a test
 group to a Crab team, and verify the member can access its repository.
+
 Deactivate the member through SCIM and verify their existing browser session
 and user Git credential are rejected across replicas.
 
@@ -537,7 +581,9 @@ networkPolicy:
 The checked-in team overlay applies these ingress-nginx settings. They stream
 request and response bodies, preserve HTTP/1.1 to the server, delegate request
 size enforcement to Crab, require HTTPS redirection, and keep an idle upstream
-connection open beyond the ten-minute archive budget. Upstream retries are
+connection open beyond the ten-minute archive budget.
+
+Upstream retries are
 disabled because `GET /auth/callback` consumes one-time OIDC state; the server
 or client, not the proxy, owns recovery from an indeterminate request. For
 another ingress controller, replace the annotations with equivalent
@@ -632,12 +678,16 @@ The `PodMonitor` labels must match the Prometheus `podMonitorSelector`; the rule
 labels must independently match its `ruleSelector`. The rules alert on missing
 metrics, sustained catalog failure, repeated catalog refresh failures,
 sustained local Git admission exhaustion, repeated deployment-wide transfer
-rejections, and a five-percent 5xx rate after a minimum traffic floor. They are
+rejections, and a five-percent 5xx rate after a minimum traffic floor.
+
+They are
 disabled by default because the `PrometheusRule` custom
 resource must already exist. The chart rejects rules without metrics discovery
 or an explicit private scraper source. Route the included `critical` and
 `warning` severities through Alertmanager, then tune thresholds only from
 recorded workload evidence.
+
+### Check alert coverage
 
 The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger).
 To test alert evaluation, render this chart with the example team values in
@@ -664,6 +714,7 @@ The chart uses `config.auth.publicUrl` for Stripe returns and mounts the
 credential files read-only in the server container at `/run/secrets/crab-billing`.
 With `config.existingConfigMap`, set `billing.existingSecret` and include the
 `[billing]` section, account, and mounted file paths in the supplied TOML.
+
 Use the public application URL for Stripe's `/api/billing/stripe/webhook`
 destination. Apply deployment approval only after qualifying the exact
 storage placement and enabled metering paths. After rotating the billing

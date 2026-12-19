@@ -13,6 +13,10 @@ a production-provider result or a complete release qualification. Records
 after replay ordinal 4,500 are excluded from every calculation and conclusion
 in this report.
 
+Check [push timing](#push-results) alongside [resource use](#resource-profile)
+and [correctness](#correctness-evidence). The [5,000-commit replay](capsule-v2-kubernetes-5000-rustfs-ga.md)
+uses its own build and scoring rules.
+
 ## Environment and method
 
 | Item | Value |
@@ -77,7 +81,9 @@ it is not the commit count contained in a batched push.
 
 The reset-and-regrowth shape indicates that pack/catalog accumulation was the
 dominant scaling signal in this run. Before maintenance, the 3,001–3,368
-window reached 4.263 s median and 4.728 s p95. After maintenance converged to
+window reached 4.263 s median and 4.728 s p95.
+
+After maintenance converged to
 two active packs, the next 100 pushes measured 1.797 s median and 2.232 s p95:
 a 57.8% median and 52.8% p95 reduction. Window throughput rose from 14.10 to
 31.99 pushes per minute, a 126.9% increase.

@@ -7,25 +7,18 @@ the large-file data plane.
 
 ## How It Works
 
+```mermaid
+sequenceDiagram
+    participant G as Git
+    participant H as Pre-push hook
+    participant R as Crab remote
+    participant O as Origin
+    G->>H: Push to origin
+    H->>R: crab push --remote crab
+    R-->>H: Publish Git and file data
+    H-->>G: Allow push to continue
+    G->>O: Push commits containing pointers
 ```
-┌─────────────┐     git push origin     ┌──────────────┐
-│  Developer  │ ──────────────────────── │    GitHub    │
-│  Workstation│                          │ review + CI  │
-└──────┬──────┘                          └──────────────┘
-       │
-       │  pre-push hook: crab push --remote crab
-       │
-       ▼
-┌──────────────┐
-│ Object Store │
-│ Git + data   │
-└──────────────┘
-```
-
-When you `git push origin`:
-1. The `pre-push` hook fires first
-2. It pushes large-file xorbs to the Crab remote
-3. Then git pushes pointer blobs to GitHub
 
 When a collaborator pulls from GitHub:
 1. Git delivers pointer blobs
@@ -129,7 +122,7 @@ crab storage status
 
 When mirror mode is active, `crab storage status` shows an additional section:
 
-```
+```text
 Mirror: origin ↔ crab (crab://my-bucket/my-repo) | healthy
   Crab remote: reachable
   Pending push: 0 files

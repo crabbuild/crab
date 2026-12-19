@@ -1,10 +1,17 @@
 # crab diff-driver
 
-Git external diff driver for chunk-level diffs.
+Git starts this driver for matching paths. To run the comparison
+yourself, use [`crab diff`](diff.md).
+
+```text
+git diff → .gitattributes selects diff=crab
+           → Git passes old and new files to the driver
+           → driver prints the chunk comparison
+```
 
 ## Synopsis
 
-```
+```text
 crab diff-driver <path> <old-file> <old-hex> <old-mode> <new-file> <new-hex> <new-mode>
 ```
 
@@ -37,7 +44,7 @@ compares them to show which chunks changed.
 `crab init` and `crab install` register the `diff.crab.command` git config.
 `crab track` writes the `.gitattributes` entry that selects that driver:
 
-```
+```text
 *.bin filter=crab diff=crab merge=crab -text
 ```
 
@@ -66,7 +73,7 @@ This is set up automatically by `crab init` or `crab install`.
 
 For crab-tracked files:
 
-```
+```text
 models/weights.bin:
   423 segments changed (+312 added, -111 removed)
   Delta: +1.2 GB
@@ -75,7 +82,7 @@ models/weights.bin:
 
 For non-tracked files:
 
-```
+```text
 models/weights.bin: 1.2 GB → 1.5 GB (not crab-tracked)
 ```
 

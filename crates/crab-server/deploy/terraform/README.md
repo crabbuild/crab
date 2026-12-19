@@ -6,13 +6,12 @@ These Terraform roots create dedicated versioned object storage and one workload
 
 Each provider root owns the same boundary:
 
-```mermaid
-flowchart LR
-    Terraform[Provider Terraform root] --> Storage[Versioned storage]
-    Terraform --> Identity[Pod workload identity]
-    Identity --> ServiceAccount[crab-server ServiceAccount]
-    ServiceAccount --> Storage
-    Helm[Portable Helm chart] --> ServiceAccount
+```text
+Provider Terraform
+  ├─ Versioned storage ←───────────────┐
+  └─ Workload identity → crab-server ServiceAccount
+                                      ↑
+                              Portable Helm chart
 ```
 
 | Platform | Root | Creates |
@@ -123,6 +122,8 @@ bucket policy before enabling or resuming SCIM. Follow the
 [identity recovery steps](../operations.md#manage-membership-and-sessions)
 if a current SCIM directory is missing.
 
+### Retain older object versions
+
 S3 and GCS also retain noncurrent versions below the complete Crab root for 90
 days by default. Set `recovery_version_retention_days` from 30 through 3650 to
 match the organization’s recovery and compliance window. Their lifecycle
@@ -136,6 +137,8 @@ repository versions: applying the same numeric policy could remove an old
 object’s previous value immediately after its first update. Use storage cost
 alerts and a separately tested, version-aware backup policy until Azure can
 express the same safe boundary.
+
+### Plan for recovery
 
 Lifecycle expiration is not a backup. Before reducing retention, prove a
 version-selected restore into an isolated root and retain longer-term backups

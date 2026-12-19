@@ -2,9 +2,14 @@
 
 Mirror a Git repository into a Crab remote backed by object storage.
 
+```text
+Source Git remote → mirror clone → Crab remote with original refs
+Raw file prefix   → crab import  → new repository history
+```
+
 ## Synopsis
 
-```bash
+```text
 crab mirror [OPTIONS] <SOURCE> <DESTINATION>
 ```
 
@@ -67,7 +72,7 @@ existing cache that does not meet that ownership boundary is refused.
 Crab initializes the cache, records a mirror refspec, and fetches an exact
 source advertisement:
 
-```bash
+```text
 git -C <CACHE> init --bare --object-format=sha1
 git -C <CACHE> config remote.origin.url <SOURCE>
 git -C <CACHE> config remote.origin.fetch '+refs/*:refs/*'
@@ -132,8 +137,8 @@ crab mirror --force-lfs-check https://github.com/org/repo.git crab://my-bucket/o
 ## Requirements
 
 - `git` must be installed.
-- `git-remote-crab` must be on `PATH`; run `make install` or `crab install` if
-  Git cannot find the Crab remote helper.
+- Git needs `git-remote-crab` on `PATH`. From the Crab source checkout,
+  run `make -C crab install` to install the CLI and helper.
 - `git-lfs` must be installed unless `--skip-lfs` is used.
 
 ## Related Commands

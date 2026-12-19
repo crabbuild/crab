@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 391" role="img" aria-labelledby="title description">
+  <title id="title">How a recipe restores file order</title>
+  <desc id="description">File chunks A, B and A again are stored once per unique chunk in this example. The recipe records three occurrences and their locations.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="391" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">How a recipe restores file order</text>
+  <rect x="246" y="65" width="178" height="62" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="335" y="90">A</text>
+  <text class="note" x="335" y="114">offset 0</text>
+  <rect x="442" y="65" width="178" height="62" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="531" y="90">B</text>
+  <text class="note" x="531" y="114">offset 4</text>
+  <rect x="638" y="65" width="178" height="62" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="727" y="90">A</text>
+  <text class="note" x="727" y="114">offset 8</text>
+  <text class="label" x="120" y="101">File chunks</text>
+  <text class="label" x="120" y="202">Recipe</text>
+  <text class="label" x="120" y="299">Stored chunks</text>
+  <path d="M335 127V166" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="246" y="171" width="178" height="46" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="335" y="200">Read A</text>
+  <path d="M531 127V166" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="442" y="171" width="178" height="46" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="531" y="200">Read B</text>
+  <path d="M727 127V166" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="638" y="171" width="178" height="46" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="727" y="200">Read A</text>
+  <rect x="246" y="273" width="178" height="44" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="335" y="301">A</text>
+  <rect x="442" y="273" width="178" height="44" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="531" y="301">B</text>
+  <path d="M335 217V268" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M531 217V268" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M727 217V358H335V324" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="540" y="344">Reuse A</text>
+</svg>

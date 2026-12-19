@@ -6,8 +6,20 @@
 
 ### Lazy clone
 
-By default, Crab clones Git history and checks out pointer files without
-downloading every large payload:
+Hydration replaces a pointer in your working tree with verified file bytes.
+On a direct storage remote, cloning downloads Git history while large files
+can stay as pointers.
+
+```text
+              crab hydrate
+    pointer ───────────────→ full file
+       ↑                         │
+       └──── crab dehydrate ─────┘
+             clean files only
+```
+
+From the parent directory, replace the example remote and choose patterns
+that match your files.
 
 ~~~bash
 crab clone crab://my-bucket/my-project
@@ -49,14 +61,16 @@ crab dehydrate --all
 crab dehydrate --all --ignore-profiles
 ~~~
 
-On direct storage, use `crab fetch` to pre-warm the local cache without changing the working
-tree:
+### Fill the cache without changing the checkout
+
+Use `crab fetch` to cache matching content for later hydration.
 
 ~~~bash
 crab fetch --include '*.safetensors'
 crab storage cache stats
-crab storage cache clean
 ~~~
+
+Only run `crab storage cache clean` when you want to remove cached data.
 
 Lazy checkout is a Crab pointer-materialization feature, not Git partial
 clone. The wrapper does not request `--filter=blob:none`; ordinary Git may use

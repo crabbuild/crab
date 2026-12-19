@@ -1,13 +1,18 @@
 # Crab Workflow Layer
 
-Content-addressed caching and deterministic replay for arbitrary commands,
-built on top of Crab's existing xorb storage and ref CAS.
+Define stages in `crab.yaml`. Crab connects declared inputs to outputs
+and can reuse a cached result when the stage and its inputs match.
 
-This guide covers the workflow layer end-to-end: what it is, when to reach
-for it, the file formats, every subcommand, and the operational behavior
-you need to trust it in CI. If you have ever wanted `make` to be honest
-about its dependencies or wanted a DVC-shaped pipeline without a separate
-server, this is the layer.
+![Training and forecasting share prepared input. Evaluation depends on the trained model.](../../../diagram/crab-workflow/stages.svg)
+
+Try [one stage](#quickstart-single-stage) or [a multi-stage graph](#quickstart-multi-stage-dag).
+In the directory containing `crab.yaml`, validate the workflow and inspect
+the graph before running any stage.
+
+```sh
+crab data run --validate
+crab data workflow dag
+```
 
 ## Table of Contents
 
@@ -119,7 +124,7 @@ that ignores it keeps working exactly as before.
 
 A **stage** is a deterministic function:
 
-```
+```text
 (deps, params, env, cmd) → outs
 ```
 
@@ -200,6 +205,7 @@ crab stage add -n train \
 `crab stage add` is the DVC-style authoring helper for `crab.yaml`. It accepts
 the common `dvc stage add` flags for deps, params, cached and non-cached outs,
 metrics, plots, `wdir`, descriptions, overwrite with `--force`, and `--run`.
+
 Crab validates the workflow graph before saving so duplicate outputs and cycles
 are rejected at authoring time. Use `-O /shared/model.pkl`,
 `-O file:///shared/model.pkl`, or `-O s3://bucket/model.pkl` for DVC-style
@@ -229,7 +235,9 @@ crab data run --force-downstream train
 
 `--force` bypasses run-cache lookup for stages selected by the invocation.
 `--force-downstream` keeps normal cache behavior until a stage executes, then
-forces its downstream consumers to execute too. Fresh outputs are still written
+forces its downstream consumers to execute too.
+
+Fresh outputs are still written
 as cache entries, so the next unforced run can reuse them.
 `--no-commit` is the DVC-compatible exploration mode: stages execute and
 `crab.lock` is updated, but fresh run-cache entries and output xorbs are not
@@ -306,7 +314,9 @@ substitution is supported from top-level `vars:` and params files, including
 YAML, JSON, TOML, and Python literal params files referenced from `vars:`. `vars`
 entries can import whole params files or selected keys with either
 `params.yaml:clean,feats` or `params.yaml: [clean, feats]`; nested maps merge
-recursively across vars sources. When `params.yaml` exists beside `crab.yaml`,
+recursively across vars sources.
+
+When `params.yaml` exists beside `crab.yaml`,
 Crab loads it first for template resolution even if it is not listed under
 top-level `params:`.
 `foreach:` and `matrix:` entries may also use `${...}` references to params-file
@@ -377,7 +387,9 @@ in `crab.yaml`. Passing a declared DVC-style plot ID, such as
 `train_val_test`, expands to every source file under that plot. DVC mappings
 where `x` and `y` point to different files are paired by row index, so
 confusion-style plots can keep actual labels and predicted labels in separate
-CSV/JSON/YAML files. `--x`, repeated `--y`, `--no-header`, `--x-label`,
+CSV/JSON/YAML files.
+
+`--x`, repeated `--y`, `--no-header`, `--x-label`,
 `--y-label`, `--title`, `--template`, and `--html-template` override the
 declared plot metadata for that invocation. `--open` writes HTML to
 `crab_plots/index.html` when no `--output` path is provided.
@@ -475,6 +487,7 @@ disables caching, Crab still hashes the output into `crab.lock`, but it does not
 read, write, pull, or push a stage-cache entry for that stage. Output-level
 `push: false` keeps local cache reuse but suppresses remote stage-cache
 publication for the whole stage because remote entries are stage-complete.
+
 Output-level `persist: true` keeps that output in place before the command runs.
 Crab accepts DVC output `desc:` metadata. Output-level `remote:` names route
 artifact bytes through matching workflow remotes while the stage manifest and
@@ -559,11 +572,15 @@ DVC-style URL strings in `deps:` are accepted for `http://`, `https://`,
 `s3://`, `s3a://`, `gs://`, `az://`, `azure://`, `abfs://`, `abfss://`,
 `adl://`, `file://`, `ssh://`, `sftp://`, `hdfs://`, `webhdfs://`, and
 `remote://` schemes. HTTP(S), `file://`, S3, GCS, and Azure URL deps are
-fetched/read and hashed as live external deps. `remote://name/path` aliases
+fetched/read and hashed as live external deps.
+
+`remote://name/path` aliases
 expand through `[workflow.remotes.<name>].url`; aliases are live-hashed when
 the expanded URL uses one of those supported backends. Pinned URL deps with a
 `b3:<64-hex>` digest participate in the stage hash without network access only
-after provider preflight. SSH, SFTP, HDFS, WebHDFS, WebDAV, Drive, and OSS
+after provider preflight.
+
+SSH, SFTP, HDFS, WebHDFS, WebDAV, Drive, and OSS
 schemes are rejected before execution until a live provider is compiled and
 qualified; a digest does not bypass that capability check.
 Directory deps are allowed. Crab hashes them as a canonical tree
@@ -594,7 +611,7 @@ opt in, and nothing about the section below affects a `crab.yaml`
 
 ### File layout
 
-```
+```text
 repo/
 ├── crab.yaml              # shared defaults, params, root stages (optional)
 ├── crab.lock              # lock for root-level stages only
@@ -910,7 +927,7 @@ for the same runner.
 
 #### Synopsis
 
-```
+```text
 crab data run [OPTIONS] [STAGE]
 crab repro [OPTIONS] [STAGE]   # DVC-compatible alias for crab data run
 crab data run [OPTIONS] --cmd <CMD> --name <NAME> [--deps <PATH-OR-URL>]... [--outs <PATH>]...
@@ -1116,8 +1133,9 @@ Without explicit paths, `metrics show` and `metrics diff` read metrics declared
 in `crab.yaml`, including stage metrics under their `wdir`, and fall back to
 `metrics.json` when no workflow metrics are declared. `metrics show` accepts
 DVC-style positional targets and history selectors (`-a/--all-branches`,
-`-T/--all-tags`, `-A/--all-commits`). Use DVC-style
-`--targets <path>... --` before diff revisions for ad-hoc metric files; add
+`-T/--all-tags`, `-A/--all-commits`).
+
+Use DVC-style `--targets <path>... --` before diff revisions for ad-hoc metric files; add
 `-R/--recursive` when a target is a directory. Metrics are compared by path and
 key, so `accuracy` in two metric files remains two distinct rows.
 
@@ -1126,7 +1144,7 @@ key, so `accuracy` in two metric files remains two distinct rows.
 Experiments are transient runs on a hidden ref namespace. See
 [Experiments](#experiments) for the full model.
 
-```bash
+```text
 crab exp run --set-param model.lr=0.001 --set-param model.epochs=50
 crab exp run --set-param model.lr=0.001 --name lr-sweep-1
 crab exp run --set-param model.lr=0.001 --message "try smaller learning rate"
@@ -1177,7 +1195,7 @@ crab exp gc --keep 50 --dry-run
 Inspect and manage the per-run journal under
 `.crab/workflow/runs/`.
 
-```bash
+```text
 crab data workflow journal ls
 crab data workflow journal ls --outcome failed --json
 crab data workflow journal show <run_id>          # full trajectory
@@ -1240,7 +1258,7 @@ next state's work starts. This is what makes crash recovery tractable.
 
 ### The 13 states
 
-```
+```text
 NotRun → Resolving → Resolved → CacheChecked
                            │           │
                      (miss) │           │ (hit — fast path)
@@ -1295,7 +1313,7 @@ restart cleanly from `Resolved`.
 
 ### Manual recovery
 
-```bash
+```text
 crab data run --abandon <run_id>           # mark a stuck journal Aborted
 crab data run --resume-trust-outputs       # trust outs when pid died mid-run
 crab data workflow journal show <run_id>   # inspect trajectory before deciding
@@ -1398,7 +1416,7 @@ uses the same target and dependency filters as a normal run; `--watch` and
 
 Use this in CI to reproduce a commit's outputs exactly:
 
-```bash
+```text
 git checkout <commit>
 crab data run --cache-only
 ```
@@ -1536,7 +1554,7 @@ Experiments are transient parameter sweeps recorded under
 
 ### Running
 
-```bash
+```text
 crab exp run --set-param model.lr=0.001 --set-param model.epochs=50
 crab exp run --set-param model.lr=0.001 --name lr-sweep-1
 crab exp run --set-param model.lr=0.001 --message "try smaller learning rate"
@@ -1592,13 +1610,16 @@ When Hydra is enabled, Crab reads `conf/config.yaml` by default, follows its
 worktree, then applies remaining scalar overrides. Group overrides such as
 `-S train/model=efficientnet` update the defaults-list selection; scalar
 overrides such as `-S train.optimizer.lr=0.02`, `+key=value`, `++key=value`,
-and `~key` mutate the composed params file. Use
-`crab config set hydra.config_dir settings` and
+and `~key` mutate the composed params file.
+
+Use `crab config set hydra.config_dir settings` and
 `crab config set hydra.config_name experiment.yaml` when your Hydra root is not
 `conf/config.yaml`. Config-group files may use Hydra package directives such
 as `# @package _global_`, `# @package _group_`, and
 `# @package _group_._name_`; package overrides in the defaults list take
-priority over file directives. During composition, Crab resolves nested
+priority over file directives.
+
+During composition, Crab resolves nested
 OmegaConf-style interpolations, including relative node references like
 `${.sibling}` and `${..parent_sibling}`, plus the safe built-in resolver subset
 used by common DVC Hydra projects: `${join:${dir},${file}}` and
@@ -1611,27 +1632,32 @@ used by common DVC Hydra projects: `${join:${dir},${file}}` and
 experiment without running it immediately. It accepts `-S/--set-param`, and
 comma-separated choices, `choice(...)`, or Hydra-compatible stop-exclusive
 `range(...)` values enqueue one experiment per Cartesian combination.
+
 Non-queued `crab exp run -S ...` accepts scalar values only; sweep expressions
 are rejected so heavy grids cannot accidentally run as one literal override.
 Queued experiments also persist target selection flags, so
 `crab exp run --queue --downstream train -S model.lr=0.001,0.01`
 replays the same downstream target set when workers start the queue.
+
 `--force-downstream` is stored with the queue entry as well. `-C/--copy-paths`
 is stored per queue entry and replayed by workers, so
 `crab exp run --queue -C secrets.env -S model.lr=0.001,0.01`
 copies `secrets.env` into each queued experiment worktree before running.
 `--name` and `-m/--message` are stored with each queue entry and persisted
 when that task runs.
+
 `crab exp run --run-all -j N` is the DVC-style shortcut for processing the
 pending queue with `N` workers. The native spellings `crab exp queue -S ...`
 and `crab exp start --jobs N` remain available. DVC-style
-`crab queue start/status/stop/remove` aliases manage the same queue. Use
-`crab queue logs <task>` to read a running or completed task's stage output;
+`crab queue start/status/stop/remove` aliases manage the same queue.
+
+Use `crab queue logs <task>` to read a running or completed task's stage output;
 `--follow` tails a running task until it completes.
 Use `crab queue kill <task>` to interrupt a running task, or
 `crab queue kill --force <task>` for immediate termination. Use
 `crab queue stop --kill` to write the stop signal and force-kill current
 running tasks, leaving pending tasks for a later start.
+
 `crab queue remove --success` deletes completed queue task records and their
 task logs but does not delete the experiment metadata; use `crab exp remove`
 for that. Use `crab exp clean` after a crashed or force-killed queue worker to
@@ -1640,7 +1666,7 @@ queue logs without touching saved experiment metadata.
 
 ### Comparing and promoting
 
-```bash
+```text
 crab exp show
 crab exp show --all --num 10
 crab exp show -aT --all-commits --rev HEAD --num -1 --no-pager --hide-failed
@@ -1672,6 +1698,7 @@ Experiment IDs can be abbreviated to any unambiguous prefix in `show <id>`,
 experiment names. `exp pull` accepts full remote experiment ids, exact remote
 experiment names, or unambiguous remote prefixes, so the short prefix copied
 from a shared table is enough.
+
 `exp list` is a DVC-style alias for `exp ls`, and `exp branch` is a
 DVC-style alias for `exp promote`.
 List-mode `exp show` can render text, Markdown, CSV, or JSON. `--sort-by`
@@ -1679,55 +1706,75 @@ accepts built-in columns (`id`, `name`, `message`, `started_at`, `base_commit`,
 `status`, `stages`) and captured param/metric keys such as `model.lr` or
 `metrics.json:accuracy`.
 `--only-changed` keeps only captured param/metric keys that vary across the
-listed experiments. `--drop REGEX` removes matching param/metric keys from
+listed experiments.
+
+`--drop REGEX` removes matching param/metric keys from
 the list output, and `--keep REGEX` keeps matching keys even when
 `--only-changed` or `--drop` would remove them.
 DVC history selectors `-a/--all-branches`, `-T/--all-tags`,
 `-A/--all-commits`, `--rev COMMIT`, and `-n/--num N` are accepted; Crab's
 local experiment metadata list is already independent of Git ref grouping, so
-the branch/tag/rev selectors do not widen the scan. Negative `--num` values
+the branch/tag/rev selectors do not widen the scan.
+
+Negative `--num` values
 mean "no local limit", matching DVC's "all first-parent commits" intent.
 `--hide-failed` filters persisted experiments whose metadata status is
 `failed`. `--hide-queued` and `--hide-workspace` are accepted no-ops because
 queued tasks live under `crab queue status` and Crab does not synthesize a
-workspace row in `exp show`. `--no-pager`, `--param-deps`, `--sha`, and
+workspace row in `exp show`.
+
+`--no-pager`, `--param-deps`, `--sha`, and
 `--force` are accepted for DVC script compatibility; Crab prints directly,
 lists captured experiment param overrides, includes base commits in the table,
 and reads the local metadata files without an internal show-cache.
 `exp diff --all` includes unchanged params, stage hashes, and metrics in
-addition to added, removed, and changed values. `--no-path` hides `file:`
+addition to added, removed, and changed values.
+
+`--no-path` hides `file:`
 prefixes in text and Markdown output while JSON keeps canonical keys.
 `--param-deps` is accepted for DVC script compatibility; Crab experiment
 metadata stores the params that were actually overridden for the experiment,
-so there is no broader params table to narrow. `exp diff --md` renders a
+so there is no broader params table to narrow.
+
+`exp diff --md` renders a
 Markdown table report for PR comments, and `--precision N` controls numeric
 metric formatting in text and Markdown output.
 `exp rename <id> <name>` updates a local experiment label without changing
 the immutable experiment id or its workspace snapshot. Duplicate labels are
-rejected unless `--force` is passed. If the experiment was already shared,
+rejected unless `--force` is passed.
+
+If the experiment was already shared,
 run `crab exp push --force <id>` to publish the renamed metadata.
 `exp apply <id>` overlays the captured experiment workspace snapshot onto
 the current workspace, overwriting conflicting files and removing files that
-the experiment deleted from its base commit. Files that were already present
+the experiment deleted from its base commit.
+
+Files that were already present
 in the workspace but did not exist in the experiment are left alone.
 `exp save` captures the current workspace as an experiment without running
-the DAG and persists `--name` plus `-m/--message` in the metadata. DVC-style
-`-R/--recursive`, `-f/--force`, and positional targets are accepted: targets
+the DAG and persists `--name` plus `-m/--message` in the metadata.
+
+DVC-style `-R/--recursive`, `-f/--force`, and positional targets are accepted: targets
 such as `models/dvc.yaml`, `models/dvc.yaml:train`, or `models/` limit the
 stage hashes and declared metrics recorded in the experiment metadata. Crab
 still snapshots the whole workspace except `.git` and `.crab` for apply, so
 DVC-style `-I/--include-untracked` paths are accepted as compatibility hints
 rather than required for untracked files.
+
 `exp remove` deletes local experiment metadata by full id, exact name, or
 unambiguous prefix. Pending queued experiments can be removed with the same
 command by their queued id prefix, matching DVC's queued-id behavior; use
 `exp remove --queue` to clear all pending queued experiments without touching
-completed experiment metadata. `exp remove --rev COMMIT` selects experiments
+completed experiment metadata.
+
+`exp remove --rev COMMIT` selects experiments
 whose recorded base commit matches that baseline, and `--num N` selects
 experiments from the last `N` first-parent commits starting at `--rev` or
 `HEAD`; negative `--num` means every first-parent commit. `exp remove --keep`
 inverts local id, name, or history selectors and keeps the selected experiments
-while removing the rest. `--dry-run` previews the removal set. DVC-style
+while removing the rest.
+
+`--dry-run` previews the removal set. DVC-style
 `-g/--git-remote REMOTE` removes experiments from a Crab remote name or a
 direct `crab://` URL using the same object-store experiment refs that
 `exp push`, `exp pull`, and `exp list` use.
@@ -1890,7 +1937,7 @@ the same `core/output` envelope as the rest of Crab. See
 
 Streaming events, one per line:
 
-```
+```text
 {"schema":"workflow.stage.started","version":"1.0","timestamp":"...","data":{"run_id":"...","stage":"clean","stage_hash":"b3:..."}}
 {"schema":"workflow.stage.cache_hit","version":"1.0","timestamp":"...","data":{"stage":"clean","source":"Local"}}
 {"schema":"workflow.stage.started","version":"1.0","timestamp":"...","data":{"run_id":"...","stage":"train","stage_hash":"b3:..."}}
@@ -1911,7 +1958,7 @@ Event schemas: `workflow.run.started`, `workflow.stage.started`,
 
 Almost always `env: inherit` leakage. Run:
 
-```bash
+```text
 crab data run --explain-miss <stage>
 ```
 
@@ -1933,7 +1980,7 @@ If the holder pid is dead, the lock is stale; delete the file manually.
 
 ### "Journal says Running but no process is running"
 
-```bash
+```text
 crab data workflow journal show <run_id>   # inspect
 crab data run --abandon <run_id>           # mark Aborted
 crab data run                              # resume others cleanly

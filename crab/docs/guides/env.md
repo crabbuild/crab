@@ -1,10 +1,12 @@
 # crab env
 
-Print diagnostic environment information.
+Inspect the CLI, Git setup and storage configuration in the affected
+worktree. Review the output for private paths, hostnames and account
+information before attaching it to a public issue.
 
 ## Synopsis
 
-```
+```sh
 crab env
 ```
 
@@ -21,14 +23,14 @@ environment is correctly configured.
 
 ### Version Information
 
-```
+```text
 crab version 0.5.0 (abc1234)
 git version 2.43.0
 ```
 
 ### Remote Configuration
 
-```
+```text
 Remote=crab://my-bucket/my-repo
   Bucket=my-bucket
   RepoPath=my-repo
@@ -36,13 +38,13 @@ Remote=crab://my-bucket/my-repo
 
 If no remote is configured:
 
-```
+```text
 Remote=<not configured>
 ```
 
 ### Git Driver Configuration
 
-```
+```text
 git config filter.crab.process = "crab filter-process"
 git config filter.crab.clean = "crab filter-process"
 git config filter.crab.smudge = "crab filter-process"
@@ -54,7 +56,7 @@ Shows `<not set>` for any unconfigured keys.
 
 ### Environment Variables
 
-```
+```text
 Environment:
   AWS_REGION=us-east-1
   AWS_PROFILE=default

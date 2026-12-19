@@ -1,20 +1,34 @@
 # Index readers and writers
 
-Keep each SlateDB session's lifecycle explicit: every opened reader or writer
-must be closed on success and error paths.
+A successful batch write can still be buffered. Always close every SlateDB
+reader and writer, even after an error. For one batch, prefer
+[`write_index_entries`](../src/remote_index.rs).
 
-`RemoteIndexWriter` opens only the indexes selected by its caller. Nonempty
-entries for an unopened index are rejected before either batch is written.
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Writer as RemoteIndexWriter
+    participant DB as Open indexes
+    Caller->>Writer: Write entries
+    Writer->>Writer: Validate both batches
+    alt Index missing for nonempty batch
+        Writer-->>Caller: Reject before buffering
+    else All required indexes open
+        Writer->>DB: Buffer entries
+        Writer-->>Caller: Return batch result
+    end
+    Caller->>Writer: Await close on every path
+    Writer->>DB: Flush and close each open index
+    Writer-->>Caller: Return close result
+```
 
-| Operation | Guarantee |
+| Failure | Which error reaches the caller? |
 | --- | --- |
-| `RemoteIndexWriter::write_entries` | Buffer entries in opened databases; no per-batch durability guarantee. |
-| `RemoteIndexWriter::close` | Attempt to flush and close both databases; return the file-index error first if both fail. |
-| `write_index_entries` | Open the needed databases, write one batch, and close; preserve a write error over a close error. |
+| Both indexes fail to close | `RemoteIndexWriter::close` returns the file-index error first. |
+| Write and close both fail | `write_index_entries` preserves the write error. |
 
-Always await close after a write error too. These operations do not provide an
-atomic transaction across the two databases, and dropping their futures does
-not provide asynchronous cleanup.
+The two databases do not share an atomic transaction. Dropping a future
+cannot perform asynchronous cleanup.
 
 ## Shared lookup lifecycle
 

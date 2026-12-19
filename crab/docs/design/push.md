@@ -11,6 +11,8 @@ transaction. Local push-state and manifest files are not current publication
 authority. See [Git integration](../architecture/git-integration.md) and the
 [Capsule protocol](capsule-publication-protocol.md) for the current contract.
 
+![The writer verifies Git and file dependencies before attempting a conditional ref update. A conflicting tip requires reconciliation.](../../../diagram/crab-write/conditional-ref.svg)
+
 Follow-tag selection belongs to
 `crates/crab-cli/src/cmd/push.rs`, with shared strict tag peeling in `crab-git`. The sections
 below describe the remaining generic manifest publisher and historical designs;
@@ -75,7 +77,7 @@ the remote shard list during push.
 When a user runs `git push`, Git spawns `git-remote-crab` and
 communicates via stdin/stdout using the remote helper protocol:
 
-```
+```text
 ┌──────┐                              ┌─────────────────────┐
 │  Git │  stdin/stdout line protocol  │  git-remote-crab    │
 │      │◄────────────────────────────►│  (remote helper)    │
@@ -99,7 +101,7 @@ communicates via stdin/stdout using the remote helper protocol:
 
 ### Protocol Exchange
 
-```
+```text
 git → helper:  capabilities
 helper → git:  fetch\npush\noption\n\n
 
@@ -146,7 +148,7 @@ available to the push pipeline.
 
 ### Clean Filter Data Flow
 
-```
+```text
 Working Tree File (e.g. model.safetensors, 10 GB)
     │
     ▼  Git sends content to filter-process ("clean" command)
@@ -186,7 +188,7 @@ Working Tree File (e.g. model.safetensors, 10 GB)
 The staging area is the bridge between `git add` (clean) and `git push`.
 Chunks are written to append-only segment files and indexed in SQLite:
 
-```
+```text
 Segment File Layout:
 ┌──────────┬──────────┬──────────┬─────┐
 │ Frame 0  │ Frame 1  │ Frame 2  │ ... │
@@ -224,7 +226,9 @@ SQLite Index (index.db):
 Normalized recipe authority is the durability boundary. Push revalidates
 committed remote proofs, then validates each distinct local prepared body once
 and uploads each missing xorb once. A missing or corrupt prepared-only body
-fails closed before ref publication. Segment repacking is allowed only when an
+fails closed before ref publication.
+
+Segment repacking is allowed only when an
 independent verified segment payload covers every affected occurrence.
 Successful post-push cleanup retires recipe leases and removes a physical
 prepared body only after no recipe, preparation, or push snapshot owns it.
@@ -241,7 +245,7 @@ The push pipeline is the core of `git push`. It is implemented as
 
 ### Pipeline Overview
 
-```
+```text
                     ┌─────────────────────────────────────┐
                     │         PUSH PIPELINE               │
                     │         PushPipeline                │
@@ -282,7 +286,7 @@ immediately instead of redundantly uploading data. See §7.
 
 **How it works:**
 
-```
+```text
 git rev-parse refs/heads/main  ──►  tip SHA
         │
         ▼
@@ -324,7 +328,7 @@ with no staged chunks are logged (they'd typically come from files
 pushed in an earlier session; the chunks are already on the remote and
 flow through the class-A path in step 4).
 
-```
+```text
 for ptr in pointers:
     chunks = staging.chunks_for_file(ptr.file_hash)
     if chunks.is_empty(): missing += 1 else: verified += 1
@@ -336,7 +340,7 @@ for ptr in pointers:
 
 **Purpose:** Categorize each chunk into one of three classes:
 
-```
+```text
 ┌─────────────────────────────────────────────────────────┐
 │  Class A (Existing): chunk already on remote            │
 │    → skip entirely (no pack, no upload)                 │
@@ -354,7 +358,7 @@ for ptr in pointers:
 
 **How it works:**
 
-```
+```text
 dedup_ctx = DedupContext {
     chunk_index,          // session-local verified hits
 }
@@ -388,7 +392,7 @@ aggregates) ready for upload.
 
 **How it works:**
 
-```
+```text
 for each pointer in pointers[]:
     │
     ├── chunks_for_file(file_hash) → [chunk_hash_0, chunk_hash_1, ...]
@@ -440,7 +444,7 @@ placement info inline (`XorbResult.placements`). The pipeline
 constructs the `ChunkPlacementMap` directly from the results without
 re-parsing xorb bytes:
 
-```
+```text
 chunk_hash → ChunkPlacement {
     xorb_hash,
     chunk_index,
@@ -462,7 +466,7 @@ xorbs, the retry only uploads the remaining 10%.
 
 **How it works:**
 
-```
+```text
 planned_xorb_hashes = [hash_0, hash_1, ..., hash_N]
     │
     ▼
@@ -501,7 +505,7 @@ no remote state mutates.
 
 **How it works:**
 
-```
+```text
                ┌─────────────────────────┐
                │  Semaphore (16 permits) │
                └─────────────┬───────────┘
@@ -540,7 +544,7 @@ reconstruction terms.
 
 **How it works:**
 
-```
+```text
 ChunkPlacementMap (from step 5)
     │
     ├── Group placements by xorb_hash, sort by chunk_index
@@ -566,7 +570,7 @@ ChunkPlacementMap (from step 5)
 **File reconstruction terms** are the key data structure. They describe
 how to reconstruct a file from xorb chunks:
 
-```
+```text
 File: model.safetensors (file_hash = 7c1f2a3b...)
 Reconstruction Terms:
   ┌─────────────────────────────────────────────────────┐
@@ -588,7 +592,7 @@ Reconstruction Terms:
 
 **How it works:**
 
-```
+```text
 For each shard (from step 8)
     ↓ parallel, bounded by upload_concurrency
 {prefix}/.crab/shards/{first-two-hex}/{shard_hash}
@@ -634,7 +638,7 @@ remote.
 
 **How it works:**
 
-```
+```text
 1. Compute remote object set:
    GET {prefix}/manifest, then its segmented pack inventory
    For each selected `PackManifestEntry`:
@@ -706,7 +710,9 @@ The locator also stores a derived pack-slot membership index keyed by
 `(pack_slot, oid)`. Canonical OID rows remain the source of truth; the derived
 rows are written atomically with every location update and let stale-pack
 cleanup scan only objects owned by stale slots instead of scanning the entire
-OID catalog. Rebuilds publish an explicit in-progress marker and do not become
+OID catalog.
+
+Rebuilds publish an explicit in-progress marker and do not become
 ready until every retained pack's verified object count has replayed; a restart
 seeing that marker rebuilds the derived rows before advancing coverage. A
 legacy marker-less catalog follows the same one-time repair path. Readers
@@ -781,19 +787,19 @@ pointer as the single atomic commit point for the entire push.
 `crates/crab-cli/src/metadata/manifest.rs` (`write_manifest_cas`,
 `upload_bulk_if_absent`)
 
-**Agent integration retry:** `crab push --rebase-on-non-fast-forward` is an
-opt-in command-layer loop for the single current-branch case. If the first push
-is rejected as non-fast-forward, Crab runs `git pull --rebase --autostash
-<remote> <branch>` and retries up to `--rebase-retry-limit`. Retryable push-lock
-contention re-enters the same push path, and this mode applies a 30-second
-per-attempt push-lock wait when neither CLI nor repo config supplied one. That
-keeps agent swarms from stampeding on immediate lock failures without changing
-default Git semantics. The helper spawned by that rebase also enables
-conservative ref-aware pack filtering for the pull, so an agent only skips packs
-when pack metadata and the commit-graph summary prove they cannot contribute to
-the requested ref. The remote protocol and push pipeline still preserve normal
-Git behavior; conflicting rebases fail locally and multi-ref, delete, force, or
-non-current-branch pushes are not rewritten.
+#### Retry a non-fast-forward push
+
+`crab push --rebase-on-non-fast-forward` opts in for a single current
+branch. Multi-ref, delete, force and other-branch pushes stay unchanged.
+
+1. After a non-fast-forward rejection, run
+   `git pull --rebase --autostash <remote> <branch>`. Conflicts fail locally.
+2. Retry up to `--rebase-retry-limit`. Retryable lock contention uses the
+   same push path. Each attempt waits 30 seconds for the lock unless
+   the CLI or repository configured a wait.
+
+The helper skips packs during this pull only when pack metadata and the
+commit graph prove that they cannot contribute to the requested ref.
 
 #### Steps 13–14: Cleanup
 
@@ -817,7 +823,7 @@ non-current-branch pushes are not rewritten.
 
 ### Full Push: Working Tree → Object Storage
 
-```
+```text
  LOCAL MACHINE                                          OBJECT STORAGE (S3)
  ─────────────                                          ───────────────────
 
@@ -885,7 +891,7 @@ non-current-branch pushes are not rewritten.
 
 ### Data Dependencies Between Steps
 
-```
+```text
 Step 1 ──► pointers[], commit_entries[]
            │                    │
            ▼                    │
@@ -912,7 +918,7 @@ Step 12 ◄── specs[] (from remote helper batch)
 
 ### Phase 1: Classify
 
-```
+```text
                     ┌──────────────────────────────────────┐
                     │           CLASSIFY PHASE             │
                     │                                      │
@@ -935,7 +941,7 @@ Step 12 ◄── specs[] (from remote helper batch)
 
 ### Phase 2: Pack (Steps 5–6)
 
-```
+```text
                     ┌──────────────────────────────────────┐
                     │             PACK PHASE               │
                     │                                      │
@@ -958,7 +964,7 @@ Step 12 ◄── specs[] (from remote helper batch)
 
 ### Phase 3: Upload (Steps 7–10)
 
-```
+```text
                     ┌──────────────────────────────────────┐
                     │            UPLOAD PHASE              │
                     │                                      │
@@ -994,7 +1000,7 @@ Step 12 ◄── specs[] (from remote helper batch)
 
 ### Phase 4: Commit + Cleanup (Steps 11–14)
 
-```
+```text
                     ┌──────────────────────────────────────┐
                     │          COMMIT PHASE                │
                     │                                      │
@@ -1038,7 +1044,7 @@ refs. [Canonical Object Storage Layout V1](../architecture/object-storage-layout
 defines the normative key and hard-cutover protocol. Each lock is a short-TTL
 lease stored as a JSON object in the configured object store:
 
-```
+```text
 Canonical path: {prefix}/locks/{full_ref}/lock
 Example:        {prefix}/locks/refs/heads/main/lock
 
@@ -1056,7 +1062,7 @@ cutover.
 
 ### Lock Lifecycle
 
-```
+```text
 Pusher A                          S3                          Pusher B
 ────────                          ──                          ────────
 
@@ -1097,29 +1103,38 @@ A same-ref waiter therefore polls only the ref handoff and never scans or
 reserves admission slots. Owners
 of distinct refs may wait for admission while retaining their renewable ref
 leases; once admitted, the existing bounded pack/upload lifecycle applies.
+
 The publication lease already owns the global and repository GC writer fences;
 the capacity reservation reuses those exact claims, so direct push has one GC
 fence pair for its whole publication lifetime rather than a second pair around
-upload admission. The two independent fence domains are acquired and released
+upload admission.
+
+The two independent fence domains are acquired and released
 concurrently to avoid serial remote-latency waves while preserving the rule
 that both fences drain before ref locks are released.
 For one existing branch, the ref lease is acquired first and its exact journal
 base is then captured while those independent GC fences are being acquired.
+
 The branch lease still spans capture through commit, so the overlap removes a
 remote read wave without allowing a stale ref base to pass commitment.
 Admission uses five reusable slot objects to cap every probe and avoid one
-coordination object per contender. A push with xorb work reserves one slot per
+coordination object per contender.
+
+A push with xorb work reserves one slot per
 eight configured upload workers, rounded up, and at least one slot per 64 MiB
 of its estimated xorb upload-memory window. Memory accounting uses at most four
 slots for the normal 256 MiB window, preserving one slot for a small or pure
 Git push; a client configured with 40 or more workers still reserves all five.
+
 When a push exhausts storage retries with a throttling response, its slots stay
 live for the backend's bounded `Retry-After` interval instead of immediately
 admitting another push into the same throttle window.
 
 Managed protected pushes do not write these slots. Their staging credentials
 are private to one push, so a slot written through that store could not
-coordinate with another session. The managed service instead admits the push
+coordinate with another session.
+
+The managed service instead admits the push
 before issuing credentials, using its authenticated repository-to-organization
 mapping and the client's estimated byte and object plan. The shipped Crab Auth
 compatibility protocol also owns protected publication, but its prepare request
@@ -1132,7 +1147,7 @@ If a pusher crashes before its ref-journal active marker, the ref stays
 invisible and the lock expires after the TTL. The next pusher detects the
 expired lock, reclaims it, and replaces the abandoned prepared head:
 
-```
+```text
 1. GET lock → { holder: "A", expires_at: T-60 }  (expired)
 2. PUT lock → { holder: "B", expires_at: T+5m } with If-Match
 ```
@@ -1163,7 +1178,9 @@ cancellation retain the ordinary clock-checked quarantine path.
 The generation-owner compactor also closes the crash window after the marker
 is written: once the compacted manifest is committed, it promotes any
 prepared ref heads for that transaction before deleting the marker, then
-releases each recorded holder with the same holder-checked CAS. A failed head
+releases each recorded holder with the same holder-checked CAS.
+
+A failed head
 promotion retains the marker for a later compaction pass, so upload-pack never
 mistakes a half-repaired generation for a stable repository state.
 
@@ -1171,15 +1188,19 @@ Retryable object-store failures before the active-marker write return a structur
 retryable `transient` outcome and run the normal holder-checked release path;
 the ref remains invisible. If the immutable marker was stored but its success
 response was lost, exact marker readback can prove the write succeeded.
+
 If that proof is unavailable, the Git-facing tag is `indeterminate`, with
 `retryable: false`; automatic integration retry must not replay the attempt.
 Reconcile durable transaction evidence before an explicit retry. Matching
-current refs alone cannot prove historical commitment. The local push audit adds a
+current refs alone cannot prove historical commitment.
+
+The local push audit adds a
 stable `failure_stage` such as `lock`, `xorb-upload`, `git-pack-upload`, or
 `ref-commit`, allowing qualification reports to attribute retries without
 parsing backend messages or changing the remote-helper protocol.
 First-import manifest CAS failures follow the same uncertainty rule after the
 conditional update is attempted, retaining the candidate manifest digest.
+
 An explicit failed precondition remains a conflict; validation and history
 publication failures before the CAS retain their original errors.
 Retryable failures before pipeline delegation use `store-resolve` or
@@ -1191,7 +1212,7 @@ idempotency contract.
 
 When configured, a background task renews the lock at regular intervals:
 
-```
+```text
 Heartbeat interval: clamped to [10s, TTL - 10s]
 
 Every interval (through the shared PushLock renewal owner):
@@ -1203,8 +1224,9 @@ Every interval (through the shared PushLock renewal owner):
 The released tombstone retains the old holder for diagnostics, not renewal
 authority. Both cached-version renewal and heartbeat renewal reject it without
 rewriting it. Heartbeats use the same retry count/deadline as `PushLock::renew`
-instead of maintaining a second retry/serialization implementation. Stopping
-a heartbeat joins the current bounded attempt before releasing the lock.
+instead of maintaining a second retry/serialization implementation.
+
+Stopping a heartbeat joins the current bounded attempt before releasing the lock.
 This revocation rule does not itself fence a later multi-object ref commit
 against lease expiry; that publication boundary needs separate proof.
 
@@ -1213,7 +1235,7 @@ against lease expiry; that publication boundary needs separate proof.
 Mutable compatibility manifests (pack-list and shard-list) are
 updated via a CAS loop:
 
-```
+```text
 cas_update(store, path, max_attempts=10, mutate_fn):
     for attempt in 0..10:
         (value, etag) = GET path       // or T::default() if 404
@@ -1235,7 +1257,7 @@ cas_update(store, path, max_attempts=10, mutate_fn):
 
 After a push, the remote object store contains:
 
-```
+```text
 s3://{bucket}/{prefix}/
 │
 ├── refs/
@@ -1339,7 +1361,7 @@ after the grace period has elapsed.
 
 The pipeline checks a `CancellationToken` at four points:
 
-```
+```text
 Steps 1–4 → cancel check → Steps 5–6 → cancel check →
 Steps 7–10 → cancel check → Step 11 → cancel check → Step 12
 ```
@@ -1353,7 +1375,7 @@ path releases the lock and heartbeat.
 
 ### Latency Breakdown (Typical Push of 100 Files, 5 GB Total)
 
-```
+```text
 Step                          Time      Notes
 ──────────────────────────── ──────── ──────────────────────────────
  1. Enumerate pointers        ~0.3s    Incremental walk when old_sha known
@@ -1397,14 +1419,18 @@ addressed. This section tracks both resolved and open items.
 The cache bound is per process: 32 simultaneous fetchers can retain at most
 512 MiB in aggregate. In the 32-agent same-branch RustFS profile it reduced
 locator HTTP attempts from 17,065 to 3,806, compacted-SST GETs from 11,222 to
-940, and total HTTP attempts from 25,211 to 12,722. All 32 agent commits were
+940, and total HTTP attempts from 25,211 to 12,722.
+
+All 32 agent commits were
 present in a fresh protocol-v2 clone and strict Git fsck passed. This is a
 workload comparison, not a provider price claim.
 
 The same 32-agent profile with reusable lock acquisition reduced ref-lock HTTP
 attempts from 2,556 to 947 and total attempts from 12,722 to 11,117, or 347.41
 per successful push. A four-agent comparison reduced ref-lock attempts from 80
-to 34 and total attempts from 1,275 to 1,076. Both runs integrated every commit,
+to 34 and total attempts from 1,275 to 1,076.
+
+Both runs integrated every commit,
 served an exact protocol-v2 clone, and passed strict Git fsck. Retry scheduling
 and SlateDB compaction are nondeterministic, so the request budget—not one run's
 wall time—is the regression signal.
@@ -1475,7 +1501,7 @@ can lock in a small target size for the rest of the push.
 
 ### Bottleneck Priority Matrix
 
-```
+```text
 Impact ▲
        │
   High │
@@ -1589,7 +1615,6 @@ Impact ▲
 | Metrics | `core/metrics.rs` | `Metrics` (push_duration_ms, bytes_uploaded, etc.) |
 | Config | `core/config.rs` | `Config`, `PushOverlay`, `StagingConfig` |
 
-
 -----
 
 ## 14. Concurrent Push Scenarios
@@ -1600,7 +1625,7 @@ manifests, and CAS on refs. This section walks through the key scenarios.
 
 ### Scenario 1: Two Pushers to the Same Ref (Serial)
 
-```
+```text
 Pusher A                              Pusher B
 ────────                              ────────
 Steps 1–11: upload data
@@ -1622,7 +1647,7 @@ This scenario describes the original v0.1 behavior where the lock was
 acquired in step 12. It is preserved for context — current builds
 acquire the lock between steps 4 and 5 (see Scenario 3).
 
-```
+```text
 Pusher A                              Pusher B
 ────────                              ────────
 Steps 1–6: classify + pack
@@ -1651,7 +1676,7 @@ dedup decisions, but only one gets to upload — see Scenario 3.
 
 ### Scenario 3: Two Pushers, Lock Contention (Current: Early Lock)
 
-```
+```text
 Pusher A                              Pusher B
 ────────                              ────────
 Steps 1–4: classify
@@ -1678,7 +1703,7 @@ Result: B fails fast, no wasted upload bandwidth.
 
 ### Scenario 4: Pusher Crashes Mid-Upload
 
-```
+```text
 Pusher A                              S3 State
 ────────                              ────────
 Steps 1–6: classify + pack
@@ -1702,7 +1727,7 @@ Result: Retry uploads only the missing 50 xorbs.
 
 ### Scenario 5: Ref-Journal CAS Conflict
 
-```
+```text
 Pusher A                              Pusher B
 ────────                              ────────
 commit ref-journal head with CAS ✓    observe updated journal head
@@ -1718,7 +1743,7 @@ Result: Both commits are in the graph summary.
 
 ### Scenario 6: Push to Different Refs (No Contention)
 
-```
+```text
 Pusher A (refs/heads/main)            Pusher B (refs/heads/feature)
 ──────────────────────────            ────────────────────────────
 Steps 1–13: full pipeline             Steps 1–13: full pipeline
@@ -1737,7 +1762,7 @@ to illustrate the pipeline's behavior.
 
 ### Setup
 
-```
+```text
 Repository: crab://my-bucket/ml-models
 Branch: refs/heads/main
 File changed: models/llama-7b.safetensors (2.1 GB → 2.3 GB)
@@ -1749,7 +1774,7 @@ Current commit: commit def456 (2.3 GB version)
 
 ### Step 1: Enumerate Pointers
 
-```
+```text
 gix-traverse walks from def456:
   - 1 commit (def456)
   - 1 tree (root)
@@ -1762,7 +1787,7 @@ Result: pointers = [{ file_hash: 0xA1B2..., size: 2_300_000_000 }]
 
 ### Step 3: Shard Sync
 
-```
+```text
 GET shard-list → 3 shards on remote
 Local cache has 2 of 3 → download 1 new shard
 ChunkIndex rebuilt: 32,768 chunk entries (from 2.1 GB version)
@@ -1770,7 +1795,7 @@ ChunkIndex rebuilt: 32,768 chunk entries (from 2.1 GB version)
 
 ### Step 4: Classify
 
-```
+```text
 File: models/llama-7b.safetensors
   Total chunks: 36,000 (2.3 GB / 64 KiB average)
   Class A (existing, three-tier dedup hit): 32,400 (~90%, unchanged content)
@@ -1782,7 +1807,7 @@ Dedup savings: 90% of chunks skipped → only 230 MB to upload
 
 ### Step 5: Pack Xorbs
 
-```
+```text
 3,600 class-C chunks read from staging:
   - 3,600 SQLite lookups + pread + blake3 verify
   - Each chunk ~64 KiB → 230 MB raw data
@@ -1803,7 +1828,7 @@ Result:
 
 ### Step 7: Upload Xorbs
 
-```
+```text
 3 xorbs, 16 concurrency slots:
   xorb 0xF1 (64 MiB) → multipart upload (8 parts × 8 MiB)  ~4s
   xorb 0xF2 (64 MiB) → multipart upload (8 parts × 8 MiB)  ~4s  (parallel)
@@ -1815,7 +1840,7 @@ Bytes uploaded: 140 MiB
 
 ### Step 8: Build Shard
 
-```
+```text
 3 xorbs → 3 XorbChunkSequenceHeader + 3,600 XorbChunkSequenceEntry
 1 file → 1 FileDataSequenceHeader + 3 FileDataSequenceEntry (terms)
 
@@ -1829,7 +1854,7 @@ Shard size: ~180 KB (metadata only, not chunk data)
 
 ### Step 9: Upload Shards + MetaDB
 
-```
+```text
 PUT .crab/shards/0xS1 (180 KB)           ~50ms
 Commit file_index_db + chunk_index_db    amortized with MetaDB batch
 
@@ -1838,7 +1863,7 @@ Total: one shard upload round trip plus one MetaDB commit
 
 ### Step 10: Upload Git Pack
 
-```
+```text
 git pack-objects --revs --max-pack-size=2147483648 {base_name}
   → 1 commit + 1 tree + 1 pointer blob = 3 objects
   → pack size: ~800 bytes
@@ -1850,7 +1875,7 @@ PUT packs/pack-0xP1.meta (JSON)          ~50ms
 
 ### Step 11–12: Commit Refs + Attach Acceleration
 
-```
+```text
 Commit ref-journal transaction under the ref lock
 Compact transactions into one manifest generation
 Upload one binary graph delta layer and descriptor
@@ -1860,7 +1885,7 @@ Release/hand off maintenance ownership
 
 ### Total Push Time
 
-```
+```text
 Step  1: enumerate pointers     0.5s
 Step  5: pack xorbs             1.5s  (3,600 chunk reads + compress)
 Step  7: upload xorbs           4.0s  (140 MiB, 3 xorbs parallel)
@@ -1892,7 +1917,7 @@ focused write-up of the streaming implementation.
 
 ### Sequential Pipeline (v1 baseline)
 
-```
+```text
 Time ──────────────────────────────────────────────────────────►
 
   ┌──────────────┐
@@ -1918,7 +1943,7 @@ Latency: sum of all phases
 
 ### Streaming Pipeline (default)
 
-```
+```text
 Time ──────────────────────────────────────────────────────────►
 
   ┌─────┐ ┌─────┐ ┌─────┐ ┌─────┐
@@ -1941,7 +1966,7 @@ Latency: max(classify, pack, upload) — phases overlap
 
 ### Channel-Based Design
 
-```
+```text
                     ┌───────────────┐
                     │  Classifier   │
                     │  (tokio task) │
@@ -2018,7 +2043,7 @@ pub fn packer_mode(&self) -> PackerMode {
 
 ### Push Size Comparison (2 GB File, 10% Changed)
 
-```
+```text
 Git-LFS:
   Upload: 2.0 GB (entire new version)
   Time:   ~60s at 250 Mbps
@@ -2032,7 +2057,7 @@ Savings: 14x less data, 15x faster
 
 ### Push Size Comparison (2 GB File, First Push)
 
-```
+```text
 Git-LFS:
   Upload: 2.0 GB (entire file)
   Time:   ~60s at 250 Mbps
@@ -2067,7 +2092,7 @@ Savings: 1.7x less data (compression only, no dedup on first push)
 
 The push pipeline emits structured tracing spans for each phase:
 
-```
+```text
 push.classify          (steps 1–4)
   └── push.enumerate   (step 1)
 push.pack              (step 5)
@@ -2082,7 +2107,7 @@ push.post_commit       (step 13)
 
 Each span includes structured fields:
 
-```
+```text
 push.upload_xorbs { uploaded=3, total_bytes=146800640, concurrency=16 }
 push.build_shard  { shards=1, files=1, total_shard_bytes=184320 }
 push.cas_refs     { lock_path="locks/refs/heads/main/lock", heartbeat_active=true }
@@ -2092,7 +2117,7 @@ push.cas_refs     { lock_path="locks/refs/heads/main/lock", heartbeat_active=tru
 
 For production monitoring, track these aggregates:
 
-```
+```text
 Push Latency:     p50, p95, p99 of push_duration_ms
 Upload Throughput: bytes_uploaded / push_duration_ms
 Dedup Efficiency:  xorbs_skipped / (xorbs_skipped + xorbs_uploaded)
@@ -2121,7 +2146,6 @@ them can corrupt the remote repository or lose data.
 | 9 | No `unwrap`/`panic` in pipeline code | Code style rule; errors propagated via `?` |
 | 10 | Batch semantics: all refs fail if any pre-CAS step fails | `execute` wraps `execute_inner`; error → all refs marked Error |
 
-
 -----
 
 ## 20. Advanced Capabilities (post-v0.1)
@@ -2136,7 +2160,7 @@ chunks classified, then all xorbs packed, then all xorbs uploaded. The
 streaming packer overlaps all three phases in a three-stage async
 pipeline.
 
-```
+```text
                      mpsc channel (ClassifiedChunk)
   ┌──────────────┐       bounded=256        ┌──────────────┐
   │  Classifier  │────────────────────────► │    Packer    │
@@ -2203,7 +2227,7 @@ When `adaptive_xorb_size = true`, `ThroughputMonitor` observes the
 bandwidth of each xorb upload and tunes the target size for subsequent
 xorbs:
 
-```
+```text
 High throughput (≥ target) → larger xorbs (128 MiB)  fewer objects
 Medium throughput          → default (64 MiB)
 Low throughput (≤ target)  → smaller xorbs (32 MiB)  more objects,
@@ -2221,7 +2245,7 @@ few xorbs always use the default size.
 When a cache service is configured (`CachingStore`), step 4's dedup
 lookup adds a remote query as class A:
 
-```
+```text
 all_hashes = flatten_chunks_across_all_pointers()
 known = cache_service.query_known_chunks(&all_hashes).await
 → Any chunk in `known` becomes a class-A candidate after the push
@@ -2233,6 +2257,7 @@ The query is best-effort: on failure, the set is empty and local dedup
 handles the full workload. A cache service that already has most chunks
 turns a "cold local dedup" push into a "warm remote dedup" push,
 often a 10x+ speedup on first-push-from-fresh-clone scenarios.
+
 The cache service's `cache_verified` bit proves its local cache contains
 the referenced bytes. In `cache+dedup`, push treats that service proof as
 authoritative and does not reread immutable xorbs from origin. In `dedup`,
@@ -2261,7 +2286,7 @@ Updated atomically (temp file + rename) after a successful push batch.
 Consumed by `walk_incremental` to set the hidden boundary on the
 commit walk:
 
-```
+```text
 old_sha = push_state.last_pushed(remote, ref).unwrap_or(None)
 
 if old_sha.is_some():

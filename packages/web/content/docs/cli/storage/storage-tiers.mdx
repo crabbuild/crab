@@ -13,11 +13,16 @@ Most Crab repositories follow a heavy-tail access pattern: a small hot set of fi
 
 Crab's tiering system generates provider-specific lifecycle rules that automatically transition cold xorbs through cheaper storage classes on a configurable schedule.
 
-```mermaid
-flowchart LR
-    Hot["Standard<br/>(Day 0)"] -->|30 days| Warm["Infrequent Access<br/>(cheaper storage)"]
-    Warm -->|180 days| Cold["Glacier / Archive<br/>(cheapest storage)"]
-```
+<DocsPathDiagram
+  id="tier-example"
+  title="Example lifecycle schedule"
+  caption="A provider rule moves eligible file content to colder storage as it ages. Keep repository metadata available for reads."
+  steps={[
+    { label: "Day 0", detail: "Standard", tone: "data" },
+    { label: "Day 30", detail: "Infrequent access", tone: "store" },
+    { label: "Day 180", detail: "Archive", tone: "control" },
+  ]}
+/>
 
 ## How It Works
 

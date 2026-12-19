@@ -1,5 +1,11 @@
 # Repository catalog performance
 
+```text
+Same UI and workload
+  ├─ f23a41a9249   object-backed catalog   two processes
+  └─ 0d419684ea8   Cellar catalog          two processes
+```
+
 ## Method
 
 The benchmark compares the object-backed catalog at `f23a41a9249` with the
@@ -14,8 +20,9 @@ and RustFS 1.0.0-rc.1. At the end of setup, Repository Cell ownership split
 
 Each deployment starts with eight repositories. The primary repository has
 128 synthetic grants to make catalog edits exercise a multi-page shard.
-Operations use persistent loopback HTTP and the local principal. The harness
-warms each read path and reverses the order of the two binaries between trials.
+Operations use persistent loopback HTTP and the local principal.
+
+The harness warms each read path and reverses the order of the two binaries between trials.
 It measures successful requests per second over the entire workload and
 reports successful-response latency alongside all HTTP status counts.
 
@@ -64,7 +71,9 @@ across the three trials.
 
 The two deployments shared CPU and storage. The host's one-minute load average
 ranged from 11.6 to 44.4 on 12 logical CPUs. Treat these short runs as local
-observations. Provider latency and maximum sustained throughput require a
+observations.
+
+Provider latency and maximum sustained throughput require a
 controlled deployment run with a load ramp and separate ingress and owner
 timings. The cutover showed an issue-create throughput gain under this workload,
 and the catalog-edit and issue-read regressions block production qualification.
@@ -80,7 +89,9 @@ The follow-up reuses the same optimized Cellar baseline (`0d419684ea8`) and
 builds it again with only the Rust changes from `dc3b1379e08` in
 `repository/catalog.rs` and `server/mod.rs`. This isolates the cost of retaining
 unchanged runtime entries and verifying new placements.
-Both deployments had a 4/4 owner split. Three trials sent 1,056 requests using
+Both deployments had a 4/4 owner split.
+
+Three trials sent 1,056 requests using
 the `both` route shape with eight workers. The benchmark required a one-minute
 host load average at or below 12 before and after every timed sample. Observed
 samples ranged from 8.90 to 11.70. Both deployments shared the host and disk.
@@ -94,7 +105,9 @@ samples ranged from 8.90 to 11.70. Both deployments shared the host and disk.
 
 The scoped refresh accepted about 26% more description edits per second and
 had 14% lower p95. The baseline accepted 39 of 48 edits and the scoped refresh
-accepted 37 of 48. All other edits returned HTTP 409. Every timed issue read,
+accepted 37 of 48.
+
+All other edits returned HTTP 409. Every timed issue read,
 issue create, and catalog lookup succeeded. Both builds in this comparison used the same shared manifest. Steady-state
 issue results varied across the short trials.
 
@@ -129,6 +142,7 @@ run completed 1,056 requests.
 The partitioned catalog accepted 48 of 48 description edits. The manifest
 accepted 38 and returned HTTP 409 for the remaining ten. Successful edit
 throughput rose 93% and p95 fell 33%. Exact-name lookup throughput fell 15%.
+
 The third trial accounted for the pooled issue-read throughput gain. In the
 first two trials, the manifest handled more issue reads per second.
 Every timed catalog lookup, issue read, and issue create succeeded.
@@ -186,7 +200,9 @@ deployment.
 For an empty repository without an alias collision, the reservation budget
 is two row prepares (header and repository) plus the name and prefix claims.
 The other 15 row generations are rechecked under the header regardless of
-catalog occupancy. A displaced alias also requires its owning row. The
+catalog occupancy.
+
+A displaced alias also requires its owning row. The
 [regression tests](../src/catalog/cellar_tests.rs) check the row budget
 and rejection of stale captures. Existing catalog reads still load changed
 pages, so their byte cost depends on catalog size.

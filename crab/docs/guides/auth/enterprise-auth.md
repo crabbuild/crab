@@ -1,6 +1,14 @@
 # Enterprise Authentication
 
-Federated identity and multi-cloud credential management for crab.
+Choose how the [direct-storage CLI](../../../../crates/crab-cli/README.md)
+gets credentials. For a hosted team, start with [Crab Server sign-in](../../../../crates/crab-server/docs/sign-in.md).
+
+```text
+Storage credentials already available? → static
+Corporate identity provider?
+  ├─ Cloud role or service account → AWS, Google Cloud or Azure
+  └─ Custom repository policy      → Crab Auth
+```
 
 ## Overview
 
@@ -107,7 +115,7 @@ Each provider has a dedicated step-by-step guide:
 Tokens are cached at `~/.config/crab/tokens/` (configurable via
 `auth.token_cache_path`). Each provider gets its own encrypted file:
 
-```
+```text
 ~/.config/crab/tokens/
 ├── aws-oidc.json.enc
 ├── gcp-workload-identity.json.enc
@@ -142,7 +150,7 @@ The `crab doctor` command includes an auth health check:
 crab doctor
 ```
 
-```
+```text
 crab doctor
 
   ✓ git                      git version 2.47.1

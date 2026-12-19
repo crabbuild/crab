@@ -4,6 +4,18 @@
 
 ## Collaborate on Crab Server
 
+Use a disposable hosted repository for this exercise. It creates an issue
+and a branch, then asks a teammate to review and merge the change.
+
+```text
+Author    issue → branch → draft PR → ready
+                                        │
+Reviewer  checkout ←────────────────────┘
+             └─ diff → checks → review → merge
+```
+
+### Author the change
+
 Use a token with `repo` for private repositories and `read:org` for
 `crab org list`. The following commands run inside a hosted clone with
 an initial commit on `main`. Outside a clone, supply `-R [HOST/]OWNER/NAME`
@@ -23,6 +35,8 @@ crab pr create --base main --head guide --title "Add guide" --draft
 crab pr ready
 ```
 
+### Review the exact commit
+
 From a teammate's clean checkout, substitute the PR number for `1`. Checkout
 fetches the source branch and detaches at its verified commit. Keep the
 inspected commit ID for review and merge. A newer push invalidates it.
@@ -38,7 +52,9 @@ crab pr merge 1 --merge --match-head-commit "$head_oid" --delete-branch
 
 To propose a change from an existing fork, push the branch there, then use
 `crab pr create -R team/tools -B main -H alice/fork:guide -t "Add guide"`.
-You need upstream membership and write access to the fork. A reviewer in
+You need upstream membership and write access to the fork.
+
+A reviewer in
 the upstream checkout can use `crab pr checkout 1` without a fork remote.
 With several remotes, select the upstream explicitly with `-R team/tools`.
 
@@ -46,24 +62,43 @@ Checks need a configured publisher and a server that confirms complete
 check rollups. The watcher stops after five minutes.
 Missing, incomplete or unsuccessful checks return a nonzero exit code.
 
-A direct merge submits the reviewed head and a unique request ID. If the
-response is lost, the CLI checks the receipt on that PR for up to 30 seconds.
-It never automatically resubmits the merge.
+### Resolve a lost merge reply
 
-For an unknown outcome, compare
-the reported request ID with `data.crabMergeRequestId` in
-`crab pr view NUMBER --json` and verify the merged state and commit before
-taking further action. Only the submitting writer can read the receipt.
+A direct merge includes the reviewed head and a unique request ID.
+Only the submitting writer can read its receipt.
+
+```mermaid
+sequenceDiagram
+    participant CLI as Crab CLI
+    participant Server as Crab Server
+    CLI->>Server: Merge reviewed head with request ID
+    Server--xCLI: Reply lost
+    loop Up to 30 seconds
+        CLI->>Server: Read PR and check receipt
+        Server-->>CLI: Current merge state
+    end
+    Note over CLI: Never resubmit automatically
+```
+
+If the outcome remains unknown, run `crab pr view NUMBER --json` with the
+pull request number. Compare `data.crabMergeRequestId` with the ID from
+the merge attempt. Check the merged state and commit before another write.
+
+### Clean up a merged branch
 
 Branch cleanup is optional and requires a same-repository PR and server
 support. If the merge succeeds but cleanup fails, inspect the returned
 merge ID. Rerunning the command with the original head on a merged PR
 attempts only cleanup. Handle stacked branches in the web application.
 
+### Page through results
+
 Use `--json` for versioned output, except for `pr diff`, which writes
 unified diff bytes. Organization, issue, PR and label lists and repository-scoped
 issue and PR searches support `--limit` and `--after`. Read `data.items` and
-resume with `data.next` while `data.hasMore` is true. Label cloning refuses collisions unless
+resume with `data.next` while `data.hasMore` is true.
+
+Label cloning refuses collisions unless
 you specify `--force`. It reads at most 100 source labels and 1,000
 destination labels before writing.
 
@@ -130,7 +165,9 @@ crab pr pending-review 7 --submit comment --version "$draft_version" \
 Set `draft_version` to the UUID you inspected in `pending-review`. Only
 the author sees pending comments. Each edit advances the draft version.
 Use that version with `--remove COMMENT_ID`, `--discard` or `--submit`
-(`comment`, `approve` or `request-changes`). To revise one comment,
+(`comment`, `approve` or `request-changes`).
+
+To revise one comment,
 repeat `pr inline --pending` with `--replace COMMENT_ID --version UUID`.
 If the comparison changes, inspect the new diff before drafting again.
 
@@ -196,7 +233,9 @@ Custom field types are `text`, `date`, `number` and `single-select`.
 
 For shared projects, supply `--org ORGANIZATION_UUID` instead of `-R`.
 The organization Projects URL contains the UUID. The token also needs
-`read:org`. Obtain the repository UUID from `project list -R OWNER/NAME --json`
+`read:org`.
+
+Obtain the repository UUID from `project list -R OWNER/NAME --json`
 under `data.repository_id`. Include `--repository UUID` when attaching an
 issue or pull request to a shared project. Each reader needs separate
 access to linked work. A restricted row cannot be edited as a draft.
@@ -215,9 +254,12 @@ crab ruleset check v1.0 --tag --json
 ```
 
 Use `--inherited` for an organization rule, even if a repository rule has
-the same UUID. `check` accepts a short branch name, a tag with `--tag`, or
+the same UUID.
+
+`check` accepts a short branch name, a tag with `--tag`, or
 a full branch or tag ref. The server returns active matches, each rule's
 direct-update restriction for this account, and a classic protection indicator.
+
 A successful check means the policy was read. Git still evaluates the actual
 change, including force pushes, commit ancestry and current permissions.
 
@@ -249,7 +291,9 @@ with `--notes`, change the title with `--title` or clear the prerelease flag
 with `--prerelease=false`.
 
 For recoverable automation, save a UUID before `create` or `upload` and
-pass it as `--request-id`. Pin the full commit for create retries. After
+pass it as `--request-id`. Pin the full commit for create retries.
+
+After
 an interruption, inspect `release view TAG --json`. Retry the same upload
 with the original request ID, version, filename, content type and bytes.
 To abandon a pending reservation, use `release delete-asset TAG --pending UUID

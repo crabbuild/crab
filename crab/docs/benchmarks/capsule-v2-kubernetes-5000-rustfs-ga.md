@@ -5,12 +5,24 @@ gate. Older entries below retain the gate language used when those runs were
 scored. Current fetch performance scoring uses exact correctness and p95
 latency at or below 10 seconds.
 
+**October 3 verdict** — [the final replay](#october-3-final-runtime-replay)
+completed all 5,000 pushes and passed integrity checks. Performance still
+failed overall.
+
+```text
+Seed → 10 rounds of 500 pushes and a fetch before repack
+                                ↓
+                cold and warm clones → verify tips and blobs
+```
+
 ## October 3 final runtime replay
 
 Run `k8s-5000-head18e7d6-20261003-r1` started at 01:08:56 UTC on October 3
 against published runtime head `18e7d6182c4656e22270e3a156a34d5a7f1ea4c7`.
 The run finished at 02:23:20 UTC with a performance-only failure. All 5,000
-pushes and ten fetch-before-repack intervals completed. Independent cold and
+pushes and ten fetch-before-repack intervals completed.
+
+Independent cold and
 warm clones passed exact-tip, strict full native Git fsck, and all 32 sampled
 blob comparisons against the unchanged source. Seed and final remote Crab
 fsck passed; the final remote check took 229.038 seconds. The frozen binary
@@ -23,7 +35,9 @@ Its runtime files match the six-file tested overlay SHA-256
 over `29d1eb21`, subsequently published in `e5b07c80699` and `18e7d6182c4`.
 The fresh full GitHub Kubernetes input has no alternates or promisor, with
 first-parent seed `cd451c6a368a854526ed0afe81af1b5a0e888815` and final tip
-`839853cd72a9464fc4e44980dbb9c2fb78d9ba8e`. The new bucket
+`839853cd72a9464fc4e44980dbb9c2fb78d9ba8e`.
+
+The new bucket
 `crab-v2-5000-18e7d6-20261003-r1` was verified absent before creation and empty
 before initialization. RustFS uses the same pinned 1.0.0 GA image index and
 four-vCPU native arm64 Colima instance described below.
@@ -44,8 +58,9 @@ four-vCPU native arm64 Colima instance described below.
 Push-window p95 values are 1,109 / 922 / 724 / 2,161 / 955 / 1,145 / 904 /
 977 / 1,005 / 1,180 ms. Five windows fail the unchanged 1,000 ms gate;
 passing mean latency and flat request counts do not erase these misses.
-All ten fetch latencies pass the ten-second gate. Independent raw-trace
-grouping confirms one new-capsule body GET and one checkpoint-control range
+All ten fetch latencies pass the ten-second gate.
+
+Independent raw-trace grouping confirms one new-capsule body GET and one checkpoint-control range
 GET per interval, with no stable pack-layer body reads. Each full capsule GET
 names a different new run, not the seed capsule. All fetch Trace2 files
 contain zero native Git repack starts. The incremental client's actual final
@@ -55,7 +70,9 @@ No task-owned build or second bulk/timing workload overlapped this replay.
 Other host workloads remained active; differences from earlier runs do not
 establish a causal speedup or matched-v1 performance. Ordinary push 82 spent
 2.487 seconds in native pack preparation despite six requests and a 33 ms
-slowest store request. Push 1,877 spent 3.629 seconds in native object
+slowest store request.
+
+Push 1,877 spent 3.629 seconds in native object
 enumeration and 1.842 seconds in visibility enumeration, with a 54 ms
 slowest store request. Rollup push 500 instead uploaded 61.7 MB in 31
 requests while native pack generation took 23 ms. These are distinct local
@@ -69,8 +86,9 @@ proxy SHA-256 is
 Exact sources and preflight provenance are preserved alongside the new run.
 The harness differs from the previous full-run snapshot only in completed-proof
 persistence at failure boundaries, not workload or gates. The terminal raw
-trace contains 35,697 requests, zero proxy errors and zero HTTP 5xx. Report
-SHA-256 is
+trace contains 35,697 requests, zero proxy errors and zero HTTP 5xx.
+
+Report SHA-256 is
 `4e42cb7bb07660bc181839c74355ff3184e03cd5c0d1bf209f9296621f4bbd9c`;
 request-log SHA-256 is
 `84b0794491078a1f8ac1f1b105243f9cc0bee3f5b2a50b40caac0b74cccf610d`.
@@ -82,11 +100,14 @@ CI remain open. This result does not qualify v1 retirement.
 After the full run terminated, a separate native-pack ABBA diagnostic replayed
 push 82's frozen adjacent revision pair. One excluded default warmup took
 523.614 ms. Four measured default trials averaged 131.962 ms (122.959–151.412);
-four `--threads=1` trials averaged 139.350 ms (129.951–164.621). Every trial
-generated the same 621,193-byte pack, verified its trailer and native index,
+four `--threads=1` trials averaged 139.350 ms (129.951–164.621).
+
+Every trial generated the same 621,193-byte pack, verified its trailer and native index,
 passed strict object/link checks against the source, retained the exact 128
 object/type/size entries and semantic closure, and reconstructed identical
-bytes from the trial pack without alternates. The source remained clean and
+bytes from the trial pack without alternates.
+
+The source remained clean and
 unchanged. This small warm shared-host probe did not reproduce the captured
 2.610-second pack-generation tail or establish a threading optimization; no
 production change follows from it. Report SHA-256 is
@@ -132,7 +153,9 @@ The October 3 shared HTTP consumer proof also passes without fixture changes:
 `native_http_push_publishes_exact_objects_and_rejects_rewrites_atomically`
 completed both branch cases over real TCP/native Git in 28.48 seconds, then
 `native_http_push_rustfs` passed in 23.80 seconds against the GA endpoint and a
-fresh isolated prefix. These exercise atomic receive rejection, clone/fetch,
+fresh isolated prefix.
+
+These exercise atomic receive rejection, clone/fetch,
 browser mutations and index repair, exact object reads without a surviving
 client database, and explicit runtime shutdown. The test binary SHA-256 is
 `89ae24044511feac5af233b0cd3b0d5ad3a9e1c700132dfde8f147a0d11a620d`,
@@ -155,6 +178,7 @@ journal recorded several sources referencing one merged destination, whereas
 reconciliation rejected a destination chunk absent from each individual
 source. Current main has the same per-source restriction in its shared loader;
 this is not evidence of damaged source data or a capsule-only format error.
+
 A source-catalog union alone is insufficient: every destination chunk must
 belong to a verified source that explicitly maps to that destination, and every
 source chunk must retain one size-preserving placement. The failed run remains
@@ -182,8 +206,9 @@ A second regression exposed the producer's completion boundary: committing
 source mappings individually can strand a shared destination after a failure
 between rows. The actual executor/WAL SQLite test reproduced one `done` and
 one `pending` source, instead of zero partial completions. The journal now
-commits each bounded source page atomically after destination uploads. Both
-executor paths use that boundary, and journal write errors retain the typed
+commits each bounded source page atomically after destination uploads.
+
+Both executor paths use that boundary, and journal write errors retain the typed
 SQLite cause. Schema, remote formats, dependencies, and store requests are
 unchanged. The original loader and per-row producer also exist in released
 `v1.2.4`; this is not a capsule-only correction.
@@ -197,11 +222,15 @@ transcripts are retained separately. Post-fix test-binary SHA-256 is
 Fresh private `make install` completed all three locked release stages without
 changing global binaries. Run `xorb-optimizer-atomic-ga-20261003-r2` then passed
 all 49 checks on the same RustFS 1.0.0 GA endpoint, from 00:32:30 to 00:33:24
-UTC, in a new isolated prefix. It rewrote three source xorbs into two
+UTC, in a new isolated prefix.
+
+It rewrote three source xorbs into two
 destinations, including one shared by all three sources, read 26,334,541 bytes,
 wrote 26,334,718 bytes, and completed with
 zero corrupt, skipped, or pending sources. The replacement checkpoint advanced
-without legacy repository metadata or ref changes. Independent cold clones
+without legacy repository metadata or ref changes.
+
+Independent cold clones
 hydrated byte-identical files before and after rewriting, after restoring the
 old checkpoint, and after republishing the current version. Strict Git and
 remote Crab fsck passed; both retained checkpoints verified their external
@@ -216,7 +245,9 @@ Report SHA-256 is
 driver SHA-256 is
 `7c49aaebacc6034a8e5e627015031cf23cf87e1e0489052b93d91c6a864b3708`.
 The original failed report, journal, remote destinations, and unchanged-root
-proof remain intact. This 24 MiB live regression and SQLite fault proof do not
+proof remain intact.
+
+This 24 MiB live regression and SQLite fault proof do not
 qualify 100 GiB performance, real process-kill/concurrent-maintenance/GC, or
 recovery of journals with partial pages produced by an older version. Those
 gates, final-head CI, and the full product/provider matrix remain open.
@@ -234,8 +265,9 @@ The candidate adds a one-time local-journal migration under the existing
 exclusive journal lock and GC writer fences. Version 2 requires atomic source
 page completion. For version 1, canonical inspection verifies body, payload,
 chunk identity, size and source placements, then proves uncovered destination
-chunks belong to verified originals recorded in that same run. Only the
-connected component of affected completed mappings is requeued; unrelated
+chunks belong to verified originals recorded in that same run.
+
+Only the connected component of affected completed mappings is requeued; unrelated
 completed work is preserved. A single SQLite transaction upgrades the version
 and resets selected rows. The strict shared loader remains the only publication
 admission for both v1 manifests and v2 checkpoints. Normal version-2 resume
@@ -258,7 +290,9 @@ Both positive cases include checkpoint/all-ref preservation, independent cold
 byte-identical hydration, full native Git and remote Crab fsck, retained
 checkpoint verification, historical restore and republishing. The negative
 report deliberately records an expected terminal failure, not a passing release
-qualification. These are manufactured journal snapshots using actual
+qualification.
+
+These are manufactured journal snapshots using actual
 old-writer destination bodies, not actual process kills. The two 12 MiB files
 and two versions do not replace the zero-error 100 GiB gate.
 
@@ -272,12 +306,16 @@ Sources, logs, snapshots, original failed runs and all remote objects are retain
 All 70 focused Xorb tests pass: selective recovery through the actual executor,
 unrelated-work preservation, connected-component requeue, typed SQL second-row
 rollback/reopen, foreign/corrupt-body rejection, cancellation/unknown-version
-rejection and the zero-extra-read version-2 fast path. Test-binary SHA-256 is
+rejection and the zero-extra-read version-2 fast path.
+
+Test-binary SHA-256 is
 `aa056d741fcc99c4bdd584399f4824bf77f5fb00653a1f3d1f7b02e3297c2585`.
 The first candidate run had 69 passes and one new fixture setup failure: immutable
 `put` refused its attempted corrupt-body overwrite before migration was called.
 Only that new fixture changed to the existing explicit overwrite API; production
-code and assertions are unchanged. The CLI overlay above predates this test-only
+code and assertions are unchanged.
+
+The CLI overlay above predates this test-only
 correction. Workspace formatting and diff checks pass; no dependency or gate changed.
 Actual process-kill, archived-class, downgrade and concurrent-maintenance/GC
 proof, 100 GiB Xet, final-head CI and the complete parity gates remain open.
@@ -287,7 +325,9 @@ proof, 100 GiB Xet, final-head CI and the complete parity gates remain open.
 A fresh, initially absent and empty RustFS GA bucket now covers an actual
 process kill, not a manufactured journal. The private proxy drains one successful
 destination-Xorb PUT response from RustFS, holds its acknowledgement, and kills
-only the still-running optimizer process with SIGKILL. No production fault hook,
+only the still-running optimizer process with SIGKILL.
+
+No production fault hook,
 journal mutation, lease shortening, cache cleanup or remote deletion is involved.
 The frozen CLI is the `b9f2dacd` binary above: its production source is equivalent
 to `534ab60`, with only the later test-fixture correction excluded.
@@ -295,7 +335,9 @@ to `534ab60`, with only the later test-fixture correction excluded.
 At the kill boundary the destination is durable, the root is byte-identical,
 and all three source rows remain pending in the actual version-2 journal.
 Normal CLI resume completes the atomic page and strict reconciliation, publishes
-a new checkpoint, and preserves every ref. Independent cold hydration matches
+a new checkpoint, and preserves every ref.
+
+Independent cold hydration matches
 both 12 MiB files exactly; strict Git and Crab fsck and both retained-checkpoint
 verifications pass. This proves this single destination-ack/page-completion
 boundary, not every capsule/ref publication or crash boundary.
@@ -305,7 +347,9 @@ restore returns retryable `CRAB-E0012` for the killed writer. The failure report
 remains unchanged. Source inspection and a separate 14-check live diagnostic
 prove the expected availability constraint: the five-minute writer lease expires
 naturally, but exclusive sweep admission still quarantines an ungraceful writer
-for 24 hours after expiry. The actual backend-clock probe is past the lease
+for 24 hours after expiry.
+
+The actual backend-clock probe is past the lease
 deadline and before quarantine ends; a second restore is rejected with the same
 holder while root and fence bytes remain unchanged. Both retained checkpoints
 still verify. No lease was removed or forcibly expired.
@@ -315,7 +359,9 @@ new capsule timeout. `GcWriterLeases` owns the renewable writer claims;
 `history_recovery_v2::restore_history` requires `GcSweepLease`; shared
 `GcFenceState::prune_expired` and `blocking_holder` enforce quarantine.
 Backend time comes from the stored clock object's `last_modified`, not the
-client wall clock. For this holder the stored expiry plus the unchanged
+client wall clock.
+
+For this holder the stored expiry plus the unchanged
 quarantine policy gives **October 4, 04:54:20 UTC**. Successful restore, cold
 hydration and republishing after that backend deadline are still required.
 The 14-check report proves safe rejection, not successful eventual recovery.
@@ -345,6 +391,7 @@ The frozen `crab 1.2.4` binary SHA-256 was
 A fresh independent full GitHub Kubernetes clone supplied 5,000 first-parent
 commits from seed `cd451c6a368a854526ed0afe81af1b5a0e888815` through
 `839853cd72a9464fc4e44980dbb9c2fb78d9ba8e`, with no alternates or promisor.
+
 Each commit was pushed individually; ordinary Git fetch ran before Crab repack
 every 500 pushes. Bucket `crab-v2-5000-0747011-r4` used local RustFS 1.0.0 GA
 in a native arm64 Colima VM with four vCPUs and approximately 4 GiB RAM.
@@ -365,7 +412,9 @@ All 5,000 pushes and ten fetch intervals reached their exact expected tips.
 Every fetch installed exactly one new pack and retained the seed pack, with no
 fetch-triggered Git repack. Seed and final remote Crab fsck, strict full native
 Git fsck on all verification clones, and 32 sampled blob digests in each final
-clone passed. The raw trace records no proxy errors. Incremental fetches
+clone passed.
+
+The raw trace records no proxy errors. Incremental fetches
 transferred 597,797,267 response bytes in total. Cold/warm final clones fetched
 1,314,719,752 / 55,995,614 bytes, proving substantial warm pack-body reuse,
 not a few-second clone.
@@ -373,15 +422,18 @@ not a few-second clone.
 Independent trace aggregation shows that every fetch made zero seed-capsule
 or standalone pack-layer reads, one full new-capsule payload GET, and one
 checkpoint-control range GET. The request counts were 9/9/11/9/9/9/9/11/9/9.
-Push requests averaged exactly 7.062 in every 500-push window. These are
-stable-prefix and request-shape proofs, not evidence that latency targets pass.
+Push requests averaged exactly 7.062 in every 500-push window.
+
+These are stable-prefix and request-shape proofs, not evidence that latency targets pass.
 The harness exited nonzero because fetch p95 exceeded ten seconds and all ten
 push-window p95 values exceeded one second. Overall mean push latency and mean
 push requests passed; the 21.048-second maximum push is retained.
 
 No task-owned compilation or second task-owned bulk workload overlapped the
 replay. Other host workloads were active; this is not an isolated comparison
-with the previous candidate or v1. Trace2 attributes 15.607 seconds of the
+with the previous candidate or v1.
+
+Trace2 attributes 15.607 seconds of the
 slowest push to Git object enumeration and 4.169 seconds to pack generation;
 its slowest store request took 76 ms. Helper, receiver, and connectivity timings
 can overlap and must not be added. These samples identify local work, without
@@ -398,6 +450,7 @@ The original harness and request-proxy sources are preserved alongside them as
 matching provenance hashes
 `fac35e660a8bd402a242fcb9f5249d4debef080bfb2b36f99796221b530dfb5a` and
 `bae33311ea8d27ad00829d546ec1b086f95bc9d742150be2a92dc17ee9391879`.
+
 The binary remained unchanged through the run. Current-runtime performance,
 zero-error 100 GiB Xet, complete provider/product parity, matched v1, and green
 current-head CI remain open. v1 retirement is not qualified.
@@ -427,6 +480,7 @@ All 5,000 individual pushes and ten exact-tip fetch-before-repack intervals
 completed. Every fetch installed exactly one new pack. Seed and final remote
 Crab fsck, strict full native Git fsck on the seed/cold/warm clones, exact
 final tips, and 32 sampled blob-byte comparisons for each final clone passed.
+
 Fetch response bytes totalled 598,647,595. The cold clone fetched
 1,319,883,247 response bytes; the warm clone fetched 55,967,981. No
 object-store request-count threshold was applied to fetches.
@@ -434,7 +488,9 @@ object-store request-count threshold was applied to fetches.
 This completed run passes the fetch-latency and correctness checks and, when
 evaluated by the subsequently added per-window gate, the sub-second push p95
 check. It does not qualify the exact current PR head: the later cached-pack
-copy-on-write clone change still needs full-replay coverage. Clone wall time
+copy-on-write clone change still needs full-replay coverage.
+
+Clone wall time
 also remains substantial despite integrity success. The report's aggregate
 push mean was 335.27 ms; its 3.592-second maximum is retained as an outlier,
 not hidden by the per-window p95 gate.
@@ -468,7 +524,9 @@ The seed push generated a 1,102,888,397-byte Git pack, then its local
 timeout. Trace2 records indexing from 07:27:57.531 through the timeout at
 07:32:58.225; Crab returned `CRAB-E0099`. The five object-store calls were
 repository initialization/root/ref probes: two expected missing-object 404s,
-three 200 responses. No seed pack was uploaded; a direct bucket listing found
+three 200 responses.
+
+No seed pack was uploaded; a direct bucket listing found
 only the initialized `v2/root` object. No incremental push, fetch, or repack
 ran, so this attempt supplies no score for member roll-up, clone fan-out, or
 performance gates.
@@ -476,7 +534,9 @@ performance gates.
 A post-failure host sample showed three CPU-heavy virtual-machine processes
 and active Rust builds. This does not prove host load caused the timeout; the
 previous completed exact-source replay's seed push took 509.333 seconds overall
-and succeeded. Preserve this run as a seed-index timeout, not a protocol or
+and succeeded.
+
+Preserve this run as a seed-index timeout, not a protocol or
 member-rollup correctness result. Do not relax the 300-second guard without
 separate safety analysis. Retry qualification only when the host is sufficiently
 isolated to make the result useful.
@@ -516,7 +576,9 @@ request-meter SHA-256
 All 5,000 pushes and ten exact-tip fetches completed. Every fetch installed
 exactly one new pack; the final cold and warm clones reached the expected tip,
 passed strict full Git fsck, and matched 32 sampled blob byte sequences to the
-source. Seed and final remote Crab fsck passed, with no proxy errors. The
+source.
+
+Seed and final remote Crab fsck passed, with no proxy errors. The
 overall push mean-latency and mean-request gates passed. Fetch request count
 does not gate this run: its p95 of 11 is retained for diagnosis. **The
 fetch-latency gate failed:** p95 was 30.866 seconds against 10 seconds.
@@ -525,7 +587,9 @@ Push latency was not flat by window: the first and last 500-push means were
 1,022 and 1,036 ms, while the intervening windows ranged from 313 to 434 ms.
 The last push was an 8.639-second Kubernetes merge commit. Cold clone fetched
 1.361 GB across 507 capsule GETs; its remote-helper phase took 277.7 seconds.
-Warm clone still made 507 capsule GETs and took 141.6 seconds. Both ended with
+Warm clone still made 507 capsule GETs and took 141.6 seconds.
+
+Both ended with
 502 local packfiles. These timings were captured on a saturated shared host
 (0% idle in contemporaneous samples, with unrelated Rust builds and virtual
 machines active), so they remain measured failures but cannot be attributed
@@ -565,7 +629,9 @@ request-meter SHA-256
 All 5,000 pushes and ten exact-tip fetch-before-repack intervals completed.
 Every fetch installed one new local pack; no Git repack ran during fetch.
 Push windows averaged 427.56–520.86 ms and exactly 7.012 requests per push,
-without monotonic latency growth. Seed/final remote Crab fsck, strict full Git
+without monotonic latency growth.
+
+Seed/final remote Crab fsck, strict full Git
 fsck, both clones, and 32 sampled blob comparisons passed. No fetch returned a
 5xx response. Push mean latency/request gates passed; the p99 still shows a
 tail (1.208 s and 40 requests).
@@ -608,14 +674,18 @@ All 5,000 pushes and ten exact-tip fetch-before-repack intervals completed.
 Each fetch installed exactly one new local pack, with no Git repack during
 fetch. The ten push windows averaged 439.54–748.40 ms and exactly 7.012
 requests each; latency varied with shared-host load and did not grow
-monotonically. Seed and final remote Crab fsck, strict full native Git fsck,
+monotonically.
+
+Seed and final remote Crab fsck, strict full native Git fsck,
 both final clones, and 32 sampled blob-byte comparisons passed. The raw
 request log has no 5xx responses or proxy errors.
 
 **Overall qualification failed the unchanged fetch request gate:** p95 was
 34 requests against a limit of 10. Push mean latency and request gates and
 fetch p95 latency passed. The 24 capsule-source GETs in an ordinary 500-commit
-fetch remain the dominant request-count floor. This run does not establish
+fetch remain the dominant request-count floor.
+
+This run does not establish
 matched-v1 performance, provider/product parity, or permission to retire v1.
 It also does not establish a few-second cold clone: the measured cold clone
 took 56.277 seconds on this shared host.
@@ -637,8 +707,9 @@ first-parent upstream Kubernetes commits, from
 `4d6f7e186ca4979e6cf1a3e44bf85691dfe3bebb` through
 `a7f7e331cbb72844a632afea769ae49a6b8cebfb`. Both used the same harness
 (SHA-256 `77501e88310cc44a606a8847a66643487a495663c42ded49349e8ac4f8f1d5f1`),
-local host, RustFS endpoint, and exact-tip fetch-before-repack order. The only
-product-code difference was an **uncommitted experimental** reduction of the
+local host, RustFS endpoint, and exact-tip fetch-before-repack order.
+
+The only product-code difference was an **uncommitted experimental** reduction of the
 per-ref capsule compaction fan-in from 32 to four. Its binary SHA-256 was
 `b2b1b6d3f2c0e7f94f2eccc7771c85a10c38b8c5f8b781a01096eff533764653`;
 the retained 32-way binary SHA-256 was
@@ -656,12 +727,15 @@ the retained 32-way binary SHA-256 was
 Each run completed the seed push and repack, 500 individual pushes, one
 exact-tip incremental fetch that preserved the seed pack and installed one new
 pack, interval repack, independent final cold and warm clones, strict full Git
-fsck, seed/final remote Crab fsck, and 32 sampled blob-byte comparisons. Both
-reports are marked **failed only by the unchanged ≤10-request fetch gate**;
+fsck, seed/final remote Crab fsck, and 32 sampled blob-byte comparisons.
+
+Both reports are marked **failed only by the unchanged ≤10-request fetch gate**;
 push mean and fetch latency gates passed. Four-way reduced physical capsule
 reads from 24 to six, but the other eight control requests remained. Its
 request savings did not reduce observed local fetch/repack latency, and it
-raised ordinary push request counts. This single sequential pair is not an
+raised ordinary push request counts.
+
+This single sequential pair is not an
 isolated latency distribution: seed clone and final fsck timings also varied
 substantially. No latency causation or WAN result is claimed. The experimental
 fan-in change was reverted without changing the gate; v1 retirement remains
@@ -700,13 +774,17 @@ No task-owned build or second bulk workload overlapped the timed replay.
 All 5,000 individual pushes and ten fetch-before-repack intervals reached
 their exact tips. Every fetch installed one new local pack. The ten 500-push
 windows averaged 208.19–255.99 ms and exactly 7.012 requests each, without
-monotonic growth. Seed/final remote Crab fsck, strict native Git fsck, both
+monotonic growth.
+
+Seed/final remote Crab fsck, strict native Git fsck, both
 final clones, and 32 sampled Git blob digests against the source passed. The
 raw request log contains all 5,001 pushes, 328 fetch requests, and no 5xx.
 
 **Qualification still failed the unchanged fetch request gate:** p95 was 34
 versus the required 10. Push mean latency/request and fetch p95 latency gates
-passed. This proves the current head's Kubernetes correctness and flat push
+passed.
+
+This proves the current head's Kubernetes correctness and flat push
 performance on this local backend, not full performance qualification, a
 matched-v1 comparison, hosted-provider parity, or permission to retire v1.
 The first fetch's 32 requests include 24 individual capsule GETs, as in the
@@ -744,11 +822,15 @@ first-parent range contains exactly 5,000 commits after seed
 All 5,000 individual pushes succeeded. Each of ten fetch-before-repack
 intervals reached the exact tip and installed one new local pack. Push request
 count was exactly 7.012 in each 500-commit window; window mean latency ranged
-from 200.49 to 241.15 ms, without monotonic growth. Seed/final remote Crab
+from 200.49 to 241.15 ms, without monotonic growth.
+
+Seed/final remote Crab
 fsck, strict native Git fsck, independent final cold/warm clones, and 32 sampled
 blob digests against source all passed. The request log contains no 5xx.
 The harness **failed only the unchanged fetch request gate**: p95 34 versus
-the required 10. Its push mean latency/request and fetch p95 latency gates
+the required 10.
+
+Its push mean latency/request and fetch p95 latency gates
 passed. This remains a correctness pass, not full performance qualification
 or evidence to retire v1. No task-owned compilation or second bulk workload
 overlapped the timed run; shared host/backend caches were not reset.
@@ -776,7 +858,9 @@ below supersedes it for this candidate's Kubernetes correctness and performance.
 **Artifact status (September 28, 06:43 UTC):** the mounted qualification
 directory lost all earlier run directories during a separate cleanup. Their
 report and request-log hashes below are historical, not inspectable raw-artifact
-proof. A subsequent r2 run lost its binary link while active. The new r3 report
+proof.
+
+A subsequent r2 run lost its binary link while active. The new r3 report
 and complete request log are retained in a sibling run directory, with a second
 copy made after completion; their hashes and independent counts appear below.
 
@@ -788,7 +872,9 @@ frozen release binary SHA-256
 and frozen harness SHA-256
 `77501e88310cc44a606a8847a66643487a495663c42ded49349e8ac4f8f1d5f1`.
 The harness copied the binary into its own run directory so loss of the build
-output could not break the replay. The report SHA-256 is
+output could not break the replay.
+
+The report SHA-256 is
 `a351bdc6aab8b8147838448ba4f85c59326691517fe0b35653290b5f693e452c`;
 the complete request log SHA-256 is
 `97a0980ea68c5b75974e70e2e5691b6c73f309bef62ddfe1aff57b08b36aa11b`.
@@ -806,19 +892,24 @@ replay.
 All 5,000 individual pushes completed. Each of ten fetches ran before its
 interval repack, reached the exact source tip, passed connectivity, and added
 one local pack without a Git fetch repack. Each fetch took 2.456–8.655 seconds
-and 32–34 origin requests. Seed/final remote Crab fsck and strict full native
+and 32–34 origin requests.
+
+Seed/final remote Crab fsck and strict full native
 Git fsck passed. Both independent final clones reached the source tip and
 matched all 32 sampled Git blob digests. The raw log independently matches
 all 5,001 push request counts and all ten fetch counts; it contains no 5xx
-response. Mean push latency stayed between 226.11 and 304.94 ms in every
+response.
+
+Mean push latency stayed between 226.11 and 304.94 ms in every
 500-push window, rather than rising with commit count. The harness exited
 nonzero solely because fetch request p95 exceeded the unchanged ten-request
 limit; it did not relax the gate.
 
 The first 500-commit fetch's 32 requests break down into one root GET, one
 ref-head GET, one checkpoint-control range GET, 24 distinct capsule GETs, two
-ref LISTs, two read-admission PUTs, and one replica-discovery GET. Even reducing
-the non-capsule overhead to zero would not meet the request gate: the remaining
+ref LISTs, two read-admission PUTs, and one replica-discovery GET.
+
+Even reducing the non-capsule overhead to zero would not meet the request gate: the remaining
 physical capsule fan-out must be addressed without weakening authentication,
 tip binding, or cancellation safety. The 100 GiB Xet, fault/product/provider
 matrix, green CI, and controlled matched-v1 comparison remain open.
@@ -844,7 +935,9 @@ checks and exited with failure for the unchanged fetch performance gates.
 Every 500-push window averaged exactly 7.012 requests; window latency means
 ranged from 247.49 to 348.19 ms. This passes the mean push targets, not a
 sub-second tail guarantee. Ten fetches added one pack each and passed exact-tip
-and connectivity checks. Seed/final remote Crab fsck, native strict full Git
+and connectivity checks.
+
+Seed/final remote Crab fsck, native strict full Git
 fsck, and 32 sampled blob digests in each independent final clone all passed.
 An independent audit counts 825 incremental-fetch requests, no seed-capsule or
 stable pack-layer reads, and no server-error responses in those fetches.
@@ -854,6 +947,7 @@ approximately 1.313 GB and the shared cache remained empty. The initial
 attribution to a wire-path cache bypass was incorrect: Trace2 shows the classic
 native installer, with no `index-pack` child. The harness pre-created its cache
 root with mode `0755`; Crab requires a private root and correctly rejected it.
+
 The harness now leaves creation to Crab, with a regression test proving both
 product-owned creation and reuse of the same root. No cache security checks
 were relaxed. The original measurements remain unchanged; a corrected clone
@@ -864,10 +958,14 @@ binary and retained remote, using the harness's real `clone` method and matched
 environment. Crab created the cache as `0700` and retained three packs totaling
 1,257,557,204 bytes. Cold/warm origin transfer was 1,313,413,256 / 55,855,815
 bytes; the savings equal all retained pack bytes plus 237 bytes of varying
-control traffic. The remaining ranges are checkpoint metadata and pack sidecars.
+control traffic.
+
+The remaining ranges are checkpoint metadata and pack sidecars.
 Both independent clones matched the final tip and passed strict full Git fsck.
 Cold/warm command latency was 40.474 / 50.258 seconds, with 17 / 15 requests:
-this proves native cache reuse, **not** a latency improvement. Warm Trace2 shows
+this proves native cache reuse, **not** a latency improvement.
+
+Warm Trace2 shows
 24.942 seconds in native Git clone, 5.104 seconds in the LFS-detection `grep`,
 and 10.136 seconds in checkout. These are component timings, not a complete
 accounting or an isolated performance comparison. No compilation overlapped the
@@ -877,12 +975,14 @@ The slowest fetch's Git Trace2 records a 7.692-second helper child and a
 subsequent 7.704-second connectivity `rev-list`; overlapping `index-pack` took
 2.633 seconds. Its 83 request durations sum to 1.796 seconds, which is not a
 critical-path measure. A diagnostic used a copy-on-write client copy with its
-remote ref restored to commit 4,000 and commit 4,500 as the input want. On that
-copy, the first connectivity pass took 59.566 seconds and the immediate repeat
+remote ref restored to commit 4,000 and commit 4,500 as the input want.
+
+On that copy, the first connectivity pass took 59.566 seconds and the immediate repeat
 291 ms. After writing and verifying a reachable split commit-graph, alternating
 disabled/enabled trials took 268–270 / 157–169 ms. Both modes produced the same
 24,951 objects and identical 1,911,816-byte output (SHA256
 `1b22d3758c85a49461abf17141a47a2b49f7f322766b8bb7a6290f7570cea0ee`).
+
 Graph creation/verification took 1.704/0.858 seconds. This supports a small
 warmed-files improvement, not an explanation of the original 7.704-second
 walk or a qualified fetch fix. The copy already contains packs through commit
@@ -941,7 +1041,9 @@ the average does not imply that every push was sub-second.
 The six-request trace is root GET, ref-head GET, immutable capsule PUT,
 capsule verification GET, ref-head CAS PUT, and final root GET. The final
 read checks repository identity and ref epoch after publication; it is not
-a redundant advertisement read. The capsule readback may be omitted only
+a redundant advertisement read.
+
+The capsule readback may be omitted only
 under the storage layer's provider-qualified checksum contract, not because
 an endpoint is S3-compatible. New refs, multi-ref transactions, large-file
 dependencies and retries have separate costs.
@@ -999,18 +1101,23 @@ not a demonstrated benefit of the benchmarked binary.
 A separate small reproduction, `warm-native-clone-ga-20260927-r2`, confirms
 this is not restricted to multi-gigabyte objects. After publishing two native
 256 KiB Git blobs and repacking, independent cold and warm lazy clones sharing
-one initially empty cache each read 535,735 bytes in 13 requests. Both request
-the same 526,532-byte pack-layer range; both pass exact-tip, strict Git fsck and
+one initially empty cache each read 535,735 bytes in 13 requests.
+
+Both request the same 526,532-byte pack-layer range; both pass exact-tip, strict Git fsck and
 byte-identity checks. The zero-repeat-payload check fails, as it did in the
 first reproduction. These are request-count checks, not timing evidence.
 
 In that binary, the CLI passes the origin store to the layered installer, whose cold-clone
 path downloads signed ranges into destination-local temporary files. It does
-not consult a shared pack cache. Adding cache routing alone is insufficient:
+not consult a shared pack cache.
+
+Adding cache routing alone is insufficient:
 the local cache has no native pack-artifact key, and its cache-service taxonomy
 does not classify v2 capsule/layer paths. A fix needs bounded file-backed
 retention at the canonical cache boundary, plus authenticated member, sidecar,
-visibility and corruption checks on reuse. No cache fix is claimed by this
+visibility and corruption checks on reuse.
+
+No cache fix is claimed by this
 5,000-push run. A subsequent installed candidate passes 123 small-fixture
 cache/corruption/cancellation checks, including no repeated warm pack-body GETs
 and explicit reader-lease release; see the
@@ -1024,7 +1131,9 @@ Two fresh RustFS GA fixtures on the installed cancellation/cache candidate
 (`201414e73474fc64e25c2326a5a616575d640e277213c1ecbbacd967306d501c`)
 each pass 22 checks: seed push/repack/clone, twenty individual native-file
 updates, fetch before maintenance, exact tips and blob bytes, and full strict
-Git fsck. Runs `incremental-native-fetch-ga-20260927-r2` and `-r3` fetch
+Git fsck.
+
+Runs `incremental-native-fetch-ga-20260927-r2` and `-r3` fetch
 5,361,145 and 5,361,240 origin bytes in 68 and 70 requests respectively.
 The latter includes two additional reader-slot acquisition requests; neither
 run repeats a capsule range. Fetch command times are 792 and 520 ms on the
@@ -1034,7 +1143,9 @@ The second run's targeted trace confirms the actual path:
 `upload_pack_wire::write_fetch_response` → tip-bound transition plan →
 `generate_pack_with_external_bases`. Sixty selected objects use the
 `packed_entries` strategy: all sixty entries are copied, zero are inflated,
-and response-pack generation takes 55 ms. Git unpacks this small response into
+and response-pack generation takes 55 ms.
+
+Git unpacks this small response into
 loose objects. Zero new pack files is therefore expected, not an installation
 failure. The generic wire log's `reconstructed_objects` count is the response
 object count; the pack-generation counters distinguish copying from inflation.
@@ -1043,6 +1154,7 @@ Each of the twenty capsule sources still costs a control, index and payload
 GET, plus eight setup requests before reader-slot contention. The classic
 helper's coalesced native-pack installer is not this wire path. Optimizing only
 that installer cannot establish an ordinary `git fetch` request improvement.
+
 Conversely, lowering the 100,000-object selected-union threshold is not a
 demonstrated fix: its downloader separately requests pack/index/reverse-index
 artifacts. Any shared coalescing change must preserve exact object admission,
@@ -1061,11 +1173,15 @@ The installed physical-order candidate
 repeats this probe as `incremental-physical-order-ga-20260927-r1`: all 22
 correctness checks pass, with 68 requests and 5,361,280 response bytes. The
 388 ms fetch and 40 ms pack-generation times overlap the independent Xet scale
-run and are not isolated latency evidence. All 60 selected entries are copied;
+run and are not isolated latency evidence.
+
+All 60 selected entries are copied;
 none are inflated. Twenty distinct capsules each receive exactly three
 non-repeating ranges: control, index and packed entries. The other eight
 operations are root GET, replica discovery, reader-lease acquire/release,
-two ref-head listings, ref-head GET and checkpoint control GET. The two listings
+two ref-head listings, ref-head GET and checkpoint control GET.
+
+The two listings
 protect consistent ref capture; they are not a duplicate range-cache miss.
 Even one request per capsule would leave 28 requests with that setup. Closing
 the ten-request gate therefore needs fewer physical sources as well as cheaper
@@ -1085,7 +1201,9 @@ The qualification harness now retains credential-redacted fetch diagnostics
 and direct-child Trace2 timings for the helper, pack installation, connectivity
 and automatic maintenance. Child times overlap; they must not be added together
 or called CPU time. Parent session and child ID identify each process; incomplete
-traces are explicitly marked. This follows Git's [Trace2 contract](https://git-scm.com/docs/api-trace2).
+traces are explicitly marked.
+
+This follows Git's [Trace2 contract](https://git-scm.com/docs/api-trace2).
 The fetch command, normal maintenance policy, integrity checks and gates remain
 unchanged. All 23 focused harness tests pass, including diagnostic persistence,
 redaction on failure, unchanged successful command output and integrity wiring.
@@ -1110,8 +1228,9 @@ against the same seed and twenty updates (`native-fetch-unpack-policy-20260927-r
 All 37 checks passed: independent seed clients, exact fetched tips and bytes,
 strict full Git fsck, expected installer paths, and unchanged binary. Pack
 generation took 37/70/40/38 ms, with all 60 entries copied. Two reader-slot CAS
-conflicts explain the two extra requests in trials 3 and 4. Keep-pack trials
-installed one new pack each; default trials created loose objects. No production
+conflicts explain the two extra requests in trials 3 and 4.
+
+Keep-pack trials installed one new pack each; default trials created loose objects. No production
 Git setting changed: this comparison does **not** support forcing keep-pack.
 It does not explain Kubernetes' 500-commit latency; those fetches already use
 `index-pack`. The host was shared, caches were not flushed, and no task-owned
@@ -1120,7 +1239,9 @@ compilation or bulk qualification overlapped these diagnostics.
 The retained r1 policy trial failed its expected-installer assertion: setting
 the limit to zero bypasses the size heuristic on this path, so Git still used
 `unpack-objects`. [Git 2.50.1 source](https://github.com/git/git/blob/v2.50.1/fetch-pack.c#L862-L946)
-and the recorded child command establish this distinction. The corrected r2
+and the recorded child command establish this distinction.
+
+The corrected r2
 uses one; it does not overwrite the failed trial. Its report SHA256 is
 `1950cbf7eaef458fe05f6869d08a90d9e0bad8d21918079755f49d3e76ccc3de`.
 The initial phase probe report is
@@ -1131,7 +1252,9 @@ Neither small diagnostic closes the full replay or request-count gates.
 
 The writer batches 32 leaves, then carries through equal-sized older runs.
 At 500 updates this leaves four compacted runs (256, 128, 64 and 32 capsules)
-plus twenty leaves: 24 physical objects. Even one GET per source would exceed
+plus twenty leaves: 24 physical objects.
+
+Even one GET per source would exceed
 the ten-request fetch target before snapshot/admission work. The first fetch's
 eight non-capsule requests are root GET, replica discovery GET, reader-lease
 acquire/release, two ref listings, ref-head GET and checkpoint control GET.
@@ -1154,7 +1277,9 @@ Copy units count capsule members in every produced run; they are not bytes or
 CPU estimates. Real capsule sizes differ, and index-copy pools add more work.
 The model excludes retries, concurrency and checkpoint-boundary races. A
 four-leaf batch predicts 74% more copied members while reducing this interval's
-physical fan-out by 75%. At the current three reads per source plus eight
+physical fan-out by 75%.
+
+At the current three reads per source plus eight
 setup requests, it still predicts 26 fetch requests, not ten. Therefore no
 constant change alone is a qualified fix. A measured proposal must combine
 lower fan-out with authenticated control/index/payload reuse, preserve read
@@ -1166,7 +1291,9 @@ admission and visibility, and recheck push latency and byte amplification.
 candidate on the same frozen Kubernetes source, with seed push, 500 individual
 pushes, fetch before repack, and independent cold/warm final clones. All tips,
 connectivity, seed/final Crab fsck, strict full Git fsck, and 32 sampled blob
-bytes per clone matched. The unchanged performance gates failed: pushes averaged
+bytes per clone matched.
+
+The unchanged performance gates failed: pushes averaged
 579 ms and 7.012 requests, while the single incremental fetch took 16.805 s
 and **80 requests**, exactly the earlier 500-commit request count. The run was
 shared-host and no task-owned build overlapped it; these absolute latency
@@ -1177,7 +1304,9 @@ not this ordinary fetch. The fetch used protocol-v2 upload-pack's
 `packed_entries` path. Its raw origin log shows 24 physical capsule sources
 read three times each: authenticated run-control suffixes, pack indexes, then
 packed-entry ranges. Eight other requests covered root, ref/admission,
-replica-discovery, and checkpoint control. Git Trace2 recorded 4.793 s in the
+replica-discovery, and checkpoint control.
+
+Git Trace2 recorded 4.793 s in the
 remote helper, 3.171 s in `index-pack`, and 11.883 s in connectivity checking;
 the child times overlap. The ineffective source change was reverted and was
 **not** added to this PR. A fetch optimization must target this actual
@@ -1196,7 +1325,9 @@ the retained report and request-log SHA256 values are
 500 individual pushes on a fresh RustFS namespace, then deliberately stopped
 before interval fetch/repack. The exact PR-head baseline binary
 (`2f5ed770afb8d57292ed6711f2a1b970a20609a7077f8c6a215a5b898db66c14`)
-fetched from a seed-only client in 11.138 s and 80 requests. The pushes averaged
+fetched from a seed-only client in 11.138 s and 80 requests.
+
+The pushes averaged
 516 ms and 7.012 requests; the large seed push took 664.936 s under shared-host
 load. No candidate performance result is inferred from that seed timing.
 
@@ -1207,7 +1338,9 @@ Its first fetch took 27.857 s while concurrent local Git validation also
 slowed sharply. A subsequent sequential A/B check on fresh seed clients took
 11.876 s / 82 requests with the earlier off-path diagnostic binary
 (`96e70d2c391773319716225f88099bd0c52aac5ac32af79ab0bdad3cbb8aaea7`)
-and 4.653 s / 32 requests with the candidate. The older A/B trial had two
+and 4.653 s / 32 requests with the candidate.
+
+The older A/B trial had two
 additional 4xx responses; both trials succeeded with no proxy errors. These
 shared-host, sequential observations prove the request-shape reduction, not
 an isolated latency speedup or a passing ten-request gate.
@@ -1224,7 +1357,9 @@ remains blocked.
 `k8s-5000-inline-20260928-r1` used the rebased release binary SHA-256
 `9e12ab8cde084c9ca2831b3b2ab8727ccd425e9a010409e0fcca05445a40b027`
 on RustFS 1.0.0 GA. Seed publication, seed repack, an independent seed clone,
-strict full Git fsck and remote Crab fsck passed. The run completed 1,112
+strict full Git fsck and remote Crab fsck passed.
+
+The run completed 1,112
 individual incremental pushes before the operator stopped it at 19 GiB free
 on the shared qualification volume. The harness records `status=failed` with
 an empty error after `KeyboardInterrupt`; this is a capacity stop, not a
@@ -1239,7 +1374,9 @@ protocol failure or a passing 5,000-commit replay.
 The fetches each read a bounded frontier and passed tip/connectivity checks,
 but both exceeded the unchanged ten-second and ten-request ceilings. The
 remaining 3,888 pushes, eight later fetch/repack intervals, final clones and
-integrity gates did not run. Raw report SHA-256 is
+integrity gates did not run.
+
+Raw report SHA-256 is
 `8ea8b84d18aab5933ad0f4b7c25fe0aafc57f05d5cf98cadd2fc70aaff55b1a4`;
 request-log SHA-256 is
 `ba7b7a48d5bc292f1fdaabe0e367b17c9c92570025c89b411865967a53986ce2`.
@@ -1250,11 +1387,15 @@ No v1 parity or release claim follows from this partial run.
 
 `k8s-5000-inline-20260928-r2` used the same frozen binary and harness on a
 fresh RustFS namespace. Its seed push, seed repack, independent clone, strict
-full Git fsck and remote Crab fsck passed. It reached 879 individual pushes;
+full Git fsck and remote Crab fsck passed.
+
+It reached 879 individual pushes;
 the 500-push fetch reported the exact tip, one new pack, 5.581 seconds and 34
 requests, followed by a 13.382-second / 63-request repack. At 05:28 UTC the
 run's replay checkout, binary link and most artifacts disappeared while the
-process was active. The next push failed before execution because `bin/crab`
+process was active.
+
+The next push failed before execution because `bin/crab`
 was missing. The report was copied off that directory (SHA-256
 `d0c2880694283ea91a6841db0af7d8636a43a519be173b67f4a6297bdb2cb495`),
 but only 12 request-log lines survived, so its metering cannot be fully
@@ -1266,7 +1407,9 @@ or a completed replay. The source of the cleanup remains unconfirmed.
 The released v1.2.4 baseline (`capsule-v1-ga-2721-20260927-r1`) completed
 the same seed, 5,000 individual pushes, ten fetch-before-repack intervals and
 final cold/warm clones on RustFS GA, from 09:05:22 to 12:13:35 UTC. Exact tips,
-strict Git and Crab fsck, and 32 sampled blob digests passed. Each fetch added
+strict Git and Crab fsck, and 32 sampled blob digests passed.
+
+Each fetch added
 one local pack; none triggered a Git repack. The frozen binary remained
 unchanged. Its final exit status is failure because the unchanged performance
 gates failed, not because the replay or integrity checks failed.
@@ -1281,7 +1424,9 @@ These v1 fetch counts and 1.662 TB total response bytes across ten fetches
 expose substantial read amplification in this workload. They do not establish
 the cause or a universal v1 cost. Unlike the earlier v2 run, the v1 run
 overlapped unrelated host load and task-owned, low-priority single-job builds
-from 09:58 onward. Do not derive a controlled latency speedup from these two
+from 09:58 onward.
+
+Do not derive a controlled latency speedup from these two
 runs. The completed baseline proves the stated functional workload, while an
 isolated matched comparison and a full replay of the newer candidate remain
 open. Raw report/request hashes and binary identity are retained in the
@@ -1297,7 +1442,9 @@ not silently discarded samples or evidence of eight corrupt objects.
 
 The `k8s-fetch-phases-500-20260927-r1` run used the retained GitHub Kubernetes
 source, a fresh RustFS 1.0.0 GA bucket, unchanged r4 CLI binary and the new
-phase-instrumented harness. It completed a seed push/checkpoint/clone, 500
+phase-instrumented harness.
+
+It completed a seed push/checkpoint/clone, 500
 individual pushes, incremental fetch **before** repack, independent final
 clones, strict full native Git and Crab fsck, exact tips, and 32 sampled blob
 comparisons per clone. The frozen binary's SHA-256 was
@@ -1316,11 +1463,13 @@ the report SHA-256 is
 The fetch transferred 75,443,078 response bytes, preserved the existing seed
 pack, installed one new pack, and reached the exact expected tip. Its Git
 Trace2 children took 10.014 s in the helper, 2.101 s in `index-pack`, and
-0.423 s in connectivity; these phases overlap and must not be summed. Crab
-recorded 17 negotiation rounds and 140,196 haves, while visibility planning
+0.423 s in connectivity; these phases overlap and must not be summed.
+
+Crab recorded 17 negotiation rounds and 140,196 haves, while visibility planning
 took 2 ms and pack generation 656 ms for 19,265 copied, zero materialized
 entries. The tip-bound wire path returned no common haves until `done`, giving
 a specific latency hypothesis to test with an authenticated early cut point.
+
 The 80 origin requests are an independent source-fan-out failure. This smaller
 diagnostic is not a replacement for a final-candidate 5,000-commit replay or
 proof that either fetch gate has been fixed. The host was shared; unrelated
@@ -1347,15 +1496,18 @@ pack, installed one new pack, and recorded no native Git repack during fetch.
 The fetch used one negotiation round and 16 haves instead of the frozen run's
 17 rounds and 140,196 haves. It selected the same 19,265 Git objects; the
 helper ran for 3.879 s, `index-pack` for 2.476 s, and connectivity for
-0.501 s (overlapping phases). It transferred 75,446,697 response bytes. The
-80 requests were 75 v2 GETs, two v2 list GETs, two read-admission PUTs, and
+0.501 s (overlapping phases). It transferred 75,446,697 response bytes.
+
+The 80 requests were 75 v2 GETs, two v2 list GETs, two read-admission PUTs, and
 one replica-discovery GET. The 75 v2 GETs included 72 ranges across 24 distinct
 capsules. Early negotiation therefore addresses latency, not physical-source
 fan-out; even one GET per capsule would exceed the ten-request fetch gate.
 
 Both final clones reached the exact source tip, passed strict full native Git
 fsck, and matched all 32 sampled Git blobs. Seed and final remote Crab fsck
-passed. The harness exited nonzero **only** because the unchanged fetch-request
+passed.
+
+The harness exited nonzero **only** because the unchanged fetch-request
 gate failed at 80 > 10. A single 500-commit interval is diagnostic evidence,
 not a final-candidate 5,000-push replay, full Xet proof, matched v1 comparison,
 or a release qualification.
@@ -1368,6 +1520,7 @@ or a release qualification.
 a distinct RustFS prefix, and the retained GitHub Kubernetes source at
 `6384b87ed0bef8bc893d2d4fd7ab93a1ce0fc2e1`. The report SHA-256 is
 `3bb4edf66068781e0f4422a54d3e9bd24834a4f7039888904235b6183ca96cb2`.
+
 The seed and 5,000 **individual** pushes completed, with one incremental fetch
 before each 500-commit repack. No task-owned build overlapped the replay; the
 host was shared, so absolute timing is not a controlled v1 comparison.
@@ -1382,7 +1535,9 @@ host was shared, so absolute timing is not a controlled v1 comparison.
 All ten fetches reached the exact expected tip, passed connectivity checks,
 preserved the seed pack, and installed one new pack each. Seed and final remote
 Crab fsck passed. Both independent final clones reached the source tip, passed
-strict full native Git fsck, and matched all 32 sampled Git blobs. The 5,000
+strict full native Git fsck, and matched all 32 sampled Git blobs.
+
+The 5,000
 pushes used 35,060 measured origin requests. Every 500-push window averaged
 7.012 requests, but latency was not flat: window means rose from 239.87 ms in
 the first interval to 598.00 ms in the last; the last window's p95 was 1,792
@@ -1391,7 +1546,9 @@ ms. This passes only the stated *overall mean* push latency gate.
 Fetches at commit 3,000 and 4,000 took 11.175 and 16.503 seconds; the other
 eight took 2.388–6.441 seconds. The ten request counts ranged from 80 to 87.
 The unchanged fetch p95 limits of 10 seconds and 10 requests both failed,
-causing the harness's nonzero exit. Early authenticated negotiation removes
+causing the harness's nonzero exit.
+
+Early authenticated negotiation removes
 repeated have rounds, but it does not reduce physical capsule source fan-out.
 The source of the two latency spikes and the last-window push rise is not
 established by this shared-host run. The result qualifies this exact correctness

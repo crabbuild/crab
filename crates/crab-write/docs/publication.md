@@ -1,0 +1,106 @@
+# Conditional publication
+
+[Back to crab-write](../README.md)
+
+```text
+Prepare → write head conditionally
+            ├─ Confirmed → report commit
+            └─ Reply lost → compare stored bytes with candidate
+```
+
+## Prepare immutable inputs
+
+Callers with cancellation-sensitive immutable preparation can use
+`prepare_publication` then `publish_prepared`, checking their lease token between
+them. Publication must be awaited through outcome resolution, even if renewal
+fails after that boundary.
+
+Server callers with a live admission check can use
+`publish_prepared_checked`. The check runs before the single-ref CAS or the
+multi-ref activation CAS. A rejected check aborts and rolls back prepared heads.
+
+Preparation consumes its verified capsule so a leaf run can extend the owned
+payload allocation instead of retaining another full copy. Callers retaining a
+separate immutable snapshot clone explicitly; that snapshot stays unchanged.
+The capsule prefix identity, admission indexes and canonical run bytes remain
+verified before immutable upload and conditional publication.
+
+`PreparedCapsulePublication::ref_frontier_bytes` reports the exact physical run
+bytes in a prepared ref successor, after native compaction. Product callers can
+enforce their read budget before publication without estimating append sizes.
+
+## Publish one or more refs
+
+A single-ref push commits by conditionally replacing only that ref head.
+
+A multi-ref push creates a unique preparing transaction record, conditionally
+prepares each edited head, wins a commit-vs-abort CAS on that record, and
+creates an immutable committed marker. A competing writer may abort a still
+preparing attempt, but cannot abort a committed one; a committed record with a
+missing marker is repaired before its prepared state is used.
+
+An exclusive initial import can install its verified run and complete ref map
+in the pristine root with one conditional write. The caller must prove that
+the destination is private and has no per-ref heads. After cutover, only
+checkpoint and maintenance work changes the root. Pushes to distinct existing
+refs share no foreground mutable object.
+
+Ref-name creation/deletion acquires independent conflict-domain leases with at
+most 32 admission requests in flight. Each successful claim starts renewal
+immediately. Contention and cancellation drain outstanding claims and release
+the partial set before returning or retrying, preventing cyclic batch ownership.
+Per-domain acquisition contexts retain their backend-clock and existing-key
+proof across retries. Final namespace validation still runs under every lease.
+
+## Resolve an uncertain response
+
+After a failed per-ref conditional write, v2 reads back the exact candidate.
+Matching bytes confirm commit even if a lost create reply retried into an
+already-exists error.
+
+An unchanged original head permits bounded retry of a
+transient failure with the original conditional token; this also protects a
+late first request from overwriting another writer. Readback allows the larger
+of the original and candidate bodies because compaction can shrink the head.
+
+A conflict plus a different readable head confirms a competing writer;
+an unreadable result remains uncertain rather than being reported as stale.
+
+Single- and multi-ref publication share this ref-head recovery. Transaction
+commit-vs-abort records, root maintenance and rollback keep their own protocols.
+
+## Compact the ref frontier
+
+Ref-frontier compaction gathers one selected contiguous window, then
+performs one final `CapsuleRun::compact` on a blocking worker. Ordinary push and
+coordinated repair share this path. Four equal-level tail runs can fold early
+when their combined input is at most 1 MiB.
+
+Every older carry must fit that same
+budget, so small appends do not repeatedly copy large historical runs. Larger
+inputs retain the ordinary 32-way tier boundaries, accounting for the level of
+early compacted segments instead of waiting for 32 of those segments.
+
+Completing
+a tier with small inputs retains the 1 MiB carry limit. The normal count target
+rolls each newest 500-capsule window into one CRBRUN01 run.
+
+A 64 MiB input-byte budget also triggers prefix compaction;
+large historical runs remain stable so appending small commits does not rewrite
+repository-sized payloads. The smallest useful merge may contain two inputs
+above that soft budget.
+
+If a new leaf would exceed the persisted 64-segment
+ceiling, the writer merges the eligible adjacent pair with the fewest bytes.
+Every resulting run still contains at most 512 capsules; a frontier with no
+eligible pair requires a checkpoint.
+
+Source authentication, immutable upload verification and conditional publication are
+preserved. The worker owns immutable data and cannot publish if its caller is
+cancelled.
+
+Historical restore publishes a layered checkpoint against the exact fenced
+root. Visibility must authenticate every restored ref and peeled tip. Source
+validation and protection remain caller responsibilities; the writer retains
+the ref-authority epoch, conditional publication and uncertain-outcome checks.
+It does not rewrite source packs or publish an embedded checkpoint.

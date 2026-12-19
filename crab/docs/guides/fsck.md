@@ -1,10 +1,19 @@
 # crab fsck
 
-Check repository integrity.
+Check integrity before choosing a repair. Start with `crab fsck`
+and save the findings.
+
+```text
+Local setup problem → crab doctor
+Repository integrity problem → crab fsck
+Missing or corrupt content → review a recovery plan
+```
+
+See [repository recovery](repository-recovery.md) for verification steps.
 
 ## Synopsis
 
-```
+```text
 crab fsck [OPTIONS]
 ```
 
@@ -66,7 +75,7 @@ crab fsck
 
 Example output:
 
-```
+```text
 crab fsck: 1 error(s), 0 info, 0 repaired, 0 repair failure(s)
 
 1 issue found:
@@ -80,7 +89,7 @@ crab fsck: 1 error(s), 0 info, 0 repaired, 0 repair failure(s)
 crab fsck --repair
 ```
 
-```
+```text
 crab fsck: 1 error(s), 0 info, 1 repaired, 0 repair failure(s)
 ```
 
@@ -158,7 +167,7 @@ Supports `--json` and `--jsonl`.
 
 ### crab fsck --jsonl
 
-```
+```text
 {"schema":"fsck.event","version":"1.0","timestamp":"2026-04-24T18:32:18.200Z","type":"warning","data":{"code":"EXPIRED_LOCK","message":"expired push lock: refs/push-locks/abc123 (age: 3d 2h)","path":"refs/push-locks/abc123"}}
 {"schema":"fsck.event","version":"1.0","timestamp":"2026-04-24T18:32:21.600Z","type":"result","data":{"checks_passed":5,"checks_warned":1,"checks_failed":0,"issues":[{"severity":"warn","category":"push_locks","message":"1 expired lock (3 days old)","repairable":true}]}}
 ```

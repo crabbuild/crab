@@ -4,6 +4,12 @@ The cost optimizer helps you understand and reduce your object-storage
 bill. It collects an inventory of your bucket, applies a versioned
 pricing model, and produces actionable recommendations.
 
+```text
+Remote inventory + versioned price table
+  └─ crab doctor --cost → review estimates
+                          └─ crab optimize plan → inspect actions
+```
+
 ## Quick Start
 
 ```bash
@@ -172,7 +178,9 @@ operator checklist:
 
 `crab optimize apply` executes the same plan in order. It preserves each
 underlying command's safety checks, holds a repository-wide apply lock, and
-stops on the first failed step. Child output is drained with a fixed memory
+stops on the first failed step.
+
+Child output is drained with a fixed memory
 bound, and invalid sampling or unavailable report-inventory requests fail
 before apply. Xorb rewrites are opt-in because they can be long-running and
 may restore archived objects before rewriting content-addressed xorbs.

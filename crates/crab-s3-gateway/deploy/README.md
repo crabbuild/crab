@@ -1,18 +1,22 @@
 # Docker Compose qualification
 
-To run one container against your own AWS bucket, start with the
-[Docker quick start](../README.md#run-your-own-docker-container). It requires
-only the bucket and backend AWS credentials and generates the gateway config
-and client identity. This guide retains the explicit configuration used for
-multi-instance qualification.
+This isolated Compose stack tests whether one gateway can finish another
+gateway's multipart upload. For one container with an AWS bucket, use
+the [Docker quick start](../README.md#run-your-own-docker-container).
 
-This stack is an isolated local smoke environment, not a production credential
-or storage configuration. It defines two independently runnable packaged
-gateway instances with non-root users, read-only root filesystems, dropped
-capabilities, bounded scratch, private management ports, process-bounded
-persistent gateway caches, and a persistent RustFS data volume. The caches are
-disposable and survive gateway-container replacement; they are never
-authoritative repository state.
+```text
+Local S3 client
+  ├─ :18080  primary  ─┐
+  └─ :18082  standby  ─┴─ RustFS :19000
+                           ├─ repository data
+                           └─ upload catalog and parts
+```
+
+Each [gateway](compose.yaml) has its own disposable persistent cache,
+bounded scratch and private management port. Both run as non-root with
+read-only root filesystems and dropped capabilities.
+
+Use only synthetic credentials and disposable data in this stack.
 
 The image includes native Git. Capsule checkpoint admission and physical
 maintenance invoke Git against private scratch repositories; omitting Git
@@ -115,15 +119,12 @@ Stop containers without deleting repository data:
 docker compose -f crates/crab-s3-gateway/deploy/compose.yaml down
 ```
 
-Only the explicit isolated-smoke teardown removes the RustFS and disposable
-`gateway-cache` and `gateway-cache-standby` volumes:
+**Data loss:** the command below deletes the RustFS data volume and both
+gateway caches. Run it only to discard an isolated smoke fixture.
 
 ```sh
 docker compose -f crates/crab-s3-gateway/deploy/compose.yaml down --volumes
 ```
-
-Never use `down --volumes` for a production deployment or a stack whose RustFS
-volume contains data that must be retained.
 
 ## What CI verifies
 
@@ -131,10 +132,20 @@ The [packaged-image workflow](../../../.github/workflows/s3-gateway.yml)
 checks that uploads survive instance replacement. RustFS owns repository data
 and the upload catalog. Scratch files and gateway caches are disposable.
 
-```text
-Primary   → start upload → write non-final part → recreate primary
-Standby   → list durable part → upload final part → complete object
-Both      → read object → compare every byte
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Primary
+    participant Standby
+    Client->>Primary: Start upload and send first part
+    Primary-->>Client: Confirm durable part
+    Note over Primary: Replace container
+    Client->>Standby: List parts for the same upload
+    Standby-->>Client: First part present
+    Client->>Standby: Send final part and complete
+    Client->>Primary: Read object
+    Client->>Standby: Read object
+    Note over Client: Compare both reads with source bytes
 ```
 
 ### Recovery and transfer checks

@@ -1,43 +1,33 @@
 # crab recovery
 
-Internal recovery scan for inflight operations.
+Crab scans interrupted operations internally. For an operator-initiated
+repair, start with [`crab recover`](repository-recovery.md).
 
 ## Synopsis
 
-This command is used internally and is not directly exposed as a CLI subcommand.
-It is documented here for completeness and for advanced users who may encounter
-recovery-related log messages.
+```text
+Interrupted upload → internal marker scan
+Damaged content    → recovery plan and verified restore
+Older root format  → offline upgrade with a backup
+```
 
 ## Description
 
-The recovery module scans for inflight operation markers left by crashed or
-interrupted crab processes. When a push or upload is interrupted mid-flight,
-markers are left in the remote store to track the incomplete operation. The
-recovery scan identifies these markers and either retries the operation or
-cleans up the stale state.
+A crash can leave an in-flight marker in remote storage. The recovery
+scan checks the outcome before retrying the operation or clearing stale state.
 
 ## Explicit Repository Format Upgrade
 
-Storage-format upgrades are separate operator actions. For a direct repository
-whose format-1 root already exists, use:
+Inspect a configured direct repository without changing its format.
 
-```bash
+```sh
 crab recover history upgrade-format --json
-crab recover history upgrade-format --apply --json
 ```
 
-The first command reports the authenticated current root; `--apply` performs the
-shared epoch-fenced transition to format 2 and returns its exact identity,
-digest and ref epoch. Drain/reconcile outstanding native SDK version-6 attempts,
-stop every serving/direct/coordinated writer, and back up the complete storage
-root plus matching external keys first. Existing format 2 is a no-op; missing
-roots are not initialized. Managed/scoped/staged authorities require their
-service operator's offline upgrade. Active-active maintenance admission remains
-in force. The existing first-signal cancellation waits for cleanup; repeat an
-identical offline command after a lost reply before reopening writers.
-See [repository recovery](repository-recovery.md#offline-storage-format-upgrade)
-for the preview/receipt contract, protected authority boundaries and version-6
-reconciliation limits.
+Follow the [offline upgrade procedure](repository-recovery.md#offline-storage-format-upgrade)
+before applying. Stop writers, reconcile outstanding version-6 attempts
+and preserve the entire root and matching keys. Managed authorities
+require their own operator. Missing roots remain uninitialized.
 
 ## How It Works
 

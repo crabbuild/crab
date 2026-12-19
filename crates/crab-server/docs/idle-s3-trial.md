@@ -6,10 +6,19 @@ traffic, monitoring, compute, load balancing, user actions and deployment
 are outside the budget. Only the isolated builds and three EC2 test nodes
 used the experimental timings. Production defaults are unchanged.
 
+```text
+Background sweep → unused, current catalog refresh?
+  ├─ Yes → reuse the snapshot once
+  └─ No  → wait up to 250 ms or read independently
+Manual discovery → read the catalog directly
+```
+
 The standard build shares the latest successfully installed catalog
 snapshot with background audit discovery. Each refresh can serve one
 sweep, within five seconds of starting the read. If an unused refresh
-has expired, discovery can wait up to 250 ms for the next one. A timeout,
+has expired, discovery can wait up to 250 ms for the next one.
+
+A timeout,
 closed channel or older catalog version forces an independent read.
 Manual discovery reads the catalog directly. The request-count test in
 `src/server/security_audit_tests.rs` covers the overlapping refresh.
@@ -40,7 +49,9 @@ are December 14, 2026. The last three share data from December 15.
 The [intervals](idle-s3-trial.csv) exclude traffic at 23:15 and 01:15.
 Sum counts for the selected minutes before applying the rates below.
 The audit listing hour included an 84 MB upload. The final two samples
-downloaded 6.76 and 6.81 GB. LIST alone accounted for USD 6.11/month in
+downloaded 6.76 and 6.81 GB.
+
+LIST alone accounted for USD 6.11/month in
 the 00:05 sample. The 00:05 sample had nine more 4xx responses
 than the audit listing hour. Aggregate metrics cannot tell which keys or error codes caused
 them. The changes did not eliminate repeated misses.
@@ -49,6 +60,7 @@ The first build gated Git projection polling on ownership. The second
 also checked ownership before discovering recovery queues. The third
 shared a bounded authentication metadata listing within each audit frame.
 The last build changed only historical cleanup relative to the third.
+
 Retained bundles used to reset the backoff on every pass. Now only a
 verified deletion candidate resets it. With no reclaimable objects,
 the delay grows to ten minutes. Every retry checks coverage again.
@@ -57,7 +69,9 @@ The intermediate simultaneous restart hit catalog unavailability. All
 three nodes restarted five times before recovery. The final rollout used
 a verified recovery copy, waited for old leases to expire, then started
 one node before the remaining pair. All seven repository state digests
-and the audit history matched. No node restarted or reported a failed
+and the audit history matched.
+
+No node restarted or reported a failed
 lease attempt after the final rollout. One node used S3 acknowledgements
 for about two seconds. Four historical passes timed out without a verified
 batch and skipped deletion. No failure was injected.
@@ -79,6 +93,7 @@ Each minute in the table had three healthy ALB targets, zero ALB requests
 and an exact match between S3 method totals and AllRequests. POST and
 5xx counts were zero. The baseline combines December 13 23:10–23:40 UTC
 and December 13 23:54–December 14 00:24 UTC to avoid client traffic.
+
 It includes one diagnostic log inventory LIST. The first build covered
 00:38–01:08 UTC on December 14. The final build covered 01:48–02:48 UTC
 on December 14. Downloads went from 6,312,904,264 to 6,191,628,181 bytes
@@ -87,7 +102,9 @@ per hour, uploads from 26,117,539 to 868,949. The large reads remain.
 Two more final-build windows included client activity. The 01:15–01:25
 interval had two ALB requests and projected to USD 9.15. The 01:25–02:25
 hour had 30 ALB requests and projected to USD 9.77. This hour overlaps
-the idle hour. Do not sum the two. Idle ten-minute projections ranged
+the idle hour. Do not sum the two.
+
+Idle ten-minute projections ranged
 from USD 8.71 to 10.55. With only USD 0.30 of monthly headroom, a change
 in repository count or periodic work can exceed the target. LIST alone
 accounts for USD 6.21/month. One additional LIST every minute would add
@@ -96,6 +113,7 @@ USD 0.219/month.
 The previous build was PR #919. The first rollout added catalog refresh
 sharing, the [trial schedule](idle-s3-trial.patch) with a 120-second wake
 period and the historical bundle change in the [Cellar patch](cellar-0.2.2-restart.patch).
+
 The second rollout also skipped redundant reads of retired node records
 and used a 600-second wake period. Each binary was built with `provider-cdn`
 and checked by SHA-256 on all three nodes. Times are UTC on 2026-12-14
@@ -105,7 +123,9 @@ The first [coordinated restart](../deploy/operations.md#replace-a-version-or-res
 used a maintenance response, clean shutdown proofs and an independent
 recovery copy of 837 objects (6,237,884,146 bytes). Source versions,
 destination hashes, metadata and tags were verified. The maintenance rule
-was removed at 00:36:43. The public health check still saw HTTP 503 during
+was removed at 00:36:43.
+
+The public health check still saw HTTP 503 during
 propagation and returned HTTP 200 by 00:36:59. The home page and OIDC
 session check also returned 200. The three preflight checks passed and
 all 13 audit records matched across the restart.
@@ -121,7 +141,9 @@ The second restart used the same checks. The frozen root held 665 objects
 was removed at 01:13:55. All public probes passed by 01:14:07. The 13
 original audit records matched again. The three processes reported retiring
 5, 5 and 6 historical objects. All 16 old keys (3,710,354 bytes) were
-absent from the current listing. Four new bundles totaled 3,592,412 bytes.
+absent from the current listing.
+
+Four new bundles totaled 3,592,412 bytes.
 All three processes reported Fleet enabled and no lease failures, degraded
 acknowledgement intervals or historical cleanup timeouts through the idle
 hour. A second post-window check verified the binary, ownership, catalog
@@ -131,7 +153,9 @@ performed.
 The 00:34–00:38 and 01:11–01:15 windows around the two restarts included
 12,479 and 8,485 serving-bucket requests respectively. Their estimated
 charges were USD 0.010251 and USD 0.005659. Both windows include normal
-background work, recovery copy reads and probes. They exclude the recovery
+background work, recovery copy reads and probes.
+
+They exclude the recovery
 bucket's own requests and storage. The source roots differed, so these
 figures describe the operations performed and cannot isolate a per-restart
 saving. Do not extrapolate a deployment window to continuous monthly usage.
@@ -149,7 +173,9 @@ previously decoded, identity-checked record with zero expiry, no log and
 the same provider token in the latest listing. For S3 this is the
 [ETag](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html).
 It identifies the content relevant to this check and is distinct from
-the archived VersionId. Changed or missing tokens require a read. Live,
+the archived VersionId.
+
+Changed or missing tokens require a read. Live,
 recovering and sealed logs keep their original recovery path. The map is
 rebuilt each sweep, so a process restart reads the tombstones again.
 The retirement scan also skips the redundant pre-CAS read when expiry is
@@ -177,7 +203,9 @@ revisited after wraparound. A failed delete grants no permission on retry.
 The proof still checks every row against the matching cell and epoch.
 `observed_covered_txid` in `durability/replication/backend.rs` checks
 retirement or contiguous storage coverage. A missing proof, undecodable
-object or live generation stays in storage. Coverage is shared within a
+object or live generation stays in storage.
+
+Coverage is shared within a
 single pass. The patch leaves current-session cleanup, write acknowledgement,
 lease fencing and recovery admission unchanged. Fleet can acknowledge
 after follower disk syncs or S3 publication, whichever completes first.
@@ -187,10 +215,13 @@ after follower disk syncs or S3 publication, whichever completes first.
 Use a disposable Crab checkout with the [UI assets built](../README.md)
 and a clean sibling directory containing the extracted `cellar-main` 0.2.2
 crate. Verify the crate archive against its checksum in `Cargo.lock`.
+
 The commands below reproduce the latest experimental settings on the
 current source. The measured builds used the previous deployment base
 with the five changed files from #929, so these instructions do not
-reconstruct a byte-identical binary. The [discovery patch](cellar-0.2.2-discovery.patch)
+reconstruct a byte-identical binary.
+
+The [discovery patch](cellar-0.2.2-discovery.patch)
 adds the historical backoff change and extends the empty retirement queue
 rescan from 30 to 120 seconds. A remote abandoned request can wait that
 long for discovery. Local wakeups and nonempty queue scans are unchanged.
@@ -228,11 +259,14 @@ GIT_SHA="$(git rev-parse HEAD)" cargo build --release --locked -p crab-server --
 The Cellar test target also needs the
 matching upstream v0.2.2 support files and RPC fixtures omitted from the
 published package. Run `cargo test --locked --lib -- bundle_index_tests coverage_tests wake:: dead_node_gc`
-from the isolated crate. The new regression test delays GETs, requires
+from the isolated crate.
+
+The new regression test delays GETs, requires
 progress before the first deadline and checks that later passes preserve
 both an uncovered epoch and the live generation.
 Thirteen focused tests passed. The tombstone regression places a 30-second
 delay on GETs and requires the unchanged scan to finish within two seconds.
+
 Replacing the same key with a sealed log must cause its bundle to be
 retired while the lease record remains. A separate delayed-proof harness
 reproduced lost batch progress on the original implementation and checked
@@ -255,8 +289,9 @@ observed in these windows.
 The patched single-host run (2026-12-14 00:23–00:33 UTC) exceeded the
 budget. Six of 14 original bundle keys disappeared. Eight remained after
 shutdown and 18 passes timed out without a verified batch. A single large
-bundle can still exceed the scan budget over a slower link. The patch
-does not carry partial proof across passes. This separate run passed
+bundle can still exceed the scan budget over a slower link.
+
+The patch does not carry partial proof across passes. This separate run passed
 readiness, repository enumeration, a write on one peer, a read on another,
 audit reconciliation on the third and identical audit exports. All three
 processes stopped cleanly and the temporary bucket was removed.
@@ -270,7 +305,9 @@ the windows.
 The first longer-interval run retained the ordinary webhook and pipeline
 intervals and delayed the initial projection and code index checks. The
 final runs used the schedule below. Reusing the bootstrap peer address
-triggered six historical log cleanup timeouts on one node. The same final
+triggered six historical log cleanup timeouts on one node.
+
+The same final
 build had none with three fresh addresses. The peer address determines the
 logical node in `crates/crab-server/src/server/mod.rs`. Never change a live
 node's identity to avoid cleanup.
@@ -278,13 +315,17 @@ node's identity to avoid cleanup.
 After each trial all three nodes passed readiness. A synthetic suspension
 on the first node was visible on the second. The third reconciled one audit
 event with zero failures. All three exports were byte-identical and shutdown
-succeeded. During the fresh run one follower was evicted. Fleet briefly
+succeeded.
+
+During the fresh run one follower was evicted. Fleet briefly
 used its existing S3 acknowledgement path and reopened its follower group.
 This was a functional smoke test, without forced node or AZ loss.
 
 A separate ten-minute loopback RustFS trace of the final build counted 604
 GET, 12 HEAD, 249 LIST and 70 PUT requests. There were no range reads,
-continuation pages, POSTs or DELETEs. The largest groups were node discovery
+continuation pages, POSTs or DELETEs.
+
+The largest groups were node discovery
 and leases (USD 3.21/month), retirement work outside the catalog (USD 1.71),
 wake maintenance (USD 0.94) and authentication (USD 0.91). These are local
 attributions. Repository count, outbox size and pagination affect the rates.
@@ -295,7 +336,9 @@ Three independent Crab processes on one host used loopback peer TLS,
 distinct failure-zone labels and a private S3 bucket in us-west-2. Each
 run had two initialized Git repositories, one synthetic administrator,
 five inactive OIDC flow records, prepared security audit sources and an
-unconfigured SCIM issuer. Probes used `/livez`. No user requests ran in
+unconfigured SCIM issuer.
+
+Probes used `/livez`. No user requests ran in
 the measured windows. This tests real S3 traffic but cannot establish
 cross-AZ performance, recovery after losing an AZ or monthly billing.
 
@@ -311,7 +354,9 @@ Use one-minute sums from the **whole bucket** in
 [AWS/S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/metrics-dimensions.html).
 Compare `AllRequests` against the sum by operation. Include retries,
 range GETs, paginated LISTs and unsuccessful attempts in the observed
-counts. Errors are already included. Do not add them again. The estimate
+counts. Errors are already included.
+
+Do not add them again. The estimate
 prices every observed GET or HEAD at USD 0.40 per million and every LIST,
 PUT or POST at USD 5 per million. DELETEs are free. For per-minute rates,
 
@@ -355,6 +400,7 @@ lease authority or permission to delete data.
 Several discovery timers also run when a queue is active. A 600-second tick
 can delay work for multiple ticks when a scan spans batches. It is not an
 end-to-end completion bound. The 120-second lease can delay takeover.
+
 Before production use, distinguish idle from busy queues, exercise node loss
 and restart, measure foreground latency and backlog drain, and repeat with
 the deployment's actual repository and sign-in counts. Requalify the

@@ -1,10 +1,30 @@
 # Capture a Git view
 
-`CapsuleRepositoryCapture` retains metadata's ref-head snapshot when changing
-read detail. A caller that checks `activity()` and then opens `git_view()` uses
-the same verified heads and activation decisions, even if a transaction commits
-between those calls. A new capture observes later changes. Complete metadata
-views carry bounded provider receipts into checkpoint publication.
+A **capture** fixes the ref heads and transaction decisions for one operation.
+A later push is visible when you open a new capture. Changing how much
+detail you load from the current capture keeps the same view.
+
+```mermaid
+sequenceDiagram
+    participant Reader
+    participant View as Capture
+    participant Store as Repository
+    Reader->>View: Open capture
+    View->>Store: Resolve ref heads
+    Store-->>View: main points to A
+    Reader->>View: activity()
+    Note over Store: A push advances main to B
+    Reader->>View: git_view()
+    View-->>Reader: main still points to A
+    Reader->>Store: Open a fresh capture
+    Store-->>Reader: main points to B
+```
+
+Start with [`CapsuleRepositoryCapture`](../src/capsule_protocol/mod.rs).
+For checkpoint publication, a complete metadata view also carries bounded
+provider receipts.
+
+## Keep the capture alive
 
 Serialization and gzip compression run on a blocking worker retaining only
 immutable snapshot data, so cancellation cannot invalidate its input. Fetch-only

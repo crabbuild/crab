@@ -9,6 +9,12 @@ lifecycle writes. The current S3, GCS, and Azure adapters render and verify
 plans but fail closed before mutation; do not treat the apply examples as a
 provider qualification result.
 
+```text
+Inventory → preview → check conditional-write support
+                            ├─ missing → stop at the plan
+                            └─ present → apply → verify or roll back
+```
+
 ## Playbook 1: Enable lifecycle tiering on a production bucket
 
 **When to use:** First-time tiering setup on a bucket that has been
@@ -51,7 +57,7 @@ crab doctor --cost --json > after-tier.json
 
 **Rollback:**
 
-```bash
+```text
 # List available backups
 ls .crab/tier/backups/
 
@@ -271,7 +277,9 @@ and current data share the bucket and account failure domain.
 `crab stat perf` is repository-local and cumulative. Collect it after pushes if
 you use it for cost trends; it is not a central metrics exporter. Correlate its
 upload, resume-probe, and metadb-flush counters with provider billing and
-RustFS/OpenTelemetry request metrics. Before committing to object storage as a
+RustFS/OpenTelemetry request metrics.
+
+Before committing to object storage as a
 team's Git backbone, run the concurrent-push RustFS harness with the intended
 writer count. Its push-bracketed HTTP-attempt and live-inventory snapshots give
 the request-class and storage inputs for the provider's current price sheet;

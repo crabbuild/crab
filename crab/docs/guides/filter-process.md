@@ -4,24 +4,28 @@ Git clean/smudge filter driver.
 
 ## Synopsis
 
-```
+```sh
 crab filter-process
 ```
 
 ## Description
 
-`crab filter-process` implements git's long-running filter process protocol.
-It is invoked automatically by git during checkout, commit, and other operations
-that touch crab-tracked files. It is not intended for direct user invocation.
+Git starts the long-running driver for paths with `filter=crab` in
+`.gitattributes`. No manual invocation is needed.
 
-When git encounters a file with `filter=crab` in `.gitattributes`, it routes
-the file through this filter:
-
-- **Clean** (commit direction): Replaces file content with a pointer blob
-  containing the content hash, chunk count, and size.
-- **Smudge** (checkout direction): Replaces a pointer blob with the original
-  file content by downloading and reconstructing chunks from the remote store
-  (or returns the pointer as-is in lazy mode).
+```mermaid
+sequenceDiagram
+    participant G as Git
+    participant F as Crab filter
+    G->>F: Clean tracked file during add
+    F-->>G: Pointer with content identity and size
+    G->>F: Smudge pointer during checkout
+    alt Lazy checkout
+        F-->>G: Pointer
+    else Materialized checkout
+        F-->>G: Reconstructed file
+    end
+```
 
 ## How It Works
 

@@ -5,16 +5,21 @@ and a resident-cell limit derived from process memory and file descriptors.
 `cells capacity --json` reports the startup resource and admission envelope; it
 is not a throughput or production-scale qualification.
 
-Browser blob reads allow up to 256 MiB per Git object and raw/inline-asset
-response; JSON responses retain their separate 8 MiB cap. The `file-preview`
-endpoint reads metadata first and returns `preview.state: omitted_size` above
-1 MiB without guessing text encoding. The first-party viewer uses this endpoint.
-The tagged `file` endpoint retains full inspection within its operation budget:
-`text_truncated` is true only for inspected UTF-8 omitted because of size.
-Raw/range requests still verify the Git object before returning bytes; this is
-not an unbounded server-side streaming reader.
-CSV/TSV workbenches above their 50 MiB normalization budget keep HTTP scans;
-whole-file browser parsers retain their independent 50 MiB limit.
+## Locate the limit for a file
+
+| Operation | Bound | What happens |
+| --- | --- | --- |
+| `file-preview` | 1 MiB | Above the limit, return `preview.state: omitted_size` from metadata without guessing the encoding. |
+| JSON response | 8 MiB | Applies independently of the blob limit. |
+| CSV/TSV normalization | 50 MiB | Larger workbenches keep using HTTP scans. |
+| Whole-file browser parsing | 50 MiB | Separate client-side limit. |
+| Git object or raw/inline asset response | 256 MiB | Raw and range requests still verify the Git object. |
+
+The first-party viewer uses [file previews](repository-apis.md#asset-previews).
+The tagged `file` endpoint inspects the file within its own budget. Its
+`text_truncated` flag applies only to inspected UTF-8 omitted for size.
+
+## Disk and shutdown
 
 `local_disk_limit_bytes` bounds Crab's staging envelope. Native cache usage is
 managed by Cellar; use a filesystem quota for a hard cache-volume bound. Staging

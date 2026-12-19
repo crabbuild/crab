@@ -1,21 +1,35 @@
 # Repository browser behavior
 
+| What you see | Where to look |
+| --- | --- |
+| A tree is still loading | [Browse indexing](#browse-indexing) and [projection layers](browse-projection.md) |
+| A file looks different across revisions | [Navigation](#browser-navigation) and [file previews](repository-apis.md#asset-previews) |
+| A table or dataset | [SQL workbench](#iceberg-sql-workbench) or [Data Studio](#data-studio) |
+| A saved repository | [Stars](#repository-stars) |
+
 ## Browse indexing
 
-Capsule browse indexing is background work, independent of native Git receive.
-Canonical attribution is available without a Cell projection; configured Cells
-project one captured snapshot and promote only if its complete source identity
-still matches. Missing/stale indexes return HTTP 202 with retry guidance,
-except the default branch's first root page once maintenance has proven it;
-corrupt derived records or path metadata return 503 and schedule repair. Native
-Git and mutation validation do not load the optional browse-index record.
+Indexing runs in the background, independently of native Git receive.
+Canonical attribution can work without a Cell projection. A configured
+Cell promotes a projection only if the entire captured identity still matches.
+
+```text
+Tree request
+  ├─ Current index or proven first root page → serve rows
+  ├─ Missing or stale index → 202 with retry guidance
+  └─ Corrupt record or path metadata → 503 and schedule repair
+```
+
+The early page applies only to the default branch. Native Git and mutation validation do not load the optional browse-index record.
 
 Browse readers retain verified immutable data while revalidating the root,
 transaction-consistent refs, and derived index hashes every two seconds. A
 refresh checks the ref inventory before and after reading the heads. If the
 root or refs changed, the new reader uses that same verified capture. This
 costs two LISTs for a stable, single-page inventory, with additional requests
-for pagination or retries. Index publications for the same captured state
+for pagination or retries.
+
+Index publications for the same captured state
 reuse its verified view until path state, the last index, arrives.
 Attribution uses that reader's captured source
 identity instead of opening the capsule payloads again for the same request.
@@ -49,7 +63,9 @@ Catalog mutations retain their exact conditional-write token.
 A confirmed peer skips periodic discovery of pending issue closures, development
 branches and references, and drops its projection poll schedule. The Repository
 Cell owner checks these queues and polls for projection changes. An owner lookup
-failure still permits queue recovery. Foreground probes and explicit recovery
+failure still permits queue recovery.
+
+Foreground probes and explicit recovery
 do not depend on this scheduling hint.
 Unchanged browse and background probes share the root/ref/index change probe.
 Immutable descriptors are verified on identity changes and at the existing
@@ -59,7 +75,9 @@ One worker per repository retains completion only for the exact verified source,
 polling does not reimport the same Cell epoch. Tree APIs use the verified remote
 reader; reconciliation imports only consumed ref, summary and attribution rows.
 It streams authenticated path-state pages into provisional Cell epochs without
-rereading raw Git commits. Epochs share the path-state layers they have in
+rereading raw Git commits.
+
+Epochs share the path-state layers they have in
 common, so a push imports only its new layers; see
 [Git browse projection, format 2](browse-projection.md). Retained summaries
 cannot authorize a revision: the foreground reader still checks current ref
@@ -69,7 +87,9 @@ The browser and hosted `crab repo read-dir` share the directory reader.
 It resolves the path once, batches missing blob metadata for the selected
 page, and classifies small Git representations without hydrating pointer
 targets. The owner process caches representation facts under the pinned
-repository identity, generation and object ID. Symlink semantics and
+repository identity, generation and object ID.
+
+Symlink semantics and
 literal intent are applied to the selected entries. The cache shares the
 parsed-object limits and is disposable on eviction or owner handoff.
 `crab_git_cache_events_total` reports hits, misses, evictions and shared
@@ -92,8 +112,9 @@ The full Next.js/RustFS idle and mixed-load qualification remains in progress.
 `GET /api/repos/{owner}/{name}/file-preview` is the first-party inspection route.
 It returns pinned identity, Git representation size/mode/classification, and an
 explicit preview state. Above 1 MiB it returns `omitted_size` using bounded object
-metadata without reconstructing the full blob or guessing its encoding. Smaller
-representations are verified before returning inline UTF-8, binary or unsupported
+metadata without reconstructing the full blob or guessing its encoding.
+
+Smaller representations are verified before returning inline UTF-8, binary or unsupported
 encoding state. Pointer previews contain their Git bytes, and symlinks are not
 followed. Raw/asset reads keep their existing limits. Released `/file` and Diff
 keep their inspected-text/truncation contract.
@@ -108,7 +129,9 @@ Quoted strong ETags identify each representation separately. Preview identity
 includes its policy, mode/classification, commit and generation; raw identity
 identifies exact Git bytes. Both use identity coding, without content negotiation
 or compression. `If-None-Match` supports weak comparison, lists and `*` after
-current authorization and visible-path resolution. `If-Range` requires an exact
+current authorization and visible-path resolution.
+
+`If-Range` requires an exact
 strong ETag; other values return the complete verified body. Unsatisfiable raw
 ranges reject against authenticated size before reconstruction. Cold packed-Git
 ranges still require a complete verified object. Other responses retain their
@@ -118,20 +141,27 @@ retained response bodies.
 Unconditional full Git downloads use their existing single verified-body read;
 they do not issue an extra metadata CRC fetch. `Server-Timing` separates capture
 (`open`), query (`read`), encoding including CPU admission (`encode`), and handler
-total. The HTTP qualifier retains these independently from headers, first body
+total.
+
+The HTTP qualifier retains these independently from headers, first body
 byte and completed client latency. Its observer records provider operations,
 process RSS, managed bytes and work drain. RSS plateau qualification requires
 at least 600 seconds; shorter functional checks retain peaks without claiming
 steady-state proof.
 
+### Browse admission
+
 Browse admission remains 16 requests, with at most 12 bulk reads/followers.
 Refs, tree/name search and bounded previews retain four slots under bulk load.
 Excess work fails immediately with the existing busy response. Response frames
-retain admission until their last transport owner releases them. Shared blame
-uses one producer with independent waiter budgets; serialization retains its
+retain admission until their last transport owner releases them.
+
+Shared blame uses one producer with independent waiter budgets; serialization retains its
 managed result and byte admission, rendering one range at a time.
 Preview and blame JSON use bounded 64-KiB output chunks under the unchanged
-8-MiB response limit. Typed previews and blame replies reserve an escaping-aware
+8-MiB response limit.
+
+Typed previews and blame replies reserve an escaping-aware
 output bound, rounded to chunks, including blame's lossy text and message hex.
 Replies bounded to one chunk encode on the request task, so bulk CPU work cannot
 delay their serialization; larger replies retain CPU
@@ -141,6 +171,7 @@ until its last owner.
 CPU admission follows measured process job credits, capped at 16. Disposable Git
 cache byte caps scale to at most one eighth of effective process memory, up to
 their existing defaults; the shared reader adds 128 MiB transient capacity.
+
 The 1 GiB minimum therefore admits at most 256 MiB of managed Git allocations
 with one CPU job when one job credit is available. This excludes Cellar,
 provider/TLS internals and other process overhead; it is not a whole-process RSS
@@ -163,6 +194,8 @@ native repositories with `cells prepare-pull-state --owner OWNER --name REPO`
 before reopening traffic. Historical times come only from matching activity;
 missing evidence stays unknown. No discussion-index rebuild is needed.
 
+### Drafts and reviews
+
 Pull requests can be created as drafts, converted to drafts, and marked ready
 for review. Draft badges appear in lists and details; merge admission rejects
 drafts and stale readiness changes. Authors or writers manage readiness, and
@@ -171,7 +204,9 @@ conversion is blocked while a merge is pending.
 Writers can dismiss an approval or change request with a required explanation.
 Protected branches require an administrator. The conversation retains the review
 and reason; merge requirements and list/sidebar summaries stop counting that
-exact decision. An uncertain retry keeps its original intent, including after
+exact decision.
+
+An uncertain retry keeps its original intent, including after
 archive or loss of Write access while Read access remains. Prepare existing
 repositories with `cells prepare-review-state --owner OWNER --name REPO` before
 reopening traffic. No discussion-index rebuild is needed.
@@ -179,11 +214,15 @@ reopening traffic. No discussion-index rebuild is needed.
 The reviewer sidebar searches current members by public handle or display name,
 selects stable actor UUIDs, and links public profiles. Triage or write authority
 is required to request, cancel or re-request reviews. Submitted reviews fulfill
-matching requests; stale changes require explicit reload. Fulfillment does not
+matching requests; stale changes require explicit reload.
+
+Fulfillment does not
 imply approval or current-head validity. The sidebar includes uninvited reviewers,
 keeps approval decisions separate from later comments, and distinguishes an
 outdated review from a missing head. Existing discussion indexes require
-`cells rebuild-search` for current format 13 before serving. Branch protection rules stay separate.
+`cells rebuild-search` for current format 13 before serving.
+
+Branch protection rules stay separate.
 The “Review changes” dialog keeps submission stable while the diff loads and
 pins a review to the inspected commit. A changed head requires comparison
 reload and explicit draft rebasing; retries use the native submission ledger.
@@ -192,7 +231,9 @@ Stable qualified account UUIDs now exist independently of public profiles.
 Private `cells register-accounts --identities-file` registration creates no
 username or permissions; later enrollment keeps the same UUID. Existing native
 Directory format 1 needs explicit `cells migrate-directory`, which preserves
-profiles and resumes bounded work after interruption. `cells directory-status`
+profiles and resumes bounded work after interruption.
+
+`cells directory-status`
 reports preparation state. Update peers together; repository records and the
 search index are unchanged. Assignment and native grant migrations remain work.
 See [account preparation](collaboration.md#prepare-and-use-account-profiles).
@@ -201,6 +242,8 @@ Issue/PR authors share public profile links across lists, details, comments,
 reviews and inline conversations. Renaming keeps the actor UUID and historical
 source attribution. Prepare Directory before serving these responses; missing
 preparation produces a visible error, and profiles grant no access.
+
+### Issue filters
 
 Issue navigation separates personal filters from Views, Projects, Milestones and
 Labels. Views save each account’s issue queries, sort and direction in native
@@ -234,7 +277,9 @@ before serving the new lists; update fleet peers together.
 Repository members can receive Triage access in Settings → Members. It permits
 issue/PR state changes, existing metadata assignment and review requests while
 code publication, merging, catalog definitions and administration retain their
-separate permissions. Issue state controls use `can_close` independently of
+separate permissions.
+
+Issue state controls use `can_close` independently of
 `can_edit`. Existing schema/index data needs no rebuild; deploy peers together
 for the updated native edit input. Full role and organization authority parity
 remains tracked in the collaboration plan.
@@ -274,33 +319,42 @@ Account pages live outside repository routes: `/-/profile` edits the signed-in
 account's public profile; `/-/users/{actor-uuid}` shows its stable public URL.
 The header's profile icon opens account settings. Initialize the shared directory
 before serving profiles or nonempty issue/PR lists, using
-`cells initialize-directory` against the running private mTLS listener. Existing assignment data also requires explicit
+`cells initialize-directory` against the running private mTLS listener.
+
+Existing assignment data also requires explicit
 `cells migrate-assignments` and a current-format `cells rebuild-search`; nonempty records
 need qualified-identity mappings. See [assignment preparation](../CELLAR.md#assignment-preparation).
 Users choose a username and display name. After GitHub sign-in, Crab suggests
 the GitHub username when creating a public profile. Edit the suggestion before
 creating the profile, or change the username later in Public profile settings.
+
 The profile is saved only when the user submits it. Changing a profile grants
 no repository or organization access. `-` is reserved as a server route owner.
 Issue/PR list authors link enrolled profiles by stable UUID and show their current
 handle; unenrolled authors keep their recorded display name. Detail/comment/
 review attribution and additional participant predicates remain unfinished.
+
 Assignee metadata links public profiles; list filters support usernames, `@me`,
 `*`, `no:assignee` and explicit `actor/UUID` values. The searchable Assignee menu
 and assigned-to-me sidebar use native queries. Existing derived indexes require
 a format-8 rebuild; canonical assignments remain format 2.
 PR lists also support `review-requested`, `reviewed-by`, `review-involves` and
-`user-review-requested` with a public username or `@me`. The Reviews filter and
+`user-review-requested` with a public username or `@me`.
+
+The Reviews filter and
 Review requests sidebar use those native relationships; submitted reviews leave
 pending results and retain review participation.
 `commenter:username` and `commenter:@me` find conversation comments, submitted
 reviews (including empty approvals), inline threads and replies. Opening an issue
-or PR alone does not count. Public username completion uses the same current
+or PR alone does not count.
+
+Public username completion uses the same current
 qualified identity as author/reviewer filters. Mentions and `involves` remain unfinished.
 Text searches include titles, descriptions and all five contribution types. Use
 `in:title`, `in:body`, `in:comments`, or `in:title,body` to select fields. Native
 FTS updates with comment edits and deletion cascades. Author names require the
 explicit `author:` filter.
+
 Issue and PR search also accepts `comments`, `reactions`, and `interactions`
 counts: `comments:>=3`, `reactions:0`, `interactions:5..20`, `comments:10..*`,
 or `-reactions:>0`. Interactions sum conversation comments and reactions on the
@@ -435,6 +489,7 @@ the selected commit.
 For larger collections, use a [version-2 inventory](repository-apis.md#browse-sharded-parquet).
 It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
 columns, jump to a one-based row number or filter on the indexed integer and selected profile fields.
+
 **Profile** shows the total row count and available indexed-field statistics.
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
@@ -442,7 +497,9 @@ values are in 0–511. The browser SQL workbench requires a version-1 split.
 **Rows** opens by default for indexable splits. For version-1 splits, search text across the split,
 or filter by text, number, boolean, or null. Use **Add condition** to combine up
 to eight comparisons with AND. Select a histogram bar or category in a column
-header to filter by that interval or value. Distributions summarize the full
+header to filter by that interval or value.
+
+Distributions summarize the full
 split even when the table is filtered. Select a column heading to cycle through
 ascending, descending and source order on SQLite indexes. For larger indexes,
 sort arrows open a SQL draft. Review the scan and run it explicitly.
@@ -450,7 +507,9 @@ sort arrows open a SQL draft. Review the scan and run it explicitly.
 Select a source row number for a side inspector with previous and next controls,
 JSON and **Copy row link**. On small screens it opens above the table.
 **Copy view** shares filters, projection or SQL at the pinned commit. Links
-include literal filter values and query text. Keep secrets out of both.
+include literal filter values and query text.
+
+Keep secrets out of both.
 **Views** saves named links in this browser for the current account and
 repository. Recipients need repository access and run shared SQL themselves.
 **Download Parquet** appears when Crab has published a conversion. While the
@@ -461,7 +520,9 @@ pins repository ID, commit, configuration, split and source paths, including
 the upstream record path for imports. Compare a branch or tag to see full
 split row counts, observed types, missing values, ranges and top categories.
 Checks highlight empty splits, mixed types, missing values and increases in
-the missing rate. They are advisory and cover profiled fields only.
+the missing rate.
+
+They are advisory and cover profiled fields only.
 **Dataset changes** on a pull request loads both commits on demand. Open a
 profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
@@ -471,7 +532,9 @@ For version-1 splits use a JSON pointer such as `/metadata/language` for
 nested object fields. In the row inspector, expand an image, audio or video
 path to load that file at the same commit. Use a repository-relative path
 or an object with a `path` field. Media previews use the file viewer's
-50 MiB limit. Conversation messages and named trace events show up to
+50 MiB limit.
+
+Conversation messages and named trace events show up to
 100 entries alongside the original JSON. Writers viewing a branch can edit
 one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
 literal and a new branch name. Crab checks the original commit and blob
@@ -479,8 +542,9 @@ before opening the pull request form.
 
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
-and all fields regardless of projection, filtering or sort. The requesting
-admin can download, inspect download authorization counts and revoke the
+and all fields regardless of projection, filtering or sort.
+
+The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
 The export controls apply only to this background operation. They do not
 restrict Git clones, direct downloads, SQL or the regular read APIs.
@@ -503,8 +567,9 @@ its existing tables and views.
 Use the schema browser, query editor, column profiles, or result charts to
 explore the split. Workbench search and sorting apply to loaded results. Use a
 SQL `WHERE`, `ORDER BY`, or aggregation to operate on the source. Each SQL run
-returns up to 1,000 rows, which can be exported locally as CSV or JSON. Parquet
-uses HTTP byte ranges and can prune columns and row groups. SQLite and Arrow
+returns up to 1,000 rows, which can be exported locally as CSV or JSON.
+
+Parquet uses HTTP byte ranges and can prune columns and row groups. SQLite and Arrow
 load into browser memory and have a 50 MiB interactive preview limit. See
 [repository preview APIs](repository-apis.md#render-repository-content-safely) for the underlying
 delivery and workload limits.
@@ -515,6 +580,7 @@ Open **Python workbench** for an indexed split to work with up to 100 rows
 from the selected commit. The workbench loads the sample through the current
 browser session and makes it available as a list of dictionaries named
 **rows**. Choose a sample analysis from **Examples** to open it in its own file.
+
 **Documents** walks through output APIs, packages, project layout, Git commits,
 shortcuts, and full-split loading. Selected guides can open their companion
 example directly. Select **Run Python**, **Ctrl+Enter**, or **Command+Enter** to
@@ -525,8 +591,9 @@ under `src/`.
 The workbench fills the space below the Data Studio controls on most screens.
 Select **Full screen** to use the full viewport while you work. Press **Escape**
 or select **Exit full screen** to return to the page.
-Drag a pane divider or focus it and use the arrow keys to resize. On wide
-screens, dock **Output** below or to the right of the editor. Minimize
+Drag a pane divider or focus it and use the arrow keys to resize.
+
+On wide screens, dock **Output** below or to the right of the editor. Minimize
 **Output** to make room for editing and select **Show output** to see the
 latest results. The project sidebar spans the workbench on wide screens and
 can be resized or hidden from the toolbar.
@@ -543,10 +610,12 @@ Crab runs the code in a browser worker using a pinned Pyodide runtime. Crab
 serves the runtime with the application on named hosts and `127.0.0.1`. On
 other literal IP hosts, the browser loads the same version from Pyodide’s CDN
 because browser content security policies cannot scope those hosts by path.
+
 Use **Files** to browse the project tree and see which files were added or
 changed in your draft. Filter by name, then press **Enter** to open a single
 match. Collapse folders from the Explorer toolbar or use **File actions** to
 reveal the active file, copy its repository path, rename it, or delete it.
+
 Selecting a file opens it in an editor tab. Use the arrow
 keys to switch between focused tabs and **Delete** to close the selected tab.
 Closing a tab keeps the project file. **Run Python** runs the active `.py` file.
@@ -560,8 +629,9 @@ supports up to 1,000 project entries and 16 MiB of source.
 Select **Commit project…** on a writable branch to review added, changed, and
 deleted files. Crab saves them in one Git commit. To propose the project on a
 protected branch, commit to a new branch and continue to the pull request form.
-The saved project is shared across dataset splits at that revision. Drafts and
-open tabs are scoped to the account, repository, commit, configuration, and
+The saved project is shared across dataset splits at that revision.
+
+Drafts and open tabs are scoped to the account, repository, commit, configuration, and
 split in the current browser tab.
 If the current revision needs a split index, you can edit the project, install
 packages, and commit while it is being prepared. Open **Prepare the dataset
@@ -570,21 +640,27 @@ sample to run Python** to start preparation or check its status.
 The workbench loads bundled Pyodide packages such as pandas, NumPy, and
 Matplotlib when the active file imports them. In **Dependencies**, use
 **Browse Pyodide packages** or search by package or import name. Choose a
-suggestion or enter a requirement directly. Type `pandas==` to complete the
+suggestion or enter a requirement directly.
+
+Type `pandas==` to complete the
 bundled version, then select **Install package** to save the requirement.
 For an exact name outside the catalog, **Check on PyPI** shows its latest
 release and whether it has a pure Python wheel. Type `==` after the name
-to complete that version. Installing, editing, or removing a requirement
+to complete that version.
+
+Installing, editing, or removing a requirement
 updates `[project].dependencies` in `pyproject.toml`. The **Project packages**
 list shows saved requirements and resolved versions. Use **Edit pyproject.toml**
 to open the manifest beside the dependency list. You can edit that file
-directly and run a Python file to resolve its requirements. The Dependencies
-panel rewrites the TOML when requirements change, so use the editor to preserve
+directly and run a Python file to resolve its requirements.
+
+The Dependencies panel rewrites the TOML when requirements change, so use the editor to preserve
 the file's comments and formatting. The workbench takes
 package names, extras, version constraints, and environment markers from this
 array.
-Micropip checks the package and its dependencies at install time. A native
-extension needs a build for Pyodide. See the
+Micropip checks the package and its dependencies at install time.
+
+A native extension needs a build for Pyodide. See the
 [Pyodide package catalog](https://pyodide.org/en/stable/usage/packages-in-pyodide.html).
 To use Hugging Face Datasets, install `datasets` in **Dependencies** and run
 **Create a Hugging Face dataset** from **Examples**. The browser resolves a version
@@ -593,7 +669,9 @@ compatible with its bundled PyArrow and creates a dataset from `rows`.
 Use **Update packages** to resolve your saved requirements again, or edit a
 requirement to change a pinned version. Crab keeps the current session and its
 output while it installs updates. A failed or canceled update keeps that
-session available. A changed environment starts a fresh session.
+session available.
+
+A changed environment starts a fresh session.
 Crab saves resolved versions for the next
 run after **Reset session** or a reload. **Stop** and **Reset session** clear
 Python variables and keep the project.
@@ -617,7 +695,9 @@ Select a configuration and split in Data Studio. Open **Use with…**, choose
 Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
 or Spark, then select **Copy Python**. For a README configuration on a server
 with a configured Hub URL, the Hugging Face example uses the repository ID,
-configuration, split and full commit hash. Install `datasets` first and run in
+configuration, split and full commit hash.
+
+Install `datasets` first and run in
 a fresh Python process. Supply a Crab personal access token through `HF_TOKEN`
 for private data. The other examples install dependencies and load Parquet
 from the pinned source API.
@@ -673,7 +753,9 @@ uv run crab/scripts/import_hf_dataset.py \
 Use `--config` and `--split` to choose a subset, `--revision` to replay a
 specific export commit, and `--card-revision` to select a historical card. For
 gated or private data, authenticate with the Hugging Face CLI using an account
-that has access. Partial exports require `--allow-partial` and retain the
+that has access.
+
+Partial exports require `--allow-partial` and retain the
 `partial-` split name. If the Hub has no export, download an exact source
 snapshot with `hf download --repo-type dataset --revision <commit>`, then add
 its existing queryable files to the manifest.
@@ -730,6 +812,7 @@ Anonymous public readers see the count without an account choice.
 `PUT` accepts `{ "starred": true, "version": 0 }` through the browser session,
 CSRF, current repository access, and UUID boundary. Read access is sufficient;
 archiving does not freeze personal stars or notification preferences.
+
 The Repository Cell commits the qualified account's desired state and aggregate
 count together. Repeating the same choice is idempotent; a stale opposite choice
 returns a conflict. GitHub-compatible repository metadata reports the same count

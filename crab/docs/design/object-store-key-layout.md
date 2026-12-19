@@ -13,6 +13,11 @@ The [evidence audit](object-store-key-layout-evidence.md) maps the factual
 claims below to pinned source locations, dependency versions, and saved
 measurements. It also records corrections and the limits of each proof.
 
+For one file, follow [the physical layout](#4-physical-layout-at-a-glance)
+to [shared content](#7-shared-content-registries-and-databases). Check
+[reachability](#10-authority-publication-and-reachability) before proposing
+a deletion rule.
+
 ## Contents
 
 1. [Purpose and recommended direction](#1-purpose-and-recommended-direction)
@@ -310,7 +315,9 @@ All keys in this section are relative to `R`.
 
 The current `layout` schema is version 1 and admits only `partitioned` with
 canonical parameters: chunk/file/receipt partition bits of 8, recipe pages of
-512 entries, and a 64 KiB recipe-page bound. These fields do **not** establish
+512 entries, and a 64 KiB recipe-page bound.
+
+These fields do **not** establish
 physical `file_index_db/<partition>/` or `chunk_index_db/<partition>/` database
 roots: the current database owners still use their documented single roots.
 Unknown or mismatched descriptors are rejected. A naming standard must not
@@ -346,8 +353,9 @@ implemented exception that must not be hidden by that description:
 
 `read_shard_list` in the legacy branch returns an empty default when that key
 is absent. Therefore a v1 canonical-only repository can still produce the
-compactor's “no shards” path despite having manifest-referenced shards. V2 does
-not inherit that mismatch: its source set comes from the authenticated pointer
+compactor's “no shards” path despite having manifest-referenced shards.
+
+V2 does not inherit that mismatch: its source set comes from the authenticated pointer
 catalog and its replacement catalog is committed in a checkpoint. The v1
 ownership discrepancy remains open. See [compactor](../../../crates/crab-cli/src/cmd/compact.rs)
 and [CLI dispatch](../../../crates/crab-cli/src/main.rs).
@@ -393,6 +401,7 @@ reader, and “derived” does not authorize arbitrary deletion during reads.
 The request identity and content identity solve different problems. Different
 requests can produce identical bytes; identical-looking requests in different
 authorization/visibility states must not share a descriptor accidentally.
+
 Current descriptors contain version, request hash, content hash, Git checksum,
 size, object count, and selection object count. The source's descriptor
 version is **3**, despite the physical namespace being `v1`. Namespace and
@@ -465,7 +474,9 @@ These are standard/default placements, not proof that every configured
 database uses them. `MetaDbConfig::default` sets the chunk path literally to
 `.crab/chunk_index_db/`; `for_repo` sets the file path. The product's
 `build_metadb_config_from` accepts file/chunk path overrides, and database
-open uses the configured string. This audit has not established automatic
+open uses the configured string.
+
+This audit has not established automatic
 propagation of a trusted scoped `G` through every such configuration caller;
 that remains a K1 gate. Inventory tools must resolve the actual configuration.
 
@@ -546,6 +557,7 @@ An `expires_at` value of zero denotes a released tombstone. Backend object
 modification time plus the lease duration participates in expiry decisions;
 reading the wall-clock field alone is insufficient. Acquisition, takeover,
 renewal, and release use the owner identity and observed object version.
+
 `authoritative_expiry` also has an explicit branch for payloads with
 `lease_secs == 0`: it uses `expires_at` for a non-released record. This is
 current reader behavior; the code comment alone does not prove its claimed
@@ -694,8 +706,9 @@ canonical destinations the envelope may publish.
 After a successful receive, the helper attempts staging and prepare-record
 cleanup; failures are warnings. Expired cleanup defaults to 24 hours and is
 disabled when its TTL setting is zero. It excludes this context's push prefix
-and two session keys, then checks other objects' modification times. That is
-not proof that it discovers every other active session. These are service
+and two session keys, then checks other objects' modification times.
+
+That is not proof that it discovers every other active session. These are service
 rules, not the repo GC grace period. Finalizing a uniform cleanup policy
 requires proving all live session roots, not just age or the current context.
 
@@ -847,7 +860,9 @@ explains which claims can be recomputed offline and which require live data.
 At the original snapshot, the manifest was generation 3. Its catalog recorded
 1,646,517 Git objects; the three distinct pack entries contained 1,646,507,
 four, and six objects. Those records establish the count breakdown, not which
-user commands created each pack. The prefix also depended on 16 shared objects
+user commands created each pack.
+
+The prefix also depended on 16 shared objects
 totaling 579,388,387 bytes: two shards, four GC closure records/segments, and ten unique
 xorbs. This is a dependency attribution, not exclusive ownership of the shared
 bytes; shared database and registry overhead is not included.
@@ -861,7 +876,9 @@ more directly than adding hash directories or renaming metadata prefixes.
 At the original snapshot, all observed generated-pack descriptors were older
 than the default 24-hour grace period. That supported a maintenance preview,
 not an unconditional deletion claim: collection must evaluate a fresh
-snapshot, references, fences, and configured policy. Other large metadata
+snapshot, references, fences, and configured policy.
+
+Other large metadata
 included a historical self-contained visibility proof of roughly 71 MB. Its small catalog-based
 counterpart was not proof that the large file could safely be removed after
 old checkpoint retirement.
@@ -870,7 +887,9 @@ old checkpoint retirement.
 `2026-09-03T06:17:44.377640+00:00` returned **164 objects and 1,559,141,400 bytes**,
 including **zero generated-pack objects**. Relative to the original inventory,
 74 keys were absent (68 generated-pack and six metadata keys) and three keys
-had appeared under `gc/`. The listing does not establish who changed them or
+had appeared under `gc/`.
+
+The listing does not establish who changed them or
 whether recovery/integrity checks pass. The duplicate-pack result above is
 historical evidence for the optimization proposal, not a current reclaimable
 byte estimate.

@@ -1,10 +1,12 @@
 # crab du
 
-Show disk usage breakdown for crab-managed storage.
+Use `crab du` to inspect local storage. Use `crab du --remote` when
+you need to account for remote data. For monthly estimates, see
+[storage costs](cost.md).
 
 ## Synopsis
 
-```
+```text
 crab du [OPTIONS]
 ```
 
@@ -54,7 +56,7 @@ crab du
 
 Example output:
 
-```
+```text
 Working tree:
   Tracked files:     42
   Hydrated:          12 files (3.2 GB)
@@ -75,7 +77,7 @@ crab du --remote
 
 Adds a remote section:
 
-```
+```text
 Remote:              8.4 GB (crab://my-bucket/my-repo)
 ```
 

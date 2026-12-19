@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 278" role="img" aria-labelledby="title description">
+  <title id="title">Which S3 listener should I use?</title>
+  <desc id="description">Account keys address catalog repositories through Crab Server. Gateway credentials address the buckets mapped by the gateway configuration.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="278" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Which S3 listener should I use?</text>
+  <rect x="28" y="65" width="236" height="80" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="146" y="99">Account key</text>
+  <text class="note" x="146" y="123">Crab Server user</text>
+  <path d="M264 105h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="65" width="236" height="80" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="430" y="99">[s3]</text>
+  <text class="note" x="430" y="123">Server listener</text>
+  <path d="M548 105h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="596" y="65" width="236" height="80" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="714" y="99">Repository catalog</text>
+  <text class="note" x="714" y="123">Account permissions</text>
+  <rect x="28" y="168" width="236" height="80" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="146" y="202">Gateway key</text>
+  <text class="note" x="146" y="226">Configured identity</text>
+  <path d="M264 208h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="312" y="168" width="236" height="80" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="430" y="202">s3_gateway</text>
+  <text class="note" x="430" y="226">Gateway listener</text>
+  <path d="M548 208h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="596" y="168" width="236" height="80" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="714" y="202">Configured buckets</text>
+  <text class="note" x="714" y="226">Gateway policy</text>
+</svg>

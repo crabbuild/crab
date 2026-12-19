@@ -1,15 +1,26 @@
 # ECS Fargate deployment
 
-Use the [AWS CDK app](cdk/README.md) to provision the single-task evaluation
-profile with an HTTPS Application Load Balancer, same-region S3, and a choice
-of Cognito, GitHub, or external OIDC sign-in. Use this page for the standalone
-task definition and externally managed infrastructure.
+Choose the profile before provisioning infrastructure. Both ECS options
+are for evaluation.
 
-`task-definition.example.json` is an evaluation profile for running three or
-more `crab-server` tasks behind an Application Load Balancer. Use the
-Kubernetes chart for a team production candidate.
+| Profile | Task count | What you manage |
+| --- | --- | --- |
+| [AWS CDK](cdk/README.md) | One | Choose Cognito, GitHub or OIDC. CDK provisions HTTPS and same-region S3. |
+| [Standalone task definition](task-definition.example.json) | Three or more | Supply the infrastructure and secrets below. |
+| [Kubernetes chart](../helm/crab-server/README.md) | Multiple pods | Use this candidate for team deployments. |
 
-AWS Fargate limits a container stop timeout to 120 seconds. Crab permits Git and Large File Storage (LFS) transfers lasting five minutes and archive downloads lasting ten minutes. A task replacement can therefore terminate an active operation before Crab finishes its graceful drain. Abrupt-process-crash qualification must close this gap before the Fargate profile can carry a production-ready claim.
+## Check the shutdown budget
+
+```text
+Fargate stop limit     2 min  ━━
+Git and LFS transfer   5 min  ━━━━━
+Archive download      10 min  ━━━━━━━━━━
+```
+
+**Replacing a task can interrupt a transfer.** Production readiness
+requires qualification of abrupt process termination.
+
+## Prepare the standalone task
 
 The profile assumes the cluster, virtual private cloud (VPC), private subnets, security groups, Application Load Balancer (ALB), target group, CloudWatch log group, Elastic Container Registry (ECR), Identity and Access Management (IAM) roles, bucket, and Secrets Manager values already exist. Those resources have organization-specific ownership and deletion policies, so this profile does not create them.
 
@@ -45,6 +56,8 @@ PKCS#8 private key, and the CA bundle in the three peer Secrets Manager values
 named by the task definition. Use the same reviewed fleet trust set on every
 task.
 
+## Assign permissions
+
 Grant the [ECS task role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html)
 bucket-list permission constrained to `repositories` and
 object read/write/delete permission constrained to `repositories/*`. The
@@ -56,11 +69,15 @@ Configure one-day expiration for the short-lived auth prefixes listed in the
 [operations runbook](../operations.md#manage-membership-and-sessions). Scope
 the rules to the corresponding paths under the configured S3 root.
 
+## Register the task and create the service
+
 Replace both the container image suffix and
 `CRAB_SERVER_RELEASE_IMAGE` with the same qualified manifest digest. The
 task bootstraps or admits that exact compiled Cell release before starting the
 listener; concurrent first tasks converge on one operation, and a different
-pending release fails closed. At serving startup, the binary reads its preferred
+pending release fails closed.
+
+At serving startup, the binary reads its preferred
 `awsvpc` address from the task-local
 [`ECS_CONTAINER_METADATA_URI_V4`](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-environment-variables.html)
 endpoint and replaces only the placeholder advertise host. It accepts no
@@ -84,15 +101,23 @@ aws ecs create-service \
 
 Allow TCP 8789 only from the task security group to itself so owners are
 directly reachable inside the VPC. Never expose that port on the ALB listener.
-The container health check performs the authenticated `/readyz` request. An
+The container health check performs the authenticated `/readyz` request.
+
+An
 ALB cannot present Crab's peer client certificate, so do not point an ALB probe
 at the mTLS management listener. Configure the target group probe on traffic
-port 8788 and path `/livez`, with the default `200` success matcher. `/livez`
+port 8788 and path `/livez`, with the default `200` success matcher.
+
+### Check task health
+
+`/livez`
 only proves that the public process can answer; it accepts the task-private
 [`Host` sent by ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html),
 while the ECS container check remains the authoritative readiness signal.
 Enable the ECS deployment circuit breaker and span tasks across availability
-zones. Configure ALB idle timeouts, upstream request-body limits, and
+zones.
+
+Configure ALB idle timeouts, upstream request-body limits, and
 deregistration delay for long Git and LFS streams. Those controls don’t extend
 Fargate’s 120-second container stop limit.
 

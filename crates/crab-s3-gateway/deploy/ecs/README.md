@@ -1,18 +1,29 @@
 # ECS Fargate deployment profile
 
-This CloudFormation template is the checked-in ECS deployment asset for
-`crab-s3-gateway`. It is a deployment profile, not live AWS qualification.
-The stack creates an ECR repository, task/execution roles, retained CloudWatch
-logs, an internal HTTPS Application Load Balancer, and a two-task Fargate
-service. It deliberately requires the caller to provide an existing ECS
-cluster, VPC/subnets, security groups, ACM certificate, Crab backend bucket and
-Secrets Manager values; it never creates a second repository placement.
+Use [the CloudFormation template](crab-s3-gateway.yaml) to evaluate
+two gateway tasks in an existing VPC. The profile still needs live AWS
+qualification.
+
+```text
+Client → internal HTTPS load balancer :443
+           ├─ S3 :8080 → Fargate tasks → backend bucket
+           └─ Health checks :8081 → private management listener
+```
+
+| Supplied by you | Created by the stack |
+| --- | --- |
+| ECS cluster, VPC, subnets and security groups | Load balancer and two-task Fargate service |
+| ACM certificate, backend bucket and Secrets Manager values | ECR repository, task and execution roles, retained logs |
+
+## Prepare task storage and credentials
 
 The task uses an immutable `sha256:` image digest, a read-only root filesystem,
 all Linux capabilities dropped, separate bounded scratch/cache volumes, a
 45-second target deregistration delay, and a 100% minimum healthy deployment.
 ECS retrieves the two secret
-values with the execution role. The task's entrypoint writes them as protected
+values with the execution role.
+
+The task's entrypoint writes them as protected
 files in the disposable scratch volume, unsets the injected environment
 variables, and only then starts the gateway:
 
@@ -25,7 +36,9 @@ variables, and only then starts the gateway:
 
 The existing security groups must allow the selected client sources to the ALB
 on 443, ALB-to-task traffic on 8080 and the target health probe on 8081, and task egress to the backend, ECR,
-Secrets Manager, CloudWatch Logs, and the configured KMS keys. The management
+Secrets Manager, CloudWatch Logs, and the configured KMS keys.
+
+The management
 port 8081 is not exposed by the load balancer. The ALB terminates TLS and
 forwards the original S3 path and query to the gateway; configure the
 certificate and DNS name for the client hostname used in SigV4 signing.
@@ -51,7 +64,9 @@ replace `ImageDigest` with the complete digest. Confirm that the task CPU and
 memory are a valid Fargate combination, that service and load-balancer subnets
 span at least two availability zones, and that the gateway TOML names the
 existing Crab bucket/prefix selected by `BackendBucketName` and
-`BackendPrefix`. Keep the backend bucket and prefix outside this stack's
+`BackendPrefix`.
+
+Keep the backend bucket and prefix outside this stack's
 deletion scope.
 
 Inspect the rollout and endpoint without exposing secret values:

@@ -2,8 +2,9 @@
 
 Measured 2026-12-18 on one shared Apple M2 Max host with 32 GiB of memory.
 Compared commit `7c59d4ff416` with the P0 changes in this checkout. Both
-servers used the same locked Cargo dev profile and embedded UI. Both used
-the **same baseline CLI executable**. A result here describes the server
+servers used the same locked Cargo dev profile and embedded UI.
+
+Both used the **same baseline CLI executable**. A result here describes the server
 change with that client. Production capacity requires a release build,
 a dedicated host and representative network latency.
 
@@ -12,6 +13,15 @@ a dedicated host and representative network latency.
 The [release follow-up](hosted-git-release-rustfs.md) investigates the
 first-call and hosted CLI regressions with separate process, proxy,
 read and storage timings.
+
+For example, compare the UI tree p95 at equal concurrency in the
+[warmed runs](#warm-requests). Values below are milliseconds.
+
+```text
+Workers    Baseline    P0
+      1       13.98    7.88
+      4       23.45    8.98
+```
 
 ## What changed
 
@@ -47,8 +57,9 @@ read and storage timings.
 Each cell shows **before → after**. Rates count successful requests per
 second. Timings in milliseconds include validation. Each number is the
 median of four window statistics, one for each repository in each run.
-Each window had 100 attempts after one warmup per worker. Latency
-percentiles use nearest rank among successes within a window. They are
+Each window had 100 attempts after one warmup per worker.
+
+Latency percentiles use nearest rank among successes within a window. They are
 not pooled percentiles. Errors are totals across 400 attempts per side.
 The final column counts paired windows with higher throughput and with
 lower p95, respectively, out of four.
@@ -85,7 +96,9 @@ under `v2/`, errors and elapsed seconds. Absent method keys count as zero.
 The counting proxy observes the isolated RustFS instance, including
 authorization, Cell work, admission, retries, asynchronous release and
 background indexing. Windows end 100 ms after the load stops. Delayed
-operations can cross window boundaries. No idle traffic was subtracted.
+operations can cross window boundaries.
+
+No idle traffic was subtracted.
 Two-second idle samples ranged from 15 to 52 requests. A two-LIST ref inventory can still be
 necessary on each discovery. Ticket counts track requests whose path
 contains `http-transfer-admission`.
@@ -111,10 +124,14 @@ reads is unavailable from the proxy. The last two columns include **all**
 The test uses native RustFS 1.0.0-rc.1, AWS CLI, Caddy, OpenSSL, Python,
 Git and one Crab Server with object-backed Cells. Its temporary directory
 holds fresh storage, a private test identity provider, local TLS, CLI home
-and test credentials. The two real source checkouts were shallow.
+and test credentials.
+
+The two real source checkouts were shallow.
 `git commit-tree` gave each exact source tree a deterministic parentless
 commit in a separate bare clone. The test pushes it to a private repo and
-compares every selected entry with Git. It checks the commit, directory
+compares every selected entry with Git.
+
+It checks the commit, directory
 OID, paths, modes, object IDs and file sizes. It also checks `git ls-remote`,
 a push dry run and a fresh bare clone against each server. Full history,
 push publication speed, clone throughput and browser rendering are outside
@@ -162,18 +179,24 @@ and receive measurements. Their tree rows represent the initial batching
 implementation. A final change to directory reads split sparse ranges.
 The UI and CLI tables therefore use only the subsequent paired passes
 (`trees`, `trees-reverse`) run with `--tree-only` appended to each command
-and the updated executable. The Git transport path was unchanged.
+and the updated executable.
+
+The Git transport path was unchanged.
 A preliminary reverse pass stopped on a hosted CLI HTTP 503. Its completed
 windows and failed action appear under `incomplete` and are excluded from
 the balanced comparison. The harness now counts CLI HTTP failures with
-other unsuccessful requests. A reverse tree pass completed both builds
+other unsuccessful requests.
+
+A reverse tree pass completed both builds
 for `chi` then failed while creating `jwt` (CLI transport error
 `CRAB-E0001`, outcome unknown). Its observations are retained under
 `incomplete-trees`. The paired tables use the full rerun on fresh storage.
 
 The server and reader tests provide a more isolated storage check. The
 single-head HTTP fixture permits two object reads on each advertisement
-and zero for the empty probe. The directory test disables object caching
+and zero for the empty probe.
+
+The directory test disables object caching
 and pack windows, checks pointer sizes against point reads and requires
 zero warm pack GETs. The saturation test checks an actual Git client
 against all four occupied transfer slots. Use `RUST_MIN_STACK=8388608`
@@ -182,7 +205,9 @@ for the debug server test binary as in workspace CI.
 All 18 selected server tests passed with the CI stack size. The native
 push test overflowed the default test thread stack on this host. The final
 reader passed 19 selected integration tests, including the directory
-case. The server tests preceded the sparse-range adjustment. The final
+case.
+
+The server tests preceded the sparse-range adjustment. The final
 server was exercised by the tree benchmark. Layout and formatting checks
 passed. The full workspace suite was outside this run.
 

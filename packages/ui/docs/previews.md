@@ -3,11 +3,25 @@
 Choose **Preview** to open a recognized format at the displayed commit.
 Use the toolbar to download the stored file or its raw pointer.
 
+![The file page requests file-preview through the API client. Inline text enables Code, and supported assets can load separately.](../../../diagram/crab-server/file-preview.svg)
+
+## Follow one preview
+
+1. Open a texture on `main`. [FileView](../src/features/repository/files/index.tsx)
+   requests `file-preview` with the revision and hex-encoded path.
+2. In the response, find `commit` and `preview.state`. The commit pins later
+   reads even if someone pushes to `main`.
+3. Change mip levels. Check that the content requests keep the same commit.
+   Otherwise the header and pixels could come from different versions.
+
+Compare [server response tests](../../../crates/crab-server/src/api/tests/preview.rs)
+with the [format viewers](../src/features/repository/files/previews/).
+
 ## Inline text and downloads
 
-`/file-preview` returns a generated `FilePreview`. Only inline text enables
-symbols, copy and edit. Binary content, unsupported encoding and size
-omission have separate states. Above 1 MiB, the UI shows a size notice.
+Only inline text enables symbols, copy and edit. Binary content, unsupported
+encoding and size omission have separate states. Above 1 MiB, the UI shows
+a size notice.
 
 - Metadata inspection skips reconstruction for encoding detection. Git
   still reads encoded pack entries for CRC verification.

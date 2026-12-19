@@ -6,6 +6,8 @@ records the design, the reasons behind each decision, and the delivery phases.
 The operator and client contract is in
 [the server reference](../../../crates/crab-server/docs/s3.md#serve-s3-to-accounts).
 
+![Crab Server account keys use the catalog listener. Gateway keys use a separate listener with configured buckets.](../../../diagram/crab-server/s3-listeners.svg)
+
 ## Goals and non-goals
 
 Goals:
@@ -34,7 +36,9 @@ repositories outside its catalog (`s3_gateway`).
 
 This design differs in each dimension that multi-tenancy changes: the catalog
 is crab-server's own, keys belong to accounts, authorization is crab-server's
-membership, and publication is crab-server's. It is therefore a protocol
+membership, and publication is crab-server's.
+
+It is therefore a protocol
 adapter inside crab-server (`src/s3/`), in the same way as the GitHub API, not
 a second gateway deployment. Making the gateway's engine pluggable instead
 would move crab-server policy into the gateway and lose Cell bookkeeping.
@@ -163,7 +167,9 @@ unreadable, or read-only repository all answer the same `AccessDenied`.
 An organization's repository policy carries `s3_access`, on by default. While
 it is off, every S3 request to a repository the organization governs, forks of
 its repositories included, answers `AccessDenied`, and listings omit those
-repositories, whatever the key and role. Object requests read the setting from
+repositories, whatever the key and role.
+
+Object requests read the setting from
 the organization grant that admission already loads (`app::membership`), so
 the check adds no Cell read; a listing reads one grant per organization it
 shows. Members, outside collaborators, and readers of public repositories see
@@ -253,7 +259,9 @@ reason.
 
 A copy within one repository links the stored object at the new key, so Git
 LFS and Crab files stay stored without moving bytes, and adds the
-`.gitattributes` rule the file needs at its new key. A copy across
+`.gitattributes` rule the file needs at its new key.
+
+A copy across
 repositories reads the source through the read path and writes it as a new
 object under the destination's representation rules. Source conditions
 (`x-amz-copy-source-if-*`) evaluate against the source commit, and
@@ -265,9 +273,13 @@ commit builds on, as for PutObject.
 Parts and upload records live under the storage root
 (`.crab/http-server/v1/s3-uploads`), so any replica accepts a part or
 completes an upload. Records are grouped by bucket, so ListMultipartUploads
-reads only that bucket's records. A part's bytes are addressed by their MD5,
+reads only that bucket's records.
+
+A part's bytes are addressed by their MD5,
 so a retried or replaced part never conflicts with bytes a record names, and
-the latest upload of a part number wins, as on S3. An upload answers only the
+the latest upload of a part number wins, as on S3.
+
+An upload answers only the
 account that started it, and every request on it re-admits the account as a
 writer, so revoked access or an organization's S3 switch also stops uploads
 under way.
@@ -282,8 +294,9 @@ SDKs read the source's tags before a multipart copy.
 Completion hashes the listed parts in order, verifies a full-object checksum
 and `x-amz-mp-object-size` when the request sends them, and publishes the
 result through the single-PUT path, so representation, conditions, and policy
-are identical. A second pass streams the parts into the LFS store. The record
-keeps the published ETag, so a retried completion returns the same answer,
+are identical. A second pass streams the parts into the LFS store.
+
+The record keeps the published ETag, so a retried completion returns the same answer,
 and the parts are deleted. An hourly sweep removes every upload a week after
 it starts. Composite checksums would need each part's checksum at completion
 and are not computed.
@@ -328,9 +341,10 @@ for plain and LFS files; writes appear as attributed commits that Git clients
 fetch; a member without write access cannot publish; and a read key cannot
 publish.
 
-Phase 2 acceptance: the AWS CLI with its default settings uploads a file
-larger than its multipart threshold and downloads identical bytes; content
-above 1 MiB lands as a Git LFS object that Git LFS clients check out; a copy
-within a repository reuses the stored object; a retried completion returns
-the same ETag; and an organization that turns S3 off disappears from
-listings and refuses object requests.
+Phase 2 acceptance requires all five checks.
+
+1. Upload a file above the default AWS CLI multipart threshold and download identical bytes.
+2. Check out content above 1 MiB as a Git LFS object.
+3. Copy within a repository and verify that it reuses the stored object.
+4. Retry completion and compare the returned ETag.
+5. Disable S3 for an organization. Verify that it disappears from listings and rejects object requests.

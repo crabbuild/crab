@@ -12,14 +12,38 @@ local descriptor.
 
 ## Prove an interactive range
 
-For interactive projections, `LfsObjectStore::verified_ranges` opens a canonical
-object only when its current HEAD matches a verification receipt. Missing proof
-returns `None` without downloading the body. Each buffered range checks the
-response validator, size and length. Callers bound the range size and enforce
-authorization.
+A receipt records which version of an object passed verification.
+[`verified_ranges`](../src/object_store/mod.rs) checks that the current
+object still matches before a preview can read part of it.
 
-Only background preparation should use `verify_size` to backfill missing proof
-for these projections.
+```mermaid
+sequenceDiagram
+    participant View as Preview
+    participant LFS as LfsObjectStore
+    participant Store as Storage
+    View->>LFS: Open ranges for OID and size
+    LFS->>Store: HEAD canonical object
+    Store-->>LFS: Size and version
+    LFS->>Store: Check verification receipt
+    alt Missing or stale receipt
+        LFS-->>View: None, no payload read
+    else Matching receipt
+        LFS-->>View: VerifiedRanges handle
+        View->>LFS: Read bounded range
+        LFS->>Store: GET range
+        Store-->>LFS: Bytes and validator
+        LFS-->>View: Return bytes after validation
+    end
+```
+
+A size mismatch, missing strong validator or unbound target is an error.
+Callers check permission and bound the range. Each read checks the validator,
+size and length again. Only background preparation should call `verify_size`
+to fill missing proof.
+
+In the [range tests](../src/object_store/tests.rs), find
+`bounded_ranges_require_a_receipt_and_reject_replaced_objects` to see
+what happens when a file changes after a handle opens.
 
 Verified edge delivery and CLI local-cache evidence include a SHA-256
 fingerprint of the physical object key so qualification can match the selected

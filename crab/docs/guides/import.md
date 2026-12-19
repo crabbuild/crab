@@ -3,9 +3,14 @@
 Create a Crab-backed git repository from the contents of an existing
 object-storage bucket.
 
+```text
+Raw prefix → filter source paths → import to a fresh repository
+Git history to preserve?           → use crab mirror instead
+```
+
 ## Synopsis
 
-```
+```text
 crab import [<source-url-or-local-path>] [--from <source-url>] [--to <target-url>]
               [--bucket <bucket> --name <repo>]
               [--into <dir>]
@@ -264,7 +269,7 @@ operator notes.
 
 ## Resume workflow
 
-```
+```text
 first run  ──────────► interrupted (network, signal, crash)
                        │
                        │  .crab/import-journal.db remains

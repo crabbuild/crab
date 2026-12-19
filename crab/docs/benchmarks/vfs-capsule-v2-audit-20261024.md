@@ -1,9 +1,14 @@
 # VFS / Capsule v2 audit — 2026-10-24
 
-**Verdict: fails qualification. Neither complete filesystem correctness nor
-performance across all mount modes is established.** Real Capsule/RustFS
-refresh fails, native FUSE loses an open descriptor after rename, and focused
-probes expose cache integrity and local repository state failures.
+**Qualification failed.** The audit found these blockers.
+
+| Path | Failure |
+| --- | --- |
+| Capsule on RustFS | Refresh failed. |
+| Native FUSE | Rename lost an open descriptor. |
+| Focused probes | Cache integrity and local repository state failures. |
+
+Filesystem correctness and performance across mount modes remain open.
 
 Audited `origin/crab-v2` at `33f8e6c360d922b3ab1e2c0e5115a2d200eccd97`.
 
@@ -243,7 +248,9 @@ bounded path or remove the work and its documented claim. Also on fetched main.
 `crab/src/cmd/mount.rs:693` mounts the foreground FUSE session and enters its
 cancellation loop. It never calls `spawn_refresh_loop` or installs the
 coordinator/control owner. The builder's `with_no_refresh` value does not start
-a task in `execute`. Coordinator and daemon callers have separate refresh
+a task in `execute`.
+
+Coordinator and daemon callers have separate refresh
 owners. A foreground mount therefore stays on its initial snapshot despite
 refresh not being disabled. The same omission is present on fetched main.
 

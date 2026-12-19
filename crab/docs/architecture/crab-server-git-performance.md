@@ -28,22 +28,17 @@ loads optional browse indexes, which native Git deliberately avoids.
 
 ## Where a request spends time
 
-```mermaid
-flowchart LR
-    A[UI, hosted CLI, Git] --> B[Ingress and grants]
-    B --> C[Repository owner]
-    C --> D[Capture or reuse a pinned view]
-    C --> E[Receive and validate]
-    D --> F[Verified reader and memory caches]
-    D -->|Matching attribution| G[(Repository Cell)]
-    F -->|Missing bytes| H[(Object storage)]
-    D -->|Fresh ref capture| H
-    E -->|Stage data| H
-    E -->|Decide under owner epoch| G
-    E -->|Materialize decided refs| H
-    H --> I[Background indexer]
-    I -->|Promote verified epoch| G
-    J[Direct Crab remote] --> K[(Separate storage prefix)]
+```text
+UI, hosted CLI, Git → ingress and grants → repository owner
+  ├─ Read → pin or reuse view
+  │    ├─ Matching attribution → Repository Cell
+  │    └─ Verified reader → cache miss or fresh refs → storage
+  └─ Write → receive and validate
+       └─ Stage in storage → decide in Cell → materialize refs
+                              under owner epoch
+
+Storage → background indexer → promote verified epoch in Cell
+Direct Crab remote → separate storage prefix
 ```
 
 1. [HTTP admission](../../../crates/crab-server/src/server/http/boundary.rs)
@@ -174,7 +169,9 @@ during cold rebuilds.
 Eliminating full inventory probes would require an explicit managed-only
 writer contract enforced at storage. A future exact ref index could advance
 as part of materialization acknowledgement, tracking the ref epoch, HEAD,
-peeled targets, deletions and atomic transaction identity. Pending decisions,
+peeled targets, deletions and atomic transaction identity.
+
+Pending decisions,
 restore, owner takeover and root transitions would require reconciliation
 before serving from that index. Prove coverage for every writer and reader
 before changing visibility authority. Keep this outside the first cache work.
@@ -190,7 +187,9 @@ before changing Git transport. Its viewer ticket is specific to that surface.
 If a single repository remains CPU-bound after pack reuse, the next experiment
 is to delegate **only** verified pack assembly. The owner would select the exact
 authorized objects, pin the source, bound the worker's inputs and verify the
-output against that selection before delivery. Keep negotiation, current
+output against that selection before delivery.
+
+Keep negotiation, current
 access, admission, accounting and publication on the owner. Test cancellation,
 worker loss and epoch changes. This can save CPU but cannot remove the
 owner's delivery bandwidth limit. Direct client delivery would require a
@@ -285,17 +284,22 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 Run paired cold, warm, post-push and owner-handoff trials on small and large
 histories, wide trees and many refs. Compare one hot repository with many
 independent repositories at 1, 4, 16 and 64 clients. Include idle time and
-mixed clone, LFS, push and interactive reads. Record successful operations/s,
+mixed clone, LFS, push and interactive reads.
+
+Record successful operations/s,
 rejections, p50/p95/p99, first byte and completion, CPU, RSS, disk, Cell
 transaction and LTX bytes, and provider calls and bytes by operation. Separate
 ingress, access checks, owner forwarding, admission, capture, query, encoding
-and body transfer. Report client latency as well as Server-Timing.
+and body transfer.
+Report client latency as well as Server-Timing.
 
 Gate each change on Git object and ref parity, strict fsck after clone and
 fetch, push followed by immediate reads, revocation, ref deletion/recreation,
 unchanged-root ref changes, multi-ref activation, owner failure between
 decision and visibility, cancellation, corrupt cache entries and concurrent
-GC. Reject improvements that increase errors or move work into unbounded
+GC.
+
+Reject improvements that increase errors or move work into unbounded
 background indexing. Use the [existing qualification plan](indexed-remote-reads.md)
 and [prior RustFS evidence](../benchmarks/v2-read-hardening-rustfs-2026-11-19.md)
 as a starting point. Earlier measurements do not establish current cloud

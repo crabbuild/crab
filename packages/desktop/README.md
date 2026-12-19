@@ -1,14 +1,16 @@
 # Crab Desktop v2
 
-Crab Desktop bundles Electron, the Rust agent, the CLI and the Git remote
-and NFS helpers. The bundled runtime takes precedence over a CLI on `PATH`.
+Crab Desktop is an Electron app. Its Rust sidecar, `crab-desktop-agent`,
+handles repository operations. The app ships with a matching CLI, Git remote
+helper and NFS helper. A CLI on `PATH` cannot override the bundle.
 
-```text
-React → isolated IPC → Electron → crab-desktop-agent
-                                  ├─ SDK → remote snapshots
-                                  ├─ Git → local repositories
-                                  └─ CLI → writes, hydration and workflows
-```
+![Electron passes requests to the Rust agent. Local history uses Git, remote reads use SDK snapshots, and writes and workflow runs use the bundled CLI.](../../diagram/crab-desktop/runtime.svg)
+
+For a first change, compare the [shared editor buffer](src/lib/file-buffer-store.ts)
+with its [save tests](tests/file-buffer-store.spec.ts). For native operations,
+start at the [agent request dispatcher](agent/src/main.rs).
+
+[Browse all desktop guides](docs/README.md) or choose a task below.
 
 | Task | Guide |
 | --- | --- |

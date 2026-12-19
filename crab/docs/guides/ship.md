@@ -1,27 +1,34 @@
 # crab ship
 
-One-shot add + commit + push — stage, commit, and upload in a single command.
+Preview the file list in the checkout before publishing. With no pattern,
+the command defaults to the entire working tree.
+
+```sh
+crab ship --dry-run -m "update model weights"
+```
+
+```text
+Crab Server    → Git and Git LFS → commit → HTTPS push
+Direct storage → Crab staging    → commit → storage push
+```
 
 ## Synopsis
 
-```
-crab ship [OPTIONS] -m <MESSAGE> <PATTERNS>...
+```text
+crab ship [OPTIONS] -m <MESSAGE> [PATTERNS]...
 ```
 
 ## Description
 
-`crab ship` combines `crab add`, `git commit`, and `crab push` into a single
-command. Designed for ML/data workflows where you want files staged, committed,
-and uploaded without running three separate commands.
-
-Uses the native `crab push` pipeline for concurrent xorb uploads rather than
-`git push`, giving better performance for multi-file pushes.
+On a direct-storage remote, `crab ship` combines `crab add`,
+`git commit` and `crab push`. The native push pipeline can upload
+multiple xorbs concurrently.
 
 ## Arguments
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `<PATTERNS>` | Yes | Glob patterns to ship (e.g. `*.safetensors`, `.`) |
+| `<PATTERNS>` | No | Glob patterns to ship (e.g. `*.safetensors`, `.`) |
 
 ## Options
 
@@ -33,10 +40,13 @@ Uses the native `crab push` pipeline for concurrent xorb uploads rather than
 | `-b, --branch` | current branch | Branch to push |
 | `--rebase-on-non-fast-forward` | `false` | On a single current-branch non-fast-forward, run `git pull --rebase --autostash` and retry; retry transient push-lock contention in the same loop |
 | `--rebase-retry-limit` | `64` | Maximum integration retry attempts |
+| `--dry-run` | `false` | Preview the operation without changing files or publishing |
 | `--no-push` | `false` | Skip the push step (just add + commit) |
 | `--json` | `false` | Structured JSON output |
 
 ## What It Does
+
+For a direct storage remote, the command follows these steps.
 
 1. Runs `crab add <patterns>` (parallel chunking + dedup + staging).
 2. Publishes auto-generated `.gitattributes` rules in the same locked Git-index
@@ -97,7 +107,9 @@ This opt-in keeps normal Git push semantics by default. When many agents target
 the same current branch and their commits do not conflict, the loser of a
 non-fast-forward race rebases on the new remote tip and retries. If the target
 ref is temporarily locked by another pusher, the command retries the push until
-the same attempt budget is exhausted. When no lock wait is configured, this mode
+the same attempt budget is exhausted.
+
+When no lock wait is configured, this mode
 waits up to 30 seconds inside each push attempt before retrying the whole
 command; pass `--lock-wait-secs` to tune that budget. The rebase pull uses
 conservative ref-aware pack filtering internally, so large repos avoid

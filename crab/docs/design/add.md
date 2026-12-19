@@ -7,29 +7,16 @@ writes small Crab pointer blobs into Git's object database and index.
 
 ## Current Architecture
 
-```mermaid
-flowchart LR
-    user[User: crab add patterns]
-    cli[cmd/add.rs run_add]
-    attrs[TrackedClassifier and PatternFilter]
-    walker[collect_candidates]
-    stream[cmd/stream_stage.rs stage_file_streaming]
-    staging[(StagingArea segments + SQLite)]
-    plan[crab-staging canonical authority]
-    remote[(optional crab:// remote chunk index)]
-    gitblob[gix write_blob]
-    gitindex[git update-index -z --index-info]
-    index[(Git index)]
-
-    user --> cli
-    cli --> attrs --> walker
-    walker --> stream
-    stream --> staging
-    staging --> plan
-    remote -. candidate lookup .-> plan
-    plan --> staging
-    staging --> gitblob
-    gitblob --> gitindex --> index
+```text
+crab add <patterns> → run_add
+  ↓
+TrackedClassifier + PatternFilter → collect_candidates
+  ↓
+stage_file_streaming → segments + SQLite
+  ↓                         ↕
+  │                    crab-staging plan ← remote chunk hints
+  ↓                                        (optional)
+gix write_blob → git update-index -z --index-info → Git index
 ```
 
 The important ownership boundaries are:
@@ -76,9 +63,13 @@ sequenceDiagram
 `crates/crab-cli/src/git/worktree.rs`, opens a `TrackedClassifier`, builds the user's
 path filter, then discovers candidates. Path-qualified literal files (for
 example `models/weights.bin`) use a direct metadata/classifier/ignore check;
-this avoids an O(repository-files) walk for the common single-file edit. A
+this avoids an O(repository-files) walk for the common single-file edit.
+
+A
 literal basename remains on the full walk because Git pathspec semantics allow
-it to match that name at any depth. Path-qualified literal directories walk
+it to match that name at any depth.
+
+Path-qualified literal directories walk
 only the selected subtree (with the same nested ignore handling), while globs,
 magic pathspecs, and missing paths use the full walker so matching and
 diagnostics stay unchanged.
@@ -110,37 +101,29 @@ pointer.
 `crates/crab-cli/src/cmd/stream_stage.rs` is the bounded-memory file path shared by
 `crab add` and `crab adopt`.
 
-```mermaid
-flowchart TD
-    start[open file]
-    key[derive provisional staging key from relative path]
-    retire[retire stale provisional rows]
-    stat1[capture before stat]
-    read[read 1 MiB buffer]
-    hash[update Blake3 file hasher]
-    cdc[feed GearChunker]
-    batch[stage chunks in batches of up to 1024 or 64 MiB]
-    eof{EOF?}
-    stat2[capture after stat]
-    changed{stat changed?}
-    adopt[adopt_staged_file provisional -> final hash]
-    record[record file path]
-    done[return file hash, size, chunk sequence, index stat]
-    cleanup[retire provisional rows and error]
-
-    start --> key --> retire --> stat1 --> read
-    read --> hash --> cdc --> batch --> eof
-    eof -- no --> read
-    eof -- yes --> stat2 --> changed
-    changed -- yes --> cleanup
-    changed -- no --> adopt --> record --> done
+```text
+Open file → derive path key → retire stale rows → record stat
+  ↓
+Repeat until EOF
+  ├─ Read up to 1 MiB and update the BLAKE3 file hash
+  ├─ Feed GearChunker
+  └─ Stage batches of up to 1,024 chunks or 64 MiB
+  ↓
+Compare final stat with the initial stat
+  ├─ Changed → retire provisional rows and return an error
+  └─ Stable  → adopt_staged_file under final hash → record path
+                 ↓
+               Return hash, size, chunk sequence and index stat
 ```
 
 The chunker and file hasher are fed from the same read loop. CDC chunks are
 flushed to staging in bounded batches, and progress counters are updated from
-the same stream. The staging schema keys rows by file hash, so the stream first
+the same stream.
+
+The staging schema keys rows by file hash, so the stream first
 writes under a provisional key and then calls `StagingArea::adopt_staged_file`
 once the final Blake3 file hash is known.
+
 Because the provisional key is retired before streaming begins, the stream uses
 the retired-file staging path to avoid a redundant pending-position probe for
 each flush batch while keeping the general `stage_chunks_batch` stale-position
@@ -172,29 +155,22 @@ bounded chunk batch, staging selects exactly one authority in this order:
 SQLite owns the claim and `prepared_payload_chunks.chunk_hash` is unique, so
 parallel files and later adds cannot assign the same chunk to different local
 xorbs. Only the claim winner feeds its builder. Other recipe occurrences wait
-for and then lease the winner's placement. The coordination is disk-backed and
+for and then lease the winner's placement.
+
+The coordination is disk-backed and
 batch-bounded; it does not require a repository-sized in-memory hash map.
 Direct preparation classifies up to 64 MiB per remote-index query. Files still
 chunk and classify concurrently, while prepared-payload promotion is serialized
 within the add preparation to avoid competing durability flushes on one disk.
 
-```mermaid
-flowchart LR
-    chunks[verified recipe occurrences]
-    remote{committed remote proof?}
-    prepared{sealed prepared placement?}
-    segment{verified segment payload?}
-    claim[atomic preparation claim]
-    pack[claim winner packs once]
-    normalize[(normalized v1 authority rows)]
-
-    chunks --> remote
-    remote -- yes --> normalize
-    remote -- no --> prepared
-    prepared -- yes --> normalize
-    prepared -- no --> segment
-    segment -- yes --> normalize
-    segment -- no --> claim --> pack --> normalize
+```text
+For each verified occurrence, take the first available proof
+  1. Committed remote chunk
+  2. Sealed prepared placement
+  3. Verified segment payload
+  4. Otherwise claim preparation atomically. The winner packs once.
+                         ↓
+                Normalized v1 authority rows
 ```
 
 Remote lookup is opportunistic. Failure to open or query the remote never
@@ -207,14 +183,18 @@ Capsule pushes publish chunk hints into the same shared database after ref
 visibility. Their head/source keys are separate from the released manifest
 receipt keys. A source assertion carries the whole-xorb catalog digest and an
 origin receipt captured from the verified PUT or GET; the receipt's payload
-digest remains distinct. Readers batch requested chunks, authenticate the
+digest remains distinct.
+
+Readers batch requested chunks, authenticate the
 source repository's current paged catalog, check each exact chunk position and
 size, then verify canonical origin identity. An absent source or changed
 physical descriptor cannot turn an index hint into authority.
 
 Each capsule placement is also stored under its immutable placement digest.
 Staged recipes retain that digest and the origin proof ID, so replacing a shared
-chunk head does not erase an add's chosen assertion. Capsule push re-reads those
+chunk head does not erase an add's chosen assertion.
+
+Capsule push re-reads those
 exact records, revalidates the source shard, and requires the recorded physical
 origin identity before adopting remote-only chunks. Warm payload/index caches
 cannot substitute for that identity check. The proof session is read-only and
@@ -247,14 +227,20 @@ valid proof and cause unnecessary local payload preparation.
 Successful proof-backed candidates and confirmed remote misses are retained in
 a bounded SQLite cache under the user's Crab cache. Persisting misses avoids
 repeating remote-index reads for newly-seen chunks across `crab add`
-invocations. A negative can become stale after another client pushes the
+invocations.
+
+A negative can become stale after another client pushes the
 chunk, so it expires after five minutes in both SQLite and memory; promotion
-preserves the original observation time. Transactional row accounting and
+preserves the original observation time.
+
+Transactional row accounting and
 eviction enforce the combined two-million-entry limit across process restarts
 and concurrent writers, without full-table counts on the add hot path.
+
 After a successful local push, published shard membership invalidates matching
 negative entries, so the next add can reuse newly committed remote chunks
 without waiting for the TTL. Invalidation never publishes pre-CAS authority.
+
 An expired or stale miss otherwise only causes local
 repacking; push still revalidates every positive placement and origin proof.
 Cache failures, stale entries, and evictions are advisory misses; they cannot
@@ -287,6 +273,7 @@ Before staging, same-size candidates with matching bounded
 head/middle/tail fingerprints are grouped as possible duplicates. A later path
 is fully Blake3-hashed, and only if its final hash and size match the
 representative does `crab add` reuse the representative's staged chunk layout.
+
 Duplicate candidates are queued behind only their representative, so they can
 start as soon as the representative finishes instead of waiting for unrelated
 files. Fingerprints are scheduling hints, not identity proof.
@@ -300,7 +287,9 @@ reclaims only globally unleased payloads.
 
 Capsule publication adopts a complete prepared xorb only when every chunk is
 selected for the push and still unresolved. Mixed sources are repacked using
-only missing chunks, retaining committed placements for reused bytes. The shared
+only missing chunks, retaining committed placements for reused bytes.
+
+The shared
 staging read plan groups residual requests across files by source, verifies each
 prepared body once, and yields bounded decoded batches. Compression runs off the
 async worker. Ordered recipe occurrences still produce complete file terms;
@@ -344,24 +333,35 @@ Worker durations can exceed wall time because files execute concurrently.
 Independent `crab add` processes queue for up to 30 minutes on the staging
 flock. A later process does not fail merely because an earlier large add is
 still preparing or publishing, and rechecks Git's index after ownership so it
-does not repeat work the preceding process just published. After verified
+does not repeat work the preceding process just published.
+
+After verified
 content and its pointer are published, add records a per-worktree token in
 `.crab/worktrees/<identity>/add-validations-v1.sqlite`. The token binds raw Git
 path bytes, pointer OID and bytes, mode, exact filesystem stat, and full u64
-length. An exact token issued after a verified read can resolve Git's racy-stat
+length.
+
+An exact token issued after a verified read can resolve Git's racy-stat
 ambiguity. Without one, a racy entry takes one descriptor-safe full-file hash
 instead of repeating CDC and staging, then refreshes the row only after the
-content matches the current indexed pointer. Any other cache or token mismatch
+content matches the current indexed pointer.
+
+Any other cache or token mismatch
 also falls back to that full hash. Cache hits are disabled when high-resolution
 Unix change-time semantics are unavailable; those platforms retain the
-full-hash behavior. Successful hydrate, staging recovery, and verified sibling
+full-hash behavior.
+
+Successful hydrate, staging recovery, and verified sibling
 CoW publication seed the same token from the exact post-rename descriptor stat,
 so the first subsequent add does not reread content. A file or index pointer
 changed before token publication is rejected rather than inheriting the proof.
+
 For `--skip-git-add`, ordinary `git add` verifies the Git-provided stream
 against bounded pages of the retained recipe while buffering at most one
 expected chunk. An exact match promotes the recipe without CDC, payload reads,
-or chunk-index writes. On a mismatch, the filter reconstructs only the verified
+or chunk-index writes.
+
+On a mismatch, the filter reconstructs only the verified
 prefix from local chunk authority and continues the complete stream through the
 canonical CDC pipeline.
 
@@ -373,16 +373,12 @@ rules to the currently indexed `.gitattributes` blob and commits the metadata
 and pointer entries through the same index lock. Unrelated unstaged attribute
 edits remain in the worktree rather than being swept into the commit.
 
-```mermaid
-flowchart TD
-    entry[StagedEntry]
-    pointer[build Crab pointer with optional shard hint]
-    blob[gix Repository::write_blob]
-    collect[collect mode, oid, path]
-    batch[git update-index -z --index-info]
-    stat[populate Git stat cache]
-
-    entry --> pointer --> blob --> collect --> batch --> stat
+```text
+StagedEntry → Crab pointer with optional shard hint
+  ↓
+gix Repository::write_blob → collect mode, OID and path
+  ↓
+git update-index -z --index-info → populate Git stat cache
 ```
 
 Pointer blob creation is native: Crab opens the repository with `gix`, writes

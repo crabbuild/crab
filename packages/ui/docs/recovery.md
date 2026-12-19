@@ -4,16 +4,32 @@ Keep the browser tab open. Saved work belongs to the original account and
 target in that tab. Export anything you need before closing it. **Discarding
 local data cannot cancel a server write.**
 
-```text
-Edit → save exact request and ID → send
-         │                         ├─ confirmed → clear matching record
-         │                         └─ reply lost → keep original request
-         └─ storage failed → keep input available, block new submission
+## When the reply never arrives
+
+Suppose the server creates an issue just as the connection drops. The browser
+cannot tell whether the write succeeded. Retrying with a fresh request ID
+could create a second issue.
+
+```mermaid
+sequenceDiagram
+    participant UI as Issue form
+    participant Tab as Tab storage
+    participant API as Crab Server
+    UI->>Tab: Save request ID and exact body
+    UI->>API: Create issue
+    API--xUI: Reply lost
+    UI->>Tab: Restore after reload
+    Tab-->>UI: Original request, locked
+    Note over UI: Wait for manual retry
+    UI->>API: Same ID and body
+    API-->>UI: Confirm original issue
+    UI->>Tab: Clear matching submission
 ```
 
-A timeout, changed permission or late routing error can follow a successful
-write. Use the recovery control for that operation. Reload never authorizes
-automatic replay. Credential issuance has [separate rules](#credentials).
+If the initial save fails, keep the input available and block the send.
+A later permission error leaves the outcome uncertain. See the
+[interrupted submission tests](../tests/browser/issue-modal-recovery.e2e.ts).
+Credential issuance has [separate rules](#credentials).
 
 ## Request identity
 

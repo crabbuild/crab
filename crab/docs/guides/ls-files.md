@@ -1,10 +1,17 @@
 # crab ls-files
 
-List files tracked by crab with their hydration state.
+Run from the repository root. If `.gitattributes` contains no Crab
+patterns, the command can finish without printing a JSON envelope.
+
+```text
+Need paths only?       → --name-only
+Need file sizes?       → --size
+Filtering in a script? → --json → .data.files[]
+```
 
 ## Synopsis
 
-```
+```text
 crab ls-files [OPTIONS]
 ```
 
@@ -31,7 +38,7 @@ state, and their content identifiers.
 
 ### Default
 
-```
+```text
 abc1234567 p models/weights.bin
 def8901234 p models/embeddings.bin
 ---------- * data/train.csv
@@ -44,7 +51,7 @@ def8901234 p models/embeddings.bin
 
 ### With `--size`
 
-```
+```text
 abc1234567 p models/weights.bin (1.2 GB)
 def8901234 p models/embeddings.bin (800 MB)
 ---------- * data/train.csv (45.2 MB)
@@ -57,7 +64,7 @@ abbreviation.
 
 ### With `--name-only`
 
-```
+```text
 models/weights.bin
 models/embeddings.bin
 data/train.csv
@@ -77,7 +84,7 @@ data/train.csv
 
 ### With `--debug`
 
-```
+```text
 filepath: models/weights.bin
     size: 1288490188
  hydrated: false
@@ -107,7 +114,7 @@ crab ls-files --name-only
 ### JSON output for scripting
 
 ```bash
-crab ls-files --json | jq '.files[] | select(.hydrated == false) | .name'
+crab ls-files --json | jq -r '.data.files[] | select(.hydrated == false) | .name'
 ```
 
 ### Debug output

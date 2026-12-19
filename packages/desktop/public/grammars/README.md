@@ -1,29 +1,35 @@
-# Tree-sitter Grammar WASM Files
+# Tree-sitter grammars for Crab Desktop
 
-This directory holds pre-compiled tree-sitter grammar WASM files used by the
-symbol outline and breadcrumb features.
+The [language loader](../../src/lib/tree-sitter.ts) selects a WebAssembly
+grammar by file extension. The symbol outline and breadcrumbs use the
+parsed tree.
 
-## Required files
-
-- `tree-sitter-typescript.wasm` — TypeScript / JavaScript
-- `tree-sitter-python.wasm` — Python
-- `tree-sitter-rust.wasm` — Rust
-- `tree-sitter-go.wasm` — Go
-- `tree-sitter-java.wasm` — Java
-
-## How to obtain
-
-Grammar WASM files can be built from source using `tree-sitter-cli`:
-
-```bash
-npm install -g tree-sitter-cli
-
-# Example for TypeScript:
-git clone https://github.com/tree-sitter/tree-sitter-typescript
-cd tree-sitter-typescript/typescript
-tree-sitter build --wasm
-cp tree-sitter-typescript.wasm /path/to/crab-desktop/public/grammars/
+```text
+app.ts → TypeScript grammar → syntax tree → symbols
 ```
 
-Or download pre-built WASM files from the tree-sitter grammar releases on
-GitHub. Many grammars publish `.wasm` artifacts in their CI.
+## Match the loader paths
+
+| Language | File in `packages/desktop/public/grammars/` |
+| --- | --- |
+| TypeScript and JavaScript | `tree-sitter-typescript.wasm` |
+| Python | `tree-sitter-python.wasm` |
+| Rust | `tree-sitter-rust.wasm` |
+| Go | `tree-sitter-go.wasm` |
+| Java | `tree-sitter-java.wasm` |
+
+## Add a grammar
+
+Use a prebuilt WASM file from the grammar's release or build from source
+with `tree-sitter-cli`. For example, from a checkout of
+[tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript),
+run the following with the CLI installed.
+
+```sh
+cd typescript
+tree-sitter build --wasm
+```
+
+Copy the output into the directory above using the expected filename.
+Open a TypeScript file with a named function in the desktop app and
+check the symbol outline.

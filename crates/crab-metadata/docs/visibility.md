@@ -1,5 +1,19 @@
 # Checkpoint and run visibility
 
+Two branches can share a pack without sharing every object. Before reading
+an object for a ref, check membership in that ref's history.
+
+```text
+Stored objects     A   B   C
+main               A   B
+experiment         A       C
+```
+
+For a request limited to `main`, the location of C cannot establish
+permission to read it. A is shared. Follow [captured visibility](../src/capsule_protocol/captured_visibility.rs)
+and [its tests](../src/capsule_protocol/captured_visibility_tests.rs)
+to see how Crab keeps these decisions separate.
+
 ## Checkpoint membership
 
 Layered checkpoint visibility uses authenticated dictionary, ref-closure and

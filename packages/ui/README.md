@@ -15,10 +15,16 @@ npm run dev
 
 Open the URL Vite prints. With the Compose demo, visit `/crab/hello`.
 
-```text
-Development    Browser → Vite → /api, /auth → crab-server:8788
-Embedded       src/ → npm run build → dist/ → cargo build → crab-server
-```
+![Vite proxies API and sign-in requests during development. For deployment, the Rust build embeds the files in dist.](../../diagram/crab-server/ui-build.svg)
+
+**Try a first edit.** Open a plain Git file in the demo. Change
+`Download raw file` in [FileView](src/features/repository/files/index.tsx)
+and hover over the download button in the Vite tab. Its tooltip should change.
+The embedded page on port 8788 needs a rebuild and restart.
+
+To trace the request behind the toolbar, [follow one preview](docs/previews.md#follow-one-preview).
+
+### Sign in locally
 
 Vite preserves the browser's Host and Origin. For
 [local SSO](../../crates/crab-server/deploy/oidc/README.md), use matching URLs.
@@ -31,7 +37,14 @@ Vite preserves the browser's Host and Origin. For
 
 ## Checks
 
-Stop any dev server on port 5175 before running Playwright. It starts Vite
+For a first check, run the [API tests](src/lib/api.test.ts) from `packages/ui/`.
+They cover how paths become request URLs, including non-UTF-8 filenames.
+
+```sh
+npm test -- src/lib/api.test.ts
+```
+
+Stop any dev server on port 5175 before running Playwright. Playwright starts Vite
 and mocks HTTP per scenario for interaction and accessibility checks.
 
 ```sh

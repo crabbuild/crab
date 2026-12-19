@@ -1,24 +1,35 @@
 # Reconstruct and stream content
 
-Hydration can carry a caller-registered retained capture. Its read pin follows
-the shared Xet client through background source tasks, so cancellation cannot
-release remote dependencies while a worker still needs them. Closed or expired
-retention rejects new reconstruction, including warm cache hits; provider
-failures remain typed errors.
+Hydration turns a file pointer into bytes. Suppose a four-chunk file
+contains `abcdefghijklmnop`. Each chunk in this example holds four bytes.
 
-`retain_pointer_catalog` registers the catalog and claim under both GC barriers.
-Callers supply the authorized native store and keep the retention session alive
-through reader teardown. `acquire_pointer_retention` shares the capture path for
-issuer-owned leases that must renew across requests. It returns the exact view
-digest and native claim after the same barrier checks.
+```text
+Offset       0    4    8    12   16
+File         abcd efgh ijkl mnop
+Read [6,10)         gh ij
+Result       ghij
+```
 
-`load_retained_pointer_catalog` holds a read pin while verifying that the
-locally opened catalog matches the issuer's digest.
+The end offset is exclusive. Verify the full chunks `efgh` and `ijkl`,
+then return four bytes. This checks the range without proving the entire
+file hash. See [range tests](../src/hydrator/range_tests.rs).
 
-`ArtifactPointer` binds a selected Git pointer's hash and logical size to a
-captured catalog. `CapturedArtifact` prepares its retained stream using private
-staging for metadata. The caller keeps staging alive until the worker closes the
-lookup and releases the transfer.
+## Keep data available during a read
+
+A read pin keeps the captured data available to background workers. If the
+caller cancels, workers retain the pin until they finish. An expired or
+closed claim rejects new reads, even on cache hits. Preserve provider errors.
+
+| Operation | Responsibility |
+| --- | --- |
+| `retain_pointer_catalog` | Register the catalog and claim under both GC barriers using the authorized native store. |
+| `acquire_pointer_retention` | Return the exact view digest and native claim for a lease that the issuer renews across requests. |
+| `load_retained_pointer_catalog` | Hold a pin while comparing the locally opened catalog with the issuer's digest. |
+
+Keep the session alive through reader shutdown. `ArtifactPointer` binds
+the file hash and logical size to a catalog. `CapturedArtifact` uses private
+staging for metadata. Release staging only after the worker closes its
+lookup and finishes the transfer.
 
 ## Inspect chunk metadata
 

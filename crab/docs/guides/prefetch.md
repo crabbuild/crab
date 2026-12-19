@@ -5,10 +5,12 @@ hydration sets for CI and development workflows.
 
 ## Overview
 
-A lazy clone gives you pointer stubs instead of full content — great for speed,
-but your editor can't open a pointer. Prefetch profiles solve this: you declare
-which files should be hydrated automatically so the working tree is usable the
-moment a clone finishes.
+```text
+Lazy worktree
+  ├─ always profile → files needed by every collaborator
+  ├─ ci profile     → files for a build job
+  └─ dev profile    → files for local development
+```
 
 Profiles live in `crab.toml`, committed alongside the code. The
 special `always` profile is auto-hydrated on every clone and protected from
@@ -119,7 +121,7 @@ hydrating hundreds of files is fast.
 
 Requesting an unknown profile name produces a clear error:
 
-```
+```text
 error: prefetch profile 'staging' not found in crab.toml
   available profiles: always, ci, ml-train
 ```
@@ -148,7 +150,7 @@ crab clone crab://my-bucket/my-repo
 After the clone completes, the `always` profile is auto-hydrated by default.
 No extra flags required. The output shows what was hydrated:
 
-```
+```text
 Cloning into 'my-repo'...
 Configuring crab...
 Hydrating prefetch profile 'always'...
@@ -168,7 +170,7 @@ crab dehydrate --all
 Files matching the `always` profile are preserved. Everything else is
 dehydrated:
 
-```
+```text
 Dehydrating 42 files...
   models/weights.bin       1.2 GB → 128 B  ✓
   data/eval.safetensors    300 MB → 128 B  ✓

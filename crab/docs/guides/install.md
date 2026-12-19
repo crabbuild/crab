@@ -1,10 +1,12 @@
 # crab install / crab uninstall
 
-Install or remove the crab git drivers in git config.
+Register the Git drivers for your current checkout. Review the
+[filter](filter-process.md) and [diff driver](diff-driver.md) contracts
+before making the change global.
 
 ## Synopsis
 
-```
+```text
 crab install [OPTIONS]
 crab uninstall [OPTIONS]
 ```

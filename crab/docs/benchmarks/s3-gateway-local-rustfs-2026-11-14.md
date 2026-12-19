@@ -12,6 +12,11 @@ publication, and readback; no mock backend was used. Three isolated repository
 placements shared one local RustFS server. Two gateway processes used separate
 private caches. All task-owned listeners were stopped after verification.
 
+Compare [observed results](#observed-results) with the
+[gateway contract](../architecture/s3-gateway-contract.md#protocol-surface).
+The [client checks](#repeatable-api-client-and-checks) describe how
+to repeat the test.
+
 ## Failure found and corrected
 
 `GetObjectAttributes` accepted `StorageClass` in the requested attribute list

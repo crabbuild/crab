@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 392" role="img" aria-labelledby="title description">
+  <title id="title">What a repository read sees</title>
+  <desc id="description">The compacted checkpoint and the selected immutable runs form a captured view. It answers visibility and content questions separately.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="392" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">What a repository read sees</text>
+  <rect x="28" y="69" width="200" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="128" y="99">Compacted root</text>
+  <text class="note" x="128" y="123">Repository and epoch</text>
+  <path d="M228 105h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="276" y="69" width="204" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="378" y="99">Checkpoint</text>
+  <text class="note" x="378" y="123">Shared history</text>
+  <rect x="28" y="179" width="200" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="128" y="209">Ref heads</text>
+  <text class="note" x="128" y="233">Same epoch</text>
+  <path d="M228 215h43" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="276" y="179" width="204" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="378" y="209">Selected runs</text>
+  <text class="note" x="378" y="233">Newer changes</text>
+  <path d="M480 105H535V215H480" stroke="#94a3b8" stroke-width="2" fill="none"/>
+  <path d="M535 160H598" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="603" y="124" width="228" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="717" y="154">Captured view</text>
+  <text class="note" x="717" y="178">Fixed for this read</text>
+  <path d="M717 196V280H233V319" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M627 280V319" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="326" width="386" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="233" y="354">Which Git objects are visible?</text>
+  <rect x="442" y="326" width="370" height="44" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="627" y="354">Where are the file bytes?</text>
+</svg>

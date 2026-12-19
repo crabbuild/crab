@@ -6,13 +6,13 @@ for the formats and integrity checks that Crab uses.
 
 ## xet-core Crate Topology
 
-```
-git_xet                    ← the binary: git-xet CLI + LFS transfer agent
-  ├── xet_pkg (hf-xet)    ← high-level API: sessions, upload/download
-  │     ├── xet_data       ← data pipeline: chunking, dedup, xorb/shard I/O
-  │     │     └── xet_core_structures  ← format types: MerkleHash, Shard, Xorb
-  │     └── xet_client     ← CAS client: HTTP upload/download, auth tokens
-  └── xet_runtime          ← config, tracing, tokio runtime management
+```text
+git_xet                   CLI and LFS transfer agent
+  ├─ xet_pkg              sessions, upload and download
+  │   ├─ xet_data         chunking, deduplication and I/O
+  │   │   └─ xet_core_structures   MerkleHash, Shard, Xorb
+  │   └─ xet_client       HTTP requests and authentication
+  └─ xet_runtime          configuration, tracing and Tokio
 ```
 
 Key observations:
@@ -32,7 +32,6 @@ Key observations:
 - **xet_core_structures defines the wire formats.** `MerkleHash`,
   `MDBShardFile`, `SerializedXorbObject`, `MDBFileInfo` — these are the
   types that must match for format compatibility.
-
 
 -----
 
@@ -59,7 +58,7 @@ transfer agent.
 
 ### CLI Structure
 
-```
+```text
 git-xet install [--system|--local|--global] [--concurrency N]
 git-xet uninstall [--all|--system|--local]
 git-xet transfer          ← invoked by git-lfs, not by users
@@ -100,7 +99,7 @@ communicates over stdin/stdout using Line-Delimited JSON.
 
 The protocol has three phases:
 
-```
+```text
 Phase 1: Init
   git-lfs → agent:  {"event":"init","operation":"upload","remote":"origin","concurrent":true}
   agent → git-lfs:  {}                    (success)
@@ -124,7 +123,7 @@ Phase 3: Terminate
 
 The agent enforces valid state transitions:
 
-```
+```text
 PendingInit ──► InitedForUpload ──► Uploading ──► Uploading ──► ...
             └─► InitedForDownload ──► Downloading ──► Downloading ──► ...
 ```
@@ -173,7 +172,6 @@ This constraint applies equally to crab's LFS transfer agent.
 
 Source: `git_xet/src/app/xet_agent.rs` (see the comment block in `upload_one`)
 
-
 -----
 
 ## Authentication Architecture
@@ -183,7 +181,7 @@ Source: `git_xet/src/app/xet_agent.rs` (see the comment block in `upload_one`)
 git-xet resolves credentials in a strict priority order. This is one of the
 most well-designed parts of the codebase.
 
-```
+```text
 Priority 1: AccessMode check
   Read lfs.<url>.access from git config.
   If "none" → NoopCredentialHelper (public repo, no auth needed).
@@ -280,7 +278,7 @@ chunks (typically ~4 MB), never fully buffered.
 
 ### Pipeline Stages
 
-```
+```text
 File bytes (streaming)
     │
     ▼
@@ -337,7 +335,6 @@ File bytes (streaming)
 The pipeline is designed so that chunking, dedup, serialization, and upload
 can all overlap. A file's first xorb can be uploading while its later chunks
 are still being deduped.
-
 
 -----
 
@@ -534,7 +531,6 @@ classification:
   classification time. The effect is similar but the dedup decision
   happens at a different stage.
 
-
 -----
 
 ## Defragmentation Prevention
@@ -544,7 +540,7 @@ classification:
 Aggressive dedup can create file reconstruction info with hundreds of tiny
 references to different xorbs. Example:
 
-```
+```text
 File: model.bin (1 GB)
 Without defrag prevention:
   segment 1: xorb_A chunks 0-3    (256 KB)
@@ -577,7 +573,7 @@ chunks-per-range (CPR):
 The algorithm uses **hysteresis** to avoid oscillating between dedup and
 no-dedup states:
 
-```
+```text
 if CPR < min_chunks_per_range (or hysteresis-adjusted threshold):
     if proposed_dedup_range_size < current CPR:
         REJECT dedup (the small match would worsen fragmentation)
@@ -762,7 +758,7 @@ Each shard contains:
 
 ### Shard Lifecycle
 
-```
+```text
 During upload session:
   ├─ add_xorb_block()              → records xorb metadata
   ├─ add_file_reconstruction_info() → records file → chunk mapping
@@ -825,7 +821,6 @@ and enables skipping re-upload of already-uploaded data.
 Currently, crab's push does HEAD checks for xorb existence (step 6 in
 the push pipeline), which achieves a similar effect but requires N HEAD
 requests on resume. The staged-shard approach avoids these network calls.
-
 
 -----
 
@@ -946,7 +941,7 @@ When provided or computed, the SHA-256 is stored in the shard's
 
 crab uses a different pointer format:
 
-```
+```text
 version https://crab.build/spec/v1
 file-hash 7c1f2a3b...
 size 10737418240
