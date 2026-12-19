@@ -2020,6 +2020,8 @@ interface AboutData {
 }
 
 function GeneralSection() {
+  const user = useUserSettings();
+  const userScope = useContext(SettingsEditorContext) === "user";
   const { update, reset } = useSettingsEditor();
   const [data, setData] = useState<AboutData | null>(null);
   const [aboutErr, setAboutErr] = useState<string | null>(null);
@@ -2111,6 +2113,15 @@ function GeneralSection() {
           standard git.
         </div>
       </SubSection>
+
+      {userScope && <SubSection title="Desktop integration">
+        <Row label="Keep Crab in the tray" hint="Closing the window hides it and keeps sessions running. Choose Quit Crab from the tray to exit.">
+          <Toggle checked={user.settings.keepInTray} onChange={v => user.update("keepInTray", v)} />
+        </Row>
+        <Row label="Global shortcuts" hint="Open Crab Mini with Cmd/Ctrl + Shift + Space and toggle Quick Terminal with Ctrl + Alt + J from other apps.">
+          <Toggle checked={user.settings.globalShortcuts} onChange={v => user.update("globalShortcuts", v)} />
+        </Row>
+      </SubSection>}
 
       {/* Keyboard Shortcuts */}
       <SubSection title="Keyboard Shortcuts">

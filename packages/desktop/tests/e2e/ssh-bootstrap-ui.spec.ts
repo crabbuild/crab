@@ -1,6 +1,6 @@
 import { desktopApp } from "./native-app";
 import { test, expect } from "@playwright/test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, ftruncateSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -124,6 +124,26 @@ test("desktop SSH connection opens and reads a real logical large file through t
     expect(recoveredCapabilities).toMatchObject({ canMaterialize: true, canHydrate: false });
     expect(readFileSync(path.join(source, cancelledFile))).toEqual(cancelledPointer);
     await page.screenshot({ path: test.info().outputPath("ssh-native-recovered-reader.png") });
+    const toggle = () => page.evaluate(() => window.dispatchEvent(new CustomEvent("crab:launcher", { detail: "quick" })));
+    const terminal = page.getByLabel("Terminal page", { exact: true });
+    await toggle();
+    const screen = terminal.locator("canvas:visible").first();
+    await screen.click({ timeout: 15000 });
+    await page.keyboard.type("export CRAB_TEST_SESSION=$$");
+    await page.keyboard.press("Enter");
+    await toggle();
+    await expect(terminal).toBeHidden();
+    await toggle();
+    await screen.click();
+    await page.keyboard.type('test "$CRAB_TEST_SESSION" = "$$" && pwd > quick-proof.txt');
+    await page.keyboard.press("Enter");
+    const proof = path.join(source, "quick-proof.txt");
+    await expect.poll(() => existsSync(proof)).toBe(true);
+    expect(readFileSync(proof, "utf8").trim()).toBe(source);
+    await page.keyboard.type("exit");
+    await page.keyboard.press("Enter");
+    await toggle();
+    await expect(terminal).toBeHidden();
     const paths = await application.evaluate(({ app }) => ({ userData: app.getPath("userData") }));
     expect(realpathSync(paths.userData)).toBe(realpathSync(profile));
     const saved = JSON.parse(readFileSync(path.join(profile, "ssh-profiles.json"), "utf8")) as Array<{ id: string }>;
@@ -143,6 +163,10 @@ test("desktop SSH connection opens and reads a real logical large file through t
       await application.close();
     }
     await fixture.close();
+    // A failed assertion may leave a detached shell. Only address this
+    // fixture's socket, never the desktop user's tmux server.
+    const socket = path.join(root, "tmux-" + process.getuid?.(), "crab-desktop");
+    if (existsSync(socket)) spawnSync("tmux", ["-S", socket, "kill-server"]);
     writeFileSync(test.info().outputPath("observed-native-requests.json"), JSON.stringify(fixture.requests, null, 2));
     writeFileSync(test.info().outputPath("application-stderr.log"), stderr);
     rmSync(root, { recursive: true, force: true });

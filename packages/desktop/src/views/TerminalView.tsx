@@ -1,3 +1,4 @@
+import { parseRepoId } from "../../services/ssh-types";
 import { terminalSnapshot } from "../../services/terminal-snapshot";
 import { tabVariants } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -973,7 +974,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
       spawningRef.current = true;
-      void spawnTab(activeLeaf.id).finally(() => {
+      const remote = parseRepoId(repo.repo_id);
+      const start = remote ? spawnSshTab(remote.profileId, repo.label, remote.remotePath) : spawnTab(activeLeaf.id);
+      void start.finally(() => {
         spawningRef.current = false;
       });
     }
@@ -983,18 +986,18 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   // A top-bar launch owns the initial tab. Wait for layout recovery so a late
   // restore cannot discard the requested session or open a second shell.
   useEffect(() => {
-    if (!startupRequest || !visible || !initialRestoreComplete) return;
+    if (!startupRequest || !visible || !initialRestoreComplete || (startupRequest.preferDaemon && ptyModeLoading)) return;
     const leaf = findLeaf(splitTreeRef.current, activePaneId) ?? getAllLeaves(splitTreeRef.current)[0];
     if (!leaf) return;
     spawningRef.current = true;
     void spawnTab(leaf.id, undefined, {
       name: startupRequest.name, shell: "", cwd: startupRequest.cwd ?? repo.path,
       env: startupRequest.env, startupCommand: startupRequest.command,
-    }).finally(() => { spawningRef.current = false; });
+    }, startupRequest.preferDaemon && !daemonUnavailable ? "daemon" : undefined).finally(() => { spawningRef.current = false; });
     onStartupRequestHandled?.();
     // Only a new request or completed restore should trigger a launch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startupRequest, visible, initialRestoreComplete]);
+  }, [startupRequest, visible, initialRestoreComplete, ptyModeLoading]);
 
   // App queues this request until the active global terminal has mounted.
   // Hidden repository terminals must never consume another terminal's request.
@@ -1195,6 +1198,19 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       });
     }
   }
+
+  useEffect(() => {
+    const tabs = getAllLeaves(splitTree).flatMap(leaf => leaf.tabs.map(tab => {
+      const badge = tabBadges.get(tab.id);
+      const detail = badge ? repo.label + (badge === "success" ? " · Done" : " · Failed") : repo.label;
+      return ["tab:" + tab.id, tab.presetName || tab.title, detail];
+    }));
+    window.dispatchEvent(new CustomEvent("crab:terminal-list", { detail: { repoId: repo.repo_id, tabs } }));
+  }, [splitTree, tabBadges, repo.repo_id, repo.label]);
+
+  useEffect(() => () => {
+    window.dispatchEvent(new CustomEvent("crab:terminal-list", { detail: { repoId: repo.repo_id, tabs: [] } }));
+  }, [repo.repo_id]);
 
   function focusOpenTab(tabId: string) {
     const leaf = findLeafByTab(splitTreeRef.current, tabId);

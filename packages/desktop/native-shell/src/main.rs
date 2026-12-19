@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod launcher;
+
 use std::env;
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
@@ -57,9 +59,9 @@ fn Desktop() -> impl IntoElement {
     app_window()
         .id("main")
         .attributes(attributes)
-        .on_close_press(move |_| request())
         .content(move || {
             let window = current_window();
+            let launcher = launcher::Launcher::install(web, request);
             let reopen = window.clone();
             on_reopen(move || reopen.focus());
             let target = window.clone();
@@ -119,6 +121,7 @@ fn Desktop() -> impl IntoElement {
                         edges.set(bounds);
                         return;
                     }
+                    if launcher.message(message) { return; }
                     if message == "focus" {
                         window.focus();
                         return;

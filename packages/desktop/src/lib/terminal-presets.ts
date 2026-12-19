@@ -48,6 +48,15 @@ export interface StartupCommand {
   subOptions?: SubOption[];
   /** Identifier for host-resolved CLI launches. Custom shell commands omit it. */
   agentType?: string;
+  preferDaemon?: boolean;
+}
+
+export async function preparePreset(command: StartupCommand, value?: string): Promise<StartupCommand> {
+  if (!command.agentType) return command;
+  const args = command.command.trim().split(/\s+/).slice(1);
+  if (value !== undefined) args.push(value);
+  const prepared = await window.crab.termAgentCommand(command.agentType, args);
+  return { ...command, command: prepared.command, env: { ...command.env, ...prepared.env } };
 }
 
 /** Combine saved preset options with the current host's installed or configured agents. */

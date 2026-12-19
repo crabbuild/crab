@@ -1,9 +1,11 @@
 import { ApplicationDialogs } from "@/components/ApplicationDialogs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AgentWorktree } from "./components/AgentWorktree";
+import { useDesktopLauncher } from "./hooks/useDesktopLauncher";
 import { CommandPalette } from "./components/CommandPalette";
 import { EmptyState } from "./components/EmptyState";
 import { ProgressDrawer } from "./components/ProgressDrawer";
-import { RepoDetail } from "./components/RepoDetail";
+import { RepoDetail, type RepoStatus } from "./components/RepoDetail";
 import { Sidebar } from "./components/Sidebar";
 import { TelemetryOptInModal } from "./components/TelemetryOptInModal";
 import { TerminalKeepAlive, TerminalKeepAliveHandle } from "./components/TerminalKeepAlive";
@@ -149,7 +151,6 @@ function Shell() {
   });
 
   const [terminalRepoId, setTerminalRepoId] = useState<string | null>(null);
-  const terminalActive = active != null && terminalRepoId === active.repo_id;
   const [terminalActivated, setTerminalActivated] = useState(false);
   const [startup, setStartup] = useState<{ repoId: string; preset: StartupCommand } | null>(null);
   const [sshTerminalRequest, setSshTerminalRequest] = useState<SshTerminalRequest | null>(null);
@@ -340,15 +341,8 @@ function Shell() {
   // Command palette state + global keyboard shortcuts.
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Fetch current branch for command palette context.
-  const [paletteBranch, setPaletteBranch] = useState("");
-  useEffect(() => {
-    if (!active || active.deferred) { setPaletteBranch(""); return; }
-    rpc.listRefs(active.repo_id, { kinds: ["branch"] }).then((r) => {
-      const head = r.refs.find((ref) => ref.is_head && ref.kind === "branch");
-      setPaletteBranch(head?.name ?? "");
-    }).catch(() => setPaletteBranch(""));
-  }, [active?.repo_id, active?.deferred]);
+  const [repoStatus, setRepoStatus] = useState<RepoStatus | null>(null);
+  const status = repoStatus?.repoId === active?.repo_id ? repoStatus : null;
 
   // Track whether the Changes view is active (for Cmd+Enter shortcut).
   const [changesViewFocused, setChangesViewFocused] = useState(false);
@@ -363,20 +357,21 @@ function Shell() {
   }, []);
 
   // Register all command palette keyboard shortcuts.
+  const context = {
+    repoId: active?.repo_id ?? "",
+    repoPath: active?.path,
+    fileTransfers,
+    currentBranch: status?.currentBranch ?? "",
+    upstream: status?.upstream ?? null,
+    ahead: status?.ahead ?? 0,
+    behind: status?.behind ?? 0,
+    dirtyCount: status?.dirtyCount ?? 0,
+    hasStagedChanges: status?.hasStagedChanges ?? false,
+    activeOperation: null,
+    forgeProvider: active?.forge_provider ?? null,
+  };
   useCommandPaletteShortcuts({
-    context: {
-      repoId: active?.repo_id ?? "",
-      repoPath: active?.path,
-      fileTransfers,
-      currentBranch: paletteBranch,
-      upstream: null,
-      ahead: 0,
-      behind: 0,
-      dirtyCount: 0,
-      hasStagedChanges: false,
-      activeOperation: null,
-      forgeProvider: active?.forge_provider ?? null,
-    },
+    context,
     onOpenPalette: () => setPaletteOpen(true),
     isChangesViewFocused: changesViewFocused,
   });
@@ -488,13 +483,13 @@ function Shell() {
     };
   }, [openTerminal]);
 
-  const [notificationRepo, setNotificationRepo] = useState<string | null>(null);
+  const [terminalTarget, setTerminalTarget] = useState<string | null>(null);
   useEffect(() => {
     const activate = (event: Event) => {
       const repo_id = (event as CustomEvent<string>).detail;
       if (!state.repos.some(repo => repo.repo_id === repo_id)) return;
       dispatch({ type: "set-active", repo_id });
-      setNotificationRepo(repo_id);
+      setTerminalTarget(repo_id);
     };
     const failed = () => publishToast({ kind: "error", title: "Could not reveal the selected file" });
     window.addEventListener("crab:show-terminal-repo", activate);
@@ -507,11 +502,11 @@ function Shell() {
 
   // Wait for the target RepoDetail to mount its terminal listener.
   useEffect(() => {
-    if (notificationRepo && notificationRepo === active?.repo_id) {
+    if (terminalTarget && terminalTarget === active?.repo_id) {
       openTerminal();
-      setNotificationRepo(null);
+      setTerminalTarget(null);
     }
-  }, [active, notificationRepo, openTerminal]);
+  }, [active, terminalTarget, openTerminal]);
 
   // Evict repos from terminal keep-alive when they're removed from the store.
   // Skip eviction during workspace switches — the suspend/resume flow handles that.
@@ -551,6 +546,17 @@ function Shell() {
     nav.navigate({ ...entry, repoPath: entry.repoPath ?? activeWorkspaceRelativePath });
   }, [nav, activeWorkspaceRelativePath]);
 
+  function launchTerminal(repoId: string, preset: StartupCommand | null) {
+    if (preset) setStartup({ repoId, preset });
+    setTerminalTarget(repoId);
+  }
+  const launcher = useDesktopLauncher(context, view => handleNavigate({ view }), () => setDrawerOpen(true), launchTerminal);
+  const terminalActive = active != null && (launcher.quick || terminalRepoId === active.repo_id);
+
+  useEffect(() => {
+    if (launcher.quick) setTerminalActivated(true);
+  }, [launcher.quick]);
+
   const handleBack = useCallback(() => {
     nav.back();
   }, [nav]);
@@ -575,6 +581,7 @@ function Shell() {
   return (
     <div className={`flex h-full w-full flex-col bg-background text-foreground ${showActivityBar ? "[--activity-bar-width:3rem]" : "[--activity-bar-width:0px]"}`}>
       <TopBar
+        quick={launcher.quick}
         repoSidebarOpen={repoSidebarOpen}
         onExpandRepoSidebar={() => setRepoSidebarOpen(true)}
         activeRepo={active}
@@ -602,7 +609,7 @@ function Shell() {
           TopBar dropdown. The tab-bar-activate action still tracks
           recently accessed repos for ⌘1–⌘9 shortcuts. */}
       <div className="flex min-h-0 flex-1">
-        {repoSidebarOpen && (
+        {repoSidebarOpen && !launcher.quick && (
           <Sidebar onCollapse={() => setRepoSidebarOpen(false)} onOpenSettings={() => handleNavigate({ view: "settings" })} />
         )}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -610,6 +617,8 @@ function Shell() {
             <RepoDetail
               key={active.repo_id}
               repo={active}
+              obscured={launcher.quick}
+              onStatus={setRepoStatus}
               restoreEntry={nav.restoreEntry}
               onNavigate={handleViewChanged}
             />
@@ -624,8 +633,8 @@ function Shell() {
           )}
           {/* Share the rail width with WorkspaceShell; keep one host mounted
               across page and repository changes so PTYs are never recreated. */}
-          <section aria-label="Terminal page" className={terminalActive ? "absolute inset-y-0 right-0 left-[var(--activity-bar-width)] flex min-h-0 bg-background" : "hidden"}>
-            {terminalActivated && (
+          <section aria-label="Terminal page" className={terminalActive ? "absolute inset-y-0 right-0 flex min-h-0 bg-background " + (launcher.quick ? "left-0" : "left-[var(--activity-bar-width)]") : "hidden"}>
+            {(terminalActivated || launcher.quick) && (
               <TerminalKeepAlive
                 ref={terminalKeepAliveRef}
                 repos={state.repos}
@@ -640,25 +649,20 @@ function Shell() {
           </section>
         </main>
       </div>
+      {launcher.worktree && active && (
+        <AgentWorktree key={active.repo_id} repo={active} onClose={launcher.closeWorktree}
+          onLaunch={(repoId, preset) => {
+            launcher.closeWorktree();
+            launchTerminal(repoId, preset);
+          }} />
+      )}
       <ProgressDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
       <TelemetryOptInModal />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         repoId={active?.repo_id ?? ""}
-        context={{
-          repoId: active?.repo_id ?? "",
-          repoPath: active?.path,
-          fileTransfers,
-          currentBranch: paletteBranch,
-          upstream: null,
-          ahead: 0,
-          behind: 0,
-          dirtyCount: 0,
-          hasStagedChanges: false,
-          activeOperation: null,
-          forgeProvider: active?.forge_provider ?? null,
-        }}
+        context={context}
       />
       <ToastManager />
       <ApplicationDialogs />

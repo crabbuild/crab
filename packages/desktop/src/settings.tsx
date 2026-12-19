@@ -69,6 +69,8 @@ export interface Settings {
 
   // Logs / diagnostics
   maxLogLines: 1000 | 2000 | 5000 | 10000;
+  keepInTray: boolean;
+  globalShortcuts: boolean;
   openDevtoolsOnLaunch: boolean;
   agentLogLevel: "off" | "info" | "debug" | "trace";
 
@@ -149,6 +151,8 @@ export const DEFAULT_SETTINGS: Settings = {
   heapCapMb: 1024,
 
   maxLogLines: 2000,
+  keepInTray: false,
+  globalShortcuts: false,
   openDevtoolsOnLaunch: false,
   agentLogLevel: "info",
 

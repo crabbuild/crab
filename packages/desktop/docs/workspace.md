@@ -20,6 +20,32 @@ Diagnostics** at the bottom of the rail for Health & Diagnostics.
 Branches and Worktrees keep separate sidebars and selections. Forge discovery
 probes Git network remotes only. Local, file and object-store URLs skip it.
 
+## Crab Mini and Quick Terminal
+
+Open **Crab Mini** from the title bar or tray. Type two or more characters
+to search loaded file paths, local branches and the latest 40 local commits.
+Use ↑/↓ and Enter to open a result. Pull, push and large hydration jobs ask for confirmation.
+
+Under **Settings → General**, enable global shortcuts to use **Cmd/Ctrl+Shift+Space**
+for Mini and **Ctrl+Alt+J** for Quick Terminal. The title bar remains available
+if the desktop environment reserves a shortcut or lacks a tray.
+
+Quick Terminal uses the current window and sessions. Toggle it again to
+restore the workspace or hide it if summoned from another app. SSH terminals
+require tmux on the remote host. Enable **Keep Crab in the tray** to keep the
+app and sessions running when closing the workspace. Use **Quit Crab** to exit.
+
+## Run CLI agents in parallel
+
+1. Open a local checkout and select **Git → Worktrees → New worktree with agent**.
+2. Name a new branch and select an installed CLI, a preset or a shell.
+3. Check the sibling path and choose **Create and launch**. Repeat from the
+   original checkout for another task. Large files stay as pointers.
+4. Switch sessions in Mini or the tray. Review edits in **Git → Changes**.
+   Stop the CLI and save any work before removing a checkout from **Worktrees**.
+
+Worktrees separate files and indexes but share Git history and user permissions.
+
 ## Crab Server as a Git remote
 
 Desktop works in a local checkout. Open an existing folder or choose **Clone

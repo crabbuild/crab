@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -60,8 +60,19 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   writeFileSync(path.join(profile, "../ssh-profiles.json"), JSON.stringify([
     { id: "work", label: "Work", host: "example.invalid", username: "test", authMethod: { type: "agent" } },
   ]));
+  const agentSettings = path.join(root, "cli-settings.json");
+  if (platform !== "win") {
+    // Owned local CLI executables keep both sessions alive until addressed.
+    const configs = {};
+    for (const id of ["claude-code", "codex"]) {
+      const binaryPath = path.join(root, id);
+      writeFileSync(binaryPath, '#!/bin/sh\npwd > started.txt\nread -r line\nprintf "%s\\n" "$line" > finished.txt\n', { mode: 0o755 });
+      configs[id] = { binaryPath };
+    }
+    writeFileSync(agentSettings, JSON.stringify({ orchestratorAgentConfigs: configs }));
+  }
   const env = {
-    ...process.env, APPDATA: root, XDG_CONFIG_HOME: root, HOME: root, USERPROFILE: root, CRAB_CACHE_DIR: path.join(root, "cache"),
+    ...process.env, CRAB_DESKTOP_SETTINGS_PATH: agentSettings, APPDATA: root, XDG_CONFIG_HOME: root, HOME: root, USERPROFILE: root, CRAB_CACHE_DIR: path.join(root, "cache"),
     GIT_CONFIG_GLOBAL: path.join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1", CRAB_PTY_MODE: "in-process",
   };
   const git = (...args) => execFileSync(path.join(resources, "agent/git/bin/git" + extension), args,
@@ -72,6 +83,15 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   writeFileSync(path.join(repo, "sample.pdf"), samplePdf());
   git("add", ".");
   git("-c", "user.name=Crab", "-c", "user.email=crab@example.invalid", "commit", "-qm", "Initial");
+
+  const remote = path.join(root, "upstream.git");
+  git("clone", "--bare", "-q", repo, remote);
+  git("remote", "add", "origin", remote);
+  git("config", "branch.main.remote", "origin");
+  git("config", "branch.main.merge", "refs/heads/main");
+  const identity = ["-c", "user.name=Crab", "-c", "user.email=crab@example.invalid"];
+  const incoming = git("-C", remote, ...identity, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Incoming");
+  git("-C", remote, "update-ref", "refs/heads/main", incoming);
 
   service = spawn(path.join(resources, "node" + extension), [
     path.join(resources, "dist-services/main.cjs"), executable, profile,
@@ -173,6 +193,61 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   }
   const agents = await page.evaluate(async () => (await window.crab.termAgentList()).map(agent => agent.binary));
   assert.ok(agents.includes("claude") && agents.includes("codex"));
+  const action = detail => page.evaluate(value => window.dispatchEvent(new CustomEvent("crab:launcher", { detail: value })), detail);
+  const items = () => page.evaluate(() => JSON.parse(window.shellMessages.filter(m => m.startsWith("catalog:")).at(-1).slice(8))[1]);
+  await page.getByRole("button", { name: "Crab Mini", exact: true }).click();
+  assert.ok(await page.evaluate(() => window.shellMessages.includes("mini")));
+  await action("mini-open");
+  if (platform !== "win") {
+    await expect.poll(async () => (await items()).some(([id]) => id === "preset:builtin-codex")).toBe(true);
+  }
+  const search = async (query, id) => {
+    await action("search:" + query);
+    await expect.poll(() => page.evaluate(([query, id]) => {
+      const message = window.shellMessages.filter(m => m.startsWith("results:")).at(-1);
+      if (!message) return false;
+      const [needle, rows] = JSON.parse(message.slice(8));
+      return needle === query && rows.some(row => row[0] === id);
+    }, [query, id])).toBe(true);
+  };
+  await search("initial", "commit:" + git("rev-parse", "HEAD"));
+  await search("main", "branch:main");
+  await search("EXAMPLE", "file:example.txt");
+  await action("file:example.txt");
+  await action("mini-close");
+  await expect(terminalPage).toBeHidden();
+  await expect(page.getByText("Hello Crab", { exact: false }).first()).toBeVisible();
+  await action("git.fetch");
+  await expect.poll(() => git("for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main")).toBe(incoming);
+  assert.notEqual(git("rev-parse", "HEAD"), incoming);
+  const confirm = page.getByRole("alertdialog").getByRole("button", { name: "Confirm" });
+  await action("git.pull");
+  await confirm.click({ timeout: 5000 });
+  await expect.poll(() => git("rev-parse", "HEAD")).toBe(incoming);
+  git(...identity, "commit", "--allow-empty", "-qm", "Outgoing");
+  await action("git.push");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click({ timeout: 5000 });
+  assert.equal(git("-C", remote, "rev-parse", "main"), incoming);
+  await action("git.push");
+  await confirm.click({ timeout: 5000 });
+  await expect.poll(() => git("-C", remote, "rev-parse", "main")).toBe(git("rev-parse", "HEAD"));
+  await action("quick");
+  await expect(terminalPage).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Primary", exact: true })).toBeHidden();
+  await screen.click();
+  await page.keyboard.type("echo quick > quick.txt");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => existsSync(path.join(repo, "quick.txt"))).toBe(true);
+  const originalTabs = (await items()).filter(([id]) => id.startsWith("tab:"));
+  assert.ok(originalTabs.length);
+  await action("quick");
+  await expect(terminalPage).toBeHidden();
+  assert.deepEqual(await page.evaluate(() => window.shellMessages.filter(m => ["compact", "dismiss"].includes(m))), ["compact", "dismiss"]);
+  await action("quick");
+  await expect(terminalPage).toBeVisible();
+  assert.deepEqual((await items()).filter(([id]) => id.startsWith("tab:")).map(([id]) => id), originalTabs.map(([id]) => id));
+  await page.getByRole("button", { name: "Restore workspace" }).click();
+  await expect(terminalPage).toBeHidden();
   const id = await page.evaluate(async cwd => {
     const terminal = await window.crab.termSpawn({ cwd, sessionType: "in-process" });
     await window.crab.termWrite(terminal.id, "echo working > shell-proof.txt\r");
@@ -183,4 +258,43 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   assert.match(readFileSync(path.join(repo, "shell-proof.txt"), "utf8"), /working/);
   await page.evaluate(() => window.crab.rpc("git_add_paths", { repo_id: "smoke", paths: ["shell-proof.txt"] }));
   assert.equal(git("diff", "--cached", "--name-only"), "shell-proof.txt");
+  if (platform !== "win") {
+    const tasks = [["one", "Claude Code"], ["two", "OpenAI Codex"]];
+    for (const [branch, cli] of tasks) {
+      await action("repo:smoke");
+      await expect.poll(async () => (await items()).some(([id]) => id === "worktree")).toBe(true);
+      await action("worktree");
+      await page.getByLabel("New branch", { exact: true }).fill(branch, { timeout: 5000 });
+      await page.getByRole("button", { name: "Choose worktree CLI" }).click();
+      await page.getByRole("menuitem", { name: cli, exact: true }).press("ArrowRight");
+      await page.getByRole("menuitem", { name: new RegExp("^Launch " + cli) }).press("Enter");
+      await page.getByRole("button", { name: "Create and launch " + cli }).click();
+      const checkout = repo + "-" + branch;
+      await expect.poll(async () => {
+        const error = await page.getByRole("dialog").getByRole("alert").first().textContent({ timeout: 100 }).catch(() => "");
+        return error || existsSync(path.join(checkout, "started.txt"));
+      }, { timeout: 15000 }).toBe(true);
+      assert.equal(readFileSync(path.join(checkout, "started.txt"), "utf8").trim(), checkout);
+      assert.equal(git("-C", checkout, "branch", "--show-current"), branch);
+    }
+    for (const [branch, cli] of tasks) {
+      const tab = (await items()).find(([id, name]) => id.startsWith("tab:") && name === cli);
+      assert.ok(tab, "running session for " + cli);
+      await action(tab[0]);
+      await expect(page.getByRole("banner")).toContainText("repo-" + branch);
+      await terminalPage.locator("canvas:visible").first().click();
+      await page.keyboard.type(branch);
+      await page.keyboard.press("Enter");
+      const proof = path.join(repo + "-" + branch, "finished.txt");
+      await expect.poll(() => existsSync(proof)).toBe(true);
+      assert.equal(readFileSync(proof, "utf8").trim(), branch);
+    }
+    await action("repo:smoke");
+    await expect(page.getByRole("banner")).toContainText("repo");
+    await action("preset:builtin-codex");
+    await expect.poll(() => existsSync(path.join(repo, "started.txt"))).toBe(true);
+    assert.equal(readFileSync(path.join(repo, "started.txt"), "utf8").trim(), repo);
+    assert.equal(git("branch", "--show-current"), "main");
+    assert.equal(git("diff", "--cached", "--name-only"), "shell-proof.txt");
+  }
 });
