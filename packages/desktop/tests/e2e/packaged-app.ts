@@ -1,16 +1,14 @@
 import { type NativeApplication } from "./native-app";
 import { nativeExecutable } from "./native-app";
 import { expect, type Page } from "@playwright/test";
-import { createReadStream, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
-import { Readable } from "node:stream";
 import { DaemonClient } from "../../services/daemon/daemon-client";
 import { daemonDirectories } from "../../services/daemon/daemon-sessions";
 import { PROTOCOL_VERSION } from "../../services/daemon/protocol";
 import { socketAddress } from "../../services/daemon/socket-address";
 import type { StorageConnections } from "../../services/storage-connections";
-import type { RemoteRuntimeStore } from "../../services/ssh-runtime";
 
 export function packagedModule<T>(resources: string, name: string): T {
   const file = path.resolve(__dirname, `../../dist-services/${name}.cjs`);
@@ -19,20 +17,6 @@ export function packagedModule<T>(resources: string, name: string): T {
 }
 
 export async function prepareFixtureSsh(application: NativeApplication, fixture: { port: number; publicHostKey: Buffer }): Promise<void> {
-  const options = await application.evaluate(({ app }) => ({
-    packaged: true, appPath: app.getAppPath(), version: app.getVersion(), cacheDirectory: `${app.getPath("userData")}/remote-runtimes`,
-  }));
-  const resources = options.appPath;
-  const { RemoteRuntimeStore: RuntimeStore } = packagedModule<{ RemoteRuntimeStore: typeof RemoteRuntimeStore }>(resources, "ssh-runtime");
-  // Unreleased builds have no public release assets yet. Populate the isolated
-  // cache through the actual resolver and this build's hashed producer outputs.
-  const runtimes = new RuntimeStore(options, async input => {
-    const name = path.basename(new URL(String(input)).pathname);
-    return new Response(Readable.toWeb(createReadStream(path.resolve(__dirname, "../../release/remote-runtime", name))) as unknown as ReadableStream<Uint8Array>);
-  });
-  if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("SSH fixture requires a POSIX runtime");
-  if (process.arch !== "arm64" && process.arch !== "x64") throw new Error("Unsupported SSH fixture architecture");
-  await runtimes.resolve({ platform: process.platform, arch: process.arch }, new AbortController().signal);
   // Pin only the owned loopback server in this isolated profile. Native prompt
   // decisions and rotation are exercised separately by ssh-host-key.spec.ts.
   await application.evaluate(({ app }, { port, key }) => {

@@ -1641,6 +1641,14 @@ jobs:
           gh release upload "$TAG" dist/crab-release.json \
             --repo "$RELEASE_REPO"
 
+          # Cross-platform SSH clients need both executables and the manifest.
+          # Check GitHub's stored bytes against the assembled list before publishing.
+          grep -- '-runtime-' dist/desktop/SHA256SUMS-desktop.txt | sort > "$RUNNER_TEMP/expected-runtimes"
+          gh release view "$TAG" --repo "$RELEASE_REPO" --json assets \
+            --jq '.assets[] | select(.state == "uploaded" and (.name | contains("-runtime-"))) | (.digest | ltrimstr("sha256:")) + "  " + .name' \
+            | sort > "$RUNNER_TEMP/uploaded-runtimes"
+          diff -u "$RUNNER_TEMP/expected-runtimes" "$RUNNER_TEMP/uploaded-runtimes"
+
           if [ "$PRERELEASE" = true ]; then
             gh release edit "$TAG" --repo "$RELEASE_REPO" --draft=false --prerelease --latest=false
           else

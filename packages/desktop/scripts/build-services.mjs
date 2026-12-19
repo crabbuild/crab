@@ -7,7 +7,7 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out);
 const entries = ["main", "daemon/daemon-main", "local-file-watcher-worker", "local-file-watcher",
   "agent", "file-transfers", "local-provider", "remote-provider", "ssh-known-hosts", "env/userShellEnv",
-  "ssh-manager", "storage-connections", "ssh-runtime", "host", "daemon/daemon-server", "daemon/init", "term-router",
+  "ssh-manager", "ssh-router", "ssh-capabilities", "ssh-deployer", "storage-connections", "ssh-runtime", "host", "daemon/daemon-server", "daemon/init", "term-router",
   "ssh-terminal", "ssh-ipc", "in-process-bridge", "terminal-reattach", "terminal-persistence", "terminal-agent-command"];
 const bundle = await rolldown({
   input: Object.fromEntries(entries.map(name => [name, "services/" + name + ".ts"])),

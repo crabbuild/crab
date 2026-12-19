@@ -1544,7 +1544,7 @@ startServices(async () => {
     },
   }, storageConnections, {}, admitFileTransfer);
   _rpcRouter = rpcRouter;
-  const runtimeOptions = { packaged: true, appPath: app.getAppPath(), version: app.getVersion(), cacheDirectory: path.join(app.getPath("userData"), "remote-runtimes") };
+  const runtimeOptions = { bundledTarget: process, appPath: app.getAppPath(), version: app.getVersion(), cacheDirectory: path.join(app.getPath("userData"), "remote-runtimes") };
   const remoteRuntimes = new RemoteRuntimeStore(runtimeOptions);
   const capabilityNegotiator = new CapabilityNegotiator(rpcRouter);
   sshSessionManager.setAgentDependencies({ createDeployer: () => new AgentDeployer(remoteRuntimes.resolve.bind(remoteRuntimes)), capabilityNegotiator, rpcRouter });

@@ -59,7 +59,7 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
     return page;
   }
   async function close() {
-    await application?.close(); application = undefined;
+    await application?.close({ persist: true }); application = undefined;
     await expect.poll(() => fixture.commands.size).toBe(0);
   }
   async function showLogicalFile(page: Page) {
@@ -83,7 +83,8 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
       const mode = lstatSync(localAgent);
       if (!mode.isFile()) throw new Error("Native startup fault fixture requires a regular packaged executable");
       agentMode = mode.mode & 0o777;
-      chmodSync(localAgent, 0);
+      // Deny local execution while preserving the bytes needed for SFTP deployment.
+      chmodSync(localAgent, 0o400);
     }
     let page = await launch();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
@@ -149,7 +150,7 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
       await page.getByRole("button", { name: "Retry reopening repository", exact: true }).click();
       await showLogicalFile(page);
       const commandPid = [...fixture.commands][0].pid;
-      const rows = execFileSync("ps", ["-ww", "-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
+      const rows = execFileSync("ps", ["-ww", "-axo", "pid=,ppid=,command="], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
       const descendants = new Set([commandPid]);
       for (let size = -1; size !== descendants.size;) {
         size = descendants.size;

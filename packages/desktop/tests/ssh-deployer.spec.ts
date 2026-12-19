@@ -137,7 +137,7 @@ describe.skipIf(process.platform === "win32")("real SFTP runtime installation", 
     sftp.on("RMDIR", (id: number, file: string) => fs.rmdir(safe(file), error => status(id, error)));
   }
   function deployer() {
-    const store = new RemoteRuntimeStore({ packaged: false, appPath: path.join(directory, "app"), version: "2.0.0-alpha.1", cacheDirectory: path.join(directory, "cache") });
+    const store = new RemoteRuntimeStore({ appPath: path.join(directory, "app"), version: "2.0.0-alpha.1", cacheDirectory: path.join(directory, "cache") });
     return new AgentDeployer(store.resolve.bind(store));
   }
   async function start(target = client) {
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === "win32")("real SFTP runtime installation", 
     const { version } = JSON.parse(await readFile(path.resolve("package.json"), "utf8")) as { version: string };
     uname = `${(await run("uname", ["-s"])).stdout.trim()}\n${(await run("uname", ["-m"])).stdout.trim()}\n`;
     const assets = path.resolve("release/remote-runtime"); const requests: string[] = [];
-    const store = new RemoteRuntimeStore({ packaged: true, appPath: directory, version, cacheDirectory: path.join(directory, "download-cache") }, async input => {
+    const store = new RemoteRuntimeStore({ bundledTarget: { platform: "win32", arch: "x64" }, appPath: directory, version, cacheDirectory: path.join(directory, "download-cache") }, async input => {
       const name = new URL(String(input)).pathname.split("/").at(-1)!; requests.push(name);
       const body = Readable.toWeb(fs.createReadStream(path.join(assets, name)));
       return new Response(body as unknown as ReadableStream<Uint8Array>);

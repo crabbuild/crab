@@ -81,6 +81,14 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
       await rm(helper);
       await symlink("crab", helper);
     }
+    if (platform === "darwin") {
+      for (const file of ["crab", "crab-desktop-agent", "git/bin/git"]) {
+        await writeFile(path.join(directory, file), "signed " + file);
+      }
+      await assert.rejects(verify(), /checksum mismatch/);
+      await verifyNative.recordMacSignatures(directory);
+      await verify();
+    }
     await writeFile(path.join(directory, `crab${extension}`), "stale CLI");
     await assert.rejects(verify(), /checksum mismatch/);
   });

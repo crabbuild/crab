@@ -32,7 +32,10 @@ no repository RPC capabilities.
 
 Supported remote targets are Linux and macOS on x64 or arm64. Development uses
 `resources/native/<mac|linux>-<arch>/runtime.json` and its matching binaries.
-Packaged apps obtain these dedicated assets from the app's exact GitHub release:
+Packaged apps verify the CLI and sidecar against `agent/runtime.json` in the
+app resources when the server OS and architecture match the client. Invalid
+bundled files fail before upload. For other targets the client obtains these
+dedicated assets from the app's exact GitHub release:
 
 ```
 Crab-<version>-runtime-<darwin|linux>-<x64|arm64>.json
@@ -43,6 +46,8 @@ Crab-<version>-runtime-<darwin|linux>-<x64|arm64>-crab-desktop-agent
 Dedicated remote assets have their own checksums: signing a native app bundle can
 change its embedded binaries. Release assembly requires all four remote targets
 and verifies identity, regular files, size limits and SHA-256 before publication.
+The release workflow checks the draft's uploaded asset names and SHA-256
+digests against the assembled list before publication.
 The downloader restricts redirects to approved HTTPS release hosts, bounds sizes
 and duration, and verifies hashes before publishing its cache. Invalid completed
 caches fail with an explicit removal/reconnect instruction.
@@ -91,8 +96,10 @@ The built release pair also creates a worktree through its uploaded CLI and
 returns native comparison bytes through the real session manager and router.
 A renderer fixture checks progress isolation between profiles. Native checks
 also prove concurrent indexer cache ownership and cleanup on macOS.
-A published release endpoint, packaged main-process bootstrap,
-older Linux ABI support and cross-OS indexer ownership remain qualification gates.
+Packaged WebKit tests exercise fresh SSH bootstrap, file hydration, editing,
+disconnect and restart without preloaded runtime files. A published release
+endpoint, older Linux ABI support and cross-OS indexer ownership remain
+qualification gates.
 Cross-platform CI builds and bootstraps each remote target; its results must be
 reviewed before release. The [manual workspace checklist](../remote-workspace-smoke-test.md)
 tracks user-visible remote operations that need separate qualification.

@@ -12,6 +12,9 @@ while IFS= read -r -d '' file; do
   esac
 done < <(find "$app/Contents/Resources" -type f ! -name node \( -perm +111 -o -name '*.node' -o -name '*.dylib' \) -print0)
 "${sign[@]}" --entitlements build/entitlements.mac.plist "$app/Contents/Resources/node"
+# SSH verifies the final executable bytes. Refresh only the packaged copy
+# after nested signing and before sealing the app's resources.
+node -e 'require("./scripts/verify-native.cjs").recordMacSignatures(process.argv[1])' "$app/Contents/Resources/agent"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
 archive=$(mktemp -d)

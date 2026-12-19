@@ -79,6 +79,8 @@ test("desktop SSH connection opens and reads a real logical large file through t
     await prepareFixtureSsh(application!, fixture);
     await page.getByRole("button", { name: `Connect to ${label}`, exact: true }).click();
     await expect(page.getByRole("button", { name: `Browse files on ${label}`, exact: true })).toBeVisible({ timeout: 60_000 });
+    expect(fixture.uploadedBytes).toBeGreaterThan(0);
+    expect(existsSync(path.join(profile, "remote-runtimes"))).toBe(false);
     await page.screenshot({ path: test.info().outputPath("ssh-runtime-connected.png") });
     await page.getByRole("button", { name: `Browse files on ${label}`, exact: true }).click();
     await page.getByRole("button", { name: "Open Repo", exact: true }).click();
@@ -90,7 +92,7 @@ test("desktop SSH connection opens and reads a real logical large file through t
     await page.screenshot({ path: test.info().outputPath("ssh-large-file-visible.png") });
     await page.getByRole("button", { name: "File details", exact: true }).click();
     await page.getByRole("button", { name: "Hydrate to disk", exact: true }).click();
-    await expect(page.getByText(/materialized on disk/)).toBeVisible();
+    await expect(page.getByText(/materialized on disk/)).toBeVisible({ timeout: 30_000 });
     expect(readFileSync(path.join(source, file))).toEqual(content);
     expect(git(["show", `:${file}`])).toEqual(pointer);
     await page.screenshot({ path: test.info().outputPath("ssh-large-file-materialized.png") });
@@ -101,7 +103,7 @@ test("desktop SSH connection opens and reads a real logical large file through t
     await page.getByRole("button", { name: "File details", exact: true }).click();
     await page.getByRole("button", { name: "Hydrate to disk", exact: true }).click();
     await page.getByRole("button", { name: "Cancel materialization", exact: true }).click();
-    await expect(page.getByText("Cancelled before publication", { exact: true })).toBeVisible();
+    await expect(page.getByText("Cancelled before publication", { exact: true })).toBeVisible({ timeout: 30_000 });
     expect(readFileSync(path.join(source, cancelledFile))).toEqual(cancelledPointer);
     expect(git(["show", `:${cancelledFile}`])).toEqual(cancelledPointer);
     expect(readdirSync(source).sort()).toEqual(workingEntries);

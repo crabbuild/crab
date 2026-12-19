@@ -110,10 +110,20 @@ for exact CI inputs.
 
 ## SSH runtime deployment
 
-Packaged SSH connections resolve the exact application version and server target
-from official Crab release assets. The resolver verifies the paired CLI/sidecar
-before atomically publishing its device cache; missing or invalid assets fail
-visibly. Development connections use the matching native build directory.
+For a server with the same OS and CPU architecture, Desktop verifies and
+uploads its bundled `agent/crab` and `agent/crab-desktop-agent`. No download or
+preloaded cache is needed. macOS packaging updates the bundled manifest after
+signing those executables and before sealing the app.
+
+For a different OS or architecture, Desktop downloads the exact version and
+target from the official Crab release and verifies the pair before caching it.
+This requires a published runtime for that target. Missing or invalid assets
+fail visibly. Development connections use the matching native build directory.
+
+After building the app and installing Playwright WebKit, run
+`E2E_SMOKE=1 CRAB_PTY_MODE=in-process npx playwright test tests/e2e/ssh- --project=e2e-smoke --workers=1`
+on Linux or macOS. The loopback fixture starts with an empty remote home and
+pins its generated SSH host key without seeding a runtime cache.
 
 Connecting with agent deployment enabled verifies and atomically installs that
 pair under the remote user's `.crab/desktop/runtimes/`, then negotiates the real

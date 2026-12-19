@@ -2,6 +2,7 @@ import { it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, existsSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { Client } from "ssh2";
 import type { SshSessionManager } from "../services/ssh-manager";
@@ -14,7 +15,7 @@ function manager(client: Client) {
 }
 
 it.skipIf(process.platform === "win32")("resumes the same foreground SSH process after transport and application replacement", async () => {
-  const root = mkdtempSync("/tmp/crab-ssh-live-");
+  const root = mkdtempSync(path.join(tmpdir(), "ssh-"));
   const cwd = path.join(root, "project's work");
   mkdirSync(cwd);
   const proof = path.join(root, "agent.jsonl");
@@ -64,7 +65,7 @@ it.skipIf(process.platform === "win32")("resumes the same foreground SSH process
 }, 30_000);
 
 it.skipIf(process.platform === "win32")("refuses a non-durable SSH shell when tmux is missing", async () => {
-  const root = mkdtempSync("/tmp/crab-ssh-missing-");
+  const root = mkdtempSync(path.join(tmpdir(), "ssh-"));
   const server = await terminalSshServer(root, "/does-not-exist");
   const client = await server.connect();
   try { await expect(manager(client).openTerminal("remote", 80, 24)).rejects.toThrow("require tmux"); }

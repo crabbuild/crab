@@ -80,11 +80,23 @@ async function launch({ executablePath, args = [], env = process.env, fixtureRoo
         child.send({ id, source: String(fn), arg });
       });
     },
-    async close() {
-      if (!page.isClosed()) await page.close({ runBeforeUnload: true });
-      child.stdin!.end();
-      const kill = setTimeout(() => child.kill("SIGKILL"), 15000);
-      try { await exit; } finally { clearTimeout(kill); }
+    async close({ persist = false } = {}) {
+      try {
+        if (page.isClosed()) return;
+        if (persist) {
+          // Match the native host's close handshake so settings reach disk before shutdown.
+          const action = await page.evaluate(() => new Promise<string>(resolve => {
+            Object.defineProperty(window, "nsh", { value: { postMessage: resolve }, configurable: true });
+            window.dispatchEvent(new Event("crab:close-request"));
+          }));
+          if (action !== "close") throw new Error(`Unexpected native close response: ${action}`);
+        }
+        await page.close({ runBeforeUnload: !persist });
+      } finally {
+        child.stdin!.end();
+        const kill = setTimeout(() => child.kill("SIGKILL"), 15000);
+        try { await exit; } finally { clearTimeout(kill); }
+      }
     },
   };
 }

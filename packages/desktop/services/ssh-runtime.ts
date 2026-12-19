@@ -10,7 +10,7 @@ export interface RemoteRuntime extends RemoteTarget {
   crab: string;
   hashes: { agent: string; crab: string };
 }
-interface RuntimeStoreOptions { packaged: boolean; appPath: string; version: string; cacheDirectory: string }
+interface RuntimeStoreOptions { bundledTarget?: { platform: string; arch: string }; appPath: string; version: string; cacheDirectory: string }
 
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(alpha|beta|rc)\.(0|[1-9]\d*))?$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -77,9 +77,13 @@ export class RemoteRuntimeStore {
   private async load(target: RemoteTarget, signal: AbortSignal): Promise<RemoteRuntime> {
     signal.throwIfAborted();
     const { options } = this;
-    if (!options.packaged) {
+    if (!options.bundledTarget) {
       const directory = path.join(options.appPath, "resources", "native", `${target.platform === "darwin" ? "mac" : "linux"}-${target.arch}`);
       return this.verify(directory, target, signal);
+    }
+    // Matching hosts can bootstrap offline, including before release assets exist.
+    if (target.platform === options.bundledTarget.platform && target.arch === options.bundledTarget.arch) {
+      return this.verify(path.join(options.appPath, "agent"), target, signal);
     }
     const directory = path.join(options.cacheDirectory, options.version, `${target.platform}-${target.arch}`);
     let cached = false;
@@ -147,6 +151,9 @@ export class RemoteRuntimeStore {
     }
     if (!response?.ok || !response.body) {
       await response?.body?.cancel();
+      if (response?.status === 404) {
+        throw new Error(`Missing release asset ${path.basename(new URL(url).pathname)} (HTTP 404). Install a Desktop release with SSH runtimes for this server.`);
+      }
       throw new Error(`Remote runtime release download failed (HTTP ${response?.status ?? "unknown"})`);
     }
     const reader = response.body.getReader();

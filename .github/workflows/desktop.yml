@@ -238,11 +238,6 @@ jobs:
         with:
           name: Crab-native-${{ matrix.target }}
           path: packages/desktop/resources/native/${{ matrix.target }}/
-      - uses: actions/download-artifact@v4
-        if: runner.os != 'Windows'
-        with:
-          name: Crab-remote-runtime-${{ runner.os }}-${{ runner.arch }}
-          path: packages/desktop/release/remote-runtime/
       - name: Restore native executable permissions
         if: runner.os != 'Windows'
         run: |
@@ -358,6 +353,12 @@ jobs:
         run: |
           ${{ env.DISPLAY_RUNNER }} npm run test:e2e-smoke
           ${{ env.DISPLAY_RUNNER }} node scripts/smoke.mjs
+      - name: Bootstrap packaged SSH workspaces from empty profiles and remote homes
+        if: runner.os == 'Linux'
+        env:
+          E2E_SMOKE: '1'
+          CRAB_PTY_MODE: in-process
+        run: xvfb-run -a npx playwright test tests/e2e/ssh- --project=e2e-smoke --workers=1
       - name: Qualify complex workflows in packaged WebKit
         run: |
           export E2E_SMOKE=1
