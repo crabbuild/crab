@@ -1502,3 +1502,168 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
     assert!(runs[1].id == a.lease && runs[1].state == State::Completed);
     h.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts ten Cell hosts and reads over 16 GiB"]
+async fn scalar_checksum_beyond_sixteen_gib() {
+    use datafusion::arrow::{
+        array::{Decimal128Array, Int64Array},
+        ipc::reader::StreamReader,
+    };
+    use object_store::ObjectStoreExt;
+
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 9], async |h, _| {
+        let (h, _s3, key, alice, path) = tables(h).await;
+        let repo = h
+            .server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+        let url = format!("{path}/first");
+        let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+        let root = table["metadata"]["location"].as_str().unwrap();
+        let put = async |location: &str, bytes: bytes::Bytes| {
+            let path =
+                crate::iceberg::dependencies::key(repo.id, &repo.layout, root, location).unwrap();
+            repo.store.inner().put(&path, bytes.into()).await.unwrap();
+        };
+
+        // Distinct keys share immutable Bytes in the in-memory test store.
+        // The server still requests and decodes every physical column range.
+        const N: i64 = 2 << 20;
+        let data = tokio::task::spawn_blocking(|| {
+            let ids: Vec<_> = (0..N).collect();
+            let columns = [ids.as_slice()];
+            bytes::Bytes::from(parquet_groups(
+                "message t { REQUIRED INT64 id = 1; }",
+                &[columns.as_slice(); 4],
+            ))
+        })
+        .await
+        .unwrap();
+        let paths: Vec<_> = (0..270)
+            .map(|i| format!("{root}/data/{i}.parquet"))
+            .collect();
+        for location in &paths {
+            put(location, data.clone()).await;
+        }
+        let records = paths
+            .iter()
+            .map(|path| (path.as_str(), 1, 0, data.len() as i64))
+            .collect::<Vec<_>>();
+        let manifest = format!("{root}/metadata/files.avro");
+        let entries = manifest_records(&records, N * 4);
+        let list = manifest_list_bytes(&manifest, entries.len() as i64, 0);
+        put(&manifest, entries.into()).await;
+        let change = append(&table, 1, None);
+        put(
+            change["updates"][0]["snapshot"]["manifest-list"]
+                .as_str()
+                .unwrap(),
+            list.into(),
+        )
+        .await;
+        let (status, body) = call(&h, &key, Method::POST, &url, Some(change)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = h.json("/api/session", &alice).await;
+        let start = std::time::Instant::now();
+        let response = h
+            .http
+            .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+            .header("cookie", &alice)
+            .header("origin", &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+            .timeout(std::time::Duration::from_secs(60))
+            .json(&json!({"request_id":Uuid::now_v7(),"rev":"dev",
+                "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+                "sql":"SELECT count(*) AS n, sum(id) AS s FROM t"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let inputs: Value =
+            serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
+        let scan = &inputs[0]["scan"];
+        let bytes = response.bytes().await.unwrap();
+        eprintln!("Elapsed {:?}, scan {scan}", start.elapsed());
+        assert!(scan["read_bytes"].as_u64().unwrap() > 16u64 << 30);
+        assert_eq!(scan["remote_tasks"], 9);
+        assert_eq!(scan["task_replays"], 0);
+        assert_eq!(scan["selected_groups"], 1080);
+        let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        let batch = rows.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(rows.next().is_none());
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            N * 1080
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0),
+            i128::from(N * (N - 1) / 2) * 1080
+        );
+        h.close().await;
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn successive_compactions_preserve_every_row_across_the_file_limit() {
+    let (h, s3, key, alice, path) = setup().await;
+    let (status, table) = call(&h, &key, Method::POST, &path, Some(create("events"))).await;
+    assert_eq!(status, StatusCode::OK, "{table}");
+    let files = (0..130).map(|i| parquet_rows(&[i])).collect();
+    let url = format!("{path}/events");
+    publish_files(&h, &s3, &key, &url, files, 1, 130).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let settings = "/api/repos/team/private/tables/maintenance";
+    for count in [3, 1] {
+        h.write(
+            Method::PUT,
+            settings,
+            &alice,
+            json!({"reference":"refs/heads/dev","compact":true}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        crate::iceberg::maintenance::run_repository(&h.server, &repo)
+            .await
+            .unwrap();
+        let (_, result) = call(&h, &key, Method::GET, &url, None).await;
+        let summary = &result["metadata"]["snapshots"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["summary"];
+        assert_eq!(summary["total-data-files"], count.to_string(), "{summary}");
+        assert_eq!(summary["total-records"], "130");
+        assert_eq!(
+            compacted_rows(&h, &alice, "dev").await,
+            (count, (0..130).collect())
+        );
+        h.write(Method::PUT, settings, &alice, json!({"compact":false}))
+            .await
+            .error_for_status()
+            .unwrap();
+    }
+    h.close().await;
+}

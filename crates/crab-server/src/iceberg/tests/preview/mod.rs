@@ -558,6 +558,7 @@ fn manifest_list_at(
             {"name":"content","type":"int"},
             {"name":"partition_spec_id","type":"int"},
             {"name":"sequence_number","type":"long"},
+            {"name":"added_snapshot_id","type":"long"},
             {"name":"first_row_id","type":["null","long"]}
         ]
     }"#,
@@ -572,6 +573,7 @@ fn manifest_list_at(
                 ("content", Avro::Int(content)),
                 ("partition_spec_id", Avro::Int(spec_id)),
                 ("sequence_number", Avro::Long(sequence)),
+                ("added_snapshot_id", Avro::Long(sequence)),
                 (
                     "first_row_id",
                     if let Some(first) = first

@@ -46,6 +46,14 @@ const TARGET: &str = "x-crab-worker-generation";
 const PAGE_BYTES: usize = 1 << 20;
 const REMOTE_TIME: Duration = Duration::from_secs(10);
 
+fn remote_time(page: Option<&Page>) -> Duration {
+    if page.is_some_and(Page::large) {
+        Duration::from_secs(35)
+    } else {
+        REMOTE_TIME
+    }
+}
+
 pub(crate) struct Fleet {
     client: reqwest::Client,
     inventory: Arc<dyn Inventory>,
@@ -361,7 +369,7 @@ async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page
         .header(TARGET, &peer.generation)
         .json(&(task, page))
         .send();
-    matches!(timeout(REMOTE_TIME,request).await,Ok(Ok(response)) if response.status()==StatusCode::NO_CONTENT)
+    matches!(timeout(remote_time(page),request).await,Ok(Ok(response)) if response.status()==StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn router(server: Arc<Server>) -> Router {
@@ -390,15 +398,24 @@ async fn receive(
         return refused;
     };
     let work = async {
-        let bytes = to_bytes(request.into_body(), PAGE_BYTES + 1024)
+        let start = tokio::time::Instant::now();
+        let bytes = timeout(
+            REMOTE_TIME,
+            to_bytes(request.into_body(), PAGE_BYTES + 1024),
+        )
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| busy())?;
+        let (task, page): (Task, Option<Page>) =
+            serde_json::from_slice(&bytes).map_err(|_| busy())?;
+        let deadline = start + remote_time(page.as_ref());
+        tokio::time::timeout_at(deadline, run_remote(server.clone(), task, page))
             .await
-            .map_err(|_| busy())?;
-        let (task, page) = serde_json::from_slice(&bytes).map_err(|_| busy())?;
-        run_remote(server.clone(), task, page).await
+            .map_err(|_| busy())?
     };
     tokio::select! {
         _=server.cancellation.cancelled()=>refused,
-        result=timeout(REMOTE_TIME,work)=>if matches!(result,Ok(Ok(()))){StatusCode::NO_CONTENT}else{refused}
+        result=work=>if result.is_ok(){StatusCode::NO_CONTENT}else{refused}
     }
 }
 
