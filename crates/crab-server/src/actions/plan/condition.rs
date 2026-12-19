@@ -130,6 +130,24 @@ impl Context<'_> {
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
+        // PR-specific values come from the admitted comparison. Keep them
+        // out of signed planning inputs and defer only supported step fields.
+        if self.step.is_some()
+            && self.github.get("event_name").and_then(Value::as_str) == Some("pull_request")
+            && let Some(name) = token.strip_prefix("github.")
+            && matches!(
+                name,
+                "ref"
+                    | "ref_name"
+                    | "sha"
+                    | "event.action"
+                    | "event.number"
+                    | "event.pull_request.head.sha"
+                    | "event.pull_request.base.sha"
+            )
+        {
+            return Ok(self.github.get(name).cloned());
+        }
         if token == "needs.*.result" {
             return Ok((self.needs.len() == self.settled.len()).then(|| {
                 Value::Array(

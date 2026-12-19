@@ -428,8 +428,15 @@ async fn admit(
             if commit != expected {
                 return Err(ReceiveError::BranchChanged);
             }
-            let transaction =
-                Box::pin(source.publish(server, repo, fence.as_ref(), &writers, &cancel)).await?;
+            let transaction = Box::pin(source.publish(
+                server,
+                repo,
+                fence.as_ref(),
+                &writers,
+                &cancel,
+                Vec::new(),
+            ))
+            .await?;
             let proof = queue::Admit {
                 binding,
                 commit,

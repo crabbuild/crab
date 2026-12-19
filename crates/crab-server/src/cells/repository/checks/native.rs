@@ -1,13 +1,25 @@
-//! Canonical commit checks owned by admitted push runs.
+//! Advisory commit checks owned by automatic runs.
 use super::*;
 use crate::cells::{Error, Result, actions::Run};
 
 pub(crate) const ISSUER: &str = "urn:crab:actions";
 
+// The synthetic merge is private. Publish the advisory result on the
+// proposed head so the PR can display it, naming the actual tested commit.
+fn target(run: &Run) -> &str {
+    run.pull.as_ref().map_or(&run.commit, |pull| &pull.head_oid)
+}
+
 fn output(run: &Run, title: &str) -> CheckOutputRecord {
     CheckOutputRecord {
         title: title.into(),
-        summary: format!("Crab Actions run {} at commit {}.", run.key.run, run.commit),
+        summary: match &run.pull {
+            Some(pull) => format!(
+                "Crab Actions run {} tests PR #{} merge {} of base {} and head {}.",
+                run.key.run, pull.number, run.commit, pull.base_oid, pull.head_oid
+            ),
+            None => format!("Crab Actions run {} at commit {}.", run.key.run, run.commit),
+        },
         text: None,
         steps: Vec::new(),
         annotations: Vec::new(),
@@ -38,7 +50,11 @@ pub(in crate::cells::repository) fn reserve(
         .path
         .strip_prefix(".github/workflows/")
         .ok_or(Error::RequestConflict)?;
-    let name: String = format!("Actions / {filename}").chars().take(100).collect();
+    let name = match &run.pull {
+        Some(pull) => format!("Actions / PR #{} / {filename}", pull.number),
+        None => format!("Actions / {filename}"),
+    };
+    let name: String = name.chars().take(100).collect();
     let input = CreateCheckRunInput {
         submission_id: *run.key.run.as_bytes(),
         author: RepositoryAuthor {
@@ -46,7 +62,7 @@ pub(in crate::cells::repository) fn reserve(
             subject: run.key.run.to_string(),
             name: "Crab Actions".into(),
         },
-        oid: run.commit.clone(),
+        oid: target(run).to_owned(),
         name: name.trim_end().into(),
         report: CheckReportInput {
             status: 0,
@@ -80,7 +96,7 @@ pub(in crate::cells::repository) fn publish(
     number: u64,
     phase: Phase<'_>,
 ) -> Result<()> {
-    let mut check = load_current_check(ctx, &run.commit, number)?
+    let mut check = load_current_check(ctx, target(run), number)?
         .filter(|d| d.run.author.issuer == ISSUER)
         .ok_or(Error::RequestConflict)?
         .run;
@@ -131,6 +147,6 @@ pub(in crate::cells::repository) fn publish(
     check.updated_at_ms = now;
     check.output_title = title.into();
     insert_check_version(ctx, &check, &output(run, title))?;
-    summary::refresh(ctx, &run.commit)?;
+    summary::refresh(ctx, target(run))?;
     webhooks::check(ctx, &check, action)
 }

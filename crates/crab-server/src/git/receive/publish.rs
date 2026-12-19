@@ -2132,7 +2132,7 @@ fn dependency_limits() -> DependencyProofLimits {
     }
 }
 
-// Internal roots retain existing objects only. Never accept ref names, packs,
+// Internal roots may add a server-built PR merge. Never accept ref names, packs,
 // policy bypasses or a plan ID from the HTTP request.
 pub(crate) struct ActionSource {
     plan: String,
@@ -2267,36 +2267,49 @@ impl ActionSource {
         &self,
         server: &Server,
         repo: &Repository,
+        names: BTreeSet<String>,
+        operation: impl FnOnce(GcWriters, CancellationToken) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        crab_remote::publication::with_capsule_plan(
+            &repo.store,
+            &repo.layout,
+            &self.plan,
+            crate::storage_root::POLICY_LEASE_TTL,
+            &server.cancellation,
+            |scoped| self.with_ref_leases(server, repo, names, scoped, operation),
+        )
+        .await
+    }
+
+    // Receipt recovery still needs comparison and policy leases. A committed
+    // plan can never reacquire publication admission or write another pack.
+    pub(crate) async fn with_ref_leases<T, Fut>(
+        &self,
+        server: &Server,
+        repo: &Repository,
         mut names: BTreeSet<String>,
+        scoped: CancellationToken,
         operation: impl FnOnce(GcWriters, CancellationToken) -> Fut,
     ) -> Result<T>
     where
         Fut: Future<Output = Result<T>>,
     {
         names.extend(self.names());
-        let ttl = crate::storage_root::POLICY_LEASE_TTL;
-        crab_remote::publication::with_capsule_plan(
+        crab_remote::publication::with_leases(
             &repo.store,
             &repo.layout,
-            &self.plan,
-            ttl,
-            &server.cancellation,
-            |scoped| async move {
-                crab_remote::publication::with_leases(
-                    &repo.store,
-                    &repo.layout,
-                    names,
-                    ttl,
+            names,
+            crate::storage_root::POLICY_LEASE_TTL,
+            &scoped,
+            |writers, scoped| async move {
+                settings::with_ruleset_lease(
+                    server,
+                    settings::RulesetScope::Repository(repo),
                     &scoped,
-                    |writers, scoped| async move {
-                        settings::with_ruleset_lease(
-                            server,
-                            settings::RulesetScope::Repository(repo),
-                            &scoped,
-                            |cancel| operation(writers, cancel),
-                        )
-                        .await
-                    },
+                    |cancel| operation(writers, cancel),
                 )
                 .await
             },
@@ -2314,13 +2327,19 @@ impl ActionSource {
         fence: Option<&Fence>,
         writers: &GcWriters,
         cancel: &CancellationToken,
+        objects: Vec<(gix_object::Kind, Vec<u8>)>,
     ) -> Result<String> {
         let (view, git) = repo
             .open_capsule_repository(server, repository_options(server)?, cancel)
             .await?;
         view.root().root().require_current_format()?;
         let visibility = view.git_visibility_index().await?;
-        let directory = server.local_staging.create(1, cancel).await?;
+        let (directory, pack) = if objects.is_empty() {
+            (server.local_staging.create(1, cancel).await?, None)
+        } else {
+            let (directory, file) = super::generated_pack(server, objects, None, cancel).await?;
+            (directory, Some(BufReader::new(file)))
+        };
         let scratch = server.local_staging.scratch(Arc::new(directory))?;
         let options = validate::options(
             repo.layout.clone(),
@@ -2334,7 +2353,7 @@ impl ActionSource {
             git,
             visibility,
             scratch,
-            None,
+            pack,
             self.updates.clone(),
             BTreeMap::new(),
             cancel,

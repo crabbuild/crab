@@ -44,6 +44,40 @@ pub(crate) struct Concurrency {
 }
 
 impl Plan {
+    pub(crate) fn bind_pull(
+        &mut self,
+        pull: &crate::cells::repository::actions::pull::Origin,
+        commit: &str,
+    ) {
+        self.github.extend([
+            ("ref".into(), Value::from(pull.reference())),
+            (
+                "ref_name".into(),
+                Value::from(format!("{}/merge", pull.number)),
+            ),
+            ("sha".into(), Value::from(commit)),
+            ("event.action".into(), Value::from("opened")),
+            ("event.number".into(), Value::from(pull.number)),
+            (
+                "event.pull_request.head.sha".into(),
+                Value::from(pull.head_oid.clone()),
+            ),
+            (
+                "event.pull_request.base.sha".into(),
+                Value::from(pull.base_oid.clone()),
+            ),
+        ]);
+    }
+
+    pub(crate) fn matches_definitions(&self, trusted: &Discovery) -> bool {
+        trusted.diagnostic.is_none()
+            && self.sources.iter().all(|(path, source)| {
+                trusted.workflows.iter().any(|workflow| {
+                    workflow.path == *path && workflow.source.as_ref() == Some(source)
+                })
+            })
+    }
+
     pub(crate) fn all_skipped(&self) -> bool {
         !self.jobs.is_empty() && self.jobs.iter().all(|job| job.state == "skipped")
     }

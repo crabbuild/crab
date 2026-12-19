@@ -44,6 +44,20 @@ pub(crate) async fn run(
         // current catalog and accept only its original UUID and owner epoch.
         let key = match item {
             Work::Expire(key) => key,
+            Work::Pull(pending) => {
+                let event = pending.binding.submission;
+                let host = server.clone();
+                let processed = server
+                    .receives
+                    .spawn(async move { super::action_pulls::process(&host, *pending).await })
+                    .await
+                    .map_err(|_| Error::CellUnavailable)
+                    .and_then(|result| result);
+                if let Err(error) = processed {
+                    tracing::warn!(%event,%error,"Actions pull planning pending");
+                }
+                continue;
+            }
             Work::Plan(pending) => {
                 let event = pending.push.binding.submission;
                 if let Err(error) = process(&server, *pending).await {
@@ -109,7 +123,7 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
         .map_err(|_| Error::CellUnavailable)?
 }
 
-async fn remove(
+pub(super) async fn remove(
     server: &Server,
     repo: &Repository,
     owner_epoch: u32,
@@ -134,7 +148,7 @@ async fn remove(
                     return Err(ReceiveError::BranchChanged);
                 }
                 removal
-                    .publish(server, repo, fence.as_ref(), &writers, &cancel)
+                    .publish(server, repo, fence.as_ref(), &writers, &cancel, Vec::new())
                     .await
             },
         )
@@ -206,7 +220,7 @@ async fn plan_push(
 ) -> Result<Option<Box<crate::actions::plan::Plan>>> {
     use crate::actions::{changes, discover, plan};
     use crate::cells::repository::actions::push::Comparison;
-    use crab_remote_git::{OperationKind, OperationLimits, RepositoryOptions};
+    use crab_remote_git::{OperationKind, RepositoryOptions};
     let commit =
         gix_hash::ObjectId::from_hex(push.commit.as_bytes()).map_err(|_| Error::Conflict)?;
     let branch = push
@@ -267,14 +281,7 @@ async fn plan_push(
             .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()))
             .transpose()
             .map_err(|_| Error::Conflict)?;
-        let limits = OperationLimits {
-            max_entries: 2048,
-            max_storage_requests: 512,
-            max_fetched_bytes: 64 * 1024 * 1024,
-            max_inflated_bytes: 128 * 1024 * 1024,
-            max_response_bytes: 2 * 1024 * 1024,
-            ..Default::default()
-        };
+        let limits = changes::limits();
         let op = git
             .operation_with_limits(OperationKind::Compare, &cancel, limits)
             .await

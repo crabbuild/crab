@@ -66,6 +66,8 @@ pub(crate) struct Run {
     pub event: Uuid,
     pub source_transaction: String,
     pub push: Option<super::repository::actions::push::Origin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<super::repository::actions::pull::Origin>,
     pub path: String,
     pub reference: String,
     pub commit: String,
@@ -76,6 +78,22 @@ pub(crate) struct Run {
     pub source_expires_ms: i64,
     pub queue_deadline_ms: i64,
     pub deadline_ms: i64,
+}
+
+impl Run {
+    pub(crate) fn automatic(&self) -> bool {
+        self.push.is_some() || self.pull.is_some()
+    }
+
+    pub(crate) fn trigger(&self) -> &'static str {
+        if self.pull.is_some() {
+            "pull_request"
+        } else if self.push.is_some() {
+            "push"
+        } else {
+            "workflow_dispatch"
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -478,9 +496,11 @@ impl PrepareStep {
             return Err(Error::RequestConflict);
         }
         let changes = ctx.document(OBSERVED)?.unwrap_or_default();
-        ctx.document::<Plan>(PLAN)?
-            .ok_or(Error::NotInitialized)?
-            .prepare_step(&changes, input.job, input.step, &input.observation)
+        let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+        if let Some(pull) = &input.run.pull {
+            plan.bind_pull(pull, &input.run.commit);
+        }
+        plan.prepare_step(&changes, input.job, input.step, &input.observation)
             .map_err(Error::Invalid)
     }
 }

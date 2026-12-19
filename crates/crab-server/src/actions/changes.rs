@@ -6,6 +6,17 @@ use gix_hash::ObjectId;
 
 use super::plan::MAX_CHANGED_PATHS;
 
+pub(crate) fn limits() -> crab_remote_git::OperationLimits {
+    crab_remote_git::OperationLimits {
+        max_entries: 2048,
+        max_storage_requests: 512,
+        max_fetched_bytes: 64 * 1024 * 1024,
+        max_inflated_bytes: 128 * 1024 * 1024,
+        max_response_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    }
+}
+
 pub(crate) async fn paths(
     git: &RemoteGitRepository,
     head: &RemoteGitSnapshot,

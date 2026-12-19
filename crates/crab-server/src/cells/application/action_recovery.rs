@@ -7,12 +7,18 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
     let now = unix_now_ms()?;
     if let Some(host) = host
         && let Some(event) = storage
-            .transaction_sync(|s| Ok(queue::push::due(&mut Transaction::alarm(s, now))?))
+            .transaction_sync(|s| {
+                let mut ctx = Transaction::alarm(s, now);
+                Ok(match queue::push::due(&mut ctx)? {
+                    Some(work) => Some(work),
+                    None => queue::pull::due(&mut ctx)?,
+                })
+            })
             .map_err(Error::sdk)?
     {
         storage.sync().await.map_err(Error::sdk)?;
         if host.source_work.try_send(event).is_err() {
-            tracing::warn!("Actions push planning deferred");
+            tracing::warn!("Actions event planning deferred");
         }
     }
     if let Some(host) = host

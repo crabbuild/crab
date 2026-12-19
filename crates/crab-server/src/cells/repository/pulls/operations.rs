@@ -177,6 +177,7 @@ fn write_pull(
     collaboration::links::branches::promotion::create(context, &record)?;
     cross::record(context, &record, cross_links)?;
     collaboration::links::keywords::projection::changed(context, record.number, "", &record.body)?;
+    super::super::actions::pull::opened(context, &record)?;
     webhooks::pull(context, &record, webhooks::PullAction::Opened)?;
     crate::cells::repository::collaboration::body_written(context, &source, None, &record.body)?;
     collaboration::mentions::assigned(context, &source, &[], &record.assignees)?;
