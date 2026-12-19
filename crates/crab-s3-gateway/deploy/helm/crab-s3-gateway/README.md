@@ -5,17 +5,34 @@ live EKS deployment. Supply an immutable image digest, an existing ConfigMap
 containing `s3-gateway.toml`, and an existing Secret containing every credential
 file referenced by that configuration.
 
+```text
+S3 client → Service → gateway pods (2 by default)
+                        ├─ ConfigMap → s3-gateway.toml
+                        ├─ Secret    → credential files
+                        └─ emptyDir  → separate scratch and cache
+
+Health probes → pod management port
+```
+
+## Prepare pods and probes
+
 The chart creates two replicas by default, an optional ServiceAccount, a
 rolling-update Deployment, an S3-only Service, and a PodDisruptionBudget. The
 management port is reachable only inside each pod for startup, readiness, and
-liveness probes; it is never added to the Service. The pod runs as UID/GID
+liveness probes; it is never added to the Service.
+
+The pod runs as UID/GID
 10001 with a read-only root filesystem and no Linux capabilities. Kubernetes
 projects the Secret as root-owned, process-group-readable files; the gateway
 accepts that `0440` shape only when the file group matches its effective group.
+
+### Allocate per-pod storage
+
 Each pod also receives separate scratch and cache `emptyDir` volumes. Configure
 `[cache].directory = "/var/lib/crab/cache-volume/cache"` and keep
 `[cache].max_bytes` below `cache.sizeLimit`; the process creates the private
 child directory and fails startup if it cannot publish and remove cache files.
+
 The cache accelerates immutable reads but remains disposable across pod loss.
 
 Prometheus scrapes `GET /metrics` on the pod's named `management` port. The
@@ -51,19 +68,25 @@ The canonical rules under `monitoring/` cover stalled multipart maintenance,
 server and response-stream errors, backend authorization/degradation, admission
 pressure, scratch health/capacity/I/O, and cache health/capacity/persistence.
 CI checks their syntax and executes both healthy and faulting scenarios with a
-pinned `promtool`. Route critical storage-integrity and authorization alerts to
+pinned `promtool`.
+
+Route critical storage-integrity and authorization alerts to
 the storage on-call; route warning capacity and degradation alerts to the
 gateway owner. Prometheus selection and Alertmanager receiver delivery still
 require live cluster proof. Every rule links directly to its trigger,
 diagnostic, safe-action, and recovery-proof procedure in
 the [operations runbook](../../operations.md).
 
+### Scale or replace a pod
+
 Admission pressure should drive scaling before sustained S3 `SlowDown`
 responses. Correlate backend in-flight calls with admission queues: one
 identifies provider work while the other identifies local request pressure.
 Kubelet ephemeral-storage telemetry remains authoritative for
 `scratch.sizeLimit` when the node runtime does not represent the `emptyDir`
-policy cap as a filesystem quota. Each pod's `emptyDir` is intentionally
+policy cap as a filesystem quota.
+
+Each pod's `emptyDir` is intentionally
 private: the atomic pre-write gate is process-local and retains 10% of visible
 filesystem capacity, bounded to 64 MiB–1 GiB.
 

@@ -1,15 +1,18 @@
 # crab-types
 
-`crab-types` is Crab’s dependency-light contract crate. It contains the data
-shapes that must mean the same thing in the CLI, storage, metadata, workflow,
-authentication, and service layers.
+Define the data that Crab components exchange and persist. Network,
+filesystem and runtime decisions stay with each caller.
 
-## Why it exists
+## Follow a pointer
 
-Crab moves repository state through several crates and through persistent
-objects. Shared types keep those boundaries explicit and prevent each caller
-from inventing a slightly different pointer, storage identity, or replication
-format. The crate has no network, filesystem, object-store, or runtime policy.
+A Crab pointer records the file hash and size. A shard hint is optional.
+Try a round trip in the [pointer tests](src/pointer_tests.rs) and compare
+the bytes with the [wire format](src/pointer.rs).
+
+```text
+File hash + size + optional hint → encode → Git blob
+Git blob → decode → pointer → caller chooses how to read data
+```
 
 ## What it owns
 
@@ -18,15 +21,7 @@ format. The crate has no network, filesystem, object-store, or runtime policy.
 - `file_layout` — bounded ordered chunk metadata shared by native and SDK
   read clients. Counts include repeated occurrences; absent xorb placement is
   unknown, not zero.
-- `pointer_read` — native reader session messages shared by the CLI helper and
-  desktop sidecar. Range/chunk/cancel/close acknowledgements follow finished work;
-  `Open.dehydrate_path` requests the CLI's worktree prefetch protection for a
-  verified dehydration read. Protocol 2 requires an explicit version and Git,
-  Crab or LFS authority before logical-size gates. Git readiness binds the exact
-  candidate SHA-1 and byte length; the same stream serves those immutable bytes.
-  Bounded classification batches reuse one captured catalog for local listings.
-  CLI and desktop must upgrade together; mismatched protocol replies are refused.
-  Process ownership and reconstruction policy stay with consumers.
+- [`pointer_read`](src/pointer_read.rs) — reader session messages shared by the CLI helper and desktop sidecar.
 - `storage` — provider kinds, normalized bucket identity, and auth-issued
   path scopes.
 - `replication` — read-replica and active-active configuration contracts.
@@ -36,19 +31,22 @@ format. The crate has no network, filesystem, object-store, or runtime policy.
 The serialized forms are contracts. A change to a field, tag, or validation
 rule requires checking every consumer and any persisted data that uses it.
 
-## Architecture
-
-```text
-CLI / auth / storage / metadata / workflow
-                         │
-                         ▼
-                   crab-types
-             (wire shapes and identity)
-```
-
 Higher-level crates own behavior. For example, [`crab-git`](../crab-git/README.md)
 parses Git and LFS pointers, while this crate owns the Crab-native pointer
 format used by the data plane.
+
+## Check a reader session
+
+Upgrade the CLI and desktop together. Protocol 2 rejects mismatched
+versions. Consumers own process lifetime and reconstruction policy.
+
+| Step | Required behavior |
+| --- | --- |
+| Open | Check the version and Git, Crab or LFS authority before applying logical size limits. |
+| Dehydrate | `Open.dehydrate_path` requests worktree prefetch protection for a verified read. |
+| Read Git data | Bind readiness to the exact SHA-1 and byte length. Read immutable bytes on the same stream. |
+| List files | Reuse one captured catalog across bounded classification batches. |
+| Acknowledge | Finish range, chunk, cancel or close work before replying. |
 
 ## Usage
 

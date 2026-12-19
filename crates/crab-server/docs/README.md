@@ -1,4 +1,16 @@
-# crab-server reference
+# Crab Server reference
+
+Start with the [local build](development.md) or [container setup](container.md).
+Open a repository, then choose the path that matches your change.
+
+```text
+Browser → HTTP API → repository access → files or collaboration
+Git     → Git HTTP → ref checks        → fetch or push
+S3      → S3 API   → bucket mapping    → repository operations
+```
+
+[Architecture and ownership](architecture.md) maps these paths to source
+modules.
 
 The server embeds Cellar 0.2.2. [CELLAR.md](../CELLAR.md) defines its native
 storage and lifecycle boundary, retired operator controls, and verification

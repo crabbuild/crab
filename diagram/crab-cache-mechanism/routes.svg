@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 347" role="img" aria-labelledby="title description">
+  <title id="title">Which requests use the shared cache?</title>
+  <desc id="description">In strict mode a client can read immutable data from the shared cache. A miss fetches from the same origin that handles writes and mutable reads.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle; fill: #f8fafc; font-size: 18px; }
+      .label { font-weight: 650; }
+      .note { fill: #cbd5e1; font-size: 16px; }
+      .heading { font-size: 23px; font-weight: 700; text-anchor: start; }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="860" height="347" rx="16" fill="#0f172a"/>
+  <text class="heading" x="28" y="40">Which requests use the shared cache?</text>
+  <rect x="28" y="149" width="196" height="72" rx="9" fill="#103549" stroke="#22d3ee"/>
+  <text class="label" x="126" y="179">Crab client</text>
+  <text class="note" x="126" y="203">Strict mode</text>
+  <rect x="315" y="64" width="242" height="72" rx="9" fill="#292548" stroke="#c4b5fd"/>
+  <text class="label" x="436" y="94">Cache service</text>
+  <text class="note" x="436" y="118">Local disk and index</text>
+  <rect x="650" y="149" width="182" height="72" rx="9" fill="#103a35" stroke="#34d399"/>
+  <text class="label" x="741" y="179">Origin</text>
+  <text class="note" x="741" y="203">Object storage</text>
+  <path d="M126 149V100H310" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="210" y="89">Immutable read</text>
+  <path d="M557 100H741V142" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="630" y="89">Miss</text>
+  <path d="M126 221V284H741V228" stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text class="note" x="430" y="270">Mutable reads and all repository writes</text>
+  <text class="note" x="430" y="320">A cache hit serves the object without fetching its bytes from origin.</text>
+</svg>

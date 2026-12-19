@@ -4,10 +4,17 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.97-blue)](https://github.com/crabbuild/crab/blob/main/Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../../LICENSE)
 
-`crab-sdk` is the asynchronous Rust client for Crab repositories. One `Client`
-opens remote repositories and local Git worktrees through the same `Repository`
-facade. Task-specific APIs live in the `remote`, `results`, `local`, `managed`,
-`storage`, and `operation` modules.
+`crab-sdk` is the asynchronous Rust client for Crab. One `Client` opens
+repositories in object storage and local Git worktrees.
+
+```text
+Client → open repository → capture main at commit A
+                             ├─ read_blob → raw Git bytes
+                             └─ open_file → file content (files feature)
+
+If main moves to B, the snapshot still reads A.
+Refresh the remote and take a new snapshot to see B.
+```
 
 > [!IMPORTANT]
 > `crab-sdk` is not published on crates.io yet. Depend on a pinned Git revision
@@ -28,7 +35,19 @@ crab-sdk = { git = "https://github.com/crabbuild/crab", rev = "<COMMIT>", defaul
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The minimum supported Rust version is 1.97.
+Use Rust 1.97 or later. Start with the [remote read](#remote-repositories)
+example. Supply your bucket, prefix and AWS credentials. The example
+prints the commit ID for `main` and closes the client.
+
+| Goal | Example | Feature |
+| --- | --- | --- |
+| Inspect a Git blob | [Read a snapshot](examples/remote_read.rs) | `remote` for raw reads |
+| Read the contents behind a pointer | [Stream a file](examples/remote_read.rs) | `files` |
+| Publish an edit | [Update a ref](examples/remote_edit.rs) | `files` and `publish` |
+| Work with a checkout | [Resolve a conflict](examples/resolve_conflict.rs) | `local` |
+
+Task-specific APIs live in `remote`, `results`, `local`, `managed`, `storage`
+and `operation`.
 
 ## Feature flags
 
@@ -68,30 +87,43 @@ crab-sdk = { git = "https://github.com/crabbuild/crab", rev = "<COMMIT>", defaul
 
 The SDK targets native crab-v2 capsule repositories. A verified `v2/root`
 is the sole repository authority. Legacy v1 manifests are never used as an
-alternate authority, including when native metadata is corrupt. V1-only
+alternate authority, including when native metadata is corrupt.
+
+V1-only
 repositories require an explicit migration outside normal SDK opening; SDK
 initialization creates or adopts a native capsule root without converting an
 existing prefix. Matching native browse indexes accelerate reads when available;
 opening never repairs them or ignores corruption in a current descriptor.
 
+### Identify the recovery token version
+
 New remote recovery tokens use version 7; local push tokens use version 4.
 Version 7 binds every prepared native Git blob OID and exact representation
 length, separately from its payload hash/size/shard recipe. Alternative pointer
-encodings of one payload retain their separate Git identities. Explicit literal
+encodings of one payload retain their separate Git identities.
+
+Explicit literal
 Git intent is also part of the canonical request binding. Git LFS and Crab
 pointer file formats retain their existing markers; those do not select the
 repository storage protocol.
 
 Persisted version-6 tokens from `v2.0.0-alpha.1` retain their original version,
 nonce, digest, plan ID and hash-only content bindings. They are accepted only
-for read-only historical reconciliation. Direct `resume` first reconciles the
+for read-only historical reconciliation.
+
+### Reconcile an interrupted write
+
+Direct `resume` first reconciles the
 original receipt; missing proof returns `Indeterminate` with the original token
 and creates no leases, scratch content, uploads or new publication identity.
 It never infers exact native Git associations from the old payload hash.
+
 Managed version-6 finalization has no read-only status API; this runtime returns
 `Indeterminate` with zero HTTP effects rather than replaying finalize POST.
 Resolve those managed attempts using the matching original protocol before
-upgrading. Drain or reconcile outstanding version-6 attempts before a repository
+upgrading.
+
+Drain or reconcile outstanding version-6 attempts before a repository
 format upgrade; a new epoch does not prove an old attempt uncommitted. Unknown
 versions and mixed/null version columns are rejected.
 
@@ -173,68 +205,99 @@ fn build_client(token_cache: &Path, approval_sha256: &str) -> crab_sdk::Result<C
 }
 ```
 
+### Choose an origin and viewer route
+
 Use `gs://<bucket>` for GCS or
 `https://<account>.blob.core.windows.net/<container>` for Azure. A private
 binding uses the issuer's native credentials and resolved physical view for
 matching reads. Pass the same reviewed approval digest pinned by the issuer
-to enable viewer negotiation. The origin and viewer credentials rotate together. If the
+to enable viewer negotiation.
+
+The origin and viewer credentials rotate together. If the
 issuer changes the target, view, or viewer permissions, open a new repository
 handle. Pass the absolute location of an existing OIDC token cache.
 Use `DirectCdnOptions::public_export` with a `CdnPublicationFile` containing
-the publisher's absolute receipt path and SHA-256. The SDK routes only
+the publisher's absolute receipt path and SHA-256.
+
+The SDK routes only
 receipted objects of the expected size to the edge. Unlisted objects and
 other repository prefixes follow the client's ordinary direct route.
+
+### Qualify a CDN deployment
 
 Use `provider-cdn-qualification` to exercise the HTTPS data path. Default SDK
 builds read from origin and preserve any private issuer's native authorization.
 Typed bindings cover native remote reads, SDK fetch, and SDK clone. A direct
 CDN clone uses a Crab executable that advertises `direct-cdn-checkout-v1`.
+
 For checkout, pull, hydration, and content prefetch in an existing worktree,
 use an executable that advertises `direct-cdn-worktree-read-v1`. The worktree
 must declare the matching Crab content URL in `crab.toml` or its shared
 `.crab/local.toml`. Git filters and content commands receive a temporary
-binding for the captured storage target and view. Private children check
-the parent's principal fingerprint against the installed login before
+binding for the captured storage target and view.
+
+### Check the child process identity
+
+Private child processes check the parent's principal fingerprint against the installed login before
 obtaining a grant. They run without ambient cloud credential variables or
 the SDK's explicit storage credentials. Delegated commands skip dotenv
 imports. Local tool invocations clear inherited checkout bindings.
+
 See [CDN release evidence](../../crab/docs/guides/provider-qualification.md#cdn-release-evidence)
 for the required provider and platform checks.
+
+### Prepare a remote write
 
 Remote writes use a prepare-then-execute flow. Persist the prepared mutation's
 recovery token before calling `execute`. See the
 [`remote_edit`](examples/remote_edit.rs) example for streamed Git and hydrated
 file edits, commit creation, atomic ref updates, and result handling.
 
+### Stream a file from a snapshot
+
 `Snapshot::file_metadata` returns the Git object identity, Git representation
 size, logical size and `remote::ContentKind` without reconstructing Crab/LFS
 payloads or decoding large ordinary Git blobs. Read metadata and ranges from the
-same snapshot to keep their revision consistent. `open_file` accepts
+same snapshot to keep their revision consistent.
+
+`open_file` accepts
 `operation::ReadOptions::with_range` for verified logical ranges. LFS may need a
 complete verification pass before its first range; range output size does not
 promise an equally small network transfer. Snapshot-owned LFS proof retention
 can reuse checked canonical objects across streams when fresh metadata and the
-strong GET validator match. Each stream still drains its own verification jobs;
+strong GET validator match.
+
+Each stream still drains its own verification jobs;
 retention never crosses storage-target or key authority. Routed/unbound sources
 retain fresh verification. Reads do not write remote receipts.
+
+### Verify cached bytes
 
 An explicit `storage::ContentCache` also retains complete verified LFS reads.
 Payloads share its identity namespace, root retention budget and cleanup with
 Crab content. Later streams verify the captured cached file's complete SHA-256,
-then retain bounded block proofs for later captured descriptors. Complete cached
+then retain bounded block proofs for later captured descriptors.
+
+Complete cached
 delivery verifies blocks in 1 MiB batches and emits at most 64 KiB per stream
 item. Proofs keep no file handles between operations. Closing a stream drains
-verification before releasing its cache claim. Corrupt cache may select origin
+verification before releasing its cache claim.
+
+Corrupt cache may select origin
 before delivery; failures after delivery starts remain visible. Partial origin
 reads do not publish incomplete LFS bodies. This disposable cache can survive
 client/application restart but does not retain repository metadata or promise
 offline availability; pressure and explicit cleanup may evict it.
 
+### Inspect individual chunks
+
 With `files`, `Snapshot::file_chunks(path, start, limit)` inspects up to 512
 ordered Crab chunk occurrences through that snapshot's captured catalog.
 It returns hashes, file offsets/lengths, published xorb placement, total counts
 and the next occurrence index. Metadata inspection does not reconstruct file
-payloads or verify their complete bytes. Repeated hashes remain separate
+payloads or verify their complete bytes.
+
+Repeated hashes remain separate
 occurrences. Git and LFS files have no Crab chunk recipe; those calls return
 `UnsupportedCapability`. Requests honor cancellation, deadlines and fetch/response
 budgets. Keep the same snapshot and path when following a continuation.
@@ -280,15 +343,22 @@ Use `Client::clone_local` to create a worktree. The local interface provides
 snapshot, fetch, status, stage, commit, checkout, pull, conflict
 continue/abort, hydrate, dehydrate, prefetch, and prepared push operations.
 Repository hooks and executable Git drivers are disabled by default.
+
 The validated Crab executable handles both Crab and LFS filters. Eager clones
 finish hydration in private staging before exposing the destination; missing
 content fails the clone. Lazy clones retain both pointer formats. Direct and
 managed clones keep their content location in private local settings when no
-committed project configuration exists. HTTP content clones need the committed
+committed project configuration exists.
+
+### Check clone requirements
+
+HTTP content clones need the committed
 direct-storage URL and matching bucket credentials.
 Local stage/commit/push also publishes newly staged LFS payloads. Preparation
 freezes verified bytes and binds them into the recovery token; resume can use
-durable native recovery objects after the local LFS cache is removed. Dry-run
+durable native recovery objects after the local LFS cache is removed.
+
+Dry-run
 creates no remote objects. Protected publication keeps payloads staged until
 the service verifies and promotes the complete dependency set.
 
@@ -344,14 +414,19 @@ pass it to `Client::clone_local`.
 | Administer managed repositories | `client.managed()` |
 | Drain workers and resources | `client.close().await` |
 
+### Read workflow results
+
 Results reads use the opened repository's storage and operation limits, including
 cancellation and deadlines. A `RunSelection` pins both an experiment ID and its
 result digest; a report ID selects an immutable comparison with retained evidence.
+
 Published Results can be read without workflow YAML or a local worktree.
 Workflow execution and publication use the
 [Results CLI](https://crab.build/docs/cli/workflow/results).
 See the [SDK Results reference](https://crab.build/docs/sdk/api-reference#workflow-results)
 for an example and the current provider qualification limits.
+
+### Track asynchronous work
 
 All asynchronous SDK operations return lazy `operation::Request` values. Use
 `Request::with_options` before awaiting to apply a timeout, deadline,
@@ -362,9 +437,13 @@ Use `operation::Options::with_read_progress` with a caller-owned
 related native reads. `received_bytes()` remains available when a receiver
 coalesces updates. These bytes include failed attempts, metadata and repeated
 range reads; logical `ProgressUpdate::Delivered`, local files and cache copies
-do not increase this counter. Coalesced Git fetches credit their earliest live
+do not increase this counter.
+
+Coalesced Git fetches credit their earliest live
 participant once, without replaying earlier traffic to late joiners. Authentication,
 connection setup and external tool traffic are outside this measurement.
+
+### Finish prepared mutations
 
 Prepared remote mutations and local pushes can finish after a caller loses the
 response. Persist their family-specific recovery tokens and recover with:
@@ -375,7 +454,9 @@ response. Persist their family-specific recovery tokens and recover with:
 Native capsule recovery reads durable plan evidence and never infers historical
 success from current refs. Git transport tokens cannot prove whether execution
 was attempted: resume and reconciliation remain indeterminate and never replay.
-Execute the original prepared Git handle for a fresh attempt. Unchanged native
+Execute the original prepared Git handle for a fresh attempt.
+
+Unchanged native
 pushes revalidate their source, placement and current remote refs without writing.
 A saved token cannot enable trusted execution on an untrusted client.
 
@@ -392,10 +473,8 @@ worker and observe finalization errors.
 
 ## Examples
 
-- [`remote_read`](examples/remote_read.rs): raw or hydrated remote file reads
-- [`remote_archive`](examples/remote_archive.rs): streamed remote archives
-- [`remote_edit`](examples/remote_edit.rs): remote commits and ref updates
-- [`resolve_conflict`](examples/resolve_conflict.rs): continue or abort a local conflict
+For individual files, edits and conflicts, see the [installation examples](#installation).
+For a whole tree, [stream a remote archive](examples/remote_archive.rs).
 
 ## Documentation
 

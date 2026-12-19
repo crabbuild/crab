@@ -1,10 +1,27 @@
 # Local browser SSO
 
-Use Keycloak as a development IdP. Crab runs its real OIDC authorization-code
-flow with PKCE, discovery, signing-key verification, nonce, browser session,
-CSRF and repository authorization. No authentication bypass is added to Crab.
-The separate `crab/deploy/auth-service/mock-idp` fixture serves CLI device login;
-it does not implement this browser flow.
+Use Keycloak as the local OpenID Connect (OIDC) identity provider.
+This exercises the real browser sign-in flow. The CLI device-login fixture
+under `crab/deploy/auth-service/mock-idp` uses a different flow.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant C as Crab Server
+    participant K as Keycloak
+    B->>C: Start sign-in
+    C-->>B: Redirect to Keycloak
+    B->>K: Sign in
+    K-->>B: Redirect with authorization code
+    B->>C: Open callback
+    C->>K: Exchange code with PKCE verifier
+    K-->>C: Return tokens
+    C-->>B: Set session after validation
+```
+
+Check [repository permissions](#exercise-permissions) after sign-in.
+Crab still performs discovery, signing-key and nonce verification, CSRF
+checks and repository authorization.
 
 ## Start the IdP
 
@@ -59,13 +76,14 @@ client needs no client secret. Local loopback development can omit
 See [the server setup](../../README.md#build-and-run) for storage and Cellar setup.
 
 Bootstrap Alice as the first individual administrator when creating an isolated
-repository, using the existing built binary and your SSO server config:
+repository. From the checkout root, use the release build from the server
+setup. Set `CRAB_SSO_CONFIG` to your config path in both terminals.
 
 ```sh
-"$CARGO_TARGET_DIR/debug/crab-server" --config "$CRAB_SSO_CONFIG" \
+./target/release/crab-server --config "$CRAB_SSO_CONFIG" \
   repository create --owner demo --name sso --prefix demo/sso \
   --members-file crates/crab-server/deploy/oidc/members.toml
-"$CARGO_TARGET_DIR/debug/crab-server" --config "$CRAB_SSO_CONFIG" serve
+./target/release/crab-server --config "$CRAB_SSO_CONFIG" serve
 ```
 
 For an existing repository, `repository set-members --owner OWNER --name NAME
@@ -77,15 +95,17 @@ With the server running, initialize the Directory for a new storage root through
 its private mTLS listener, then start Vite in another terminal:
 
 ```sh
-"$CARGO_TARGET_DIR/debug/crab-server" --config "$CRAB_SSO_CONFIG" \
+./target/release/crab-server --config "$CRAB_SSO_CONFIG" \
   cells initialize-directory
 npm run dev --prefix packages/ui -- --port 5175 --strictPort
 ```
 
 Open <http://127.0.0.1:5175/>, click **Continue to sign in**, and log in as Alice.
-Vite proxies both `/api` and `/auth` to port 8788 while preserving Host and Origin. The exact
-registered callback is `http://127.0.0.1:5175/auth/callback`. Use `127.0.0.1`
-consistently; `localhost` is a different configured origin. The embedded UI can
+Vite proxies both `/api` and `/auth` to port 8788 while preserving Host and Origin.
+The registered callback is `http://127.0.0.1:5175/auth/callback`. Use `127.0.0.1`
+consistently; `localhost` is a different configured origin.
+
+The embedded UI can
 instead use `public_url = "http://127.0.0.1:8788/"`; its callback is also registered.
 These addresses assume Crab and the browser run on the host, outside Docker.
 
@@ -97,18 +117,24 @@ to start in your personal namespace. For a shared private repository, send the
 **Your user ID** value to an administrator who can grant access in **Settings →
 Members**. Existing fixture accounts still use the credentials above.
 
+### Configure user registration
+
 Fresh fixture imports enable registration. For an existing development realm,
 open its Keycloak admin console and enable **Realm settings → Login → User
 registration**. Under **Realm settings → User profile**, make `firstName` and
 `lastName` optional and order `email` before `username` to match the fixture.
+
 Set the email field's `inputType` annotation to `html5-email` for an email keyboard
-on touch devices.
-The Crab theme keeps optional name fields in the account profile.
+on touch devices. The Crab theme keeps optional name fields in the account profile.
 Registration and credentials belong to the configured identity
-provider. Each deployment configures its own provider’s enrollment policy.
+provider.
+
+Each deployment configures its own provider’s enrollment policy.
 Crab offers direct OIDC signup when discovery advertises the standard
 `create` prompt. Restart Crab after changing the provider’s enrollment policy
 to refresh discovery.
+
+### Match the fixture theme
 
 Compose mounts the Crab login theme, logo, and application theme tokens for
 the shared single-column layout.
@@ -124,6 +150,8 @@ shown by Keycloak. For this fixture, use the alias `github` and register a
 [GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
 with the authorization callback URL
 `http://127.0.0.1:18080/realms/crab-dev/broker/github/endpoint`.
+
+### Complete the provider setup
 
 Enter the OAuth app client ID and client secret in Keycloak. Keep the provider
 enabled and visible on the login page. Keep **Store Tokens** and **Trust Email**
@@ -148,6 +176,8 @@ Bob should see the repository and write controls. Reader can browse and
 participate in discussions, but cannot publish code or manage settings.
 Outsider can authenticate but cannot discover/read this repository. Remove
 Bob's group grant as Alice and verify Bob loses access on his next request.
+
+### Change group membership
 
 To test IdP membership changes, edit the user's groups in Keycloak and sign in
 to Crab again. Crab uses signed group claims from login, with a maximum

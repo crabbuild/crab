@@ -29,11 +29,15 @@ The disruption budget protects ready replicas while allowing an unhealthy pod
 to be evicted during a node drain, so a broken process cannot indefinitely
 block cluster maintenance.
 
+## Storage lifecycle
+
 S3 and GCS Terraform roots bound noncurrent repository versions to a configurable
 90-day recovery window and remove abandoned multipart uploads after one day.
 Azure versions remain unexpired because its available lifecycle condition cannot
 measure age since becoming noncurrent safely. Provider cost alerts and the
 restore runbook remain operator responsibilities.
+
+## What CI verifies
 
 Container CI exercises repository creation, an issue mutation and identical replay,
 Git push, and process restart against a private RustFS instance. It retains a
@@ -166,6 +170,8 @@ persistent identity volume, so ordinary container recreation remains in the
 same Cell fleet. A partial identity volume fails closed instead of silently
 creating a different fleet.
 
+### Initialize the repository
+
 The repository initializer publishes its initial native SQLite root before
 server startup.
 Compose then waits until the catalog is valid and every repository can open its
@@ -216,6 +222,8 @@ node profile.
 The local-disk limit bounds Crab staging. Native Cellar cache needs an
 appropriate filesystem quota; it does not share the staging budget.
 
+### Remove local data
+
 `docker compose down --volumes` permanently removes the local RustFS and peer
 identity volumes, including the catalog and every repository. The next start
 therefore creates a new, empty Cell fleet. The defaults need no
@@ -250,8 +258,10 @@ CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server@sha256:qualified_digest_here \
 
 ### Qualify the native runtime
 
-Build the binary with the external `CARGO_TARGET_DIR`, then run
-`tests/qualify_cellar_process.py` as described in [the runtime guide](../CELLAR.md).
+Build the server from the checkout root. For the release build, pass
+`--binary ./target/release/crab-server` and an `--artifacts` directory
+to [the process check](../tests/qualify_cellar_process.py).
+See [the runtime guide](../CELLAR.md) for the test environment.
 The native peer tests cover mTLS routing and graceful owner handoff. The process
 script covers HTTP, Git publication, and restart recovery against RustFS.
 
@@ -277,6 +287,8 @@ For a shared deployment, use an HTTPS origin and route it to the indicated
 loopback port through a reverse proxy on the same host. Preserve the original
 Host header. The wizard also accepts loopback HTTP and managed local HTTPS.
 
+### Finish setup
+
 The server prepares the first organization and account Directory. For a newly
 provisioned bundled RustFS bucket, setup also prepares the authentication audit
 and credential state before opening the UI and Git endpoint. For existing
@@ -300,6 +312,8 @@ This profile requires Docker Compose 2.24.4 or newer.
 Register the exact callback the wizard prints, including the port. If you use
 OIDC, supply an HTTPS issuer. After startup, the wizard exports the public CA
 certificate as `local-ca.crt` in the deployment directory.
+
+### Trust local HTTPS
 
 On macOS, an
 interactive run offers to trust it for SSL in your login keychain if macOS
@@ -427,17 +441,17 @@ crab-server --config server.toml repository set-members \
 crab-server --config server.toml repository list
 ```
 
-Git root format 1 upgrades are offline operator work:
+### Upgrade Git root format 1 offline
+
+Drain and stop every server replica and all other writers, including
+older CLI and SDK clients, gateways, mirrors and maintenance processes.
+Preserve the complete root and matching external keys using the
+[replacement procedure](operations.md#replace-a-version-or-restore-a-deployment).
 
 ```sh
 crab-server --config server.toml repository upgrade-format \
   --owner my-team --name my-project
 ```
-
-Before running it, drain and stop every server replica and every other writer
-of that repository: direct CLI/SDK processes, gateways, mirrors and maintenance,
-including older versions. Preserve the complete configured root and its matching
-external keys using the [replacement procedure](operations.md#replace-a-version-or-restore-a-deployment).
 
 Keep storage available. Run this binary once with the same configuration,
 provider credentials and scratch access; do not invoke a live management HTTP
@@ -445,12 +459,13 @@ route or run it through a serving pod. It selects the existing catalog placement
 preserves adopted Git identity, and prints the exact resulting format/root
 digest/ref epoch.
 
-Its authenticated metadata/frontier bound is 2 GiB. Current
-format is a no-op; repeat the identical command after a lost reply while writers
-remain stopped. A signal requests cancellation and waits for cleanup.
+### Verify the upgrade
 
-Resume
-only compatible writers after successful receipts for all selected repositories;
+The upgrade accepts up to 2 GiB of authenticated metadata and frontier
+data. If the reply is lost, repeat the command with all writers stopped.
+A repository already on the current format stays unchanged. A signal requests cancellation and waits for cleanup.
+
+Resume only compatible writers after successful receipts for all selected repositories;
 this command does not migrate Cellar/application state or make mixed-version
 rollback safe. Existing roots for pending creation/import entries can be upgraded
 without changing catalog/application or job state.
@@ -458,6 +473,8 @@ without changing catalog/application or job state.
 Reserved import identity is
 checked before effect; a missing root is an error, never an initialization request.
 After restarting compatible servers, resume the original failed import normally.
+
+### Set initial membership
 
 Pass `--members-file -` to read the TOML membership document from standard
 input, which is useful with `kubectl exec --stdin`. Authenticated deployments
@@ -471,6 +488,8 @@ published root before completing. `adopt` requires canonical Git objects,
 publishes `empty_cell_pending`, initializes a new empty application Cell and
 then publishes `cell_ready`.
 
+### Replace existing members
+
 `set-members` uses one conditional catalog update
 and reports a conflict instead of replaying a stale decision over a concurrent
 change. Browser Settings → Members uses the same revision contract and CSRF
@@ -481,6 +500,8 @@ Only version 3 catalogs with canonical relative audit
 paths are accepted. Every running replica checks the catalog every five seconds and
 swaps routing only after all records pass Cell readiness validation; in-flight
 requests retain the previous repository handle.
+
+### Invalidate sessions
 
 Back-channel delivery invalidates all browser sessions and derived Git tokens
 for the Logout Token's exact issuer and subject. The identity index is mandatory;

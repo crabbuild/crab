@@ -1,33 +1,27 @@
 # crab-cache-server
 
-`crab-cache-server` is the server-side composition boundary for Crab's shared
-cache service. It stores immutable objects on local disk, proxies misses to an
-object-store origin, exposes authenticated cache and dedup HTTP APIs, and
-maintains the metadata and eviction state needed to run the service safely.
+When two clients request the same immutable object, the first read can
+populate a shared disk cache. The second client can then read the bytes
+without downloading them from object storage again.
 
-## Why it exists
+![In strict mode, the shared cache can serve immutable reads. Misses, mutable reads and repository writes go to the origin.](../../diagram/crab-cache-mechanism/routes.svg)
 
-Organizations often have many Crab clients reading the same immutable shards
-and xorbs. A shared cache reduces origin traffic and can answer cross-repo
-chunk dedup queries, while keeping repository mutation and credentials out of
-the cache itself. The server also gives operators explicit preflight,
-evidence, and onboarding checks instead of treating a listening port as proof
-of a healthy deployment.
+Start with the [deployment guide](../../crab/deploy/cache-service/README.md)
+for preflight and client checks. For a request-handling change, compare
+[HTTP handlers](src/handlers.rs) with [their tests](src/handlers_tests.rs).
 
 ## Architecture
 
-```text
-authenticated client
-        │
-        ▼
-HTTP router / auth middleware / limits
-        │
-        ├── immutable cache store ── SQLite metadata + local files
-        ├── origin client ────────── S3/GCS/Azure-compatible object store
-        ├── dedup index ───────────── chunk presence and locations
-        ├── evictor ───────────────── high/low watermarks
-        └── metrics / health / admin
-```
+After authenticating a client and applying request limits, the service
+routes requests to these components.
+
+| Component | Responsibility |
+| --- | --- |
+| Disk cache | Immutable files and SQLite metadata |
+| Origin client | Fetch missing objects from S3, GCS or Azure |
+| Deduplication index | Find chunks shared across repositories |
+| Evictor | Reclaim space between high and low watermarks |
+| Management endpoints | Report health, metrics and administrative state |
 
 Public health and metrics routes include `/health`, `/health/live`,
 `/v1/health`, `/v1/health/live`, and `/v1/metrics`. Authenticated routes
@@ -70,16 +64,16 @@ scope = "all"
 ```
 
 TLS can be configured in `[tls]` or terminated by a trusted reverse proxy.
-Run readiness checks before serving traffic:
+Save the configuration as `cache.toml` at the checkout root. Replace
+the example bucket and PSK hash. Run the preflight check first and
+start the service only after it succeeds.
 
-```text
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-cache-dev \
-  cargo run -p crab-cache-server -- --config cache.toml check --json
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-cache-dev \
-  cargo run -p crab-cache-server -- --config cache.toml serve
+```sh
+cargo run -p crab-cache-server --locked -- --config cache.toml check --json
+cargo run -p crab-cache-server --locked -- --config cache.toml serve
 ```
 
-Use a unique target directory for the checkout on the mounted workspace volume.
+### What startup checks
 
 Startup constructs the authorization policy and origin client before opening or
 evicting cache data. Invalid origin configuration therefore leaves the cache
@@ -89,6 +83,8 @@ not prove origin connectivity; the readiness check also probes the origin.
 If Tokio cannot initialize its runtime, serve, check, and onboarding probe
 return exit code 1 with the underlying startup error on stderr. They do not
 begin asynchronous service or probe work in that case.
+
+### Interpret evidence reports
 
 The CLI also provides `evidence` verification/gating and `onboarding`
 render/check/probe commands for repeatable deployment proof.
@@ -122,6 +118,8 @@ The worker owns staged
 files through commit; cancelled queued publications remove their temporary files.
 Unclaimed recovery results retain admission and drain ownership until their
 temporary-file cleanup finishes.
+
+### Drain maintenance on shutdown
 
 Startup recovery and other synchronous disk reads are outside this worker's drain.
 

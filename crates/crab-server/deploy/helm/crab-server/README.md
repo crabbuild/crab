@@ -106,7 +106,9 @@ The same release publishes this chart to
 `oci://ghcr.io/crabbuild/charts/crab-server` with the matching version and
 a registry-backed provenance attestation.
 
-Its GitHub Release retains the
+### Verify the release handoff
+
+The GitHub Release retains the
 packaged chart, `crab-server-release.json`, and the manifest's offline
 attestation bundle. The JSON record is the canonical handoff from release
 maintainer to operator: it binds the tag and source commit to the exact image
@@ -232,6 +234,8 @@ than three replicas, an impossible disruption budget, soft or single-domain
 placement, a shutdown budget shorter than 630 seconds, duplicate environment
 variables, and cloud credential or storage-endpoint overrides in `extraEnv`.
 
+### Supply environment variables
+
 Use `extraEnv` only for non-credential process settings such as `RUST_LOG` or
 an organization proxy. The EKS, GKE, and AKS identity integrations inject or
 resolve their credentials after Helm renders the workload; do not copy access
@@ -241,6 +245,8 @@ overrides into a values file.
 `AWS_REGION` and `AWS_DEFAULT_REGION` are the only
 provider-prefixed values accepted because the EKS profile needs an explicit
 region while still obtaining credentials through Pod Identity.
+
+### Keep replicas available
 
 The PodDisruptionBudget keeps the configured minimum of ready replicas during
 voluntary disruption and uses `AlwaysAllow` for unhealthy pods. A running but
@@ -254,6 +260,8 @@ only its `serviceAccount`, `podLabels`, and permitted region values into a
 separate overlay. The chart accepts exactly one configuration source. Its
 `cells.local_disk_limit_bytes` must equal `scratch.sizeBytes`; live
 qualification rejects a mismatch.
+
+### Check scratch mounts
 
 The scratch volume hides the image's pre-created directories. An unprivileged
 init container uses the same immutable server image to create its private
@@ -359,6 +367,8 @@ Mixed-version rolling upgrades and rollback against newly written state remain
 unqualified. Do not add Helm `--atomic`: an automatic image rollback cannot undo
 object-store or native schema writes. See [the runtime contract](../../../CELLAR.md).
 
+### Upgrade existing repositories
+
 If existing repositories have Git root format 1, perform the offline transition
 before restarting the serving Deployment. Follow the replacement procedure to
 drain and stop all writers, suspend autoscaling/reconciliation that could restart
@@ -388,6 +398,8 @@ without a prefix override, preserves adopted repository identity, and bounds
 authenticated metadata/frontier reads to 2 GiB. After a lost reply, an identical
 offline retry is safe: current format is a no-op.
 
+### Handle an interrupted upgrade
+
 SIGINT/SIGTERM requests
 cancellation and waits for owned cleanup. Keep all old writers stopped; the
 command does not prepare native application schemas or qualify rollback against
@@ -397,6 +409,8 @@ supported without changing application or job state.
 The reserved import root
 identity is verified before effect; missing roots fail without initialization.
 After restarting compatible servers, resume the original failed import normally.
+
+### Check readiness
 
 The Deployment becomes ready only after a pod can read and validate the durable
 catalog and open the current Git view of every discovered repository. Confirm
@@ -509,6 +523,8 @@ for the same user. Validate the mapping with a pilot user before enrolling
 the organization. For Entra ID, the OIDC subject is app-specific, so verify
 it explicitly against the SCIM payload before enabling managed sign-in.
 See the [SCIM provisioning reference](../../../docs/sign-in.md#provision-users-with-scim).
+
+### Verify provisioning
 
 When the setting is enabled, the provider must provision the initial owner
 before the owner's next sign-in. During the pilot, provision an owner and a
@@ -670,6 +686,8 @@ resource must already exist. The chart rejects rules without metrics discovery
 or an explicit private scraper source. Route the included `critical` and
 `warning` severities through Alertmanager, then tune thresholds only from
 recorded workload evidence.
+
+### Check alert coverage
 
 The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger).
 To test alert evaluation, render this chart with the example team values in

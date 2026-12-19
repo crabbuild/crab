@@ -1,37 +1,18 @@
 # crab-xet
 
-`crab-xet` owns Crab’s content-addressed data plane: content-defined chunks,
-Xorb containers, metadata shards, reconstruction terms, and integrity checks.
-It adapts the Xet data structures Crab stores in object storage into reusable
-Rust APIs.
+Split files into content-defined chunks, group chunks into storage
+containers called **xorbs**, and record their locations in **shards**.
+A file recipe lists the chunks in the order needed to reconstruct it.
 
-## Why it exists
+## Reconstruct repeated content
 
-Large files should be uploaded and read as reusable pieces rather than as
-whole-file blobs. This crate centralizes the format and hashing rules that make
-deduplication safe: the same input chunk has the same identity, every Xorb
-placement is verifiable, and reconstruction either covers the complete file or
-returns an error.
+Suppose a file has three four-byte chunks. The first and last have the
+same content. Store A once and include it twice in the recipe.
 
-## Architecture
+![The file needs chunks A, B and A again. Both occurrences of A refer to the same stored data.](../../diagram/crab-xet/recipe.svg)
 
-```text
-file bytes
-   │
-   ▼
-content-defined chunks ──► BLAKE3 chunk hashes
-   │                              │
-   ▼                              ▼
-XorbBuilder ───────────────► Xorb bytes + placements
-   │                              │
-   └──────────────► ShardWriter / ShardReader
-                                      │
-                                      ▼
-                         file chunk sequence + Xorb ranges
-                                      │
-                                      ▼
-                              verified reconstruction
-```
+Follow [reconstruction](src/reconstruction.rs) and the [verification tests](src/reconstruction_tests.rs).
+Check that the output contains all twelve bytes in order.
 
 The public modules group around that flow:
 
@@ -91,6 +72,8 @@ chunk length. BG4 applies its regrouping transform after bounded LZ4 decoding;
 the upstream BG4 reader would buffer before reaching a caller's sink. Decoder
 block buffers, vector capacity, and the BG4 regrouping allocation are additional
 memory costs, so this is not a whole-process memory limit.
+
+### Check format and range limits
 
 The builder and parser share the `u32` decoded-offset and Xet chunk-count
 limits. The builder seals before a new unique chunk would exceed either limit,
