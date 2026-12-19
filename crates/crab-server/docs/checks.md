@@ -589,8 +589,8 @@ Open the PR’s **Checks** tab to follow the run on the proposed head.
 The check summary names the tested merge and both parents. The run links
 back to the PR. A later base change can make this comparison stale.
 For the same proposed head, the new run updates the existing check.
-Compare both parents before relying on a result. These checks are
-advisory and cannot authorize a merge.
+Compare both parents before relying on a result. A result is advisory
+until a repository administrator [requires its workflow](#require-a-crab-actions-workflow).
 
 ### Native push checks
 
@@ -1734,6 +1734,43 @@ The server integration tests cover the Crab side with real Git and provider
 API doubles. Run the same flow against the actual provider before enabling it
 for a protected branch.
 
+## Require a Crab Actions workflow
+
+This development profile supports a single signed workflow on the
+default branch. Enable [PR updates](#pull-request-openings) only when
+every same-repository branch writer is trusted. Forks, other target
+branches and exact queue or prepared candidates cannot satisfy this
+requirement. Avoid enabling it on a branch that needs those merge paths.
+
+1. Run the workflow on a same-repository PR. Confirm that the merge
+   and both parents are correct and that the run finished successfully.
+2. In **Settings → Branches**, edit the default branch rule. Select
+   **Require a Crab Actions workflow**, check the approved path and save.
+   Repository branch rulesets provide the same control. Limit the pattern
+   to the approved branch.
+3. Wait for a fresh result. In the pull request's merge panel, follow
+   **Tested merge** to see the exact run. A policy change can trigger
+   one test merge per open PR on the enrolled branch.
+
+Administrators can read `pull_request_workflow` on
+`GET /api/repos/{owner}/{name}/actions/workflows`. Its `id`, `path` and
+`reference` identify the registered workflow under the active signed
+approval. Supply its UUID in `required_workflows` on the complete,
+versioned branch protection or repository ruleset replacement. The
+server combines requirements by UUID. Removing and restoring a workflow
+at the same path assigns a new identity. Review the new definition and
+replace the saved UUID before relying on its results.
+
+The required report uses `provider: "crab_actions"` and `workflow_id`.
+A selected attempt includes `actions_run_id` and `tested_sha` for the
+private two-parent merge. `head_sha` still identifies the proposed head.
+A waiting report explains when approval, a matching identity or a current
+comparison is missing. Only a completed successful run with confirmed
+executor retirement can satisfy the rule. A changed target, head,
+approval or workflow requirement invalidates prior evidence. A disabled
+worker or a skipped workflow can leave a requirement waiting for a new
+eligible run.
+
 ## Evaluate required checks
 
 Native Actions checks stay separate from both named contexts and CI
@@ -1755,6 +1792,7 @@ and missing connection results block merge.
 | Status `pending`, or run `queued` or `in_progress` | Pending and blocks merge |
 | Status `success` | Success |
 | Named Crab check run conclusion `success`, `neutral`, or `skipped` | Success |
+| Required native workflow with confirmed success on the current comparison | Success |
 | Required provider connection conclusion `success` | Success |
 | Missing, `failure`, `error`, or any other completed run conclusion | Unsuccessful and blocks merge |
 
@@ -1764,7 +1802,7 @@ describe the strongest blocker and `additional_report` contains the other
 report. A missing named result accepts a Crab commit status or check run.
 Candidate requirements use the same report shape.
 
-The server reads the named statuses, check runs, and provider-bound results for
+The server reads named statuses, check runs, native workflows and provider results for
 the head and any tested candidate in one Repository Cell transaction. A new head
 starts with missing checks. Publication refreshes required checks immediately
 before attempting the ref edit. A recorded receipt proves a previous publication

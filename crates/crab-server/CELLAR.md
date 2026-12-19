@@ -1204,6 +1204,14 @@ The branch protection codec keeps existing settings and provider-only records.
   deletion blocked for protected branches. The settings mutation leases affected
   refs when the effective deletion permission changes. No SQL preparation is
   required.
+- Exact branch rules with native Actions requirements use format 109.
+  Upgrade serving peers and the embedded UI together before writing
+  `required_workflows`. Use fresh development Cells for the unreleased
+  PR event format with parent ref transactions and a policy revision.
+  Prepare the Actions indexes and provision a signed PR approval with
+  updates before requiring the first workflow. A missing executor,
+  expired approval or retired identity blocks merges. See
+  [required workflows](docs/checks.md#require-a-crab-actions-workflow).
 - Before protections are saved, HTTP composition supplies the configured initial
   branch classification. The command prefers stored rules from its own
   transaction. An empty saved set overrides the initial policy.

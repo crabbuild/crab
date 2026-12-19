@@ -563,7 +563,7 @@ both roots for manual dispatch, opted-in branch pushes and private
 test merges for approved PR openings and updates.
 An update to an opted-in branch also retains its previous tip under
 `before` so a force push cannot lose the comparison to garbage collection.
-PR updates and merge queue events still need capture.
+Merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
 and planned object selection. The server's current and cached browse readers
@@ -2037,7 +2037,7 @@ Remaining gates include whole-host and partition recovery, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
-evidence. PR updates and required check selection remain Phase 4 work.
+evidence. Phase 4 covers opt-in PR updates and required check selection.
 
 The full phase requires the following capabilities.
 
@@ -2595,7 +2595,7 @@ patterns, including up to 64 wildcard patterns. Exact names use string
 comparisons. Passing this filter does not qualify the workflow's actions,
 runner labels or credentials.
 
-#### Advisory testing on PR creation and updates
+#### Testing on PR creation and updates
 
 [PR opening approvals](../../../crates/crab-server/docs/checks.md#pull-request-openings)
 are independent of push and manual approvals. The Repository transaction
@@ -2640,12 +2640,13 @@ records deletion intent before releasing the reservation through a
 confirmed Git removal. Admitted runs follow ordinary source expiry.
 
 This policy trusts every same-repository branch writer. A check on the
-proposed head identifies the tested merge and both parents. It has no
-merge authority. Policy changes still need automatic reevaluation.
+proposed head identifies the tested merge and both parents. Its display
+name has no merge authority. Required workflow policy uses the UUID and
+the current comparison as described below.
 A full queue skips direct PR events. A base sweep retries the page
 after 30 seconds and skips candidates it already reserved.
-Conflict, skip and unsupported-plan diagnostics still need a durable
-user-visible record before required checks can rely on this trigger.
+The merge panel reports when no eligible comparison exists. Detailed
+conflict, skip and unsupported-plan diagnostics still need durable storage.
 
 The Linux ARM64 trial on Cellar 0.2.3 used disposable signing keys,
 offline gVisor images, real HTTP Git and an in-memory Git provider.
@@ -2656,27 +2657,61 @@ the worker immediately after publishing the private refs and confirmed
 that history was still empty. The alarm recovered the original merge SHA
 and the worker accepted a late replay without duplicating the run.
 
-Four sandboxes verified both parents in each shallow commit, the
+Six sandboxes verified both parents in each shallow commit, the
 base-only file, the proposal, event activity, logical PR ref and checkout
 SHA. After observing the opening check, redacted logs and source expiry,
 the test advanced the head, closed the PR, pushed again while closed,
 reopened and advanced the base. The reopened run used the latest head.
 The base refresh updated that head's check, keeping four runs in history.
-The complete trial took 87.86 seconds.
+Adding a required workflow blocked the old result and scheduled a
+fifth run on the same tips. Its check reached version 9. Changing the
+workflow and posting a successful status with the same name left the
+base unchanged after a rejected merge. Restoring the approved file
+produced a sixth run. The merge succeeded and the Git tip matched the
+published PR record. The complete trial took 115.11 seconds.
 
 | Portion | GET (range subset) | HEAD | PUT | LIST | DELETE | Bytes read | Bytes written |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Five openings and rejection recovery | 4,359 (1,736) | 308 | 834 | 230 | 30 | 5,474,760 | 395,172 |
-| Updates, close and reopen, shutdown | 4,937 (2,693) | 147 | 410 | 126 | 18 | 7,236,988 | 201,163 |
+| Five openings and rejection recovery | 4,362 (1,739) | 308 | 834 | 230 | 30 | 5,475,544 | 395,745 |
+| Updates, close and reopen | 4,937 (2,690) | 147 | 410 | 126 | 18 | 7,238,757 | 201,394 |
+| Policy change, blocked and accepted merges, shutdown | 6,689 (3,490) | 156 | 453 | 139 | 18 | 11,465,516 | 391,000 |
 
-Each portion has its own budget of 6,144 combined GETs and HEADs,
-1,536 PUTs, 384 LISTs, 576 DELETEs, 64 MiB read and 16 MiB written.
-All four cgroups reported two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
-Cellar emitted ten wake-source warnings. The operator confirmed container
+The first two portions each allow 6,144 combined GETs and HEADs and
+384 LISTs. The third allows 8,192 combined GETs and HEADs and 512 LISTs.
+Each portion allows 1,536 PUTs, 576 DELETEs, 64 MiB read and 16 MiB written.
+All six cgroups reported two CPUs, 4 GiB RAM, zero swap and 1,024 PIDs.
+Cellar emitted 14 wake-source warnings. Git projection reconciliation
+was deferred once on cancellation. The operator confirmed container
 and cgroup removal and removed two empty bridges. This trial did not
 cover host or storage loss. A separate Repository Cell test prepared
 the indexes with an existing queue, paged 17 open records, skipped a
 fork and a superseding reservation, and rejected a stale page response.
+
+#### Required PR workflows
+
+Exact branch protection and repository branch rulesets merge distinct
+workflow UUIDs. Organization rules cannot bind a repository-local ID.
+A native requirement edit rotates a Repository revision and starts the
+bounded PR refresh for the signed branch. The previous result loses
+eligibility in that transaction. Reopen and route changes invalidate the
+last event even when no new event can be admitted.
+
+The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
+resolves the latest reservation, immutable submission and matching run,
+current registry identity, active signed plan and native check owner.
+The signed plan covers definition bytes, local calls and catalog pins.
+The Repository snapshot also covers named and provider checks. Each
+native evaluation adds a single selected-ref Git view across all UUIDs,
+independent of unrelated PRs and commits. It compares both Git publication
+transactions with the worker's leased observation. The merge reservation
+itself advances the PR version, so the snapshot verifies the caller's
+current PR record and the event comparison separately. Ordinary merge
+publication repeats the evaluation under the existing leases.
+
+The native PR result has no authority for an exact candidate. Combining
+a native requirement with mandatory queue testing blocks publication
+until candidate execution and proof selection are implemented. The
+current executor permits one signed plan. Additional IDs fail closed.
 
 #### Advisory checks on branch pushes
 
@@ -2734,8 +2769,8 @@ after checkout, the writer's attempt to publish success returned HTTP 403.
 Cancellation returned HTTP 202. Both completed runs reported no executor
 claims and the latter check concluded `cancelled`.
 
-The automatic test including the extra cases took 108.04 s, the manual
-test 31.10 s and the two filtered trials together 129.56 s.
+The automatic test including the extra cases took 105.93 s, the manual
+test 31.05 s and the two filtered trials together 131.04 s.
 The first four rows include two executions each, polling and any
 rejected-event cleanup. The last row includes the rewrite, 100 public
 reports, saturation and the two unsuccessful executions. The automatic
@@ -2743,13 +2778,13 @@ row includes teardown.
 
 | Trial | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Automatic, 3 pushes | 1,183 (266) | 118 | 343 | 97 | 12 | 1,453,166 | 172,268 |
-| Manual, 3 pushes | 828 (251) | 82 | 258 | 71 | 0 | 772,588 | 138,406 |
-| `paths`, 4 pushes | 1,592 (362) | 141 | 444 | 122 | 16 | 2,637,032 | 295,034 |
-| `paths-ignore`, 4 pushes | 1,590 (361) | 141 | 443 | 122 | 16 | 2,644,470 | 295,488 |
-| Additional check lifecycle trial | 9,234 (4,246) | 265 | 526 | 361 | 18 | 19,131,499 | 330,065 |
+| Automatic, 3 pushes | 1,182 (265) | 118 | 344 | 97 | 12 | 1,444,406 | 172,190 |
+| Manual, 3 pushes | 828 (251) | 82 | 258 | 71 | 0 | 772,032 | 138,482 |
+| `paths`, 4 pushes | 1,624 (395) | 141 | 443 | 122 | 16 | 2,672,684 | 294,990 |
+| `paths-ignore`, 4 pushes | 1,591 (361) | 141 | 444 | 122 | 16 | 2,639,923 | 295,001 |
+| Additional check lifecycle trial | 8,764 (3,779) | 264 | 525 | 361 | 18 | 18,577,734 | 329,531 |
 
-Across the branch trials and the PR trial, all twelve sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
+Across the branch trials and the PR trial, all 17 sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
 `memory.swap.max = 0` and `pids.max = 1024`. Containers and cgroups
 disappeared. Cellar reported missing open Cells during wake observations.
 The operator removed both empty, host-labelled bridges after each trial
@@ -2760,9 +2795,9 @@ output readers on this profile still need qualification.
 - Qualify publication across the hosted writers. Cover
   stock HTTP Git, browser, S3 and hosted SDK publication through their shared
   owner. Exercise multi-page PR refresh under repeated owner loss.
-- Bind required workflow policy to the trusted target definition and
-  comparison. Keep advisory push results out of merge admission. Preserve
-  exact-head and candidate snapshots through final Git publication.
+- Exercise native workflow revocation, policy sweeps and ambiguous
+  publication across host loss. Preserve the separate candidate proof
+  through final Git publication and qualify concurrent required workflows.
 - Extend the browser with typed inputs, reruns, graph navigation, artifacts
   and durable submission recovery across reloads.
 - Update generated UI contracts from their Rust owners and operational/docs
