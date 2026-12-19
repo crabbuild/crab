@@ -15,11 +15,17 @@ topological structure in ASCII, Mermaid, or structured JSON format.
 
 ## Synopsis
 
-```bash
+```text
 crab data workflow dag [OPTIONS]
 ```
 
 ## Description
+
+```text
+crab.yaml ──→ resolve producer and consumer paths
+                         ├── ASCII → inspect dependencies
+                         └── JSON  → check edges in CI
+```
 
 `crab data workflow dag` is a read-only command that renders the workflow's directed
 acyclic graph (DAG) so you can inspect stage dependencies, verify pipeline
@@ -138,18 +144,13 @@ train
 crab data workflow dag --format mermaid
 ```
 
-Output:
+This export produces a `graph TD` definition for external tools. In Crab
+documentation, draw dependency graphs with SVG or a `text` block. Reserve
+Mermaid for a sequence of messages.
 
 ```text
-graph TD
-    ingest["ingest"]
-    preprocess["preprocess"]
-    train["train"]
-    ingest --> preprocess
-    preprocess --> train
+ingest → preprocess → train
 ```
-
-Paste this into any Markdown file to get a rendered flowchart.
 
 ### Export as structured JSON
 

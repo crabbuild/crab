@@ -55,7 +55,13 @@ paths, `timeout`, and stage-output references.
 
 ## Resolution order
 
-When resolving `${expr}`, crab searches sources in this order:
+```text
+vars:         → structural defaults
+params.yaml   → tracked values override matching defaults
+env.VAR       → explicitly requested environment value
+```
+
+Use the source that matches the purpose of the value.
 
 1. **`vars:` block** — inline key-value pairs and file references
 2. **Params files** — `params.yaml`, `params.json`, or custom files

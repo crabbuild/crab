@@ -185,8 +185,10 @@ crab data run --cache-only --json
 
 The converter is not a cutover gate. A clean Crab run, metrics check, and
 remote cache push are necessary but insufficient because DVC cache, remotes,
-pointer files, workspace data, and lock state are not imported yet. Keep the
-DVC inputs until a dedicated importer has verified a fresh-clone restore.
+pointer files, workspace data, and lock state are not imported yet.
+
+Keep the DVC inputs until a dedicated importer has verified a fresh-clone
+restore.
 
 For now, use the following as validation only:
 

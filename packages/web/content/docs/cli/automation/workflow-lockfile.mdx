@@ -14,12 +14,18 @@ lockfile layouts.
 
 ## Synopsis
 
-```bash
+```text
 crab data workflow lockfile resolve [OPTIONS]
 crab data workflow lockfile split [OPTIONS]
 ```
 
 ## Description
+
+```text
+Conflict in crab.lock
+    ├── Recompute → retain agreed entries, rerun conflicts
+    └── Pick side → keep ours or theirs for conflicts
+```
 
 `crab data workflow lockfile` provides two subcommands for managing the `crab.lock`
 file that records the state of workflow stages:

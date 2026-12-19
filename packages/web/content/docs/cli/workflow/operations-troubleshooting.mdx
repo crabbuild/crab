@@ -100,14 +100,14 @@ crab data run --lock-timeout 30
 
 If a previous run crashed, inspect journals:
 
-```bash
+```text
 crab data workflow journal ls
 crab data workflow journal show <run-id>
 ```
 
 Abandon a stuck run:
 
-```bash
+```text
 crab data run --abandon <run-id>
 ```
 

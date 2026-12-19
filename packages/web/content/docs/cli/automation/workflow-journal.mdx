@@ -14,13 +14,18 @@ workflow execution.
 
 ## Synopsis
 
-```bash
+```text
 crab data workflow journal show <RUN_ID> [--json]
 crab data workflow journal ls [--json]
 crab data workflow journal gc [--keep <N>] [--dry-run] [--json]
 ```
 
 ## Description
+
+```text
+List runs → choose a run ID → inspect stage history
+  journal ls                   journal show
+```
 
 Every workflow run executed by `crab data run` writes a SQLite journal at
 `.crab/workflow/runs/<run_id>/journal.db`. The journal records each stage's

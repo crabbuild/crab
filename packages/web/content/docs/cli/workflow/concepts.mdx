@@ -34,13 +34,17 @@ stages:
       - metrics/train.json
 ```
 
-Think of a stage as:
+Group the inputs and outputs of this example by what changes the cache key.
 
 ```text
-(cmd, deps, params, selected env, workflow metadata) -> outs, metrics, plots
+command + deps + params + selected env + workflow metadata
+                      ↓
+               stage cache key
+                      ↓
+             outputs, metrics, plots
 ```
 
-If the left side is unchanged and a matching cache entry exists, Crab restores
+If the inputs are unchanged and a matching cache entry exists, Crab restores
 the outputs instead of running the command.
 
 ## Dependencies

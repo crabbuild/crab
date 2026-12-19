@@ -50,7 +50,7 @@ tool.
 | `crab artifacts promote <NAME> <VERSION> <STAGE>` | Move a stage label | Compare-and-swap registry update |
 | `crab artifacts history <NAME>` | Inspect promotion events | None |
 
-```bash
+```text
 crab artifacts version create fraud-model --json
 crab artifacts show fraud-model
 crab artifacts get fraud-model --version <version-id> --output ./model.bin
@@ -61,18 +61,22 @@ commit, content identity, size, creation time, and bounded annotations. A
 version ID is content-addressed and is never a mutable label.
 
 When a `crab://` primary remote is configured, create, list, show, history,
-promote, and get use the remote registry as the canonical state. Payloads are
-uploaded content-addressably and downloads stream into a verified destination;
-the local registry remains a cache and recovery mirror. Without a Crab remote,
-the same commands operate on local Crab-owned state. Remote artifact refs and
-clean-clone retrieval are live-qualified on the RustFS file-artifact path;
-remote artifact GC retention is still a release gate, so no command removes
-old versions automatically.
+promote, and get use the remote registry as the canonical state.
+
+Payloads are uploaded content-addressably and downloads stream into a verified
+destination; the local registry remains a cache and recovery mirror. Without a
+Crab remote, the same commands operate on local Crab-owned state.
+
+Remote artifact refs and clean-clone retrieval are live-qualified on the
+RustFS file-artifact path; remote artifact GC retention is still a release
+gate, so no command removes old versions automatically.
 
 ## Verify from a clean client
 
 After creating or promoting a remote artifact, use another clone to run
-`artifacts show` and retrieve the exact version into a new path. Confirm the
-downloaded version matches the requested manifest and that an existing
-destination is not overwritten. This proves registry visibility, payload
-availability, streaming hash verification, and the no-overwrite boundary.
+`artifacts show` and retrieve the exact version into a new path.
+
+Confirm the downloaded version matches the requested manifest and that an
+existing destination is not overwritten. This proves registry visibility,
+payload availability, streaming hash verification, and the no-overwrite
+boundary.

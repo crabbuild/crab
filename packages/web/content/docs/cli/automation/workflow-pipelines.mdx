@@ -14,7 +14,7 @@ stage cache synchronization.
 
 ## Synopsis
 
-```bash
+```text
 crab data workflow <COMMAND>
 ```
 
@@ -36,12 +36,14 @@ that lack a corresponding remote ref. This is the batch counterpart to
 
 Use `push-cache` when you have accumulated local cache entries (from runs
 without `--cache-push`) and want to share them with collaborators or CI
-runners that pull from the remote cache. It reuses the same credential chain
-and store construction as `crab push`, so no separate credential configuration
-is needed.
+runners that pull from the remote cache.
+
+It reuses the same credential chain and store construction as `crab push`, so
+no separate credential configuration is needed.
 
 If no local cache entries exist (`.crab/cache/` is absent), the command
 reports zero entries and exits successfully.
+
 If any discovered entry is unreadable, invalid, or cannot be uploaded, the
 summary reports the partial counts and the command exits nonzero. Invoking the
 command from a repository subdirectory still resolves the worktree root before

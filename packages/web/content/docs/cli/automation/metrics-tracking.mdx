@@ -15,13 +15,19 @@ loss, or any numeric KPI over time.
 
 ## Synopsis
 
-```bash
+```text
 crab metrics show [OPTIONS]
 crab metrics diff <REF_A> <REF_B> [OPTIONS]
 crab metrics plot [OPTIONS]
 ```
 
 ## Description
+
+```text
+Metric file ──┬── show → read recorded values
+              ├── diff → compare revisions
+              └── plot → render configured series
+```
 
 `crab metrics` provides three subcommands for working with metrics files
 (typically `metrics.json`) stored in your repository:

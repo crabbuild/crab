@@ -29,7 +29,7 @@ inputs reviewable and repeatable alongside Crab workflows.
 
 ## Command overview
 
-```bash
+```text
 crab data <COMMAND> [OPTIONS]
 ```
 
@@ -46,6 +46,13 @@ Every subcommand supports `--json` and `--jsonl`. The flags are mutually
 exclusive.
 
 ## Start with a versioned input
+
+```text
+Import ──┬── Working file  → input to a stage
+         └── Descriptor    → source and content hash
+                                      │
+                         update --dry-run → review
+```
 
 <Steps>
 
@@ -122,7 +129,7 @@ shell's current directory when you import them.
 `crab data list` inventories either the materialized worktree or a committed
 Git tree.
 
-```bash
+```text
 crab data list [PATH] [--recursive] [--rev REVISION] [--json | --jsonl]
 ```
 
@@ -220,7 +227,7 @@ tree entries are rejected before Crab installs the target.
 
 ## Import a URL or object-store object
 
-```bash
+```text
 crab data import-url URL --output TARGET [--json | --jsonl]
 ```
 
@@ -306,7 +313,7 @@ it does not replace database transactions, migrations, or query planning.
 
 ## Preview or apply an update
 
-```bash
+```text
 crab data update TARGET_OR_ID [--dry-run] [--json | --jsonl]
 ```
 
@@ -333,13 +340,14 @@ still reads or downloads enough source data to compute and verify the candidate
 state. Temporary data is discarded afterward.
 
 For an applied change, Crab writes to a sibling temporary path, verifies the
-candidate, swaps it with the target, and atomically rewrites the descriptor. If
-the descriptor write fails, Crab restores the prior target. A failed fetch or
-verification therefore leaves the previous materialization intact.
+candidate, swaps it with the target, and atomically rewrites the descriptor.
+
+If the descriptor write fails, Crab restores the prior target. A failed fetch
+or verification therefore leaves the previous materialization intact.
 
 ## Check source status
 
-```bash
+```text
 crab data status [TARGET_OR_ID] [--json | --jsonl]
 ```
 

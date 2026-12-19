@@ -34,17 +34,19 @@ stages:
 | Resume | Forks a new experiment from the latest resumable point | Source experiment stays unchanged |
 | Reset | Selects an earlier checkpoint or discards active lineage | Requires an experiment identifier |
 
-Checkpoint outputs must be cached local files or directories. The field is
-included in the stage hash. crab data run and crab repro reject checkpoint stages
-with an actionable error; use crab exp run once the experiment supervisor is
-configured for checkpoint acknowledgement. Crab never silently converts
-checkpoint: true to persist: true.
+Checkpoint outputs must be cached local files or directories.
+
+The field is included in the stage hash. crab data run and crab repro reject
+checkpoint stages with an actionable error; use crab exp run once the
+experiment supervisor is configured for checkpoint acknowledgement. Crab never
+silently converts checkpoint: true to persist: true.
 
 For stage authors, the hidden crab data workflow checkpoint control command is
-authenticated by inherited per-run state. It writes an atomic request under a
-private directory and returns success only after a supervisor acknowledgement.
-The control token is never a CLI argument, workflow hash input, journal field,
-or log value.
+authenticated by inherited per-run state.
+
+It writes an atomic request under a private directory and returns success only
+after a supervisor acknowledgement. The control token is never a CLI argument,
+workflow hash input, journal field, or log value.
 
 Checkpoint records are versioned and parent-linked. Selectors are either an
 immutable checkpoint ID or a numeric sequence; ambiguous selectors fail. A
@@ -58,17 +60,24 @@ lineage; the source experiment remains unchanged.
 
 ## Inspect before resuming or resetting
 
-```bash
+Use the full IDs from structured output. Ambiguous prefixes fail. Back up
+the source metadata before resetting a lineage you may need to audit.
+
+```text
 crab exp show <experiment-id> --json
+```
+
+| Goal | Effect |
+| --- | --- |
+| Resume | Fork a new experiment. Keep the original lineage intact. |
+| Reset | Change the selected experiment's active checkpoint. |
+
+Choose one of these forms after inspecting the recorded checkpoint.
+
+```text
 crab exp run --resume <experiment-id>
 crab exp reset <experiment-id> --checkpoint <checkpoint-id> --json
 ```
-
-Use the canonical experiment and checkpoint identifiers from structured output.
-An ambiguous prefix fails instead of selecting one lineage arbitrarily. Resume
-creates a new experiment, while reset changes the active checkpoint lineage of
-the selected experiment. Preserve the source metadata before reset when the
-incident requires an audit trail.
 
 ## Understand the release boundary
 
