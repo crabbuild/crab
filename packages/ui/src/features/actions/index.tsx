@@ -11,6 +11,7 @@ import {
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { useRequestLifetime } from "@/lib/request-lifetime";
@@ -60,7 +61,8 @@ interface Detail {
 }
 interface Preview {
   commit: string;
-  plan_digest: string;
+  matched: boolean;
+  plan_digest: string | null;
   jobs: Job[];
 }
 function active(status: string) {
@@ -121,28 +123,61 @@ function headers(repo: Repository, csrf: string) {
   };
 }
 
-function Dispatch({
+function WorkflowForm({
   repo,
   csrf,
   workflow,
   commit,
 }: Props & { workflow: WorkflowFile; commit: string }) {
   const [inputs, setInputs] = useState("{}");
+  const [event, setEvent] = useState("workflow_dispatch");
+  const [branch, setBranch] = useState("");
+  const [activity, setActivity] = useState("opened");
+  const [paths, setPaths] = useState("");
+  const manual = event === "workflow_dispatch";
   const [pending, setPending] = useState<"plan" | "dispatch">();
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState<string>();
   const [submission, setSubmission] = useState<string>();
   const capture = useRequestLifetime({ scope: repo.id, route: true });
   async function submit(action: "plan" | "dispatch") {
-    let values: unknown;
-    try {
-      values = JSON.parse(inputs);
-    } catch {
-      values = null;
-    }
-    if (!values || typeof values !== "object" || Array.isArray(values)) {
-      setError("Enter workflow inputs as a JSON object.");
-      return;
+    let body;
+    if (manual) {
+      let values: unknown;
+      try {
+        values = JSON.parse(inputs);
+      } catch {
+        values = null;
+      }
+      if (!values || typeof values !== "object" || Array.isArray(values)) {
+        setError("Enter workflow inputs as a JSON object.");
+        return;
+      }
+      body =
+        action === "plan"
+          ? { event, inputs: values }
+          : {
+              submission_id: submission ?? crypto.randomUUID(),
+              expected_commit: commit,
+              inputs: values,
+            };
+    } else {
+      if (action !== "plan") return;
+      if (!branch.trim()) {
+        setError("Enter a branch name.");
+        return;
+      }
+      // Spaces can be part of a Git filename. Ignore only blank lines.
+      const names = paths.split("\n").filter(Boolean);
+      if (names.length > 300) {
+        setError("A preview accepts up to 300 changed paths.");
+        return;
+      }
+      const changed_paths = names.length ? names : undefined;
+      body =
+        event === "push"
+          ? { event, branch, changed_paths }
+          : { event, base: branch, activity, changed_paths };
     }
     const lifetime = capture();
     setPending(action);
@@ -150,9 +185,7 @@ function Dispatch({
     setError(undefined);
     try {
       // A preview must never allocate a submission or change a retry identity.
-      const id =
-        action === "dispatch" ? (submission ?? crypto.randomUUID()) : undefined;
-      if (id) setSubmission(id);
+      if (body.submission_id) setSubmission(body.submission_id);
       const file = encodeURIComponent(
         workflow.path.slice(".github/workflows/".length),
       );
@@ -161,15 +194,7 @@ function Dispatch({
         {
           method: "POST",
           headers: headers(repo, csrf),
-          body: JSON.stringify(
-            action === "plan"
-              ? { event: "workflow_dispatch", inputs: values }
-              : {
-                  submission_id: id,
-                  expected_commit: commit,
-                  inputs: values,
-                },
-          ),
+          body: JSON.stringify(body),
         },
       );
       if (response.status === 422) {
@@ -225,37 +250,99 @@ function Dispatch({
   }
   return (
     <div className="grid gap-3 border-t p-4">
-      <p className="text-sm">
-        Dispatch on the default branch at <code>{commit.slice(0, 8)}</code>.
-        Execution requires a runner approved for this source and plan.
-      </p>
-      <label className="grid gap-1 text-sm">
-        Workflow inputs (JSON)
-        <Textarea
-          className="font-mono"
-          spellCheck={false}
-          value={inputs}
-          disabled={!!submission || !!pending}
-          onChange={(e) => {
-            setPreview(undefined);
-            setError(undefined);
-            setInputs(e.target.value);
-          }}
-        />
-      </label>
+      <fieldset
+        className="grid min-w-0 gap-3 text-sm"
+        disabled={!!submission || !!pending}
+        onChange={() => {
+          setPreview(undefined);
+          setError(undefined);
+        }}
+      >
+        <label className="grid gap-1">
+          Workflow event
+          <select
+            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2"
+            value={event}
+            onChange={(e) => setEvent(e.target.value)}
+          >
+            <option value="workflow_dispatch">Manual dispatch</option>
+            <option value="push">Push preview</option>
+            <option value="pull_request">Pull request preview</option>
+          </select>
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Uses the default branch definition at{" "}
+          <code>{commit.slice(0, 8)}</code>.{" "}
+          {manual
+            ? "Execution requires an approved runner."
+            : "Preview only. This event cannot start a run here."}
+        </p>
+        {manual ? (
+          <label className="grid gap-1">
+            Workflow inputs (JSON)
+            <Textarea
+              className="font-mono"
+              spellCheck={false}
+              value={inputs}
+              onChange={(e) => setInputs(e.target.value)}
+            />
+          </label>
+        ) : (
+          <>
+            <label className="grid gap-1">
+              {event === "push" ? "Pushed branch" : "Base branch"}
+              <Input
+                value={branch}
+                placeholder="main"
+                spellCheck={false}
+                onChange={(e) => setBranch(e.target.value)}
+              />
+            </label>
+            {event === "pull_request" && (
+              <label className="grid gap-1">
+                Pull request activity
+                <select
+                  className="h-8 rounded-md border border-input bg-background px-2"
+                  value={activity}
+                  onChange={(e) => setActivity(e.target.value)}
+                >
+                  <option value="opened">Opened</option>
+                  <option value="reopened">Reopened</option>
+                  <option value="synchronize">New commits</option>
+                </select>
+              </label>
+            )}
+            <label className="grid gap-1">
+              Changed paths
+              <Textarea
+                value={paths}
+                className="font-mono"
+                spellCheck={false}
+                placeholder="src/main.rs"
+                onChange={(e) => setPaths(e.target.value)}
+              />
+              <span className="text-xs text-muted-foreground">
+                For path filters, list every changed file, one per line.
+              </span>
+            </label>
+          </>
+        )}
+      </fieldset>
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
       )}
       <div className="flex flex-wrap gap-2">
-        <Button disabled={!!pending} onClick={() => submit("dispatch")}>
-          {pending === "dispatch"
-            ? "Submitting…"
-            : submission
-              ? "Retry submission"
-              : "Run workflow"}
-        </Button>
+        {manual && (
+          <Button disabled={!!pending} onClick={() => submit("dispatch")}>
+            {pending === "dispatch"
+              ? "Submitting…"
+              : submission
+                ? "Retry submission"
+                : "Run workflow"}
+          </Button>
+        )}
         {!submission && (
           <Button
             variant="outline"
@@ -271,24 +358,32 @@ function Dispatch({
           aria-label="Job preview"
           className="grid min-w-0 gap-2 border-t pt-3 text-xs"
         >
-          <p role="status">Preview only. No run was submitted.</p>
-          <ul className="grid gap-2">
-            {preview.jobs.map((job) => (
-              <li key={job.id} className="grid gap-0.5 wrap-anywhere">
-                <strong>{job.id}</strong>
-                <span className="text-muted-foreground">{job.runner}</span>
-                {job.needs.length > 0 && (
-                  <span>Needs {job.needs.join(", ")}</span>
-                )}
-              </li>
-            ))}
-          </ul>
-          <details>
-            <summary className="cursor-pointer">Plan digest</summary>
-            <code className="mt-1 block break-all select-all">
-              {preview.plan_digest}
-            </code>
-          </details>
+          <p role="status">
+            {preview.matched
+              ? "Preview only. No run was submitted."
+              : "This event does not match the workflow. Check the trigger and filters."}
+          </p>
+          {preview.matched && (
+            <ul className="grid gap-2">
+              {preview.jobs.map((job) => (
+                <li key={job.id} className="grid gap-0.5 wrap-anywhere">
+                  <strong>{job.id}</strong>
+                  <span className="text-muted-foreground">{job.runner}</span>
+                  {job.needs.length > 0 && (
+                    <span>Needs {job.needs.join(", ")}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {preview.plan_digest && (
+            <details>
+              <summary className="cursor-pointer">Plan digest</summary>
+              <code className="mt-1 block break-all select-all">
+                {preview.plan_digest}
+              </code>
+            </details>
+          )}
         </section>
       )}
     </div>
@@ -338,7 +433,7 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                     ) : data.commit &&
                       repo.access === "write" &&
                       !repo.archived ? (
-                      <Dispatch
+                      <WorkflowForm
                         key={data.commit}
                         repo={repo}
                         csrf={csrf}

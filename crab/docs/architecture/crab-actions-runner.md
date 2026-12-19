@@ -559,6 +559,8 @@ The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server publishes
 both roots for manual dispatch and opted-in trusted branch pushes.
+An update to an opted-in branch also retains its previous tip under
+`before` so a force push cannot lose the comparison to garbage collection.
 PR and merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
@@ -569,7 +571,7 @@ other read surfaces and the complete GC lifecycle still need verification.
 Internal root publication must not recursively trigger another workflow.
 
 For a server-mediated push, reserve capture intent before publication and include
-its source/definition retention roots in the same receipt-bound Capsule ref
+its source, definition and any previous-tip roots in the same receipt-bound Capsule ref
 transaction as the user ref update. Shared write/ref/GC fences protect the
 transition; preserve acknowledgement of the user's original ref commands.
 
@@ -2176,6 +2178,11 @@ cargo test --locked -p crab-server --lib -- \
 cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node \
   --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- --ignored --exact \
+  api::actions::tests::trusted_branch_runs_two_commits_but_refuses_workflow_changes \
+  api::actions::tests::push_runs_without_dispatch_and_recovers_after_a_lost_notification \
+  api::actions::tests::push_filters_use_net_changes_even_after_an_intermediate_edit \
+  --test-threads=1 --nocapture
 ```
 
 The first test launches a runsc sleep process without a collector.
@@ -2532,8 +2539,11 @@ GC and compaction cannot change retained inputs. Revocation and log probes pass.
 API/UI, settings and schema preparation.
 
 The [Actions tab](../../../packages/ui/src/features/actions/index.tsx)
-supports manual previews and default-branch submissions, trigger history, dependency lists,
-writer log pages and cancellation. History reads up to 21 ledger records
+supports default-branch submissions, trigger history, dependency lists,
+writer log pages and cancellation. Writers can preview a manual dispatch,
+push or pull request against the displayed default-branch definition.
+Changing the event or its inputs invalidates the preview. Only manual
+dispatch creates a submission from the browser. History reads up to 21 ledger records
 in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
 needed to list history. The browser refreshes active history every ten
@@ -2544,33 +2554,69 @@ existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/
 [Trusted branch pushes](../../../crates/crab-server/docs/checks.md#trusted-branch-pushes)
 opt in through an expiring signed approval. The publication decision
 reserves one queue slot. The immutable Git plan and full ref determine
-the event ID. Both private roots accompany the public update in a single
+the event ID. All private roots accompany the public update in a single
 Capsule transaction. After workflow identity tracking, retiring the
 publication pins records the planning task under the same Repository
 transaction. A lost wake retries after 30 seconds. Each planning attempt
 checks the receipt, reads the retained snapshot and discovers workflows
 within the normal Git read budgets. Idle repositories incur no additional
 object-store polling. A rejected plan enters durable cleanup before a
-second Git transaction removes both roots. Only a confirmed removal
+second Git transaction removes all event roots. Only a confirmed removal
 releases the reservation. Admitted runs use ordinary source expiry.
+
+Each replacement adds one private ref to the existing lease, publication
+and retirement operations. A rewrite can retain the old history for the
+life of the capture. New branch creation reuses the verified graph to
+record the first previously visible parent or an empty tree for a root.
+No additional object reads are needed to identify the boundary.
+
+Only matching branches with `paths` or `paths-ignore` spend a comparison
+budget. Per planning attempt the limits are 512 storage requests, 64 MiB
+fetched, 128 MiB inflated, 2 MiB response and 2,048 entries. The worker
+compares the immutable endpoints, including both sides of a file/directory
+replacement. It requires a complete set of at most 300 UTF-8 file names.
+An unknown base or an incomplete comparison cannot authorize a run.
+Storage failures retry through the planning queue.
+
+An offline sample of Crab's 500 first-parent transitions ending at
+`597ebd5f1b15f91fd0ae3013d90e4efc93770661` had a median of 11 changed
+paths, a 95th percentile of 152 and a maximum of 2,421. Fifteen exceeded
+the 300-path limit. Count NUL-separated names for each adjacent pair
+using `git diff-tree --no-commit-id -r --name-only -z --no-renames`.
+These are commit transitions. A push can span several commits, and this
+count does not measure storage requests or workflow eligibility.
+
+At that revision, nine workflows within the 64 KiB file limit used push
+path filters. The largest, `pb-provider-qualification.yml`, listed 107
+patterns with seven wildcards. Each filter now allows 256 ordered
+patterns, including up to 64 wildcard patterns. Exact names use string
+comparisons. Passing this filter does not qualify the workflow's actions,
+runner labels or credentials.
 
 On Linux ARM64 with Cellar 0.2.3, signed branch approvals were exercised
 with a real Git client, HTTP server, in-memory Git storage and offline
 gVisor images. The push trial discarded the first worker notification
 and rejected an attempt to reuse the pending event ID for manual dispatch.
-The alarm recovered the event without another push. Two successive commits
-printed distinct file contents from their respective checkouts. A third
-commit changed the workflow and produced no run. Its two private refs were
-removed. The manual trial used a separate signed scope. Two commits ran,
-and the changed plan stayed ineligible until cancelled.
+The alarm recovered the event without another push. Two eligible commits
+printed distinct file contents from their respective checkouts. Changing
+the workflow produced no run and all three private refs were removed.
+Each filtered trial also pushed two commits together. The second reverted
+the first commit's edit to `message` and added `docs/readme`. Both
+`paths: [message]` and `paths-ignore: ['docs/**']` skipped that push.
+The manual trial used a separate signed scope. Two commits ran and the
+changed plan stayed ineligible until cancelled.
 
-| Three pushes and two executions | Seconds | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Automatic, including lost wake and cleanup | 68.72 | 1,040 (213) | 115 | 329 | 91 | 12 | 1,224,013 | 159,783 |
-| Manual, including cancellation | 31.11 | 790 (233) | 81 | 260 | 67 | 0 | 731,484 | 139,538 |
+The automatic test took 63.42 s, the manual test 31.07 s and the two filtered trials together 134.91 s.
+Each row includes two executions, polling and any rejected-event cleanup.
 
-These are whole-trial provider counts including polling. Each of the
-four sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
+| Trial | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Automatic, 3 pushes | 1,111 (232) | 115 | 344 | 91 | 12 | 1,340,353 | 172,687 |
+| Manual, 3 pushes | 789 (234) | 80 | 257 | 67 | 0 | 731,358 | 138,338 |
+| `paths`, 4 pushes | 1,528 (358) | 137 | 444 | 114 | 16 | 2,468,084 | 294,904 |
+| `paths-ignore`, 4 pushes | 1,518 (348) | 137 | 444 | 114 | 16 | 2,461,230 | 295,138 |
+
+All eight sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
 `memory.swap.max = 0` and `pids.max = 1024`. Containers and cgroups
 disappeared. Cellar reported missing open Cells during wake observations.
 The operator removed both empty, host-labelled bridges after each trial
