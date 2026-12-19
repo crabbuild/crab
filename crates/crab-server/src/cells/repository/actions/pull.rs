@@ -1,11 +1,33 @@
-//! Capture same-repository PR openings in the transaction that creates the pull.
+//! Reserve an exact same-repository comparison with its canonical PR or Git update.
+use super::push::Policy;
 use super::*;
 use crate::cells::repository::{PullRecord, PullState, pulls::storage::load_pull};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Activity {
+    Opened,
+    Reopened,
+    Synchronize,
+    BaseRefresh,
+}
+
+impl Activity {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Reopened => "reopened",
+            Self::Synchronize | Self::BaseRefresh => "synchronize",
+        }
+    }
+}
 
 const WAKE: &str = "actions/v1/pull-wake/";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Origin {
+    pub activity: Activity,
+    pub transaction: Option<String>,
     pub number: u64,
     pub version: u64,
     pub base_ref: String,
@@ -34,6 +56,10 @@ pub(crate) struct Pending {
     at: i64,
 }
 
+pub(super) fn latest(number: u64) -> String {
+    format!("actions/v1/pull-latest/{number:016x}")
+}
+
 pub(super) fn key(id: Uuid) -> String {
     format!("actions/v1/pull/{id}")
 }
@@ -42,28 +68,70 @@ fn wake(at: i64, id: Uuid) -> String {
     format!("{WAKE}{at:016x}/{id}")
 }
 
-pub(in crate::cells::repository) fn opened(
-    ctx: &mut Transaction<'_>,
-    pull: &PullRecord,
-) -> Result<()> {
-    let Some(policy) = ctx.executor.and_then(|h| h.automatic_policy()).filter(|p| {
-        p.on_pull_request
-            && p.expires_ms > ctx.now_ms()
-            && p.reference == pull.base_ref
-            && pull.head_repository.is_none()
-    }) else {
-        return Ok(());
+pub(super) fn policy(ctx: &Transaction<'_>) -> Result<Option<Policy>> {
+    let Some(policy) = ctx
+        .executor
+        .and_then(|h| h.automatic_policy())
+        .filter(|p| p.on_pull_request && p.expires_ms > ctx.now_ms())
+    else {
+        return Ok(None);
     };
-    if ctx
+    let local = ctx
         .query(
             "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
             &[],
         )?
         .rows
-        != [vec![SqlValue::Blob(policy.repository.as_bytes().to_vec())]]
+        == [vec![SqlValue::Blob(policy.repository.as_bytes().to_vec())]];
+    Ok(local.then_some(policy))
+}
+
+pub(in crate::cells::repository) fn changed(
+    ctx: &Transaction<'_>,
+    pull: &PullRecord,
+    activity: Activity,
+    base: &str,
+    head: &str,
+) -> Result<()> {
+    let Some(policy) =
+        policy(ctx)?.filter(|policy| activity == Activity::Opened || policy.include_updates)
+    else {
+        return Ok(());
+    };
+    if pull.state != PullState::Open
+        || pull.head_repository.is_some()
+        || pull.base_ref != policy.reference
+        || pull.merge_pending.is_some()
     {
         return Ok(());
     }
+    let actor = IdentityKey {
+        issuer: pull.author.issuer.clone(),
+        subject: pull.author.subject.clone(),
+    };
+    let origin = Origin {
+        activity,
+        transaction: None,
+        number: pull.number,
+        version: pull.version,
+        base_ref: pull.base_ref.clone(),
+        base_oid: base.to_owned(),
+        head_ref: pull.head_ref.clone(),
+        head_oid: head.to_owned(),
+    };
+    reserve(ctx, &policy, actor, origin)
+}
+
+pub(super) fn reserve(
+    ctx: &Transaction<'_>,
+    policy: &Policy,
+    actor: IdentityKey,
+    origin: Origin,
+) -> Result<()> {
+    if origin.head_oid == origin.base_oid {
+        return Ok(());
+    }
+    let number = origin.number;
     let Some(mut ledger) = state(ctx)? else {
         return Ok(());
     };
@@ -75,27 +143,17 @@ pub(in crate::cells::repository) fn opened(
     let binding = Binding {
         repository: policy.repository,
         owner_epoch: policy.epoch,
-        actor: IdentityKey {
-            issuer: pull.author.issuer.clone(),
-            subject: pull.author.subject.clone(),
-        },
+        actor,
         submission: id,
-        fingerprint: policy.enrollment,
+        fingerprint: policy.enrollment.clone(),
     };
     let at = ctx.now_ms();
     let pending = Pending {
         #[cfg(test)]
         interrupt_after_capture: false,
         binding,
-        origin: Origin {
-            number: pull.number,
-            version: pull.version,
-            base_ref: pull.base_ref.clone(),
-            base_oid: pull.base_oid.clone(),
-            head_ref: pull.head_ref.clone(),
-            head_oid: pull.head_oid.clone(),
-        },
-        path: policy.path,
+        origin,
+        path: policy.path.clone(),
         commit: None,
         deleting: None,
         at,
@@ -110,6 +168,9 @@ pub(in crate::cells::repository) fn opened(
     });
     ledger.queued += 1;
     ctx.put_document(STATE, &ledger)?;
+    // A later head update supersedes any in-flight base sweep for this PR.
+    // Mark the reservation before either worker can publish a merge.
+    ctx.put_document(&latest(number), &(id, refresh::active(ctx)?))?;
     ctx.put_document(&key(id), &pending)?;
     ctx.put_document(&wake(at, id), &(at, id))?;
     schedule(ctx)
@@ -168,10 +229,14 @@ impl Pending {
             .and_then(|h| h.automatic_policy())
             .is_some_and(|p| {
                 p.on_pull_request
+                    && (p.include_updates || origin.activity == Activity::Opened)
                     && p.enrollment == self.binding.fingerprint
                     && p.expires_ms > ctx.now_ms()
             })
             && !super::super::settings::archived(ctx)?
+            && ctx
+                .document::<(Uuid, Option<Uuid>)>(&latest(origin.number))?
+                .is_some_and(|(id, _)| id == self.binding.submission)
             && load_pull(ctx, origin.number)?.is_some_and(|p| {
                 p.state == PullState::Open
                     && p.version == origin.version
@@ -179,8 +244,6 @@ impl Pending {
                     && p.head_repository.is_none()
                     && p.base_ref == origin.base_ref
                     && p.head_ref == origin.head_ref
-                    && p.base_oid == origin.base_oid
-                    && p.head_oid == origin.head_oid
             }))
     }
 }

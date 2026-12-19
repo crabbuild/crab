@@ -7,6 +7,7 @@ use crab_remote::publication::{LeaseOptions, acquire_ref_leases};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::cells::repository::collaboration::creation::Comparison;
 use crate::cells::repository::pull_reopen::{Branches, ForReopen};
 
 pub(in crate::api) enum Access {
@@ -20,7 +21,7 @@ pub(in crate::api) async fn with_available<T, F>(
     repo: &Arc<Repository>,
     pulls: Vec<(u64, u64)>,
     access: Access,
-    save: impl FnOnce(BTreeSet<u64>, app::Membership) -> F + Send + 'static,
+    save: impl FnOnce(BTreeMap<u64, Comparison>, app::Membership) -> F + Send + 'static,
 ) -> Result<T>
 where
     T: Send + 'static,
@@ -29,7 +30,7 @@ where
     let grant = app::membership(server, principal, repo).await?;
     let can_triage = grant.principal.can_triage(repo.id);
     if pulls.is_empty() || matches!(access, Access::Triage) && !can_triage {
-        return save(BTreeSet::new(), grant).await;
+        return save(BTreeMap::new(), grant).await;
     }
     let actor = app::actor(principal)?;
     let worker = Arc::clone(server);
@@ -72,7 +73,7 @@ async fn capture(
     candidates: Vec<Branches>,
     cancel: &CancellationToken,
     leases: &mut Vec<crab_remote::publication::PublicationLeases>,
-) -> Result<BTreeSet<u64>> {
+) -> Result<BTreeMap<u64, Comparison>> {
     let mut refs = BTreeSet::new();
     let mut forks = BTreeMap::<Uuid, (Arc<Repository>, BTreeSet<String>)>::new();
     for branch in &candidates {
@@ -94,7 +95,7 @@ async fn capture(
         }
     }
     if refs.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     // Admission matches comparison and merge publication upstream first.
     // Multiple fork groups use a stable UUID order across bulk requests.
@@ -142,8 +143,15 @@ async fn capture(
                 Some(id) => heads.get(&id)?,
                 None => &local,
             };
-            (local.contains_key(&branch.base) && head.contains_key(&branch.head))
-                .then_some(branch.number)
+            // Preserve the tips under the same leases that authorize reopening.
+            // The PR's original comparison can be arbitrarily old.
+            Some((
+                branch.number,
+                Comparison {
+                    base_oid: local.get(&branch.base)?.clone(),
+                    head_oid: head.get(&branch.head)?.clone(),
+                },
+            ))
         })
         .collect())
 }

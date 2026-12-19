@@ -44,6 +44,13 @@ pub(crate) async fn run(
         // current catalog and accept only its original UUID and owner epoch.
         let key = match item {
             Work::Expire(key) => key,
+            Work::Refresh(page) => {
+                let event = page.sweep.id;
+                if let Err(error) = super::action_pulls::refresh(&server, *page).await {
+                    tracing::warn!(%event,%error,"Actions pull refresh pending");
+                }
+                continue;
+            }
             Work::Pull(pending) => {
                 let event = pending.binding.submission;
                 let host = server.clone();

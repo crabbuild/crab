@@ -1387,6 +1387,20 @@ async fn publish_attempt(
     mutation.linear_history = Some(prepared.plan().linear_history().clone());
     mutation.rewritten_refs = prepared.plan().rewritten_refs().clone();
     mutation.check_policy(&policy, view.head(), actor)?;
+    if let Some(fence) = mutation.fence.as_mut()
+        && !defer_readiness
+        && principal.import_grant().is_none()
+        && let Some(branch) = &server.actions_policy
+        && branch.on_pull_request
+        && branch.include_updates
+        && entry.id == branch.repository
+        && entry.ownership_epoch == branch.epoch
+        && view.head() == branch.reference
+        && crate::cells::unix_now_ms().map_err(crate::Error::from)? < branch.expires_ms
+    {
+        fence.pulls =
+            super::action_push::changes(branch, refs.get(&branch.reference), &request.updates);
+    }
     let dependency_limits = dependency_limits();
     let pointers = prepared.plan().pointers();
     let source = match &input.publication {

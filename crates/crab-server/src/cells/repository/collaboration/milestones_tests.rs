@@ -622,7 +622,9 @@ async fn pull_close_reopen_and_merge_completion_update_milestone_progress() {
                     title: None,
                     body: None,
                     state: Some(state),
-                    reopen_available: state == PullState::Open,
+                    reopen_comparison: (state == PullState::Open).then(
+                        crate::cells::repository::collaboration::creation::Comparison::fixture,
+                    ),
                     label_ids: None,
                     assignees: None,
                 },

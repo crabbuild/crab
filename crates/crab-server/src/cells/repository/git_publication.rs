@@ -70,10 +70,13 @@ pub(crate) struct Decide;
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 490;
-    type Input = Decision;
+    type Input = (Decision, Option<super::actions::refresh::Changes>);
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, decision: Decision) -> Result<MutationResult<bool>> {
+    fn execute(
+        context: &mut Transaction<'_>,
+        (decision, changes): Self::Input,
+    ) -> Result<MutationResult<bool>> {
         if decision.attempt.is_nil()
             || decision.placement == 0
             || decision.materialized
@@ -106,6 +109,11 @@ impl Mutation for Decide {
                 return Err(Error::RequestConflict);
             }
             super::actions::push::reserve(context, push)?;
+        }
+        if let Some(changes) = changes
+            && matches!(decision.update, Update::Capsule(_))
+        {
+            super::actions::refresh::capture(context, decision.attempt, changes)?;
         }
         context.put_document(PENDING, &decision)?;
         Ok(MutationResult::Success(true))
@@ -143,6 +151,13 @@ impl Mutation for Finish {
                     if pending.attempt == attempt && pending.materialized {
                         // The same decision also fences recovery after the public
                         // ref commit. Hand off its roots once, after identity tracking.
+                        if let Update::Capsule(capsule) = &pending.update {
+                            super::actions::refresh::published(
+                                context,
+                                attempt,
+                                &capsule.transaction_id,
+                            )?;
+                        }
                         if let (Some(push), Update::Capsule(capsule)) =
                             (pending.push, pending.update)
                         {

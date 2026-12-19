@@ -80,6 +80,38 @@ pub(super) fn capture(
     })))
 }
 
+pub(super) fn changes(
+    branch: &crate::cells::repository::actions::push::Policy,
+    current: Option<&String>,
+    updates: &[RefUpdate],
+) -> Option<crate::cells::repository::actions::refresh::Changes> {
+    use crate::cells::repository::actions::refresh::Changes;
+    let mut heads = std::collections::BTreeMap::new();
+    for update in updates
+        .iter()
+        .filter(|u| u.old != u.new && u.name.starts_with("refs/heads/"))
+    {
+        // A single sweep observes every simultaneous head edit. Deleting
+        // the approved base leaves no comparison eligible for execution.
+        if update.name == branch.reference {
+            return Some(Changes {
+                enrollment: branch.enrollment.clone(),
+                base: update.new?.to_string(),
+                heads: Default::default(),
+            });
+        }
+        if let Some(oid) = update.new {
+            heads.insert(update.name.clone(), oid.to_string());
+        }
+    }
+    let base = current?.clone();
+    (!heads.is_empty()).then(|| Changes {
+        enrollment: branch.enrollment.clone(),
+        base,
+        heads,
+    })
+}
+
 // A new branch has no prior ref. Capture the boundary from the original
 // receive before its commits become visible to subsequent pushes.
 pub(super) fn record_base(push: &mut Push, plan: &crab_git::receive_plan::ValidatedRefUpdates) {

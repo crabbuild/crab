@@ -3,6 +3,7 @@ pub(crate) mod permits;
 pub(crate) mod publication;
 pub(crate) mod pull;
 pub(crate) mod push;
+pub(crate) mod refresh;
 pub(crate) mod reports;
 pub(crate) mod retention;
 
@@ -91,6 +92,7 @@ impl Registry {
 }
 
 pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
+    refresh::install(ctx)?;
     ctx.put_document(
         STATE,
         &State {
@@ -120,7 +122,7 @@ impl Read for GetState {
     type Output = LifecycleStatus;
 
     fn execute(ctx: &mut Transaction<'_>, _: ()) -> Result<LifecycleStatus> {
-        Ok(if state(ctx)?.is_some() {
+        Ok(if state(ctx)?.is_some() && refresh::installed(ctx)? {
             LifecycleStatus::Ready
         } else {
             LifecycleStatus::Outdated
@@ -140,13 +142,18 @@ impl Mutation for Prepare {
         ctx: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        if state(ctx)?.is_none() {
+        let existing = state(ctx)?.is_some();
+        if !existing || !refresh::installed(ctx)? {
             if input.version != 0 {
                 return Ok(MutationResult::Rejected(PrepareLifecycleOutcome::Conflict(
                     LifecycleStatus::Outdated,
                 )));
             }
-            initialize(ctx)?;
+            if existing {
+                refresh::install(ctx)?;
+            } else {
+                initialize(ctx)?;
+            }
         }
         Ok(MutationResult::Success(PrepareLifecycleOutcome::Applied(
             LifecycleStatus::Ready,
@@ -735,6 +742,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
         .chain(retention::next(ctx)?)
         .chain(push::next(ctx)?)
         .chain(pull::next(ctx)?)
+        .chain(refresh::next(ctx)?)
         .chain(reports::next(ctx)?)
         .map(|(at, _)| at)
         .min())

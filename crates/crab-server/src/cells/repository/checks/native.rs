@@ -30,14 +30,14 @@ pub(in crate::cells::repository) fn reserve(
     ctx: &mut Transaction<'_>,
     run: &Run,
 ) -> Result<Option<u64>> {
-    // Repeated publications of the same tested target share one check slot.
-    // A retired workflow path or different approval must not inherit a result.
+    // A refresh changes the private merge SHA while reporting on the same
+    // head. Use one slot per PR and head so stale completions lose ownership.
     let identity = serde_json::to_vec(&(
         run.key.repository,
         run.owner_epoch,
         run.workflow,
         &run.reference,
-        &run.commit,
+        target(run),
         &run.plan_digest,
         &run.enrollment,
     ))?;

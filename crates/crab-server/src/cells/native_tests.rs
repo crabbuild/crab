@@ -1200,9 +1200,22 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     later.reference = row.run.reference.clone();
     later.path.push_str(".yml");
     assert!(!branch.authorizes(&later, now));
+    policy["trusted_branch"]["include_updates"] = true.into();
+    assert!(load(&policy).await.is_err());
+    policy["trusted_branch"]["include_updates"] = false.into();
     policy["trusted_branch"]["on_pull_request"] = true.into();
     let pull = load(&policy).await.unwrap();
     assert!(pull.approve(&row.run, now).is_none());
+    assert!(!pull.automatic_policy().unwrap().include_updates);
+    policy["trusted_branch"]["include_updates"] = true.into();
+    assert!(
+        load(&policy)
+            .await
+            .unwrap()
+            .automatic_policy()
+            .unwrap()
+            .include_updates
+    );
     policy["trusted_branch"]["on_push"] = true.into();
     assert!(load(&policy).await.is_err());
     for (reference, path) in [

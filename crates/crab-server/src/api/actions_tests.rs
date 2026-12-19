@@ -933,7 +933,7 @@ async fn pull_open_runs_only_the_approved_two_parent_merge() {
     use std::time::Duration;
 
     crate::tests::server::init_test_tracing();
-    let source = r#"on: {pull_request: {branches: [main], types: [opened], paths: [proposal]}}
+    let source = r#"on: {pull_request: {branches: [main], types: [opened, reopened, synchronize], paths: [proposal]}}
 permissions: {contents: read}
 jobs:
   verify:
@@ -945,7 +945,7 @@ jobs:
           set -e
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           test "${{ github.ref }}" = "refs/pull/5/merge"
-          test "${{ github.event.action }}" = "opened"
+          echo "${{ github.event.action }}"
           test "${{ github.sha }}" = "${{ steps.source.outputs.commit }}"
           git cat-file -p HEAD | {
             read -r tree
@@ -976,10 +976,10 @@ jobs:
         let key = SigningKey::from_bytes(&rand::random());
         signed(&dir,&issuer,&key,json!({
             "repository":repo,"owner_epoch":epoch,
-            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true},
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true,"include_updates":true},
             "plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
-            "log_lines":["verified"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
+            "log_lines":["verified","opened","synchronize","reopened"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
         }))
     }).await;
     let alice = h.login().await;
@@ -1031,7 +1031,22 @@ jobs:
             .await
             .unwrap();
     };
-    for branch in ["conflict", "changed", "ignored", "stale"] {
+    let change_state = async |number: u64, version: u64, state: &str| {
+        let url = format!("/api/repos/team/private/pulls/{number}");
+        h.write(
+            Method::PATCH,
+            &url,
+            &alice,
+            json!({"version":version,"state":state}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    };
+    for (index, branch) in ["conflict", "changed", "ignored", "stale"]
+        .into_iter()
+        .enumerate()
+    {
         git::success(path, &["switch", "-c", branch, &root]).await;
         let changed = if branch == "ignored" {
             "other"
@@ -1057,10 +1072,20 @@ jobs:
         let binding = pending.binding.clone();
         if branch == "stale" {
             std::fs::write(path.join(changed), "advanced").unwrap();
+            std::fs::write(&file, source.replace("echo verified", "exit 1")).unwrap();
             commit("advanced").await;
             assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
         }
         deliver(next).await;
+        if branch == "stale" {
+            let newer = tokio::time::timeout(Duration::from_secs(20), work.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(&newer,Work::Pull(p) if p.origin.activity.name()=="synchronize"));
+            deliver(newer).await;
+        }
+        change_state(index as u64 + 1, 1, "closed").await;
         let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
         let remaining = crate::app::query_output(
             cell.client
@@ -1149,7 +1174,10 @@ jobs:
     let log = h
         .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
         .await;
-    assert_eq!(log["step"]["stdout"]["lines"], json!(["verified"]));
+    assert_eq!(
+        log["step"]["stdout"]["lines"],
+        json!(["opened", "verified"])
+    );
     tokio::time::timeout(Duration::from_secs(60), async {
         while !h.json(&detail, &alice).await["source"]["expired"]["transaction"].is_string() {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1171,9 +1199,6 @@ jobs:
             .any(|name| crate::git::actions_event_ref(name))
     );
     drop(refs);
-    h.server.cancellation.cancel();
-    worker.await.unwrap().unwrap();
-    h.close().await;
     let costs = std::mem::take(&mut *origin.requests.lock().unwrap());
     eprintln!("Actions pull trial {costs:?}");
     assert!(
@@ -1183,6 +1208,78 @@ jobs:
             && costs.deletes <= 576
     );
     assert!(costs.read_bytes <= 64 * 1024 * 1024 && costs.written_bytes <= 16 * 1024 * 1024);
+
+    let verify = async |head: &str, base: &str, activity: &str, count: usize, version: u64| {
+        // Git and reopen acknowledge the reservation. The check appears
+        // only when the asynchronous merge planner admits the run.
+        let run_id = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let history = h.json(RUNS, &alice).await;
+                let runs = history["runs"].as_array().unwrap();
+                if runs.len() >= count {
+                    assert_eq!(runs.len(), count);
+                    return runs[0]["id"].clone();
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {activity} run {count}"));
+        let checks = format!("/api/repos/team/private/commits/{head}/check-runs");
+        let check = completed_push_check(&h, &alice, &checks, version).await;
+        assert_eq!(check["actions_run_id"], run_id);
+        let id = check["actions_run_id"].as_str().unwrap();
+        let detail = format!("{RUNS}/{id}");
+        let execution = h.json(&detail, &alice).await;
+        let run = &execution["run"];
+        assert_eq!(run["pull"]["head_oid"], head);
+        assert_eq!(run["pull"]["base_oid"], base);
+        assert_eq!(run["reference"], "refs/pull/5/merge");
+        let job: String = url::form_urlencoded::byte_serialize(
+            execution["jobs"][0]["id"].as_str().unwrap().as_bytes(),
+        )
+        .collect();
+        let log = h
+            .json(&format!("{detail}/jobs/{job}/logs?cursor=1"), &alice)
+            .await;
+        assert_eq!(
+            log["step"]["stdout"]["lines"],
+            json!([activity, "verified"])
+        );
+        assert_eq!(
+            h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
+            count
+        );
+    };
+    let push = async |branch: &str| {
+        std::fs::write(path.join("additional"), uuid::Uuid::now_v7().to_string()).unwrap();
+        let oid = commit(branch).await;
+        assert!(git::with_http_token(path, &token, &["push", &remote, branch]).await);
+        oid
+    };
+    let advanced = push("feature").await;
+    verify(&advanced, &base, "synchronize", 2, 3).await;
+    change_state(5, 1, "closed").await;
+    let resumed = push("feature").await;
+    change_state(5, 2, "open").await;
+    verify(&resumed, &base, "reopened", 3, 3).await;
+    git::success(path, &["switch", "main"]).await;
+    std::fs::write(path.join("base-change"), "new").unwrap();
+    let updated = commit("update base").await;
+    assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
+    verify(&resumed, &updated, "synchronize", 4, 6).await;
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    let updates = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions pull updates trial {updates:?}");
+    assert!(
+        updates.gets + updates.heads <= 6144
+            && updates.lists <= 384
+            && updates.puts <= 1536
+            && updates.deletes <= 576
+    );
+    assert!(updates.read_bytes <= 64 * 1024 * 1024 && updates.written_bytes <= 16 * 1024 * 1024);
 }
 
 #[cfg(target_os = "linux")]

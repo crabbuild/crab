@@ -29,6 +29,7 @@ pub(crate) struct Push {
 #[derive(Clone)]
 pub(crate) struct Policy {
     pub on_pull_request: bool,
+    pub include_updates: bool,
     pub repository: Uuid,
     pub epoch: u32,
     pub reference: String,
@@ -131,6 +132,7 @@ pub(crate) enum Work {
     Expire(Key),
     Plan(Box<Pending>),
     Pull(Box<pull::Pending>),
+    Refresh(Box<refresh::Page>),
 }
 
 pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {

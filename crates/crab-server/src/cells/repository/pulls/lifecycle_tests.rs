@@ -79,7 +79,8 @@ fn update(pull: &PullRecord, state: Option<PullState>) -> UpdatePullInput {
         title: Some("Edited".into()),
         body: None,
         state,
-        reopen_available: state == Some(PullState::Open),
+        reopen_comparison: (state == Some(PullState::Open))
+            .then(crate::cells::repository::collaboration::creation::Comparison::fixture),
         label_ids: None,
         assignees: None,
     }

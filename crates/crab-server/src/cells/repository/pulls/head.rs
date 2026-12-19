@@ -101,6 +101,16 @@ impl Mutation for Switch {
                 to: pull.head_ref.clone(),
             },
         )?;
+        if let Some(tips) = &pull.retargeted_base {
+            use crate::cells::repository::actions::pull as actions;
+            actions::changed(
+                context,
+                &pull,
+                actions::Activity::Synchronize,
+                &tips.base_oid,
+                &tips.head_oid,
+            )?;
+        }
         webhooks::pull(context, &pull, webhooks::PullAction::Synchronize)?;
         context.put_document(&receipt, &true)?;
         advance_revision(context)?;

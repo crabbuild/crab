@@ -14,7 +14,7 @@ use crate::cells::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod apply;
@@ -77,8 +77,8 @@ pub(crate) struct Input {
     // Current roster matches for additions only. They are eligibility/name
     // snapshots, excluded from intent identity so a committed retry survives removal.
     pub eligible: Vec<Assignee>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub reopen_available: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reopen_comparison: BTreeMap<u64, super::creation::Comparison>,
     // Membership and enabled type are checked under the organization policy
     // lease. A committed retry uses the receipt even if a type was disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1496,14 +1496,14 @@ async fn edit(
                     &target,
                     number,
                     change,
-                    available.contains(&number),
+                    available.get(&number).cloned(),
                 )
                 .await
             },
         )
         .await?
     } else {
-        storage::update_pull(&server, &repo, number, change, false).await?
+        storage::update_pull(&server, &repo, number, change, None).await?
     };
     if references_changed {
         crate::repository::development_references::refresh(&server, &repo, number).await;

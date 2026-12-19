@@ -56,7 +56,7 @@ impl Plan {
                 Value::from(format!("{}/merge", pull.number)),
             ),
             ("sha".into(), Value::from(commit)),
-            ("event.action".into(), Value::from("opened")),
+            ("event.action".into(), Value::from(pull.activity.name())),
             ("event.number".into(), Value::from(pull.number)),
             (
                 "event.pull_request.head.sha".into(),

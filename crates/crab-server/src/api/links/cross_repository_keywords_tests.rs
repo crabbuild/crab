@@ -39,7 +39,7 @@ async fn the_queued_description_projection_recovers_and_stale_candidates_fail_cl
                     title: None,
                     body: Some(body),
                     state: None,
-                    reopen_available: false,
+                    reopen_comparison: None,
                     label_ids: None,
                     assignees: None,
                 },
