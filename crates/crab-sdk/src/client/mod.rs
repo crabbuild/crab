@@ -25,7 +25,7 @@ use crate::{
 };
 
 impl ClientBuilder {
-    /// Build the selected store without initializing or modifying a repository.
+    /// Build the selected storage, managed service or local tools without opening a repository.
     pub fn build(self) -> Result<Client> {
         let direct_store_configured = self.store.is_some();
         #[cfg(feature = "local")]
@@ -37,10 +37,17 @@ impl ClientBuilder {
                 Store::new(Arc::new(object_store::memory::InMemory::new())),
                 "managed-only".to_owned(),
             ),
+            // Local Git setup needs no backend. As with managed-only clients,
+            // direct_store_configured stays false so remote access is rejected.
+            #[cfg(feature = "local")]
+            None if self.local_tools.is_some() => (
+                Store::new(Arc::new(object_store::memory::InMemory::new())),
+                "local-only".to_owned(),
+            ),
             None => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "direct storage or managed service options are required",
+                    "direct storage, managed service or local tools are required",
                 ));
             }
         };

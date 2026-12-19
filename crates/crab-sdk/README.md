@@ -307,18 +307,18 @@ budgets. Keep the same snapshot and path when following a continuation.
 Enable `local` and provide absolute paths to compatible Git and Crab
 executables. Crab must advertise the `git-forward` capability so nested calls
 use the selected Git installation, including its wrapper and support files.
-Opening a local repository does not contact its remote.
+Opening a local repository does not contact its remote. Local tools alone
+are enough to configure Git filters and inspect a worktree. Add storage or
+managed service options for the corresponding remote operations.
 
 ```rust,no_run
 use crab_sdk::local::{Options as LocalOptions, Tools};
-use crab_sdk::storage::DirectStoreOptions;
 use crab_sdk::{Client, OpenOptions};
 
 #[tokio::main]
 async fn main() -> crab_sdk::Result<()> {
     let tools = Tools::new("/usr/bin/git", "/usr/local/bin/crab")?;
     let client = Client::builder()
-        .direct_store(DirectStoreOptions::s3_from_env("my-bucket")?)
         .local(LocalOptions::new(tools))
         .build()?;
 
