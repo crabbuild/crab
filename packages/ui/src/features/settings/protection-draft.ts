@@ -61,6 +61,7 @@ function rule(value: unknown, editing: boolean) {
     "branch",
     "required_approvals",
     "required_integrations",
+    "required_workflows",
     editing ? "checks" : "required_checks",
     ...flags,
   ];
@@ -71,6 +72,8 @@ function rule(value: unknown, editing: boolean) {
     ) &&
     (value.required_integrations === undefined ||
       strings(value.required_integrations, 16, 36)) &&
+    (value.required_workflows === undefined ||
+      strings(value.required_workflows, 16, 36)) &&
     (editing
       ? typeof value.checks === "string" && value.checks.length <= 64 * 1024
       : strings(value.required_checks, 50, 255))

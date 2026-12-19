@@ -36,6 +36,9 @@ export type PullListItem = Omit<PullSummary, "labels"> &
 export type MergeMethod = "merge_commit" | "squash" | "rebase" | "fast_forward";
 
 export interface RequiredCheckReport {
+  workflow_id?: string;
+  actions_run_id?: string;
+  tested_sha?: string;
   state: "error" | "failure" | "pending" | "success" | null;
   description: string | null;
   target_url: string | null;
@@ -47,6 +50,7 @@ export interface RequiredCheckReport {
   provider?:
     | IntegrationProvider
     | "integration"
+    | "crab_actions"
     | "crab_check_run"
     | "crab_status"
     | "crab_status_or_check_run";
