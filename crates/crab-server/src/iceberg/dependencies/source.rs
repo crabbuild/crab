@@ -12,6 +12,21 @@ use super::{CatalogError, invalid, load_error};
 
 use super::manifest_cache::immutable;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Validator {
+    target: [u8; 32],
+    version: Option<String>,
+    e_tag: Option<String>,
+}
+
+fn stable(identity: &ETag) -> bool {
+    identity.version.as_deref().is_some_and(immutable)
+        || identity
+            .e_tag
+            .as_deref()
+            .is_some_and(|tag| !tag.is_empty() && !tag.starts_with("W/"))
+}
+
 pub(super) struct Source {
     path: Path,
     pub(super) size: u64,
@@ -29,6 +44,39 @@ impl Source {
             observed: OnceCell::new(),
             scan: None,
         }
+    }
+
+    // A delete evaluation that read this file must pin the same physical
+    // generation on the peer, even if it produced an empty bitmap.
+    pub(super) fn validator(&self) -> Result<Option<Validator>, ()> {
+        let Some(identity) = self.observed.get() else {
+            return Ok(None);
+        };
+        if !stable(identity) {
+            return Err(());
+        }
+        Ok(Some(Validator {
+            target: self.target.ok_or(())?,
+            version: identity.version.clone(),
+            e_tag: identity.e_tag.clone(),
+        }))
+    }
+
+    pub(super) fn pin(&mut self, validator: Validator) -> Result<(), CatalogError> {
+        let identity = ETag {
+            version: validator.version,
+            e_tag: validator.e_tag,
+        };
+        if self.target != Some(validator.target)
+            || !stable(&identity)
+            || self.observed.set(identity).is_err()
+        {
+            return Err(invalid(
+                self.path.as_ref(),
+                "Cannot bind Iceberg delete mask",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn fingerprint(&self, hash: &mut blake3::Hasher) {
@@ -116,14 +164,7 @@ impl Source {
         }
         // A whole object has one observation. Combining independent ranges
         // needs a generation or strong validator even on unversioned stores.
-        if self.scan.is_some()
-            && len != self.size
-            && !identity.version.as_deref().is_some_and(immutable)
-            && !identity
-                .e_tag
-                .as_deref()
-                .is_some_and(|tag| !tag.is_empty() && !tag.starts_with("W/"))
-        {
+        if self.scan.is_some() && len != self.size && !stable(&identity) {
             return Err(invalid(
                 location,
                 "Cannot bind Iceberg ranges to one generation",
@@ -141,4 +182,22 @@ impl Source {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn assigned_mask_rejects_another_target_or_same_length_replacement() {
+    use object_store::{ObjectStoreExt, memory::InMemory};
+    let store = Store::new(std::sync::Arc::new(InMemory::new())).with_target_identity([1; 32]);
+    let path = Path::from("data");
+    store.inner().put(&path, "abc".into()).await.unwrap();
+    let source = Source::new(&store, path.clone(), 3);
+    source.read(&store, "data", 0..3).await.unwrap();
+    let pin = || source.validator().unwrap().unwrap();
+    let other = store.clone().with_target_identity([2; 32]);
+    assert!(Source::new(&other, path.clone(), 3).pin(pin()).is_err());
+    let mut peer = Source::new(&store, path.clone(), 3);
+    peer.pin(pin()).unwrap();
+    store.inner().put(&path, "xyz".into()).await.unwrap();
+    assert!(peer.read(&store, "data", 0..3).await.is_err());
 }

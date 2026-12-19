@@ -980,6 +980,9 @@ async fn demo(h: Harness) {
             active.len()
         );
         assert!(active.is_empty());
+        let prefix = repo.layout.table_upload_prefix().join("shuffle-v1");
+        let spills = repo.store.list_prefix(&prefix).await.unwrap();
+        assert!(spills.is_empty(), "Unreclaimed external shuffle");
     }
     for branch in ["iceberg-demo", "main"] {
         println!("Commits on {branch}, newest first:");

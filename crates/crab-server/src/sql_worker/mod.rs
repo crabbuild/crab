@@ -64,15 +64,19 @@ fn run() -> Result<()> {
             )
         };
         limit(Resource::Core, 0)?;
-        let cpu = if matches!(kind, InputKind::FullDataset { .. }) {
-            240
-        } else {
-            15
+        let cpu = match kind {
+            InputKind::FullDataset { .. } => 240,
+            InputKind::BackgroundIceberg => 210,
+            _ => 15,
         };
         limit(Resource::Cpu, cpu)?;
         #[cfg(target_os = "linux")]
         limit(Resource::As, 1024 * 1024 * 1024)?;
     }
+    let kind = match kind {
+        InputKind::BackgroundIceberg => InputKind::Iceberg,
+        other => other,
+    };
     let output = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -131,7 +135,11 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
-    exchange::run(query, &sql, &aliases, operation, || receive(MAX_RESULT)).await
+    let limit = match operation {
+        Operation::Reduce { .. } => scan_plan::BUCKET_BYTES + 4,
+        _ => MAX_RESULT,
+    };
+    exchange::run(query, &sql, &aliases, operation, || receive(limit)).await
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
