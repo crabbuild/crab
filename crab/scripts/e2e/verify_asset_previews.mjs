@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Exercise the embedded UI, Git and stored-content endpoints without browser routing.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
 
 const { chromium } = createRequire(new URL("../../../packages/ui/package.json", import.meta.url))(
   "@playwright/test",
@@ -56,6 +57,13 @@ async function check(context, url) {
     assert.equal(reads.length, 0, "Opening a pointer must not request content");
     const start = performance.now();
     await button.click();
+    const pointsOnly = cad && size > (extension === ".ifc" ? 96 : 40) * 1024 ** 2;
+    if (pointsOnly) {
+      const points = page.getByRole("button", { name: "Preview points · read 4 MiB" });
+      await points.waitFor();
+      assert.equal(reads.length, 0, "Oversized CAD requires explicit sampling");
+      await points.click();
+    }
     const panel = page.locator(
       model ? ".model-viewer" : media ? ".media-player" : ".media-preview",
     );
@@ -77,7 +85,13 @@ async function check(context, url) {
     );
     const readyMs = Math.round(performance.now() - start);
     let surfaceMs;
-    if (cad) {
+    if (pointsOnly) {
+      assert.match(await panel.innerText(), /Source points only · Assembly placements not applied/);
+      assert.equal(await panel.getByRole("button", { name: "Measure" }).count(), 0);
+      const start = [".igs", ".iges"].includes(extension) ? size - 4 * 1024 ** 2 : 0;
+      assert.equal(reads.length, 1);
+      assert.equal(reads[0].headers().range, `bytes=${start}-${start + 4 * 1024 ** 2 - 1}`);
+    } else if (cad) {
       const failure = page.locator(".file-preview-notice.error");
       const section = panel.getByRole("button", { name: "Section X" });
       await section.or(failure).waitFor({ timeout: 120000 });
@@ -102,6 +116,24 @@ async function check(context, url) {
       }
     }
     const count = reads.length;
+    let rotatedSize;
+    if (model || texture) {
+      if (texture) {
+        rotatedSize = await panel.locator("canvas").evaluate((c) => [c.height, c.width]);
+        await panel.getByLabel("Red", { exact: true }).click();
+        await page.locator(".media-preview[aria-busy=false]").waitFor();
+        await panel.getByRole("button", { name: "Rotate clockwise" }).click();
+        await page.locator(".media-preview[aria-busy=false]").waitFor();
+      }
+      await page
+        .getByRole("navigation", { name: "Repository", exact: true })
+        .getByRole("link", { name: "Issues" })
+        .click();
+      await page.waitForURL("**/issues");
+      const name = "Switch to " + decodeURIComponent(basename(url.pathname));
+      await page.getByRole("link", { name, exact: true }).click();
+      await panel.locator("canvas").waitFor();
+    }
     if (inventory) {
       const filter = page.getByRole("searchbox", { name: "Filter entries" });
       await filter.fill("no-entry-" + crypto.randomUUID());
@@ -136,11 +168,13 @@ async function check(context, url) {
       );
       assert(!before.equals(await canvas.screenshot()), "Orbit should change the rendered model");
     } else {
-      await panel.getByLabel("Red", { exact: true }).click();
-      await page.locator(".media-preview[aria-busy=false]").waitFor();
+      assert.equal(await panel.getByLabel("Red", { exact: true }).getAttribute("data-state"), "on");
       const download = page.waitForEvent("download");
       await panel.getByRole("button", { name: "Export PNG" }).click();
-      assert.equal(await (await download).failure(), null);
+      const png = await download;
+      assert.equal(await png.failure(), null);
+      const bytes = await readFile(await png.path());
+      assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], rotatedSize);
     }
     await page.setViewportSize({ width: 390, height: 844 });
     assert(
@@ -182,7 +216,7 @@ async function check(context, url) {
       assert.equal(count, classification === "CrabPointer" ? 1 : 4);
       assert.equal(bytes, 84 + 4 * 32768 * 50);
     }
-    if (cad) assert.equal(bytes, size);
+    if (cad) assert.equal(bytes, pointsOnly ? 4 * 1024 ** 2 : size);
     if (layered && extension !== ".ai") assert(count <= 2 && bytes <= 32 * 1024 ** 2);
     if (inventory) {
       const budget = [".umap", ".uasset"].includes(extension)

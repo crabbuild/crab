@@ -213,3 +213,58 @@ commit pinning, request counts, sectioning, part isolation when available,
 orbit and mobile width. The small planar IGES and two-product IFC regression
 fixtures are in `packages/ui/tests/fixtures/`. The large generated files
 are excluded from the checkout.
+
+## Tab restoration and bounded CAD reads
+
+The follow-up used a fresh loopback RustFS bucket. A production UI proxy
+forwarded API requests to Crab Server and preserved the server CSP. The
+native fixture used Crab CLI to generate pointers, shards and xorbs. The
+test server used a storage prefix, so the fixture's shared shards and
+xorbs were copied under that prefix before catalog adoption. These setup
+writes are excluded from preview costs.
+
+Chrome switched to Issues and returned to the same file tab. The cut at
+51% matched the original canvas image after restoration for both arrays
+and the tower. Keyboard orbit still changed the image. On the IGES plane,
+Enter, Shift + Right, a tab switch and Enter completed a 5.3246 mm
+measurement. In a 320 CSS pixel touch viewport the smallest section or
+ruler control measured 44 pixels. For a 3,072 × 2,048 TGA, selecting red,
+flipping horizontally and rotating clockwise produced a 2,048 × 3,072
+PNG after returning. The first two vertical pixels were opaque gray 170
+and 85, including the mask from the originally transparent pixel.
+
+| LFS asset | Payload bytes | Preview | Renderer RSS before / peak |
+| --- | ---: | --- | ---: |
+| STEP array | 29,974,511 | Surfaces | 192 / 669 MiB |
+| IGES array, one body | 32,943,510 | Surfaces | 194 / 814 MiB |
+| IFC tower | 8,639,176 | Surfaces | 191 / 357 MiB |
+| STEP plant, 60,655,904 bytes | 4,194,304 | First source points | 192 / 200 MiB |
+| IGES plant, 66,113,658 bytes | 4,194,304 | Last source points | 193 / 233 MiB |
+| IFC district, 115,879,507 bytes | 4,194,304 | First source points | 191 / 222 MiB |
+
+Each surface used one full payload GET. Each oversized file required an
+explicit second action and used one HEAD and one 206 GET at RustFS. No
+other LFS payload operations occurred. Samples use the pinned file directly
+and retain zero additional bytes in object storage. They can miss entire
+parts. Renderer measurements sampled the largest RSS among the initial
+Chrome renderer PIDs every 175 ms from before Preview through interaction.
+They include the page, exclude the GPU process and may miss short peaks.
+In particular, the geometry caps apply to the assembled mesh. A single
+body can consume significant memory inside the tessellator before that
+check. Keep the conversion limits.
+
+In a separate run the proxy added 100 ms latency and paced stored payloads
+at 25 Mbit/s. The STEP array exposed interactive points in 2.37 s and
+surfaces in 15.25 s from the same request. The larger STEP plant gave a
+point preview in 2.68 s. This simulates a slow payload link only. No
+physical phone or public WAN was used.
+
+Native pointers used one 4 MiB browser range each for the STEP plant,
+IGES plant, IFC district and 108 MiB GLB. Counting only shards and xorbs,
+each used one HEAD and three GETs, including a 12-byte range, with no
+LIST, PUT or DELETE. Origin totals were 17,063,396, 13,902,023, 32,885,650
+and 67,472,723 bytes respectively. Verification and compression make these
+totals dependent on the storage layout. Tab restoration used no further
+content requests. A precomputed mesh could preserve placement and reduce
+client conversion time, but would require generation, retention and
+authorization for each derivative. This preview generates none.
