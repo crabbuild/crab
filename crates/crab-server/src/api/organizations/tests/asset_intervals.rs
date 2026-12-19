@@ -143,6 +143,7 @@ pub(super) async fn verify_checkpoint_receipt(
             branch,
         }),
         materialized: false,
+        push: None,
         billing_owner: None,
         billing_acknowledged_at_ms: None,
         billing_sequence: None,

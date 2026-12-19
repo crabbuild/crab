@@ -413,7 +413,7 @@ async fn request_bytes(
 pub(crate) struct RepositoryHost {
     pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
     pub node: OwnerNode,
-    pub expirations: tokio::sync::mpsc::Sender<actions::Key>,
+    pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
 
 struct ApplicationCell {

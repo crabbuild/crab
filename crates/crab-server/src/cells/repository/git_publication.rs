@@ -20,6 +20,8 @@ pub(crate) struct Decision {
     pub(crate) update: Update,
     pub(crate) materialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) push: Option<Box<super::actions::push::Push>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_acknowledged_at_ms: Option<i64>,
@@ -99,6 +101,12 @@ impl Mutation for Decide {
         }
         // The native output gate must acknowledge this decision before the
         // publisher can issue any provider request that makes refs visible.
+        if let Some(push) = &decision.push {
+            if !matches!(decision.update, Update::Capsule(_)) {
+                return Err(Error::RequestConflict);
+            }
+            super::actions::push::reserve(context, push)?;
+        }
         context.put_document(PENDING, &decision)?;
         Ok(MutationResult::Success(true))
     }
@@ -133,6 +141,17 @@ impl Mutation for Finish {
                 } => (attempt, Some(activation)),
                 Completion::PinsRetired(attempt) => {
                     if pending.attempt == attempt && pending.materialized {
+                        // The same decision also fences recovery after the public
+                        // ref commit. Hand off its roots once, after identity tracking.
+                        if let (Some(push), Update::Capsule(capsule)) =
+                            (pending.push, pending.update)
+                        {
+                            super::actions::push::published(
+                                context,
+                                *push,
+                                capsule.transaction_id,
+                            )?;
+                        }
                         context.delete_document(PENDING)?;
                     }
                     return Ok(MutationResult::Success(None));

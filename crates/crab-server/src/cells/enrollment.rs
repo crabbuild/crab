@@ -30,6 +30,8 @@ struct Approval {
 struct TrustedBranch {
     reference: String,
     path: String,
+    #[serde(default)]
+    on_push: bool,
 }
 
 impl Approval {
@@ -52,9 +54,12 @@ impl Approval {
         // A branch grant deliberately trusts the code at successive tips.
         // Match the captured full ref, never a prefix or a live branch lookup.
         match (&self.commit, &self.trusted_branch) {
-            (Some(commit), None) => run.commit == *commit,
+            (Some(commit), None) => run.push.is_none() && run.commit == *commit,
             (None, Some(branch)) => {
-                run.reference == branch.reference && run.path == branch.path && hex(&run.commit, 40)
+                run.push.is_some() == branch.on_push
+                    && run.reference == branch.reference
+                    && run.path == branch.path
+                    && hex(&run.commit, 40)
             }
             _ => false,
         }
@@ -204,6 +209,22 @@ impl Enrollment {
             approval,
             digest: format!("{:x}", Sha256::digest(document)),
             key,
+        })
+    }
+
+    pub fn push_policy(&self) -> Option<super::repository::actions::push::Policy> {
+        let branch = self
+            .approval
+            .trusted_branch
+            .as_ref()
+            .filter(|b| b.on_push)?;
+        Some(super::repository::actions::push::Policy {
+            repository: self.approval.repository,
+            epoch: self.approval.owner_epoch,
+            reference: branch.reference.clone(),
+            path: branch.path.clone(),
+            enrollment: self.digest.clone(),
+            expires_ms: self.expires_ms(),
         })
     }
 

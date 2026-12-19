@@ -558,7 +558,8 @@ namespace against receive, advertisement, GC and native read consumers.
 The server's shared ref mutation policy rejects writes to the event tree
 and its ancestors, including deletions. Sibling names such as
 `refs/crab/actions/events-other` remain available. The server publishes
-both roots for manual dispatch. Automatic events still need capture.
+both roots for manual dispatch and opted-in trusted branch pushes.
+PR and merge queue events still need capture.
 Hosted Git filters the event tree from both upload
 and receive advertisements. Fetch uses the same filtered roots for native
 and planned object selection. The server's current and cached browse readers
@@ -1845,6 +1846,18 @@ neither whole-host loss nor the larger enrolled resource profile.
 The published adapter's seven child execution tests and one named
 allocation test also passed on macOS.
 
+The 0.2.3 Linux ARM64 `basic` run recovered success, failure,
+cancellation, timeout and output overflow receipts after restart. The
+paced PID trial reached 494 children and recorded one kernel refusal.
+Workspace observations, collector disconnection and lease expiry passed.
+The first abrupt-owner trial timed out after provider entry, before the
+probe could prove the intended created-container fault. The reservation
+retired and two empty test bridges required manual cleanup. An unchanged
+repeat passed all nine process-loss cases in 124.47 seconds. Another
+combined owner-loss and managed execution run passed in 232.62 seconds
+with a PID refusal at 493 children. Keep cold-start timing, unattended
+cleanup and full host loss open.
+
 ### Phase 1 — durable admission, parser and workflow-run state
 
 **Dependencies:** Phase 0's interface decisions. **Owners:** `actions/`,
@@ -2020,7 +2033,7 @@ Remaining gates include whole-host and partition recovery, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
-evidence. Automatic event capture and check selection remain Phase 4 work.
+evidence. PR event capture and check selection remain Phase 4 work.
 
 The full phase requires the following capabilities.
 
@@ -2495,7 +2508,7 @@ Current and cached server readers must reject both hidden names and SHAs.
 This covers Git only. Xet and LFS data, physical repack, destructive GC
 and release after the last reference remain open.
 
-- Extend capture to automatic events and reconcile pending publications.
+- Extend capture to pull requests and reconcile pending publications.
   Account for each remaining reference before expiry. Cover hosted
   Git/browser/S3/SDK namespace paths and document direct-storage exclusions.
 - Add attempt-scoped read-only checkout and private host output authority. Keep existing tokens
@@ -2519,7 +2532,7 @@ GC and compaction cannot change retained inputs. Revocation and log probes pass.
 API/UI, settings and schema preparation.
 
 The [Actions tab](../../../packages/ui/src/features/actions/index.tsx)
-supports manual default-branch submissions, run history, dependency lists,
+supports manual previews and default-branch submissions, trigger history, dependency lists,
 writer log pages and cancellation. History reads up to 21 ledger records
 in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
@@ -2528,7 +2541,44 @@ seconds and active detail or an empty live log page every three seconds.
 Discovery is independent of polling. Run IDs and pagination use the
 existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
 
-- Reserve native events independently of external webhook subscriptions. Cover
+[Trusted branch pushes](../../../crates/crab-server/docs/checks.md#trusted-branch-pushes)
+opt in through an expiring signed approval. The publication decision
+reserves one queue slot. The immutable Git plan and full ref determine
+the event ID. Both private roots accompany the public update in a single
+Capsule transaction. After workflow identity tracking, retiring the
+publication pins records the planning task under the same Repository
+transaction. A lost wake retries after 30 seconds. Each planning attempt
+checks the receipt, reads the retained snapshot and discovers workflows
+within the normal Git read budgets. Idle repositories incur no additional
+object-store polling. A rejected plan enters durable cleanup before a
+second Git transaction removes both roots. Only a confirmed removal
+releases the reservation. Admitted runs use ordinary source expiry.
+
+On Linux ARM64 with Cellar 0.2.3, signed branch approvals were exercised
+with a real Git client, HTTP server, in-memory Git storage and offline
+gVisor images. The push trial discarded the first worker notification
+and rejected an attempt to reuse the pending event ID for manual dispatch.
+The alarm recovered the event without another push. Two successive commits
+printed distinct file contents from their respective checkouts. A third
+commit changed the workflow and produced no run. Its two private refs were
+removed. The manual trial used a separate signed scope. Two commits ran,
+and the changed plan stayed ineligible until cancelled.
+
+| Three pushes and two executions | Seconds | GET (range subset) | HEAD | PUT | LIST | DELETE | Read bytes | Written bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Automatic, including lost wake and cleanup | 68.72 | 1,040 (213) | 115 | 329 | 91 | 12 | 1,224,013 | 159,783 |
+| Manual, including cancellation | 31.11 | 790 (233) | 81 | 260 | 67 | 0 | 731,484 | 139,538 |
+
+These are whole-trial provider counts including polling. Each of the
+four sandboxes reported `cpu.max = 200000 100000`, `memory.max = 4294967296`,
+`memory.swap.max = 0` and `pids.max = 1024`. Containers and cgroups
+disappeared. Cellar reported missing open Cells during wake observations.
+The operator removed both empty, host-labelled bridges after each trial
+because these disposable hosts will never reopen. Cellar reuses those
+bridges on a normal restart. Full disk pressure and overlapping retained
+output readers on this profile still need qualification.
+
+- Qualify publication across the hosted writers. Cover
   stock HTTP Git, browser, S3 and hosted SDK publication through their shared owner; PR
   open/reopen/head changes use canonical comparison/activity writers.
 - Add native workflow provenance and required policy references. Publish through

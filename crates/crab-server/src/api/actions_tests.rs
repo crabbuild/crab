@@ -150,7 +150,7 @@ async fn manual_dispatch_freezes_the_plan_and_replays_after_branch_movement() {
     let origin = std::sync::Arc::new(DelayedAuth::default());
     let mut h =
         Harness::new_with_store(false, false, crab_storage::Store::new(origin.clone())).await;
-    let mut work = h.expirations.take().unwrap();
+    let mut work = h.source_work.take().unwrap();
     let alice = h.login().await;
     let token = enable_pushes(&h, &alice).await;
     let remote = format!("{}/git/team/private.git", h.origin);
@@ -519,7 +519,7 @@ jobs:
     };
     assert_eq!(observe(&replacement).await["status"], "queued");
     let event = uuid::Uuid::parse_str(body["submission_id"].as_str().unwrap()).unwrap();
-    let retained = crate::git::receive::ActionSource::manual(&repo, event, &commit).unwrap();
+    let retained = crate::git::receive::ActionSource::capture(&repo, event, &commit).unwrap();
     assert_eq!(
         retained.receipt(&repo).await.unwrap().unwrap(),
         accepted["run"]["source_transaction"]
@@ -583,7 +583,7 @@ jobs:
     // durable wake must complete it without another operator request.
     let skipped_id = uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while work.recv().await.unwrap().run != skipped_id {}
+        while !matches!(work.recv().await.unwrap(),crate::cells::repository::actions::push::Work::Expire(key) if key.run == skipped_id) {}
     })
     .await
     .unwrap();
@@ -600,7 +600,7 @@ jobs:
     .await
     .unwrap();
     let view = repo.open_view().await.unwrap();
-    let roots = crate::git::receive::ActionSource::manual(
+    let roots = crate::git::receive::ActionSource::capture(
         &repo,
         serde_json::from_value(skipped["run"]["event"].clone()).unwrap(),
         skipped["run"]["commit"].as_str().unwrap(),
@@ -866,6 +866,19 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn trusted_branch_runs_two_commits_but_refuses_workflow_changes() {
+    trusted_branch(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn push_runs_without_dispatch_and_recovers_after_a_lost_notification() {
+    trusted_branch(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn trusted_branch(automatic: bool) {
+    crate::tests::server::init_test_tracing();
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
@@ -882,17 +895,33 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           cat message
 "#;
-    let plan = crate::actions::plan::fixture(source).unwrap();
+    let (source, plan) = if automatic {
+        let source = source.replace("on: workflow_dispatch", "on: {push: {branches: [main]}}");
+        let plan = crate::actions::plan::fixture_event(
+            &source,
+            crate::actions::plan::Event::Push {
+                branch: "main".into(),
+                changed_paths: None,
+            },
+        )
+        .unwrap();
+        (source, plan)
+    } else {
+        (
+            source.to_owned(),
+            crate::actions::plan::fixture(source).unwrap(),
+        )
+    };
     let keys = tempfile::tempdir().unwrap();
     let dir = keys.path().to_owned();
-    let store =
-        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
-    let h = Harness::with_executor(store, move |repo, epoch| {
+    let origin = std::sync::Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let store = crab_storage::Store::new(origin.clone());
+    let mut h = Harness::with_executor(store, move |repo, epoch| {
         let issuer = SigningKey::from_bytes(&rand::random());
         let key = SigningKey::from_bytes(&rand::random());
         signed(&dir,&issuer,&key,json!({
             "repository":repo,"owner_epoch":epoch,
-            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml"},
+            "trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":automatic},
             "plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
             "log_lines":["first","second"],"expires_ms":crate::cells::unix_now_ms().unwrap()+420_000
@@ -910,7 +939,11 @@ jobs:
     .await;
     let file = path.join(".github/workflows/ci.yml");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, source).unwrap();
+    std::fs::write(&file, &source).unwrap();
+    let repo = h.server.repositories.values()[0].clone();
+    let calls = || std::mem::take(&mut *origin.requests.lock().unwrap());
+    calls();
+    let mut worker = None;
     let mut enrollment = None;
     for message in ["first", "second", "changed"] {
         if message == "changed" {
@@ -921,8 +954,77 @@ jobs:
         git::success(path, &["commit", "-m", message]).await;
         let commit = git::success(path, &["rev-parse", "HEAD"]).await;
         assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
-        let response: Value = h
-            .write(
+        let response: Value = if automatic {
+            let view = repo.open_view().await.unwrap();
+            let tx = &view.visible_ref_transactions()["refs/heads/main"];
+            let roots = view
+                .visible_ref_transactions()
+                .iter()
+                .filter(|(name, id)| crate::git::actions_event_ref(name) && *id == tx)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(roots.len(), 2);
+            if worker.is_none() {
+                // Drop the first wake to prove that progress does not require
+                // an HTTP dispatch or another push after a lost worker hint.
+                let mut work = h.source_work.take().unwrap();
+                let lost = tokio::time::timeout(Duration::from_secs(15), work.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let crate::cells::repository::actions::push::Work::Plan(pending) = lost else {
+                    panic!("expected push planning work");
+                };
+                let conflict = h.write(
+                    Method::POST,
+                    &format!("{ROUTE}/ci.yml/dispatch"),
+                    &alice,
+                    json!({"submission_id": pending.push.binding.submission, "expected_commit":commit}),
+                ).await;
+                assert_eq!(conflict.status(), StatusCode::CONFLICT);
+                drop(pending);
+                worker = Some(tokio::spawn(
+                    crate::server::management::action_sources::run(h.server.clone(), work),
+                ));
+            }
+            if message == "changed" {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        let view = repo.open_view().await.unwrap();
+                        if roots.iter().all(|r| !view.refs().contains_key(r)) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
+                    2
+                );
+                break;
+            }
+            let id = tokio::time::timeout(Duration::from_secs(70), async {
+                loop {
+                    let history = h.json(RUNS, &alice).await;
+                    if let Some(row) = history["runs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["commit"] == commit)
+                    {
+                        assert_eq!(row["trigger"], "push");
+                        return row["id"].as_str().unwrap().to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            h.json(&format!("{RUNS}/{id}"), &alice).await
+        } else {
+            h.write(
                 Method::POST,
                 &format!("{ROUTE}/ci.yml/dispatch"),
                 &alice,
@@ -933,7 +1035,8 @@ jobs:
             .unwrap()
             .json()
             .await
-            .unwrap();
+            .unwrap()
+        };
         let run = &response["run"];
         assert_eq!(run["commit"], commit);
         let detail = format!("{RUNS}/{}", run["key"]["run"].as_str().unwrap());
@@ -970,5 +1073,19 @@ jobs:
             .await;
         assert_eq!(log["step"]["stdout"]["lines"], json!([message]));
     }
+    if let Some(worker) = worker {
+        h.server.cancellation.cancel();
+        worker.await.unwrap().unwrap();
+    }
     h.close().await;
+    let costs = calls();
+    eprintln!("Actions trusted branch trial (automatic={automatic}) {costs:?}");
+    // Budget three full pushes, two executions, polling and cleanup together.
+    assert!(
+        costs.gets + costs.heads <= 3072
+            && costs.lists <= 192
+            && costs.puts <= 768
+            && costs.deletes <= 288
+    );
+    assert!(costs.read_bytes <= 48 * 1024 * 1024 && costs.written_bytes <= 12 * 1024 * 1024);
 }

@@ -200,7 +200,7 @@ pub(super) async fn dispatch(
             Decision::Reserved(commit) => {
                 // A response can disappear after Git commits but before the
                 // Repository schedules the run. Never replan a proven capture.
-                let source = ActionSource::manual(&repo, binding.submission, &commit)
+                let source = ActionSource::capture(&repo, binding.submission, &commit)
                     .map_err(source_error)?;
                 if let Some(transaction) = source.receipt(&repo).await.map_err(source_error)? {
                     let proof = queue::Admit {
@@ -391,7 +391,7 @@ async fn admit(
     intent: queue::Intent,
     pin: &crab_coordination::read_retention_runtime::ReadRetentionPin,
 ) -> Result<Decision> {
-    let source = ActionSource::manual(repo, intent.binding.submission, &intent.commit)
+    let source = ActionSource::capture(repo, intent.binding.submission, &intent.commit)
         .map_err(source_error)?;
     let fence = Fence::start(server, Some(principal), repo, &server.cancellation)
         .await

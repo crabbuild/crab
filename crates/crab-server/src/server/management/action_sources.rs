@@ -2,6 +2,7 @@ use crate::{
     app::{self, Error, Result},
     cells::repository::actions::{
         Lookup,
+        push::{Outcome, Pending, Resolve, Work},
         retention::{Expire, Source},
     },
     git::receive::{ActionSource, ReceiveError, fence::Fence},
@@ -28,10 +29,10 @@ pub(super) async fn expire(
 
 pub(crate) async fn run(
     server: Arc<Server>,
-    mut work: tokio::sync::mpsc::Receiver<crate::cells::actions::Key>,
+    mut work: tokio::sync::mpsc::Receiver<Work>,
 ) -> crate::Result<()> {
     loop {
-        let key = tokio::select! {
+        let item = tokio::select! {
             biased;
             _ = server.cancellation.cancelled() => return Ok(()),
             item = work.recv() => match item {
@@ -41,6 +42,16 @@ pub(crate) async fn run(
         };
         // The alarm conveys a hint, never repository authority. Resolve the
         // current catalog and accept only its original UUID and owner epoch.
+        let key = match item {
+            Work::Expire(key) => key,
+            Work::Plan(pending) => {
+                let event = pending.push.binding.submission;
+                if let Err(error) = process(&server, *pending).await {
+                    tracing::warn!(%event,%error,"Actions push planning pending");
+                }
+                continue;
+            }
+        };
         if let Some(repo) = server.repositories.by_id(key.repository)
             && let Err(error) = cleanup(server.clone(), repo, key.run).await
         {
@@ -85,7 +96,10 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
                 Ok(())
             };
             change(None).await?;
-            let transaction = remove(&server, &repo, &run)
+            let removal = ActionSource::removal(&repo, &run)
+                .await
+                .map_err(|error| Error::ActionSource(Box::new(error)))?;
+            let transaction = remove(&server, &repo, run.owner_epoch, removal)
                 .await
                 .map_err(|error| Error::ActionSource(Box::new(error)))?;
             change(Some(transaction)).await?;
@@ -98,9 +112,9 @@ async fn cleanup(server: Arc<Server>, repo: Arc<Repository>, id: Uuid) -> Result
 async fn remove(
     server: &Server,
     repo: &Repository,
-    run: &crate::cells::actions::Run,
+    owner_epoch: u32,
+    removal: ActionSource,
 ) -> std::result::Result<String, ReceiveError> {
-    let removal = ActionSource::removal(repo, run).await?;
     if let Some(transaction) = removal.receipt(repo).await? {
         return Ok(transaction);
     }
@@ -116,7 +130,7 @@ async fn remove(
                     .repositories
                     .by_id(repo.id)
                     .ok_or(ReceiveError::NotFound)?;
-                if current.identity != repo.identity || current.ownership_epoch != run.owner_epoch {
+                if current.identity != repo.identity || current.ownership_epoch != owner_epoch {
                     return Err(ReceiveError::BranchChanged);
                 }
                 removal
@@ -125,4 +139,116 @@ async fn remove(
             },
         )
         .await
+}
+
+async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let binding = &pending.push.binding;
+    let repo = server
+        .repositories
+        .by_id(binding.repository)
+        .filter(|repo| repo.ownership_epoch == binding.owner_epoch)
+        .ok_or(Error::NotFound)?;
+    let roots = ActionSource::push_roots(&repo, &pending)
+        .await
+        .map_err(|e| Error::ActionSource(Box::new(e)))?;
+    let cell = app::repository_cell(server, &repo)?;
+    let resolve = async |outcome| {
+        let request = Resolve {
+            event: binding.submission,
+            transaction: pending.transaction.clone(),
+            outcome,
+        };
+        app::command_output(
+            cell.client
+                .command::<Resolve>(repo.id, app::mutation_identity()?, request)
+                .await,
+        )
+    };
+    // Always confirm the durable deletion state, including after a lost reply.
+    // A stale channel item cannot race another worker's admission into cleanup.
+    let plan = if pending.deleting
+        || pending.workflow.is_none()
+        || crate::repository::settings::load_lifecycle(server, &repo)
+            .await?
+            .archived
+    {
+        None
+    } else {
+        plan_push(server, &repo, &pending.push).await?
+    };
+    if resolve(Outcome::Planned(plan)).await? {
+        let removal = roots.deletion(&pending.transaction);
+        // Drain the ref leases with ordinary receives if shutdown interrupts
+        // this worker. An unacknowledged deletion replays its own Git receipt.
+        let owner = binding.owner_epoch;
+        let target = repo.clone();
+        let host = server.clone();
+        let tx = server
+            .receives
+            .spawn(async move { remove(&host, &target, owner, removal).await })
+            .await
+            .map_err(|_| Error::CellUnavailable)?
+            .map_err(|e| Error::ActionSource(Box::new(e)))?;
+        resolve(Outcome::Removed(tx)).await?;
+    }
+    Ok(())
+}
+
+async fn plan_push(
+    server: &Server,
+    repo: &Repository,
+    push: &crate::cells::repository::actions::push::Push,
+) -> Result<Option<Box<crate::actions::plan::Plan>>> {
+    use crate::actions::{discover, plan};
+    use crab_remote_git::{OperationKind, RepositoryOptions};
+    let commit =
+        gix_hash::ObjectId::from_hex(push.commit.as_bytes()).map_err(|_| Error::Conflict)?;
+    let branch = push
+        .reference
+        .strip_prefix("refs/heads/")
+        .ok_or(Error::Conflict)?
+        .to_owned();
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let (_, git) = repo
+        .open_capsule_repository(server, RepositoryOptions::default(), &cancel)
+        .await?;
+    let operation = git
+        .operation(OperationKind::Tree, &cancel)
+        .await
+        .map_err(crate::Error::from)?;
+    // Read the retained revision even if another publication has already
+    // replaced or deleted this branch. Never substitute the current tip.
+    let outcome = async {
+        let snapshot = git.snapshot_retained(commit, &operation).await?;
+        discover(&snapshot, &operation).await
+    }
+    .await;
+    let discovery = operation
+        .finish(outcome)
+        .await
+        .map_err(crate::Error::from)?;
+    let path = push.path.clone();
+    let reference = push.reference.clone();
+    let event = plan::Event::Push {
+        branch,
+        changed_paths: None,
+    };
+    let result =
+        tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
+            .await
+            .map_err(crate::Error::from)?;
+    match result {
+        Ok(plan) if !plan.jobs.is_empty() => Ok(Some(Box::new(plan))),
+        Ok(_) => Ok(None),
+        Err(_) => {
+            tracing::warn!(event=%push.binding.submission,"Captured Actions workflow could not be planned");
+            Ok(None)
+        }
+    }
 }

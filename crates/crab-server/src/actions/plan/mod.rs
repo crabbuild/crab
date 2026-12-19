@@ -918,6 +918,16 @@ impl Builder<'_> {
 
 #[cfg(test)]
 pub(crate) fn fixture(source: &str) -> Result<Plan, Diagnostic> {
+    fixture_event(
+        source,
+        Event::WorkflowDispatch {
+            inputs: Fields::new(),
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_event(source: &str, event: Event) -> Result<Plan, Diagnostic> {
     let path = ".github/workflows/ci.yml";
     let d = Discovery {
         diagnostic: None,
@@ -928,7 +938,7 @@ pub(crate) fn fixture(source: &str) -> Result<Plan, Diagnostic> {
             source: Some(source.into()),
         }],
     };
-    manual(&d, path, Fields::new(), "refs/heads/main")
+    preview(&d, path, event, "refs/heads/main")
 }
 
 #[cfg(test)]
