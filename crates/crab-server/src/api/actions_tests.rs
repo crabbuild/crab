@@ -2,12 +2,24 @@ use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
+const RUNS: &str = "/api/repos/team/private/actions/runs";
 const ROUTE: &str = "/api/repos/team/private/actions/workflows";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_follows_the_authorized_default_branch_without_running_jobs() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
+    assert_eq!(h.json(RUNS, &alice).await, json!({"runs":[],"next":null}));
+    for query in ["limit=0", "limit=21", "before=broken"] {
+        let response = h
+            .http
+            .get(format!("{}{RUNS}?{query}", h.origin))
+            .header(header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let initial = h.json(ROUTE, &alice).await;
     assert_eq!(initial["workflows"], json!([]));
     h.write(
@@ -414,7 +426,7 @@ jobs:
                     .unwrap()
                     .output
                     .unwrap();
-                if entry.finished {
+                if entry.finished() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -424,6 +436,41 @@ jobs:
         .unwrap();
     };
     wait_finished(id).await;
+    let page = h.json(&format!("{RUNS}?limit=2"), &alice).await;
+    assert_eq!(page["runs"][0]["id"], *id);
+    assert_eq!(page["runs"][0]["status"], "invalid_workflow");
+    assert_eq!(page["runs"][0]["commit"], skipped_commit);
+    assert_eq!(page["runs"][1]["id"], third);
+    assert_eq!(page["next"], third);
+    let previous = h
+        .json(
+            &format!("{RUNS}?before={}", page["next"].as_str().unwrap()),
+            &alice,
+        )
+        .await;
+    assert_eq!(previous["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(previous["runs"][0]["id"], second);
+    assert_eq!(previous["runs"][1]["id"], other);
+    assert_eq!(previous["runs"][1]["status"], "cancelled");
+    assert_eq!(previous["runs"][2]["id"], key);
+    assert!(previous["next"].is_null());
+    assert_eq!(
+        cell.client
+            .query::<super::queue::History>(
+                repo.id,
+                None,
+                super::queue::History {
+                    repository: repo.id,
+                    epoch: repo.ownership_epoch + 1,
+                    before: None,
+                    limit: 20
+                }
+            )
+            .await
+            .unwrap()
+            .output,
+        json!({"runs":[],"next":null})
+    );
     assert_eq!(cancel(id).await, StatusCode::NO_CONTENT);
     assert_eq!(observe(&third).await["status"], "queued");
     std::fs::write(
@@ -806,6 +853,9 @@ jobs:
         }
     })
     .await;
+    let history = h.json(RUNS, &alice).await;
+    assert_eq!(history["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(history["runs"][0]["status"], "success");
     let retained = h.json(&detail, &alice).await;
     h.close().await;
     let costs = calls();

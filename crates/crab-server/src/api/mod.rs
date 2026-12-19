@@ -675,6 +675,10 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
             axum::routing::get(actions::logs),
         )
         .route(
+            "/api/repos/{owner}/{name}/actions/runs",
+            axum::routing::get(actions::history),
+        )
+        .route(
             "/api/repos/{owner}/{name}/actions/runs/{run}",
             axum::routing::get(actions::run),
         )

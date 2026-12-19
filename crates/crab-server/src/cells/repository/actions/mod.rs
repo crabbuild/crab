@@ -198,7 +198,7 @@ struct Saved {
 pub(crate) struct Entry {
     pub run: Run,
     pub pending: bool,
-    pub finished: bool,
+    status: String,
     pub source: retention::Source,
     source_wake: Option<i64>,
     groups: BTreeMap<String, Option<usize>>,
@@ -222,8 +222,26 @@ enum Stop {
 }
 
 impl Entry {
+    pub(crate) fn finished(&self) -> bool {
+        self.status != "queued"
+    }
+
+    fn phase(&self) -> &str {
+        if self.finished() {
+            &self.status
+        } else if self.cancelling() {
+            "cancelling"
+        } else if self.pending {
+            "pending"
+        } else if !self.executing.is_empty() {
+            "executing"
+        } else {
+            "queued"
+        }
+    }
+
     pub(crate) fn cancelling(&self) -> bool {
-        self.stop.is_some() && !self.finished
+        self.stop.is_some() && !self.finished()
     }
 
     pub(crate) fn superseded_by(&self) -> Option<Uuid> {
@@ -289,7 +307,7 @@ impl Entry {
     }
 
     fn displace(&mut self, ctx: &Transaction<'_>, job: Option<usize>, by: Uuid) -> Result<()> {
-        if self.finished {
+        if self.finished() {
             return Err(Error::Invalid("Terminal group owner"));
         }
         if self.stop.is_some() {
@@ -343,8 +361,10 @@ impl Read for Submission {
     }
 }
 
+const RUNS: &str = "actions/v1/runs/";
+
 fn index(id: Uuid) -> String {
-    format!("actions/v1/runs/{id}")
+    format!("{RUNS}{id}")
 }
 
 fn outbox(id: Uuid) -> String {
@@ -365,6 +385,54 @@ impl Read for Lookup {
 
     fn execute(ctx: &mut Transaction<'_>, id: Uuid) -> Result<Self::Output> {
         ctx.document(&index(id))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct History {
+    pub repository: Uuid,
+    pub epoch: u32,
+    pub before: Option<Uuid>,
+    pub limit: usize,
+}
+
+impl Read for History {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6111;
+    type Input = Self;
+    type Output = serde_json::Value;
+
+    fn execute(ctx: &mut Transaction<'_>, request: Self) -> Result<Self::Output> {
+        if !(1..=20).contains(&request.limit) {
+            return Err(Error::Invalid("Invalid Actions history page size"));
+        }
+        // The existing UUIDv7 index is admission ordered. One reverse page
+        // includes the terminal receipts without waking individual ActionRuns.
+        let before = request.before.map(index);
+        let entries = ctx.documents::<Entry>(RUNS, before.as_deref(), request.limit + 1)?;
+        let mut runs = Vec::new();
+        let mut next = None;
+        let mut last = None;
+        for (key, entry) in entries {
+            let run = &entry.run;
+            if key != index(run.key.run) || run.key.repository != request.repository {
+                return Err(Error::RequestConflict);
+            }
+            if run.owner_epoch != request.epoch {
+                continue;
+            }
+            if runs.len() == request.limit {
+                next = last;
+                break;
+            }
+            last = Some(run.key.run);
+            runs.push(serde_json::json!({
+                "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
+                "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
+                "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
+            }));
+        }
+        Ok(serde_json::json!({"runs":runs,"next":next}))
     }
 }
 
@@ -514,7 +582,7 @@ impl Mutation for Admit {
         let mut entry = Entry {
             run: run.clone(),
             pending: true,
-            finished: false,
+            status: "queued".into(),
             source: retention::Source::Retained,
             source_wake: None,
             groups: BTreeMap::new(),
@@ -660,7 +728,7 @@ pub(in crate::cells) fn granted(
 
 impl State {
     fn eligible(&self, row: &Entry, now: i64) -> bool {
-        !row.finished
+        !row.finished()
             && row.stop.is_none()
             && row.update.is_none()
             && row.run.queue_deadline_ms > now
@@ -787,13 +855,13 @@ pub(in crate::cells) fn acknowledged(
         }
         // A newer replacement may have joined the batch during the RPC.
         // Replay the merged scope, which is idempotent at the receiver.
-        if row.finished {
+        if row.finished() {
             row.update = None;
         } else if row.update.is_some() {
             let now = ctx.now_ms();
             ctx.put_document(&wake(id, now), &(now, id))?;
         }
-        if row.finished || row.update.is_some() {
+        if row.finished() || row.update.is_some() {
             ctx.put_document(&index(id), &row)?;
         } else {
             state(ctx)?
@@ -833,7 +901,7 @@ impl Mutation for CancelRun {
         }) else {
             return Ok(MutationResult::Rejected(CancelResult::Missing));
         };
-        if entry.finished {
+        if entry.finished() {
             return Ok(MutationResult::Success(CancelResult::Finished));
         }
         if !entry.cancelling() {
@@ -851,18 +919,28 @@ pub(in crate::cells) struct Finish;
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6102;
-    type Input = Run;
+    type Input = (Run, String);
     type Output = Key;
 
-    fn execute(ctx: &mut Transaction<'_>, run: Run) -> Result<MutationResult<Key>> {
+    fn execute(
+        ctx: &mut Transaction<'_>,
+        (run, status): Self::Input,
+    ) -> Result<MutationResult<Key>> {
         let mut entry =
             Lookup::execute(ctx, run.key.run)?.ok_or(Error::Invalid("Unknown terminal run"))?;
         // Finish is retried by the ActionRun alarm. A terminal result alone
         // cannot release groups, quota or source while cleanup is uncertain.
-        if entry.run != run || !entry.executing.is_empty() {
+        if entry.run != run
+            || !entry.executing.is_empty()
+            || !matches!(
+                status.as_str(),
+                "success" | "failure" | "cancelled" | "invalid_workflow" | "timed_out"
+            )
+            || (entry.finished() && entry.status != status)
+        {
             return Err(Error::RequestConflict);
         }
-        if !entry.finished {
+        if !entry.finished() {
             let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
             ledger.queued = ledger
                 .queued
@@ -877,7 +955,7 @@ impl Mutation for Finish {
                 ctx.delete_document(slot)?;
             }
             entry.groups.clear();
-            entry.finished = true;
+            entry.status = status;
             let expires = entry.run.source_expires_ms;
             entry.schedule_source(ctx, Some(expires))?;
             entry.clear_grant(ctx)?;

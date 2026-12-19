@@ -507,6 +507,28 @@ Runtime outputs remain unknown until their producer settles.
   surrounding whitespace. One invalid matrix value rejects the workflow.
   Source, ref and token overrides remain unsupported.
 
+### Browse native runs
+
+Open **Actions** in a signed-in repository. Expand a workflow to see
+discovery errors or submit JSON inputs for the displayed default-branch
+commit. Only writers can dispatch. After a network error, use **Retry
+submission** in the same form to recover the original request. Changing
+pages discards the form. Check run history before submitting again.
+
+Open a run to inspect its jobs, prerequisites and assigned executors.
+Writers can page through redacted output and request cancellation.
+A queued run without approval cannot start. Dispatch does not enable
+automatic push or pull request execution or publish a required check.
+
+`GET /api/repos/{owner}/{name}/actions/runs` returns `runs` in descending
+run UUID order and `next`. Pass the last page's non-null `next` as
+`before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
+The response excludes prior ownership epochs. Each summary includes
+the workflow path, ref, exact commit, admission time, attempt, status
+and execution eligibility. `executing` means the executor holds a claim.
+A terminal outcome appears in history after the Repository accepts the
+retirement receipt, which can follow the job detail update.
+
 ### Queue a manual run for planning
 
 Writers can submit a workflow that declares `workflow_dispatch` to
@@ -581,7 +603,10 @@ operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout@v4`
 step can populate it with a shallow checkout from Crab with at most
-128 tree entries, 2 MiB of blobs and a 512 KiB pack.
+2,048 entries (including up to 128 directories), 16 directory levels,
+16 MiB of blobs and an 8 MiB pack. The collector still limits each
+observation to 160 candidate hashes. See the
+[workspace limits](../CELLAR.md#actions-executor-enrollment).
 `actions/setup-node@v4` can select Node 22 from the enrolled image.
 Steps share files, environment updates and outputs. Jobs receive no Git
 credentials or Internet access. The enrolled executor can renew a running
@@ -622,7 +647,9 @@ on either stream produces a page with `partial: true`, even if the command
 is still running. The final page of the step has `partial: false` and
 includes the exit code, or null for a skipped step. Byte counts are per
 page and stream. Only exact lines approved by the issuer can appear as
-text. Other lines read `[redacted]`.
+text. Other lines read `[redacted]`. Each stream accepts 4 MiB per step.
+The two streams share 16 MiB across the job, including redacted bytes.
+Exceeding either limit stops collection and leaves earlier pages unsealed.
 
 Unknown jobs, missing logs and positions past the current end return 404.
 At the current end, `step` is null. A drained terminal stream seals the
