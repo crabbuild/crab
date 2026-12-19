@@ -1200,6 +1200,11 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     later.reference = row.run.reference.clone();
     later.path.push_str(".yml");
     assert!(!branch.authorizes(&later, now));
+    policy["trusted_branch"]["on_pull_request"] = true.into();
+    let pull = load(&policy).await.unwrap();
+    assert!(pull.approve(&row.run, now).is_none());
+    policy["trusted_branch"]["on_push"] = true.into();
+    assert!(load(&policy).await.is_err());
     for (reference, path) in [
         ("refs/tags/main", ".github/workflows/ci.yml"),
         ("refs/heads/*", ".github/workflows/ci.yml"),

@@ -33,6 +33,51 @@ pub(crate) use head_branch::authorize_pull_branch;
 pub(crate) use head_branch::stacked as stacked_pulls;
 mod branch_update;
 pub(super) mod candidate;
+
+// Workflow testing always uses a two-parent merge, independent of the
+// configured publication strategy or a prepared queue candidate.
+pub(crate) async fn action_merge(
+    server: &Server,
+    repo: &Repository,
+    origin: &crate::cells::repository::actions::pull::Origin,
+) -> Result<Option<merge::tree::Plan>> {
+    let git = git::PullGit::open(server, repo, None).await?;
+    if git.tips(&origin.base_ref, &origin.head_ref)
+        != Some((origin.base_oid.clone(), origin.head_oid.clone()))
+    {
+        return Ok(None);
+    }
+    let actor = Identity {
+        issuer: "urn:crab:actions".into(),
+        subject: repo.id.to_string(),
+        name: "Crab Actions".into(),
+    };
+    let strategy = merge::tree::Strategy {
+        method: MergeMethod::MergeCommit,
+        actor: &actor,
+        message: &format!(
+            "Test merge for pull request #{} version {}",
+            origin.number, origin.version
+        ),
+        seconds: 0,
+        allow_empty_rebase: false,
+    };
+    match merge::build_merge_plan(
+        &git,
+        &server.cancellation,
+        statuses::parse_oid(&origin.base_oid)?,
+        statuses::parse_oid(&origin.head_oid)?,
+        strategy,
+        None,
+    )
+    .await
+    {
+        Ok(plan) => Ok(Some(plan)),
+        Err(Error::MergeConflict) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) use candidate::authorize_merge_candidate;
 mod codeowners;
 pub(crate) use branch_update::authorize_branch_update;

@@ -28,6 +28,7 @@ pub(crate) struct Push {
 
 #[derive(Clone)]
 pub(crate) struct Policy {
+    pub on_pull_request: bool,
     pub repository: Uuid,
     pub epoch: u32,
     pub reference: String,
@@ -38,7 +39,8 @@ pub(crate) struct Policy {
 
 impl Policy {
     fn matches(&self, push: &Push, now: i64) -> bool {
-        self.repository == push.binding.repository
+        !self.on_pull_request
+            && self.repository == push.binding.repository
             && self.epoch == push.binding.owner_epoch
             && self.reference == push.reference
             && self.path == push.path
@@ -61,7 +63,7 @@ pub(in crate::cells::repository) fn reserve(ctx: &mut Transaction<'_>, push: &Pu
     let binding = &push.binding;
     if !ctx
         .executor
-        .and_then(|host| host.push_policy())
+        .and_then(|host| host.automatic_policy())
         .is_some_and(|policy| policy.matches(push, ctx.now_ms()))
         || Submission::execute(ctx, binding.clone())?.is_some()
     {
@@ -128,6 +130,7 @@ pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
 pub(crate) enum Work {
     Expire(Key),
     Plan(Box<Pending>),
+    Pull(Box<pull::Pending>),
 }
 
 pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {
@@ -184,7 +187,7 @@ impl Mutation for Resolve {
                 if let (Some(workflow), Some(plan), Some(host)) =
                     (pending.workflow, plan, ctx.executor)
                     && host
-                        .push_policy()
+                        .automatic_policy()
                         .is_some_and(|p| p.matches(push, ctx.now_ms()))
                     && !plan.jobs.is_empty()
                 {
@@ -199,7 +202,7 @@ impl Mutation for Resolve {
                         push.reference.clone(),
                         push.path.clone(),
                         *plan,
-                        Some(push.origin.clone()),
+                        Trigger::Push(push.origin.clone()),
                     )?;
                     accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
                 }

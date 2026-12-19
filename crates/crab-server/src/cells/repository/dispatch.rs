@@ -43,6 +43,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::reports::Report::ID
         || id == actions::retention::Expire::ID
         || id == actions::push::Resolve::ID
+        || id == actions::pull::Resolve::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
         || id == file_commands::Reserve::ID
@@ -366,6 +367,7 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::retention::Expire::ID => {
             invoke_mutation::<actions::retention::Expire>(context, input)
         }
+        actions::pull::Resolve::ID => invoke_mutation::<actions::pull::Resolve>(context, input),
         actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),

@@ -35,7 +35,7 @@ impl Fence {
         cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if server.actions_push.is_none()
+        if server.actions_policy.is_none()
             && server.billing.is_none()
             && server.catalog().is_none_or(|catalog| catalog.is_fixture())
         {

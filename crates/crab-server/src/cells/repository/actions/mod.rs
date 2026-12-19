@@ -1,6 +1,7 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
 pub(crate) mod permits;
 pub(crate) mod publication;
+pub(crate) mod pull;
 pub(crate) mod push;
 pub(crate) mod reports;
 pub(crate) mod retention;
@@ -352,6 +353,9 @@ impl Read for Submission {
         if ctx
             .document::<push::Pending>(&push::key(binding.submission))?
             .is_some()
+            || ctx
+                .document::<pull::Pending>(&pull::key(binding.submission))?
+                .is_some()
         {
             return Ok(Some(Decision::Conflict));
         }
@@ -439,7 +443,7 @@ impl Read for History {
             last = Some(run.key.run);
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
-                "trigger":if run.push.is_some() {"push"} else {"workflow_dispatch"},
+                "trigger":run.trigger(),
                 "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
                 "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
@@ -562,8 +566,14 @@ impl Mutation for Admit {
             commit,
             transaction,
         }
-        .enqueue(ctx, workflow, reference, path, plan, None)
+        .enqueue(ctx, workflow, reference, path, plan, Trigger::Manual)
     }
+}
+
+enum Trigger {
+    Push(push::Origin),
+    Pull(pull::Origin),
+    Manual,
 }
 
 impl Admit {
@@ -574,7 +584,7 @@ impl Admit {
         reference: String,
         path: String,
         plan: crate::actions::plan::Plan,
-        push: Option<push::Origin>,
+        trigger: Trigger,
     ) -> Result<MutationResult<Decision>> {
         let Self {
             binding,
@@ -583,6 +593,11 @@ impl Admit {
         } = self;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
+        let (push, pull) = match trigger {
+            Trigger::Manual => (None, None),
+            Trigger::Push(push) => (Some(push), None),
+            Trigger::Pull(pull) => (None, Some(pull)),
+        };
         let mut run = Run {
             enrollment: None,
             key: Key {
@@ -594,6 +609,7 @@ impl Admit {
             event: binding.submission,
             source_transaction: transaction,
             push,
+            pull,
             reference,
             path,
             commit,
@@ -611,7 +627,7 @@ impl Admit {
             run.enrollment = Some(enrollment.to_owned());
             run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
         }
-        if run.push.is_some() && run.enrollment.is_none() {
+        if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
         // Only idle admission fixtures accelerate queue expiry. Enrolled
@@ -621,7 +637,7 @@ impl Admit {
             run.queue_deadline_ms = now + 45_000;
         }
         let mut check = None;
-        if run.push.is_some() {
+        if run.automatic() {
             check = native::reserve(ctx, &run)?;
             if check.is_none() {
                 run.enrollment = None;
@@ -645,7 +661,7 @@ impl Admit {
             stop: None,
             update: None,
         };
-        let receipt = if run.push.is_some() {
+        let receipt = if run.automatic() {
             format!("actions/v1/push-receipts/{}", binding.submission)
         } else {
             binding.key()
@@ -657,9 +673,9 @@ impl Admit {
                 run: run.clone(),
             },
         )?;
-        if run.push.is_some() && check.is_none() {
+        if run.automatic() && check.is_none() {
             // Preserve a visible admission failure without displacing another
-            // group owner, delivering work or leaving the push charged.
+            // group owner, delivering work or leaving the event charged.
             let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
             ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
             entry.pending = false;
@@ -718,6 +734,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
         .into_iter()
         .chain(retention::next(ctx)?)
         .chain(push::next(ctx)?)
+        .chain(pull::next(ctx)?)
         .chain(reports::next(ctx)?)
         .map(|(at, _)| at)
         .min())

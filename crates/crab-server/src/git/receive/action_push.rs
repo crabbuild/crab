@@ -33,10 +33,11 @@ pub(super) fn capture(
     updates: &[RefUpdate],
     plan: &str,
 ) -> Result<Option<Box<Push>>> {
-    let Some(policy) = &server.actions_push else {
+    let Some(policy) = &server.actions_policy else {
         return Ok(None);
     };
-    if repo.id != policy.repository
+    if policy.on_pull_request
+        || repo.id != policy.repository
         || repo.ownership_epoch != policy.epoch
         || principal.import_grant().is_some()
         || !matches!(

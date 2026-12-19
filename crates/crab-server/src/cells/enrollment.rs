@@ -32,6 +32,8 @@ struct TrustedBranch {
     path: String,
     #[serde(default)]
     on_push: bool,
+    #[serde(default)]
+    on_pull_request: bool,
 }
 
 impl Approval {
@@ -39,7 +41,8 @@ impl Approval {
         match (&self.commit, &self.trusted_branch) {
             (Some(commit), None) => hex(commit, 40),
             (None, Some(branch)) => {
-                branch.reference.starts_with("refs/heads/")
+                !(branch.on_push && branch.on_pull_request)
+                    && branch.reference.starts_with("refs/heads/")
                     && crab_git::validate_push_refname(&branch.reference).is_ok()
                     && branch
                         .path
@@ -54,10 +57,16 @@ impl Approval {
         // A branch grant deliberately trusts the code at successive tips.
         // Match the captured full ref, never a prefix or a live branch lookup.
         match (&self.commit, &self.trusted_branch) {
-            (Some(commit), None) => run.push.is_none() && run.commit == *commit,
+            (Some(commit), None) => !run.automatic() && run.commit == *commit,
             (None, Some(branch)) => {
                 run.push.is_some() == branch.on_push
-                    && run.reference == branch.reference
+                    && run.pull.is_some() == branch.on_pull_request
+                    && match &run.pull {
+                        Some(pull) => {
+                            pull.base_ref == branch.reference && run.reference == pull.reference()
+                        }
+                        None => run.reference == branch.reference,
+                    }
                     && run.path == branch.path
                     && hex(&run.commit, 40)
             }
@@ -212,13 +221,14 @@ impl Enrollment {
         })
     }
 
-    pub fn push_policy(&self) -> Option<super::repository::actions::push::Policy> {
+    pub fn automatic_policy(&self) -> Option<super::repository::actions::push::Policy> {
         let branch = self
             .approval
             .trusted_branch
             .as_ref()
-            .filter(|b| b.on_push)?;
+            .filter(|b| b.on_push || b.on_pull_request)?;
         Some(super::repository::actions::push::Policy {
+            on_pull_request: branch.on_pull_request,
             repository: self.approval.repository,
             epoch: self.approval.owner_epoch,
             reference: branch.reference.clone(),
