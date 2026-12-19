@@ -9,7 +9,7 @@ the reader. Require all three gates for a general-purpose team warehouse.
 For implemented limits see [native distributed execution](iceberg-query.md#native-distributed-execution).
 This proposal extends the [query design](iceberg-query.md),
 [table contract](iceberg-tables.md) and [format qualification plan](iceberg-parity.md).
-The first two sections report before and after measurements. The remaining
+The opening sections report before and after measurements. The numbered
 sections propose acceptance criteria for a target deployment.
 
 ## What failed on small inputs
@@ -56,15 +56,39 @@ The first fixture attempt hit the PyIceberg writer's three-second multipart
 timeout. A fresh run used a 60-second writer timeout. No server deadline
 was relaxed.
 
-The implementation still caps aggregate reads at 1 GiB per task per input
-and a maximum of 16 scalar slots. The five-host test proves placement beyond
-four participants. Production throughput at 8 and 16 hosts, a full 1 TiB
-physical scan, delete-heavy planning, larger shuffles and table upkeep under
-continuous writes remain open gates.
+## Larger scan, shuffle, delete and maintenance trials
+
+These follow-up tests used the same local debug environment. The
+[reproduction steps](iceberg-query.md#large-manifest-and-distributed-read-checks)
+include an opt-in ten-host scan and the extended three-host fixture.
+
+| Trial | Observation |
+| --- | --- |
+| Ten hosts, 270 distinct keys, 1,080 groups | 2,264,924,160 rows and a sum of 2,374,943,983,534,080. The query reported 18,429,714,000 bytes in 1,620 logical reads, 972 remote groups, nine remote tasks, zero replays and a 17,048,872-byte peak encoded window. It took 8.674 seconds. |
+| Three hosts, four groups, 3,145,728 rows | Two remote mappers and two remote reducers. Exact counts and sums with 6,408 bytes of raw mapper IPC and 2,943 checkpoint bytes. Three data reads. The raw key column alone would have taken 24 MiB before IPC framing. |
+| Eight appends with reads pinned to the preceding commit | All nine checks including the final head returned exact groups. Each used two remote reducers with zero replays. |
+| Three hosts, 1,025 identity partitions and 100,001 global equality keys | 512 surviving odd values with sum 262,144. Across the fleet 4,109 reads fetched 4,456,589 bytes. All three hosts repeated delete planning. |
+| Versioned v2 fixture, three successive snapshots with one new manifest each | The third append used two metadata GETs and seven HEADs including inventory. A cold verification used six GETs and three HEADs. The incremental walk passed after evicting individual projections. Same-size manifest corruption and a missing retained file were rejected. |
+| Two scheduled compactions | 130 files became three, then one. All 130 row values matched after both passes. The test reconfigured the schedule between passes. |
+| Repository GC with a tagged file and an active upload | The writer fence blocked the first attempt. Three subsequent sweeps removed one, one and zero objects after aging the next orphan. The tagged row and the active table's upload survived. |
+
+The ten-host fixture uses distinct object keys sharing one immutable Parquet
+buffer in memory. Each task fetches and decodes its assigned columns. The
+reported bytes measure logical reads and exclude manifest I/O. They do not
+measure cold storage throughput or the size of a unique resident dataset.
+
+Distributed scalar tasks now admit 2 GiB each, up to 32 GiB for 16 slots
+before retries. The 45-second job deadline still applies. Map-side grouping
+reduces low-cardinality exchange but leaves a four-way, bounded Cell shuffle
+for raw joins and high-cardinality keys. Duplicate delete reads remain costly.
+V2 history receipts avoid merging the unchanged prefix again, while the
+number of HEADs and the inventory still grow with history. The current
+compactor can fall behind continuous writes and GC still requires table
+inactivity. These results do not satisfy the 1 TiB or 24-hour gates below.
 
 ## 1. Scale snapshot planning, execution and table upkeep
 
-**Baseline.** At 256 MiB per file, 100 GiB needs 400 files and
+**Original baseline.** At 256 MiB per file, 100 GiB needs 400 files and
 1 TiB needs 4,096. Even 512 MiB files exceed the 1,024-entry ceiling at 1 TiB.
 [Manifest selection](../../../crates/crab-server/src/iceberg/dependencies/mod.rs)
 also caps manifest descriptors before pruning and allows 4 MiB per manifest

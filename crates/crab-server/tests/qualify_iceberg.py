@@ -1041,7 +1041,7 @@ def spark_equality_upgrade(spark, jobs):
     print("Spark equality upgrade, newer matching insert, vector, sorted rewrite and time travel passed", flush=True)
 
 
-def equality_fixture(tables, name="equality"):
+def equality_fixture(tables, name="equality", *, existing=None, keys=(1,)):
     import pyarrow.parquet as pq
     from pyiceberg.manifest import (
         DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestEntryStatus,
@@ -1070,8 +1070,10 @@ def equality_fixture(tables, name="equality"):
             data_file = data.model_copy(update={"field_type": StructType(*fields)})
             return Schema(*(data_file if field == data else field for field in schema.fields))
 
-    table = tables.create_table(f"qualification.{name}", schema=SCHEMA)
-    table.append(rows(0, 1, 2, 3))
+    table = existing
+    if table is None:
+        table = tables.create_table(f"qualification.{name}", schema=SCHEMA)
+        table.append(rows(0, 1, 2, 3))
     previous = table.current_snapshot()
     sequence = previous.sequence_number + 1
     snapshot = previous.snapshot_id ^ 1
@@ -1079,15 +1081,17 @@ def equality_fixture(tables, name="equality"):
     field_id = table.schema().find_field("id").field_id
     schema = pa.schema([pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": str(field_id).encode()})])
     output = pa.BufferOutputStream()
-    pq.write_table(pa.table({"id": [1]}, schema=schema), output)
+    pq.write_table(pa.table({"id": keys}, schema=schema), output)
     delete = output.getvalue().to_pybytes()
     delete_path = f"{location}/data/equality.parquet"
     data_file = DataFile.from_args(
         _table_format_version=2, content=DataFileContent.EQUALITY_DELETES, file_path=delete_path,
-        file_format=FileFormat.PARQUET, partition=Record(), record_count=1, file_size_in_bytes=len(delete),
+        file_format=FileFormat.PARQUET, partition=Record(), record_count=len(keys), file_size_in_bytes=len(delete),
         equality_ids=[field_id],
     )
-    writer = EqualityWriter(table.spec(), table.schema(), table.io.new_output(
+    # Spec zero is unpartitioned, so the predicate also applies to data
+    # written after adding an identity partition.
+    writer = EqualityWriter(table.specs()[0], table.schema(), table.io.new_output(
         f"{location}/metadata/equality.avro"), snapshot, "null")
     with writer:
         writer.add(ManifestEntry.from_args(
@@ -1109,7 +1113,11 @@ def equality_fixture(tables, name="equality"):
         ],
     }
     missing = catalog_http(route, commit)
-    assert missing.status_code == 400 and delete_path in missing.text, missing.text
+    assert missing.status_code == 400, missing.text
+    if existing is None:
+        assert delete_path in missing.text, missing.text
+    else:
+        assert "Missing Iceberg table dependency" in missing.text, missing.text
     assert tables.load_table(f"qualification.{name}").current_snapshot().snapshot_id == previous.snapshot_id
     with table.io.new_output(delete_path).create() as file:
         file.write(delete)
@@ -1121,7 +1129,11 @@ def equality_fixture(tables, name="equality"):
             "statistics-path": statistics_path, "file-size-in-bytes": 64,
             "file-footer-size-in-bytes": 32, "blob-metadata": []},
     }]})
-    assert missing.status_code == 400 and statistics_path in missing.text, missing.text
+    assert missing.status_code == 400, missing.text
+    if existing is None:
+        assert statistics_path in missing.text, missing.text
+    else:
+        assert "Missing Iceberg table dependency" in missing.text, missing.text
 
 
 def check_page_upgrade(tables, name, schema, data, corrupt_at=None):
@@ -1401,8 +1413,13 @@ def native_scale(tables):
             "x-csrf-token": session.get(f"{SERVER}/api/session").json()["csrf"],
         }
 
-        def query(sql, *names):
-            commit = session.get(endpoint, params={"rev": "dev"}).json()["commit"]
+        def head():
+            response = session.get(endpoint, params={"rev": "dev"}, timeout=60)
+            response.raise_for_status()
+            return response.json()["commit"]
+
+        def query(sql, *names, commit=None):
+            commit = commit or head()
             inputs = [dict(alias=alias, namespace=["qualification"], table=name)
                       for alias, name in zip(("a", "b"), names)]
             start = time.monotonic()
@@ -1423,6 +1440,34 @@ def native_scale(tables):
         assert result == [{"id": 7}] and scan["reads"] == 1
         result, scan = query("SELECT SUM(id) AS s FROM a", "fragmented")
         assert result == [{"s": 524800}] and scan["reads"] == 1025
+
+        equality_fixture(tables, "fragmented", existing=fragmented, keys=range(0, 200002, 2))
+        result, scan = query("SELECT COUNT(*) AS n, SUM(id) AS s FROM a", "fragmented")
+        assert result == [{"n": 512, "s": 512 * 512}], result
+        assert scan["selected_files"] == 1025 and scan["remote_tasks"] == 2
+
+        grouped = tables.create_table("qualification.grouped", schema=SCHEMA)
+        for _ in range(3):
+            grouped.append(pa.table({"id": [0, 1, 2, 3] * 262144}))
+        def check_grouped(commit, per_key):
+            sql = "SELECT COUNT(*) AS n, id AS k, SUM(id) AS s FROM a GROUP BY id"
+            result, scan = query(sql, "grouped", commit=commit)
+            assert sorted(result, key=lambda row: row["k"]) == [
+                {"k": i, "n": per_key, "s": i * per_key} for i in range(4)
+            ], result
+            assert scan["remote_reducers"] == 2 and scan["task_replays"] == 0
+            assert 0 < scan["exchange_bytes"] < 64 * 1024
+
+        # A query submitted against the previous head must never include the
+        # concurrent append, even if publication wins the race with planning.
+        per_key = 3 * 262144
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            for _ in range(8):
+                pinned = pool.submit(check_grouped, head(), per_key)
+                grouped.append(pa.table({"id": [0, 1, 2, 3] * 4096}))
+                pinned.result()
+                per_key += 4096
+        check_grouped(head(), per_key)
 
         dimension = tables.create_table("qualification.dimension", schema=SCHEMA)
         dimension.append(rows(8))
