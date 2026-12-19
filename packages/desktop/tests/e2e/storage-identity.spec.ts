@@ -611,7 +611,6 @@ test("saved local storage identity survives a cold app restart without ambient c
     page = await application.firstWindow();
     const handle = await call(page, "open_local", { repo_id: "after-restart", path: fixture.repositories[0] });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source: fixture.repositories[0] });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="cold.safetensors"]').click();
     await expect(page.getByText(fixture.cold_payloads[0].marker, { exact: false }).first()).toBeVisible();
     const content = await call(page, "read_bytes", { repo_id: "after-restart", path: "cold.safetensors", max_bytes: fixture.cold_payloads[0].size + 1 });

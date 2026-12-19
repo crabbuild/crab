@@ -33,7 +33,6 @@ for (const kind of ["HTML", "SVG"] as const) test(`saved notebook ${kind} output
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "notebook-output", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="analysis.ipynb"]').click();
     await expect(page.getByRole("button", { name: "Connect Kernel", exact: true })).toBeVisible();
     await expect.poll(async () => (await Promise.all(page.frames().map(frame => frame.evaluate(() => (document.querySelector("#saved-output-probe") as HTMLImageElement | null)?.complete === true).catch(() => false)))).some(Boolean)).toBe(true);

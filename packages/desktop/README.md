@@ -1,8 +1,8 @@
 # Crab Desktop v2
 
-Crab Desktop is an Electron app. Its Rust sidecar, `crab-desktop-agent`,
-handles repository operations. The app ships with a matching CLI, Git remote
-helper and NFS helper. A CLI on `PATH` cannot override the bundle.
+Crab Desktop includes Git, Git LFS, the Crab CLI, Git remote helper, NFS helper and
+agent. Local repository operations use these tools even if another Git is on
+your PATH. Desktop does not install them system-wide.
 
 ![Electron passes requests to the Rust agent. Local history uses Git, remote reads use SDK snapshots, and writes and workflow runs use the bundled CLI.](../../diagram/crab-desktop/runtime.svg)
 
@@ -15,6 +15,9 @@ start at the [agent request dispatcher](agent/src/main.rs).
 | Task | Guide |
 | --- | --- |
 | Browse, compare or run a notebook | [Workspace](docs/workspace.md) |
+| Clone, sync and hydrate | [Crab Server as a Git remote](docs/workspace.md#crab-server-as-a-git-remote) |
+| Launch a CLI agent | [Terminal](docs/workspace.md#terminal) |
+| Find Git sources and licenses | [Bundled Git](docs/native-build.md#bundled-git-and-licenses) |
 | Add storage credentials | [Storage connections](docs/storage-connections.md) |
 | Edit or run a pipeline | [Data workflows](docs/workspace.md#data-workflows) |
 | Package, sign or update the app | [Native build and installers](docs/native-build.md) |
@@ -22,15 +25,15 @@ start at the [agent request dispatcher](agent/src/main.rs).
 
 ## Build
 
-Build on the target OS and architecture. The desktop CLI includes NFS,
-provider and workflow features. It runs without a FUSE driver.
+Build on the target OS and architecture in a path without spaces. The desktop
+CLI includes NFS, provider and workflow features. It runs without a FUSE driver.
 
 | Requirement | Version or tools |
 | --- | --- |
 | Build | Node 22.12+ within 22.x, npm, Rust 1.97+, Git and a native C/C++ toolchain |
 | Runtime | Electron 45 with Node 24. Electron downloads on first use. |
 | macOS | 13 or later. Installation rebuilds node-pty so the spawn helper is executable. |
-| Windows CI | Visual Studio 2022 with the C++ desktop workload |
+| Windows CI | Visual Studio 2022 with the C++ desktop workload and MSYS2 UCRT64 |
 
 The [native build script](scripts/build-native.mjs) expects an absolute,
 external Cargo output directory per checkout. On macOS, mount Workspace

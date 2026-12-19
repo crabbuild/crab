@@ -346,7 +346,12 @@ impl Materialization<'_> {
                 .work_dir
                 .as_deref()
                 .ok_or_else(|| AgentError::Other("File transfers require a working tree".into()))?;
-            super::local_filters::configure(root, scope.options()).await?;
+            super::local_filters::prepare_transfer(
+                root,
+                scope,
+                matches!(self.direction, Direction::Hydrate),
+            )
+            .await?;
             scope.check()?;
             work.await
         };

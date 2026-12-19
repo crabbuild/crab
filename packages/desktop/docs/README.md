@@ -13,7 +13,6 @@ native tools, platform requirements and the first development launch.
 | Open a remote repository | [Storage connections](storage-connections.md) | [IPC protocol](architecture/ipc-protocol.md) and [Rust agent](architecture/agent-sidecar.md) |
 | Run a terminal | [Terminal guide](guides/terminal.md) | [Terminal subsystem](architecture/terminal-subsystem.md) and [PTY daemon](pty-daemon.md) |
 | Work over SSH | [Remote guide](guides/ssh-remote.md) | [SSH subsystem](architecture/ssh-subsystem.md) |
-| Run an agent task | [Orchestrator](guides/orchestrator.md) | [Task orchestration](architecture/orchestrator-system.md) and [teams](architecture/agent-teams.md) |
 | Build an installer | [Native build](native-build.md) | [Packaging](architecture/build-and-packaging.md) |
 
 ## Find a feature

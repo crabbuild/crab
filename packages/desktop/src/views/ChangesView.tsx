@@ -31,7 +31,6 @@ import { Panel, PanelGroup } from "react-resizable-panels";
 import { useSessionScroll } from "../hooks/useSessionScroll";
 
 import { BatchActionBar } from "../components/BatchActionBar";
-import { CommitReadiness } from "../components/CommitReadiness";
 import { ConfirmDiscardDialog } from "../components/ConfirmDiscardDialog";
 import { ContextMenu, MenuItemDef } from "../components/ContextMenu";
 import { InlinePatchDiff } from "../components/InlinePatchDiff";
@@ -307,17 +306,6 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     [workTreePatch, cachedPatch, entries],
   );
 
-  // Derive whether anything is staged — used by the commit composer
-  // to enable/disable the Commit button.
-  const hasStaged = useMemo<boolean>(() => {
-    for (const state of Object.values(fileStates)) {
-      if (state === "partial" || state === "full") return true;
-    }
-    return false;
-  }, [fileStates]);
-
-  // Paths of staged files — passed to the commit composer for
-  // notebook detection.
   const stagedPaths = useMemo<string[]>(() => {
     const paths: string[] = [];
     for (const [path, state] of Object.entries(fileStates)) {
@@ -326,7 +314,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     return paths;
   }, [fileStates]);
 
-  // --- ViewToolbar + ContextMenu state ---
+  const hasStaged = stagedPaths.length > 0;
 
   // Context menu state for right-click on file items.
   const [contextMenu, setContextMenu] = useState<{
@@ -825,15 +813,6 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     return () => window.removeEventListener("keydown", handler);
   }, [multiSelected.size, clearMultiSelect, batchStage, batchUnstage, batchDiscard]);
 
-  // Staged file count for readiness indicator
-  const stagedFileCount = useMemo(() => {
-    let count = 0;
-    for (const state of Object.values(fileStates)) {
-      if (state === "partial" || state === "full") count++;
-    }
-    return count;
-  }, [fileStates]);
-
   // Summary counts at the top — mirrors the VS Code SCM view.
   const summary = useMemo(() => {
     const s = { modified: 0, added: 0, deleted: 0, untracked: 0, renamed: 0, other: 0 };
@@ -906,10 +885,53 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
         icon={GitPullRequestArrow}
         actions={toolbarActions}
         onAction={handleToolbarAction}
-      />
-      <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-2 text-[11px] text-muted-foreground">
-        <div className="flex items-center gap-3">
-          <GitPullRequestArrow size={12} />
+        trailing={
+          <div className="flex items-center gap-2">
+            <ToggleGroup
+              type="single"
+              value={mode}
+              onValueChange={(value) => {
+                if (value) setMode(value as typeof mode);
+              }}
+              aria-label="View mode"
+              className="gap-0 overflow-hidden rounded border border-border"
+            >
+              <ToggleGroupItem
+                value={"zones"}
+                className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
+                aria-label={"Zones" + " view"}
+              >
+                {<Layers size={11} />}Zones
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value={"list"}
+                className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
+                aria-label={"List" + " view"}
+              >
+                {<List size={11} />}List
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value={"tree"}
+                className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
+                aria-label={"Tree" + " view"}
+              >
+                {<FolderTree size={11} />}Tree
+              </ToggleGroupItem>
+            </ToggleGroup>
+            <Button
+              variant="ghost"
+              size="compact"
+              type="button"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={refreshStatus}
+              title="Refresh"
+            >
+              <RefreshCw size={11} />
+            </Button>
+          </div>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           {entries ? (
             <span>
               <strong className="text-foreground">{entries.length}</strong>{" "}
@@ -945,50 +967,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <ToggleGroup
-            type="single"
-            value={mode}
-            onValueChange={(value) => {
-              if (value) setMode(value as typeof mode);
-            }}
-            aria-label="View mode"
-            className="gap-0 overflow-hidden rounded border border-border"
-          >
-            <ToggleGroupItem
-              value={"zones"}
-              className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
-              aria-label={"Zones" + " view"}
-            >
-              {<Layers size={11} />}Zones
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value={"list"}
-              className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
-              aria-label={"List" + " view"}
-            >
-              {<List size={11} />}List
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value={"tree"}
-              className="h-6 min-w-0 gap-1 rounded-none px-2 text-[11px]"
-              aria-label={"Tree" + " view"}
-            >
-              {<FolderTree size={11} />}Tree
-            </ToggleGroupItem>
-          </ToggleGroup>
-          <Button
-            variant="ghost"
-            size="compact"
-            type="button"
-            className="text-muted-foreground hover:text-foreground"
-            onClick={refreshStatus}
-            title="Refresh"
-          >
-            <RefreshCw size={11} />
-          </Button>
-        </div>
-      </div>
+      </ViewToolbar>
 
       <div className="min-h-0 flex-1">
         <PanelGroup direction="horizontal" className="h-full">
@@ -1067,15 +1046,8 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
                 />
               )}
             </div>
-            {/* Commit readiness indicator */}
-            <CommitReadiness
-              stagedCount={stagedFileCount}
-              hasMessage={true}
-              ready={hasStaged}
-            />
             <CommitComposer
               repo={repo}
-              hasStaged={hasStaged}
               stagedPaths={stagedPaths}
               onCommitSuccess={onCommitSuccess}
             />

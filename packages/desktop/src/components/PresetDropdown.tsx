@@ -26,8 +26,8 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactElement } from "react";
-import type { DetectedAgent } from "../../electron/orchestrator-adapters";
+import { useEffect, useState, type ReactElement } from "react";
+import type { DetectedAgent } from "../../electron/terminal-agent-command";
 import { publishToast } from "../lib/toasts";
 import {
   createPresetManager,
@@ -35,7 +35,6 @@ import {
   type StartupCommand,
   type SubOption,
 } from "../lib/terminal-presets";
-import { AgentIcon, agentAccentColor } from "./orchestrator/AgentIcon";
 
 interface PresetActions {
   onSelect: (command: StartupCommand) => void;
@@ -83,7 +82,6 @@ export function TerminalPresetMenu({
   const [commands, setCommands] = useState(() => createPresetManager().getAll());
   const [catalog, setCatalog] = useState<{ agents: DetectedAgent[]; loading: boolean; error?: string }>({ agents: [], loading: true });
   const [probeRevision, setProbeRevision] = useState(0);
-  const lastProbeRevision = useRef(0);
   const grouped = {
     builtin: availableAgentPresets(commands, catalog.agents),
     custom: commands.filter(command => command.category === "custom" && command.visible),
@@ -94,23 +92,21 @@ export function TerminalPresetMenu({
   useEffect(() => {
     if (!open) return;
     let active = true;
-    const force = lastProbeRevision.current !== probeRevision;
-    lastProbeRevision.current = probeRevision;
     setCatalog({ agents: [], loading: true });
     // These presets spawn local shells in both the pane and top bar. Remote
     // repository detection must not advertise a server CLI for a local launch.
     void (async () => {
       try {
-        const result = await window.crab.orchestrator.detectAgents({ force });
-        if (!result.success) throw new Error(result.error ?? "Agent detection failed");
-        if (active) setCatalog({ agents: result.agents ?? [], loading: false });
+        const agents = await window.crab.termAgentList();
+        if (active) setCatalog({ agents, loading: false });
       } catch (error) {
         if (active) setCatalog({ agents: [], loading: false, error: error instanceof Error ? error.message : String(error) });
       }
     })();
     return () => { active = false; };
   }, [open, probeRevision]);
-    function edit(command?: StartupCommand) {
+
+  function edit(command?: StartupCommand) {
     setErrors([]);
     setForm({
       id: command?.id,
@@ -123,11 +119,13 @@ export function TerminalPresetMenu({
     });
   }
 
-  async function launch(command: StartupCommand) {
+  async function launch(command: StartupCommand, value?: string) {
     setOpen(false);
     try {
       if (!command.agentType) { onSelect(command); return; }
-      const prepared = await window.crab.termAgentCommand(command.agentType, command.command);
+      const args = command.command.trim().split(/\s+/).slice(1);
+      if (value !== undefined) args.push(value);
+      const prepared = await window.crab.termAgentCommand(command.agentType, args);
       onSelect({ ...command, command: prepared.command, env: { ...command.env, ...prepared.env } });
     } catch (error) {
       publishToast({ kind: "error", title: "Cannot launch agent CLI", body: error instanceof Error ? error.message : String(error) });
@@ -141,9 +139,9 @@ export function TerminalPresetMenu({
   ) {
     launch({
       ...parent,
-      name: `${parent.name} · ${option.label}${value ? ` · ${value}` : ""}`,
-      command: option.command + (value ?? ""),
-    });
+      name: `${parent.name} · ${option.label}`,
+      command: option.command,
+    }, value);
   }
 
   async function customValue(parent: StartupCommand, option: SubOption) {
@@ -180,16 +178,15 @@ export function TerminalPresetMenu({
     }
     const env: Record<string, string> = {};
     for (const line of form.env.split("\n")) {
-        const separator = line.indexOf("=");
-        if (separator > 0)
-        env[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
-        }
+      const separator = line.indexOf("=");
+      if (separator > 0) env[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
+    }
     const command = {
-        name: form.name,
-        command: form.command,
-        cwd: form.cwd || undefined,
-        env: Object.keys(env).length ? env : undefined,
-      };
+      name: form.name,
+      command: form.command,
+      cwd: form.cwd || undefined,
+      env: Object.keys(env).length ? env : undefined,
+    };
     if (form.id) manager.updateCustom(form.id, command);
     else manager.addCustom({ ...command, visible: true });
     setForm(null);
@@ -223,11 +220,7 @@ export function TerminalPresetMenu({
               preset.subOptions?.length ? (
                 <DropdownMenuSub key={preset.agentType}>
                   <DropdownMenuSubTrigger>
-                    <AgentIcon
-                      agentName={preset.icon}
-                      size={13}
-                      className={agentAccentColor(preset.icon)}
-                    />
+                    <Terminal size={13} />
                     {preset.name}
                   </DropdownMenuSubTrigger>
                   <DropdownMenuPortal>
@@ -303,11 +296,7 @@ export function TerminalPresetMenu({
                   key={preset.agentType}
                   onSelect={() => launch(preset)}
                 >
-                  <AgentIcon
-                    agentName={preset.icon}
-                    size={13}
-                    className={agentAccentColor(preset.icon)}
-                  />
+                  <Terminal size={13} />
                   {preset.name}
                 </DropdownMenuItem>
               ),
@@ -425,7 +414,7 @@ export function TerminalPresetMenu({
                 />
               </label>
               <label className="grid gap-1 text-xs">
-                Environment variables (KEY=VALUE per line)
+                Environment variables (KEY=VALUE per line, saved locally as plain text)
                 <Textarea
                   rows={3}
                   value={form.env}
@@ -440,8 +429,7 @@ export function TerminalPresetMenu({
                 </p>
               )}
               <div className="flex justify-end gap-2">
-                <Button type="button"
-        onClick={() => setForm(null)}>
+                <Button type="button" onClick={() => setForm(null)}>
                   Cancel
                 </Button>
                 <Button variant="default" type="submit">

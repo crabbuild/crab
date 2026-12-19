@@ -36,11 +36,6 @@ pub(crate) async fn current_branch_ref(work_dir: &Path) -> Result<Option<String>
     symbolic_head(work_dir, &["symbolic-ref", "-q", "HEAD"]).await
 }
 
-#[cfg(unix)]
-pub(crate) async fn current_direct_branch_ref(work_dir: &Path) -> Result<Option<String>> {
-    symbolic_head(work_dir, &["symbolic-ref", "-q", "--no-recurse", "HEAD"]).await
-}
-
 async fn symbolic_head(work_dir: &Path, args: &[&str]) -> Result<Option<String>> {
     let output = git_output(work_dir, args).await?;
     if output.status == 1 {
@@ -55,7 +50,7 @@ async fn symbolic_head(work_dir: &Path, args: &[&str]) -> Result<Option<String>>
     Ok(Some(output.stdout.trim().to_owned()))
 }
 
-pub(crate) async fn require_direct_branch(work_dir: &Path, branch_ref: &str) -> Result<()> {
+async fn require_direct_branch(work_dir: &Path, branch_ref: &str) -> Result<()> {
     let output = git_output(
         work_dir,
         &["symbolic-ref", "-q", "--no-recurse", branch_ref],
@@ -64,9 +59,9 @@ pub(crate) async fn require_direct_branch(work_dir: &Path, branch_ref: &str) -> 
     match output.status {
         1 => Ok(()),
         0 => Err(AgentError::Managed {
-            kind: "task_apply_target".into(),
-            message: format!("Apply target '{branch_ref}' is a symbolic branch ref"),
-            remediation: "Restore the original direct branch before applying changes".into(),
+            kind: "merge_target".into(),
+            message: format!("Merge target '{branch_ref}' is a symbolic branch ref"),
+            remediation: "Restore the original direct branch before merging changes".into(),
             source: None,
         }),
         status => Err(AgentError::Cli {
@@ -76,7 +71,7 @@ pub(crate) async fn require_direct_branch(work_dir: &Path, branch_ref: &str) -> 
     }
 }
 
-pub(crate) async fn exact_branch_oid(work_dir: &Path, branch_ref: &str) -> Result<String> {
+async fn exact_branch_oid(work_dir: &Path, branch_ref: &str) -> Result<String> {
     Ok(git_stdout(
         work_dir,
         &["show-ref", "--verify", "--hash", "--", branch_ref],
@@ -86,17 +81,7 @@ pub(crate) async fn exact_branch_oid(work_dir: &Path, branch_ref: &str) -> Resul
     .to_owned())
 }
 
-pub(crate) async fn branch_contains(
-    work_dir: &Path,
-    branch_ref: &str,
-    source: &str,
-) -> Result<bool> {
-    require_direct_branch(work_dir, branch_ref).await?;
-    let target = exact_branch_oid(work_dir, branch_ref).await?;
-    is_ancestor(work_dir, source, &target).await
-}
-
-pub(crate) async fn is_ancestor(work_dir: &Path, source: &str, target: &str) -> Result<bool> {
+async fn is_ancestor(work_dir: &Path, source: &str, target: &str) -> Result<bool> {
     let ancestry = git_output(work_dir, &["merge-base", "--is-ancestor", source, target]).await?;
     match ancestry.status {
         0 => Ok(true),
@@ -228,89 +213,23 @@ async fn publish_inactive_ref(
         work_dir,
         &format!("option no-deref\n{edit}"),
         message,
-        true,
         async || {
             // Git compares the old OID of a symbolic ref through its referent.
             // Inspect the ref after prepare has locked its exact name.
             require_direct_branch(work_dir, target_ref).await?;
-            #[cfg(unix)]
-            crate::git_active_apply::require_available(work_dir).await?;
             Ok(!branch_is_checked_out(work_dir, target_ref).await?)
         },
     )
     .await
 }
 
-#[cfg(unix)]
-pub(crate) async fn publish_active_ref(
-    work_dir: &Path,
-    target_ref: &str,
-    old: &str,
-    next: &str,
-    message: &str,
-) -> Result<bool> {
-    let edit = format!("update HEAD {next} {old}\nupdate ORIG_HEAD {old}");
-    ref_transaction(work_dir, &edit, message, true, async || {
-        active_target_matches(work_dir, target_ref).await
-    })
-    .await
-}
-
-#[cfg(unix)]
-pub(crate) async fn with_verified_active_ref(
-    work_dir: &Path,
-    target_ref: &str,
-    oid: &str,
-    reconcile: impl AsyncFnOnce() -> Result<()>,
-) -> Result<bool> {
-    // A verify-only transaction locks HEAD and its referent. Reconciliation
-    // repairs the index of an existing commit and must not replay ref hooks.
-    let edit = format!("verify HEAD {oid}");
-    ref_transaction(
-        work_dir,
-        &edit,
-        "Reconcile interrupted Apply",
-        false,
-        async || {
-            if !active_target_matches(work_dir, target_ref).await? {
-                return Ok(false);
-            }
-            reconcile().await?;
-            Ok(true)
-        },
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn active_target_matches(work_dir: &Path, target_ref: &str) -> Result<bool> {
-    // Verify the symbolic name under the locks because branches can share an OID.
-    if current_direct_branch_ref(work_dir).await?.as_deref() != Some(target_ref) {
-        return Ok(false);
-    }
-    match require_direct_branch(work_dir, target_ref).await {
-        Ok(()) => Ok(true),
-        Err(AgentError::Managed { .. }) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 async fn ref_transaction(
     work_dir: &Path,
     edit: &str,
     message: &str,
-    run_hooks: bool,
     validate: impl AsyncFnOnce() -> Result<bool>,
 ) -> Result<bool> {
     let mut command = crate::shellout::git_command()?;
-    if !run_hooks {
-        command.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "hook.reference-transaction.enabled=false",
-        ]);
-    }
     command
         .args(["update-ref", "--stdin", "-m", message])
         .current_dir(work_dir)
@@ -430,7 +349,7 @@ impl GitOutput {
 
 async fn git_output(work_dir: &Path, args: &[&str]) -> Result<GitOutput> {
     let mut command = crate::shellout::git_command()?;
-    let output = crate::shellout::output(command.args(args).current_dir(work_dir)).await?;
+    let output = command.args(args).current_dir(work_dir).output().await?;
 
     Ok(GitOutput {
         status: output.status.code().unwrap_or(-1),
@@ -494,7 +413,7 @@ mod tests {
         let error = publish_inactive_ref(cwd, saved, old.trim(), Some(next.trim()), "fixture")
             .await
             .unwrap_err();
-        assert!(matches!(error, AgentError::Managed { kind, .. } if kind == "task_apply_target"));
+        assert!(matches!(error, AgentError::Managed { kind, .. } if kind == "merge_target"));
         assert_eq!(
             git_stdout(cwd, &["rev-parse", referent]).await.unwrap(),
             old

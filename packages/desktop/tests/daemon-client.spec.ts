@@ -139,7 +139,6 @@ function createClientOpts(tmpDir: string, overrides: Partial<DaemonClientOptions
     daemonEntryPath: "/fake/daemon-main.js",
     onSessionData: vi.fn(),
     onSessionExit: vi.fn(),
-    onAgentStateChange: vi.fn(),
     onDisconnected: vi.fn(),
     ...overrides,
   };
@@ -550,35 +549,6 @@ describe("DaemonClient", () => {
       await new Promise((r) => setTimeout(r, 50));
 
       expect(onSessionExit).toHaveBeenCalledWith("session-2", 42);
-
-      client.disconnect();
-      daemon.close();
-    });
-
-    it("dispatches state-changed events to onAgentStateChange callback", async () => {
-      const socketPath = path.join(tmpDir, `daemon-v${PROTOCOL_VERSION}.sock`);
-      writeTokenFile(tmpDir);
-
-      const onAgentStateChange = vi.fn();
-      const daemon = createMockDaemon(socketPath);
-      await waitForServer(daemon.server);
-
-      const client = new DaemonClient(createClientOpts(tmpDir, { onAgentStateChange }));
-      await client.ensureConnected();
-
-      await new Promise((r) => setTimeout(r, 20));
-
-      const event: DaemonEvent = {
-        type: "event",
-        event: "state-changed",
-        sessionId: "agent-1",
-        payload: { state: "working", previousState: "idle", timestamp: 1234567890 },
-      };
-      daemon.sendStreamEvent(event);
-
-      await new Promise((r) => setTimeout(r, 50));
-
-      expect(onAgentStateChange).toHaveBeenCalledWith("agent-1", "working", "idle");
 
       client.disconnect();
       daemon.close();

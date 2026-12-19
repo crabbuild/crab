@@ -269,6 +269,14 @@ contextBridge.exposeInMainWorld("crab", {
     return reply.value;
   },
   pickRepoDirectory: () => ipcRenderer.invoke("crab:dialog-open-repo"),
+  server: {
+    command: (command: import("./crab-server").ServerCommand | null) => ipcRenderer.invoke("server:command", command),
+    onCode: (show: (code: string) => void) => {
+      const handler = (_event: unknown, code: string) => show(code);
+      ipcRenderer.on("server:code", handler);
+      return () => ipcRenderer.removeListener("server:code", handler);
+    },
+  },
   pickCloneDestination: () => ipcRenderer.invoke("crab:dialog-select-destination"),
   pickWorktreePath: () => ipcRenderer.invoke("crab:dialog-pick-worktree-path"),
   pickJsonFile: (title?: string) => ipcRenderer.invoke("crab:dialog-pick-json-file", title),
@@ -312,16 +320,8 @@ contextBridge.exposeInMainWorld("crab", {
     ipcRenderer.invoke("crab:fs-open-external", fullPath),
   fsWriteFile: (repoId: string, fullPath: string, content: string, nativeSessionId: string | null) =>
     ipcRenderer.invoke("crab:fs-write-file", repoId, fullPath, content, nativeSessionId),
-  fsReadFile: (...args: [string] | [string, string, number | undefined, string | null]) =>
+  fsReadFile: (...args: [string, string, number | undefined, string | null]) =>
     ipcRenderer.invoke("crab:fs-read-file", ...args) as Promise<{ exists: boolean; content: string | null }>,
-  fsReadImage: (fullPath: string) =>
-    ipcRenderer.invoke("crab:fs-read-image", fullPath) as Promise<{
-      exists: boolean;
-      dataUrl: string | null;
-      mimeType: string | null;
-      bytes: number;
-      tooLarge?: boolean;
-    }>,
   // File system watcher
   fsWatchStart: (repoPath: string) =>
     ipcRenderer.invoke("crab:fs-watch-start", repoPath) as Promise<{ watching: boolean; path: string }>,
@@ -346,12 +346,14 @@ contextBridge.exposeInMainWorld("crab", {
   // Terminal
   //
   // New object-based API:
-  //   termSpawn({ cwd, sessionType?, shell?, env?, startupCommand?, agentMeta? })
+  //   termSpawn({ cwd, sessionType?, shell?, env?, startupCommand? })
   //   → Promise<{ id: string; resolvedSessionType: "daemon" | "in-process" }>
   //
   // Legacy positional shim (kept until all call sites migrate):
   //   termSpawn(cwd, shell?, extraEnv?, startupCommand?)
   //   → same return type
+  termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),
+  termAgentCommand: (type: string, args: string[]) => ipcRenderer.invoke("crab:term-agent-command", type, args),
   termSpawn: (
     cwdOrOpts:
       | string
@@ -362,7 +364,6 @@ contextBridge.exposeInMainWorld("crab", {
           shell?: string;
           env?: Record<string, string>;
           startupCommand?: string;
-          agentMeta?: { taskId: string; agentType: string; worktreePath: string };
         },
     shell?: string,
     extraEnv?: Record<string, string>,
@@ -379,8 +380,6 @@ contextBridge.exposeInMainWorld("crab", {
   termWrite: (id: string, data: string) => ipcRenderer.invoke("crab:term-write", id, data),
   termResize: (id: string, cols: number, rows: number) => ipcRenderer.invoke("crab:term-resize", id, cols, rows),
   termKill: (id: string) => ipcRenderer.invoke("crab:term-kill", id),
-  termAgentCommand: (agentType: string, command: string) =>
-    ipcRenderer.invoke("crab:term-agent-command", { agentType, command }) as Promise<{ command: string; env?: Record<string, string> }>,
   termListShells: () => ipcRenderer.invoke("crab:term-list-shells") as Promise<string[]>,
   termPoolHint: (cwd: string) => ipcRenderer.invoke("crab:term-pool-hint", cwd),
   termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) =>
@@ -411,13 +410,6 @@ contextBridge.exposeInMainWorld("crab", {
       rows: number;
       createdAt: number;
       lastDataAt: number;
-      agentMeta?: {
-        taskId: string;
-        agentType: string;
-        worktreePath: string;
-        activityState?: string;
-        stateChangedAt?: number;
-      };
     }>>,
   termAttachDaemonSession: (daemonSessionId: string, repoPath: string) =>
     ipcRenderer.invoke("crab:term-attach-daemon-session", { daemonSessionId, repoPath }) as Promise<{
@@ -438,13 +430,6 @@ contextBridge.exposeInMainWorld("crab", {
         rows: number;
         createdAt: number;
         lastDataAt: number;
-        agentMeta?: {
-          taskId: string;
-          agentType: string;
-          worktreePath: string;
-          activityState?: string;
-          stateChangedAt?: number;
-        };
       };
     }>,
   termKillDaemonSession: (daemonSessionId: string, repoPath: string) =>
@@ -528,23 +513,6 @@ contextBridge.exposeInMainWorld("crab", {
     ipcRenderer.invoke("crab:term-cold-restore-confirm", { sessionId, env }) as Promise<void>,
   termColdRestoreDiscard: (sessionId: string) =>
     ipcRenderer.invoke("crab:term-cold-restore-discard", { sessionId }) as Promise<void>,
-  // Agent dashboard
-  agentSessions: () =>
-    ipcRenderer.invoke("crab:agent-sessions") as Promise<Array<{
-      sessionId: string;
-      taskId: string;
-      agentType: string;
-      worktreePath: string;
-      state: string;
-      stateChangedAt: number;
-      elapsedWorkingMs: number;
-      exitCode?: number;
-    }>>,
-  onAgentStateChange: (listener: (evt: { sessionId: string; state: string; previousState: string; timestamp: number }) => void) => {
-    const handler = (_e: unknown, payload: { sessionId: string; state: string; previousState: string; timestamp: number }) => listener(payload);
-    ipcRenderer.on("crab:agent-state-changed", handler);
-    return () => { ipcRenderer.removeListener("crab:agent-state-changed", handler); };
-  },
   // Open a URL in the system browser
   openUrl: (url: string) => ipcRenderer.invoke("crab:open-url", url),
   // Jupyter kernel
@@ -995,391 +963,6 @@ contextBridge.exposeInMainWorld("crab", {
     },
   },
 
-  // ─── Orchestrator ──────────────────────────────────────────────────────
-  orchestrator: {
-    createTask: (payload: { prompt: string; agentType: string; repoPath?: string; repoId?: string; baseRef?: string; planFirst?: boolean; contextFiles?: string[]; model?: string; intelligence?: string; title?: string; worktreeMode?: "auto" | "primary" | "existing"; worktreePath?: string; skills?: string[] }) =>
-      ipcRenderer.invoke("orchestrator:create-task", {
-        prompt: payload.prompt,
-        agentType: payload.agentType,
-        repoPath: payload.repoPath ?? payload.repoId,
-        baseRef: payload.baseRef,
-        planFirst: payload.planFirst,
-        contextFiles: payload.contextFiles,
-        model: payload.model,
-        intelligence: payload.intelligence,
-        title: payload.title,
-        worktreeMode: payload.worktreeMode,
-        worktreePath: payload.worktreePath,
-        skills: payload.skills,
-      }),
-    cancelTask: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:cancel-task", { taskId }),
-    listModels: (agentType: string, cwd: string, requestId: string, taskId?: string) => ipcRenderer.invoke("orchestrator:list-models", { agentType, cwd, requestId, taskId }),
-    cancelModelDiscovery: (requestId: string) => ipcRenderer.invoke("orchestrator:cancel-model-discovery", requestId),
-    iterate: (taskId: string, feedback: string, options?: import("./orchestrator-adapters").AgentTurnOptions, messageId?: string) =>
-      ipcRenderer.invoke("orchestrator:iterate", { taskId, feedback, options, messageId }),
-    applyAll: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:apply-all", { taskId }),
-    cherryPick: (taskId: string, files: string[]) =>
-      ipcRenderer.invoke("orchestrator:cherry-pick", { taskId, files }),
-    discard: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:discard", { taskId }),
-    listTasks: (payload?: { repoPath?: string }) =>
-      ipcRenderer.invoke("orchestrator:list-tasks", payload),
-    getDiff: (taskId: string, checkpointSha?: string, checkpointFromSha?: string) =>
-      ipcRenderer.invoke("orchestrator:get-diff", { taskId, checkpointSha, checkpointFromSha }),
-    revertFile: (taskId: string, filePath: string) =>
-      ipcRenderer.invoke("orchestrator:revert-file", { taskId, filePath }),
-    getCommits: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:get-commits", { taskId }),
-    detectAgents: (options?: { force?: boolean; cachedOnly?: boolean; repoId?: string }) =>
-      ipcRenderer.invoke("orchestrator:detect-agents", options),
-    testAgent: (agentType: string) =>
-      ipcRenderer.invoke("orchestrator:test-agent", { agentType }),
-    listRegisteredAgents: () =>
-      ipcRenderer.invoke("orchestrator:list-registered-agents"),
-    getAgentConfig: (agentType: string) =>
-      ipcRenderer.invoke("orchestrator:get-agent-config", { agentType }),
-    setAgentConfig: (agentType: string, config: unknown) =>
-      ipcRenderer.invoke("orchestrator:set-agent-config", { agentType, config }),
-    reloadManifests: () =>
-      ipcRenderer.invoke("orchestrator:reload-manifests"),
-    approvePlan: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:approve-plan", { taskId }),
-    rejectPlan: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:reject-plan", { taskId }),
-    respondApproval: (
-      taskId: string,
-      payload: {
-        requestId: string;
-        decision: string;
-        summary: string;
-        note?: string;
-      },
-    ) =>
-      ipcRenderer.invoke("orchestrator:respond-approval", { taskId, ...payload }),
-    fetchIssues: (payload: { provider: string }) =>
-      ipcRenderer.invoke("orchestrator:fetch-issues", payload),
-    pickContextFiles: () =>
-      ipcRenderer.invoke("orchestrator:pick-context-files"),
-    // Workspace scripts
-    runSetupScript: (payload: { taskId: string; repoPath: string; setupScript?: string; runScript?: string; archiveScript?: string; portRangeStart?: number; portRangeEnd?: number }) =>
-      ipcRenderer.invoke("orchestrator:run-setup-script", payload),
-    runWorkspace: (payload: { taskId: string; repoPath: string; command?: string; setupScript?: string; runScript?: string; archiveScript?: string; portRangeStart?: number; portRangeEnd?: number }) =>
-      ipcRenderer.invoke("orchestrator:run-workspace", payload),
-    stopWorkspace: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:stop-workspace", { taskId }),
-    spotlightSync: (taskId: string, repoPath: string) =>
-      ipcRenderer.invoke("orchestrator:spotlight-sync", { taskId, repoPath }),
-    spotlightRevert: (taskId: string, repoPath: string) =>
-      ipcRenderer.invoke("orchestrator:spotlight-revert", { taskId, repoPath }),
-    // Hunk-level apply / revert
-    applyHunk: (taskId: string, patch: { filePath: string; oldString: string; newString: string }) =>
-      ipcRenderer.invoke("orchestrator:apply-hunk", { taskId, patch }),
-    revertHunk: (taskId: string, patch: { filePath: string; oldString: string; newString: string }) =>
-      ipcRenderer.invoke("orchestrator:revert-hunk", { taskId, patch }),
-    // Per-turn cost breakdown
-    getTurnCosts: (workspaceId: string) =>
-      ipcRenderer.invoke("orchestrator:get-turn-costs", { workspaceId }),
-    // Most recent checkpoint (for resume prompts)
-    latestCheckpoint: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:latest-checkpoint", { taskId }),
-    // Working-tree diff vs HEAD for "Attach diff"
-    getWorktreeDiff: (payload: { taskId?: string; cwd?: string }) =>
-      ipcRenderer.invoke("orchestrator:get-worktree-diff", payload),
-    // Todos
-    addTodo: (taskId: string, text: string, source?: "user" | "agent" | "comment") =>
-      ipcRenderer.invoke("orchestrator:add-todo", { taskId, text, source }),
-    toggleTodo: (taskId: string, todoId: string) =>
-      ipcRenderer.invoke("orchestrator:toggle-todo", { taskId, todoId }),
-    removeTodo: (taskId: string, todoId: string) =>
-      ipcRenderer.invoke("orchestrator:remove-todo", { taskId, todoId }),
-    // PR Creation & Management
-    createPr: (taskId: string, title?: string, body?: string, draft?: boolean) =>
-      ipcRenderer.invoke("orchestrator:create-pr", { taskId, title, body, draft }),
-    updatePr: (taskId: string, title?: string, body?: string) =>
-      ipcRenderer.invoke("orchestrator:update-pr", { taskId, title, body }),
-    mergePr: (taskId: string, prNumber: number, method?: "merge" | "squash" | "rebase") =>
-      ipcRenderer.invoke("orchestrator:merge-pr", { taskId, prNumber, method }),
-    // Checks
-    getChecks: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:get-checks", { taskId }),
-    // Archiving
-    archiveTask: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:archive-task", { taskId }),
-    restoreTask: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:restore-task", { taskId }),
-    deletePermanently: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:delete-permanently", { taskId }),
-    // Retry
-    retryTask: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:retry-task", { taskId }),
-    // Multi-Agent
-    addAgent: (taskId: string, agentType: string, role?: string) =>
-      ipcRenderer.invoke("orchestrator:add-agent", { taskId, agentType, role }),
-    setTaskPinned: (taskId: string, pinned: boolean) =>
-      ipcRenderer.invoke("orchestrator:set-task-pinned", { taskId, pinned }),
-    pinTask: (taskId: string, pinned: boolean) =>
-      ipcRenderer.invoke("orchestrator:set-task-pinned", { taskId, pinned }),
-    renameTask: (taskId: string, title: string) =>
-      ipcRenderer.invoke("orchestrator:rename-task", { taskId, title }),
-    setTaskParent: (taskId: string, parentTaskId?: string | null) =>
-      ipcRenderer.invoke("orchestrator:set-task-parent", { taskId, parentTaskId }),
-    setTaskSidebarGroup: (taskId: string, sidebarGroup?: string | null) =>
-      ipcRenderer.invoke("orchestrator:set-task-sidebar-group", { taskId, sidebarGroup }),
-    // Preferences
-    getPreferences: (repoPath: string) =>
-      ipcRenderer.invoke("orchestrator:get-preferences", { repoPath }),
-    savePreferences: (repoPath: string, preferences: { general: string; codeReview: string; pr: string; conflictResolution: string }) =>
-      ipcRenderer.invoke("orchestrator:save-preferences", { repoPath, preferences }),
-    // Context & MCP
-    addContextFile: (taskId: string, fileName: string, content: string) =>
-      ipcRenderer.invoke("orchestrator:add-context-file", { taskId, fileName, content }),
-    listContextFiles: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:list-context-files", { taskId }),
-    listWorktreeFiles: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:list-worktree-files", { taskId }),
-    removeContextFile: (taskId: string, fileName: string) =>
-      ipcRenderer.invoke("orchestrator:remove-context-file", { taskId, fileName }),
-    getMcpServers: (repoPath: string) =>
-      ipcRenderer.invoke("orchestrator:get-mcp-servers", { repoPath }),
-    // Cost
-    getCost: (workspaceId: string) =>
-      ipcRenderer.invoke("orchestrator:get-cost", { workspaceId }),
-    getAllCosts: () =>
-      ipcRenderer.invoke("orchestrator:get-all-costs"),
-    exportCostsCsv: () =>
-      ipcRenderer.invoke("orchestrator:export-costs-csv"),
-    // Checkpoints
-    restoreFiles: (taskId: string, sourceRef: string) =>
-      ipcRenderer.invoke("orchestrator:restore-files", { taskId, sourceRef }),
-    listCheckpoints: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:list-checkpoints", { taskId }),
-    onCheckpointCreated: (listener: (payload: { taskId: string; turnNumber: number; ref: string; sha: string }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; turnNumber: number; ref: string; sha: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:checkpoint-created", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:checkpoint-created", handler); };
-    },
-    // Branch rename
-    renameBranch: (taskId: string, newBranch: string) =>
-      ipcRenderer.invoke("orchestrator:rename-branch", { taskId, newBranch }),
-    // Slash commands
-    listCommands: (repoPath: string) =>
-      ipcRenderer.invoke("orchestrator:list-commands", { repoPath }),
-    expandCommand: (name: string, args: Record<string, string>) =>
-      ipcRenderer.invoke("orchestrator:expand-command", { name, args }),
-    createCommand: (name: string, scope: "repo" | "user", content: string) =>
-      ipcRenderer.invoke("orchestrator:create-command", { name, scope, content }),
-    deleteCommand: (name: string) =>
-      ipcRenderer.invoke("orchestrator:delete-command", { name }),
-    readCommandSource: (name: string) =>
-      ipcRenderer.invoke("orchestrator:read-command-source", { name }),
-    scaffoldCommand: (payload: { name: string; description: string; argumentHint?: string; category?: string }) =>
-      ipcRenderer.invoke("orchestrator:scaffold-command", payload),
-    // Chat persistence
-    appendChatNote: (taskId: string, content: string, kind?: "text" | "error") =>
-      ipcRenderer.invoke("orchestrator:append-chat-note", { taskId, content, kind }),
-    onChatUpdate: (listener: (update: import("./agent-chat-messages").ChatUpdate) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, update: import("./agent-chat-messages").ChatUpdate) => listener(update);
-      ipcRenderer.on("orchestrator:chat-update", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:chat-update", handler); };
-    },
-    loadChat: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:load-chat", { taskId }),
-    searchChat: (query: string, taskId?: string, limit?: number) =>
-      ipcRenderer.invoke("orchestrator:search-chat", { query, taskId, limit }),
-    // Chat UI state persistence
-    respondInput: (taskId: string, requestId: string, response: import("./orchestrator-adapters").AgentInputResponse) =>
-      ipcRenderer.invoke("orchestrator:respond-input", { taskId, requestId, response }),
-    setTaskUIState: (taskId: string, state: unknown) =>
-      ipcRenderer.invoke("orchestrator:set-task-ui-state", { taskId, state }),
-    getTaskUIState: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:get-task-ui-state", { taskId }),
-
-    // ─── Thread Operations (Codex app-server) ──────────────────────────
-    forkThread: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:fork-thread", { taskId }),
-    compactThread: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:compact-thread", { taskId }),
-    startReview: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:start-review", { taskId }),
-    setThreadName: (taskId: string, name: string) =>
-      ipcRenderer.invoke("orchestrator:set-thread-name", { taskId, name }),
-    setGoal: (taskId: string, mutation: import("./orchestrator-adapters").CodexGoalMutation) =>
-      ipcRenderer.invoke("orchestrator:set-goal", { taskId, mutation }),
-    getGoal: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:get-goal", { taskId }),
-    clearGoal: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:clear-goal", { taskId }),
-    updateThreadMetadata: (taskId: string, metadata: Record<string, unknown>) =>
-      ipcRenderer.invoke("orchestrator:update-thread-metadata", { taskId, metadata }),
-    shellCommand: (taskId: string, command: string, cwd?: string) =>
-      ipcRenderer.invoke("orchestrator:shell-command", { taskId, command, cwd }),
-    cleanBackgroundTerminals: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:clean-background-terminals", { taskId }),
-    injectItems: (taskId: string, items: Array<{ role: string; content: unknown }>) =>
-      ipcRenderer.invoke("orchestrator:inject-items", { taskId, items }),
-
-    // ─── Command Execution (Codex app-server) ──────────────────────────
-    execCommand: (taskId: string, params: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) =>
-      ipcRenderer.invoke("orchestrator:exec-command", { taskId, ...params }),
-    writeCommandStdin: (taskId: string, sessionId: string, stdin: string, closeStdin?: boolean) =>
-      ipcRenderer.invoke("orchestrator:write-command-stdin", { taskId, sessionId, stdin, closeStdin }),
-    resizeCommandPty: (taskId: string, sessionId: string, cols: number, rows: number) =>
-      ipcRenderer.invoke("orchestrator:resize-command-pty", { taskId, sessionId, cols, rows }),
-    terminateCommand: (taskId: string, sessionId: string) =>
-      ipcRenderer.invoke("orchestrator:terminate-command", { taskId, sessionId }),
-
-    // ─── Feedback (Codex app-server) ──────────────────────────────────
-    uploadFeedback: (taskId: string, params: { turnId?: string; rating?: number; comment?: string; tags?: string[] }) =>
-      ipcRenderer.invoke("orchestrator:upload-feedback", { taskId, ...params }),
-
-    // ─── Filesystem (Codex app-server) ─────────────────────────────────
-    fsReadFile: (path: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-read-file", { path, taskId }),
-    fsWriteFile: (path: string, content: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-write-file", { path, content, taskId }),
-    fsCreateDirectory: (path: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-create-directory", { path, taskId }),
-    fsGetMetadata: (path: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-get-metadata", { path, taskId }),
-    fsReadDirectory: (path: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-read-directory", { path, taskId }),
-    fsRemove: (path: string, recursive?: boolean, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-remove", { path, recursive, taskId }),
-    fsCopy: (source: string, destination: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-copy", { source, destination, taskId }),
-    fsWatch: (path: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-watch", { path, taskId }),
-    fsUnwatch: (watchId: string, taskId?: string) =>
-      ipcRenderer.invoke("orchestrator:fs-unwatch", { watchId, taskId }),
-
-    // ─── Event Subscriptions ────────────────────────────────────────────
-    onCommandOutput: (listener: (payload: { taskId: string; sessionId: string; delta: string }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; sessionId: string; delta: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:command-output", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:command-output", handler); };
-    },
-    onCommandExited: (listener: (payload: { taskId: string; sessionId: string; exitCode: number }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; sessionId: string; exitCode: number }) => listener(payload);
-      ipcRenderer.on("orchestrator:command-exited", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:command-exited", handler); };
-    },
-    onFsChanged: (listener: (payload: { taskId: string; watchId: string; path: string; kind: string }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; watchId: string; path: string; kind: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:fs-changed", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:fs-changed", handler); };
-    },
-
-    onEvent: (listener: (payload: { taskId: string; event: unknown }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; event: unknown }) => listener(payload);
-      ipcRenderer.on("orchestrator:event", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:event", handler); };
-    },
-    onTaskStatus: (listener: (payload: { taskId: string; status: import("./orchestrator").TaskStatus }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; status: import("./orchestrator").TaskStatus }) => listener(payload);
-      ipcRenderer.on("orchestrator:task-status", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:task-status", handler); };
-    },
-    onFilesChanged: (listener: (payload: { taskIds: string[] }) => void) => {
-      const handler = (_e: unknown, payload: { taskIds: string[] }) => listener(payload);
-      ipcRenderer.on("orchestrator:files-changed", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:files-changed", handler); };
-    },
-    onDiffReady: (listener: (payload: { taskId: string; diff: string; files: unknown[] }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; diff: string; files: unknown[] }) => listener(payload);
-      ipcRenderer.on("orchestrator:diff-ready", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:diff-ready", handler); };
-    },
-    onError: (listener: (payload: { taskId: string | null; message: string }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string | null; message: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:error", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:error", handler); };
-    },
-    onNonconcurrentStop: (listener: (payload: { stoppedTaskId: string; startedTaskId: string }) => void) => {
-      const handler = (_e: unknown, payload: { stoppedTaskId: string; startedTaskId: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:nonconcurrent-stop", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:nonconcurrent-stop", handler); };
-    },
-    onBudgetWarning: (listener: (payload: { taskId: string; cost: number; limit: number; workspaceTitle?: string }) => void) => {
-      const handler = (_e: unknown, payload: { taskId: string; cost: number; limit: number; workspaceTitle?: string }) => listener(payload);
-      ipcRenderer.on("orchestrator:budget-warning", handler);
-      return () => { ipcRenderer.removeListener("orchestrator:budget-warning", handler); };
-    },
-    resumeBudget: (taskId: string) =>
-      ipcRenderer.invoke("orchestrator:resume-budget", { taskId }),
-  },
-
-  // ─── Agent Workflows ───────────────────────────────────────────────────
-  agentWorkflows: {
-    listDefinitions: (repoPath: string) =>
-      ipcRenderer.invoke("agent-workflow:list-definitions", { repoPath }),
-    getDefinition: (repoPath: string, definitionId: string) =>
-      ipcRenderer.invoke("agent-workflow:get-definition", { repoPath, definitionId }),
-    saveDefinition: (repoPath: string, definition: unknown) =>
-      ipcRenderer.invoke("agent-workflow:save-definition", { repoPath, definition }),
-    deleteDefinition: (repoPath: string, definitionId: string) =>
-      ipcRenderer.invoke("agent-workflow:delete-definition", { repoPath, definitionId }),
-    listVersions: (definitionId: string) =>
-      ipcRenderer.invoke("agent-workflow:list-versions", { definitionId }),
-    getVersion: (definitionId: string, version: number) =>
-      ipcRenderer.invoke("agent-workflow:get-version", { definitionId, version }),
-    revertToVersion: (repoPath: string, definitionId: string, version: number) =>
-      ipcRenderer.invoke("agent-workflow:revert-to-version", { repoPath, definitionId, version }),
-    simulateRun: (definition: unknown, input?: unknown) =>
-      ipcRenderer.invoke("agent-workflow:simulate-run", { definition, input }),
-    validateDefinition: (definition: unknown) =>
-      ipcRenderer.invoke("agent-workflow:validate-definition", { definition }),
-    startRun: (repoPath: string, definitionId: string, options?: unknown) =>
-      ipcRenderer.invoke("agent-workflow:start-run", { repoPath, definitionId, options }),
-    getRun: (runId: string) =>
-      ipcRenderer.invoke("agent-workflow:get-run", { runId }),
-    listRuns: (repoPath?: string) =>
-      ipcRenderer.invoke("agent-workflow:list-runs", { repoPath }),
-    listEvents: (runId: string) =>
-      ipcRenderer.invoke("agent-workflow:list-events", { runId }),
-    cancelRun: (runId: string) =>
-      ipcRenderer.invoke("agent-workflow:cancel-run", { runId }),
-    pauseRun: (runId: string) =>
-      ipcRenderer.invoke("agent-workflow:pause-run", { runId }),
-    resumeRun: (runId: string) =>
-      ipcRenderer.invoke("agent-workflow:resume-run", { runId }),
-    approveNode: (runId: string, nodeRunId: string, summary?: string) =>
-      ipcRenderer.invoke("agent-workflow:approve-node", { runId, nodeRunId, summary }),
-    requestNodeChanges: (runId: string, nodeRunId: string, feedback: string) =>
-      ipcRenderer.invoke("agent-workflow:request-node-changes", { runId, nodeRunId, feedback }),
-    requestHumanReviewChanges: (runId: string, nodeRunId: string, feedback: string) =>
-      ipcRenderer.invoke("agent-workflow:request-human-review-changes", { runId, nodeRunId, feedback }),
-    rejectNode: (runId: string, nodeRunId: string, reason: string) =>
-      ipcRenderer.invoke("agent-workflow:reject-node", { runId, nodeRunId, reason }),
-    retryNode: (runId: string, nodeRunId: string, options?: unknown) =>
-      ipcRenderer.invoke("agent-workflow:retry-node", { runId, nodeRunId, options }),
-    listTriggers: (repoPath?: string) =>
-      ipcRenderer.invoke("agent-workflow:list-triggers", { repoPath }),
-    saveTrigger: (trigger: unknown) =>
-      ipcRenderer.invoke("agent-workflow:save-trigger", { trigger }),
-    deleteTrigger: (triggerId: string) =>
-      ipcRenderer.invoke("agent-workflow:delete-trigger", { triggerId }),
-    setTriggerEnabled: (triggerId: string, enabled: boolean) =>
-      ipcRenderer.invoke("agent-workflow:set-trigger-enabled", { triggerId, enabled }),
-    onRunUpdated: (listener: (payload: unknown) => void) => {
-      const handler = (_e: unknown, payload: unknown) => listener(payload);
-      ipcRenderer.on("agent-workflow:run-updated", handler);
-      return () => { ipcRenderer.removeListener("agent-workflow:run-updated", handler); };
-    },
-    onNodeEvent: (listener: (payload: unknown) => void) => {
-      const handler = (_e: unknown, payload: unknown) => listener(payload);
-      ipcRenderer.on("agent-workflow:node-event", handler);
-      return () => { ipcRenderer.removeListener("agent-workflow:node-event", handler); };
-    },
-    onTriggerEvent: (listener: (payload: unknown) => void) => {
-      const handler = (_e: unknown, payload: unknown) => listener(payload);
-      ipcRenderer.on("agent-workflow:trigger-event", handler);
-      return () => { ipcRenderer.removeListener("agent-workflow:trigger-event", handler); };
-    },
-
-  },
-
   // ─── File path resolution ──────────────────────────────────────────────
   //
   // Electron 32+ removed `File.path` on renderer-side File objects. The
@@ -1588,29 +1171,5 @@ contextBridge.exposeInMainWorld("crab", {
     const handler = (_e: unknown, payload: { browserTabId: string; url: string; error: string; certificate: any }) => listener(payload);
     ipcRenderer.on("browser:certificate-error", handler);
     return () => { ipcRenderer.removeListener("browser:certificate-error", handler); };
-  },
-
-  // ─── Skill Manager ──────────────────────────────────────────────────
-  skills: {
-    listSkills: (opts?: { scope?: string; repoPath?: string }) =>
-      ipcRenderer.invoke("skills:list", opts),
-    getSkill: (id: string) =>
-      ipcRenderer.invoke("skills:get", id),
-    createSkill: (data: { name: string; description: string; body?: string; scope: string; repoPath?: string }) =>
-      ipcRenderer.invoke("skills:create", data),
-    updateSkill: (data: { id: string; updates: { name?: string; description?: string; body?: string } }) =>
-      ipcRenderer.invoke("skills:update", data),
-    deleteSkill: (id: string) =>
-      ipcRenderer.invoke("skills:delete", id),
-    installFromUrl: (url: string, scope: string, repoPath?: string) =>
-      ipcRenderer.invoke("skills:install-from-url", url, scope, repoPath),
-    toggleEnabled: (id: string, enabled: boolean) =>
-      ipcRenderer.invoke("skills:toggle-enabled", id, enabled),
-    setActivationPrefs: (id: string, prefs: unknown) =>
-      ipcRenderer.invoke("skills:set-activation-prefs", id, prefs),
-    detectAgents: () =>
-      ipcRenderer.invoke("skills:detect-agents"),
-    resyncAll: () =>
-      ipcRenderer.invoke("skills:resync-all"),
   },
 });

@@ -7,8 +7,8 @@ within seconds of opening it.
 
 ## Accessing the Dashboard
 
-- Click the **LayoutDashboard** icon in the activity bar (first item)
-- The Dashboard is shown by default when opening a repository
+Click the repository name in the title bar to open Overview.
+
 
 ## Layout
 

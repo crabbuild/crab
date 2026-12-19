@@ -14,6 +14,10 @@ files:
   - node_modules/vscode-languageserver-types/**/*
   - node_modules/vscode-jsonrpc/**/*
   - node_modules/typescript/**/*
+  - "!**/*.map"
+  - "!node_modules/better-sqlite3/{deps,src}/**"
+  - "!node_modules/better-sqlite3/prebuilds/!(${platform}-${arch}).node"
+  - "!node_modules/node-pty/prebuilds/!(${platform}-${arch})/**"
 asarUnpack:
   - dist-electron/jupyter-runtime.py
   - node_modules/node-pty/**/*
@@ -63,6 +67,9 @@ linux:
     - deb
   category: Development
   executableName: crab
+deb:
+  # Extend the default Electron dependencies with Git's HTTPS transport.
+  fpm: ["--depends", "libcurl4 | libcurl4t64", "--depends", "ca-certificates"]
 win:
   icon: build/icon.png
   target:

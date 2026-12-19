@@ -143,62 +143,6 @@ test("queued dialogs keep results and focus through transitions and cancellation
   await expect(page.getByTestId("result")).toHaveText("Prompt: cancelled");
 });
 
-test("terminal CLI menu filters host availability and keeps preset options", async ({ page }) => {
-  await page.getByRole("button", { name: "Terminal presets", exact: true }).click();
-  await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Configured CLI", exact: true })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Pi", exact: true }).locator("svg")).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "Aider", exact: true })).toHaveCount(0);
-  await page.getByRole("menuitem", { name: "Claude Code", exact: true }).press("ArrowRight");
-  await page.getByRole("menuitem", { name: "Resume last session", exact: true }).press("Enter");
-  await expect(page.getByTestId("result")).toHaveText("Launch: '/fixture/claude' --resume");
-});
-
-test("terminal CLI detection failures remain retryable", async ({ page }) => {
-  await page.evaluate(() => { window.crab.orchestrator.detectAgents = async () => ({ success: false, error: "Host probe failed" }); });
-  await page.getByRole("button", { name: "Terminal presets", exact: true }).click();
-  await expect(page.getByRole("menu").getByRole("status")).toContainText("Could not detect agent CLIs");
-  await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toHaveCount(0);
-  await page.evaluate(() => { window.crab.orchestrator.detectAgents = async () => ({ success: true, agents: [] }); });
-  await page.getByRole("menuitem", { name: "Refresh CLI list", exact: true }).click();
-  await expect(page.getByRole("menu").getByRole("status")).toContainText("No agent CLIs found");
-  await expect(page.getByRole("menuitem", { name: "Add custom command…", exact: true })).toBeEnabled();
-});
-
-test("terminal custom commands persist and launch through the shared menu", async ({
-  page,
-}) => {
-  await page
-    .getByRole("button", { name: "Terminal presets", exact: true })
-    .click();
-  await page
-    .getByRole("menuitem", { name: "Add custom command…", exact: true })
-    .click();
-  const dialog = page.getByRole("dialog", {
-    name: "Add custom command",
-    exact: true,
-  });
-  await dialog.getByLabel("Name", { exact: true }).fill("Local check");
-  await dialog
-    .getByLabel("Shell command", { exact: true })
-    .fill("echo verified");
-  await dialog.getByRole("button", { name: "Save", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Terminal presets", exact: true }),
-  ).toBeFocused();
-  await page.reload();
-  await page
-    .getByRole("button", { name: "Terminal presets", exact: true })
-    .click();
-  await page
-    .getByRole("menuitem", { name: "Local check", exact: true })
-    .press("ArrowRight");
-  await page
-    .getByRole("menuitem", { name: "Run Local check", exact: true })
-    .press("Enter");
-  await expect(page.getByTestId("result")).toHaveText("Launch: echo verified");
-});
-
 test("notifications preserve actions and dismiss through the shadcn toaster", async ({
   page,
 }) => {
@@ -262,6 +206,17 @@ test("workspace dividers stay visible and resize by pointer and keyboard", async
   const horizontal = page.getByRole("separator", { name: "Resize workflow output", exact: true });
   await expect(horizontal).toHaveAttribute("aria-orientation", "horizontal");
   expect(await horizontal.evaluate(element => getComputedStyle(element, "::after").height)).toBe("1px");
+});
+
+test("the first two activity buttons open Files and Git in order", async ({ page }) => {
+  const workspace = page.getByRole("region", { name: "Workspace layout" });
+  const buttons = workspace.getByRole("navigation", { name: "Primary" }).getByRole("button");
+  await expect(buttons.first()).toHaveAccessibleName("Files");
+  await expect(buttons.nth(1)).toHaveAccessibleName("Git");
+  await buttons.nth(1).click();
+  await expect(workspace.getByRole("button", { name: "Changes", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await buttons.first().click();
+  await expect(workspace.getByText("Repository files", { exact: true })).toBeVisible();
 });
 
 test("workspace and workflow tabs share borderless selection styles", async ({ page }) => {
@@ -338,30 +293,6 @@ test("dangerous paste stays blocked until the user acknowledges its risks", asyn
   await expect(page.getByTestId("result")).toHaveText("Paste confirmed");
 });
 
-
-test("chat composer shares one frame while preserving multiline input, attachments and send/stop", async ({ page }) => {
-  const composer = page.getByRole("group", { name: "Message composer", exact: true });
-  const message = composer.getByRole("textbox", { name: "Chat message input" });
-  const initialHeight = await message.evaluate(field => field.clientHeight);
-  await message.fill("Line\n".repeat(10));
-  await expect.poll(() => message.evaluate(field => field.clientHeight)).toBeGreaterThan(initialHeight);
-  await message.fill("First line");
-  await message.press("Shift+Enter");
-  await message.pressSequentially("Second line");
-  expect(await message.evaluate(field => ({
-    border: getComputedStyle(field).borderTopWidth,
-    frame: getComputedStyle(field.closest('[role="group"]')!).borderTopWidth,
-  }))).toEqual({ border: "0px", frame: "1px" });
-  await composer.getByRole("button", { name: "README.md", exact: true }).click();
-  await expect(composer.getByRole("button", { name: "Remove README.md" })).toBeVisible();
-  await composer.getByRole("button", { name: /^Instant mode/ }).click();
-  await message.press("ControlOrMeta+Enter");
-  await expect(page.getByTestId("composer-result")).toHaveText("First line\nSecond line · plan · README.md");
-  await expect(message).toBeDisabled();
-  await expect(message).toHaveValue("");
-  await composer.getByRole("button", { name: "Stop agent", exact: true }).click();
-  await expect(message).toBeEnabled();
-});
 
 test("view toolbars keep usable targets, keyboard actions and toggle states in narrow panels", async ({ page }) => {
   await page.setViewportSize({ width: 380, height: 900 });

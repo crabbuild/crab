@@ -14,8 +14,8 @@ preloadDiffThemes();
 // Detect the Vite "stale chunk" error: a renderer launched against an
 // older bundle tries to dynamically import a chunk whose filename hash
 // has since been rebuilt. The fix is to reload the window so the fresh
-// HTML + bundle references take over. Streamdown (used by ChatTab,
-// MarkdownView, NotebookView) lazy-loads its syntax highlighter on the
+// HTML + bundle references take over. Streamdown (used by MarkdownView
+// and NotebookView) lazy-loads its syntax highlighter on the
 // first fenced code block — that's the usual trigger point.
 const CHUNK_LOAD_PATTERNS = [
   "Failed to fetch dynamically imported module",

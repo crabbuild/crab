@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { OpenRepo, repositoryKey } from "../state";
-import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, isStorageRepositoryUrl, rpc } from "../ipc";
+import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
 import { PanelGroup, Panel } from "react-resizable-panels";
 import { WorkspaceShell } from "./WorkspaceShell";
 import { isSidebarView, type SidebarView } from "../lib/navigation";
@@ -10,7 +10,7 @@ import { useSession } from "../lib/session-context";
 import { useSetting } from "../settings";
 import { ExplorerView } from "../views/ExplorerView";
 import { ChangesView, useGitStatusMap } from "../views/ChangesView";
-import { ChangesAndStashesView } from "../views/ChangesAndStashesView";
+import { StashBrowser } from "../views/StashBrowser";
 import { SearchView } from "../views/SearchView";
 import { SettingsView } from "../views/SettingsView";
 import { WorktreeDetailPanel } from "../views/WorktreeDetailPanel";
@@ -28,7 +28,6 @@ import { WorkflowEditorView } from "../views/WorkflowEditorView";
 import { TimeMachineView } from "../views/TimeMachineView";
 import { WorktreeCompareView } from "../views/WorktreeCompareView";
 import { CrossRepoBranchCompareView, CrossRepoCompareTarget } from "../views/CrossRepoBranchCompareView";
-import { AgentTasksView } from "../views/AgentTasksView";
 import { MergeEditor } from "./MergeEditor";
 import { EditorPane, EditorTab } from "./EditorPane";
 import { DiffView } from "../views/DiffView";
@@ -50,7 +49,7 @@ interface RepoDetailProps {
 
 /**
  * Per-repo workspace:
- *   - Activity bar + collapsible sidebar via <WorkspaceShell/>.
+ *   - Activity bar and contextual panels via <WorkspaceShell/>.
  *   - Main pane = tabs of open files OR an active diff view.
  *
  * Tabs are represented as a tagged union so the same tab strip can
@@ -60,7 +59,6 @@ interface RepoDetailProps {
 export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) {
   const sessionManager = useSession();
   const sessionKey = repositoryKey(repo);
-  const defaultView = isStorageRepositoryUrl(repo.path ?? repo.url) ? "explorer" : "dashboard";
   const [reopening, setReopening] = useState(false);
   const [reopenError, setReopenError] = useState<string | null>(null);
   useEffect(() => setReopenError(null), [repo.native_session_id]);
@@ -73,27 +71,8 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
 
   const [rev, setRev] = useState<string | null>(null);
   const [activeView, setActiveViewRaw] = useState<SidebarView>(() => {
-    // Priority: 1) repo.initialView (deferred open), 2) saved session, 3) "dashboard"
-    if (repo.initialView && isSidebarView(repo.initialView)) return repo.initialView;
-    if (repo.path) {
-      const session = sessionManager.activate(sessionKey);
-      if (session?.activeView && isSidebarView(session.activeView)) {
-        const savedView = session.activeView;
-        // If the saved view is a non-full-pane view (e.g. "explorer") but
-        // there was no active file, the user was likely seeing the dashboard
-        // fallback. Restore to "dashboard" so the indicator matches reality.
-        const fullPaneViews: SidebarView[] = [
-          "settings", "dashboard", "terminal", "crab",
-          "workflows", "orchestrator", "changes", "timeline",
-          "pull-requests", "branches", "worktrees",
-        ];
-        if (!fullPaneViews.includes(savedView) && !session.activeFile) {
-          return defaultView;
-        }
-        return savedView;
-      }
-    }
-    return defaultView;
+    const savedView = repo.path ? sessionManager.activate(sessionKey)?.activeView : undefined;
+    return savedView && isSidebarView(savedView) ? savedView : "explorer";
   });
   const [timelineConflictsTab, setTimelineConflictsTabRaw] = useState<"timeline" | "conflicts">(() => {
     const stored = localStorage.getItem("crab.timelineConflicts.tab");
@@ -186,7 +165,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     return () => window.removeEventListener("crab:active-view-changed", handler);
   }, [sessionKey, sessionManager]);
 
-  const terminalReturnView = useRef<SidebarView>("dashboard");
+  const terminalReturnView = useRef<SidebarView>("explorer");
   useEffect(() => {
     if (activeView !== "terminal") terminalReturnView.current = activeView;
   }, [activeView]);
@@ -223,19 +202,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     if (isSidebarView(restoreEntry.view)) setActiveView(restoreEntry.view);
     if (restoreEntry.commit !== undefined) setSelectedCommit(restoreEntry.commit ?? null);
   }, [restoreEntry]);
-
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ taskId?: string; repoPath?: string }>).detail;
-      if (!detail?.taskId || detail.repoPath !== repo.path) return;
-      setActiveView("orchestrator");
-      window.setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("crab:select-agent-task", { detail }));
-      }, 0);
-    };
-    window.addEventListener("crab:open-agent-task", handler);
-    return () => window.removeEventListener("crab:open-agent-task", handler);
-  }, [repo.path, setActiveView]);
 
   // Editor tabs (existing). Keys collide-proof via `rev::path`.
   const [editorTabs, setEditorTabs] = useState<EditorTab[]>([]);
@@ -693,7 +659,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     return () => window.removeEventListener("crab:open-cross-repo-compare", handler);
   }, []);
 
-  // Sidebar content uses the same route as the rail and local navigation.
+  // Sidebar content uses the same route as primary navigation.
   const views: Partial<Record<SidebarView, React.ReactNode>> = {
     explorer: (
       <ExplorerView
@@ -710,17 +676,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     search: (
       <SearchView repo={repo} onOpenFile={openFile} entryByPath={entryByPath} />
     ),
-    changes: (
-      <ChangesView
-        repo={repo}
-        onOpenDiff={openDiff}
-        activeDiffPath={
-          activeKey?.startsWith("diff::") ? activeKey.slice("diff::".length) : null
-        }
-        onCommit={() => setTimelineRefreshKey((k) => k + 1)}
-      />
-    ),
-    crab: <CrabFlowView repo={repo} onSelectCommit={(sha) => { setSelectedCommit(sha); setActiveView("timeline"); }} onOpenFile={openFile} />,
     branches: (
       <BranchesView repo={repo} selectedBranch={selectedBranch} onSelectBranch={setSelectedBranch} />
     ),
@@ -766,22 +721,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
         onSelectPr={(num) => setSelectedPr(num)}
       />
     ),
-    workflows: (
-      <div className="p-3 text-xs text-muted-foreground">
-        Workflows open in the main area.
-      </div>
-    ),
-    dashboard: (
-      <div className="p-3 text-xs text-muted-foreground">
-        Dashboard opens in the main area.
-      </div>
-    ),
-    settings: (
-      <div className="p-3 text-xs text-muted-foreground">
-        Settings open in the main area. Press{" "}
-        <span className="kbd">⌘,</span> anytime to jump back.
-      </div>
-    ),
   };
 
   const activeDiff = diffTabs.find((t) => t.key === activeKey);
@@ -793,7 +732,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
   // we show the Dashboard as a landing page instead of a blank screen.
   const fullPaneActiveViews: SidebarView[] = [
     "settings", "dashboard", "terminal", "crab",
-    "workflows", "orchestrator", "changes", "timeline",
+    "workflows", "changes", "stashes", "timeline",
     "pull-requests", "branches", "worktrees",
   ];
   const showDashboardFallback =
@@ -815,7 +754,6 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
           views={views}
           onViewChange={setActiveView}
           activeView={activeView}
-          fullPaneViews={["settings", "dashboard", "terminal", "crab", "workflows", "orchestrator", "changes", "ssh"]}
           hiddenViews={hiddenViews}
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
@@ -833,18 +771,10 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
                   openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
                   setActiveView("explorer");
                 }} />
-              ) : activeView === "orchestrator" ? (
-                <AgentTasksView repo={repo} onOpenAgentManager={() => {
-                  setActiveView("settings");
-                  // Navigate directly to the Agents section within Settings.
-                  setTimeout(() => {
-                    window.dispatchEvent(
-                      new CustomEvent("crab:settings-navigate", { detail: { section: "agents" } }),
-                    );
-                  }, 0);
-                }} />
+              ) : activeView === "stashes" ? (
+                <StashBrowser repo={repo} />
               ) : activeView === "changes" ? (
-                <ChangesAndStashesView
+                <ChangesView
                   repo={repo}
                   onOpenDiff={openDiff}
                   activeDiffPath={null}

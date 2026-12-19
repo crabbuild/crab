@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   createPresetManager,
   availableAgentPresets,
@@ -17,12 +17,14 @@ const localStorageMock = {
   get length() { return Object.keys(store).length; },
   key: (i: number) => Object.keys(store)[i] ?? null,
 };
-Object.defineProperty(globalThis, "localStorage", { value: localStorageMock });
+
 
 describe("terminal-presets", () => {
   beforeEach(() => {
     localStorageMock.clear();
+    vi.stubGlobal("localStorage", localStorageMock);
   });
+  afterEach(() => { vi.unstubAllGlobals(); });
 
   it("shows installed and configured agents while preserving hidden presets", () => {
     const manager = createPresetManager();
@@ -189,7 +191,7 @@ describe("terminal-presets", () => {
     it("cannot override id or category", () => {
       const pm = createPresetManager();
       const cmd = pm.addCustom({ name: "Test", command: "test", visible: true });
-      pm.updateCustom(cmd.id, { id: "hacked", category: "builtin" } as any);
+      pm.updateCustom(cmd.id, { id: "hacked", category: "builtin" });
       const found = pm.getAll().find((c) => c.id === cmd.id);
       expect(found).toBeDefined();
       expect(found!.category).toBe("custom");

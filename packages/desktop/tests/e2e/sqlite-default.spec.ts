@@ -49,7 +49,6 @@ test("SQLite SQL waits for table metadata and preserves an early explicit query"
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "sqlite-default", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     for (const name of ["default.sqlite", "explicit.sqlite"]) {
       await page.locator(`[role="treeitem"][data-item-path="${name}"]`).click();
       await expect.poll(() => application!.evaluate((_electron, name) => {

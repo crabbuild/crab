@@ -96,11 +96,11 @@ pipes. Workflow cancellation waits for process cleanup before its terminal RPC
 response. Add/push retain their command/credential configuration and JSONL pumps;
 the existing native storage CI remains their broader integration gate.
 
-The Desktop v2 workflow runs the complex packaged scenarios and workflow contract
-tests across macOS, Linux, and Windows. Local proof covers macOS only; it does
-not qualify cloud artifact stores, SSH workflow sessions, signed distribution,
-or every possible workflow. ESLint remains blocked by the existing missing flat
-configuration, independently of these source changes.
+Desktop v2 runs the complex packaged scenarios and workflow contract tests on
+Linux x64 for pull requests and branch pushes. Manual and release runs cover
+macOS, Linux and Windows. Local proof covers macOS only. Cloud artifact
+stores, SSH workflow sessions and signed distribution need separate checks.
+ESLint remains blocked by the existing missing flat configuration.
 
 ## Built-in storage connections
 
@@ -183,19 +183,7 @@ compatibility tests. Current coverage exercises the production workspace reducer
 through the same function used by React, current configuration persistence, and
 host-scoped discovery/polling/disconnect/reconnect behavior.
 
-Iteration waits for its pre-turn checkpoint before invoking local adapters or
-remote RPC; initial local spawn follows the same ordering. Remote iteration emits
-its persisted states. Human-review nodes validate schema-bound output before
-unblocking mapped child workflows. New delayed-checkpoint and invalid-review
-regressions failed against the original source and pass with these fixes.
-Selected-file apply tests inspect the actual committed diff; discard fixtures use
-the product's worktree creation and metadata contract.
-
-The full run also exposed Codex protocol failures and a misplaced placeholder
-Playwright test. Codex frames now follow the [official app-server wire contract](https://learn.chatgpt.com/docs/app-server#protocol),
-and resume loads the stored thread before starting a turn. Resume errors surface
-without silently creating a new conversation; response fixtures use `thread.id`.
-File edits remain members of rendered tool groups. The placeholder LSP test is
+The placeholder LSP test is
 replaced with a real TypeScript-server completion test through production
 `LspServer`. It found and verifies the fix for advertising configuration requests
 that the renderer cannot answer. This is subprocess integration proof, not a
@@ -206,21 +194,13 @@ The changed owners and regression evidence are:
 | Owner | Evidence |
 | --- | --- |
 | `src/state.tsx` → `src/lib/workspace-reducer.ts` | `workspace-state`, `separate-workspaces`, `workspace-config`, `remote-workspace-discovery-integration` |
-| `electron/orchestrator.ts` → `orchestrator-checkpoints.ts` | Local/remote delayed-checkpoint regressions; diff/worktree and SSH iteration suites |
-| `electron/agent-workflows/runner.ts` → `output.ts` | Structured review rejection and mapped child-workflow output |
-| `electron/codex-app-server-adapter.ts` → `codex-rpc.ts` | RPC, approval, shutdown, resume, error, death, iterate and backpressure suites; official wire contract above |
 | `electron/lsp-server.ts` | Real installed `typescript-language-server` 5.1.3 and TypeScript 5.9.3 completion; dependency waits for configuration only when that client capability is advertised |
 
 ## Launch gates still open
 
-Two broad JavaScript runs exposed unchanged pre-auth test issues:
+A broad JavaScript run exposed an intermittent terminal test failure.
 `daemon-legacy-adapter` can restore an exited mock session when its 50 ms poll
 races its 50 ms assertion wait; its focused 24-test rerun passes.
-`orchestrator-settings` can generate `__proto__` as an agent type, then lose its
-manually assigned configuration during JSON serialization (seed `494924895`,
-path `13:1:0:0`). Both source/test pairs are unchanged from pre-auth commit
-`c39ff89dfccb9da02727c2204b26f155b84252b9`. These remain broad-suite launch gates;
-no baseline, ignore list, or expected-failure file was changed to hide them.
 
 `npm run lint` is blocked by the imported package's missing ESLint 9 flat
 configuration. Installation reports 63 dependency audit findings, including

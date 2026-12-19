@@ -17,8 +17,6 @@ mod credential_store;
 mod experiments;
 mod file_publications;
 mod forge;
-#[cfg(unix)]
-mod git_active_apply;
 mod git_branches;
 mod git_commit;
 mod git_hunks;
@@ -27,8 +25,6 @@ mod git_remote;
 mod git_worktree;
 mod handlers;
 mod indexer;
-#[cfg(unix)]
-mod native_process;
 mod notebook_strip;
 mod ops;
 mod preview;
@@ -37,8 +33,6 @@ mod rpc;
 mod shellout;
 mod storage_auth;
 mod system_health;
-mod task_diff;
-mod task_workspace;
 mod watcher;
 mod workflow;
 mod workflow_results;
@@ -218,17 +212,6 @@ impl AgentError {
 pub type SharedStdout = Arc<Mutex<tokio::io::Stdout>>;
 
 fn main() -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(result) = git_active_apply::run_if_hook() {
-        return result;
-    }
-    #[cfg(unix)]
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(native_process::mutation::worker::ARG))
-    {
-        init_tracing(None, false);
-        return native_process::mutation::worker::serve();
-    }
     // Build inspection runs without opening desktop settings, caches or credentials.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--cdn-build-info")) {
         use std::io::Write as _;
@@ -339,10 +322,6 @@ async fn run_sidecar() -> std::io::Result<()> {
     // skip their explicit captured-read and SDK cleanup.
     state.cancel_registry.close().await;
     state.stop_reads().await;
-    #[cfg(unix)]
-    if let Err(error) = state.native_processes.shutdown().await {
-        error!(%error, "native process shutdown failed");
-    }
     while let Some(result) = requests.join_next().await {
         if let Err(error) = result {
             error!(%error, "request task failed");

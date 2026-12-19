@@ -7,9 +7,8 @@ decorations.
 
 ## Accessing the Explorer
 
-- Click the **Files** icon in the activity bar (or press the
-  configured shortcut)
-- The Explorer is typically the default view when opening a repository
+Select **Files → Explorer**.
+
 
 ## Features
 

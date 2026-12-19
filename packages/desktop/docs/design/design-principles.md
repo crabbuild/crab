@@ -18,10 +18,8 @@ Simple operations (commit, push, pull) are one-click. Advanced
 operations (interactive rebase, hunk staging, worktree management)
 are accessible but don't clutter the primary interface.
 
-The activity bar organizes views by frequency of use:
-- Dashboard, Explorer, Changes — daily use
-- Branches, Timeline — frequent use
-- Worktrees, Workflows, Orchestrator — power-user features
+New repositories open in Explorer. The activity bar starts with Files,
+followed by Git for reviewing changes and committing.
 
 ### 3. Non-Blocking UI
 
@@ -108,32 +106,10 @@ layout. See [Theming and Accessibility](theming-and-accessibility.md).
 
 ### Layout
 
-```
-┌──────────────────────────────────────────────────────────┐
-│  TopBar (repo name, sync status, branch indicator)       │
-├────┬─────────────────────────────────────────────────────┤
-│    │                                                     │
-│ A  │  Main Content Area                                  │
-│ c  │  (view-dependent: tree, diff, terminal, etc.)       │
-│ t  │                                                     │
-│ i  │                                                     │
-│ v  │                                                     │
-│ i  │                                                     │
-│ t  │                                                     │
-│ y  │                                                     │
-│    │                                                     │
-│ B  │                                                     │
-│ a  │                                                     │
-│ r  │                                                     │
-│    │                                                     │
-├────┴─────────────────────────────────────────────────────┤
-│  StatusBar (agent health, job count, branch, sync)       │
-└──────────────────────────────────────────────────────────┘
-```
-
-The activity bar is 48px wide with icon-only buttons. Hovering shows
-a tooltip with the view name. The active view is indicated by a text
-color change and a left border accent.
+The title bar shows the active repository. The resizable Repositories sidebar
+sits beside the vertical activity bar. Git tabs switch between
+Changes, History, Branches, Worktrees, Stashes and Pull Requests. Only views that
+need a selection list or tree reserve space for a contextual panel.
 
 ### Resizable Panels
 

@@ -130,6 +130,36 @@ async fn unsupported_worktree_mutation_preserves_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn local_tools_configure_filters_without_granting_direct_storage() {
+    use crab_sdk::local::{Options, Tools};
+    use crab_sdk::{Client, OpenOptions};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let git = git_path();
+    run(&git, root, &["init", "-b", "main"]);
+    let tools = Tools::new(&git, local_support::fake_crab(root)).unwrap();
+    let sdk = Client::builder()
+        .local(Options::new(tools))
+        .build()
+        .unwrap();
+    sdk.configure_local(root).await.unwrap();
+    let filter = run(
+        &git,
+        root,
+        &["config", "--local", "--get", "filter.crab.process"],
+    );
+    assert!(filter.ends_with(" filter-process"));
+
+    let remote = OpenOptions::remote(RepositoryLocator::new("repository").unwrap());
+    let Err(error) = sdk.open(remote).await else {
+        panic!("local tools must not enable direct repository access");
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    sdk.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn configure_local_uses_exact_crab_path() {
     let scratch = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();

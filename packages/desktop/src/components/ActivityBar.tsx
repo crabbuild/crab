@@ -1,7 +1,6 @@
 import { Toggle } from "@/components/ui/toggle";
 import clsx from "clsx";
 import {
-  Bot,
   Files,
   GitGraph,
   Monitor,
@@ -20,7 +19,6 @@ interface Props {
 }
 
 const PRIMARY = [
-  { id: "orchestrator", label: "Chat", icon: Bot },
   { id: "explorer", label: "Files", icon: Files },
   { id: "changes", label: "Git", icon: GitGraph },
   { id: "crab", label: "Large Files", icon: Package },

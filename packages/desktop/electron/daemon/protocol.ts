@@ -10,8 +10,7 @@
  */
 
 import type {
-AgentActivityState,
-AgentMeta,ShellReadyState,
+ShellReadyState,
 TerminalSnapshot
 } from "./types";
 
@@ -62,7 +61,6 @@ export interface CreateOrAttachPayload {
   shell?: string;
   startupCommand?: string;
   shellReadySupported?: boolean;
-  agentMeta?: AgentMeta;
 }
 
 /** Result of a createOrAttach operation. */
@@ -79,7 +77,7 @@ export function snapshotReplayData(snapshot: Pick<TerminalSnapshot, "snapshotAns
   const modes = snapshot.rehydrateSequences;
   if (!modes.includes(alternateScreen)) return snapshot.snapshotAnsi + modes;
   // Entering the alternate screen clears it. Paint after entering, then
-  // restore remaining modes without clearing the recovered agent display.
+  // restore remaining modes without clearing the recovered terminal display.
   return alternateScreen + snapshot.snapshotAnsi + modes.replaceAll(alternateScreen, "");
 }
 
@@ -156,16 +154,6 @@ export interface ColdRestorePayload {
 export type DaemonEvent =
   | { type: "event"; event: "data"; sessionId: string }
   | { type: "event"; event: "exit"; sessionId: string; payload: { code: number } }
-  | {
-      type: "event";
-      event: "state-changed";
-      sessionId: string;
-      payload: {
-        state: AgentActivityState;
-        previousState: AgentActivityState;
-        timestamp: number;
-      };
-    }
   | {
       type: "event";
       event: "cold-restore-available";

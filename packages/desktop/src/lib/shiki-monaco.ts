@@ -201,19 +201,6 @@ export function initShikiMonaco(): Promise<HighlighterCore> {
   return highlighterPromise;
 }
 
-/**
- * Returns the shared Shiki highlighter, initialising it on first call.
- *
- * This is a thin alias around `initShikiMonaco()` for callers that
- * want to render arbitrary code-to-HTML (chat tool cards, message
- * previews) without depending on Monaco. The same singleton drives
- * every highlighting surface in the app, so themes and grammars stay
- * consistent across the editor and the chat tool cards.
- */
-export function getShikiHighlighter(): Promise<HighlighterCore> {
-  return initShikiMonaco();
-}
-
 async function loadLazyLanguages(highlighter: HighlighterCore) {
   const BATCH = 4;
   for (let i = 0; i < LAZY_LANG_LOADERS.length; i += BATCH) {

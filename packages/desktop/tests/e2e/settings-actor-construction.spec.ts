@@ -26,8 +26,6 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
   const secret = `fixture-private-${randomUUID()}`, access = `fixture-access-${randomUUID()}`;
   let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
   let stderr = "";
-  let launches = 0;
-  let admitted = "", cancelled = "";
   const release = () => rmSync(gate, { force: true });
   const nativeChildren = () => execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(row => row && Number(row[2]) === application?.process().pid && isNativeAgentCommand(row[3])).map(row => Number(row![1]));
   async function launch() {
@@ -54,21 +52,6 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
       await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { actorLogFault: { hits: number } }).actorLogFault.hits)).toBeGreaterThan(0);
     }
     expect(nativeChildren()).toHaveLength(0);
-    if (fault === "blocked shell") {
-      admitted = path.join(root, `admitted-${++launches}`); cancelled = path.join(root, `cancelled-${launches}`);
-      await application.evaluate(async ({ app }, fixture) => {
-        const require = process.getBuiltinModule("module").createRequire(app.getAppPath() + "/package.json");
-        const { GenericAdapter } = require("./dist-electron/orchestrator-adapters.cjs") as typeof import("../../electron/orchestrator-adapters");
-        const source = "require('node:fs').writeFileSync(process.argv[1], 'started')";
-        const revoked = new GenericAdapter(fixture.node, "Environment fixture", ["-e", source]);
-        const pending = revoked.spawn(fixture.cancelled, fixture.cwd);
-        revoked.cancel(); await pending;
-        const active = new GenericAdapter(fixture.node, "Environment fixture", ["-e", source]);
-        void active.spawn(fixture.admitted, fixture.cwd);
-      }, { node: process.execPath, admitted, cancelled, cwd: repository });
-      expect(existsSync(admitted)).toBe(false);
-      expect(existsSync(cancelled)).toBe(false);
-    }
     return page;
   }
   async function settings(page: Page) {
@@ -86,15 +69,8 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
     await section.getByLabel("Access key ID", { exact: true }).fill(access);
     await section.getByLabel("Secret access key", { exact: true }).fill(secret);
   }
-  async function releaseAndVerify() {
-    release();
-    if (fault === "blocked shell" && admitted) {
-      await expect.poll(() => existsSync(admitted)).toBe(true);
-      expect(existsSync(cancelled)).toBe(false);
-    }
-  }
   async function close() {
-    await releaseAndVerify();
+    release();
     if (application) {
       if (fault === "blocked shell") await call(application.windows()[0], "ping", {}).catch(() => {});
       await application.close(); application = undefined;
@@ -133,7 +109,7 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
       await expect(section.getByRole("alert")).toContainText("Fixture log directory denied");
       await application!.evaluate(() => (globalThis as typeof globalThis & { actorLogFault: { restore: () => void } }).actorLogFault.restore());
     }
-    await releaseAndVerify();
+    release();
     await expect.poll(async () => { try { return (await call(page, "ping", {})).pong; } catch { return false; } }).toBeTruthy();
     expect(nativeChildren()).toHaveLength(1);
     await section.getByRole("button", { name: "Test Saved without actor", exact: true }).click();
@@ -142,7 +118,6 @@ for (const fault of ["blocked shell", "log directory"] as const) test(`device se
     await expect(section.getByRole("alert")).not.toContainText(secret);
     await application!.evaluate(({ dialog }, directory) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] }); }, repository);
     await page.getByRole("button", { name: "Open Repository", exact: true }).click();
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="weights.safetensors"]').click();
     await expect(page.getByText(tensor, { exact: false }).first()).toBeVisible();
     await expect(page.getByText("Desktop services unavailable", { exact: true })).toHaveCount(0);

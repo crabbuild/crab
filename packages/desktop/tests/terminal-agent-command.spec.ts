@@ -1,99 +1,84 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import { execFileSync } from "node:child_process";
-vi.mock("../electron/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getExpandedEnv } from "../electron/env/userShellEnv";
-import { agentRegistry } from "../electron/orchestrator-registry";
-import { _setRegistry, detectAgents, getCachedAgents } from "../electron/orchestrator-adapters";
-import { saveAgentConfig } from "../electron/orchestrator-settings";
-import { registerTerminalAgentCommand } from "../electron/terminal-agent-command";
+import { registerTerminalAgentCommand, type DetectedAgent } from "../electron/terminal-agent-command";
 
-describe.skipIf(process.platform === "win32")("host CLI presets", () => {
+vi.mock("../electron/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
+
+describe.skipIf(process.platform === "win32")("local terminal CLI presets", () => {
   let root: string;
-  let bin: string;
-  let configured: string;
-  let previousSettings: string | undefined;
+  let binary: string;
+  let proof: string;
+  let settings: string;
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "crab-host-cli-"));
-    bin = path.join(root, "bin");
-    fs.mkdirSync(bin);
-    configured = path.join(root, "configured cli");
-    const script = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fixture 1.2.3"; else printf "%s\\n" "$@" > "$CLI_PROOF"; printf "%s" "$CLI_CONFIG" >> "$CLI_PROOF"; fi\n';
-    fs.writeFileSync(path.join(bin, "fixture-cli"), script, { mode: 0o755 });
-    fs.writeFileSync(configured, script, { mode: 0o755 });
-    previousSettings = process.env.CRAB_DESKTOP_SETTINGS_PATH;
-    process.env.CRAB_DESKTOP_SETTINGS_PATH = path.join(root, "settings.json");
-    vi.mocked(getExpandedEnv).mockImplementation(async extra => ({ PATH: `${bin}:/usr/bin:/bin`, ...extra }));
-    _setRegistry({
-      createAdapter: () => { throw new Error("CLI fixture does not create adapters"); },
-      listRegistered: () => [{ type: "fixture", name: "Fixture CLI", manifest: { binary: "fixture-cli" }, capabilities: {} }],
-    });
+    root = mkdtempSync(path.join(tmpdir(), "crab-cli-preset-"));
+    binary = path.join(root, "claude");
+    proof = path.join(root, "output");
+    settings = path.join(root, "settings.json");
+    vi.stubEnv("CRAB_DESKTOP_SETTINGS_PATH", settings);
+    vi.mocked(getExpandedEnv).mockImplementation(async extra => ({ PATH: root, ...extra }));
+    writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PROOF"\n', { mode: 0o755 });
   });
   afterEach(() => {
-    _setRegistry(agentRegistry);
-    if (previousSettings === undefined) delete process.env.CRAB_DESKTOP_SETTINGS_PATH;
-    else process.env.CRAB_DESKTOP_SETTINGS_PATH = previousSettings;
-    fs.rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    vi.resetAllMocks();
+    rmSync(root, { recursive: true, force: true });
   });
-  function handler(shell = "/bin/sh") {
-    const handlers = new Map<string, (...args: unknown[]) => unknown>();
-    registerTerminalAgentCommand({ handle: (name, listener) => { handlers.set(name, listener); } }, () => shell);
-    return (command: string) => handlers.get("crab:term-agent-command")!(null, { agentType: "fixture", command }) as Promise<{ command: string; env?: Record<string, string> }>;
+
+  function configure(config: object) {
+    writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { "claude-code": { env: { PROOF: proof }, ...config } } }));
   }
 
-  it("resolves installed binaries, explicit paths, and disabled settings without stale cache", async () => {
-    expect((await detectAgents({ force: true }))[0]).toMatchObject({ available: true, path: path.join(bin, "fixture-cli") });
-    saveAgentConfig("fixture", { binaryPath: configured });
-    expect(getCachedAgents()).toBeNull();
-    expect((await detectAgents())[0]).toMatchObject({ available: true, configured: true, path: configured });
-    saveAgentConfig("fixture", { binaryPath: configured, enabled: false });
-    expect((await detectAgents())[0]).toMatchObject({ available: false });
-    expect((await detectAgents())[0].configured).toBeUndefined();
+  function terminal(shell = "/bin/sh") {
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    registerTerminalAgentCommand({ handle: (name, listener) => handlers.set(name, listener) }, () => shell);
+    return {
+      list: () => handlers.get("crab:term-agent-list")!() as Promise<DetectedAgent[]>,
+      launch: (...args: string[]) => handlers.get("crab:term-agent-command")!(null, "claude-code", args) as Promise<{command: string; env: Record<string, string>}>,
+    };
+  }
+
+  it("discovers local CLIs without executing them or disclosing their environment", async () => {
+    configure({});
+    const catalog = await terminal().list();
+    expect(catalog.filter(item => item.available)).toEqual([
+      { type: "claude-code", name: "Claude Code", binary: "claude", available: true, configured: false },
+    ]);
+    expect(existsSync(proof)).toBe(false);
   });
 
-  it("does not substitute an installed binary for a broken explicit override", async () => {
-    saveAgentConfig("fixture", { binaryPath: path.join(root, "missing-cli") });
-    expect((await detectAgents({ force: true }))[0]).toMatchObject({ available: false, configured: true, path: "" });
-    await expect(handler()("fixture-cli")).rejects.toThrow("not executable");
+  it("respects a disabled CLI and never substitutes PATH for a missing override", async () => {
+    const host = terminal();
+    configure({ enabled: false });
+    expect((await host.list()).some(item => item.available || item.configured)).toBe(false);
+    await expect(host.launch()).rejects.toThrow("not executable");
+    configure({ binaryPath: path.join(root, "missing") });
+    expect(await host.list()).toContainEqual(expect.objectContaining({ type: "claude-code", available: false, configured: true }));
+    await expect(host.launch()).rejects.toThrow("not executable");
   });
 
-  it("keeps a late probe from replacing a newer configuration's catalog", async () => {
-    let finish!: (env: Record<string, string>) => void;
-    const env = { PATH: `${bin}:/usr/bin:/bin` };
-    vi.mocked(getExpandedEnv).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
-    const previous = detectAgents({ force: true });
-    try {
-      saveAgentConfig("fixture", { binaryPath: configured });
-      await detectAgents();
-      finish(env);
-      await previous;
-      expect(getCachedAgents()?.[0].path).toBe(configured);
-    } finally { finish(env); await previous; }
+  it("preserves argument boundaries in both saved flags and typed option values", async () => {
+    const override = path.join(root, "CLI's executable");
+    writeFileSync(override, readFileSync(binary), { mode: 0o755 });
+    configure({ binaryPath: override, extraArgs: ["saved argument"] });
+    const prompt = "what's this? $HOME; echo hello";
+    const launch = await terminal().launch("--model", prompt);
+    execFileSync("/bin/sh", ["-c", launch.command], { env: launch.env });
+    expect(readFileSync(proof, "utf8")).toBe("saved argument\n--model\n" + prompt + "\n");
   });
 
-  it("executes the configured path and arguments with its environment", async () => {
-    const proof = path.join(root, "cli.txt");
-    saveAgentConfig("fixture", { binaryPath: configured, extraArgs: ["saved argument"], env: { CLI_PROOF: proof, CLI_CONFIG: "configured-value" } });
-    await detectAgents({ force: true });
-    const prepared = await handler()("fixture-cli --resume");
-    execFileSync("/bin/sh", ["-c", prepared.command], { env: { PATH: "/usr/bin:/bin", ...prepared.env } });
-    expect(fs.readFileSync(proof, "utf8")).toBe("saved argument\n--resume\nconfigured-value");
+  it.each(["powershell.exe", "pwsh.exe", "cmd.exe"])("quotes the configured path for %s", async shell => {
+    const override = path.join(root, "CLI with spaces");
+    writeFileSync(override, readFileSync(binary), { mode: 0o755 });
+    configure({ binaryPath: override });
+    const result = await terminal(shell).launch("--resume");
+    expect(result.command).toBe(shell === "cmd.exe" ? '"' + override + '" "--resume"' : "& '" + override + "' '--resume'");
   });
 
-  it("accepts a manifest's executable path containing spaces", async () => {
-    _setRegistry({ createAdapter: () => { throw new Error("Not used"); }, listRegistered: () => [
-      { type: "fixture", name: "Fixture CLI", manifest: { binary: configured }, capabilities: {} },
-    ] });
-    await detectAgents({ force: true });
-    expect(await handler()(`${configured} --resume`)).toMatchObject({ command: `'${configured}' --resume` });
-  });
-
-  it.each(["pwsh.exe", "powershell.exe", "cmd.exe"])("formats a configured path for %s", async shell => {
-    saveAgentConfig("fixture", { binaryPath: configured });
-    await detectAgents({ force: true });
-    const prepared = await handler(shell)("fixture-cli --resume");
-    expect(prepared.command).toBe(shell === "cmd.exe" ? `"${configured}" --resume` : `& '${configured}' --resume`);
+  it("rejects terminal control characters in a single argument", async () => {
+    await expect(terminal().launch("first\rsecond")).rejects.toThrow("Unsupported character");
   });
 });

@@ -266,7 +266,7 @@ publishToast({
 
 ### Agent Logs
 
-Set `CRAB_DESKTOP_LOG=debug` (or `trace`) in Settings → Orchestrator
+Set `CRAB_DESKTOP_LOG=debug` (or `trace`) before launching Desktop
 to increase agent verbosity. Logs are written to stderr and captured
 by the main process.
 

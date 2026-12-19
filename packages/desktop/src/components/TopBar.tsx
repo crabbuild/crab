@@ -89,20 +89,6 @@ export function TopBar({
     ? activeRepo!.label.replace(/^↳\s*(?:worktree:|wt:)?/, "")
     : null;
 
-  // Wrap onSpawnAgentTerminal to inject agentMeta derived from the active
-  // workspace and the selected agent preset before passing it downstream.
-  const handleSpawnAgentTerminalWithMeta = onSpawnAgentTerminal
-    ? (cmd: StartupCommand) => {
-        const worktreePath = activeRepo?.path ?? activeRepo?.cache_dir ?? "";
-        const agentType = cmd.icon ?? cmd.id;
-        const taskId = `topbar-${agentType}-${Date.now()}`;
-        onSpawnAgentTerminal({
-          ...cmd,
-          agentMeta: { taskId, agentType, worktreePath },
-        });
-      }
-    : undefined;
-
   // Workspace repo dropdown state.
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
@@ -354,7 +340,7 @@ export function TopBar({
         <TerminalSplitButton
           terminalActive={terminalActive}
           onOpenTerminal={onOpenTerminal}
-          onSpawnAgentTerminal={handleSpawnAgentTerminalWithMeta}
+          onSpawnAgentTerminal={activeRepo?.path ? onSpawnAgentTerminal : undefined}
         />
       </div>
     </header>
@@ -379,7 +365,8 @@ function TerminalSplitButton({
       <Button
         variant="outline"
         className={clsx(
-          "rounded-r-none border-r-0 text-xs",
+          "text-xs",
+          onSpawnAgentTerminal && "rounded-r-none border-r-0",
           terminalActive && "border-primary text-primary",
         )}
         onClick={onOpenTerminal}
@@ -388,9 +375,9 @@ function TerminalSplitButton({
         <Terminal size={14} />
         Terminal
       </Button>
-      <TerminalPresetMenu
+      {onSpawnAgentTerminal && <TerminalPresetMenu
         onSpawnPlain={onOpenTerminal}
-        onSelect={(command) => onSpawnAgentTerminal?.(command)}
+        onSelect={onSpawnAgentTerminal}
       >
         <Button
           variant="outline"
@@ -402,7 +389,7 @@ function TerminalSplitButton({
         >
           <ChevronDown size={10} />
         </Button>
-      </TerminalPresetMenu>
+      </TerminalPresetMenu>}
     </div>
   );
 }

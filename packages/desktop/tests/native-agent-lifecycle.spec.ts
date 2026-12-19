@@ -93,6 +93,15 @@ describe("native agent process ownership", () => {
     if (vaultDirectory) { await rm(vaultDirectory, { recursive: true, force: true }); vaultDirectory = undefined; }
   });
 
+  it("a first clone can recover from failed native startup without dispatching twice", async () => {
+    missingBinary = "fixture";
+    await expect(agent.start()).rejects.toThrow("Missing Crab v2 runtime");
+    missingBinary = undefined;
+    configure = child => child.methods.push("clone");
+    await agent.request("clone", { url: "https://example.test/org/demo.git", dest: "/fixture/demo", job_id: "clone" });
+    expect(children.flatMap(child => child.frames.map(frame => frame.method))).toEqual(["ping", "capabilities", "clone"]);
+  });
+
   it("checks transfer admission at the final local native write boundary", async () => {
     const admit = vi.fn((method: string) => { if (method === "file_materialize") throw new Error("Preparation was cancelled"); });
     agent = new Agent({ agent: "fixture", crab: "fixture-cli" }, process.env, [], undefined, admit);

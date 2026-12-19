@@ -324,7 +324,7 @@ describe("Stress and Soak Tests", () => {
 
       const client = new DaemonClient({
         socketDir: tmpDir, daemonEntryPath: "",
-        onSessionData: () => {}, onSessionExit: () => {}, onAgentStateChange: () => {},
+        onSessionData: () => {}, onSessionExit: () => {},
       });
       try {
         await client.ensureConnected();

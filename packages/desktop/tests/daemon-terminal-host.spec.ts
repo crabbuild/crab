@@ -117,12 +117,6 @@ function createMockClient(id = "client-1"): StreamClient & {
     sendExit(sessionId: string, code: number) {
       client.receivedExits.push({ sessionId, code });
     },
-    sendStateChanged(
-      _sessionId: string,
-      _state: string,
-      _previousState: string,
-      _timestamp: number,
-    ) {},
   };
   return client as unknown as StreamClient & typeof client;
 }
@@ -799,11 +793,6 @@ describe("TerminalHost", () => {
         cols: 120,
         rows: 40,
         streamClient: createMockClient(),
-        agentMeta: {
-          taskId: "task-1",
-          agentType: "claude",
-          worktreePath: "/path",
-        },
       });
 
       spawned[0]!.emitData(`\x1b]7;${pathToFileURL(updatedCwd).href}\x07`);
@@ -819,14 +808,11 @@ describe("TerminalHost", () => {
       expect(s1!.rows).toBe(24);
       expect(s1!.initialCwd).toBe(initialCwd);
       expect(path.normalize(s1!.cwd ?? "")).toBe(updatedCwd);
-      expect(s1!.agentMeta).toBeUndefined();
 
       const s2 = sessions.find((s) => s.sessionId === "sess-2");
       expect(s2).toBeDefined();
       expect(s2!.cols).toBe(120);
       expect(s2!.rows).toBe(40);
-      expect(s2!.agentMeta).toBeDefined();
-      expect(s2!.agentMeta!.taskId).toBe("task-1");
 
       const liveSessions = host.getLiveSessionInfo();
       const liveS1 = liveSessions.find((s) => s.id === "sess-1");

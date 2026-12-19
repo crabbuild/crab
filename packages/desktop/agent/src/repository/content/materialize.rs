@@ -286,6 +286,7 @@ impl FileSource {
         let runtime = tokio::runtime::Handle::current();
         let scope = self.scope();
         let Source::Pointer {
+            identity,
             target: Some(target),
             ..
         } = self.source.as_ref()
@@ -294,6 +295,9 @@ impl FileSource {
                 "only a captured working pointer can be materialized".into(),
             ));
         };
+        if matches!(identity, Identity::Sha256(_)) {
+            command::fetch_server_lfs(&target.working.root, &target.bytes, &scope).await?;
+        }
         let (workspace, mut temporary) = Workspace::create(
             &target.working.root,
             target.working.temporary_parent()?,

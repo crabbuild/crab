@@ -7,7 +7,7 @@
  * Persists configuration to localStorage.
  */
 
-import type { DetectedAgent } from "../../electron/orchestrator-adapters";
+import type { DetectedAgent } from "../../electron/terminal-agent-command";
 
 export interface SubOption {
   id: string;
@@ -44,13 +44,9 @@ export interface StartupCommand {
   order: number;
   /** Whether this preset is visible in the dropdown. */
   visible: boolean;
-  /** Icon identifier for the dropdown. */
-  icon?: string;
   /** Popular sub-options (flags/modes) for this agent. */
   subOptions?: SubOption[];
-  /** Agent metadata for daemon session tracking. Injected at spawn time. */
-  agentMeta?: { taskId: string; agentType: string; worktreePath: string };
-  /** Registry identity for host-resolved agent launches. Custom shell commands omit it. */
+  /** Identifier for host-resolved CLI launches. Custom shell commands omit it. */
   agentType?: string;
 }
 
@@ -63,7 +59,7 @@ export function availableAgentPresets(commands: readonly StartupCommand[], agent
     return [{
       ...(preset ?? {
         id: `agent-${agent.type}`, name: agent.name, command: agent.binary,
-        category: "builtin" as const, order: builtins.length + index, visible: true, icon: agent.type,
+        category: "builtin" as const, order: builtins.length + index, visible: true,
       }),
       agentType: agent.type,
     }];
@@ -101,7 +97,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 0,
     visible: true,
-    icon: "claude",
     subOptions: [
       { id: "claude-resume", label: "Resume last session", command: "claude --resume", description: "Continue previous conversation" },
       { id: "claude-print", label: "Non-interactive", command: "claude -p", description: "Print mode — single response, no REPL" },
@@ -125,7 +120,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 1,
     visible: true,
-    icon: "codex",
     subOptions: [
       { id: "codex-full-auto", label: "Full auto", command: "codex --full-auto", description: "Autonomous mode — no confirmations" },
       { id: "codex-exec", label: "Non-interactive (exec)", command: "codex exec", description: "Run once and exit" },
@@ -154,7 +148,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 2,
     visible: true,
-    icon: "aider",
     subOptions: [
       { id: "aider-architect", label: "Architect mode", command: "aider --architect", description: "Use architect + editor model pair" },
       { id: "aider-watch", label: "Watch mode", command: "aider --watch", description: "Watch files and auto-apply changes" },
@@ -179,7 +172,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 3,
     visible: true,
-    icon: "gemini",
     subOptions: [
       { id: "gemini-yolo", label: "YOLO mode (auto-approve)", command: "gemini -y", description: "Auto-approve all tool calls" },
       { id: "gemini-sandbox", label: "Sandbox mode", command: "gemini --sandbox", description: "Run in sandboxed environment" },
@@ -207,7 +199,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 4,
     visible: true,
-    icon: "q",
     subOptions: [
       { id: "q-trust-all", label: "Trust all tools", command: "q chat --trust-all-tools", description: "Allow all tools without confirmation" },
       { id: "q-resume", label: "Resume session", command: "q chat --resume", description: "Resume previous conversation" },
@@ -225,7 +216,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 5,
     visible: true,
-    icon: "kiro",
     subOptions: [
       { id: "kiro-trust-all", label: "Trust all tools", command: "kiro-cli chat --trust-all-tools", description: "Allow all tools without confirmation" },
       { id: "kiro-resume", label: "Resume session", command: "kiro-cli chat --resume", description: "Resume previous conversation" },
@@ -247,7 +237,6 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     category: "builtin",
     order: 6,
     visible: true,
-    icon: "opencode",
     subOptions: [
       { id: "opencode-non-interactive", label: "Non-interactive", command: "opencode -n", description: "Run without TUI" },
       { id: "opencode-quiet", label: "Quiet mode", command: "opencode -q", description: "Minimal output" },

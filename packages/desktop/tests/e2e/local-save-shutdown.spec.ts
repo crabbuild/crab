@@ -29,7 +29,6 @@ for (const outcome of ["published", "failed"] as const) test(`discard quit drain
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "save-shutdown", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="note.txt"]').click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL");

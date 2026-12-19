@@ -30,16 +30,6 @@ export interface TerminalSnapshot {
   scrollbackLines: number;
 }
 
-/** Activity state of an agent session as reported via OSC sequences. */
-export type AgentActivityState = "working" | "waiting" | "idle" | "exited";
-
-/** Metadata attached to agent sessions. */
-export interface AgentMeta {
-  taskId: string;
-  agentType: string;
-  worktreePath: string;
-}
-
 /** Summary info for a session returned by listSessions. */
 export interface SessionInfo {
   sessionId: string;
@@ -56,10 +46,6 @@ export interface SessionInfo {
   createdAt: number;
   /** Timestamp of the most recent PTY output chunk. Zero until first output. */
   lastDataAt?: number;
-  agentMeta?: AgentMeta & {
-    activityState: AgentActivityState;
-    stateChangedAt: number;
-  };
 }
 
 /** A connected stream client that receives PTY output. */
@@ -67,12 +53,6 @@ export interface StreamClient {
   id: string;
   sendData(sessionId: string, data: Buffer): void;
   sendExit(sessionId: string, code: number): void;
-  sendStateChanged(
-    sessionId: string,
-    state: AgentActivityState,
-    previousState: AgentActivityState,
-    timestamp: number,
-  ): void;
 }
 
 /** Abstraction over node-pty for testability. */

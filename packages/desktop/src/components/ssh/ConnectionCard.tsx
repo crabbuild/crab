@@ -14,7 +14,6 @@ import {
   FolderOpen,
   ArrowRightLeft,
   GripVertical,
-  Bot,
 } from "lucide-react";
 import { SshConnectionState } from "../../state";
 import type { SshProfile } from "./ssh-profile-types";
@@ -257,27 +256,6 @@ export function ConnectionCard({
                   ? connectionState.healthAlerts[0].message
                   : `${connectionState.healthAlerts.length} alerts`}
               </span>
-            </div>
-          )}
-
-          {/* Detected agent CLIs (connected only) */}
-          {isConnected && connectionState?.detectedAgents && connectionState.detectedAgents.some(a => a.available) && (
-            <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground" aria-label="Available agent CLIs">
-              <Bot size={11} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-              {connectionState.detectedAgents
-                .filter(a => a.available)
-                .map((agent) => (
-                  <span
-                    key={agent.name}
-                    className="inline-flex items-center rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium text-foreground"
-                    title={agent.version ? `${agent.name} (${agent.version}) at ${agent.path}` : `${agent.name} at ${agent.path}`}
-                  >
-                    {agent.name}
-                    {agent.version && (
-                      <span className="ml-0.5 text-muted-foreground">{agent.version}</span>
-                    )}
-                  </span>
-                ))}
             </div>
           )}
 

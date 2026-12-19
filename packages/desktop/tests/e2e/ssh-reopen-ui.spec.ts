@@ -127,7 +127,6 @@ for (const localNativeAvailable of [true, false]) test(`saved SSH repositories s
     await page.screenshot({ path: test.info().outputPath("ssh-healthy-sibling-recovered.png") });
     await page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "second-project", exact: true }).click();
     await expect(page.getByRole("button", { name: "Retry reopening repository", exact: true }).locator("..")).toContainText(/repo|git/i);
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await expect(page.getByRole("button", { name: "New File", exact: true })).toBeDisabled();
     await page.screenshot({ path: test.info().outputPath("ssh-failed-sibling-retryable.png") });
     renameSync(path.join(second, ".git-offline"), path.join(second, ".git"));

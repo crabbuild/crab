@@ -1,5 +1,5 @@
 import { ApplicationDialogs } from "@/components/ApplicationDialogs";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { EmptyState } from "./components/EmptyState";
 import { ProgressDrawer } from "./components/ProgressDrawer";
@@ -30,7 +30,6 @@ import {
   useSession,
   useWorkspaceSession,
 } from "./lib/session-context";
-import type { StartupCommand } from "./lib/terminal-presets";
 import { setupAllToastPublishers } from "./lib/toast-publishers";
 import { dismissToast, publishToast } from "./lib/toasts";
 import { SettingsProvider, useSetting, useSettings } from "./settings";
@@ -41,7 +40,8 @@ import {
 } from "./state";
 import { SettingsView } from "./views/SettingsView";
 import { SshView } from "./views/SshView";
-import type { SshTerminalRequest, TerminalStartupRequest } from "./views/TerminalView";
+import type { StartupCommand } from "./lib/terminal-presets";
+import type { SshTerminalRequest } from "./views/TerminalView";
 import { WorkspaceDashboardView } from "./views/WorkspaceDashboardView";
 
 // Side-effect imports: register commands in the command-registry at startup.
@@ -104,17 +104,14 @@ function Shell() {
     onRepoSwitch: selectWorkspaceRepo,
   });
 
-  // Tab bar select handler: dispatches tab-bar-activate and switches repo.
-  // Also pushes a navigation entry so ⌘[ / ⌘] can restore the switch.
+  // RepoDetail records the actual view once the switch succeeds. Pushing
+  // Explorer here would overwrite the departing repository's saved route.
   const handleTabSelect = useCallback(
     (relativePath: string) => {
-      if (relativePath !== activeWorkspaceRelativePath) {
-        nav.push({ view: "explorer", repoPath: relativePath });
-      }
       dispatch({ type: "tab-bar-activate", relativePath });
       selectWorkspaceRepo(relativePath);
     },
-    [dispatch, selectWorkspaceRepo, activeWorkspaceRelativePath, nav],
+    [dispatch, selectWorkspaceRepo],
   );
 
   // ⌘1–⌘9 keyboard shortcuts for tab positions.
@@ -126,13 +123,9 @@ function Shell() {
   const handleFuzzySelect = useCallback(
     (relativePath: string) => {
       fuzzySwitcher.closeSwitcher();
-      if (relativePath !== activeWorkspaceRelativePath) {
-        nav.push({ view: "explorer", repoPath: relativePath });
-      }
-      dispatch({ type: "tab-bar-activate", relativePath });
-      selectWorkspaceRepo(relativePath);
+      handleTabSelect(relativePath);
     },
-    [fuzzySwitcher, dispatch, selectWorkspaceRepo, activeWorkspaceRelativePath, nav],
+    [fuzzySwitcher, handleTabSelect],
   );
 
   // Start the heap watcher for memory-pressure eviction.
@@ -158,8 +151,8 @@ function Shell() {
   const [terminalRepoId, setTerminalRepoId] = useState<string | null>(null);
   const terminalActive = active != null && terminalRepoId === active.repo_id;
   const [terminalActivated, setTerminalActivated] = useState(false);
+  const [startup, setStartup] = useState<{ repoId: string; preset: StartupCommand } | null>(null);
   const [sshTerminalRequest, setSshTerminalRequest] = useState<SshTerminalRequest | null>(null);
-  const [startupRequest, setStartupRequest] = useState<TerminalStartupRequest | null>(null);
   const openTerminal = useCallback(() => {
     window.dispatchEvent(new CustomEvent("crab:open-terminal"));
   }, []);
@@ -170,7 +163,9 @@ function Shell() {
   const activeRepoPath = useActiveRepoKey();
   const prevRepoPathRef = useRef<string | null>(null);
 
-  useEffect(() => {
+  // Snapshot the old history before the incoming RepoDetail reports its
+  // initial view in a passive effect, or Explorer leaks into the old session.
+  useLayoutEffect(() => {
     const prevPath = prevRepoPathRef.current;
     const newPath = activeRepoPath;
 
@@ -181,7 +176,7 @@ function Shell() {
     if (prevPath) {
       const navState = nav.getState();
       sessionManager.deactivate(prevPath, {
-        activeView: nav.current?.view ?? "explorer",
+        activeView: navState.entries[navState.index].view,
         navHistory: navState.entries,
         navIndex: navState.index,
       });
@@ -487,15 +482,9 @@ function Shell() {
       setSshTerminalRequest((event as CustomEvent<SshTerminalRequest>).detail);
       openTerminal();
     };
-    const spawnAgent = (event: Event) => {
-      setStartupRequest((event as CustomEvent<TerminalStartupRequest>).detail);
-      openTerminal();
-    };
     window.addEventListener("crab:open-ssh-terminal-here", openSsh);
-    window.addEventListener("crab:spawn-agent-terminal", spawnAgent);
     return () => {
       window.removeEventListener("crab:open-ssh-terminal-here", openSsh);
-      window.removeEventListener("crab:spawn-agent-terminal", spawnAgent);
     };
   }, [openTerminal]);
 
@@ -519,16 +508,19 @@ function Shell() {
   }, [state.repos]);
 
   const handleViewChanged = useCallback((entry: NavEntry) => {
-    setTerminalRepoId(entry.view === "terminal" ? (active?.repo_id ?? null) : null,
-      );
+    setTerminalRepoId(entry.view === "terminal" ? (active?.repo_id ?? null) : null);
     if (entry.view === "terminal") setTerminalActivated(true);
-      // Restored entries already own this position in history. Compare routes
-      // instead of suppressing user navigation until the next animation frame.
-      if (entry.view === nav.current?.view && (entry.commit ?? null) === (nav.current.commit ?? null)) return;
-      // Attach the current workspace repo path to the entry for cross-repo nav.
-      nav.push({ ...entry, repoPath: entry.repoPath ?? activeWorkspaceRelativePath });
-  }, [nav, activeWorkspaceRelativePath, active?.repo_id],
-  );
+    // Session restoration can replace the stack after this render.
+    const { entries, index } = nav.getState();
+    const current = entries[index];
+    const repoPath = entry.repoPath ?? activeWorkspaceRelativePath;
+    if (
+      entry.view === current.view &&
+      (entry.commit ?? null) === (current.commit ?? null) &&
+      repoPath === (current.repoPath ?? null)
+    ) return;
+    nav.push({ ...entry, repoPath });
+  }, [nav, activeWorkspaceRelativePath, active?.repo_id]);
 
   const handleNavigate = useCallback((entry: NavEntry) => {
     nav.navigate({ ...entry, repoPath: entry.repoPath ?? activeWorkspaceRelativePath });
@@ -555,10 +547,6 @@ function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, [handleBack, handleForward, handleNavigate]);
 
-  const handleSpawnAgentTerminal = useCallback((command: StartupCommand) => {
-    window.dispatchEvent(new CustomEvent("crab:spawn-agent-terminal", { detail: command }));
-  }, []);
-
   return (
     <div className={`flex h-full w-full flex-col bg-background text-foreground ${showActivityBar ? "[--activity-bar-width:3rem]" : "[--activity-bar-width:0px]"}`}>
       <TopBar
@@ -572,9 +560,13 @@ function Shell() {
         onShowOverview={() => window.dispatchEvent(new CustomEvent("crab:show-repository-overview"))}
         terminalActive={terminalActive}
         onOpenTerminal={openTerminal}
+        onSpawnAgentTerminal={preset => {
+          if (!active?.path) return;
+          setStartup({ repoId: active.repo_id, preset });
+          openTerminal();
+        }}
         activityDrawerOpen={drawerOpen}
         onToggleActivityDrawer={() => setDrawerOpen((value) => !value)}
-        onSpawnAgentTerminal={handleSpawnAgentTerminal}
         workspaceName={workspaceActive ? (getActiveWorkspace(state)?.name ?? null) : null}
         workspaceRepos={workspaceActive ? activeWorkspaceRepos : undefined}
         activeWorkspaceRelativePath={activeWorkspaceRelativePath}
@@ -614,10 +606,10 @@ function Shell() {
                 repos={state.repos}
                 activeRepoId={terminalActive ? (active?.repo_id ?? null) : null}
                 maxKeptAlive={effectiveKeepAliveLimit}
+                startupRequest={startup?.repoId === active?.repo_id ? startup?.preset : null}
+                onStartupRequestHandled={() => setStartup(null)}
                 sshRequest={sshTerminalRequest}
                 onSshRequestHandled={() => setSshTerminalRequest(null)}
-                startupRequest={startupRequest}
-                onStartupRequestHandled={() => setStartupRequest(null)}
               />
             )}
           </section>

@@ -1,6 +1,5 @@
 import { tabVariants } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -61,7 +60,6 @@ import {
   RotateCcw,
   Search,
   Settings2,
-  SendHorizonal,
   SlidersHorizontal,
   SplitSquareHorizontal,
   SplitSquareVertical,
@@ -75,8 +73,9 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
+import type { StartupCommand } from "../lib/terminal-presets";
 import { PresetDropdown } from "../components/PresetDropdown";
+import { PasteConfirmDialog } from "../components/PasteConfirmDialog";
 import { SplitTreeRenderer } from "../components/SplitTreeRenderer";
 import { TerminalBookmarksPanel } from "../components/TerminalBookmarks";
 import { TerminalBreadcrumbBar } from "../components/TerminalBreadcrumbBar";
@@ -112,13 +111,6 @@ import {
   type PersistedSession,
   type SaveStateRequest,
 } from "../lib/terminal-persistence";
-import {
-  appendOutput,
-  markTerminalClosed,
-  registerTerminal,
-  removeTerminal,
-  terminalTail,
-} from "../lib/terminal-registry";
 import {
   queueRestoreSnapshot,
   replayQueuedRestoreSnapshot,
@@ -164,7 +156,6 @@ import {
 import {
   applyFontConfig,
   BookmarkManager,
-  detectAgent,
   extractDropPaths,
   getLastCommand,
   getTimeFilteredRange,
@@ -178,11 +169,6 @@ import { OpenRepo } from "../state";
 
 // --- Types ---
 
-export type TerminalStartupRequest = Pick<
-  import("../lib/terminal-presets").StartupCommand,
-  "name" | "command" | "cwd" | "env" | "agentMeta"
->;
-
 export interface SshTerminalRequest {
   profileId: string;
   hostname: string;
@@ -192,18 +178,11 @@ export interface SshTerminalRequest {
 
 interface Props {
   persistenceKey: string;
+  startupRequest?: StartupCommand | null;
+  onStartupRequestHandled?: () => void;
   sshRequest?: SshTerminalRequest | null;
   onSshRequestHandled?: () => void;
-  startupRequest?: TerminalStartupRequest | null;
-  onStartupRequestHandled?: () => void;
   repo: OpenRepo;
-  /**
-   * Optional — when provided, non-zero exit codes surface a "Send error
-   * to agent" pill in the toolbar. The callback receives a pre-formatted
-   * feedback string (last 200 lines + cwd + exit code) ready to drop
-   * into the chat composer.
-   */
-  onSendErrorToAgent?: (feedback: string) => void;
   /**
    * Whether this terminal view is currently visible. When false, the
    * container is hidden via `display: none` by the parent (e.g.
@@ -214,7 +193,7 @@ interface Props {
   visible?: boolean;
   /**
    * Default backend for newly spawned terminals. Daemon ownership keeps
-   * shells and agents alive across renderer eviction and application restarts.
+   * shells alive across renderer eviction and application restarts.
    */
   defaultSessionType?: "daemon" | "in-process";
 }
@@ -224,10 +203,6 @@ interface TermTab {
   title: string;
   shell: string;
   cwd?: string;
-  /** When set, indicates this tab was spawned with a startup command
-   *  and is waiting for the agent to produce output. Used to show
-   *  a loading indicator in the viewport. */
-  startupCommand?: string;
   /** When set, this terminal is an SSH remote terminal. */
   sshRemote?: {
     profileId: string;
@@ -253,12 +228,11 @@ interface TermInstance {
 
 /** Saved terminal profile. */
 interface TermProfile {
+  startupCommand?: string;
   name: string;
   shell: string;
   cwd?: string;
   env?: Record<string, string>;
-  startupCommand?: string;
-  agentMeta?: AgentMeta;
 }
 
 /** Pending cold-restore request waiting for user confirmation. */
@@ -302,12 +276,6 @@ const sshTermIpc = {
     (window.crab as any).ssh.onTerminalResumed(listener) as () => void,
 };
 
-interface AgentMeta {
-  taskId: string;
-  agentType: string;
-  worktreePath: string;
-}
-
 interface DaemonSessionSummary {
   id: string;
   daemonSessionId: string;
@@ -321,10 +289,6 @@ interface DaemonSessionSummary {
   rows: number;
   createdAt: number;
   lastDataAt: number;
-  agentMeta?: AgentMeta & {
-    activityState?: string;
-    stateChangedAt?: number;
-  };
 }
 
 interface DaemonAttachResult {
@@ -351,20 +315,18 @@ const ptyIpc = {
     cwd: string,
     shell?: string,
     extraEnv?: Record<string, string>,
-    startupCommand?: string,
-    agentMeta?: AgentMeta,
     sessionType?: "daemon" | "in-process",
     ownerPath?: string,
+    startupCommand?: string,
   ) =>
-    (window.crab as any).termSpawn({
+    window.crab.termSpawn({
+      startupCommand,
       cwd,
       shell,
       env: extraEnv,
-      startupCommand,
       ownerPath,
       sessionType,
-      ...(agentMeta != null ? { agentMeta } : {}),
-    }) as Promise<{ id: string; resolvedSessionType?: "daemon" | "in-process" }>,
+    }),
   write: (id: string, data: string) =>
     (window.crab as any).termWrite(id, data) as Promise<void>,
   resize: (id: string, cols: number, rows: number) =>
@@ -560,7 +522,7 @@ function savePasteGuardConfig(config: PasteGuardConfig) {
  * - Export output (text / HTML)
  * - Copy all output, rename tabs, search, context menu
  */
-export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible = true, defaultSessionType, sshRequest, onSshRequestHandled, startupRequest, onStartupRequestHandled }: Props) {
+export function TerminalView({ repo, persistenceKey, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
   const initialLeaf = createLeaf();
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
   const [activePaneId, setActivePaneId] = useState(initialLeaf.id);
@@ -621,14 +583,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
     content: string;
     termId: string;
   } | null>(null);
-  /**
-   * Exit codes for terminals that ended non-zero. Surfaces the "Send
-   * error to agent" pill, only when the parent wired up the callback.
-   */
-  const [failedExits, setFailedExits] = useState<Map<string, { exitCode: number; at: number }>>(
-    new Map(),
-  );
-
   /**
    * Tab badges: colored dot on unfocused terminal tabs indicating
    * command completion. Green for exit 0, red for non-zero.
@@ -799,9 +753,9 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       queueRestoreSnapshot(pendingRestoreSnapshotsRef.current, attached.id, attached.snapshot);
     } else {
       // A dead process cannot be resumed. Reopen its shell without rerunning
-      // a saved agent command or persisting its credentials.
+      // a saved command or persisting its credentials.
       const sessionType = saved.resolvedSessionType ?? requestedSessionTypeRef.current;
-      const spawned = await ptyIpc.spawn(cwd, saved.shell || undefined, undefined, undefined, undefined, sessionType, persistenceKey);
+      const spawned = await ptyIpc.spawn(cwd, saved.shell || undefined, undefined, sessionType, persistenceKey);
       tab = { id: spawned.id, title: saved.title, shell: saved.shell, cwd, resolvedSessionType: spawned.resolvedSessionType };
     }
     if (!restoreMountedRef.current) {
@@ -810,7 +764,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       else void ptyIpc.kill(tab.id);
       return tab;
     }
-    registerTerminal({ id: tab.id, label: `${repo.label ? repo.label + " · " : ""}${tab.title}`, cwd: tab.cwd || cwd });
     return tab;
   }
 
@@ -1013,27 +966,24 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [splitTree, activePaneId, initialRestoreComplete, visible, startupRequest, sshRequest]);
 
-  // Restore owns the initial layout; append requests only after it completes
-  // so a late restore cannot replace the new tab or race normal auto-spawn.
+  // A top-bar launch owns the initial tab. Wait for layout recovery so a late
+  // restore cannot discard the requested session or open a second shell.
   useEffect(() => {
     if (!startupRequest || !visible || !initialRestoreComplete) return;
     const leaf = findLeaf(splitTreeRef.current, activePaneId) ?? getAllLeaves(splitTreeRef.current)[0];
     if (!leaf) return;
     spawningRef.current = true;
     void spawnTab(leaf.id, undefined, {
-      name: startupRequest.name,
-      shell: "",
-      cwd: startupRequest.cwd,
-      env: startupRequest.env,
-      startupCommand: startupRequest.command,
-      agentMeta: startupRequest.agentMeta,
+      name: startupRequest.name, shell: "", cwd: startupRequest.cwd ?? repo.path,
+      env: startupRequest.env, startupCommand: startupRequest.command,
     }).finally(() => { spawningRef.current = false; });
     onStartupRequestHandled?.();
+    // Only a new request or completed restore should trigger a launch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startupRequest, visible, initialRestoreComplete]);
 
   // App queues this request until the active global terminal has mounted.
-  // Hidden repo and task terminals must never consume another terminal's request.
+  // Hidden repository terminals must never consume another terminal's request.
   useEffect(() => {
     if (!sshRequest || !visible || !initialRestoreComplete) return;
     spawningRef.current = true;
@@ -1097,7 +1047,7 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       ...(profile?.env || {}),
     };
     try {
-      const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, profile?.startupCommand, profile?.agentMeta, sessionTypeOverride ?? (profile?.agentMeta ? "daemon" : requestedSessionType), persistenceKey);
+      const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
       pendingSpawnPaneIdsRef.current.delete(paneId);
       persistenceReadyRef.current = true;
@@ -1106,22 +1056,16 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
         profile?.name ||
         (shellPath ? (shellPath.split("/").pop() ?? "shell") : "zsh");
       const title = profile?.name || `${shellName} ${tabCounter.current}`;
-      const tab: TermTab = { id, title, shell: shellPath ?? "", cwd, startupCommand: profile?.startupCommand, resolvedSessionType };
-      // Mark this terminal as pending startup so the first data clears the loading indicator.
-      if (profile?.startupCommand) {
-        startupPendingRef.current.add(id);
-      }
-      // Register with the global terminal registry so the @ context
-      // picker in the orchestrator composer can reference this session.
-      registerTerminal({
-        id,
-        label: `${repo.label ? repo.label + " · " : ""}${title}`,
-        cwd,
-      });
+      // Only the display name belongs in the tab. Reopening a dead session
+      // must never replay a startup command or its environment overrides.
+      const tab: LeafTab = {
+        id, title, shell: shellPath ?? "", cwd, resolvedSessionType,
+        presetName: profile?.startupCommand ? profile.name : undefined,
+      };
       setSplitTree((prev) =>
         updateLeaf(prev, paneId, (leaf) => ({
           ...leaf,
-          tabs: [...leaf.tabs, tab as LeafTab],
+          tabs: [...leaf.tabs, tab],
           activeTab: id,
         })),
       );
@@ -1191,11 +1135,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
         resolvedSessionType: "daemon",
       };
 
-      registerTerminal({
-        id: attached.id,
-        label: `${repo.label ? repo.label + " · " : ""}${title}`,
-        cwd: attached.cwd || summary.cwd || summary.initialCwd || repo.path || "",
-      });
       queueRestoreSnapshot(pendingRestoreSnapshotsRef.current, attached.id, attached.snapshot);
 
       let mruPaneId = paneId;
@@ -1299,7 +1238,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       term.xterm.dispose();
       terminalsRef.current.delete(tabId);
     }
-    removeTerminal(tabId);
   }
 
   function removeTabFromLayout(paneId: string, tabId: string) {
@@ -1877,23 +1815,12 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
   }
 
   // Listen for data from the pty with buffering.
-  /** Tracks terminal IDs that were spawned with a startup command and
-   *  haven't received their first real data yet. On first data, we clear
-   *  the loading indicator from the xterm buffer. */
-  const startupPendingRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const off = ptyIpc.onData(({ id, data, ownerPath }) => {
       if (ownerPath && ownerPath !== persistenceKey) return;
       if (!ownerPath && !findLeafByTab(splitTreeRef.current, id)) return;
       const t = terminalsRef.current.get(id);
       if (t) {
-        // If this is the first data for a startup-command tab, clear the
-        // loading indicator before writing the real output.
-        if (startupPendingRef.current.has(id)) {
-          startupPendingRef.current.delete(id);
-          t.xterm.clear();
-          t.xterm.write("\x1b[H"); // Move cursor to top-left
-        }
         // Strip ED 3 (\x1b[3J) — "Erase Saved Lines" — from PTY output.
         // Shells send this in response to Ctrl+L to destroy scrollback, but
         // we want scrollback preserved so users can scroll up to find history.
@@ -1909,9 +1836,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
           const buf = pendingDataRef.current.get(id);
           if (buf) buf.push(data); else pendingDataRef.current.set(id, [data]);
         }
-      }
-      if (!hiddenDaemonSessionIdsRef.current.has(id)) {
-        appendOutput(id, data);
       }
     });
     return off;
@@ -1959,8 +1883,8 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
 
   // IPC exit listener — fires regardless of the `visible` prop because IPC
   // events are not gated on DOM visibility. This ensures that when a kept-alive
-  // terminal's process exits while hidden, state updates (failedExits, xterm
-  // output) still occur. Tab badges are set separately via handleCommandComplete
+  // terminal's process exits while hidden, xterm still shows
+  // the exit status. Tab badges are set separately via handleCommandComplete
   // (shell integration path), which also runs regardless of visibility.
   useEffect(() => {
     const off = ptyIpc.onExit(({ id, exitCode }) => {
@@ -1968,17 +1892,9 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       if (t) {
         t.xterm.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`);
       }
-      markTerminalClosed(id);
-      if (exitCode !== 0 && onSendErrorToAgent) {
-        setFailedExits((prev) => {
-          const next = new Map(prev);
-          next.set(id, { exitCode, at: Date.now() });
-          return next;
-        });
-      }
     });
     return off;
-  }, [onSendErrorToAgent]);
+  }, []);
 
   // Listen for cold-restore events from the daemon bridge.
   // Each event represents a session that was checkpointed before a crash
@@ -2070,52 +1986,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
       });
     });
     return off ?? (() => {});
-  }, []);
-
-  // ─── Send terminal error to the agent ───────────────────────────
-  //
-  // Drops the last 200 ANSI-stripped lines plus the workspace cwd and
-  // exit code into the composer, then clears the failure marker. The
-  // chat composer owns the "how do we get this in front of the user"
-  // part — we just hand it a formatted feedback blob.
-
-  const sendErrorToAgent = useCallback(
-    (termId: string) => {
-      if (!onSendErrorToAgent) return;
-      const failure = failedExits.get(termId);
-      if (!failure) return;
-
-      const rawTail = terminalTail(termId, 16 * 1024);
-      const stripped = stripAnsiForAgent(rawTail);
-      const lines = stripped.split(/\r?\n/).slice(-200).join("\n");
-      const allTabs = getAllLeaves(splitTree).flatMap((l) => l.tabs);
-      const termMeta = allTabs.find((t) => t.id === termId);
-      const label = termMeta?.title ?? "terminal";
-
-      const feedback = [
-        `The last command in \`${label}\` (${repo.path ?? "workspace"}) exited ${failure.exitCode}.`,
-        "Investigate the failure and fix the root cause. Output (last 200 lines):",
-        "",
-        "```",
-        lines,
-        "```",
-      ].join("\n");
-      onSendErrorToAgent(feedback);
-      setFailedExits((prev) => {
-        const next = new Map(prev);
-        next.delete(termId);
-        return next;
-      });
-    },
-    [failedExits, onSendErrorToAgent, splitTree, repo.path],
-  );
-
-  const dismissError = useCallback((termId: string) => {
-    setFailedExits((prev) => {
-      const next = new Map(prev);
-      next.delete(termId);
-      return next;
-    });
   }, []);
 
   // Filtered command history for quick commands palette.
@@ -2509,31 +2379,6 @@ export function TerminalView({ repo, persistenceKey, onSendErrorToAgent, visible
             </DropdownMenu>
           </div>
         )}
-        {onSendErrorToAgent &&
-          (() => {
-            const activeTab = getActivePane()?.activeTab;
-            const failure = activeTab ? failedExits.get(activeTab) : undefined;
-            if (!activeTab || !failure) return null;
-            return (
-              <div
-                role="status"
-                className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2"
-              >
-                <Badge variant="destructive">Exit {failure.exitCode}</Badge>
-                <Button size="xs" onClick={() => sendErrorToAgent(activeTab)}>
-                  <SendHorizonal data-icon="inline-start" /> Send error to agent
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  onClick={() => dismissError(activeTab)}
-                  aria-label="Dismiss exit notice"
-                >
-                  <X />
-                </Button>
-              </div>
-            );
-          })()}
       </div>
 
       {/* Preset layouts */}
@@ -3036,15 +2881,7 @@ function TerminalPane({
       container.appendChild(wrapper);
       xterm.open(wrapper);
 
-      // If this tab was spawned with a startup command (agent preset),
-      // show a brief loading indicator so the user gets immediate feedback
-      // while the shell initializes and the agent starts up.
       const activeTabObj = pane.tabs.find((t) => t.id === pane.activeTab);
-      if (activeTabObj?.startupCommand) {
-        const agentName = activeTabObj.title || activeTabObj.startupCommand;
-        xterm.write(`\x1b[90m  Starting ${agentName}...\x1b[0m`);
-      }
-
       // Apply font ligature settings.
       applyFontConfig(xterm, fontConfig);
 
@@ -3361,7 +3198,7 @@ function TerminalPane({
         if (currentCwd && currentCwd !== lastCwd) {
           lastCwdRef.current.set(tab.id, currentCwd);
           // Only update if we're not currently showing a duration indicator.
-          if (!durationTimerRef.current.has(tab.id)) {
+          if (!durationTimerRef.current.has(tab.id) && (!tab.presetName || currentDuration !== null)) {
             const basename = currentCwd.split("/").filter(Boolean).pop() ?? currentCwd;
             onUpdateTabTitle(tab.id, basename);
           }
@@ -3438,12 +3275,13 @@ function TerminalPane({
           setRenamingTab={setRenamingTab}
           onCloseTab={onKillTab}
         />
-        <PresetDropdown
-          onSelect={(cmd) => onSpawnTab(undefined, { name: cmd.name, shell: "", cwd: cmd.cwd, env: cmd.env, startupCommand: cmd.command, agentMeta: cmd.agentMeta })}
-          onSpawnPlain={() => onSpawnTab()}
-        />
-
         <div className="ml-auto flex shrink-0 items-center gap-1 px-1">
+          <PresetDropdown
+            onSpawnPlain={() => onSpawnTab()}
+            onSelect={preset => onSpawnTab(undefined, {
+              name: preset.name, shell: "", cwd: preset.cwd, env: preset.env, startupCommand: preset.command,
+            })}
+          />
           <Toggle
             size="icon-xs"
             pressed={scrollLocked}
@@ -3759,6 +3597,7 @@ function TerminalPane({
 
       {/* Scroll to bottom button */}
       <TerminalStatusBar
+        presetName={pane.tabs.find(tab => tab.id === pane.activeTab)?.presetName}
         shellName={pane.tabs.find((t) => t.id === pane.activeTab)?.shell?.split("/").pop() ?? "zsh"}
         cwd={trackedCwd}
         shellIntegration={
@@ -3769,19 +3608,6 @@ function TerminalPane({
         scrollbackLines={pane.activeTab ? (terminalsRef.current.get(pane.activeTab)?.xterm.buffer?.active?.length ?? 0) : 0}
         maxScrollback={10000}
         connected={true}
-        agentType={(() => {
-          if (!pane.activeTab) return null;
-          const si = shellIntegrationRef.current.get(pane.activeTab);
-          if (!si?.state.runningCommand) return null;
-          const detection = detectAgent(si.state.runningCommand);
-          return detection?.type ?? null;
-        })()}
-        agentDuration={(() => {
-          if (!pane.activeTab) return null;
-          const si = shellIntegrationRef.current.get(pane.activeTab);
-          if (!si?.state.commandStartedAt) return null;
-          return Date.now() - si.state.commandStartedAt;
-        })()}
         onCwdClick={(cwd) => {
           // Navigate to cwd in file tree (placeholder — emits to parent).
           if (pane.activeTab) {
@@ -3997,12 +3823,11 @@ function TerminalSessionManager({
   const matches = (text: string) => !query || text.toLowerCase().includes(query);
   const visibleOpenTabs = openTabs.filter(({ tab }) => {
     const session = sessionById.get(tab.id);
-    return matches(`${tab.title} ${session?.cwd ?? ""} ${session?.initialCwd ?? ""} ${session?.agentMeta?.agentType ?? ""}`);
+    return matches(`${tab.title} ${session?.cwd ?? ""} ${session?.initialCwd ?? ""}`);
   });
   const background = sessions.filter((session) => !openTerminalIds.has(session.id) && matches(sessionSearchText(session)));
   const pinned = background.filter((session) => pinnedSessionIds.has(session.id));
-  const agentSessions = background.filter((session) => !pinnedSessionIds.has(session.id) && session.agentMeta);
-  const shellSessions = background.filter((session) => !pinnedSessionIds.has(session.id) && !session.agentMeta);
+  const shellSessions = background.filter((session) => !pinnedSessionIds.has(session.id));
 
   return (
     <aside
@@ -4080,7 +3905,7 @@ function TerminalSessionManager({
           <Input
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search sessions by title, cwd, or agent"
+              placeholder="Search sessions by title or cwd"
               className="min-w-0 flex-1 bg-transparent text-[11px] text-foreground placeholder:text-muted-foreground outline-none"
               autoFocus
             />
@@ -4147,20 +3972,6 @@ function TerminalSessionManager({
                 key={session.id}
                 session={session}
                 pinned
-                onAttach={onAttach}
-                onOpenInSplit={onOpenInSplit}
-                onTogglePin={onTogglePin}
-                onKill={onKill}
-              />
-            ))}
-        </SessionGroup>
-
-        <SessionGroup title="Agent Sessions" empty="No background agent sessions." count={agentSessions.length}>
-          {agentSessions.map((session) => (
-              <DaemonSessionRow
-                key={session.id}
-                session={session}
-                pinned={false}
                 onAttach={onAttach}
                 onOpenInSplit={onOpenInSplit}
                 onTogglePin={onTogglePin}
@@ -4780,11 +4591,6 @@ function ContextMenu({
 // --- Helpers ---
 
 function daemonSessionTitle(session: DaemonSessionSummary, fallbackIndex?: number): string {
-  if (session.agentMeta) {
-    const agent = session.agentMeta.agentType || "agent";
-    const worktree = basename(session.agentMeta.worktreePath || session.cwd || session.initialCwd);
-    return worktree ? `${agent} · ${worktree}` : agent;
-  }
   const cwdName = basename(session.cwd || session.initialCwd);
   if (cwdName) return cwdName;
   return fallbackIndex ? `shell ${fallbackIndex}` : "shell";
@@ -4797,15 +4603,11 @@ function sessionSubtitle(session: DaemonSessionSummary): string {
     cwd,
     lastActive ? `last output ${formatRelativeTime(lastActive)}` : "no output yet",
   ];
-  if (session.agentMeta?.activityState) parts.push(session.agentMeta.activityState);
   return parts.join(" · ");
 }
 
 function sessionStatusLabel(session: DaemonSessionSummary): string {
   if (!session.isAlive) return "Exited";
-  if (session.agentMeta?.activityState && session.agentMeta.activityState !== "idle") {
-    return session.agentMeta.activityState;
-  }
   if (session.shellState === "pending") return "Starting";
   return "Daemon";
 }
@@ -4816,10 +4618,6 @@ function sessionSearchText(session: DaemonSessionSummary): string {
     session.daemonSessionId,
     session.cwd,
     session.initialCwd,
-    session.agentMeta?.taskId,
-    session.agentMeta?.agentType,
-    session.agentMeta?.worktreePath,
-    session.agentMeta?.activityState,
   ].filter(Boolean).join(" ");
 }
 
@@ -4840,13 +4638,4 @@ function formatRelativeTime(timestamp: number): string {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
-}
-
-/**
- * Strip ANSI escape codes from terminal output so the agent prompt
- * isn't polluted with colour codes and cursor moves.
- */
-function stripAnsiForAgent(str: string): string {
-  // eslint-disable-next-line no-control-regex
-  return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
 }

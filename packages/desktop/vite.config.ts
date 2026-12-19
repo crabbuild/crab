@@ -16,6 +16,7 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    license: { fileName: "THIRD-PARTY-LICENSES.md" },
     emptyOutDir: true,
     target: "chrome120",
     rolldownOptions: {

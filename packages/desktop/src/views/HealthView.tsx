@@ -101,7 +101,7 @@ export function HealthView() {
     lines.push("");
 
     if (health) {
-      lines.push(`Agent version: ${health.agent_version}`);
+      lines.push(`Repository service version: ${health.agent_version}`);
       lines.push(`CLI version: ${health.crab_cli_version ?? "not installed"}`);
       lines.push(`Cache dir: ${health.cache_dir}`);
       lines.push(`Cache used: ${formatBytes(health.cache_used_bytes)}`);
@@ -246,7 +246,7 @@ export function HealthView() {
           {/* Version & path cards */}
           <div className="grid grid-cols-[repeat(auto-fit,minmax(160px,1fr))] gap-3">
             <Card
-              title="Agent Version"
+              title="Repository Service Version"
               value={health.agent_version}
               icon={<CheckCircle2 size={14} className="text-success" />}
             />
@@ -268,7 +268,7 @@ export function HealthView() {
                   Crab CLI not detected
                 </div>
                 <p className="mb-3 text-xs text-muted-foreground">
-                  The CLI may be installed but not in the agent&apos;s PATH. If you installed via{" "}
+                  The CLI may be installed but not in the repository service&apos;s PATH. If you installed via{" "}
                   <code className="rounded bg-background px-1 py-0.5 font-mono text-[11px]">make install</code>{" "}
                   it lives at <code className="rounded bg-background px-1 py-0.5 font-mono text-[11px]">~/.cargo/bin/crab</code>.
                 </p>
@@ -282,7 +282,7 @@ export function HealthView() {
                   <div>export PATH=&quot;$HOME/.cargo/bin:$PATH&quot;</div>
                 </div>
                 <p className="mt-2 text-[10px] text-muted-foreground">
-                  Note: The desktop agent may not inherit your shell&apos;s PATH. Restart the app after installing.
+                  Note: The repository service may not inherit your shell&apos;s PATH. Restart the app after installing.
                 </p>
               </div>
             )}

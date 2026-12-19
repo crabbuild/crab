@@ -1,3 +1,4 @@
+import { ServerConnection } from "../components/CrabServer";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
@@ -14,7 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import clsx from "clsx";
 import {
-  Bot,
+  FlaskConical,
   Check,
   Cloud,
   Copy,
@@ -58,7 +59,6 @@ import { importVsCodeTheme } from "../lib/vscode-theme-import";
 import { isWorkspaceSetting } from "../lib/workspace-settings-store";
 import { DEFAULT_SETTINGS, Settings, useUserSettings } from "../settings";
 import { useActiveRepo } from "../state";
-import { AgentManagerView } from "./AgentManagerView";
 import { DiagnosticsView } from "./DiagnosticsView";
 import { HealthView } from "./HealthView";
 import { StorageConfigSection } from "./StorageConfigSection";
@@ -78,7 +78,7 @@ type SectionId =
   | "git"
   | "storage"
   | "integrations"
-  | "agents"
+  | "experiments"
   | "ssh"
   | "diagnostics"
   | "general";
@@ -95,7 +95,7 @@ const SECTIONS: SectionDef[] = [
   { id: "git", label: "Git & Diff", icon: GitCompareArrows },
   { id: "storage", label: "Storage & Cache", icon: Cloud },
   { id: "integrations", label: "Integrations", icon: GitPullRequest },
-  { id: "agents", label: "Agents & AI", icon: Bot },
+  { id: "experiments", label: "Experiments", icon: FlaskConical },
   { id: "ssh", label: "SSH Remote", icon: Monitor },
   { id: "diagnostics", label: "Diagnostics", icon: Terminal },
   { id: "general", label: "General", icon: Info },
@@ -127,8 +127,6 @@ export function SettingsView() {
     }
   }, [activeRepo, scope]);
 
-  // Listen for programmatic navigation to a specific section (e.g. from
-  // the "Add Agent" button in the chat input).
   useEffect(() => {
     // Map legacy section IDs to new consolidated IDs for backward compat
     const LEGACY_MAP: Record<string, SectionId> = {
@@ -140,13 +138,12 @@ export function SettingsView() {
       commit: "git",
       notifications: "diagnostics",
       prefetch: "storage",
-      experiments: "agents",
+      experiments: "experiments",
       forge: "integrations",
       integrations: "integrations",
       storage: "storage",
       cache: "storage",
       memory: "storage",
-      agents: "agents",
       ssh: "ssh",
       logs: "diagnostics",
       "pty-daemon": "diagnostics",
@@ -251,7 +248,7 @@ export function SettingsView() {
               {section === "git" && <GitAndDiff />}
               {section === "storage" && <StorageAndCache />}
               {section === "integrations" && <ForgeAuthentication />}
-              {section === "agents" && <AgentsAndAI />}
+              {section === "experiments" && <ExperimentSettings />}
               {section === "ssh" && <SshSettings />}
               {section === "diagnostics" && <DiagnosticsSection />}
               {section === "general" && <GeneralSection />}
@@ -422,7 +419,7 @@ function AppearanceAndEditor() {
         </Row>
         <Row
           label="Show activity bar"
-          hint="The 48 px icon column with Explorer / Search / Changes."
+          hint="Show the icon column with Files, Git and other views."
           setting="showActivityBar"
         >
           <Toggle
@@ -784,7 +781,6 @@ const DND_DURATIONS = [
   { value: "indefinite", label: "Until I turn it off" },
 ] as const;
 
-// ---- Section: Agents & AI (merged: Agents + Experiment Tracking) -----
 
 type ProviderId = "none" | "mlflow" | "wandb";
 
@@ -1011,15 +1007,12 @@ function ExperimentTracking() {
   );
 }
 
-function AgentsAndAI() {
+function ExperimentSettings() {
   return (
     <Section
-      title="Agents & AI"
-      subtitle="Manage AI agents and experiment tracking integrations."
+      title="Experiments"
+      subtitle="Manage experiment tracking integrations."
     >
-      <SubSection title="Agent Configuration">
-        <AgentManagerView />
-      </SubSection>
       <ExperimentTracking />
     </Section>
   );
@@ -1308,8 +1301,11 @@ function ForgeAuthentication() {
   return (
     <Section
       title="Integrations"
-      subtitle="Connect to code-hosting providers for cloning private repos, viewing PRs, and managing issues. Credentials are stored securely in the OS keychain."
+      subtitle="Manage credentials for Git remotes and code-hosting providers."
     >
+      <SubSection title="Crab Server">
+        <ServerConnection />
+      </SubSection>
       {feedback && (
         <div
           className={clsx(
@@ -1877,8 +1873,8 @@ function DiagnosticsSection() {
           />
         </Row>
         <Row
-          label="Mute agent error notifications"
-          hint="Suppress toasts for agent errors and unexpected crashes."
+          label="Mute repository service errors"
+          hint="Suppress toasts for repository service errors and unexpected crashes."
           setting="notifications"
         >
           <Toggle
@@ -1930,7 +1926,7 @@ function DiagnosticsSection() {
           />
         </Row>
         <Row
-          label="Agent log level"
+          label="Repository service log level"
           hint="Applies after restarting Crab Desktop. Logs go to the launcher terminal."
         >
           <SettingsSelect
@@ -2066,7 +2062,7 @@ function GeneralSection() {
           <div className="mb-3 text-lg font-semibold">Crab Desktop</div>
           <div className="grid grid-cols-2 gap-3 text-sm">
             <KV label="Desktop version" value={desktopVersion} />
-            <KV label="Agent version" value={data?.agent_version ?? "…"} />
+            <KV label="Repository service version" value={data?.agent_version ?? "…"} />
             <KV
               label="Crab CLI"
               value={
@@ -2256,8 +2252,8 @@ function SshSettings() {
               <Toggle checked={true} onChange={() => {}} />
             </Row>
             <Row
-              label="Auto-deploy agent"
-              hint="Automatically deploy the remote agent on first connection."
+              label="Auto-deploy repository service"
+              hint="Automatically deploy the remote repository service on first connection."
             >
               <Toggle checked={true} onChange={() => {}} />
             </Row>

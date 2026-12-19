@@ -147,7 +147,7 @@ commands.register({
 
 commands.register({
   id: "view.stash",
-  title: "Navigate to Changes & Stashes",
+  title: "Navigate to Stashes",
   category: "View",
   keywords: ["stash", "saved", "shelved", "changes"],
   run: async () => {},

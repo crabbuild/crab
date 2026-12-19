@@ -30,8 +30,6 @@ export function useFuzzySwitcherShortcut(workspaceActive: boolean) {
         if (target.closest(".xterm")) return;
         // Monaco editor uses textarea inside .monaco-editor
         if (target.closest(".monaco-editor")) return;
-        // Skip if inside an orchestrator view that has its own ⌘K handler
-        if (target.closest("[data-orchestrator-palette]")) return;
         // Allow if it's a regular input/textarea not inside the above
         if (tag === "TEXTAREA" && !target.closest("[data-fuzzy-switcher]")) return;
       }

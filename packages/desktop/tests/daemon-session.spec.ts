@@ -129,14 +129,6 @@ function createMockClient(id = "client-1"): StreamClient & {
     sendExit(sessionId: string, code: number) {
       client.receivedExits.push({ sessionId, code });
     },
-    sendStateChanged(
-      sessionId: string,
-      state: string,
-      previousState: string,
-      timestamp: number,
-    ) {
-      client.receivedStateChanges.push({ sessionId, state, previousState, timestamp });
-    },
   };
   return client as unknown as StreamClient & typeof client;
 }
@@ -700,28 +692,6 @@ describe("Session", () => {
       subprocess.emitExit(0);
       session.resize(200, 50);
       expect(subprocess.resizes).toHaveLength(0);
-    });
-
-    it("stores agentMeta", () => {
-      const subprocess = new MockSubprocessHandle();
-      const session = new Session({
-        sessionId: "test-1",
-        cols: 80,
-        rows: 24,
-        subprocess,
-        shellReadySupported: false,
-        agentMeta: {
-          taskId: "task-123",
-          agentType: "claude",
-          worktreePath: "/path/to/worktree",
-        },
-      });
-
-      expect(session.agentMeta).toEqual({
-        taskId: "task-123",
-        agentType: "claude",
-        worktreePath: "/path/to/worktree",
-      });
     });
 
     it("getCwd returns null initially", () => {

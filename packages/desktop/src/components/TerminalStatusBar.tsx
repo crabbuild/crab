@@ -14,31 +14,27 @@ import {
 import { useEffect, useState } from "react";
 import type { ShellIntegrationState } from "../lib/terminal-shell-integration";
 import { formatDuration } from "../lib/terminal-shell-integration";
-import type { AgentType } from "../lib/terminal-ux-enhancements";
-import { agentIcon } from "../lib/terminal-ux-enhancements";
 
 interface Props {
   shellName: string;
+  presetName?: string;
   cwd: string | null;
   shellIntegration: ShellIntegrationState | null;
   scrollbackLines: number;
   maxScrollback: number;
   connected: boolean;
-  agentType: AgentType | null;
-  agentDuration: number | null;
   onCwdClick?: (cwd: string) => void;
   onShellClick?: () => void;
 }
 
 export function TerminalStatusBar({
   shellName,
+  presetName,
   cwd,
   shellIntegration,
   scrollbackLines,
   maxScrollback,
   connected,
-  agentType,
-  agentDuration,
   onCwdClick,
   onShellClick,
 }: Props) {
@@ -83,14 +79,8 @@ export function TerminalStatusBar({
         <span>{shellName}</span>
       </Button>
 
-      {/* Agent indicator */}
-      {agentType && (
-        <span className="flex items-center gap-1 text-primary" title={`Agent: ${agentType}`}>
-          <span>{agentIcon(agentType)}</span>
-          {agentDuration !== null && (
-            <span className="font-mono">{formatDuration(agentDuration)}</span>
-          )}
-        </span>
+      {presetName && shellIntegration?.lastCommandDuration == null && (
+        <span className="truncate text-primary" title="Terminal preset">{presetName}</span>
       )}
 
       {/* CWD */}

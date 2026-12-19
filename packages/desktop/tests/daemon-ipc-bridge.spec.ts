@@ -186,15 +186,13 @@ describe("IPC Bridge", () => {
       }));
     });
 
-    it("forwards agentMeta to createOrAttach and sets shellReadySupported true", async () => {
+    it("sets shellReadySupported true", async () => {
       const { ipcMain, client, opts } = createBridgeOpts();
       registerDaemonTerminalIpc(opts);
 
-      const agentMeta = { taskId: "task-123", agentType: "claude", worktreePath: "/workspace/project" };
-      await ipcMain.invoke("crab:term-spawn", "/home", undefined, undefined, undefined, agentMeta);
+      await ipcMain.invoke("crab:term-spawn", "/home");
 
       expect(client.request).toHaveBeenCalledWith("createOrAttach", expect.objectContaining({
-        agentMeta,
         shellReadySupported: true,
       }));
     });

@@ -28,7 +28,6 @@ function makeSession(overrides: Partial<LiveSessionInfo> = {}): LiveSessionInfo 
     cwd: "cwd" in overrides ? overrides.cwd! : "/home/user/project",
     cols: overrides.cols ?? 80,
     rows: overrides.rows ?? 24,
-    agentMeta: overrides.agentMeta,
     pendingBuffer: overrides.pendingBuffer,
   };
 }
@@ -565,7 +564,7 @@ describe("integration: sessions survive binary swap", () => {
     const sessions: LiveSessionInfo[] = [
       makeSession({ id: "wt1@@sess1", pid: 5001 }),
       makeSession({ id: "wt1@@sess2", pid: 5002 }),
-      makeSession({ id: "wt2@@sess3", pid: 5003, agentMeta: { taskId: "t1", agentType: "claude", worktreePath: "/wt2" } }),
+      makeSession({ id: "wt2@@sess3", pid: 5003 }),
     ];
     const ptyFds = [20, 21, 22];
 

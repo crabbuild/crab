@@ -150,10 +150,6 @@ export class DaemonSessions implements DaemonApi {
     }
   }
 
-  async getAgentSessions(): Promise<SessionInfo[]> {
-    return (await this.listSessions()).filter(session => session.agentMeta !== undefined);
-  }
-
   mapSessionId(rendererId: string, daemonId: string): void { this.current.mapSessionId(rendererId, daemonId); }
   getDaemonSessionId(rendererId: string): string | undefined { return this.current.getDaemonSessionId(rendererId); }
   unmapSessionId(rendererId: string): void { this.current.unmapSessionId(rendererId); }

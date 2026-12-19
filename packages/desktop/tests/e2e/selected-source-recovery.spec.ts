@@ -50,7 +50,6 @@ for (const target of ["text preview", "Markdown editor", "pending text", "pendin
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
     const navigation = page.getByRole("navigation", { name: "Primary", exact: true });
     if (editor || target === "notebook preview") {
-      await navigation.getByRole("button", { name: "Files", exact: true }).click();
       const mode = statSync(path.join(source, file)).mode & 0o7777;
       if (target === "notebook preview") chmodSync(path.join(source, file), 0);
       await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();

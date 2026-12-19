@@ -20,9 +20,7 @@ import { createDaemonBridge } from "./daemon-bridge";
 import { initializePtyMode, parsePtyMode } from "./mode-selection";
 import { detectAndHandlePathMismatch, type PathMismatchResult } from "./path-mismatch-detection";
 import { resolveDaemonEntryPath } from "./resolve-daemon-path";
-import { registerAgentDashboardIpc } from "./agent-dashboard-ipc";
 
-import type { AgentActivityState } from "./types";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -153,7 +151,6 @@ export async function initializeDaemonSubsystem(
         configuredMode,
         fallback: { reason: "Daemon binary not found", error: msg, timestamp: Date.now() },
       }));
-      ipcMain.handle("crab:agent-sessions", () => []);
 
       const noopSpawner = new DaemonSpawner({ socketDir: controlRoot, entryPath: "" });
       const noopClient = new DaemonClient({
@@ -161,7 +158,6 @@ export async function initializeDaemonSubsystem(
         daemonEntryPath: "",
         onSessionData: () => {},
         onSessionExit: () => {},
-        onAgentStateChange: () => {},
         onColdRestoreAvailable: () => {},
         onDisconnected: () => {},
       });
@@ -206,7 +202,6 @@ export async function initializeDaemonSubsystem(
         },
         dispose: () => {
           ipcMain.removeHandler("crab:pty-mode");
-          ipcMain.removeHandler("crab:agent-sessions");
         },
       };
     }
@@ -229,10 +224,6 @@ export async function initializeDaemonSubsystem(
   let bridgeHandleData: ((sessionId: string, data: string) => void) | null = null;
   let bridgeHandleExit: ((sessionId: string, code: number) => void) | null = null;
   let bridgeHandleColdRestore: ((sessionId: string, payload: import("./protocol.js").ColdRestorePayload) => void) | null = null;
-
-  // Mutable agent state-change handler — replaced after registerAgentDashboardIpc
-  // is called so the dashboard IPC owns the forwarding logic.
-  let agentStateChangeHandler: ((sessionId: string, state: AgentActivityState, previousState: AgentActivityState) => void) | null = null;
 
   // Mutable runtime daemon-ready flag — updated when the daemon connects or
   // disconnects so push events carry the current value.
@@ -266,13 +257,6 @@ export async function initializeDaemonSubsystem(
     },
     onSessionExit: (sessionId, code) => {
       bridgeHandleExit?.(sessionId, code);
-    },
-    onAgentStateChange: (
-      sessionId: string,
-      state: AgentActivityState,
-      previousState: AgentActivityState,
-    ) => {
-      agentStateChangeHandler?.(sessionId, state, previousState);
     },
     onColdRestoreAvailable: (sessionId, payload) => {
       bridgeHandleColdRestore?.(sessionId, payload);
@@ -440,30 +424,6 @@ export async function initializeDaemonSubsystem(
   }
 
   // -------------------------------------------------------------------------
-  // Agent dashboard IPC (registered regardless of daemon availability so
-  // the renderer never gets "No handler registered" errors)
-  // -------------------------------------------------------------------------
-
-  let agentDashboardDispose: (() => void) | null = null;
-
-  if (daemonReady) {
-    const agentDashboard = registerAgentDashboardIpc({
-      ipcMain,
-      client: daemonClient,
-      getMainWindow,
-    });
-    // Wire the returned handler so crab:agent-state-changed reaches the renderer.
-    agentStateChangeHandler = agentDashboard.handleAgentStateChange;
-    agentDashboardDispose = agentDashboard.dispose;
-  } else {
-    // Register a no-op handler so the renderer doesn't get IPC errors.
-    ipcMain.handle("crab:agent-sessions", () => []);
-    agentDashboardDispose = () => {
-      ipcMain.removeHandler("crab:agent-sessions");
-    };
-  }
-
-  // -------------------------------------------------------------------------
   // crab:daemon-prepare-upgrade IPC
   //
   // Triggers a zero-downtime daemon binary swap. The successor path defaults
@@ -553,7 +513,6 @@ export async function initializeDaemonSubsystem(
     ipcMain.removeHandler("crab:daemon-prepare-upgrade");
     ipcMain.removeHandler("crab:term-cold-restore-confirm");
     ipcMain.removeHandler("crab:term-cold-restore-discard");
-    agentDashboardDispose?.();
     daemonBridge.dispose();
     daemonClient.disconnect();
   }

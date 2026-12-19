@@ -15,6 +15,7 @@ use std::io;
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::Arc;
 
+use crab_auth::token_cache::ServerLogins;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -39,22 +40,101 @@ pub(crate) fn git_command() -> Result<Command> {
     Ok(command)
 }
 
-pub(crate) async fn output(command: &mut Command) -> Result<Output> {
-    #[cfg(unix)]
-    if crate::native_process::mutation::active() {
-        let (status, stdout, stderr) = piped(command, async |_, mut stdout| {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await?;
-            Ok(bytes)
-        })
+pub(crate) fn remote_host(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        .then(|| host.to_owned())
+}
+
+fn remote_hosts(config: &[u8]) -> std::collections::BTreeSet<String> {
+    String::from_utf8_lossy(config)
+        .split('\0')
+        .filter_map(|entry| remote_host(entry.split_once('\n')?.1))
+        .collect()
+}
+
+pub(crate) async fn signed_in(url: &str) -> Result<bool> {
+    let Some(host) = remote_host(url) else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        Ok(ServerLogins::open()?.snapshot()?.contains_key(&host))
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+// Scope helpers to this Git child and exact HTTPS hosts. An empty helper
+// resets inherited helpers so Git never saves the CLI token elsewhere.
+pub(crate) async fn git_network_command(work_dir: &std::path::Path) -> Result<Command> {
+    let mut command = git_command()?;
+    let config = git_command()?
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.(url|pushurl)$",
+        ])
+        .current_dir(work_dir)
+        .output()
         .await?;
-        return Ok(Output {
-            status,
-            stdout: stdout?,
-            stderr,
+    if !matches!(config.status.code(), Some(0 | 1)) {
+        return Err(AgentError::Cli {
+            status: config.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&config.stderr).into_owned(),
         });
     }
-    Ok(command.output().await?)
+    configure_git_accounts(command.as_std_mut(), remote_hosts(&config.stdout)).await?;
+    Ok(command)
+}
+
+pub(crate) async fn configure_git_accounts(
+    command: &mut std::process::Command,
+    hosts: std::collections::BTreeSet<String>,
+) -> Result<bool> {
+    if hosts.is_empty() {
+        return Ok(false);
+    }
+    let accounts = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+        let accounts = ServerLogins::open()?.snapshot()?;
+        Ok(accounts
+            .into_iter()
+            .filter(|(host, _)| hosts.contains(host))
+            .map(|(host, login)| (host, login.generation))
+            .collect())
+    })
+    .await
+    .map_err(io::Error::other)??;
+    if accounts.is_empty() {
+        return Ok(false);
+    }
+    let bin = resolve_crab_bin();
+    let executable = bin
+        .to_str()
+        .filter(|s| !s.contains(['\n', '\r']))
+        .ok_or_else(|| AgentError::Other("Git requires a UTF-8 Crab executable path".into()))?;
+    #[cfg(windows)]
+    let executable = executable.replace('\\', "/");
+    let executable = executable.replace('\'', "'\"'\"'");
+    for (host, generation) in accounts {
+        let key = format!("credential.https://{host}.helper");
+        let helper = format!(
+            "!'{executable}' auth git-credential --hostname '{host}' --generation {generation}"
+        );
+        command
+            .arg("-c")
+            .arg(format!("{key}="))
+            .arg("-c")
+            .arg(format!("{key}={helper}"))
+            .arg("-c")
+            .arg(format!("http.https://{host}.followRedirects=false"));
+    }
+    Ok(true)
 }
 
 pub(crate) async fn piped<T>(
@@ -65,9 +145,6 @@ pub(crate) async fn piped<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    let (mut child, mut owner) = crate::native_process::mutation::CommandScope::spawn(command)?;
-    #[cfg(not(unix))]
     let mut child = command.spawn()?;
     let input = child.stdin.take();
     let stdout = child
@@ -79,13 +156,7 @@ pub(crate) async fn piped<T>(
         .take()
         .ok_or_else(|| io::Error::other("Command stderr unavailable"))?;
     let (status, (result, bytes)) = {
-        let wait = async {
-            #[cfg(unix)]
-            if let Some(owner) = &owner {
-                return owner.wait(&mut child).await;
-            }
-            child.wait().await
-        };
+        let wait = child.wait();
         let drain = async {
             let errors = async {
                 let mut bytes = Vec::new();
@@ -101,10 +172,6 @@ pub(crate) async fn piped<T>(
             status = &mut wait => (status?, tokio::time::timeout(std::time::Duration::from_secs(5), drain).await.map_err(io::Error::other)??),
         }
     };
-    #[cfg(unix)]
-    if let Some(owner) = &mut owner {
-        owner.confirm_closed();
-    }
     Ok((status, result, bytes))
 }
 

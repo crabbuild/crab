@@ -1,6 +1,6 @@
 # Crab Desktop design system
 
-Crab Desktop is a dense workspace for Git, files, agents, terminals, SSH, and data workflows. Its users need clear state, predictable controls, and space for their work.
+Crab Desktop is a dense workspace for Git, files, terminals, SSH, and data workflows. Its users need clear state, predictable controls, and space for their work.
 
 Use Vercel Geist's neutral visual language with shadcn/ui composition. Primary actions are black on light surfaces and white on dark surfaces. Color communicates status, diagnostics, file types, or data; it does not decorate navigation. Preserve user-selected syntax and ANSI palettes.
 
@@ -28,8 +28,7 @@ icons. Terminal controls use a denser 36px minimum row, 28px buttons with
 buttons with tooltips and accessible names. Use a terminal glyph for Normal
 and the SendToBack glyph for Daemon in the mode selector and tabs. Normal is the
 default for ordinary terminals. Tooltips explain lifetime, and the mode menu
-retains explicit names. Pi uses its multicolor brand mark in the shared agent
-CLI menu.
+retains explicit names.
 Expand settings on request and wrap groups in narrow panels. Secondary pane
 actions live in the shared dropdown menu; broadcast shows an explicit notice
 while active.

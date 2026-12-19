@@ -99,8 +99,11 @@ pub async fn git_push(work_dir: &Path, params: &PushParams) -> Result<Value> {
 
 /// Run a git command and return `{ status: 0, stdout, stderr }` on
 /// success, or `AgentError::Cli` on non-zero exit.
-async fn run_git(work_dir: &Path, args: &[&str]) -> Result<Value> {
-    let mut command = crate::shellout::git_command()?;
+pub(crate) async fn run_git(work_dir: &Path, args: &[&str]) -> Result<Value> {
+    let mut command = match args.first().copied() {
+        Some("fetch" | "pull" | "push") => crate::shellout::git_network_command(work_dir).await?,
+        _ => crate::shellout::git_command()?,
+    };
     let out = command
         .args(args)
         .current_dir(work_dir)

@@ -8,14 +8,11 @@
 // in package.json works only when electron-builder doesn't rewrite it,
 // which isn't something we want to depend on across builder versions.
 
-import { readdir, readFile, rename, stat, writeFile, mkdir, copyFile } from "node:fs/promises";
+import { readdir, readFile, rename, stat, writeFile, copyFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const OUT_DIR = fileURLToPath(new URL("../dist-electron/", import.meta.url));
-const MANIFESTS_SRC = resolve(fileURLToPath(new URL("../electron/manifests/", import.meta.url)));
-const MANIFESTS_DEST = resolve(OUT_DIR, "manifests");
-
 async function walk(dir) {
   const out = [];
   for (const name of await readdir(dir)) {
@@ -81,30 +78,7 @@ async function renameJsToCjs() {
 
 await renameJsToCjs();
 await copyFile(new URL("../electron/jupyter-runtime.py", import.meta.url), join(OUT_DIR, "jupyter-runtime.py"));
-await copyManifests();
 await verifyDaemonArtifact();
-
-/**
- * Copies the agent-manifest JSON files from `electron/manifests/` to
- * `dist-electron/manifests/`. `tsc` only emits `.ts` → `.js` output;
- * without this copy, the packaged Electron app ships no built-in
- * manifests and the registry falls back to built-ins only.
- */
-async function copyManifests() {
-  try {
-    const entries = await readdir(MANIFESTS_SRC);
-    const jsonFiles = entries.filter((f) => f.endsWith(".json"));
-    if (jsonFiles.length === 0) return;
-    await mkdir(MANIFESTS_DEST, { recursive: true });
-    for (const file of jsonFiles) {
-      await copyFile(join(MANIFESTS_SRC, file), join(MANIFESTS_DEST, file));
-    }
-  } catch (err) {
-    // Log but don't fail the build — the registry tolerates a missing
-    // manifest directory.
-    console.warn(`[rename-to-cjs] Failed to copy manifests: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
 
 /**
  * Verifies that the daemon entry point was produced by the build.

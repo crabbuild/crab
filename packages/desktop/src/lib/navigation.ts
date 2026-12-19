@@ -2,6 +2,7 @@ export const VIEW_LABELS = {
   explorer: "Explorer",
   search: "Search",
   changes: "Changes",
+  stashes: "Stashes",
   branches: "Branches",
   worktrees: "Worktrees",
   timeline: "History",
@@ -10,7 +11,6 @@ export const VIEW_LABELS = {
   workflows: "Data Workflows",
   terminal: "Terminal",
   dashboard: "Overview",
-  orchestrator: "Chat",
   ssh: "SSH Connections",
   settings: "Settings",
 } as const;
@@ -19,7 +19,7 @@ export type SidebarView = keyof typeof VIEW_LABELS;
 export type NavigationGroup = "files" | "git";
 export const VIEW_GROUPS: Record<NavigationGroup, readonly SidebarView[]> = {
   files: ["explorer", "search"],
-  git: ["changes", "timeline", "branches", "worktrees", "pull-requests"],
+  git: ["changes", "timeline", "branches", "worktrees", "stashes", "pull-requests"],
 };
 
 export function isSidebarView(view: string): view is SidebarView {

@@ -1,7 +1,7 @@
 /**
  * Terminal UX enhancements module.
  *
- * Provides agent detection, bookmarks, semantic filtering, timestamp
+ * Provides bookmarks, semantic filtering, timestamp
  * filtering, and retry/copy utilities for the terminal view.
  *
  * Font configuration has moved to ./terminal-font.ts — re-exported here
@@ -60,50 +60,6 @@ export function extractDropPaths(e: DragEvent): string | null {
   const text = e.dataTransfer?.getData("text/plain");
   if (text && text.trim()) return text.trim();
   return null;
-}
-
-// ── Agent Session Detection (Task 27.1) ─────────────────────────────
-
-export type AgentType = "claude" | "codex" | "aider" | "gemini" | "q" | "unknown";
-
-interface AgentDetection {
-  type: AgentType;
-  label: string;
-  startedAt: number;
-}
-
-const AGENT_PATTERNS: { pattern: RegExp; type: AgentType; label: string }[] = [
-  { pattern: /\bclaude\b/i, type: "claude", label: "Claude" },
-  { pattern: /\bcodex\b/i, type: "codex", label: "Codex" },
-  { pattern: /\baider\b/i, type: "aider", label: "Aider" },
-  { pattern: /\bgemini\b/i, type: "gemini", label: "Gemini" },
-  { pattern: /\b(amazon-?q|aws-?q)\b/i, type: "q", label: "Q" },
-];
-
-/**
- * Detect if a running command matches a known agent CLI.
- * Uses the command text from OSC 133 marks.
- */
-export function detectAgent(commandText: string | null): AgentDetection | null {
-  if (!commandText) return null;
-  for (const { pattern, type, label } of AGENT_PATTERNS) {
-    if (pattern.test(commandText)) {
-      return { type, label, startedAt: Date.now() };
-    }
-  }
-  return null;
-}
-
-/** Get a simple icon character for an agent type (used in tab labels). */
-export function agentIcon(type: AgentType): string {
-  switch (type) {
-    case "claude": return "🤖";
-    case "codex": return "⚡";
-    case "aider": return "🔧";
-    case "gemini": return "✨";
-    case "q": return "🅠";
-    default: return "🤖";
-  }
 }
 
 // ── Copy Last Command Output with ANSI Stripping (Task 27.2) ────────

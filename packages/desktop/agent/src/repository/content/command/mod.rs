@@ -71,6 +71,68 @@ fn git_command(root: &Path, args: &[&str]) -> Result<std::process::Command> {
     Ok(command)
 }
 
+// Populate only the captured object's LFS cache entry. Let the native reader
+// verify it and publish through the same race checks as a local cache hit.
+pub(super) async fn fetch_server_lfs(root: &Path, pointer: &[u8], scope: &ReadScope) -> Result<()> {
+    let config = output(root, &["config", "--get-all", "remote.origin.url"], scope).await?;
+    if config.status.code() == Some(1) {
+        return Ok(());
+    }
+    let config = checked_stdout(config)?;
+    let Ok(url) = std::str::from_utf8(&config) else {
+        return Ok(());
+    };
+    let url = url.trim_end();
+    if !url.ends_with(".git") || url.contains(['?', '#']) || url.chars().any(char::is_control) {
+        return Ok(());
+    }
+    let Some(host) = crate::shellout::remote_host(url) else {
+        return Ok(());
+    };
+    let mut command = git_command(root, &[])?;
+    if !crate::shellout::configure_git_accounts(&mut command, [host].into()).await? {
+        return Ok(());
+    }
+    // A pointer is bounded to 1 KiB. Never pass a worktree path
+    // through Git LFS's glob parser or let checkout overwrite local edits.
+    let (input, mut writer) = std::io::pipe()?;
+    std::io::Write::write_all(&mut writer, pointer)?;
+    drop(writer);
+    command
+        .stdin(input)
+        .env("GIT_LFS_SKIP_SMUDGE", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            &format!("lfs.url={url}/info/lfs"),
+            "-c",
+            &format!("remote.origin.lfsurl={url}/info/lfs"),
+            "-c",
+            "lfs.fetchinclude=",
+            "-c",
+            "lfs.fetchexclude=",
+            "lfs",
+            "smudge",
+        ]);
+    let result = execute(
+        command,
+        scope,
+        |mut stdout| {
+            std::io::copy(&mut stdout, &mut std::io::sink())?;
+            Ok(Vec::new())
+        },
+        None,
+    )
+    .await?;
+    if !result.status.success() {
+        return Err(AgentError::Other(
+            "Unable to download this Git LFS object. Check your connection and Crab Server access."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn file_entry(bytes: &[u8], index: bool) -> Result<(Option<String>, Option<String>)> {
     if bytes.is_empty() {
         return Ok((None, None));

@@ -236,7 +236,7 @@ function buildWiredDaemon(
           rows: sessionOpts.rows,
           env: sessionOpts.env,
         });
-        auditLogger.sessionCreated(id, { agent: !!sessionOpts.agentMeta });
+        auditLogger.sessionCreated(id);
         activityTracker.register(id);
       },
       onSessionAttached: (id) => {

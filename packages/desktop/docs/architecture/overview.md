@@ -13,8 +13,8 @@ the UI, process management, and data operations.
 │  React 18 · Tailwind CSS · Vite · TypeScript                   │
 │                                                                │
 │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────────┐   │
-│  │ Explorer │ │ Changes  │ │ Timeline │ │ Orchestrator     │   │
-│  │ View     │ │ View     │ │ View     │ │ (Agent Tasks)    │   │
+│  │ Explorer │ │ Changes  │ │ Timeline │ │ Pull Requests    │   │
+│  │ View     │ │ View     │ │ View     │ │ View             │   │
 │  └──────────┘ └──────────┘ └──────────┘ └──────────────────┘   │
 │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────────┐   │
 │  │ Branches │ │ Worktrees│ │ Terminal │ │ Workflows        │   │
@@ -29,8 +29,8 @@ the UI, process management, and data operations.
 │  Electron 45 · Node 24                                         │
 │                                                                │
 │  ┌─────────────┐ ┌──────────────┐ ┌────────────────────────┐   │
-│  │ Agent       │ │ Orchestrator │ │ Terminal Pool          │   │
-│  │ Supervisor  │ │ (Tasks)      │ │ (node-pty, pre-warmed) │   │
+│  │ Agent       │ │ Workspace    │ │ Terminal Pool          │   │
+│  │ Supervisor  │ │ Manager      │ │ (node-pty, pre-warmed) │   │
 │  └─────────────┘ └──────────────┘ └────────────────────────┘   │
 │  ┌─────────────┐ ┌──────────────┐ ┌────────────────────────┐   │
 │  │ Sidecar Mgr │ │ LSP Manager  │ │ File Watcher           │   │
@@ -76,14 +76,11 @@ Key responsibilities:
 The main process is the privileged coordinator. It owns:
 - **Agent supervisor** — spawns the Rust sidecar, handles crashes with
   debounce (max 1 auto-restart per 30s window), writes crash dumps
-- **Orchestrator** — manages agent task lifecycle (create → run →
-  review → apply/discard), worktree isolation, checkpoints
 - **Terminal pool** — pre-warms 2 PTY shells for instant spawn,
   manages split panes and shell environment detection
 - **LSP manager** — TypeScript language server for code intelligence
 - **File watcher** — `chokidar`-based watcher for live refresh
 - **Keychain** — OS credential storage for forge tokens
-- **Settings** — reads/writes `main-settings.json` for agent config
 
 ### Agent Sidecar (Rust)
 
@@ -111,7 +108,6 @@ App Launch
     │   ├─ Reads main-settings.json
     │   ├─ Spawns agent sidecar (with CRAB_DESKTOP_LOG env)
     │   ├─ Pre-warms terminal pool (2 shells)
-    │   ├─ Restores persisted orchestrator tasks
     │   └─ Creates BrowserWindow
     │
     ├─ Renderer mounts
@@ -128,7 +124,6 @@ App Shutdown
     │
     ├─ Renderer persists state to localStorage
     ├─ Main process stops local save admission and joins saves/cleanup and metadata-monitor workers
-    ├─ Orchestrator persists task metadata
     ├─ Agent receives stdin EOF → graceful shutdown
     └─ Terminal pool kills all PTY processes
 ```
@@ -182,10 +177,6 @@ crab-desktop/
 │   ├── main.ts            App entry, window creation
 │   ├── preload.ts         Context bridge (IPC whitelist)
 │   ├── agent.ts           Sidecar supervisor
-│   ├── orchestrator.ts    Task lifecycle manager
-│   ├── orchestrator-adapters.ts  Agent type adapters
-│   ├── orchestrator-worktree.ts  Git worktree isolation
-│   ├── orchestrator-checkpoints.ts  Checkpoint/rollback
 │   ├── lsp-manager.ts     Language server management
 │   ├── file-watcher.ts    Live filesystem monitoring
 │   └── keychain.ts        OS credential storage

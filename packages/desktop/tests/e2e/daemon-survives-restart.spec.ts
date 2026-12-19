@@ -208,7 +208,6 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
             }
           },
           onSessionExit: () => {},
-          onAgentStateChange: () => {},
         });
 
         await client.ensureConnected();
@@ -277,7 +276,6 @@ test.describe("Daemon survives renderer restart (warm reattach)", () => {
           daemonEntryPath: appPath,
           onSessionData: () => {},
           onSessionExit: () => {},
-          onAgentStateChange: () => {},
         });
 
         await client2.ensureConnected();

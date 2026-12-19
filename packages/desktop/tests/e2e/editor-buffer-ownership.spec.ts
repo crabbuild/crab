@@ -42,7 +42,6 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const handle = await call(page, "open_local", { repo_id: "buffer-owner", path: source });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle, source });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator(`[role="treeitem"][data-item-path="${filename}"]`).click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_ON_DISK");
@@ -83,11 +82,9 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
     execFileSync("git", ["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Sibling repository fixture"], { cwd: sibling, env });
     const siblingHandle = await call(page, "open_local", { repo_id: "buffer-sibling", path: sibling });
     await page.evaluate(({ handle, source }) => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: source } })), { handle: siblingHandle, source: sibling });
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator('[role="treeitem"][data-item-path="sibling.txt"]').click();
     await expect(editor).toContainText("SIBLING_REPOSITORY_CONTENT");
     await page.getByLabel("Repository list", { exact: true }).getByRole("button", { name: "source", exact: true }).click();
-    await page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Files", exact: true }).click();
     await page.locator(`[role="treeitem"][data-item-path="${filename}"]`).click();
     await expect(editor).toContainText(value);
     await application.evaluate(({ dialog, app }) => {

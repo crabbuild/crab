@@ -171,57 +171,6 @@ const conflictCommands: Command[] = [
     },
   },
   {
-    id: "git.conflict.resolve-with-agent",
-    label: "Git: Resolve Conflict with Agent",
-    category: "Conflict",
-    icon: GitMerge,
-    isEnabled: () => true,
-    execute: async (ctx: CommandContext, input?: string): Promise<CommandResult> => {
-      if (!input) {
-        return { success: false, message: "File path is required" };
-      }
-      // Read the conflict sides and build a resolution prompt
-      const sides = await rpc.conflictReadSides(ctx.repoId, input);
-      const workingContent = await rpc.readText(ctx.repoId, input);
-
-      // Send to the orchestrator for AI-assisted resolution
-      const prompt = [
-        `Resolve the merge conflict in \`${input}\`.`,
-        "",
-        "## Base (common ancestor):",
-        "```",
-        sides.base ?? "(no base — file was added on both sides)",
-        "```",
-        "",
-        "## Current (ours / HEAD):",
-        "```",
-        sides.current ?? "(deleted on our side)",
-        "```",
-        "",
-        "## Incoming (theirs):",
-        "```",
-        sides.incoming ?? "(deleted on their side)",
-        "```",
-        "",
-        "## Working tree (with conflict markers):",
-        "```",
-        workingContent.text ?? "",
-        "```",
-        "",
-        "Produce the final merged content that preserves both sides' intent.",
-        "Write the resolved content to the file and run `git add` to mark it resolved.",
-      ].join("\n");
-
-      // Dispatch to orchestrator via IPC
-      try {
-        await (window as any).crab?.orchestrator?.iterate?.(null, prompt);
-        return { success: true, message: `Agent is resolving ${input}` };
-      } catch {
-        return { success: false, message: "Orchestrator not available. Resolve manually." };
-      }
-    },
-  },
-  {
     id: "git.conflict.open-external",
     label: "Git: Open in External Merge Tool",
     category: "Conflict",

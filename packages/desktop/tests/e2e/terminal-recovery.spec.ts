@@ -48,7 +48,8 @@ test("real terminal components recover processes and nested layouts across owner
   symlinkSync(path.join(desktop, "node_modules/@xterm"), path.join(oldRuntime, "node_modules/@xterm"), process.platform === "win32" ? "junction" : "dir");
   let app = await launch(["--daemon-entry", oldEntry]);
   const proof = path.join(root, "foreground.jsonl");
-  const records = () => existsSync(proof) ? readFileSync(proof, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+  // A concurrent append may expose an empty file or an incomplete final line.
+  const records = () => existsSync(proof) ? readFileSync(proof, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
   try {
     let page = await app.firstWindow();
     await expect(page.locator('[data-session-type="daemon"]:visible')).toHaveCount(1, { timeout: 15_000 });
@@ -114,11 +115,6 @@ test("real terminal components recover processes and nested layouts across owner
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(newProof) && readFileSync(newProof, "utf8").includes('"input":"ready"')).toBe(true);
     await page.screenshot({ path: test.info().outputPath("terminal-recovery.png") });
-    await page.getByRole("button", { name: "Toggle task terminal", exact: true }).click();
-    await expect(page.locator(".xterm-helper-textarea:visible")).toHaveCount(1);
-    await page.locator(".xterm-helper-textarea:visible").focus();
-    await page.keyboard.type("echo task-terminal-font-check");
-    await page.keyboard.press("Enter");
     await expectRenderedFont(page);
   } finally {
     await app.close();

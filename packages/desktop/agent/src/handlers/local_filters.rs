@@ -1,6 +1,34 @@
 use std::path::{Path, PathBuf};
 
+use crate::repository::{ReadScope, git_output};
 use crate::{AgentError, Result, shellout};
+
+// Keep the checkout's Git LFS filters, including when rehydrating cached
+// files offline. Crab's direct-storage filters use a different transport.
+pub(super) async fn prepare_transfer(root: &Path, scope: &ReadScope, hydrate: bool) -> Result<()> {
+    let origin = git_output(root, &["config", "--get", "remote.origin.url"], scope).await?;
+    if origin.status.success() && origin.stdout.starts_with(b"https://") {
+        let filter = git_output(root, &["config", "--get", "filter.lfs.process"], scope).await?;
+        if filter.status.success() && filter.stdout.starts_with(b"git-lfs filter-process") {
+            return Ok(());
+        }
+        if !filter.status.success() {
+            let clean = git_output(root, &["config", "--get", "filter.lfs.clean"], scope).await?;
+            if clean.status.success() && clean.stdout.starts_with(b"git-lfs clean") {
+                return Ok(());
+            }
+        }
+        if shellout::signed_in(String::from_utf8(origin.stdout)?.trim()).await? {
+            if hydrate {
+                return Err(AgentError::Other(
+                    "The configured Git LFS filter is incompatible with Crab Server.".into(),
+                ));
+            }
+            return Ok(());
+        }
+    }
+    configure(root, scope.options()).await
+}
 
 pub(super) async fn configure(root: &Path, options: crab_sdk::operation::Options) -> Result<()> {
     let git_name = if cfg!(windows) { "git.exe" } else { "git" };
@@ -58,6 +86,38 @@ fn executable(root: &Path, program: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn offline_transfer_preserves_git_lfs_filters() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "config",
+                "remote.origin.url",
+                "https://git.example.invalid/org/repo.git",
+            ],
+            &[
+                "config",
+                "filter.lfs.process",
+                "git-lfs filter-process --skip",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let path = root.join(".git/config");
+        let before = std::fs::read(&path).unwrap();
+        prepare_transfer(root, &ReadScope::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
 
     #[tokio::test]
     #[ignore = "requires CRAB_BIN pointing to the matching native runtime"]

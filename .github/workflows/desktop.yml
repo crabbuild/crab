@@ -38,19 +38,24 @@ concurrency:
   cancel-in-progress: true
 jobs:
   runtime:
-    name: Native runtime (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Native runtime (${{ matrix.target }})
+    # Keep runner selection in one place for native builds and packaging.
+    runs-on: &desktop-runner >-
+      ${{ fromJSON('{
+        "linux-x64":"ubuntu-24.04",
+        "linux-arm64":"ubuntu-24.04-arm",
+        "mac-arm64":"macos-15",
+        "mac-x64":"macos-15-intel",
+        "win-x64":"windows-2022"
+      }')[matrix.target] }}
     # Release qualification includes cold native builds and test builds.
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, target: mac-arm64 }
-          - { os: macos-15-intel, target: mac-x64 }
-          - { os: ubuntu-24.04, target: linux-x64 }
-          - { os: ubuntu-24.04-arm, target: linux-arm64 }
-          - { os: windows-2022, target: win-x64 }
+        target: >-
+          ${{ fromJSON((inputs.release || github.event_name == 'workflow_dispatch') &&
+            '["linux-x64","linux-arm64","mac-arm64","mac-x64","win-x64"]' || '["linux-x64"]') }}
     env:
       CARGO_INCREMENTAL: 0
     defaults:
@@ -76,12 +81,19 @@ jobs:
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Build the matching native CLI and sidecar
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: >-
+            make tar xz gzip bzip2 diffutils file perl mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Build the matching native CLI, sidecar and Git
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: node scripts/build-native.mjs
       - name: Test native desktop integration
-        # One full integration suite per OS in routine CI. Every target still
-        # builds and runs its real runtime checks below. Releases and manual runs test all targets.
-        if: inputs.release || github.event_name == 'workflow_dispatch' || (matrix.target != 'mac-x64' && matrix.target != 'linux-arm64')
         run: node scripts/build-native.mjs --test
       - name: Set up native range measurement
         uses: actions/setup-python@v5
@@ -151,7 +163,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Crab-native-${{ matrix.target }}
-          path: packages/desktop/resources/native/${{ matrix.target }}/
+          # Artifact uploads follow symlinks. Restore the POSIX alias when unpacking.
+          path: |
+            packages/desktop/resources/native/${{ matrix.target }}/
+            !packages/desktop/resources/native/${{ matrix.target }}/git-remote-crab
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: runner.os != 'Windows'
@@ -161,20 +176,18 @@ jobs:
           if-no-files-found: error
   build:
     needs: runtime
-    name: Desktop (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Desktop (${{ matrix.target }})
+    runs-on: *desktop-runner
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        # Electron's node-gyp recognizes Visual Studio 2022, not the 2026 toolset.
-        include:
-          - { os: macos-15, target: mac-arm64 }
-          - { os: macos-15-intel, target: mac-x64 }
-          - { os: ubuntu-24.04, target: linux-x64 }
-          - { os: windows-2022, target: win-x64 }
+        target: >-
+          ${{ fromJSON((inputs.release || github.event_name == 'workflow_dispatch') &&
+            '["linux-x64","mac-arm64","mac-x64","win-x64"]' || '["linux-x64"]') }}
     env:
       CARGO_INCREMENTAL: 0
+      DISPLAY_RUNNER: ${{ matrix.target == 'linux-x64' && 'xvfb-run -a' || '' }}
       # Every release channel needs a stable signing identity for auto-updates.
       SIGN_RELEASE: ${{ inputs.release }}
       CSC_IDENTITY_AUTO_DISCOVERY: ${{ inputs.release && 'true' || 'false' }}
@@ -220,7 +233,11 @@ jobs:
           path: packages/desktop/release/remote-runtime/
       - name: Restore native executable permissions
         if: runner.os != 'Windows'
-        run: chmod +x resources/native/${{ matrix.target }}/{crab,crab-nfs-mount,crab-desktop-agent,git-remote-crab}
+        run: |
+          cd resources/native/${{ matrix.target }}
+          chmod +x crab crab-nfs-mount crab-desktop-agent git-lfs
+          ln -s crab git-remote-crab
+          chmod +x git/bin/* git/libexec/git-core/git-* git/share/git-core/templates/hooks/*
       - name: Validate release version
         if: ${{ inputs.release }}
         env:
@@ -254,45 +271,29 @@ jobs:
       - name: Build desktop application
         run: npm run build:renderer && npm run build:electron
       - name: Test build scripts
-        if: inputs.release || github.event_name == 'workflow_dispatch' || matrix.target != 'mac-x64'
         run: npm run test:build:scripts
+      - name: Check theme import and browser controls
+        if: runner.os == 'Linux'
+        run: |
+          npx vite-node src/lib/vscode-theme-import.test.ts
+          npx playwright install --with-deps chromium
+          xvfb-run -a npx playwright test --project=theme-system --workers=1
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: desktop-theme-proof
+          path: packages/desktop/test-results/
       - name: Qualify repository sidebar scroll persistence
         run: |
           mkdir -p "$RUNNER_TEMP/crab-sidebar-scroll"
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a env CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-sidebar-scroll" npm test -- tests/sidebar-scroll-live.spec.ts --maxWorkers 1
-          else
-            CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-sidebar-scroll" npm test -- tests/sidebar-scroll-live.spec.ts --maxWorkers 1
-          fi
-      - name: Qualify local native process group ownership
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-native-owner"
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-owner" npm test -- tests/agent-process-live.spec.ts
+          export CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-sidebar-scroll"
+          ${{ env.DISPLAY_RUNNER }} npm test -- tests/sidebar-scroll-live.spec.ts --maxWorkers 1
       - name: Qualify terminal rendering and recovery
         # The recovery fixture uses POSIX shells and process probes.
         if: runner.os != 'Windows'
         run: |
           export E2E_SMOKE=1
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a npx playwright test tests/e2e/terminal-recovery.spec.ts --project=e2e-smoke --workers=1
-          else
-            npx playwright test tests/e2e/terminal-recovery.spec.ts --project=e2e-smoke --workers=1
-          fi
-      - name: Qualify selected Apply through the task view
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-selected-apply"
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a env CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-selected-apply" npm test -- tests/selected-apply-live.spec.ts --maxWorkers 1
-          else
-            CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-selected-apply" npm test -- tests/selected-apply-live.spec.ts --maxWorkers 1
-          fi
-      - name: Qualify checkpoint ownership and remote availability
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p "$RUNNER_TEMP/crab-native-task"
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-task" npm test -- tests/remote-native-task-live.spec.ts -t 'checkpoint|availability|apply-source|apply-target|apply-eof|apply-sidecar-kill'
-          CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-task" npm test -- tests/remote-endpoint-live.spec.ts --maxWorkers 1
+          ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/terminal-recovery.spec.ts --project=e2e-smoke --workers=1
       - name: Build installers and unpacked application
         env:
           CSC_LINK: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
@@ -314,6 +315,19 @@ jobs:
             # Installer tools are downloaded separately from the npm dependencies.
             node scripts/package.mjs || node scripts/package.mjs
           fi
+      - name: Verify packaged runtime, Git sources and notices
+        run: |
+          staged=resources/native/${{ matrix.target }}/git
+          shopt -s nullglob
+          packages=(release/mac*/Crab.app/Contents/Resources/agent/git release/*-unpacked/resources/agent/git)
+          test "${#packages[@]}" -eq 1
+          packaged=${packages[0]}
+          node scripts/verify-package.mjs "$packaged/../.."
+          # Signing can change executables. The source and notices must stay byte-identical.
+          diff -r "$staged/source" "$packaged/source"
+          for notice in "$staged"/*COPYING "$staged"/*LICENSE "$staged"/README.md; do
+            if [ -f "$notice" ]; then cmp "$notice" "$packaged/${notice##*/}"; fi
+          done
       - name: Verify signed and notarized macOS application
         if: ${{ env.SIGN_RELEASE == 'true' && runner.os == 'macOS' }}
         run: |
@@ -330,27 +344,16 @@ jobs:
           }
           node -e "const fs=require('fs'), yaml=require('yaml'); const config=yaml.parse(fs.readFileSync('release/win-unpacked/resources/app-update.yml','utf8')); if (!config.publisherName || !config.publisherName.length) throw Error('Updater publisher identity is missing');"
       - name: Smoke packaged Electron and the real sidecar
-        if: matrix.os == 'macos-15-intel'
-        run: npm run test:e2e-smoke
-      - name: Smoke packaged Electron under Xvfb
-        if: runner.os == 'Linux'
-        run: xvfb-run -a npm run test:e2e-smoke
+        if: matrix.target == 'mac-x64' || runner.os == 'Linux'
+        run: ${{ env.DISPLAY_RUNNER }} npm run test:e2e-smoke
       - name: Qualify complex workflows in packaged Electron
         run: |
           export E2E_SMOKE=1
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a npx playwright test tests/e2e/workflow-complex.spec.ts --project=e2e-smoke --workers=1
-          else
-            npx playwright test tests/e2e/workflow-complex.spec.ts --project=e2e-smoke --workers=1
-          fi
+          ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/workflow-complex.spec.ts --project=e2e-smoke --workers=1
       - name: Qualify captured database queries in packaged Electron
         run: |
           export E2E_SMOKE=1
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a npx playwright test tests/e2e/file-query.spec.ts tests/e2e/sqlite-default.spec.ts --project=e2e-smoke --workers=1
-          else
-            npx playwright test tests/e2e/file-query.spec.ts tests/e2e/sqlite-default.spec.ts --project=e2e-smoke --workers=1
-          fi
+          ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/file-query.spec.ts tests/e2e/sqlite-default.spec.ts --project=e2e-smoke --workers=1
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -361,34 +364,28 @@ jobs:
           CRAB_TEST_JUPYTER_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           export CRAB_TEST_JUPYTER_PYTHON
           export E2E_SMOKE=1
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a npx playwright test tests/e2e/notebook-kernel.spec.ts tests/e2e/notebook-remote-kernel.spec.ts --project=e2e-smoke --workers=1
-          else
-            npx playwright test tests/e2e/notebook-kernel.spec.ts tests/e2e/notebook-remote-kernel.spec.ts --project=e2e-smoke --workers=1
-          fi
+          ${{ env.DISPLAY_RUNNER }} npx playwright test tests/e2e/notebook-kernel.spec.ts tests/e2e/notebook-remote-kernel.spec.ts --project=e2e-smoke --workers=1
       - name: Install isolated storage qualification tools
-        if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
+        if: matrix.target != 'mac-x64'
         run: python -m pip install awscli
       - name: Install offline Results report qualification dependencies
-        if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
+        if: matrix.target != 'mac-x64'
         run: |
           npm --prefix ../ui ci --ignore-scripts
-          npx playwright install chromium
+          if [ "$RUNNER_OS" != Linux ]; then npx playwright install chromium; fi
           node ../ui/node_modules/@playwright/test/cli.js install chromium
           node ../ui/scripts/build-results-runtime.mjs --check
           npm --prefix ../ui run build
       - name: Qualify native Results and immutable offline reports
-        if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
+        if: matrix.target != 'mac-x64'
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a python ../../crab/scripts/qualify_results.py --desktop --http --browser
-          elif [ "$RUNNER_OS" = Windows ]; then
+          if [ "$RUNNER_OS" = Windows ]; then
             python ../../crab/scripts/qualify_results.py --desktop
           else
-            python ../../crab/scripts/qualify_results.py --desktop --http --browser
+            ${{ env.DISPLAY_RUNNER }} python ../../crab/scripts/qualify_results.py --desktop --http --browser
           fi
       - name: Retain Results acceptance evidence
-        if: always() && (matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux')
+        if: always() && matrix.target != 'mac-x64'
         uses: actions/upload-artifact@v4
         with:
           name: Crab-results-${{ runner.os }}-${{ runner.arch }}
@@ -402,13 +399,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Qualify native v2 storage through the packaged app
-        if: matrix.os == 'macos-15' || runner.os == 'Windows' || runner.os == 'Linux'
+        if: matrix.target != 'mac-x64'
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a python scripts/qualify-v2.py
-          else
-            python scripts/qualify-v2.py
-          fi
+          ${{ env.DISPLAY_RUNNER }} python scripts/qualify-v2.py
       - uses: actions/upload-artifact@v4
         with:
           name: Crab-desktop-${{ runner.os }}-${{ runner.arch }}

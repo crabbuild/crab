@@ -15,7 +15,7 @@ interface CommitReadinessProps {
 
 export function CommitReadiness({ stagedCount, hasMessage, ready }: CommitReadinessProps) {
   return (
-    <div className="flex items-center gap-3 px-3 py-1 text-[10px]">
+    <div className="flex items-center gap-3 pb-2 text-[10px]">
       <ReadinessItem
         done={stagedCount > 0}
         label={stagedCount > 0 ? `${stagedCount} file${stagedCount === 1 ? "" : "s"} staged` : "Stage files"}

@@ -343,8 +343,12 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
   writeFileSync(path.join(root, "desktop-smoke.txt"), "Crab Desktop v2 real-sidecar smoke\n");
   writeFileSync(path.join(root, "README.md"), "# Crab markdown preview\n\nOne set of mode controls.\n");
   git(["add", "desktop-smoke.txt", "README.md"]);
-  git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Desktop fixture"]);
+  git(["config", "user.name", "Desktop test"]);
+  git(["config", "user.email", "test@example.invalid"]);
+  git(["config", "commit.gpgsign", "false"]);
+  git(["commit", "-m", "Desktop fixture"]);
   git(["branch", "topic"]);
+  writeFileSync(path.join(root, "notes.txt"), "Review notes\n");
   // Chromium may initialize Keychain while opening Settings on macOS.
   // This fixture exercises navigation and PTY recovery with an unsigned app.
   const application = await electron.launch({
@@ -376,54 +380,36 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByText(path.basename(root), { exact: true }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Kanban Board", exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => Object.hasOwn(window.crab, "kanban"))).toBe(false);
-    await expect(page.getByRole("button", { name: "Chat", exact: true })).toBeVisible();
-    await expect(page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Skills", exact: true })).toHaveCount(0);
-    const agentDetection = await page.evaluate(() => window.crab.orchestrator.detectAgents());
-    if (!agentDetection.success || !agentDetection.agents) throw new Error(agentDetection.error ?? "Agent detection returned no result");
-    await page.getByRole("button", { name: "Chat", exact: true }).click();
-    if (!agentDetection.agents.some((agent: { available: boolean }) => agent.available)) {
-      await page.getByRole("button", { name: "Skip for now", exact: true }).click();
-    }
-    const composer = page.getByPlaceholder("Ask anything. / for commands, @ for context, # for files…");
-    const draft = "Keep this draft while managing skills @";
-    const skill = await page.evaluate(() => window.crab.skills.createSkill({
-      name: "smoke-review", description: "Check a repository change", scope: "user",
-    }));
-    expect(skill.success).toBe(true);
-    await page.setViewportSize({ width: 880, height: 560 });
-    await composer.fill(draft);
-    const chatNavigation = page.getByRole("navigation", { name: "Agent chat", exact: true });
-    await chatNavigation.getByRole("button", { name: "Skills", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Skills", exact: true })).toBeVisible();
-    const skillSearch = page.getByRole("textbox", { name: "Search skills", exact: true });
-    await expect(skillSearch).toBeVisible();
-    await skillSearch.fill("Unmatched skill search");
-    await skillSearch.press("Enter");
-    await expect(page.getByText("No matching skills", { exact: true })).toBeVisible();
-    await skillSearch.fill("");
-    await expect(composer).toBeHidden();
-    await page.getByRole("button", { name: "New skill", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "New skill", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByRole("button", { name: "Install from GitHub", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Install from GitHub", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.screenshot({ path: test.info().outputPath("skills-in-chat.png") });
-    await chatNavigation.getByRole("button", { name: "Chats", exact: true }).click();
-    await expect(composer).toHaveValue(draft);
-    await page.getByRole("button", { name: "Add context", exact: true }).click();
-    await page.getByRole("menuitem", { name: /^Instructions/ }).click();
-    const contextDialog = page.getByRole("dialog", { name: "Add context", exact: true });
-    await expect(contextDialog).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(contextDialog).toBeHidden();
+    await expect(page.getByRole("button", { name: "Chat", exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => ["orchestrator", "agentWorkflows", "skills", "agentSessions"].filter(key => Object.hasOwn(window.crab, key)))).toEqual([]);
+    const primary = page.getByRole("navigation", { name: "Primary", exact: true });
+    await expect(primary.getByRole("button", { name: "Files", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("button", { name: "Explorer", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[role="treeitem"][data-item-path="desktop-smoke.txt"]')).toBeVisible();
+    await primary.getByRole("button", { name: "Git", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Changes", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await page.getByText("notes.txt", { exact: true }).first().hover();
+    await page.getByRole("button", { name: "Stage notes.txt", exact: true }).click();
+    await expect.poll(() => git(["diff", "--cached", "--name-only"]).toString().trim()).toBe("notes.txt");
+    await expect(page.getByText("Add message", { exact: true })).toBeVisible();
+    await page.getByLabel("Commit subject", { exact: true }).fill("Add review notes");
+    await expect(page.getByText("Ready to commit", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Commit staged changes", exact: true }).click();
+    await expect.poll(() => git(["log", "-1", "--format=%s"]).toString().trim()).toBe("Add review notes");
+    expect(git(["show", "HEAD:notes.txt"]).toString()).toBe("Review notes\n");
+    const repositories = page.getByLabel("Repository list", { exact: true });
+    await expect(repositories).toContainText(path.basename(root));
+    await page.getByRole("button", { name: "Collapse Repositories", exact: true }).click();
+    await expect(repositories).toHaveCount(0);
+    await page.getByRole("button", { name: "Show Repositories", exact: true }).click();
+    await expect(repositories).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 820 });
     await expect(page.getByRole("navigation", { name: "Primary", exact: true }).getByRole("button", { name: "Health & Diagnostics", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
     const healthReport = page.getByRole("region", { name: "Health & Diagnostics", exact: true });
     await expect(healthReport.getByRole("heading", { name: "Health & Diagnostics", exact: true })).toBeVisible();
-    await expect(healthReport.getByText("Agent Version", { exact: true })).toBeVisible();
+    await expect(healthReport.getByText("Repository Service Version", { exact: true })).toBeVisible();
     await expect(healthReport.getByText(desktopVersion, { exact: true }).first()).toBeVisible();
     await expect(healthReport.getByText(cache, { exact: true })).toBeVisible();
     const refreshHealth = healthReport.getByRole("button", { name: "Refresh health data", exact: true });
@@ -446,7 +432,6 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.locator(".monaco-editor:visible")).toBeVisible();
     expect(readFileSync(path.join(root, "README.md"), "utf8")).toBe("# Crab markdown preview\n\nOne set of mode controls.\n");
     await page.screenshot({ path: test.info().outputPath("desktop-v2.png") });
-    const primary = page.getByRole("navigation", { name: "Primary", exact: true });
     await expect(primary.getByRole("button", { name: "Data Workflows", exact: true })).toBeVisible();
     await expect(primary.getByRole("button", { name: "SSH Connections", exact: true })).toBeVisible();
     await expect(primary.getByRole("button", { name: "Terminal", exact: true })).toBeVisible();
@@ -455,7 +440,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     const gitNavigation = page.getByRole("navigation", { name: "Git", exact: true });
     await gitNavigation.getByRole("button", { name: "History", exact: true }).click();
     await expect(gitNavigation.getByRole("button", { name: "History", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(gitNavigation.getByRole("button")).toHaveText(["Changes", "History", "Branches", "Worktrees"]);
+    await expect(gitNavigation.getByRole("button")).toHaveText(["Changes", "History", "Branches", "Worktrees", "Stashes"]);
     await gitNavigation.getByRole("button", { name: "Branches", exact: true }).click();
     await expect(page.getByRole("button", { name: "Branches & Worktrees", exact: true })).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "Branches", exact: true })).toHaveCount(0);
@@ -486,14 +471,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByRole("button", { name: "Create Workflow", exact: true })).toBeVisible();
     await primary.getByRole("button", { name: "SSH Connections", exact: true }).click();
     await expect(page.getByRole("heading", { name: "SSH Remote Connections", exact: true })).toBeVisible();
-    const coldCommandProof = path.join(root, "terminal-cold-command-proof.txt");
     const writeShellPid = (file: string) => `node -e "require('fs').writeFileSync(process.argv[1],String(process.ppid))" "${file}"`;
-    await page.evaluate(({ command, root }) => {
-      window.dispatchEvent(new CustomEvent("crab:spawn-agent-terminal", { detail: { name: "Cold smoke command", command, cwd: root } }));
-    }, { command: writeShellPid(coldCommandProof), root });
-    await expect.poll(() => existsSync(coldCommandProof)).toBe(true);
-    await primary.getByRole("button", { name: "SSH Connections", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "SSH Remote Connections", exact: true })).toBeVisible();
     await primary.getByRole("button", { name: "Terminal", exact: true }).click();
     const terminalPage = page.getByRole("region", { name: "Terminal page", exact: true });
     await expect(terminalPage).toBeVisible();
@@ -526,14 +504,6 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(reopenedProof) ? readFileSync(reopenedProof, "utf8").trim() : "").toBe(shellPid);
     await expect(terminalPage.locator(".xterm-screen:visible").first()).toBeVisible();
-    const commandProof = path.join(root, "terminal-command-proof.txt");
-    await primary.getByRole("button", { name: "Files", exact: true }).click();
-    await page.evaluate(({ command, root }) => {
-      window.dispatchEvent(new CustomEvent("crab:spawn-agent-terminal", { detail: { name: "Smoke command", command, cwd: root } }));
-    }, { command: writeShellPid(commandProof), root });
-    await expect(terminalPage).toBeVisible();
-    await expect.poll(() => existsSync(commandProof)).toBe(true);
-    await expect(primary.getByRole("button", { name: "Terminal", exact: true })).toHaveAttribute("aria-pressed", "true");
     await page.setViewportSize({ width: 880, height: 560 });
     await page.screenshot({ path: test.info().outputPath("navigation-compact.png") });
     await page.reload();
@@ -595,6 +565,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
         rmSync(previousApp, { recursive: true, force: true });
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
       }
+      // A sidecar ping can succeed before React subscribes to repository-open events.
+      await expect(page.locator("aside").getByRole("button", { name: "Open Repository", exact: true })).toBeVisible();
       const handle = await call(page, "open_local", { repo_id: "runtime-recovery", path: repository });
       await page.evaluate(({ handle, repository }) => {
         window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: repository } }));
@@ -711,9 +683,16 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     await region().getByRole("button").filter({ hasText: /^repo-25/ }).click();
     await expect(page.getByRole("button", { name: "Repository overview", exact: true })).toContainText("repo-25");
     await expect(region().getByLabel("1 changed file", { exact: true })).toBeVisible({ timeout: 15_000 });
+    const primary = page.getByRole("navigation", { name: "Primary", exact: true });
+    await primary.getByRole("button", { name: "Git", exact: true }).click();
+    await page.getByRole("button", { name: "History", exact: true }).click();
     await filter.fill("repo-26");
     await region().getByRole("button").filter({ hasText: /^repo-26/ }).click();
     await expect(region().getByRole("list", { name: "workspace Recent", exact: true })).toContainText("repo-26");
+    await expect(page.getByRole("button", { name: "Explorer", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await filter.fill("repo-25");
+    await region().getByRole("button").filter({ hasText: /^repo-25/ }).click();
+    await expect(page.getByRole("button", { name: "History", exact: true })).toHaveAttribute("aria-pressed", "true");
     await filter.fill("does-not-exist");
     await expect(region().getByText("No matching repositories", { exact: true })).toBeVisible();
     await filter.press("Escape");

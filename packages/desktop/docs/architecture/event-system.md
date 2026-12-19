@@ -156,19 +156,6 @@ that doesn't warrant global state:
 | `crab:repo-opened` | A repo was opened via command |
 | `crab:toast` | Display a toast notification |
 
-## Orchestrator Events
-
-The orchestrator emits task lifecycle events:
-
-| Event | Payload |
-|-------|---------|
-| `task-status` | `{ taskId, status, ... }` |
-| `task-event` | `{ taskId, event: AgentEvent }` |
-| `task-checkpoint` | `{ taskId, turnNumber, sha }` |
-
-These are forwarded to the renderer via IPC and consumed by the
-AgentTasksView to update the task list and chat tab in real time.
-
 ## Error Handling
 
 Event handlers are wrapped in try-catch to prevent a single failed

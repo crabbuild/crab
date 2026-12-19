@@ -3,19 +3,18 @@ import { defineConfig } from "@playwright/test";
 /**
  * Playwright configuration.
  *
- * Three projects:
+ * Projects:
  *
- * 1. "a11y" — accessibility (axe-core) tests that run against the Vite dev
+ * "theme-system" — browser checks for shared controls and themes.
+ *
+ * "a11y" — accessibility (axe-core) tests that run against the Vite dev
  *    server in Chromium. These are fast and run on every PR.
  *
- * 2. "e2e-smoke" — end-to-end tests that launch the packaged Electron binary.
+ * "e2e-smoke" — end-to-end tests that launch the packaged Electron binary.
  *    These require a prior `npm run package` step and run on mac + linux CI
  *    and Windows. They are excluded from the
  *    default `playwright test` run unless the E2E_SMOKE env var is set, so
  *    local `npm run test:a11y` stays fast.
- *
- * 3. "agent-requests" — question and approval cards against an isolated
- *    renderer fixture, using the installed Chrome browser and the Vite server.
  */
 export default defineConfig({
   testDir: "./tests",
@@ -26,18 +25,12 @@ export default defineConfig({
     {
       name: "theme-system",
       testDir: "./tests/browser",
-      testMatch: /(?:theme-system|shadcn-controls|skills)\.pw\.ts$/,
+      testMatch: /(?:theme-system|shadcn-controls)\.pw\.ts$/,
       use: { baseURL: "http://localhost:5173", browserName: "chromium", channel: process.env.CI ? undefined : "chrome" },
     },
     {
-      name: "agent-requests",
-      testDir: "./tests/browser",
-      testMatch: /agent-(?:requests|team)\.pw\.ts$/,
-      use: { baseURL: "http://localhost:5173", browserName: "chromium", channel: "chrome" },
-    },
-    {
       name: "a11y",
-      testMatch: /a11y(?:-orchestrator)?\.spec\.ts$/,
+      testMatch: /a11y\.spec\.ts$/,
       use: {
         baseURL: "http://localhost:5173",
         browserName: "chromium",

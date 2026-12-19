@@ -53,7 +53,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspaceRepoSelect } from "../hooks/useWorkspaceRepoSelect";
-import { dialogs, isStorageRepositoryUrl, rpc, WorktreeEntry } from "../ipc";
+import { dialogs, rpc, WorktreeEntry } from "../ipc";
 import { localPathName } from "../lib/local-path-name";
 import { matchesRepository, workspaceIdentity } from "../lib/workspace-sidebar";
 import {
@@ -254,7 +254,6 @@ export function Sidebar({ onCollapse, onOpenSettings }: Props) {
         label: repo.label,
         path: repo.path,
         openedAt: Date.now(),
-        initialView: isStorageRepositoryUrl(repo.path) ? "explorer" : "dashboard",
       });
       setActive(handle.repo_id);
     } catch (e) {

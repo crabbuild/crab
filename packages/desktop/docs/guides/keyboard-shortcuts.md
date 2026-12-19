@@ -25,19 +25,9 @@ These shortcuts work regardless of which view is active:
 
 | Shortcut | View |
 |----------|------|
-| `Cmd+1` | Dashboard |
-| `Cmd+2` | Orchestrator |
-| `Cmd+3` | Explorer |
-| `Cmd+4` | Search |
-| `Cmd+5` | Changes |
-| `Cmd+6` | Large Files |
-| `Cmd+7` | Branches |
-| `Cmd+8` | Worktrees |
-| `Cmd+9` | Timeline |
-| `Cmd+Shift+E` | Focus Explorer |
-| `Cmd+Shift+F` | Focus Search |
-| `Cmd+Shift+G` | Focus Changes |
-| `Cmd+Shift+B` | Focus Branches |
+| `Cmd+1`–`Cmd+9` | Switch repository by position |
+| `Cmd+Shift+B` | Toggle the Repositories sidebar |
+| `Cmd+K` | Search workspace repositories |
 
 ## Git Operations
 
@@ -101,15 +91,6 @@ These shortcuts work regardless of which view is active:
 | `Cmd+K` | Clear terminal |
 | `Alt+←` / `Alt+→` | Switch panes |
 | `Cmd+↑` / `Cmd+↓` | Scroll by page |
-
-## Orchestrator View
-
-| Shortcut | Action |
-|----------|--------|
-| `Cmd+N` | New task |
-| `Cmd+Enter` | Send follow-up message |
-| `Cmd+Shift+A` | Apply current task |
-| `Escape` | Stop running task |
 
 ## Diff Viewer
 

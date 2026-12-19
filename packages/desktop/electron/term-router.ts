@@ -14,7 +14,6 @@
  */
 
 import type { CircuitBreaker } from "./daemon/circuit-breaker";
-import type { AgentMeta } from "./daemon/types";
 import { randomUUID } from "node:crypto";
 
 // ---------------------------------------------------------------------------
@@ -50,7 +49,6 @@ export interface TermSpawnPayload {
   shell?: string;
   env?: Record<string, string>;
   startupCommand?: string;
-  agentMeta?: AgentMeta;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,8 +203,7 @@ export class TermRouter {
    *
    * Rules (in priority order):
    * 1. Explicit `sessionType` from the caller is respected.
-   * 2. Task/agent-owned sessions remain durable.
-   * 3. Ordinary shells are Normal unless daemon mode was explicitly configured.
+   * 2. Ordinary shells are Normal unless daemon mode was explicitly configured.
    */
   resolveSessionType(
     payload: TermSpawnPayload,
@@ -215,7 +212,6 @@ export class TermRouter {
     if (payload.sessionType !== undefined) {
       return payload.sessionType;
     }
-    if (payload.agentMeta) return "daemon";
     return mode.configuredMode === "daemon" ? "daemon" : "in-process";
   }
 

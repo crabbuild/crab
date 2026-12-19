@@ -47,8 +47,7 @@ internals remain platform integrations.
 
 Input groups own the shared border/focus indicator around a field and its addons.
 Compose `InputGroupInput` or `InputGroupTextarea` with `InputGroupAddon` to avoid
-nested input borders. Chat composers use the same group around quick attachments,
-the auto-growing editor and toolbar; the group retains the measurement ref.
+nested input borders.
 Inputs keep their native change events and forwarded refs. Selection controls
 use value callbacks. Existing application selects namespace Radix item values
 with a leading colon, then remove it at the call site; this preserves selectable
@@ -208,8 +207,7 @@ validation requires:
 While primarily a desktop application, the UI adapts to different
 window sizes:
 
-- **Narrow windows** (< 900px): Activity bar collapses to icons only,
-  panels stack vertically
+- **Narrow windows** leave more room for content when the Repositories sidebar is collapsed.
 - **Wide windows** (> 1400px): Three-column layouts where applicable
 - **Mobile detection**: `useIsMobile` hook adjusts layouts for small
   screens (relevant for future tablet support)

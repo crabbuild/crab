@@ -92,17 +92,6 @@ export interface RepoStatus {
 
 // ── SSH connection state ────────────────────────────────────────────
 
-export interface DetectedAgentCli {
-  /** CLI name (e.g., "claude", "codex") */
-  name: string;
-  /** Absolute path on the remote machine, empty if not found */
-  path: string;
-  /** Whether the binary was found and is executable */
-  available: boolean;
-  /** Version string if detectable */
-  version?: string;
-}
-
 export interface SshConnectionState {
   profileId: string;
   status: "disconnected" | "disconnecting" | "connecting" | "deploying" | "connected" | "reconnecting" | "error";
@@ -135,8 +124,6 @@ export interface SshConnectionState {
     value: number;
     threshold: number;
   }>;
-  /** Agent CLIs detected on the remote PATH (claude, codex, etc.) */
-  detectedAgents?: DetectedAgentCli[];
   openRepos: string[];
   terminals: string[];
   portForwards: Array<{
@@ -169,10 +156,6 @@ export interface OpenRepo extends RepoHandle {
    *  been reopened yet. The sidebar triggers the
    *  actual open on first selection. */
   deferred?: boolean;
-  /** When set, RepoDetail switches to this view on first render for
-   *  this repo. Used to show the Dashboard immediately after opening
-   *  a deferred repo so the workspace state can initialize. */
-  initialView?: string;
   /** Capability flags for this repo. Populated when the repo is opened
    *  and updated reactively via `repo:capabilities-changed` events.
    *  Undefined while capabilities are being fetched. */
@@ -368,7 +351,6 @@ export type Action =
   | { type: "ssh-server-info"; profileId: string; info: NonNullable<SshConnectionState["serverInfo"]> }
   | { type: "ssh-health-update"; profileId: string; health: NonNullable<SshConnectionState["health"]> }
   | { type: "ssh-health-alerts"; profileId: string; alerts: NonNullable<SshConnectionState["healthAlerts"]> }
-  | { type: "ssh-agents-detected"; profileId: string; agents: DetectedAgentCli[] }
   | { type: "ssh-latency-update"; profileId: string; latencyMs: number }
   | { type: "ssh-high-latency-mode"; profileId: string; enabled: boolean }
   | { type: "ssh-bandwidth-update"; profileId: string; bytesIn: number; bytesOut: number }
@@ -586,14 +568,6 @@ function reducer(state: AppState, action: Action): AppState {
       const existing = conns.get(action.profileId);
       if (existing) {
         conns.set(action.profileId, { ...existing, healthAlerts: action.alerts });
-      }
-      return { ...state, sshConnections: conns };
-    }
-    case "ssh-agents-detected": {
-      const conns = new Map(state.sshConnections);
-      const existing = conns.get(action.profileId);
-      if (existing) {
-        conns.set(action.profileId, { ...existing, detectedAgents: action.agents });
       }
       return { ...state, sshConnections: conns };
     }

@@ -660,7 +660,7 @@ function CommentCard({ author, createdAt, body, isOp }: { author: string; create
           commented {relativeTime(createdAt)}
         </span>
       </div>
-      <div className="p-4 text-sm text-foreground leading-relaxed prose-agent">
+      <div className="p-4 text-sm text-foreground leading-relaxed prose-review">
         <Streamdown shikiTheme={["github-light", "github-dark"]}>
           {body}
         </Streamdown>
@@ -689,7 +689,7 @@ function TimelineEventCard({ event }: { event: PrTimelineEvent }) {
             {relativeTime(event.created_at)}
           </span>
           {event.body && (
-            <div className="mt-1 rounded border border-border bg-card p-3 text-sm text-foreground leading-relaxed prose-agent">
+            <div className="mt-1 rounded border border-border bg-card p-3 text-sm text-foreground leading-relaxed prose-review">
               <Streamdown shikiTheme={["github-light", "github-dark"]}>
                 {event.body}
               </Streamdown>

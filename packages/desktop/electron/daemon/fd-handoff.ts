@@ -16,7 +16,6 @@
 
 import * as fs from "fs";
 import * as path from "path";
-import type { AgentMeta } from "./types";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -28,9 +27,8 @@ export interface HandoffSessionEntry {
   id: string;
   /** PID of the shell process. */
   pid: number;
-  /** Session metadata (dimensions, cwd, agent info). */
+  /** Session metadata (dimensions, cwd). */
   meta: {
-    agentMeta?: AgentMeta;
     /** The cwd the session originally spawned/adopted with. */
     initialCwd?: string | null;
     /** The latest cwd reported by shell integration, when known. */
@@ -66,7 +64,6 @@ export interface LiveSessionInfo {
   cwd: string | null;
   cols: number;
   rows: number;
-  agentMeta?: AgentMeta;
   /** Pending output that hasn't been consumed by a client yet. */
   pendingBuffer?: Buffer;
 }
@@ -98,7 +95,6 @@ export function serializeSessions(
     id: session.id,
     pid: session.pid,
     meta: {
-      agentMeta: session.agentMeta,
       initialCwd: session.initialCwd ?? session.cwd,
       cwd: session.cwd,
       cols: session.cols,

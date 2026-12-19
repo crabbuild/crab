@@ -14,7 +14,7 @@ export function EmptyState({ onConnectSsh }: { onConnectSsh: () => void }) {
         </div>
         <h1 className="mb-2 text-xl font-semibold">Crab</h1>
         <p className="text-sm text-muted-foreground">
-          Open a local Crab-tracked repository or clone from{" "}
+          Open a local Git repository or clone from Crab Server,{" "}
           <code className="kbd">crab://</code>,{" "}
           <code className="kbd">s3://</code>,{" "}
           <code className="kbd">gs://</code>, or{" "}

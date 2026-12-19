@@ -1,6 +1,6 @@
 use crate::DirectStoreOptions;
 
-/// Builder for a client with explicitly selected storage.
+/// Builder for a client with explicitly selected storage, managed service or local tools.
 #[derive(Default)]
 pub struct ClientBuilder {
     pub(crate) store: Option<DirectStoreOptions>,

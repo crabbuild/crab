@@ -132,3 +132,17 @@ async fn git_commands_carry_scoped_storage_without_leaking_to_siblings() {
             .any(|(name, _)| name == "AWS_ACCESS_KEY_ID")
     );
 }
+
+#[test]
+fn credential_hosts_include_only_distinct_https_fetch_and_push_destinations() {
+    let config = b"remote.origin.url\nhttps://HOST.example:443/org/one.git\0\
+        remote.second.url\nhttps://host.example/org/two.git\0\
+        remote.origin.pushurl\nhttps://host.example:8443/org/one.git\0\
+        remote.ssh.url\ngit@forge.example:org/two.git\0\
+        remote.auth.url\nhttps://user@other.example/org/three.git\0\
+        remote.local.url\nhttp://localhost/org/test.git\0";
+    assert_eq!(
+        remote_hosts(config).into_iter().collect::<Vec<_>>(),
+        ["host.example", "host.example:8443"]
+    );
+}

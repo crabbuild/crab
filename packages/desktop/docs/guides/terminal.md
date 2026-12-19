@@ -37,13 +37,30 @@ The terminal detects the user's login shell:
 - Falls back to `/bin/zsh` (macOS) or `/bin/bash` (Linux)
 - Inherits the user's shell configuration (`.zshrc`, `.bashrc`)
 
+### CLI agents and custom commands
+
+Open a local repository and choose the arrow beside **Terminal** in the top
+bar. Under **Agent CLIs**, select **Claude Code → Launch Claude Code** or
+**OpenAI Codex → Launch OpenAI Codex**. The new tab starts in that checkout.
+Inside Terminal, the arrow beside **+** starts a preset in the current pane
+and uses its tracked directory when available.
+
+Install and sign in to each CLI separately. **Refresh CLI list** checks local
+executables again. Existing executable overrides, additional arguments,
+environment variables and disabled entries apply to these launches. Each CLI
+runs interactively in its shell and controls its own permissions and network
+access. Use the CLI's own resume options to continue an earlier conversation.
+
+Use **Add custom command** for other tools, shell aliases, or a specific set
+of flags. Custom commands, working directories and environment variables are
+saved locally in plain text. Keep credentials in the CLI's own credential store.
+
 ### Terminal Modes
 
 Use the mode menu beside **New terminal** to choose the lifetime of new tabs,
-splits, shell selections, and ordinary presets. **Normal** is the default;
-existing tabs keep their mode. `CRAB_PTY_MODE=daemon` explicitly selects a
+splits, presets and shell selections. **Normal** is the default.
+Existing tabs keep their mode. `CRAB_PTY_MODE=daemon` explicitly selects a
 daemon default.
-Launch requests carrying task/agent metadata retain daemon ownership.
 
 | Mode | Owner | Closing the tab | Closing Crab |
 |------|-------|-----------------|--------------|
@@ -86,11 +103,11 @@ Configurable scrollback buffer:
 - Default: 10,000 lines
 - Configurable: 1,000 – 100,000 lines
 - Memory estimate shown in settings
-- Local daemon scrollback and the active agent screen survive app close and reopen while the daemon remains alive
+- Local daemon scrollback and the active terminal screen survive app close and reopen while the daemon remains alive
 
 ### Session Recovery
 
-Ordinary local terminals run in the PTY daemon. A command or agent started in
+Local terminals in **Daemon** mode run in the PTY daemon. A command started in
 one of these shells continues when the app closes or updates. Reopening the
 repository attaches to the same process. If an update removes the older app bundle,
 existing terminals keep their daemon and new terminals use the current runtime.
@@ -108,20 +125,20 @@ leaves durable processes running.
 SSH terminals require **tmux on the remote Unix host**, available in the SSH
 command path. Crab uses a separate `crab-desktop` tmux socket and named sessions;
 it does not use your default tmux server. App close, workspace switching and SSH
-transport loss detach the client while the remote shell and agent continue.
+transport loss detach the client while the remote shell and its processes continue.
 Reopening reattaches to the saved profile and remote session. Closing an SSH
 terminal tab explicitly terminates that remote session.
 
 If the remote host is unavailable, the saved SSH tab stays visible with a retry
 message. Press Enter after reconnecting to retry the same session. Crab does not
-replace a missing remote session with a fresh shell or rerun an agent command.
+replace a missing remote session with a fresh shell or rerun a command.
 SSH terminals created before durable tmux ownership cannot recover a process
 that already ended with its original SSH channel.
 
 An OS reboot, remote reboot, explicit process termination, or daemon failure
 can end a process. Layout recovery does not recreate that process's memory or
 resume its work automatically. If a saved local process is gone, reopening its tab starts a fresh shell; saved
-agent commands are not rerun. Checkpoint recovery is a separate confirmation flow.
+commands are not rerun.
 
 ### Paste Guard
 
@@ -144,20 +161,6 @@ Save frequently-used commands as bookmarks:
 - Click the bookmark icon next to a completed command
 - Access bookmarks from the toolbar dropdown
 - Execute bookmarked commands with one click
-
-### Terminal Presets
-
-Quick-launch terminals with pre-configured commands:
-- "Crab status" — opens terminal and runs `crab storage status`
-- "Git log" — opens terminal with `git log --oneline`
-- Custom presets definable in settings
-
-The agent menu shows CLIs detected on the local host or explicitly configured
-with an executable override. Saved custom shell commands remain available.
-Configured executable paths, extra arguments, and environment variables apply
-when launching a preset. Disabled agents are hidden. Use **Refresh CLI list**
-after installing a CLI or changing its configuration. Failed detection offers
-a retry without advertising unverified agents.
 
 **New terminal**, **Find**, and **Sessions** use icon-only toolbar buttons;
 hover or focus a button for its tooltip. A dot on Sessions indicates hidden
@@ -250,8 +253,6 @@ If a terminal session crashes:
 
 ## Integration
 
-- Repository and task terminals use the same terminal component and controls
 - Worktree context menu → "Open terminal here" opens a terminal
   pre-cd'd to the worktree path
 - Command palette commands can execute in the terminal
-- Terminal output can be sent to the agent for analysis

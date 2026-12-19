@@ -6,7 +6,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { TerminalView, type SshTerminalRequest, type TerminalStartupRequest } from "../views/TerminalView";
+import { TerminalView, type SshTerminalRequest } from "../views/TerminalView";
+import type { StartupCommand } from "../lib/terminal-presets";
 import type { OpenRepo } from "../state";
 
 // --- Memory API typing (Chrome/Electron only) ---
@@ -32,7 +33,7 @@ const MEMORY_PRESSURE_THRESHOLD = 0.8;
 // --- Types ---
 
 export interface TerminalKeepAliveProps {
-  startupRequest?: TerminalStartupRequest | null;
+  startupRequest?: StartupCommand | null;
   onStartupRequestHandled?: () => void;
   sshRequest?: SshTerminalRequest | null;
   onSshRequestHandled?: () => void;
@@ -42,8 +43,6 @@ export interface TerminalKeepAliveProps {
   activeRepoId: string | null;
   /** Maximum number of repos whose terminals are kept alive simultaneously. */
   maxKeptAlive: number;
-  /** Optional callback forwarded to the active TerminalView. */
-  onSendErrorToAgent?: (feedback: string) => void;
 }
 
 export interface TerminalKeepAliveHandle {
@@ -53,8 +52,8 @@ export interface TerminalKeepAliveHandle {
   evict: (repoId: string) => void;
   /**
    * Pin a repo so its terminal is never evicted by LRU or memory pressure.
-   * Used for repos with active daemon/agent sessions that must survive
-   * across task switches.
+   * Used for repos with active daemon sessions that must survive
+   * across repository switches.
    */
   pin: (repoId: string) => void;
   /** Unpin a repo, making it eligible for LRU eviction again. */
@@ -71,12 +70,12 @@ export interface TerminalKeepAliveHandle {
  * Repository IDs change on workspace reopen, so they cannot own terminal lifetime.
  */
 export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKeepAliveProps>(
-  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, onSendErrorToAgent, sshRequest, onSshRequestHandled, startupRequest, onStartupRequestHandled }, ref) {
+  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
     // LRU order: index 0 = most recently used, last = least recently used.
     const [lruOrder, setLruOrder] = useState<string[]>([]);
 
     // Pinned repos — these are never evicted by LRU or memory pressure.
-    // Typically repos with active daemon/agent sessions.
+    // Typically repos with active daemon sessions.
     const [pinnedRepos, setPinnedRepos] = useState<Set<string>>(new Set());
 
     // Cache of repo objects — keeps repo references alive even after they
@@ -184,10 +183,6 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
       }
     }, [activeRepoId, addToKeepAlive]);
 
-    useEffect(() => {
-      if (startupRequest && activeRepoId) pin(activeRepoId);
-    }, [startupRequest, activeRepoId, pin]);
-
     // Track the effective cap — starts at maxKeptAlive but may be reduced
     // by memory pressure.
     const [effectiveCap, setEffectiveCap] = useState(maxKeptAlive);
@@ -286,7 +281,6 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 onStartupRequestHandled={onStartupRequestHandled}
                 sshRequest={isActive ? sshRequest : null}
                 onSshRequestHandled={onSshRequestHandled}
-                onSendErrorToAgent={isActive ? onSendErrorToAgent : undefined}
               />
             </div>
           );
