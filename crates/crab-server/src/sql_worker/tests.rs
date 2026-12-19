@@ -495,6 +495,11 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
             ],
         ),
         (
+            "select renamed as k, count(*) as n, sum(renamed) as total from t where renamed is null or renamed < 5 group by renamed",
+            1,
+            vec![(None, 2), (Some(-2), 2), (Some(1), 3), (Some(4), 1)],
+        ),
+        (
             "select t.renamed, count(*) from t join u on t.renamed=u.renamed group by t.renamed",
             2,
             vec![(Some(-2), 4), (Some(1), 9), (Some(4), 1), (Some(5), 1)],
@@ -528,6 +533,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         let mut maps = Vec::new();
         for i in 0..parts {
             let query = make(i).await;
+            assert_eq!(query.plans[0].grouped_key, (n == 1).then_some(0));
             let bytes = exchange::run(
                 query,
                 sql,
@@ -574,6 +580,16 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         for row in StreamReader::try_new(result.as_slice(), None).unwrap() {
             let row = row.unwrap();
             let values = |i| row.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+            if row.num_columns() == 3 {
+                let sums = row
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap();
+                for ((key, n), sum) in values(0).iter().zip(values(1)).zip(sums) {
+                    assert_eq!(sum, key.map(|v| i128::from(v) * i128::from(n.unwrap())));
+                }
+            }
             actual.extend(values(0).iter().zip(values(1).iter().map(Option::unwrap)));
         }
         actual.sort();

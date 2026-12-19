@@ -268,7 +268,7 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
         ctx, plan, dataset, ..
     } = query;
     let plan = widen_sums(plan)?;
-    let mut stream = ctx
+    let stream = ctx
         .execute_logical_plan(plan)
         .await?
         .execute_stream()
@@ -276,6 +276,12 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
     if dataset {
         return dataset_rows(stream).await;
     }
+    encode(stream).await
+}
+
+async fn encode(
+    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+) -> Result<Vec<u8>> {
     let mut output = vec![0; MAX_RESULT];
     let mut remaining = &mut output[..];
     let mut writer = StreamWriter::try_new(&mut remaining, stream.schema().as_ref())?;

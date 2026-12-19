@@ -32,9 +32,15 @@ pub(super) fn eligible(plan: &LogicalPlan, join: bool) -> bool {
         matches!(source, LogicalPlan::Join(_))
     } else {
         matches!(source, LogicalPlan::TableScan(scan) if scan.fetch.is_none())
-    })
-        && agg.group_expr.is_empty()
-        && !agg.aggr_expr.is_empty()
+    }) && agg.group_expr.is_empty()
+        && additive(project, agg)
+}
+
+fn additive(
+    project: &datafusion::logical_expr::Projection,
+    agg: &datafusion::logical_expr::Aggregate,
+) -> bool {
+    !agg.aggr_expr.is_empty()
         && project.expr.iter().all(|e| matches!(unalias(e), Expr::Column(_)))
         && agg.aggr_expr.iter().all(|expr| {
             let Expr::AggregateFunction(f) = unalias(expr) else { return false };
@@ -45,6 +51,30 @@ pub(super) fn eligible(plan: &LogicalPlan, join: bool) -> bool {
                 _ => false,
             }
         })
+}
+
+// A grouped mapper must emit the key exactly once. Other projections
+// (including hidden keys and expressions over aggregates) shuffle raw rows.
+pub(super) fn grouped_key(plan: &LogicalPlan) -> Option<usize> {
+    let LogicalPlan::Projection(project) = plan else {
+        return None;
+    };
+    let LogicalPlan::Aggregate(agg) = project.input.as_ref() else {
+        return None;
+    };
+    if agg.group_expr.len() != 1 || !additive(project, agg) {
+        return None;
+    }
+    let mut key = None;
+    for (i, e) in project.expr.iter().enumerate() {
+        let Expr::Column(c) = unalias(e) else {
+            return None;
+        };
+        if agg.schema.index_of_column(c).ok()? == 0 && key.replace(i).is_some() {
+            return None;
+        }
+    }
+    key
 }
 
 // A checkpoint contains final column values, so only admit reductions
