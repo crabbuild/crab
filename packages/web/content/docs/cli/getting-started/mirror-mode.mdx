@@ -13,7 +13,7 @@ Mirror mode keeps GitHub (or GitLab) as the collaboration control plane for pull
 
 ## Data Flow
 
-![Mirror mode data flow — pre-push hook sends large files to S3, then git push sends pointer blobs to GitHub.](./mirror-mode-flow.svg)
+![The pre-push hook publishes the Git graph and file data to Crab before Git sends commits with pointers to the review host.](./mirror-mode-flow.svg)
 
 When collaborators pull from GitHub, the `post-checkout` hook hydrates pointer files from the Crab remote automatically.
 
@@ -81,7 +81,9 @@ crab mirror-pre-push "$@" || exit $?
 
 The development-line hook reads Git's complete stdin batch and publishes its
 exact object IDs and destination refs to Crab before allowing the GitHub
-push. It handles differently named branches, annotated tags, revision
+push.
+
+It handles differently named branches, annotated tags, revision
 expressions, rewrites, and explicit deletions; it does not substitute the
 current branch. Empty batches do nothing. Direct `crab://` pushes skip mirror
 publication to avoid recursion.
@@ -89,17 +91,23 @@ publication to avoid recursion.
 The guard validates the batch, resolves the configured destination, and
 captures an independent Crab expected-old ref snapshot. A Crab ref that differs
 from both Git's advertised old value and the proposed new value blocks the
-whole batch. An unchanged snapshot permits an explicitly requested rewrite;
+whole batch.
+
+An unchanged snapshot permits an explicitly requested rewrite;
 a concurrent Crab writer still causes its lease check to fail. Unmentioned
-refs are retained. After publication, the guard verifies reachable Crab
+refs are retained.
+
+After publication, the guard verifies reachable Crab
 pointer bytes at origin and checks the resulting refs. A failure prevents
 the collaboration push but does not undo a Crab commit.
 
 The hook accepts SHA-1 publication batches up to 16 MiB. Malformed input and
-duplicate destinations fail before publication. The supplied collaboration
-URL must match the configured source's push URLs; the Crab remote must have
-exactly one push URL. Fix mismatched configuration rather than bypassing the
-guard. Re-run `crab init` to update a recognized older Crab hook.
+duplicate destinations fail before publication.
+
+The supplied collaboration URL must match the configured source's push URLs;
+the Crab remote must have exactly one push URL. Fix mismatched configuration
+rather than bypassing the guard. Re-run `crab init` to update a recognized
+older Crab hook.
 
 These changes are not yet a release-qualified guarantee across all Git
 versions, platforms, and providers. Continuous snapshot protection against
@@ -107,9 +115,10 @@ GC and the remaining failure matrix are still qualification work. Run the
 remote integrity check below and retain the evidence for your environment.
 
 The two remote updates are not one distributed transaction. Crab can be ahead
-if its push succeeds and GitHub later rejects the push. Server-side merges,
-bots, and clients without the hook can also advance GitHub without advancing
-Crab. Retry to converge and monitor ref divergence.
+if its push succeeds and GitHub later rejects the push.
+
+Server-side merges, bots, and clients without the hook can also advance GitHub
+without advancing Crab. Retry to converge and monitor ref divergence.
 
 ### `post-checkout` — After switching branches or cloning
 
@@ -144,16 +153,21 @@ crab mirror-pre-push "$@" || exit $?
 
 The hook passes the captured object IDs to one prepared push. That pipeline
 checks LFS locks, uploads missing content, and verifies its bytes under the
-existing writer admission before publishing Crab refs. LFS uploads use the
-configured Crab destination, not the GitHub/GitLab URL. Either install order
-produces this hook; uninstalling LFS preserves it. Direct pushes to a Crab
-remote use the same dependency gate without recursively running the mirror.
+existing writer admission before publishing Crab refs.
+
+LFS uploads use the configured Crab destination, not the GitHub/GitLab URL.
+Either install order produces this hook; uninstalling LFS preserves it. Direct
+pushes to a Crab remote use the same dependency gate without recursively
+running the mirror.
 
 Installation honors `core.hooksPath` and is idempotent for recognized Crab
 hooks. An unknown/custom pre-push hook is left unchanged and installation
-fails with manual-composition guidance. If two commands read the same stdin
-stream, the first can consume the batch and leave the second with nothing
-to check. A manual wrapper must retain and supply the complete
+fails with manual-composition guidance.
+
+If two commands read the same stdin stream, the first can consume the batch
+and leave the second with nothing to check.
+
+A manual wrapper must retain and supply the complete
 batch to every input consumer and propagate every failure. Status only
 attests exact recognized Crab hook contents, not arbitrary custom wrappers.
 Post-checkout and post-merge installation preserves adjacent custom commands.
@@ -190,6 +204,7 @@ crab mirror "$COLLABORATION_REMOTE" crab://my-bucket/my-repo \
 The command exits nonzero if collaboration refs and Crab refs differ, any
 source-reachable Crab pointer lacks its committed recipe or immutable data,
 origin bytes fail hash/length verification, or verification is incomplete.
+
 The check reads reachable large-file content directly from origin; allow for
 that time and provider cost. Retain `mirror-check.json` as the status-check
 artifact. Required CI can block a protected merge or deployment; it cannot
@@ -208,6 +223,7 @@ crab mirror origin crab://my-bucket/my-repo \
 
 Plans only publish source-ahead refs to Crab. Crab-ahead common refs and true
 divergence remain blocked until an operator chooses the source of truth.
+
 Destination-only refs are retained unless `--allow-delete-refs` is passed
 both while writing and applying the reviewed plan. Apply revalidates the plan
 digest, targets, ref snapshots, and pointer data; a stale plan fails instead

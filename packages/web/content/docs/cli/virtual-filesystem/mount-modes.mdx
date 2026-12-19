@@ -18,11 +18,12 @@ Crab has two supported ways to run virtual filesystem mounts:
   long-running service to manage a named set of repositories.
 
 Both modes can expose repositories through NFS or FUSE, fetch file content on
-demand, and use a local copy-on-write overlay for writes. Coordinator-style
-`crab mount` uses automatic backend selection unless you choose one explicitly;
-DaemonService stores the configured backend with each named repository. The
-other difference is ownership: coordinator-style mounts are
-mountpoint-oriented and ephemeral; DaemonService is repo-name-oriented and
+demand, and use a local copy-on-write overlay for writes.
+
+Coordinator-style `crab mount` uses automatic backend selection unless you
+choose one explicitly; DaemonService stores the configured backend with each
+named repository. The other difference is ownership: coordinator-style mounts
+are mountpoint-oriented and ephemeral; DaemonService is repo-name-oriented and
 persistent.
 
 ## Choose a mount mode
@@ -65,7 +66,9 @@ crab mount --repo crab://bucket/ml-models --mountpoint /mnt/models
 
 The CLI validates the request and creates the mountpoint if needed. FUSE
 background mounts send the request to a shared coordinator, which Crab starts
-when needed. NFS background mounts start one local helper per mount. Both use
+when needed.
+
+NFS background mounts start one local helper per mount. Both use
 the same repository cache, hydration, snapshot, and overlay contracts.
 
 ### State and Paths
@@ -269,9 +272,10 @@ crab daemon commit --name ml-models -m "Update generated artifacts" --push
 
 During commit, Crab freezes overlay writes, checks that the tracked base ref has
 not moved, creates a Git commit from the overlay contents, refreshes the
-snapshot, and clears the overlay after a successful local commit. If the push
-step fails, the local commit is recorded and the overlay remains available for
-recovery.
+snapshot, and clears the overlay after a successful local commit.
+
+If the push step fails, the local commit is recorded and the overlay remains
+available for recovery.
 
 Use read-only mode when applications must not write:
 

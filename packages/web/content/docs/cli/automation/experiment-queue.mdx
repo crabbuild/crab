@@ -14,7 +14,7 @@ processes, monitor queue status, and gracefully stop running workers.
 
 ## Synopsis
 
-```bash
+```text
 crab exp queue --set-param <KEY=VALUE>... [--json]
 crab exp start [--jobs <N>] [--json]
 crab exp status [--json]
@@ -113,13 +113,28 @@ file is automatically removed after workers finish.
 
 ```bash
 crab exp queue \
-  --set-param learning_rate=range(0.001,0.01,0.003) \
+  --set-param 'learning_rate=range(0.001,0.01,0.003)' \
   --set-param batch_size=32,64,128
 ```
 
-This creates experiments for the Cartesian product of learning rates
-`[0.001, 0.004, 0.007, 0.01]` and batch sizes `[32, 64, 128]` — 12
-experiments total, all pinned to the current HEAD commit.
+The stop value is excluded. Each learning rate pairs with three batch
+sizes, giving nine experiments pinned to the current `HEAD`.
+
+| Learning rate | Batch 32 | Batch 64 | Batch 128 |
+| --- | --- | --- | --- |
+| 0.001 | 0.001 / 32 | 0.001 / 64 | 0.001 / 128 |
+| 0.004 | 0.004 / 32 | 0.004 / 64 | 0.004 / 128 |
+| 0.007 | 0.007 / 32 | 0.007 / 64 | 0.007 / 128 |
+
+```bash
+crab queue status --json
+```
+
+Starting with an empty queue and no workers, expect `data.pending` and
+`data.total` to both equal `9`.
+
+To check another range, follow the [range parser](https://github.com/crabbuild/crab/blob/main/crates/crab-workflow/src/exp_range.rs)
+and its [range tests](https://github.com/crabbuild/crab/blob/main/crates/crab-workflow/src/exp_range_tests.rs).
 
 ### Start processing with parallel workers
 
@@ -139,8 +154,8 @@ crab exp status
 
 Output:
 ```text
-Experiment queue (12 total):
-  Pending:  5
+Experiment queue (9 total):
+  Pending:  2
   Running:  4
   Done:     2
   Failed:   1
@@ -167,7 +182,7 @@ All subcommands support `--json` for structured output.
   "version": "1.0",
   "timestamp": "2026-06-01T10:15:42.000Z",
   "data": {
-    "queued_count": 12,
+    "queued_count": 9,
     "experiment_ids": ["exp-a1b2c3", "exp-d4e5f6", "..."],
     "base_commit": "9f3a2b1c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a"
   }
@@ -182,8 +197,8 @@ All subcommands support `--json` for structured output.
   "version": "1.0",
   "timestamp": "2026-06-01T11:30:00.000Z",
   "data": {
-    "processed": 12,
-    "succeeded": 11,
+    "processed": 9,
+    "succeeded": 8,
     "failed": 1,
     "succeeded_ids": ["exp-a1b2c3", "exp-d4e5f6"],
     "failed_ids": ["exp-g7h8i9"]
@@ -199,11 +214,11 @@ All subcommands support `--json` for structured output.
   "version": "1.0",
   "timestamp": "2026-06-01T11:00:00.000Z",
   "data": {
-    "pending": 5,
+    "pending": 2,
     "running": 4,
     "done": 2,
     "failed": 1,
-    "total": 12
+    "total": 9
   }
 }
 ```

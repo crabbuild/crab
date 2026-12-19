@@ -13,7 +13,7 @@ Manage workflow-layer state for pipelines defined in `crab.yaml`.
 
 ## Synopsis
 
-```bash
+```text
 crab data workflow [OPTIONS] <COMMAND>
 ```
 
@@ -50,10 +50,12 @@ crab data workflow push-cache --all
 ```
 
 The administrative commands do not all share the same mutation boundary.
-`status` and `dag` inspect declared state. `journal ls` and `journal show` read
-run evidence, while `journal gc` removes older terminal journals. `push-cache`
-uploads local stage-cache entries to the configured remote and therefore
-requires network access and write authorization.
+`status` and `dag` inspect declared state.
+
+`journal ls` and `journal show` read run evidence, while `journal gc` removes
+older terminal journals. `push-cache` uploads local stage-cache entries to the
+configured remote and therefore requires network access and write
+authorization.
 
 Start diagnosis with `status`, render `dag` when dependencies are unclear, and
 inspect the relevant journal before pruning anything. Run each nested

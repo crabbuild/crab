@@ -101,14 +101,13 @@ crab-cache-server --config /etc/crab-cache-server/config.toml check \
   --json --profile enterprise --trusted-proxy-boundary
 ```
 
-Then run `crab doctor --json` and
-`crab doctor --cache-service-active-probe --json` from one configured test
-repository before broader rollout.
+Then run `crab doctor --json` and `crab doctor --cache-service-active-probe
+--json` from one configured test repository before broader rollout.
 
 After the server is listening, also prove the generated client bundle itself
 against one authorized repository:
 
-```bash
+```text
 export CRAB_CACHE_PSK="<secret-from-secret-manager>"
 crab-cache-server onboarding probe \
   --bundle-dir ./cache-service-enterprise-onboarding \

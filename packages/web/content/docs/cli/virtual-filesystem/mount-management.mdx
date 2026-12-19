@@ -37,6 +37,12 @@ by mountpoint. For persistent named repos managed by `crab daemon`, see
 
 ## Typical Flows
 
+```text
+Inspect the overlay → crab mount diff
+   ├── keep changes    → commit or export first
+   └── discard changes → review paths before reset
+```
+
 ### Refresh a long-running mount
 
 ```bash

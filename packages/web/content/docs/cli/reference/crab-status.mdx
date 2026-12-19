@@ -13,7 +13,7 @@ Report hydration state of tracked files.
 
 ## Synopsis
 
-```bash
+```text
 crab storage status [OPTIONS]
 ```
 
@@ -21,7 +21,7 @@ crab storage status [OPTIONS]
 
 `crab storage status` shows the current state of Crab-tracked files in the working
 tree: which files are hydrated (full content), which are dehydrated (pointer
-blobs), and which have modifications. For pipeline state use `crab data workflow status`.
+blobs), and which differ in size from the committed version. For pipeline state use `crab data workflow status`.
 
 For conceptual background on file states, see [Working with Files](/docs/cli/daily-workflow).
 
@@ -61,19 +61,16 @@ crab data workflow status --why train
 
 ## Output
 
-```text
-Tracked files (5 total):
-  H  models/weights.bin       1.2 GB  (hydrated)
-  H  models/embeddings.bin    800 MB  (hydrated)
-  P  data/eval.safetensors    300 MB  (pointer)
-  P  data/test.safetensors    150 MB  (pointer)
-  M  config/vocab.bin         2.1 MB  (modified)
-```
+In a Git checkout, `--porcelain` prints the Git code, the Crab code and
+the path. For example, `.H tables/events/sample.csv` shows a hydrated file
+without a Git change. For automation, read `data.files[]` from `--json`.
+Each entry includes `path`, `state` and `bytes`.
 
-State indicators:
-- `H` — Hydrated (full content on disk)
-- `P` — Pointer (dehydrated, content in cloud)
-- `M` — Modified (hydrated with uncommitted changes)
+| State | What Crab found | Next step |
+| --- | --- | --- |
+| `H` | Full file with matching size | Use `git status` to check for same-size edits |
+| `P` | Pointer in the working tree | Hydrate before reading file bytes |
+| `M` | Full file with a different size | Review changes before staging or resetting |
 
 ## Related Commands
 

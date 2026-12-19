@@ -13,7 +13,7 @@ Manage experiment runs and their local or remote metadata.
 
 ## Synopsis
 
-```bash
+```text
 crab exp <COMMAND>
 ```
 
@@ -42,13 +42,15 @@ crab exp ls
 
 ### Compare two experiments
 
-```bash
+```text
 crab exp diff <experiment-a> <experiment-b>
 ```
 
 Run `crab exp show <id>` or `crab exp diff` before applying or promoting an
 experiment. Experiment metadata is local until a push operation shares it with
-the configured remote. Applying a completed snapshot changes the current
+the configured remote.
+
+Applying a completed snapshot changes the current
 workspace, while promoting creates a branch at the experiment's base commit;
 inspect each subcommand help before choosing that boundary. Temporary worktrees
 keep normal runs isolated from uncommitted workspace edits.

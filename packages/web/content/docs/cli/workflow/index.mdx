@@ -11,6 +11,7 @@ meta:
 
 Crab Workflow adds reproducible pipeline stages to repositories that already
 use Crab for large files. You declare a command, its inputs, and its outputs.
+
 Crab then records the successful state, reuses matching results, and helps
 teams compare metrics and experiments without adding a separate data server.
 
@@ -46,6 +47,8 @@ The workflow layer is additive. A repo can use Crab for large files without
 Workflow, and a Workflow repo still uses normal git commits and branches.
 
 ## Separate committed state from local runtime state
+
+![A second clone can reuse published stage outputs when the declared inputs match.](./workflow-overview.svg)
 
 A workflow repo usually commits these files:
 

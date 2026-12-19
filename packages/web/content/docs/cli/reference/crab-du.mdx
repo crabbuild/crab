@@ -13,7 +13,7 @@ Report disk usage for tracked files.
 
 ## Synopsis
 
-```bash
+```text
 crab du [OPTIONS]
 ```
 
@@ -44,10 +44,11 @@ crab du --remote
 ```
 
 The default report reads local state. `--remote` adds a network-dependent size
-query and can take longer or fail independently of the local calculation. Use
-the JSON form when comparing usage over time, and record whether remote data
-was requested so two reports describe the same scope. This command reports
-usage; it does not evict cached objects or delete remote data.
+query and can take longer or fail independently of the local calculation.
+
+Use the JSON form when comparing usage over time, and record whether remote
+data was requested so two reports describe the same scope. This command
+reports usage; it does not evict cached objects or delete remote data.
 
 ## Related commands
 

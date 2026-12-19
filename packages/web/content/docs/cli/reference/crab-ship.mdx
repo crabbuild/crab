@@ -9,25 +9,29 @@ meta:
 
 # crab ship
 
-Ship files to cloud storage in a single command.
+Stage files, commit them and push to the selected remote. The examples below use a direct Crab remote.
 
 ## Synopsis
 
-```bash
+```text
 crab ship [OPTIONS] --message <MESSAGE> [PATTERNS]...
 ```
 
 ## Description
 
-`crab ship` combines `crab add`, `git commit`, and `crab push` into a single
-command. It's designed for ML/data workflows where you want files staged,
-committed, and uploaded without running three separate commands.
+For a direct remote, follow the path that matches your intended publication.
 
-Under the hood, `crab ship` performs these steps:
+```text
+crab add → git commit ─┬── default   → crab push
+                       └── --no-push → keep commit local
+```
 
-1. **Stage** — Runs `crab add` with the given patterns (parallel chunking + dedup)
-2. **Commit** — Creates a git commit with the provided message
-3. **Push** — Runs the native `crab push` pipeline (concurrent xorb uploads, faster than `git push`)
+Start in a checkout with a configured push destination and a tracking rule for `*.safetensors`. Use `--dry-run` to preview the selected files without staging, committing
+or pushing. Supply a message even for a preview.
+
+```sh
+crab ship '*.safetensors' -m "Update weights" --dry-run
+```
 
 If no tracking patterns exist in `.gitattributes`, `crab ship` auto-detects
 large file extensions and tracks them before staging — the same auto-track
@@ -81,16 +85,17 @@ crab ship -j 16 'data/**' -m "updated training data"
 
 ## Performance
 
-`crab ship` uses the native `crab push` pipeline rather than `git push`. This
-means xorb uploads happen concurrently (default 16 parallel uploads) and the
-push bypasses git's serial remote helper protocol. For repositories with many
-large files, this can be significantly faster than the equivalent
-`crab add && git commit && git push` sequence.
+| Destination | How Crab stages and pushes |
+| --- | --- |
+| Direct `crab://` remote | Stage chunks and pointers, commit, then upload objects concurrently. |
+| Signed-in Crab Server | Use the Git index and HTTPS. Configure [Git LFS](/docs/server/git) before staging large files. |
 
-When `--remote` is omitted, Crab selects the current branch's Crab-compatible
-upstream, then a remote named `crab`, then the only other Crab-compatible
-remote. If more than one remains, choose one explicitly with
-`--remote <name>`.
+Use `--remote` in a mixed checkout. See [destination selection](/docs/cli/reference/crab-push#destination-selection)
+for the order Crab checks when you omit it.
+
+**Review staged changes before shipping.** A hosted ship commits the index.
+If the push fails after commit, inspect `git log -1` and retry with `crab push`
+after resolving the failure.
 
 ## When to Use `crab ship` vs Individual Commands
 
@@ -100,7 +105,7 @@ remote. If more than one remains, choose one explicitly with
 | Selective staging across multiple commits | `crab add` + `git commit` |
 | Need to review changes before committing | `crab add` → `crab storage status` → `git commit` |
 | CI/CD pipelines with custom logic | Individual commands |
-| First-time setup with many file types | `crab ship . -m "init"` (auto-tracks everything) |
+| First-time setup with many file types | `crab ship . -m "init"` (checks for tracking rules) |
 
 ## Error Handling
 

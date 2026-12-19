@@ -185,15 +185,19 @@ job should prove the committed lockfile and remote cache are complete.
 ## Verify the cache boundary
 
 The clean-clone command is the decisive check because the original workspace
-still has local outputs and stage-cache entries. In the clone, remove any
-generated outputs before `--cache-only` if they were committed for review, then
-confirm the command restores the declared outputs without executing the Python
-scripts. Inspect `crab data workflow status` and `crab metrics show` after replay.
+still has local outputs and stage-cache entries.
+
+In the clone, remove any generated outputs before `--cache-only` if they were
+committed for review, then confirm the command restores the declared outputs
+without executing the Python scripts. Inspect `crab data workflow status` and
+`crab metrics show` after replay.
 
 If the clone exits with code 3, rerun the producer with `--cache-push` or push
-the existing entries with `crab data workflow push-cache --all`. Do not replace the
-cache-only check with a normal run when CI is intended to prove publication;
-normal execution can hide a missing remote cache entry by recomputing it.
+the existing entries with `crab data workflow push-cache --all`.
+
+Do not replace the cache-only check with a normal run when CI is intended to
+prove publication; normal execution can hide a missing remote cache entry by
+recomputing it.
 
 ## Next Steps
 

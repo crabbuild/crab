@@ -11,10 +11,11 @@ meta:
 
 This guide covers the repository-aware migration of a DVC project into
 Crab's workflow format (`crab.yaml`). Migration is deliberately two things at
-once: a pipeline conversion and a source-inventory protocol. It records DVC
-metadata, pointers, cache objects, remotes, materialized data, lock records,
-and run-cache state before it can publish Crab state. It never deletes DVC
-state.
+once: a pipeline conversion and a source-inventory protocol.
+
+It records DVC metadata, pointers, cache objects, remotes, materialized data,
+lock records, and run-cache state before it can publish Crab state. It never
+deletes DVC state.
 
 ## Table of Contents
 
@@ -38,10 +39,11 @@ Most ordinary pipeline fields map directly:
 
 The migration tool first validates the converted YAML, then (unless
 `--stdout` or `--plan` is used) inventories the project and writes a durable
-journal under `.crab/workflow/migration/`. It transfers only sources that can
-be verified, in this order: materialized output, local DVC cache, then a
-qualified remote provider. A missing, corrupt, unknown, secret-bearing, or
-unsupported record blocks cutover.
+journal under `.crab/workflow/migration/`.
+
+It transfers only sources that can be verified, in this order: materialized
+output, local DVC cache, then a qualified remote provider. A missing, corrupt,
+unknown, secret-bearing, or unsupported record blocks cutover.
 
 ## Running the migration
 
@@ -81,7 +83,9 @@ The repository-aware command:
 
 `--plan` performs only steps 1–3 and emits no file, Git index, Crab data, or
 journal mutation. `--stdout` is conversion-only and cannot report a safe
-cutover. `--remote-map` records an intended destination; it does not claim
+cutover.
+
+`--remote-map` records an intended destination; it does not claim
 that the destination was populated or live-verified. Remote mappings remain
 blocking until that evidence exists.
 
@@ -125,9 +129,11 @@ crab data run --validate
 ### Command list conversion
 
 DVC allows `cmd:` as a list of strings. Crab preserves that list and executes
-each entry in order in a fresh shell. Shell syntax is not translated between
-operating systems: Unix uses `/bin/sh -c`, while Windows uses
-`cmd.exe /D /S /C`. Use Crab's argv form for a portable command.
+each entry in order in a fresh shell.
+
+Shell syntax is not translated between operating systems: Unix uses `/bin/sh
+-c`, while Windows uses `cmd.exe /D /S /C`. Use Crab's argv form for a
+portable command.
 
 ```yaml
 # DVC

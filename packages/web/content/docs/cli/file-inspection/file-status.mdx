@@ -9,17 +9,12 @@ meta:
 
 # File Status
 
-Every Crab-tracked file in your working tree is in one of three states: **hydrated** (full content on disk), **pointer** (dehydrated, content in cloud), or **modified** (hydrated with uncommitted changes). Understanding these states is key to working effectively with Crab.
+Run `crab storage status` to check which files need hydration. Run
+`git status` to check for edits, including those that keep the same size.
 
 ## File States
 
-![File state transitions — pointer, hydrated, and modified states with transitions between them.](./file-status-flow.svg)
-
-| State | Symbol | Meaning |
-|-------|--------|---------|
-| **Pointer** | `P` | File is a lightweight stub. Content is in cloud storage. |
-| **Hydrated** | `H` | Full content is on disk, matching the committed version. |
-| **Modified** | `M` | Full content on disk, but differs from the committed pointer. |
+![A pointer has no local payload. Crab compares full files with the committed size to distinguish H from M.](./file-status-flow.svg)
 
 ## Checking Status
 
@@ -27,14 +22,16 @@ Every Crab-tracked file in your working tree is in one of three states: **hydrat
 crab storage status
 ```
 
+Look for the **Crab Hydration** section in a Git checkout. For example,
+a five-byte CSV with full working-tree content appears like this.
+
 ```text
-Tracked files (42 total):
-  H  models/weights.bin       1.2 GB  (hydrated)
-  H  models/embeddings.bin    800 MB  (hydrated)
-  P  data/eval.safetensors    300 MB  (pointer)
-  P  data/test.safetensors    150 MB  (pointer)
-  M  config/vocab.bin         2.1 MB  (modified)
+Crab Hydration (1):
+  [hydrated] tables/events/sample.csv (5 B)
 ```
+
+The Git sections list staged, unstaged and untracked paths separately.
+Use `crab storage status --json` for a hydration-only report.
 
 ## Separate Crab state from Git state
 
@@ -45,7 +42,9 @@ not imply an uncommitted Git change.
 
 `crab storage status` reports a different question: whether the path is a pointer, has
 full content with the committed size, or has full content with a different
-size. Its `M` state is a size-based signal. A same-size content edit can still
+size.
+
+Its `M` state is a size-based signal. A same-size content edit can still
 require `git status`, `git diff`, or application-specific validation to detect.
 
 | Observation | Meaning | Next check |
@@ -55,58 +54,51 @@ require `git status`, `git diff`, or application-specific validation to detect.
 | Crab `M` | Full content size differs from the committed pointer | Review the edit before add or reset |
 | Git reports modified after hydration | Clean-filter result differs or filter setup failed | Run `crab why <path>` and `crab doctor` |
 
-Dehydrating can reduce checkout work before a branch change, but it should not
-be used to hide a real edit:
-
-```bash
-crab dehydrate --all
-git status
-crab dehydrate --all
-git pull origin main
-crab hydrate --all
-```
+Before changing branches, run `git status --short` and review local edits.
+Commit or set aside your changes first. Only dehydrate clean files that you
+can retrieve again from storage.
 
 ## Filtering by Pattern
 
+The command inspects the whole working tree. To filter by extension, pipe
+the JSON report to `jq`. This example lists only model paths.
+
 ```bash
-# Check only model files
-crab storage status '*.safetensors'
-
-# Machine-readable output for scripting
-crab storage status --porcelain
-```
-
-Porcelain output (one line per file):
-
-```text
-p models/weights.bin
-h models/embeddings.bin
-m data/train.safetensors
+crab storage status --json |
+  jq -r '.data.files[] | select(.path | endswith(".safetensors")) | .path'
 ```
 
 ## Common Workflows
 
-### "Which files can I work with right now?"
+### Read the two status columns
 
 ```bash
-crab storage status | grep "hydrated"
+crab storage status --porcelain
 ```
 
-### "What do I need to hydrate?"
+In a Git checkout, the first column describes Git state. The second
+describes Crab hydration. A dot indicates no entry for that column.
+
+```text
+?. .gitattributes
+.H tables/events/sample.csv
+```
+
+Here Git sees an untracked attributes file and Crab sees a hydrated CSV.
+
+### Find files that need hydration
 
 ```bash
-crab storage status | grep "pointer"
+crab storage status --json |
+  jq -r '.data.files[] | select(.state == "pointer") | .path'
 ```
 
-### "Do I have uncommitted changes in tracked files?"
+Pass a selected path to `crab hydrate`. Repeat the query and confirm the
+path disappears from the pointer list. If you need the file's original
+content, compare its checksum against a trusted copy before using it.
 
-```bash
-crab storage status | grep "modified"
-```
-
-Use `git status --short` as the final Git answer. Crab's state output explains
-representation and expected size; it is not a byte-for-byte replacement for
-Git change detection.
+To trace the two columns, compare the [status renderer](https://github.com/crabbuild/crab/blob/main/crates/crab-cli/src/cmd/status.rs)
+with its [porcelain output tests](https://github.com/crabbuild/crab/blob/main/crates/crab-cli/src/cmd/status_tests.rs).
 
 ## CLI Reference
 

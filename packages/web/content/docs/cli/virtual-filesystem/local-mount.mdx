@@ -10,14 +10,18 @@ meta:
 # Local Mount
 
 A local mount uses an existing `.git` directory on disk to present a
-repository (or a different branch of it) as a virtual filesystem. It does not
-clone Git metadata. Ordinary Git blobs are served from the local object
-database; Crab-backed pointer files can still require object-storage reads.
+repository (or a different branch of it) as a virtual filesystem.
+
+It does not clone Git metadata. Ordinary Git blobs are served from the local
+object database; Crab-backed pointer files can still require object-storage
+reads.
 
 ## Use Case
 
 You're working on `feature-branch` but need to reference files from `main`
-without switching branches. A local mount gives you a read-only view of any ref
+without switching branches.
+
+A local mount gives you a read-only view of any ref
 in the same repository, mounted at a separate path. Unmount or switch the
 existing mount before opening another view of the same repository.
 

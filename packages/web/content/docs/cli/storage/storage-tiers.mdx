@@ -7,7 +7,7 @@ meta:
   audience: "Crab users who want the system model behind this feature."
 ---
 
-## Cost Optimization with Storage Tiers
+# Cost Optimization with Storage Tiers
 
 Most Crab repositories follow a heavy-tail access pattern: a small hot set of files is read continuously while a long cold tail is rarely touched. Without lifecycle rules, every byte pays the Standard-tier rate regardless of access frequency.
 
@@ -54,10 +54,11 @@ crab tier plan --apply
 
 Crab requires a provider conditional-write guard before lifecycle mutation,
 writes a backup of the current configuration, submits the new rules, and
-requires an equivalent provider read-back before reporting success. The S3
-lifecycle API has no conditional write, and GCS/Azure safe prefix-preserving
-write paths are not wired, so the CLI currently renders plans but fails closed
-on lifecycle apply for all three providers.
+requires an equivalent provider read-back before reporting success.
+
+The S3 lifecycle API has no conditional write, and GCS/Azure safe
+prefix-preserving write paths are not wired, so the CLI currently renders
+plans but fails closed on lifecycle apply for all three providers.
 
 ### 3. Roll back if needed
 
@@ -151,9 +152,10 @@ Every supported `tier plan --apply` writes a backup before modifying the bucket:
 
 New backups record both the previous and applied documents. Rollback validates
 the provider and fails if the current policy drifted, then restores the previous
-document or deletes the policy when none existed before apply. Providers
-without a conditional lifecycle write are rejected before a backup or
-mutation. Dry-run writes no backup.
+document or deletes the policy when none existed before apply.
+
+Providers without a conditional lifecycle write are rejected before a backup
+or mutation. Dry-run writes no backup.
 
 ## Common Workflow
 

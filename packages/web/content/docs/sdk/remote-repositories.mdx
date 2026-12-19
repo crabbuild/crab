@@ -5,6 +5,12 @@ object database, Git executable, or Crab executable.
 
 ## Pinned reads
 
+```text
+snapshot at main
+  ├── read_blob(path)  → Git bytes, possibly a pointer
+  └── open_file(path)  → file bytes → verify at EOF
+```
+
 Select the remote interface once, then issue operations against its captured
 generation:
 

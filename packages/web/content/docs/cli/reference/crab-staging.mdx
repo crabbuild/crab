@@ -13,7 +13,7 @@ Manage the staging area.
 
 ## Synopsis
 
-```bash
+```text
 crab staging stats
 crab staging verify
 crab staging clean [OPTIONS]
@@ -51,12 +51,16 @@ be published until the affected paths are reset and added again.
 
 ### clean
 
-Purge stale staging data.
+**Verify that the affected commits reached the remote before cleaning.**
+Staging can contain unpublished bytes. Check `crab staging stats` and
+`crab staging verify` first.
 
 ```bash
 crab staging clean
-crab staging clean --force   # break stale locks from dead processes
 ```
+
+Use `--force` only after confirming the previous lock owner is dead.
+Recheck `crab staging stats` to see what remains.
 
 ## Options
 

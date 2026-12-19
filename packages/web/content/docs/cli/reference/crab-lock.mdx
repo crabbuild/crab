@@ -13,7 +13,7 @@ Lock files to prevent concurrent edits.
 
 ## Synopsis
 
-```bash
+```text
 crab lock [OPTIONS] <PATHS>...
 crab unlock [OPTIONS] <PATHS>...
 crab locks [OPTIONS]
@@ -70,7 +70,9 @@ crab unlock --force models/character.fbx
 
 Verify ownership with `crab locks --path <PATH>` before using `--force`.
 Advisory locks coordinate Crab clients but do not stop edits made outside that
-workflow. Acquire the lock before editing, publish or abandon the change, then
+workflow.
+
+Acquire the lock before editing, publish or abandon the change, then
 release it. A failed lock acquisition should be treated as a writer conflict,
 not bypassed without contacting the recorded owner.
 

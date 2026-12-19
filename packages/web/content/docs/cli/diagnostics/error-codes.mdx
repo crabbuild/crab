@@ -7,7 +7,7 @@ meta:
   audience: "Crab operators investigating a failure or unexpected state."
 ---
 
-## Understanding Error Codes
+# Understanding Error Codes
 
 When Crab encounters an error, it prints a structured error code like `CRAB-E0017`. These codes are stable identifiers you can look up for the meaning, common causes, and suggested fixes — no more guessing from vague error messages.
 
@@ -92,10 +92,11 @@ crab errors CRAB-E0017 --json
 ## Preserve the original failure context
 
 The catalog explains a stable category, but it cannot include the path,
-provider response, ref, or operation state from one failure. Record the original
-command, full error line, exit status, and relevant log before applying the
-suggested remediation. A retryable category means the condition can be
-temporary; it does not mean an unbounded retry loop is safe.
+provider response, ref, or operation state from one failure.
+
+Record the original command, full error line, exit status, and relevant log
+before applying the suggested remediation. A retryable category means the
+condition can be temporary; it does not mean an unbounded retry loop is safe.
 
 For conflicts, reread the current remote state before retrying. For corruption,
 run a read-only integrity check before `--repair`. For permission failures,

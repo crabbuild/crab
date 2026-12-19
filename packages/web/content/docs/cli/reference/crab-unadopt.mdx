@@ -15,7 +15,7 @@ writes full files back to disk, and removes the files from the Git index.
 
 ## Synopsis
 
-```bash
+```text
 crab unadopt [OPTIONS]
 ```
 
@@ -33,7 +33,9 @@ crab unadopt --json
 
 `crab unadopt` is a pre-commit reversal. It depends on the staged chunks created
 by the earlier adopt operation and restores the working-tree bytes from that
-local state. It is not a history-rewrite command and does not recover content
+local state.
+
+It is not a history-rewrite command and does not recover content
 after the required staging data has been removed.
 
 Inspect the path before and after restoration:

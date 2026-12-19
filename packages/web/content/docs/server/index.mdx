@@ -22,9 +22,12 @@ Crab Server hosts Git repositories in your object storage and manages sign-in an
 
 Ask your team for the server URL and sign in through your browser. Open a repository to browse files, compare commits or review a pull request.
 
-- [Git and Git LFS](/docs/server/git) — clone a repository and push a large file.
-- [GitHub CLI](/docs/server/github-cli) — use `gh` for supported issue and pull request workflows.
-- [Hugging Face CLI and Data Studio](/docs/server/datasets) — upload or download files with `hf` on servers with the Hub listener enabled and query a specific commit in the browser.
+| Task | Client |
+| --- | --- |
+| Clone a repository or push a large file | [Git and Git LFS](/docs/server/git) |
+| Open issues and review pull requests | [GitHub CLI](/docs/server/github-cli) |
+| Query a dataset at a commit | [Data Studio](/docs/server/datasets#query-a-commit) |
+| Upload or download with the optional Hub listener | [Hugging Face CLI](/docs/server/datasets) |
 
 ## Run your own server
 
@@ -32,4 +35,10 @@ Ask your team for the server URL and sign in through your browser. Open a reposi
 
 ## When to use Crab CLI
 
-Choose [Crab CLI](/docs/cli/getting-started) for serverless Git when each machine can access the bucket directly. The CLI and Server have independent releases. Direct access to Crab Server from `crab` is planned.
+The CLI and Server ship independently. Check `crab auth login --help` for
+hosted sign-in support in your installed CLI.
+
+| What you have | Where to start |
+| --- | --- |
+| A team server and account | [Sign in to Crab Server](/docs/cli/reference/crab-auth#sign-in-to-crab-server) and use `crab repo list` to find a project |
+| A bucket and provider credentials | [Configure a direct remote](/docs/cli/getting-started/first-repository) on each machine |

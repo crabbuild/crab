@@ -9,9 +9,9 @@ meta:
 
 # What is Crab CLI?
 
-Crab CLI is the serverless option. Install the Git remote helper on each machine and connect directly to your object storage with cloud credentials.
+This guide covers serverless Git. Install Crab CLI and its Git remote helper on each machine that connects directly to object storage.
 
-If your team has a [Crab Server](/docs/server) URL, [connect with Git and Git LFS](/docs/server/git). You can skip the CLI installation.
+If your team has a [Crab Server](/docs/server) URL, [connect with Git and Git LFS](/docs/server/git). For hosted API access, see [Crab CLI sign-in](/docs/cli/reference/crab-auth#sign-in-to-crab-server).
 
 Crab CLI gives Git a separate data path for large files. Git commits small pointer blobs, while Crab stores chunked file content through an object-store adapter.
 
@@ -102,9 +102,10 @@ Use `crab hydrate --all` when the machine needs the complete working tree. Use `
 
 Most new Crab repositories should use Crab-native tracking with `crab track`.
 Choose **Crab LFS** when the repository already contains standard LFS pointers
-or a tool requires `filter=lfs` and `git lfs` commands. Crab runs the filters and
-transfer agent on each client and writes directly to your object-storage
-bucket—there is no Git LFS server or gateway to deploy.
+or a tool requires `filter=lfs` and `git lfs` commands.
+
+Crab runs the filters and transfer agent on each client and writes directly to
+your object-storage bucket—there is no Git LFS server or gateway to deploy.
 
 ```bash
 crab init --storage-provider s3 crab://team-bucket/model-repository

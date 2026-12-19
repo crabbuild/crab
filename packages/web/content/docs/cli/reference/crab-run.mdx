@@ -14,7 +14,7 @@ content-addressed caching.
 
 ## Synopsis
 
-```bash
+```text
 crab data run [OPTIONS] [CMD]...
 ```
 
@@ -48,6 +48,11 @@ For conceptual background, see [Running Commands](/docs/cli/automation/running-c
 | `--timeout <DURATION>` | | Per-stage timeout such as `30s`, `5m`, or `1h` |
 | `--hermetic` | `false` | Opt into the hermetic sandbox |
 | `--nondeterministic` | `false` | Mark the stage non-deterministic and include that choice in its hash |
+
+### Execution and cache decisions
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--force` | `false` | Ignore a cache hit and re-execute |
 | `--dry-run` | `false` | Print the plan without executing |
 | `-i, --interactive` | `false` | Ask before executing each stage that would run |
@@ -61,6 +66,11 @@ For conceptual background, see [Running Commands](/docs/cli/automation/running-c
 | `--lock-timeout <SECS>` | `600` | Wait time for the workflow scheduler lock |
 | `--no-wait` | `false` | Fail immediately when another workflow run holds the scheduler lock |
 | `--validate` | `false` | Validate `crab.yaml` without executing stages |
+
+### Stage selection and scheduling
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--watch` | `false` | Re-run affected stages when declared deps change |
 | `--workflow <NAME>` | | Execute only stages in a named workflow |
 | `--stages <GLOB>` | | Execute stages matching a stage-name glob |
@@ -74,6 +84,11 @@ For conceptual background, see [Running Commands](/docs/cli/automation/running-c
 | `--keep-going` | `false` | Continue unrelated branches after a stage failure |
 | `--ignore-errors` | `false` | Attempt remaining stages even after producer failures |
 | `--parallelism <N>` | Configured value | Maximum concurrent stages |
+
+### Transfer and reporting
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--cache-push` | `false` | Push newly produced stage cache entries after each stage |
 | `--allow-missing` | `false` | Allow unchanged stages whose dependency files are missing locally |
 | `--pull` | `false` | Download missing dependencies or cache entries before execution |

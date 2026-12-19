@@ -13,7 +13,7 @@ Manage the local chunk cache.
 
 ## Synopsis
 
-```bash
+```text
 crab storage cache stats [--json]
 crab storage cache verify
 crab storage cache clean [--dry-run] [--json]
@@ -30,11 +30,21 @@ For conceptual background, see [Local Cache](/docs/cli/storage/local-cache).
 
 Budget changes, clean, verify, and [`crab prune`](/docs/cli/reference/crab-prune) reject a cache
 root that resolves to the filesystem root, home directory, current directory,
-or an ancestor of the current directory. The corresponding `crab optimize cache`
-commands use the same safeguard. Inspection and cleanup leave missing roots missing; saving a budget creates its private catalog. Private
-payload I/O independently rejects symlinked or non-private roots.
+or an ancestor of the current directory.
+
+The corresponding `crab optimize cache` commands use the same safeguard.
+Inspection and cleanup leave missing roots missing; saving a budget creates
+its private catalog. Private payload I/O independently rejects symlinked or
+non-private roots.
 
 ## Subcommands
+
+```text
+Need a size report?      → stats
+Set a retention limit?   → budget
+Check stored content?    → verify
+Remove cached payloads?  → clean
+```
 
 ### stats
 
@@ -42,23 +52,29 @@ Show the effective root and shared byte budget, observed logical file lengths,
 allocated disk blocks, and per-family counts/availability. Counts include
 chunks, decoded ranges, xorbs, shards, manifests, stages, indexes, hints, bloom
 files, databases and side files, temporaries, and retained/unknown files.
+
 Directory allocation has a separate row. Catalog row totals, reserved bytes,
 and the last recorded maintenance time are separate from filesystem usage.
 
 Inspection leaves missing paths missing and does not initialize the writable
 range cache, verify payload bodies or unrelated index bodies, or repair unsafe
-files. The catalog uses a non-mutating SQLite transaction. The shard-hint
-database is checked read-only for its exact schema, hash row shapes, global row
-bound, and SQLite `quick_check`. Existing WAL data is read without checkpointing
-or creating recovery files. Busy, corrupt, or unsafe databases are reported
+files. The catalog uses a non-mutating SQLite transaction.
+
+The shard-hint database is checked read-only for its exact schema, hash row
+shapes, global row bound, and SQLite `quick_check`. Existing WAL data is read
+without checkpointing or creating recovery files.
+
+Busy, corrupt, or unsafe databases are reported
 unavailable, not empty. A main file can need OS write permission for SQLite's
 exclusive byte-range lock even though SQL/VFS data writes are denied.
 
 Errors in one family do not hide independent healthy families. Affected rows
 are partial; their measured bytes are lower bounds. At most 64 issue details
-are retained, with additional counts reported. Stats exits unsuccessfully if
-an inspection is unavailable. Invalid configuration fails without substituting
-defaults. Over-budget usage is reported but is not itself an inspection error.
+are retained, with additional counts reported.
+
+Stats exits unsuccessfully if an inspection is unavailable. Invalid
+configuration fails without substituting defaults. Over-budget usage is
+reported but is not itself an inspection error.
 
 `--json` emits one `cache.stats` version `1.0` envelope. Partial reports remain
 in `data` with a nonzero exit; failures before inspection use the normal `error`
@@ -66,18 +82,22 @@ envelope. `crab optimize cache stats` uses the same report and option.
 
 Retention is unlimited by default. Text reports show `budget: unlimited`;
 JSON uses `budget_bytes: null` for no effective cap when `budget_available` is
-true. An unavailable catalog sets `budget_available: false` and reports unknown
+true.
+
+An unavailable catalog sets `budget_available: false` and reports unknown
 budget status, even when the caller has no configured ceiling.
 Numeric caps remain byte counts. Unlimited reports are not over budget, but
 unsafe paths and incomplete inspections still produce diagnostics and failure.
 
 The streaming walk is not an atomic snapshot or a full integrity verification.
 Allocation covers linked entries, not unlinked open files; reservations are
-separate and shared filesystem extents may be counted more than once. An
-incomplete scan with a configured cap reports unknown over-budget state unless observed allocation
-already exceeds the budget. Physical reporting is not proof of all-family
-budget enforcement. No persistent cache hit rate is recorded. Cancellation is
-checked during traversal; SQLite waits/aggregation still have separate bounds.
+separate and shared filesystem extents may be counted more than once.
+
+An incomplete scan with a configured cap reports unknown over-budget state
+unless observed allocation already exceeds the budget. Physical reporting is
+not proof of all-family budget enforcement. No persistent cache hit rate is
+recorded. Cancellation is checked during traversal; SQLite waits/aggregation
+still have separate bounds.
 
 ```bash
 crab storage cache stats
@@ -90,11 +110,14 @@ crab optimize cache stats --json
 Save a retention limit shared by CLI payloads and desktop storage snapshots in
 this physical cache root. Existing readers and new fills observe the same policy.
 
-```bash
-crab storage cache budget --max-bytes 8589934592
-crab storage cache budget --max-bytes 0 --json
-crab storage cache budget --unlimited
-```
+**Choose one policy.** Saving a smaller budget can evict older cached
+data. Check `crab storage cache stats` before and after the change.
+
+| Goal | Command |
+| --- | --- |
+| Limit retention to 8 GiB | `crab storage cache budget --max-bytes 8589934592` |
+| Stop new retention | `crab storage cache budget --max-bytes 0 --json` |
+| Remove the shared limit | `crab storage cache budget --unlimited` |
 
 Zero stops new cache retention. Unlimited removes the root cap; configured
 `cache.max_bytes` and tagged repository ceilings remain additional limits.
@@ -103,7 +126,9 @@ Policy changes do not reduce the amount a read can fetch or validate.
 After saving, maintenance reclaims eligible oldest payloads. Active reads,
 reservations, unknown data, catalogs and retained workspaces remain protected,
 so actual disk usage can stay above the limit. A busy policy writer leaves the
-previous limit unchanged. A failure after saving does not roll back the policy;
+previous limit unchanged.
+
+A failure after saving does not roll back the policy;
 inspect current state with `crab storage cache stats`. Deleting the cache catalog resets
 its saved root policy. Offline retention and power-loss behavior require separate
 qualification.
@@ -123,13 +148,16 @@ crab storage cache clean
 
 Unknown files/subtrees, live workspaces, mirror repositories, retained profiles,
 databases and side files, and unpublished temporaries are preserved. Active
-readers and concurrent publishers are skipped. The command reports actual
-removals plus retained, busy, and unsafe entry counts; the payload scan counts
-retained subtrees once. Empty directories remain.
+readers and concurrent publishers are skipped.
+
+The command reports actual removals plus retained, busy, and unsafe entry
+counts; the payload scan counts retained subtrees once. Empty directories
+remain.
 
 Before deleting any payload, cleanup checks directory ownership. An active
 mirror using an overlapping cache causes a nonzero refusal without payload
 deletion. New mirror owners also cannot start while cleanup holds its guard.
+
 Wait for the active operation and retry; do not delete its coordination files.
 Admission scans for coordination markers, but does not make mirror repositories
 or other retained state eligible for removal.
@@ -137,7 +165,9 @@ or other retained state eligible for removal.
 `--dry-run` reports eligible payloads without deleting them. `--json` emits a
 `cache.clean` version `1.0` envelope containing `files_removed`,
 `bytes_reclaimed`, `retained_entries`, `busy_entries`, `unsafe_entries`, and
-`dry_run`. Preview counts describe the current scan; concurrent activity can
+`dry_run`.
+
+Preview counts describe the current scan; concurrent activity can
 change a later cleanup result. `crab optimize cache clean` supports the same
 options and ownership checks.
 
@@ -146,9 +176,13 @@ options and ownership checks.
 Validate content-addressed chunks and shards, xorb payload digests and decoded
 chunks, and range lengths, offset headers, CRCs, and applicable chunk identities.
 Verification streams recognized private entries and holds locks through each
-check and removal. Unknown files and busy entries are retained and excluded
+check and removal.
+
+Unknown files and busy entries are retained and excluded
 from checked totals. Operational I/O failures fail the command, rather than
-authorizing deletion. Root-level verification includes recognized SDK namespace objects and decoded
+authorizing deletion.
+
+Root-level verification includes recognized SDK namespace objects and decoded
 ranges. Logical leases and reservations use the shared root catalog; configured
 external range directories retain their separate explicit owner.
 
@@ -166,7 +200,13 @@ The `crab storage cache` command manages your **local** disk cache — a per-mac
 | **Eviction** | Unlimited by default; optional cap and explicit cleanup | Background evictor with high/low watermarks |
 | **Setup** | Zero config (automatic) | Requires server deployment |
 
-When both are configured, Crab checks the local cache first. On a local miss, it queries the remote cache service before falling back to cloud storage. This means the first developer to fetch a file warms the remote cache, and every subsequent fetch across the team is served at network-local speed.
+```text
+Local miss → shared cache ─┬── hit  → return cached bytes
+                           └── miss → read from origin
+```
+
+Only eligible immutable objects can benefit from another client's earlier
+read. Confirm reuse with the [shared cache counters](/docs/cli/cache-service/monitoring#admin-stats).
 
 ### Enabling the Remote Cache
 

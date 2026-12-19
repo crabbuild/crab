@@ -56,6 +56,13 @@ files include directory prefixes.
 
 ## Cross-File Dependencies
 
+```text
+train.workflow.yaml             eval.workflow.yaml
+       train ──→ model file ──→ evaluation
+                 out in train
+                 dep in eval
+```
+
 Use normal path deps and outs:
 
 ```yaml

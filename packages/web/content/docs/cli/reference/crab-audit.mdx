@@ -13,7 +13,7 @@ Inspect and verify the local audit event log.
 
 ## Synopsis
 
-```bash
+```text
 crab audit <SUBCOMMAND> [OPTIONS]
 ```
 
@@ -46,6 +46,7 @@ crab audit export --output audit.json
 Run `verify` before exporting evidence or using it in an incident review. It
 checks both the event schema and the digest chain, so a syntactically readable
 JSONL file can still fail verification if records were removed or changed.
+
 `export` creates a portable bundle; it does not repair the source log. Preserve
 the original JSONL file when verification fails, then collect
 [`crab logs`](/docs/cli/reference/crab-logs) and the installed version before

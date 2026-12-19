@@ -11,6 +11,7 @@ meta:
 
 Mount a Crab repository as a virtual filesystem. Files are resolved on demand,
 so you can browse a large repository without hydrating everything first.
+
 `--backend=auto` prefers NFS when available. NFS uses a local loopback NFSv3
 server plus the operating system NFS client; `--backend=fuse` uses the FUSE
 adapter and requires fuse3 or macFUSE.
@@ -23,7 +24,7 @@ by mountpoint. For the persistent named-repo service workflow, see
 
 ## Synopsis
 
-```bash
+```text
 crab mount [OPTIONS] [COMMAND]
 crab unmount [OPTIONS]
 ```
@@ -31,7 +32,7 @@ crab unmount [OPTIONS]
 A new mount requires both a repository source and a mountpoint. Management
 subcommands address an existing mount by mountpoint.
 
-```bash
+```text
 crab mount --repo <source> --mountpoint <path> [--ref <branch>]
 crab mount <status|diff|export|commit|reset|refresh|switch> --mountpoint <path>
 ```
@@ -135,9 +136,10 @@ crab mount reset --mountpoint /mnt/models --overlay --yes
 
 `crab mount commit` freezes writes while it snapshots the overlay, checks that
 the mounted base ref has not moved, creates a Git commit, refreshes the mounted
-snapshot, and clears the overlay after a successful local commit. If `--push`
-fails, the transaction record preserves the local commit OID and leaves the
-overlay in place for recovery.
+snapshot, and clears the overlay after a successful local commit.
+
+If `--push` fails, the transaction record preserves the local commit OID and
+leaves the overlay in place for recovery.
 
 The command without `--push` creates the commit locally. Run the command again
 with `--push` to publish that recorded commit when the overlay is already clean:

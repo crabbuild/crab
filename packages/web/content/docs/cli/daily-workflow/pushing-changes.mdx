@@ -9,6 +9,8 @@ meta:
 
 # Pushing Changes
 
+Use this workflow with a direct `crab://` remote named `origin`. For hosted repositories, follow [Git and Git LFS](/docs/server/git).
+
 Use `crab push` after committing pointer files. It uploads missing chunk data
 from the local staging area to object storage, then pushes the Git ref.
 
@@ -30,29 +32,39 @@ failure signal.
 
 | Goal | Command |
 | --- | --- |
-| Push current branch | `crab push origin main` |
+| Push main | `crab push origin main` |
 | Push with progress events | `crab push --jsonl origin main` |
 | Push a feature branch | `crab push origin feature/model-v2` |
 | Upload after one-shot workflow | `crab ship . -m "Update model"` |
 
 ## What Happens
 
-1. Crab finds pointer blobs in the commits being pushed.
-2. It checks which chunks already exist remotely.
-3. Missing chunks are packed into xorbs and uploaded.
-4. The remote ref is updated only after required data is available.
+```mermaid
+sequenceDiagram
+    accTitle: Publish a Git ref only after its file data is available
+    participant C as Crab CLI
+    participant S as Object store
+    C->>C: Find pointers in new commits
+    C->>S: Check for known chunks
+    S-->>C: Return matches
+    C->>S: Upload missing data and Git packs
+    S-->>C: Confirm stored objects
+    C->>S: Publish the ref
+```
 
 When a push produces multiple Git packs, Crab uploads up to four pack
 transactions concurrently, bounded further by the configured upload concurrency.
+
 Each transaction installs and verifies its pack before publishing its index and
 metadata. A failure stops new transactions, waits for active transactions to
 finish, and leaves the remote refs unchanged.
 
 A push also proves which objects each of its refs can read. When that proof
 exceeds its limit for a push of several refs, Crab publishes the refs in
-smaller batches, each committed on its own. If a later batch fails, the refs
-earlier batches published stay published and the rest are rejected. An
-`--atomic` push reports the limit instead.
+smaller batches, each committed on its own.
+
+If a later batch fails, the refs earlier batches published stay published and
+the rest are rejected. An `--atomic` push reports the limit instead.
 
 ## Verify publication
 

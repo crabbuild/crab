@@ -16,9 +16,16 @@ to disk.
 
 ## Fetch selected files
 
+```text
+crab fetch    → verified cache data → pointer stays on disk
+crab hydrate  → reconstruct file    → full working copy
+```
+
 Run these commands in a configured Crab CLI repository. The first command
 reports the number of matching files and their logical size without contacting
-the remote. The second reads the selected data and checks each file's size and
+the remote.
+
+The second reads the selected data and checks each file's size and
 hash. The last shows how much space the cache uses.
 
 ```bash

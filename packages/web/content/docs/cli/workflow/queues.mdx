@@ -14,6 +14,13 @@ them with one or more local workers.
 
 ## Queue a Sweep
 
+```text
+                    seed 1    seed 2    seed 3
+Learning rate .001    run       run       run
+              .003    run       run       run
+              .010    run       run       run
+```
+
 ```bash
 crab exp queue \
   -S train.lr=0.001,0.003,0.01 \
@@ -24,10 +31,10 @@ crab exp queue \
 Multiple `-S` flags produce the Cartesian product. The example queues nine
 experiments.
 
-Range expressions are supported:
+Quote the override to keep the parentheses intact in your shell. The range stops before `0.01`, giving three learning rates.
 
 ```bash
-crab exp queue -S train.lr=range(0.001,0.01,0.003)
+crab exp queue -S 'train.lr=range(0.001,0.01,0.003)'
 ```
 
 Use `--json` when another tool needs task IDs:
@@ -64,7 +71,7 @@ scripts allocate devices explicitly.
 
 ## Inspect Queue State
 
-```bash
+```text
 crab queue status
 crab queue logs <task-id>
 ```
@@ -88,13 +95,13 @@ crab queue stop
 
 Interrupt active tasks:
 
-```bash
+```text
 crab queue kill <task-id>
 ```
 
 Remove completed or unwanted tasks:
 
-```bash
+```text
 crab queue remove --success
 crab queue remove <task-id>
 ```

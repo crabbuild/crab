@@ -13,7 +13,7 @@ Render DVC-style plots from workflow configuration or target files.
 
 ## Synopsis
 
-```bash
+```text
 crab plots <COMMAND>
 ```
 
@@ -29,9 +29,10 @@ Use `crab plots <command> --help` for renderer, target, and output options.
 
 `show` renders the current plot declarations or explicitly selected target
 files. `diff` overlays data from two Git revisions, which helps connect a code
-or parameter change with a metric curve. `templates` exposes the Vega-Lite
-templates available to the renderer; it can list template names or print one
-template as JSON.
+or parameter change with a metric curve.
+
+`templates` exposes the Vega-Lite templates available to the renderer; it can
+list template names or print one template as JSON.
 
 Inspect each subcommand before choosing output paths:
 
@@ -44,6 +45,7 @@ crab plots templates --help
 Plot commands read workflow configuration and data. They do not run a stage to
 produce missing metrics. If a plot is empty, first confirm that the declared
 metric or plot file exists at the selected revision, then inspect
-[`crab metrics`](/docs/cli/reference/crab-metrics). Commit plot declarations
-with the workflow so collaborators and CI render the same view from the same
-inputs.
+[`crab metrics`](/docs/cli/reference/crab-metrics).
+
+Commit plot declarations with the workflow so collaborators and CI render the
+same view from the same inputs.

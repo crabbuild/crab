@@ -13,7 +13,7 @@ Display Crab version and build information.
 
 ## Synopsis
 
-```bash
+```text
 crab version [OPTIONS]
 ```
 
@@ -39,7 +39,7 @@ crab version
 Output includes the installed version, the build commit, and the build
 timestamp. Build metadata varies by release.
 
-```bash
+```text
 crab 1.0.15 (<build commit>)
 built at <UTC timestamp>
 ```
@@ -59,7 +59,9 @@ crab env --json
 
 The semantic version identifies the release contract. The build commit and
 timestamp distinguish official builds from locally rebuilt binaries that share
-the same package version. When comparing two machines, verify the command path
+the same package version.
+
+When comparing two machines, verify the command path
 as well as the printed version if different installations may be present.
 
 Use [`crab upgrade`](/docs/cli/reference/crab-upgrade) to contact the release

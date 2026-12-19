@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-## Optimizing Xorb Layout
+# Optimizing Xorb Layout
 
 Crab stores file content as content-addressed xorbs. Xorb size and grouping
 affect storage cost, object count, and access performance. `crab optimize
@@ -69,10 +69,11 @@ crab optimize xorbs --profile ml --apply
 Apply requires a Capsule v2 root, consolidates bounded batches of source xorbs,
 and verifies every source and destination size/hash. It rebuilds affected Xet
 shards, verifies the complete replacement catalog, and publishes an
-authenticated checkpoint with exact-root compare-and-swap. Missing Capsule
-authority is an error. A repository maintenance lease prevents overlapping
-destructive maintenance; old xorbs remain immutable until a later GC proves
-them unreferenced.
+authenticated checkpoint with exact-root compare-and-swap.
+
+Missing Capsule authority is an error. A repository maintenance lease prevents
+overlapping destructive maintenance; old xorbs remain immutable until a later
+GC proves them unreferenced.
 
 Resume or abort an interrupted run:
 
@@ -107,9 +108,10 @@ crab optimize xorbs --profile ml --apply --output-class=STANDARD_IA
 
 `--output-class` is validated for the configured provider and applies to newly
 created destination xorbs. If an identical content-addressed xorb already
-exists, Crab verifies and reuses it without changing its class. The default
-`standard` means `STANDARD` on S3/GCS and `Hot` on Azure; local stores do not
-attach cloud storage-class metadata.
+exists, Crab verifies and reuses it without changing its class.
+
+The default `standard` means `STANDARD` on S3/GCS and `Hot` on Azure; local
+stores do not attach cloud storage-class metadata.
 
 ## Concurrency
 

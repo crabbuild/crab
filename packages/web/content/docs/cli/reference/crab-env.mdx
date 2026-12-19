@@ -13,7 +13,7 @@ Display environment and configuration info.
 
 ## Synopsis
 
-```bash
+```text
 crab env [OPTIONS]
 ```
 
@@ -46,10 +46,11 @@ to inspect.
 ## Security boundary
 
 The command reports selected environment-variable presence and configuration,
-but it does not print secret credential values. Its output can still reveal
-repository URLs, provider names, and local paths, so review it before attaching
-it to a public issue. `crab env` is read-only and does not refresh credentials
-or test remote access.
+but it does not print secret credential values.
+
+Its output can still reveal repository URLs, provider names, and local paths,
+so review it before attaching it to a public issue. `crab env` is read-only
+and does not refresh credentials or test remote access.
 
 When environment data looks correct but an operation still fails, continue
 with `crab storage auth status` for cached authentication state and `crab doctor` for

@@ -158,10 +158,11 @@ Policy fields:
 | `actions` | `read`, `write`, `dedup`, or `admin`. |
 
 Policy files are validated during startup and by `crab-cache-server check`.
-Rules, principals, repos, and actions must be non-empty. Repo wildcards are
-limited to one trailing `*`, and repo patterns cannot contain `.` or `..` path
-segments. Unknown actions fail preflight instead of becoming runtime-only
-authorization denials.
+Rules, principals, repos, and actions must be non-empty.
+
+Repo wildcards are limited to one trailing `*`, and repo patterns cannot
+contain `.` or `..` path segments. Unknown actions fail preflight instead of
+becoming runtime-only authorization denials.
 
 `crab-cache-server check --json` also emits redacted policy diagnostics: rule
 count, repo-pattern count, and the configured action set. Principal values are
@@ -175,8 +176,9 @@ serving traffic.
 Use separate cache services when dedup visibility itself must be isolated.
 
 For native mTLS deployments, verify policy before rollout by running the cache
-service preflight and checking one allowed client plus one denied client. The
-native-mTLS E2E smoke in the Crab repository covers this path: it loads a
+service preflight and checking one allowed client plus one denied client.
+
+The native-mTLS E2E smoke in the Crab repository covers this path: it loads a
 policy, proves the configured client can read, write, dedup, and call admin
 stats, and proves a second CA-signed client is rejected by policy.
 

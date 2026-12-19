@@ -13,7 +13,7 @@ Show staging, push-plan, and performance statistics.
 
 ## Synopsis
 
-```bash
+```text
 crab stat [OPTIONS] [COMMAND]
 ```
 
@@ -52,7 +52,9 @@ crab stat push-plan --verify --json
 
 Choose the view that matches the question: the default for staged inventory,
 `perf` for counters, `push-plan` for add-time transfer planning, and `classes`
-for storage-class totals. `push-plan --verify` reads planned payloads and checks
+for storage-class totals.
+
+`push-plan --verify` reads planned payloads and checks
 their inventory before a push; it does not publish them. JSON output is useful
 for comparing the same view across runs without parsing the human table.
 

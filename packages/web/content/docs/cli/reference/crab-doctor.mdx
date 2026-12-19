@@ -13,7 +13,7 @@ Run health checks on the repository.
 
 ## Synopsis
 
-```bash
+```text
 crab doctor [OPTIONS]
 ```
 
@@ -22,46 +22,60 @@ crab doctor [OPTIONS]
 `crab doctor` runs a series of diagnostic checks on your Crab repository:
 filter driver registration, credential validity, bucket connectivity,
 repository initialization, staging area health, and metadata consistency.
+
 Remote initialization checks validate a capsule-v2 root first and report its
 generation. They use the canonical-v1 layout only when no v2 root exists, and
 report a corrupt v2 root as a failure instead of masking it with v1 metadata.
 
-Local-cache checks share the non-mutating report from
-[`crab storage cache stats`](/docs/cli/reference/crab-cache#stats): root privacy,
-per-family inspection failures, catalog availability, and allocated usage
-against the effective budget. Missing caches remain missing. Unsafe paths
-produce a failure with exact-path ownership/link/permission guidance; busy or
-corrupt catalogs and shard-hint databases produce warnings without recovery or
-deletion. Shard-hint checks cover the exact schema, hash row shapes, global row
-bound, and SQLite `quick_check`. Over-budget usage warns that pruning only
-removes eligible payloads. These checks do not verify every payload or index
-body.
+### Interpret local cache findings
+
+The [cache report](/docs/cli/reference/crab-cache#stats) leaves missing
+paths alone. Inspect each family separately.
+
+| Finding | What to check |
+| --- | --- |
+| Failure on an unsafe path | Follow the path-specific ownership, link or permission guidance. |
+| Busy or corrupt catalog | Review warnings. The check neither recovers nor deletes the database. |
+| Shard hint warning | Check schema, hash row shape, global row limit and SQLite `quick_check`. |
+| Allocated usage over budget | Pruning removes only eligible payloads. |
+
+Use `crab storage cache verify` to check cached content. The health report
+does not read every payload or index body.
+
+### Diagnose a shared cache
 
 When a cache service is configured, `crab doctor` also verifies health, object
 route auth, authenticated capabilities, repo-scoped authorization, and admin
 stats. The capabilities check confirms the client can read cache-service
 limits such as `max_object_bytes`, which Crab uses to avoid unsupported
-push-warming uploads. The authorization check confirms the current credential
+push-warming uploads.
+
+The authorization check confirms the current credential
 has the `read`, `write`, and `dedup` actions required by the configured cache
 mode, and warns when `admin` is missing for support-bundle or active-probe
-workflows. Use `--support-bundle` during cache-service incidents to collect
+workflows.
+
+Use `--support-bundle` during cache-service incidents to collect
 one redacted JSON artifact for support or CI rollout gates.
 
 `--cache-service-active-probe` adds an opt-in data-path probe: Crab writes a
 tiny disposable pack object through the cache service, reads it back as a cache
-hit, verifies a range hit, and removes exactly that probe object. Use it during
-rollout with an admin-capable cache credential; normal `crab doctor` remains
-read-only.
+hit, verifies a range hit, and removes exactly that probe object.
+
+Use it during rollout with an admin-capable cache credential; normal `crab
+doctor` remains read-only.
 
 `--cdn-probe` checks an authorized CloudFront, Cloud CDN, or Front Door
 deployment using the same primary or read replica selected by Git fetch. Use
-a build with `provider-cdn-qualification` to exercise HTTPS delivery. The probe
-compares an admitted full CDN GET or one-byte range with verified origin bytes
-for a root-referenced Git object up to 1 MiB. It prefers a sample that admits
-both forms and warns about skipped forms. It reports private viewer credential
-lifetime. When both immutable reads pass, it checks that the same viewer gets
-HTTP 401 or 403 for the mutable repository root.
-Use it on a qualification deployment containing the sample object.
+a build with `provider-cdn-qualification` to exercise HTTPS delivery.
+
+The probe compares an admitted full CDN GET or one-byte range with verified
+origin bytes for a root-referenced Git object up to 1 MiB. It prefers a sample
+that admits both forms and warns about skipped forms.
+
+It reports private viewer credential lifetime. When both immutable reads pass,
+it checks that the same viewer gets HTTP 401 or 403 for the mutable repository
+root. Use it on a qualification deployment containing the sample object.
 
 For conceptual background, see [Health Check](/docs/cli/diagnostics/health-check).
 

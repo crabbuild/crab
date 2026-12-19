@@ -7,7 +7,7 @@ meta:
   audience: "Crab operators investigating a failure or unexpected state."
 ---
 
-## Verifying Repository Integrity
+# Verifying Repository Integrity
 
 `crab fsck` cross-checks Crab manifests, pack/index presence, the shard/xorb
 data chain, and coordination state against the object store. It is not yet a
@@ -84,9 +84,10 @@ crab hydrate path/to/representative-file.bin
 
 The second `fsck` result must no longer contain the repairable issue. Hydration
 adds a byte-level reconstruction check for one important path; it does not turn
-`fsck` into a complete hydration of the repository. For a release gate, select
-representative files across the storage classes and data paths used by that
-release.
+`fsck` into a complete hydration of the repository.
+
+For a release gate, select representative files across the storage classes and
+data paths used by that release.
 
 ## When to Run
 

@@ -298,15 +298,16 @@ stages:
       - merged.csv
 ```
 
-The DAG infers edges: `preprocess@raw_a` → `merge` and
-`preprocess@raw_b` → `merge` (via matching output/dep paths).
+```text
+preprocess@raw_a → raw_a_clean.csv ─┐
+                                    ├─→ merge → merged.csv
+preprocess@raw_b → raw_b_clean.csv ─┘
+```
 
 View the expanded DAG:
 
 ```bash
 crab data workflow dag
-# Shows: preprocess@raw_a, preprocess@raw_b, merge
-# with edges from both preprocess stages to merge
 ```
 
 ### Lockfile
@@ -340,23 +341,16 @@ Changing one item's input only invalidates that item's stage.
 
 ### --validate
 
-Validation expands all `foreach` and `matrix` stages and reports them
-individually:
+Save the example above as `crab.yaml`. Validate it from the repository
+root before running the Python scripts.
 
-```bash
-$ crab data run --validate
-Pipeline validated successfully.
-
-Stages (5):
-  preprocess@raw_a    ✓
-  preprocess@raw_b    ✓
-  preprocess@raw_c    ✓
-  merge               ✓
-  report              ✓
-
-No undefined references.
-No name collisions.
+```sh
+crab data run --validate
 ```
+
+Expect `data.valid` to be `true` and `data.total_stages` to be `3`.
+The two expanded stages appear in `data.expanded_stages`. The third
+stage is `merge`.
 
 Validation catches:
 - Undefined `${item.field}` references (field doesn't exist on the item)
@@ -364,19 +358,14 @@ Validation catches:
 - Empty `foreach` lists or `matrix` variables
 - Invalid suffixes that violate the stage name grammar
 
-### crab storage status
+### Inspect stage status
 
-Status reports expanded stages individually:
-
-```bash
-$ crab storage status
-  preprocess@raw_a:  up-to-date
-  preprocess@raw_b:  outdated
-    changed deps:
-      - raw_b.csv (content modified)
-  preprocess@raw_c:  up-to-date
-  merge:             outdated (upstream: preprocess@raw_b)
+```sh
+crab data workflow status --json
 ```
+
+Check `data.stages` for one entry per expanded stage and a separate
+entry for `merge`. For file hydration, use [storage status](/docs/cli/reference/crab-status).
 
 ### Selective execution
 

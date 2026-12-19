@@ -9,13 +9,18 @@ meta:
 
 # crab push
 
-Push committed pointer blobs, backing objects, and Git refs. `crab push` uses
-the same repository outcome as `git push` through `git-remote-crab`, while its
-native pipeline can upload independent objects concurrently.
+In a checkout with multiple remotes, name the target explicitly. Review
+`git remote -v` first. A rejected hosted push stops without retrying against
+a storage bucket.
 
-When `REMOTE` is omitted, Crab prefers the current branch's Crab-compatible
-upstream, then a remote named `crab`, then the only other Crab-compatible
-remote. If several Crab remotes remain, pass the remote name explicitly.
+```text
+Selected destination
+  ├── Crab Server over HTTPS → Git and Git LFS
+  └── crab:// storage        → native object uploads
+```
+
+For the hosted route, [sign in to your server](/docs/cli/reference/crab-auth).
+For a direct remote, configure the provider credentials on this machine.
 
 ## Synopsis
 
@@ -27,17 +32,34 @@ crab push [OPTIONS] [REMOTE] [REFSPECS]...
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `REMOTE` | No | Remote name or URL; auto-detects a Crab-compatible remote before falling back to the upstream remote or `origin` |
+| `REMOTE` | No | Remote name or URL. See [destination selection](#destination-selection). |
 | `REFSPECS` | No | Refspecs to push; defaults to the current branch |
+
+## Destination selection
+
+Crab checks these settings in order. Replace `<name>` with the current
+branch name.
+
+1. The remote you supplied on the command line.
+2. `branch.<name>.pushRemote`.
+3. `remote.pushDefault`.
+4. `branch.<name>.remote`.
+5. `origin`.
+
+If none is set, Crab looks for a storage remote named `crab` or a single
+storage remote. Choose explicitly if several candidates remain.
 
 ## Direct push
 
 Direct pushes use five reusable repository-scoped admission objects,
 weighted by configured worker width and the estimated xorb plus newly reachable
-Git payload, to bound concurrent CPU, memory, and object-store pressure. A
-single large push can reserve up to four payload slots, leaving one slot for
+Git payload, to bound concurrent CPU, memory, and object-store pressure.
+
+A single large push can reserve up to four payload slots, leaving one slot for
 small work; an xorb client configured above 32 upload workers can reserve all
-five. These slots provide repository workload fairness within one
+five.
+
+These slots provide repository workload fairness within one
 cloud-credential trust domain; they do not identify or enforce quotas for
 separate teams.
 
@@ -62,22 +84,27 @@ separate teams.
 ## Examples
 
 Interactive pushes show the current phase and elapsed time, with separate
-colored bars for Xet xorbs, shards, and the capsule. Bars advance on verified
-bytes and object acknowledgments. Wider terminals include throughput and an
-estimated time remaining. Ref publication and final indexing remain visible
-after uploads finish.
+colored bars for Xet xorbs, shards, and the capsule.
+
+Bars advance on verified bytes and object acknowledgments. Wider terminals
+include throughput and an estimated time remaining. Ref publication and final
+indexing remain visible after uploads finish.
 
 Each concurrent object upload has its own activity row with its identity,
 size, and elapsed time. Xorbs and shards include a shortened hash.
 These rows pulse while awaiting a verified acknowledgment;
-they do not estimate unobserved network bytes. Rows disappear on completion,
-error, or cancellation. The display fits the terminal height and summarizes
-additional active uploads when space is limited. Shards and capsule publication
-appear when their dependencies are ready; upload rows reflect actual concurrency.
+they do not estimate unobserved network bytes.
+
+Rows disappear on completion, error, or cancellation. The display fits the
+terminal height and summarizes additional active uploads when space is
+limited. Shards and capsule publication appear when their dependencies are
+ready; upload rows reflect actual concurrency.
 
 The display adapts to terminal width. Redirected output and `TERM=dumb` use
 plain phase updates on stderr. `--no-color` disables color while retaining live
-updates. `--json` emits only its final result; `--jsonl` streams progress on
+updates.
+
+`--json` emits only its final result; `--jsonl` streams progress on
 stdout. Git-helper progress stays on stderr so Git's protocol stdout stays clean.
 JSONL includes a final progress snapshot before its terminal result.
 
@@ -112,7 +139,9 @@ remote-helper event stream on stderr because Git owns helper stdout.
 
 Text output reports each long-running phase as it starts, so initial pushes do
 not appear stalled while Crab walks a large history or runs Git pack
-compression. Once pack sizes are known, the Git-object upload shows completed
+compression.
+
+Once pack sizes are known, the Git-object upload shows completed
 bytes, pack count, and transfer rate. Crab-managed data packing/upload and
 metadata/ref publication remain separate phases, making CPU work, object-store
 transfer, and final publication distinguishable.

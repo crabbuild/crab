@@ -13,7 +13,7 @@ List files tracked by Crab.
 
 ## Synopsis
 
-```bash
+```text
 crab ls-files [OPTIONS]
 ```
 
@@ -54,10 +54,12 @@ crab ls-files --name-only
 ```
 
 Use `--name-only` as input to path-oriented shell tools, and use `--json` when
-another program needs hashes, sizes, or hydration state. `--debug` exposes all
-available fields and is intended for diagnosis rather than a stable display
-contract. The command is read-only: it reports the repository-wide tracked set
-without hydrating files or changing tracking patterns.
+another program needs hashes, sizes, or hydration state.
+
+`--debug` exposes all available fields and is intended for diagnosis rather
+than a stable display contract. The command is read-only: it reports the
+repository-wide tracked set without hydrating files or changing tracking
+patterns.
 
 ## Related commands
 

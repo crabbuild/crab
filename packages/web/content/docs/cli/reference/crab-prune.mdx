@@ -13,7 +13,7 @@ Evict local cache objects.
 
 ## Synopsis
 
-```bash
+```text
 crab prune [OPTIONS]
 ```
 
@@ -25,6 +25,7 @@ data can be fetched again when needed.
 
 Local retention is unlimited by default, so prune removes nothing until you
 set a cap, for example `crab config set cache.max_bytes 10737418240` (10 GiB).
+
 Use `crab config set cache.max_bytes unlimited` to remove the cap, or
 `crab storage cache clean` to explicitly remove eligible payloads without setting one.
 
@@ -48,9 +49,11 @@ crab prune
 
 Always inspect `--dry-run` before eviction when cache warmth matters. The real
 operation removes local cache objects until configured budgets are satisfied;
-referenced remote data remains intact and can be fetched again. A later read may
-therefore incur network transfer and reconstruction time. Use JSONL to record
-individual progress events or JSON when automation needs one terminal result.
+referenced remote data remains intact and can be fetched again.
+
+A later read may therefore incur network transfer and reconstruction time. Use
+JSONL to record individual progress events or JSON when automation needs one
+terminal result.
 
 ## Related commands
 

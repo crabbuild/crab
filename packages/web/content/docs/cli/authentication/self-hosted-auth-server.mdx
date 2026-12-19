@@ -29,37 +29,48 @@ published parity gates. Changing the authentication endpoint does not move repos
 
 ## Request Flow
 
+### Sign in and prepare a push
+
+Run `crab storage auth login`. The CLI uses browser or device-code sign-in
+and encrypts the cached ID token. A protected push sends the token,
+repository URL, proposed refs and advisory paths for review.
+
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#0ea5e9', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#7dd3fc', 'lineColor': '#94a3b8', 'secondaryColor': '#f0f9ff', 'tertiaryColor': '#e0f2fe', 'background': '#ffffff', 'mainBkg': '#f0f9ff', 'nodeBorder': '#0ea5e9', 'clusterBkg': '#f8fafc', 'titleColor': '#0f172a', 'edgeLabelBackground': '#ffffff', 'fontFamily': 'Inter, sans-serif', 'fontSize': '14px'}}}%%
 sequenceDiagram
-    participant Dev as Developer
-    participant CLI as crab CLI
-    participant IdP as Corporate IdP
-    participant Auth as crab-auth
-    participant STS as AWS STS
-    participant S3 as S3 Bucket
+    accTitle: Sign in and request access to a staging prefix
+    participant C as Crab CLI
+    participant I as Identity provider
+    participant A as Crab Auth
+    C->>I: Sign in with OIDC
+    I-->>C: Issue ID token
+    C->>A: POST /v1/push/prepare
+    A->>A: Check signature and policy
+    A-->>C: Return push ID and staging grant
+```
 
-    Dev->>CLI: crab storage auth login
-    CLI->>IdP: OIDC auth (browser/device code)
-    IdP-->>CLI: ID token (JWT)
-    CLI->>CLI: Encrypt & cache token
+### Stage and finalize
 
-    Dev->>CLI: crab push crab://bucket/repo
-    CLI->>Auth: POST /v1/push/prepare<br/>{id_token, repo_url, refs, advisory paths}
-    Auth->>Auth: Verify JWT signature (JWKS)
-    Auth->>Auth: Preflight RBAC policy
-    Auth->>STS: AssumeRole (staging write)
-    STS-->>Auth: Temporary credentials
-    Auth-->>CLI: {push_id, upload_prefix, credentials}
-    CLI->>S3: Upload staged push bundle
-    CLI->>Auth: POST /v1/push/finalize<br/>{push_id, refs, advisory paths}
-    Auth->>Auth: Verify bundle, compute changed paths, recheck policy
-    Auth->>S3: Promote immutable objects + CAS manifest
+For S3, Crab Auth requests temporary credentials from AWS STS. The client
+uses the returned upload prefix. Finalization includes the push ID, refs
+and advisory paths. The service checks the actual changed paths before
+publishing.
+
+```mermaid
+sequenceDiagram
+    accTitle: Verify the staged bundle before publication
+    participant C as Crab CLI
+    participant A as Crab Auth
+    participant S as S3
+    C->>S: Upload staged bundle
+    C->>A: POST /v1/push/finalize
+    A->>A: Verify bundle and recheck policy
+    A->>S: Promote objects and publish conditionally
 ```
 
 Protected push accepts branch ref updates only. The receive helper rejects
 non-fast-forward updates server-side, so modified clients cannot force-push or
 rewrite branch history unless a future explicit policy operation is added.
+
 Path-scoped push rules require at least one advisory or verified changed path;
 use a non-path-scoped push rule for intentional ref-only or metadata-only
 updates.
@@ -173,9 +184,10 @@ crab push
 ## RBAC Policy Reference
 
 The policy file controls who can access which repositories and what operations
-they can perform. Deny rules are checked before allow rules. Matching allow
-rules for the same identity, repository, and operation are unioned, and
-matching allow rules must resolve to a single storage provider.
+they can perform. Deny rules are checked before allow rules.
+
+Matching allow rules for the same identity, repository, and operation are
+unioned, and matching allow rules must resolve to a single storage provider.
 
 ### Rule structure
 

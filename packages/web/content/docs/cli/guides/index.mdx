@@ -41,6 +41,8 @@ If you already know the operation, use the [CLI command index](/docs/cli/referen
 
 ## Include failure proof in rehearsals
 
+![Verify a push by cloning into another directory, hydrating the file and comparing its bytes.](./daily-workflow-flow.svg)
+
 Run migration and automation guides against a disposable repository before changing production state. Capture both the successful path and one expected failure, such as missing credentials, unavailable remote data, or a non-fast-forward ref.
 
 The failure should stop before publication and retain an actionable error. This proves that the workflow does not report success while leaving its data closure incomplete.

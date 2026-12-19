@@ -13,11 +13,21 @@ Remove unreachable objects from storage.
 
 ## Synopsis
 
-```bash
+```text
 crab gc [OPTIONS]
 ```
 
 ## Description
+
+```text
+Object referenced by a retained root? ── yes → keep
+                │ no
+                ▼
+Still inside the grace period? ───────── yes → keep
+                │ no
+                ▼
+Preview candidate → recheck under the deletion fence
+```
 
 `crab gc` identifies and removes repository objects that are not referenced by
 the current repository state, ref journal, workflow artifact catalog, or any
@@ -26,49 +36,66 @@ that may be in use by concurrent operations.
 
 Historical roots used by `crab recover history` are retained without a time or
 count limit by default. Objects referenced by those roots are therefore not GC
-candidates, even when they are absent from current branches and tags. Use
-`crab recover history prune --keep-last N` to preview an explicit retention
-boundary, apply it with `--apply`, and then rerun GC.
+candidates, even when they are absent from current branches and tags.
 
-Writers take shared renewable fences through publication. GC performs root
-walking and namespace listing online, then takes short exclusive fences for
-root reconciliation, each 512-object delete batch, and each file-index
-partition. A writer admitted between batches advances the fence epoch and
-causes the run to fail closed before another delete. History pruning and
-restoration use the same admission boundary. Bucket destruction also requires
-complete registry and coordinator safety proof.
+Use `crab recover history prune --keep-last N` to preview an explicit
+retention boundary, apply it with `--apply`, and then rerun GC.
 
-Bucket GC streams current shard roots from per-repository, four-hex CAS
-partitions and reads retained historical roots for registered repositories. It
-validates bounded, segmented shard closures without referenced-shard body GETs
-and adaptively lists the complete global shard and xorb namespaces. Small
-namespaces use one recursive stream per kind; larger namespaces switch to
-concurrent populated hash partitions after a bounded provider-aware probe. The
-crossover waits until recursive pagination reaches the cost of the complete
-256-way fan-out, bounding restart overhead to about 2x at the threshold. It
-persists partitioned reachability marks and candidate batches in the durable
-run journal, then tombstones generation-pinned `file_index_db` rows before
-object deletion. Resume rechecks each candidate's provider ETag/version, size,
-and current grace age while holding the batch fence, so a recreated key is
-retained. A crash retries reconciliation idempotently. Completed runs delete
-their batches, outcomes, and mark chunks while retaining only the small state
-summary.
+### Concurrent writers
+
+Writers hold renewable shared fences through publication. GC walks roots
+and lists namespaces online. It acquires short exclusive fences at three points.
+
+| Boundary | Purpose |
+| --- | --- |
+| Root reconciliation | Check for changes since the walk |
+| Each batch of 512 objects | Stop before deleting if an intervening writer advanced the epoch |
+| Each file-index partition | Protect index changes |
+
+History pruning and restoration use the same admission boundary. Bucket
+destruction also requires complete registry and coordinator safety proof.
+
+### How bucket collection scales
+
+1. Read current shard roots from each repository's four-hex CAS partitions.
+   Include retained roots for all registered repositories.
+2. Validate segmented shard closures without fetching each referenced shard body.
+3. List the global shard and xorb namespaces and persist partitioned marks
+   and candidate batches in the run journal.
+4. Tombstone generation-pinned `file_index_db` rows before object deletion.
+
+Small namespaces use one recursive stream per kind. Larger ones switch to
+concurrent populated hash partitions after a bounded provider-aware probe.
+The switch waits until recursive pagination costs as much as the 256-way
+fan-out, limiting restart overhead to about twice the cost at crossover.
+
+On resume, Crab rechecks the provider version or ETag, size and grace age
+under the batch fence. Recreated keys survive. Reconciliation can retry after
+a crash. Completed runs discard batches, outcomes and marks, retaining a summary.
+
+### Registry prerequisites
 
 Before first use of this registry layout, stop older writers, upgrade every
 writer, and run `crab gc --repair-registry --bucket <bucket>`. Destructive
 bucket GC refuses incomplete coverage and does not read the retired aggregate
-`.crab/ref-registry` object. Repair captures existing registered identities and
+`.crab/ref-registry` object.
+
+Repair captures existing registered identities and
 discovers Capsule roots and retired manifest markers, then requires a valid
 protocol-v2 Capsule root for every captured repository. Missing or corrupt roots abort before registry replacement; manifest
-history cannot supply replacement roots. GC authenticates the root and pointer
-catalog, marks its external shards, and binds the deletion journal to the captured
-state digest; concurrent state movement invalidates the plan before deletion.
+history cannot supply replacement roots.
+
+GC authenticates the root and pointer catalog, marks its external shards, and
+binds the deletion journal to the captured state digest; concurrent state
+movement invalidates the plan before deletion.
 
 A missing root marker does not deregister a known repository. Restore its root
 before repair, or explicitly retire its registry entry with
-`crab gc --deregister <repo-prefix> --bucket <bucket>`. Repair reads registered
-identities independently of the coverage marker, so a missing or corrupt
-coverage marker can be rebuilt without discarding valid repository records.
+`crab gc --deregister <repo-prefix> --bucket <bucket>`.
+
+Repair reads registered identities independently of the coverage marker, so a
+missing or corrupt coverage marker can be rebuilt without discarding valid
+repository records.
 
 If any repository-scope object deletion or post-delete reconciliation fails,
 Crab exits non-zero with `CRAB-E0322`. Its structured error details report the
@@ -103,14 +130,18 @@ crab gc --dry-run
 
 ### Run garbage collection
 
+**This deletes eligible objects.** Review the dry run for the intended repository and check the retained recovery roots before proceeding.
+
 ```bash
 crab gc
 ```
 
 ### With shorter grace period
 
+A shorter grace period exposes newer objects to deletion. Compare this preview with the default before deciding whether to change retention.
+
 ```bash
-crab gc --grace-period 1h
+crab gc --dry-run --grace-period 1h
 ```
 
 ## Related Commands

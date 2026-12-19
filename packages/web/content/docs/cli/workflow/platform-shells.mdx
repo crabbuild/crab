@@ -18,7 +18,9 @@ Crab keeps command form explicit:
 
 Crab does not translate POSIX shell syntax to Windows or Windows batch syntax
 to Unix. A shell command that is valid on one platform can therefore still be
-invalid on another. Use argv form for cross-platform workflows, or select the
+invalid on another.
+
+Use argv form for cross-platform workflows, or select the
 platform-specific command in your workflow authoring layer.
 
 | Command form | Shell involved | Cross-platform guidance |
@@ -73,13 +75,17 @@ fleet can need separate cache entries.
 Keep path separators and quoting inside the called program when possible. For
 example, a Python script can construct paths portably while a shell string with
 `sed`, redirection, or POSIX environment assignment cannot run unchanged under
-`cmd.exe`. If a native tool differs by platform, declare separate stages or
+`cmd.exe`.
+
+If a native tool differs by platform, declare separate stages or
 generate the platform-specific workflow file before validation.
 
 ## Diagnose a platform-only failure
 
 Capture `crab version --json`, the rendered stage command, and the target
 platform. Confirm that the expected executable is on `PATH` and that its
-arguments do not depend on shell expansion. A command that succeeds locally but
-fails before producing output in Windows CI usually points to shell syntax or
-path resolution, not a cache-integrity problem.
+arguments do not depend on shell expansion.
+
+A command that succeeds locally but fails before producing output in Windows
+CI usually points to shell syntax or path resolution, not a cache-integrity
+problem.

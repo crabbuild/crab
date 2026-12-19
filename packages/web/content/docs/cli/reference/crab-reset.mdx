@@ -13,7 +13,7 @@ Unstage files from the Crab staging area.
 
 ## Synopsis
 
-```bash
+```text
 crab reset [OPTIONS] [PATTERNS]...
 ```
 
@@ -59,7 +59,9 @@ crab reset --sync
 
 Start with `--dry-run` when a pattern could match multiple files. A normal reset
 updates both the Git index and Crab's local staging records for the matched
-paths. `--sync` is different: it reconciles staging after a direct `git reset`,
+paths.
+
+`--sync` is different: it reconciles staging after a direct `git reset`,
 `git rm`, or similar index change. Verify the result with `git status --short`
 and `crab staging stats` before deleting any remaining staging data.
 

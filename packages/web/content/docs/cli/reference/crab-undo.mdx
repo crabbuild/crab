@@ -14,14 +14,16 @@ Inspect staged changes and reverse the last detected reversible `crab adopt` or
 returns an error.
 
 Use this command before committing when an add or adopt operation selected the
-wrong files. Crab inspects the staged paths, keeps only working-tree files that
+wrong files.
+
+Crab inspects the staged paths, keeps only working-tree files that
 currently contain Crab pointers, and restores those files through the same
 staging data used by `crab unadopt`. It does not rewind arbitrary Git commits or
 choose an older repository snapshot.
 
 ## Synopsis
 
-```bash
+```text
 crab undo [OPTIONS]
 ```
 
@@ -40,7 +42,9 @@ git diff --cached --name-only
 ```
 
 The restored files should contain their full bytes and should no longer appear
-as staged pointer changes. If Crab reports that there is nothing to undo,
+as staged pointer changes.
+
+If Crab reports that there is nothing to undo,
 inspect `git diff --cached --name-only`; the staged set either contains no Crab
 pointers or the reversible change has already been removed. Use `git revert`
 or another Git history operation for a change that was already committed.

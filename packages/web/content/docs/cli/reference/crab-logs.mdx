@@ -13,7 +13,7 @@ View and manage diagnostic logs.
 
 ## Synopsis
 
-```bash
+```text
 crab logs <COMMAND>
 ```
 
@@ -47,7 +47,7 @@ crab logs last
 
 ### Show a named log file
 
-```bash
+```text
 crab logs show <NAME>
 ```
 
@@ -58,7 +58,9 @@ crab logs clear
 ```
 
 List files before selecting `show`, because a displayed label and a filesystem
-name may differ across releases. Capture `last` or the relevant named log before
+name may differ across releases.
+
+Capture `last` or the relevant named log before
 running `clear`; clearing is destructive and removes every diagnostic log file
 managed by this command. Logs can contain repository paths and provider
 details, so review them before sharing outside the incident team.

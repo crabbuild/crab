@@ -9,14 +9,13 @@ meta:
 
 # Structured Output (`--json` / `--jsonl`)
 
-Crab supports machine-readable output for automation, scripting, and UI
-integration. Two modes are available:
+Choose an output mode before writing a parser. A command can emit progress
+before it fails, so wait for the terminal result and check the exit code.
 
-- `--json` — emit a single JSON object with the full result.
-- `--jsonl` — emit a stream of newline-delimited JSON objects (progress events
-  followed by a terminal result).
-
-Default (text) output is unchanged. Structured output is opt-in.
+```text
+--json   → one result
+--jsonl  → progress → file events → terminal result
+```
 
 ## Mode Selection
 
@@ -42,10 +41,10 @@ Every `--json` response is wrapped in a consistent envelope:
   "version": "1.0",
   "timestamp": "2026-04-24T18:32:17.123Z",
   "data": {
-    "total_tracked": 1420,
-    "hydrated": 312,
-    "pointer": 1108,
-    "modified": 2,
+    "total_tracked": 1,
+    "hydrated": 1,
+    "pointer": 0,
+    "modified": 0,
     "files": [
       { "path": "models/bert.bin", "state": "hydrated", "bytes": 440401920 }
     ]
@@ -172,7 +171,7 @@ The final event is always `type: "result"`. Its `data` field matches what
 
 ### Example: `crab add --jsonl`
 
-```json
+```jsonl
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.100Z","type":"progress","data":{"operation":"staging","current":3,"total":10,"bytes":15728640,"total_bytes":52428800,"rate_bytes_per_sec":45000000.0}}
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.450Z","type":"file_done","data":{"path":"data/train.parquet","bytes":52428800,"duration_ms":340,"status":"ok"}}
 {"schema":"add.event","version":"1.0","timestamp":"2026-04-24T18:32:17.460Z","type":"file_done","data":{"path":"data/val.parquet","bytes":10485760,"duration_ms":120,"status":"ok"}}
@@ -195,9 +194,11 @@ Consumers should tolerate incomplete final lines.
 
 ## Command Table
 
-Every command's structured output support at a glance.
+Select the schema that matches your command. JSON support alone tells you nothing about side effects. For example, `crab mount reset` can discard local edits.
 
 ### Read Commands (`--json`)
+
+#### Repository and storage state
 
 | Command | Schema Name | Notes |
 |---------|-------------|-------|
@@ -206,6 +207,11 @@ Every command's structured output support at a glance.
 | `crab storage cache stats` | `cache.stats` | Local cache usage |
 | `crab data workflow status` | `workflow.status` | Stage freshness |
 | `crab data release list` | `release.list` | Dataset release manifests |
+
+#### Diagnostics and inspection
+
+| Command | Schema Name | Notes |
+|---------|-------------|-------|
 | `crab env` | `env` | |
 | `crab doctor` | `doctor` | |
 | `crab doctor --support-bundle` | `cache-service.support-bundle` | Redacted cache-service incident artifact |
@@ -214,6 +220,11 @@ Every command's structured output support at a glance.
 | `crab du` | `du` | Migrated to envelope (v1.1) |
 | `crab ls-files` | `ls-files` | Migrated to envelope (v1.1) |
 | `crab diff` | `diff` | Migrated to envelope (v1.1) |
+
+### Locks, configuration and results (`--json`)
+
+| Command | Schema Name | Notes |
+|---------|-------------|-------|
 | `crab lock` | `lock` | Migrated to envelope (v1.1) |
 | `crab unlock` | `unlock` | Migrated to envelope (v1.1) |
 | `crab locks` | `locks` | Migrated to envelope (v1.1) |
@@ -223,6 +234,11 @@ Every command's structured output support at a glance.
 | `crab errors` | `errors` | Catalog or single-code lookup |
 | `crab lfs status` | `lfs.status` | Migrated to envelope (v1.1) |
 | `crab lfs locks` | `lfs.locks` | Migrated to envelope (v1.1) |
+
+### Daemon, mounts and staging (`--json`)
+
+| Command | Schema Name | Notes |
+|---------|-------------|-------|
 | `crab daemon list` | `daemon.list` | |
 | `crab daemon status` | `daemon.status` | |
 | `crab daemon commit` | `daemon.commit` | Overlay publish result |

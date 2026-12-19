@@ -14,7 +14,7 @@ agent provider’s skill directory.
 
 ## Synopsis
 
-```bash
+```text
 crab skills list [--json]
 crab skills install <PROVIDER> <NAME> --skill <SKILL> [OPTIONS]
 ```
@@ -58,7 +58,8 @@ crab skills install eve crab-workflow --skill=crab-workflow --root .agents/skill
 ```
 
 `NAME` is the directory created under the selected skills root. The destination
-must not already exist unless `--force` is supplied. Use `--root` for an
-isolated or scripted installation; it is the final skills directory, not the
-provider home. `--json` emits a structured result containing the provider,
-source skill, destination name, and installed path.
+must not already exist unless `--force` is supplied.
+
+Use `--root` for an isolated or scripted installation; it is the final skills
+directory, not the provider home. `--json` emits a structured result
+containing the provider, source skill, destination name, and installed path.

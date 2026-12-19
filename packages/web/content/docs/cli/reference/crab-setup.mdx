@@ -13,7 +13,7 @@ Configure large-file tracking for a repository after `crab init`.
 
 ## Synopsis
 
-```bash
+```text
 crab setup [OPTIONS]
 ```
 
@@ -24,6 +24,12 @@ them.
 
 Run it from a Git repository that already has a `crab.toml` created by
 `crab init`.
+
+```text
+crab init  → connect the repository
+crab setup → discover files → stage tracking rules
+git diff --cached           → review before committing
+```
 
 ## Options
 

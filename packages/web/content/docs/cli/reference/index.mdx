@@ -13,7 +13,9 @@ Use this index to move from a task to the relevant Crab command. Reference
 pages explain the higher-use commands and workflows. The installed binary
 remains authoritative for its exact option set: run `crab <command> --help`.
 
-Use `crab storage` for provider login, local cache management and hydration status. Use `crab data` for source descriptors, workflow execution and dataset releases. For example, `crab storage status` reports file hydration, `crab data status` reports source freshness and `crab data workflow status` reports stage freshness.
+Use `crab storage` for provider login, local cache management and hydration status. Use `crab data` for source descriptors, workflow execution and dataset releases.
+
+For example, `crab storage status` reports file hydration, `crab data status` reports source freshness and `crab data workflow status` reports stage freshness.
 
 The CLI also exposes aliases such as `crab get` for `crab download` and
 `crab repro` for `crab data run`. Internal Git filter and remote-helper entry points
@@ -163,7 +165,7 @@ are intentionally omitted from this user-facing index.
 
 For command-specific behavior, the installed parser is authoritative:
 
-```bash
+```text
 crab --help
 crab <command> --help
 ```

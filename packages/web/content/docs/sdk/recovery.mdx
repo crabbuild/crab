@@ -10,18 +10,31 @@ Persist `remote::write::PreparedMutation::recovery_token()` or
 repository, expected refs, immutable artifacts, and plan identity without
 containing credentials.
 
-`remote::write::RecoveryToken::to_json` and
-`local::PushRecoveryToken::to_json` produce bounded, versioned documents.
-Decode untrusted input with the corresponding `from_json` constructor. Native
-remote recovery tokens use version 6 and bind the protocol version into their
-request digest. Legacy repository tokens are rejected, including tokens with a
-changed version field. Local push tokens use version 4 and bind Git push URLs;
-previous local push tokens must be prepared again.
-Version 6 also binds prepared LFS payload identities, sizes and recovery-body
-digests. A saved native local push can resume after its local LFS cache is
-removed. Reprepare remote tokens from earlier native SDK builds.
+Serialize the token with `to_json` and validate untrusted input with
+`from_json`. Both formats are bounded and versioned.
+
+| Token | Version | What the version binds |
+| --- | --- | --- |
+| `remote::write::RecoveryToken` | 6 | Protocol version, prepared LFS identities, sizes and recovery-body digests |
+| `local::PushRecoveryToken` | 4 | Git push URLs |
+
+Prepare earlier tokens again. Changing the version field cannot convert a
+legacy token. A saved native local push can resume after local LFS cache removal.
 
 ## Reconcile before replay
+
+```mermaid
+sequenceDiagram
+    accTitle: Read durable evidence after losing a mutation reply
+    participant A as Application
+    participant R as Native remote
+    A->>A: Persist recovery token
+    A->>R: Execute prepared mutation
+    R--xA: Reply lost
+    A->>R: Reconcile with saved token
+    R-->>A: Return durable evidence
+    Note over A,R: Reconciliation never republishes
+```
 
 Use the family-specific client operations:
 
@@ -30,18 +43,18 @@ let remote_outcome = client.reconcile_remote(remote_token).await?;
 let push_outcome = client.reconcile_local_push(push_token).await?;
 ```
 
-Reconciliation reads durable evidence and never writes or replays. An
-unattempted direct remote plan can resume through
-`Client::resume_remote(token, scratch)`. An eligible local push can resume
-through `Client::resume_local_push(token, scratch)`. A plan with unresolved
-attempt evidence is never replayed automatically.
+| Evidence | Next action |
+| --- | --- |
+| Direct remote plan was never attempted | `Client::resume_remote(token, scratch)` |
+| Local push is eligible to resume | `Client::resume_local_push(token, scratch)` |
+| Evidence of an attempt is unresolved | Stop and investigate before retrying. |
+| Git HTTP or SSH push | No durable receipt. Matching refs alone leave the outcome indeterminate. |
 
-Git HTTP and SSH push tokens have no durable server receipt. Both recovery
-operations return an indeterminate outcome without replay, even when current
-refs match the requested targets. Execute the original prepared handle for a
-fresh Git attempt. Unchanged native capsule pushes validate the current source,
-placement and refs and report the already satisfied destinations without writes.
-A token cannot grant trusted local execution beyond the client's policy.
+For a fresh Git attempt, execute the original prepared handle. Unchanged
+native capsule pushes validate the source, placement and refs. Already
+satisfied destinations require no writes.
+
+A token cannot expand the client's trusted local execution policy.
 
 An opened remote interface also provides `remote.reconcile(token)`, which
 checks that the token belongs to that opened repository.

@@ -21,12 +21,20 @@ let local = repository.local()?;
 
 Configuration is repository-local. Child processes receive the selected tools
 and credentials without changing the application environment, current
-directory, or global Git configuration. Explicit provider credentials also clear
+directory, or global Git configuration.
+
+Explicit provider credentials also clear
 inherited optional session tokens, credential sources and endpoint overrides.
 The executable handshake requires repository storage format 2; an older
 executable is rejected before the operation changes the worktree.
 
 ## Clone and fetch
+
+```text
+New worktree      → clone_local → open after checkout
+Existing worktree → fetch       → update remote refs
+                  → pull        → integrate changes
+```
 
 `Client::clone_local` publishes its destination only after packs, refs,
 shallow state, `FETCH_HEAD`, filters, and checkout succeed. Direct and managed

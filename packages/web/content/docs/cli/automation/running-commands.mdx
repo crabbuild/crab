@@ -14,7 +14,7 @@ execution, named stages from `crab.yaml`, and full DAG scheduling.
 
 ## Synopsis
 
-```bash
+```text
 crab data run [OPTIONS] [--name <NAME> --deps <PATH>... --outs <PATH>... -- <CMD>...]
 crab data run [OPTIONS] [<STAGE>]
 crab data run [OPTIONS]
@@ -57,6 +57,11 @@ On first use, `crab data run` ensures the workflow scratch directory is added to
 | `--timeout` | | | Per-stage timeout (e.g. `30s`, `5m`, `1h`). No timeout if omitted. |
 | `--hermetic` | | `false` | Opt into hermetic sandbox (not yet implemented; participates in stage hash). |
 | `--nondeterministic` | | `false` | Mark stage as non-reproducible. Affects cache key isolation. |
+
+### Execution and cache decisions
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
 | `--force` | | `false` | Ignore cache hits and force re-execution. |
 | `--dry-run` | | `false` | Print the execution plan and exit without running. |
 | `--cache-only` | | `false` | Materialize cached outputs only. Exits with code 3 on cache miss. |
@@ -66,10 +71,20 @@ On first use, `crab data run` ensures the workflow scratch directory is added to
 | `--explain-miss` | | `false` | Print an input-hash breakdown on cache miss. Implied by `--dry-run`. |
 | `--lock-timeout` | | `600` | Seconds to wait for the scheduler lock. Overridden by `--no-wait`. |
 | `--no-wait` | | `false` | Fail immediately if another `crab data run` holds the scheduler lock. Equivalent to `--lock-timeout 0`. |
+
+### Stage selection and scheduling
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
 | `--recursive` | | `false` | Discover and merge all `crab.yaml` files under the repo root, prefixing nested stage names with directory paths. |
 | `--keep-going` | | `false` | On stage failure, skip downstream stages but continue unrelated branches. |
 | `--ignore-errors` | | `false` | Attempt all remaining stages even when producers failed. Implies `--keep-going`. |
 | `--parallelism` | | `min(num_cpus, 8)` | Maximum concurrent stage executions. Overrides `[workflow] parallelism`. |
+
+### Transfer and reporting
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
 | `--cache-push` | | `false` | Push newly-produced cache entries to the configured remote after each stage commits. |
 | `--allow-missing` | | `false` | Skip stages whose deps are missing but lockfile hashes are unchanged. |
 | `--pull` | | `false` | Download missing dep files from the remote before executing stages that need them. |
@@ -203,7 +218,7 @@ Supports `--json` and `--jsonl` (mutually exclusive).
 
 Each line is a complete JSON object:
 
-```json
+```jsonl
 {"schema":"workflow.stage.started","version":"1.0","timestamp":"2026-06-01T10:15:30.000Z","data":{"stage":"train","stage_hash":"a7f3b2..."}}
 {"schema":"workflow.stage.cache_checked","version":"1.0","timestamp":"2026-06-01T10:15:30.100Z","data":{"stage":"train","cache_hit":false,"hit_source":"none"}}
 {"schema":"workflow.stage.produced","version":"1.0","timestamp":"2026-06-01T10:15:42.000Z","data":{"stage":"train","stage_hash":"a7f3b2..."}}

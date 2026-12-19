@@ -9,6 +9,17 @@ authority; v1-only repositories require explicit migration before SDK access.
 Initialization creates or adopts a native root and does not convert a legacy
 prefix.
 
+<DocsPathDiagram
+  id="sdk-remote"
+  title="Read without a checkout"
+  caption="Resolve a revision once so every read uses the same commit."
+  steps={[
+    { label: "Build a client", detail: "Storage options", tone: "control" },
+    { label: "Open a remote", detail: "Repository locator", tone: "store" },
+    { label: "Pin a snapshot", detail: "Read files", tone: "data" },
+  ]}
+/>
+
 ## Features
 
 The crate has no default features. Select only the task namespaces your
@@ -27,14 +38,16 @@ Replace the former Cargo features `content`, `write`, and `managed` with `files`
 `publish`, and `service`. Rust API paths such as `remote::write` and `managed`
 retain their names.
 
+The package is unpublished. In `Cargo.toml`, replace `<COMMIT>` with a
+reviewed Git revision that supports native v2 repositories.
+
 ```toml
 [dependencies]
 crab-sdk = { git = "https://github.com/crabbuild/crab", rev = "<COMMIT>", default-features = false, features = ["remote", "files"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The package is unpublished. Replace `<COMMIT>` with an audited commit from the
-crab-v2 branch. GCS, Azure and managed service capabilities remain preview until
+GCS, Azure and managed service capabilities remain preview until
 their credentialed qualification gates pass.
 
 Enable `results` to read published workflow evidence through

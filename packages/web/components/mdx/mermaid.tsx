@@ -38,6 +38,7 @@ function cachePromise<T>(key: string, setPromise: () => Promise<T>): Promise<T> 
 
 function MermaidContent({ chart, className }: { chart: string; className?: string }) {
   const id = useId()
+  const title = chart.match(/^\s*accTitle:\s*(.+)$/m)?.[1]
   const { resolvedTheme } = useTheme()
 
   const { default: mermaid } = use(
@@ -141,7 +142,7 @@ function MermaidContent({ chart, className }: { chart: string; className?: strin
       messageMargin: 40,
       mirrorActors: true,
       bottomMarginAdj: 2,
-      useMaxWidth: true,
+      useMaxWidth: false,
       rightAngles: false,
       showSequenceNumbers: false,
       wrap: true,
@@ -158,7 +159,7 @@ function MermaidContent({ chart, className }: { chart: string; className?: strin
   return (
     <div
       role="img"
-      aria-label="Diagram"
+      aria-label={title ?? 'Diagram'}
       className={cn(
         'my-8 w-full overflow-x-auto rounded-xl border border-border/40 bg-card/50 p-6 shadow-sm',
         // Make SVG elements render crisply

@@ -36,7 +36,9 @@ crab metadb diagnose --deep --json
 
 Default diagnosis authenticates root/ref state and reports generation, digests,
 visible refs/capsules, and checkpoint presence. It does not download stable Git
-packs. Doctor adds local cache health. Configuration, authority, storage, and
+packs.
+
+Doctor adds local cache health. Configuration, authority, storage, and
 cache failures return non-zero instead of reporting empty legacy databases or
 an absent corrupt cache.
 
@@ -53,7 +55,9 @@ crab metadb rebuild --json
 
 Rebuild acquires maintenance and GC writer fences, captures authority, and
 verifies the complete closure before publishing a checkpoint. Publication uses
-an exact root compare-and-swap. Conflicting maintenance fails; concurrent ref
+an exact root compare-and-swap.
+
+Conflicting maintenance fails; concurrent ref
 updates remain as an authenticated suffix. Empty repositories and already
 covered capsule frontiers need no new checkpoint.
 
@@ -72,6 +76,7 @@ crab metadb owner --once
 One renewable owner lease serializes maintenance. Continuous operation waits
 for unchanged root/ref activity for at least one polling interval and five
 seconds, then checkpoints eligible frontiers and repacks eligible checkpoints.
+
 `--once` is eager. Quiet polling still captures independent ref heads; request
 cost scales with ref count. See [command reference](/docs/cli/reference/crab-metadb)
 for thresholds and telemetry.

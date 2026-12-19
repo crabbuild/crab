@@ -14,7 +14,7 @@ pointer or materialized content.
 
 ## Synopsis
 
-```bash
+```text
 crab why [OPTIONS] <FILE>
 ```
 
@@ -29,10 +29,11 @@ pointer state, or hydration details without parsing human output.
 ## Interpret the explanation
 
 Run `crab why` when a file behaves differently from neighboring files or when
-you need to know which tracking rule selected it. The command reports the
-resolved file state; it does not hydrate, dehydrate, stage, or rewrite the
-file. This makes it suitable as the first diagnostic step before changing
-tracking configuration.
+you need to know which tracking rule selected it.
+
+The command reports the resolved file state; it does not hydrate, dehydrate,
+stage, or rewrite the file. This makes it suitable as the first diagnostic
+step before changing tracking configuration.
 
 For example, compare two paths that you expected to follow the same rule:
 
@@ -44,7 +45,9 @@ crab ls-files --json
 
 Look for the matching pattern and whether each working-tree path is a pointer
 or materialized content. If the pattern is wrong, update tracking with
-[`crab track`](/docs/cli/reference/crab-track). If the pattern is correct but
+[`crab track`](/docs/cli/reference/crab-track).
+
+If the pattern is correct but
 the representation is not, use [`crab hydrate`](/docs/cli/reference/crab-hydrate)
 or [`crab dehydrate`](/docs/cli/reference/crab-dehydrate). Keep the JSON form
 for scripts that need stable fields and exit-status handling.

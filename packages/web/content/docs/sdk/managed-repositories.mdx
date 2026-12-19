@@ -27,6 +27,18 @@ the managed authentication owner.
 
 ## Repository lifecycle
 
+```mermaid
+sequenceDiagram
+    accTitle: Retry a create request with the original persisted key
+    participant A as Application
+    participant M as Managed service
+    A->>A: Persist request key
+    A->>M: Create repository with key
+    M--xA: Reply lost
+    A->>M: Retry with the same key
+    M-->>A: Canonical repository URL
+```
+
 Administration is client-scoped because list and create do not act on an opened
 repository:
 
@@ -44,6 +56,8 @@ archive, and restore also require the last observed revision and an idempotency
 key.
 
 Lifecycle results use the service's canonical URL. Replace stored locators after
-a rename instead of constructing a new URL. An in-memory bearer token can serve
-remote operations, but it cannot be delegated to local Crab filter processes;
-use the encrypted token cache for managed local workflows.
+a rename instead of constructing a new URL.
+
+An in-memory bearer token can serve remote operations, but it cannot be
+delegated to local Crab filter processes; use the encrypted token cache for
+managed local workflows.

@@ -26,19 +26,23 @@ commands. Use it in pre-commit hooks and CI before expensive jobs.
 
 ## Run the Full DAG
 
-```bash
-crab data run
-```
-
-Crab discovers workflow files, builds the DAG, checks each stage against
-`crab.lock` and the stage cache, and runs stale stages in topological order.
-
-Preview the plan:
+Preview the plan first. Inspect the reasons for each cache miss before launching expensive stages.
 
 ```bash
 crab data run --dry
 crab data run --dry --explain-miss
 ```
+
+Run the reviewed pipeline from the same directory.
+
+```bash
+crab data run
+crab data workflow status
+```
+
+Crab discovers workflow files, builds the DAG, checks each stage against
+`crab.lock` and the stage cache, and runs stale stages in topological order.
+Check the final stage states against your preview.
 
 ## Target Specific Stages
 

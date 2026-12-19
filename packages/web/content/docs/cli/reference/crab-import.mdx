@@ -13,7 +13,7 @@ Import existing cloud buckets as a Crab repository.
 
 ## Synopsis
 
-```bash
+```text
 crab import [OPTIONS] [SOURCE]
 ```
 
@@ -41,6 +41,11 @@ For conceptual background, see [Importing Existing Buckets](/docs/cli/getting-st
 | `--name <REPO>` | | Target Crab repo name/path, used with `--bucket`. |
 | `--into <DIR>` | leaf of target URL | Local directory for the initialized Git repo. |
 | `--dest-prefix <PATH>` | | Directory prefix to place imported files under inside the Git repo. |
+
+### Paths and versions
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--include <GLOB>` | | Include glob, relative to the source prefix. Repeatable. |
 | `--exclude <GLOB>` | | Exclude glob, relative to the source prefix. Repeatable. |
 | `--versions <MODE>` | `auto` | Version handling: `auto`, `on`, or `off`. |
@@ -50,12 +55,22 @@ For conceptual background, see [Importing Existing Buckets](/docs/cli/getting-st
 | `--branch <BRANCH>` | `main` | Initial branch name. |
 | `--message <TEXT>` | | Commit message or versioned-commit template. |
 | `--track <GLOB>` | | Add an extra `filter=crab` glob; repeatable. |
+
+### Preview and execution
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--dry-run` | `false` | Plan the import without mutating the target. |
 | `--estimate` | `false` | Estimate xorb and shard bytes while in dry-run mode. |
 | `--resume` | `false` | Resume an interrupted import from `<into>/.crab/import-journal.db`. |
 | `-j, --jobs <N>` | CPU count | Import worker concurrency. |
 | `--fail-fast` | `false` | Abort on the first per-object error. |
 | `--force` | `false` | Bypass non-empty-target and remote-exists safety checks. |
+
+### LFS, profiles and output
+
+| Option | Default | Description |
+|--------|---------|-------------|
 | `--lfs-source <MODE>` | `fail` | Handle LFS sources with `fail`, `resolve`, or `skip`. |
 | `--lfs-objects <URL>` | | Companion LFS object root when resolving pointers. |
 | `--yes` | `false` | Skip large-import confirmation. |

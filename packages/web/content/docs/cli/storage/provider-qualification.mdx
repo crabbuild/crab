@@ -74,7 +74,8 @@ host failures that prevent the harness cleanup from running.
 
 Provider qualification uses one Crab-owned v1 repository layout. Missing,
 unknown, or non-v1 repository state fails closed. Crab does not infer an old
-layout, migrate it, or publish through a compatibility writer. For disposable
-development data, reset the exact isolated repository prefix, run canonical
-`crab init`, re-add and push the source files, then verify a fresh hydrated
-clone byte-for-byte.
+layout, migrate it, or publish through a compatibility writer.
+
+For disposable development data, reset the exact isolated repository prefix,
+run canonical `crab init`, re-add and push the source files, then verify a
+fresh hydrated clone byte-for-byte.

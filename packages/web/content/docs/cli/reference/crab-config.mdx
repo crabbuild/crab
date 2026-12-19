@@ -13,13 +13,18 @@ Read and write Crab configuration settings.
 
 ## Synopsis
 
-```bash
+```text
 crab config [OPTIONS] <COMMAND>
 crab config get <KEY>
 crab config set <KEY> <VALUE>
 ```
 
 ## Description
+
+```text
+Shared provider and policy → crab.toml        → commit
+Local settings             → .crab/local.toml → keep private
+```
 
 `crab config` reads and writes repository-local settings in
 `.crab/local.toml`. Project settings that are safe to commit, such as the

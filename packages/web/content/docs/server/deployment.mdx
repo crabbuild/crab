@@ -11,6 +11,13 @@ Crab Server combines the repository UI, Git transport and APIs in one Rust binar
 
 ## Plan the service
 
+```text
+Developer ── HTTPS ──→ Crab Server ──→ Object storage
+                            │            Git and files
+                            └───────→ Cellar
+                                         Team state
+```
+
 | Decision | Operator responsibility |
 | --- | --- |
 | Public endpoint | Choose a canonical HTTPS origin for browser sign-in, Git and API clients. Keep management endpoints private. |
@@ -23,6 +30,10 @@ Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crat
 
 ## Verify access before onboarding a team
 
-Sign in as a team member, open a repository and [clone over HTTPS](/docs/server/git). Confirm a reader can fetch and a writer can push a feature branch. Review the change from a second account in the browser or with [GitHub CLI](/docs/server/github-cli).
+1. Sign in as a reader. Open the repository and [clone over HTTPS](/docs/server/git).
+2. As a writer, push a feature branch. Confirm that the new commit appears in the browser.
+3. Review it from a second account in the browser or with [GitHub CLI](/docs/server/github-cli).
 
-Users only need the service URL and an account. Reserve the [serverless Crab CLI](/docs/cli/getting-started) for workflows where clients are meant to access storage directly.
+Team members need only the service URL and an account. Keep bucket credentials
+on the server. [Direct storage](/docs/cli/getting-started) uses a separate
+setup for clients that need their own provider access.

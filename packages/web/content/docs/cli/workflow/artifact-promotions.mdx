@@ -37,7 +37,7 @@ content-addressed identity; the stage is a mutable human-facing label.
 
 ## Promote with compare-and-swap
 
-```bash
+```text
 crab artifacts promote \
   fraud-model \
   <new-version> \
@@ -72,10 +72,11 @@ expected version.
 ## Use labels for environments, not identity
 
 Consumers that require an immutable result should store the version ID they
-resolved, even when discovery began from a stage label. A later promotion can
-move `production` without changing either version's manifest. This separation
-lets operators roll a label forward or back while audit records retain the
-exact sequence of prior values.
+resolved, even when discovery began from a stage label.
+
+A later promotion can move `production` without changing either version's
+manifest. This separation lets operators roll a label forward or back while
+audit records retain the exact sequence of prior values.
 
 Before promotion, retrieve the candidate by version in a validation environment
 and run application-level checks. Registry hash verification proves payload

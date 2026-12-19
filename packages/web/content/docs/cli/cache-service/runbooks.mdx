@@ -71,7 +71,7 @@ Confirm:
   `cache_service_evidence_artifact` explicitly names a custom artifact.
 - Download the retained artifact and run the same gate locally:
 
-```bash
+```text
 cd crab
 make cache-service-release-gate \
   CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \
@@ -80,7 +80,7 @@ make cache-service-release-gate \
 
 The `make` target runs:
 
-```bash
+```text
 crab-cache-server evidence gate \
   --evidence-dir ../cache-service-release-evidence \
   --expected-run-id gha-<run-id>-<attempt> \

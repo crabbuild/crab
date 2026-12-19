@@ -1,68 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 300" width="740" height="300">
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 364" width="680" height="364" role="img" aria-labelledby="title desc">
+  <title id="title">What does the working tree contain?</title>
+  <desc id="desc">Crab classifies a pointer or compares file size to the committed size. Check Git for same-size edits.</desc>
   <defs>
-    <marker id="arrowhead" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
-      <polygon points="0 0, 7 2.5, 0 5" fill="#64748B"/>
-    </marker>
-    <marker id="arrowhead-dashed" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
-      <polygon points="0 0, 7 2.5, 0 5" fill="#64748B"/>
+    <style>
+      text { font-family: Inter, system-ui, sans-serif; text-anchor: middle; }
+    </style>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="12" refX="11" refY="6" orient="auto">
+      <path d="M0 0 11 6 0 12 2 6Z" fill="#475569"/>
     </marker>
   </defs>
-
-  <g id="background">
-    <rect x="0" y="0" width="740" height="300" fill="#FFFFFF"/>
+  <rect width="680" height="364" fill="#fff" rx="14"/>
+  <text x="340" y="36" font-size="19" fill="#0f172a" font-weight="700">What does the working tree contain?</text>
+  <g fill="none" stroke="#475569" stroke-width="2" stroke-linejoin="round">
+    <path d="M340 144 V182 M108 182 H572"/>
+    <path d="M108 182 V220" marker-end="url(#tip)"/>
+    <path d="M340 182 V220" marker-end="url(#tip)"/>
+    <path d="M572 182 V220" marker-end="url(#tip)"/>
   </g>
-
-  <g id="containers">
+  <g fill="#0f172a">
+    <g transform="translate(340 64)">
+      <rect x="-146" width="292" height="72" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">crab storage status</text>
+      <text y="53" font-size="14" fill="#334155">Inspect a tracked path</text>
+    </g>
+    <g transform="translate(108 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">P · Pointer</text>
+      <text y="53" font-size="14" fill="#334155">No local payload</text>
+    </g>
+    <g transform="translate(340 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">H · Hydrated</text>
+      <text y="53" font-size="14" fill="#334155">Size matches</text>
+    </g>
+    <g transform="translate(572 228)">
+      <rect x="-88" width="176" height="72" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+      <text y="30" font-size="16" font-weight="650">M · Modified</text>
+      <text y="53" font-size="14" fill="#334155">Size differs</text>
+    </g>
   </g>
-
-  <g id="nodes">
-    <!-- Pointer state (left) -->
-    <rect x="40" y="110" width="170" height="70" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.5"/>
-    <!-- Hydrated state (center) -->
-    <rect x="290" y="110" width="170" height="70" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
-    <!-- Modified state (right) -->
-    <rect x="540" y="110" width="170" height="70" rx="8" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.5"/>
-  </g>
-
-  <g id="labels">
-    <!-- Pointer label -->
-    <text x="125" y="140" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">Pointer</text>
-    <text x="125" y="160" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(128 bytes)</text>
-
-    <!-- Hydrated label -->
-    <text x="375" y="140" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">Hydrated</text>
-    <text x="375" y="160" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(full content)</text>
-
-    <!-- Modified label -->
-    <text x="625" y="140" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="bold" fill="#0F172A">Modified</text>
-    <text x="625" y="160" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">(uncommitted changes)</text>
-
-    <!-- Arrow labels -->
-    <text x="245" y="108" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#0284C7">crab hydrate</text>
-    <text x="245" y="200" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#64748B">crab dehydrate</text>
-    <text x="490" y="108" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#64748B">edit file</text>
-    <text x="490" y="200" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="bold" fill="#0284C7">crab add + commit</text>
-
-    <!-- Self-loop label -->
-    <text x="625" y="260" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">dehydrate blocked</text>
-  </g>
-
-  <g id="connections">
-    <!-- Pointer → Hydrated (top arrow, right) -->
-    <line x1="210" y1="125" x2="290" y2="125" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- Hydrated → Pointer (bottom arrow, left) -->
-    <line x1="290" y1="165" x2="210" y2="165" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- Hydrated → Modified (top arrow, right) -->
-    <line x1="460" y1="125" x2="540" y2="125" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- Modified → Hydrated (bottom arrow, left) -->
-    <line x1="540" y1="165" x2="460" y2="165" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-
-    <!-- Modified → Modified (self-loop, dashed) -->
-    <path d="M 660 180 L 660 235 L 590 235 L 590 180" fill="none" stroke="#64748B" stroke-width="1.5" stroke-dasharray="5,3" marker-end="url(#arrowhead-dashed)"/>
-  </g>
-
+  <text x="340" y="340" font-size="15" fill="#334155">A matching size cannot rule out edits. Check git status before discarding changes.</text>
 </svg>

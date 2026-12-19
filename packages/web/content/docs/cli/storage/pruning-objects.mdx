@@ -7,7 +7,7 @@ meta:
   audience: "Crab users completing this task in an existing repository."
 ---
 
-## Reclaiming Local Cache Space
+# Reclaiming Local Cache Space
 
 As you work with different branches and files, Crab's local cache accumulates chunks, xorbs, and shards. Pruning evicts the least-recently-used cache objects until the cache fits its configured budgets, freeing disk space without touching the remote store.
 
@@ -106,9 +106,10 @@ crab du
 
 The removed-object count can differ if cache access or another Crab process
 changes recency between plan and apply. After pruning, hydrate one representative
-file to confirm the configured remote can refill missing cache objects. Use
-`crab storage cache clean` only when you intend to remove the full local cache rather
-than enforce its budgets.
+file to confirm the configured remote can refill missing cache objects.
+
+Use `crab storage cache clean` only when you intend to remove the full local
+cache rather than enforce its budgets.
 
 ## CLI Reference
 
