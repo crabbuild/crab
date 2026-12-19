@@ -52,11 +52,11 @@ This demo trusts the local operator. For a team deployment, start with
 | Client | What you can do today |
 | --- | --- |
 | [Git and Git LFS](crates/crab-server/docs/git.md) | Clone, fetch, and push over HTTP or HTTPS. Transfer large files with Git LFS. |
-| [GitHub CLI (`gh`)](crates/crab-server/docs/github-api.md) | Use a personal access token to create and clone repositories, manage issues, and review and merge pull requests. The guide lists supported commands and gaps. |
+| [GitHub CLI (`gh`)](crates/crab-server/docs/github-api.md) | Use a personal access token to manage repositories, issues and pull requests. |
 | [Web browser](crates/crab-server/docs/browser.md) | Browse files and history, review changes, and query datasets in Data Studio. |
 | [Hugging Face CLI (`hf`)](crates/crab-server/docs/huggingface.md) | Download and upload models and datasets through the optional Hugging Face Hub endpoint. |
 
-Direct access to Crab Server from the Crab CLI is planned.
+For hosted commands in this checkout, see [Crab CLI sign-in](crates/crab-cli/README.md#sign-in-to-crab-server).
 
 ## How Crab Server works
 
@@ -91,7 +91,8 @@ for other platforms. [CLI and server releases](RELEASING.md) use separate tags.
 | Area | Start here |
 | --- | --- |
 | Crab Server | [Build from source](crates/crab-server/README.md#from-source) and [server architecture](crates/crab-server/docs/architecture.md) |
-| Web UI | [React application](packages/ui/README.md) embedded in the server |
+| Web UI | [Run the React app](packages/ui/README.md#development) or [find the owning component](packages/ui/README.md#ownership) |
+| Desktop | [Build the Electron app and Rust sidecar](packages/desktop/README.md#build) |
 | Crab CLI | [CLI development and local testing](crates/crab-cli/README.md#development) |
 | Shared Rust crates | [Architecture and ownership](crab/docs/architecture/README.md) |
 | Website and published docs | [Web project](packages/web/README.md) |

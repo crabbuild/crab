@@ -1,0 +1,119 @@
+# Issues and pull requests
+
+Use the shared [discussion components](../src/components/discussion/) for
+search, comments, metadata, conflicts and permalinks. See [recovery](recovery.md)
+for lost replies and unfinished submissions.
+
+## Search and save a view
+
+1. Press `/` in the list or choose **Add filter**. Select a qualifier,
+   then use ↑/↓ and Enter or Tab to insert a suggested value.
+2. Apply with Enter or **Search**. Preview the results, sort and page.
+   **More filters** exposes extra choices on narrow screens.
+3. In Issues, choose **Save view**, enter a name and choose an icon.
+   Views are private to your account and repository across sessions.
+
+| Control | Behavior |
+| --- | --- |
+| **Sort → Reactions** | Right opens the submenu, Left exits and Escape dismisses. Sorting retains the query and direction and clears the cursor. |
+| Saved view selector | Open, edit or delete. Changes require an explicit save. Cancel keeps applied filters. Conflicts retain edits until discard and reload. |
+| **Mentioned** / **Recent activity** | Open issue mentions for this repository or sort open issues by latest update. |
+| Density | Change at widths of 768px or more. Both lists use the saved choice at all widths. |
+
+Saved views offer 16 Lucide icons. Older views use a bookmark. Keep **Only you**
+beside the label on phones, above the full-width selector. Narrow layouts
+collapse saved navigation and allow horizontal filter scrolling.
+
+### Search implementation
+
+The server parses and validates the query and returns authorized suggestions
+with UTF-16 replacement offsets. Keep input focus and settled timing details
+stable during selection. Filtering one page cannot produce repository counts.
+
+The [bulk controls](../src/components/discussion/bulk/) share page and range
+selection, versioned changes and recovery. Require current Triage access and
+the original repository UUID. Apply only metadata deltas. Search the full
+milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-parity.md).
+
+## Create or update an issue
+
+| Task | What to expect |
+| --- | --- |
+| Open **New issue** from a milestone | Templates and reloads keep the editable milestone. Assignment needs Triage. A failed read shows an error. |
+| Choose an issue type or project | Types come from the organization. Projects require Write. Save these settings after creation. Submit the milestone with creation. |
+| Close or reopen | Include the comment draft in the same transaction. Changing the close reason alone leaves it unsent. |
+| Pin or reorder | Write access enables sidebar pinning and keyboard or drag ordering above search. Reload after a confirmed failure. |
+
+[Issue controls](../src/features/issues/) preserve drafts on failure and reject
+stale writes. **Not planned** has distinct list, header and conversation events.
+
+## Write a comment
+
+| Type or do this | Result |
+| --- | --- |
+| `/` on a new line | Insert alerts, code, details, tables, tasks, dividers or emoji. |
+| `/saved-replies` | Insert an **Account settings → Saved replies** snippet. `%cursor%` places the caret. |
+| `@` or `@org/team` | Search collaborators, verified SSO group members or configured team aliases. |
+| `#` or `owner/repo#` | Find issues and pull requests by number or title. |
+| Paste a URL over text | Link the selection to an HTTP or HTTPS URL. |
+| Select, paste or drop a file | Attach it to a discussion or review. Retry or remove it while editing. |
+
+Use arrows to select, Enter or Tab to insert and Escape to dismiss.
+Suggestions insert Markdown links. Posting cross-repository shorthand binds a
+stable link when the author sees exactly one match. Older shorthand resolves
+with the reader's access.
+
+### Comment actions
+
+The conversation reader shares chronological comment, review and activity
+cards in bounded windows. The **…** menu offers Copy link, Copy Markdown,
+Edit and moderator Hide/Unhide on comments, reviews, inline threads and replies.
+
+Choose **Show comment** before copying hidden Markdown or editing it.
+Review version conflicts before saving. Escape dismisses menus. Return focus
+from moderation to the menu or hidden-comment disclosure.
+
+## Review a pull request
+
+- Choose eligible people or teams in **Reviewers**. Team rows show pending
+  requests or link to reviews. Both kinds use the same inbox.
+- Enable owner approval under **Settings → Branches**. Ready pull requests
+  request matching owners and notify them. The sidebar marks automatic requests.
+- Check pending approvals and the base commit's CODEOWNERS in the merge panel.
+  **Files changed** shows matching rules. On a file, **Code owners** uses
+  the displayed commit.
+
+[Review threads](../src/features/pull-requests/reviews/threads.tsx) keep one
+draft per selected line range. Only Cancel or successful posting removes it.
+Hidden panels pause reads and close menus. Editors and writes remain mounted
+until the discussion closes.
+
+[Rollups](../src/features/pull-requests/rollups/) use native counts and the
+captured source commit without per-row requests. They summarize checks and
+reviews. The merge panel determines eligibility.
+
+## Notifications
+
+The bell highlights unread mentions. Open the discussion or mark it read.
+Group-backed repositories require a current SSO grant. Administrators and
+organization owners configure aliases under **Settings → Team mentions**.
+
+**Manage filters** saves repository, organization, reason, type and author
+across sessions under current access. Clear one chip to keep other filters.
+**Clear filters** keeps the inbox state. Sidebar navigation wraps on phones.
+
+## Markdown rendering
+
+Use Streamdown 2.8.1 with the shared [Highlights backend](browsing.md#compare-or-edit-files).
+Static mode preserves unfinished syntax. Sanitize HTML, keep details, alerts,
+scoped references and relative paths, and show external images as links.
+
+- Load `@streamdown/mermaid` and Mermaid only for diagrams. Match the active theme.
+- Preserve the plugin's `shiki` spelling in names and dark CSS variables.
+  Highlights handles tokenization.
+- Use one code surface with language and copy controls, bordered table cells,
+  checkboxes and alert bars. Streamdown owns typography and footnotes.
+- Keep a stable Write/Preview header and minimum height. Use 1rem padding
+  in embedded previews and the wider page gutter in full file previews.
+
+[Back to the UI README](../README.md)

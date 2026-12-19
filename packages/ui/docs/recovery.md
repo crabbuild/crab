@@ -1,0 +1,183 @@
+# Recover drafts and uncertain submissions
+
+Keep the browser tab open. Saved work belongs to the original account and
+target in that tab. Export anything you need before closing it. **Discarding
+local data cannot cancel a server write.**
+
+```text
+Edit → save exact request and ID → send
+         │                         ├─ confirmed → clear matching record
+         │                         └─ reply lost → keep original request
+         └─ storage failed → keep input available, block new submission
+```
+
+A timeout, changed permission or late routing error can follow a successful
+write. Use the recovery control for that operation. Reload never authorizes
+automatic replay. Credential issuance has [separate rules](#credentials).
+
+## Request identity
+
+- Bind repository state to the catalog UUID. Pass the repository to
+  `useMutation` and `null` for account or organization commands.
+- Raw file, branch, upload, settings and release writers set
+  `X-Crab-Repository-Id` directly. Keep the original UUID on `repository_changed`.
+- Key the repository subtree by UUID. A reused owner/name must never inherit
+  an editor, queued command or draft.
+- Check the current sign-in, target and editor before accepting a response.
+  Ignore stale navigation, session refresh and secret display. Ignoring a
+  response cannot undo a server effect.
+
+## Issues and pull requests
+
+Open **Saved discussion drafts and submissions** above repository content,
+including after access loss. Export unreadable records before explicit discard.
+
+| State | What to do |
+| --- | --- |
+| Editable draft | Review restored template answers, milestone and metadata. Review changed PR commits explicitly. Fork drafts retain the original fork. |
+| Interrupted preparation without saved bytes | Resume editing. HTTP could not have started. |
+| Prepared request with no reply | Recover the locked body and request ID manually. Only confirmed rejection permits review and a new submission. |
+| Issue created with unfinished settings | Check the current type and project membership. Retry only missing settings against the created issue. |
+| Transferred issue | Export or discard remaining selections. Recovery cannot apply them to a moved target. |
+
+The header modal and full form share the account and repository record.
+**Create more** waits for confirmed creation and completion or explicit
+discard of remaining settings. Reload asks for review before retrying.
+
+For comments and state changes, **Retry original action** preserves the first
+intent across metadata refreshes and pull request tabs. Newer text stays
+unsent. State changes require an explicit rejection marker before release.
+Archiving keeps drafts available. Hidden responses cannot move the conversation.
+
+### Attachments
+
+Creation pages and the issue modal save the manifest with its Markdown
+placeholder. Restored uploads require the original file and a manual retry.
+Expired or collected IDs stay retired. Comment, edit and review drafts stay in memory.
+
+1. Keep the same in-memory owner through hashing, typing and acknowledgements.
+   Rotate it only after a successful durable reset, even when copying text.
+2. Replace a placeholder only on Ready for the current manifest and only
+   while that placeholder still exists.
+3. Wait for owned uploads before preparing a new command. Never change an
+   existing uncertain command.
+
+## Repository creation, imports and forks
+
+Save the destination, request ID and original fields before sending.
+Import tokens stay out of storage and exports. Re-enter them when needed.
+Changing the organization or job URL cannot redirect a saved request.
+
+| Import status | Available action |
+| --- | --- |
+| Unknown, timed out or denied | Keep the original. A missing status cannot authorize a different import. |
+| Queued, running, interrupted or failed, with a current ref map | Cancel to abandon the job and clean up server artifacts. |
+| Legacy digest only | Export the request and keep its status link for [offline inspection](../../../crates/crab-server/docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement). A Git upgrade cannot reconstruct the ref map. |
+| Server confirms `abandoned` | **Review a new import** archives the original locally. Submitting the new form allocates a fresh UUID. |
+
+### Import storage
+
+- Format 2 holds one current and one abandoned request within 288 KiB total.
+  Before another archive, export or discard the existing local copy.
+- Read format 1 without rewriting it. Explicit save or archive wraps the
+  unchanged body, account, organization and source UUID. Malformed or
+  unknown data blocks writes and remains exportable.
+- Clear only the matching current UUID on acknowledgement. Preserve newer
+  requests and the archive. Local removal leaves the server job, root and payloads intact.
+- Organization links open import status. Personal archives link to authenticated JSON.
+
+### Fork branch copy and update
+
+**Saved fork submission** allows retry or export after reload, changed refs or
+access loss. The Copy dialog links there. Failed cleanup keeps recovery available.
+
+- Save destination and upstream UUIDs, branch, tips and request ID before HTTP.
+  The server checks the captured upstream even after reparenting.
+- Reuse the ID for retry. Give a later update a new ID even when a branch
+  reset produces identical tips. Save no credentials.
+- Export unreadable records and discard only if the raw bytes still match.
+  A prior attempt might have committed.
+
+## Team, project and access changes
+
+**Saved team drafts** and **Saved project drafts** remain above route content
+after access loss. Export each record independently. Discard only matching
+bytes. Resume through the original UUID and revision. Drafts grant no access.
+
+| Change | Preserve on conflict or missing confirmation |
+| --- | --- |
+| Branch protection | Repository UUID, exact rules and expected version. Refresh shows current rules separately. Export or explicitly discard the locked proposal. |
+| Team access | Original organization, catalog revision and grants. Reload for comparison. Discard before starting a new edit. |
+| Member or OIDC group access | Account, repository and catalog revision. Inspect current membership or export after access loss. |
+| Projects | Keep the command provider above route loading. Retain the original account, target, version and payload through retry or cancellation. |
+
+### Identity groups
+
+Choose between syncing existing members and managed enrollment. Save consent
+separately from team name changes under the account, organization and team.
+
+- Freeze the ID, version, consent or unlink generation and request bytes.
+  Offer manual retry and export. Only a matching permanent `applied` or
+  `no_effect` response settles the change. There is no cancellation.
+- Keep the applied binding, revision and time visible during diagnostic
+  outages. Owners can inspect desired revisions, pending work and failures.
+  Unavailable diagnostics leave completion unknown.
+- **Retry saved projection** keeps the original group, generation and projection
+  revision. A superseded result settles only that attempt. Keep consent and
+  the original target unchanged.
+
+## Releases
+
+**Saved release work** allows recovery above repository routes after access
+loss. A server receipt cannot rediscover a discarded local ID.
+
+| Action | Recovery |
+| --- | --- |
+| **Save draft** or **Publish release** | Keep the ref and captured commit. Choose explicitly if the ref moved. Retry only the original ID and bytes. |
+| Edit a numbered release | Restore editable text only at the saved version. Keep the original version and exact conditional PATCH for comparison or export. |
+| **Compare current release** | Read current values without sending PATCH. Matching values cannot prove which earlier request succeeded. |
+
+Clear only matching records on success. Autosave checks the original bytes
+to protect newer edits. If saving fails, export the in-memory proposal before
+reload or close. Discard cannot stop a late PATCH.
+
+### Release assets
+
+1. Before HTTP, save each UUID, expected version, name, effective type,
+   size and SHA-256 in order. File bytes stay in memory.
+2. After reload, reselect the original files and retry explicitly. A mismatch
+   sends nothing. Keep the original positive version even if the release changed.
+3. After native preparation, writer details list unfinished IDs, names and
+   versions even without local storage. Cancel or remove using those exact
+   IDs and freshly reviewed negative versions, including before POST arrives.
+
+### Upload workers
+
+Both attachment and asset uploads hash serially in a same-origin module
+worker with WebCrypto. Cancel terminates the worker. Ignore late results.
+Manifests and exports exclude binary data, credentials, CSRF tokens and grant URLs.
+
+Digesting can hold several full buffers. Verify peak memory and cancellation
+with a 512 MiB release asset and the paired production build. Check production
+Content Security Policy there too. Mocked browser runs cannot establish those limits.
+
+## Credentials
+
+**Saved credential request** keeps one unresolved personal token request and
+one S3 key request per account in this tab. Save the public input, UUID and
+original sign-in before HTTP. Never replay issuance or retrieve a lost secret.
+
+- Copy the secret before leaving the form or changing sign-in. It exists
+  only in memory. The checkpoint remains until **Done** or explicit discard.
+- After signing in again to the same account, inspect or cancel/revoke using
+  the original request. Missing status cannot stop a delayed POST. Cancellation can.
+- Inventory lists unfinished IDs separately from active credentials. Use
+  **Cancel or revoke** on the exact ID even without a local record. Activation
+  can race the displayed state. No secret or original request needs reconstruction.
+- Missing inventory means uninitialized. Disabling the S3 listener blocks
+  new key issuance while preserving inspection, cancellation and revocation.
+
+You can export unreadable records outside profile settings. **Local discard
+does not revoke a credential.**
+
+[Back to the UI README](../README.md)

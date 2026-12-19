@@ -22,6 +22,8 @@ The checked ECS Fargate deployment profile is in [`ecs/`](ecs/), with the
 CloudFormation template, parameter example, static lint contract, and live-
 qualification boundary documented in [`ecs/README.md`](ecs/README.md).
 
+## Start the local stack
+
 From the repository root, choose an untracked working directory and create the
 synthetic gateway secret with mode `0600`:
 
@@ -68,6 +70,8 @@ docker compose -f crates/crab-s3-gateway/deploy/compose.yaml exec gateway \
   crab-s3-gateway --config /etc/crab/s3-gateway.toml --readiness-check
 ```
 
+## Connect a client
+
 Use any unchanged S3 client at `http://127.0.0.1:18080` with access key
 `gateway-qualification`, secret `gateway-qualification-secret`, region
 `us-east-1`, and path-style addressing. The management listener is bound only
@@ -78,6 +82,8 @@ To exercise the two-instance path locally, start `gateway-standby` alongside
 `127.0.0.1:18083`, and continue an upload through either endpoint. Each
 instance has its own disposable cache; RustFS-backed Crab metadata and staged
 multipart parts are the shared recovery boundary.
+
+## Check metrics
 
 Verify the private Prometheus endpoint after generating traffic:
 
@@ -101,68 +107,7 @@ Keep that runbook and the PrometheusRule from the same source revision.
 Provider-internal retries still require provider or load-balancer telemetry
 because gateway metrics count complete logical object-store operations.
 
-The checked CI qualification starts both gateway instances, creates a multipart
-session through the primary, uploads a valid non-final part, force-recreates the
-primary while the standby remains live, verifies the standby can list the
-durable part, uploads the final part and completes the object through the
-standby, then reads it through both instances and compares every assembled byte.
-RustFS retains the shared upload catalog and repository data; each gateway's
-scratch filesystem remains disposable. The `gateway-cache` and
-`gateway-cache-standby` volumes may warm their respective replacement
-processes but are not needed for correctness or recovery.
-It also sends a multi-chunk HMAC-signed SigV4 `PutObject`, verifies the decoded
-bytes and S3-compatible `Content-Encoding` metadata, then corrupts a chunk
-signature and proves no object was published.
-The packaged-image qualification additionally uses an unchanged AWS CLI with a
-configured temporary access-key/secret/session-token triple. Header-signed and
-presigned-query requests succeed, while a missing or wrong token returns
-`InvalidToken`; log and metric scans include the session credential material.
-It then validates and retains a 90-day `crab.s3-gateway-evidence` report
-bound to the exact source and image digest. The report includes the fixed check
-inventory, backend and client versions, fixture digest, request/byte/latency
-measurements, container resident working-set memory, disk usage, and terminal
-state, but no endpoint, repository, object, or credential identity. A 10,032-key
-deduplicated Xet namespace must traverse in eleven 1,000-key pages within two
-minutes and 125% of an equivalent direct RustFS traversal, remain byte-ordered
-and duplicate-free, resume a late prefix exactly, collapse delimiter subtrees,
-and write no Xet reconstruction scratch.
-It also registers one 8 MiB and one 64 MiB multipart part, requires each durable
-state record to stay within 64 KiB and their sizes to differ by at most 64 bytes,
-then aborts both uploads and proves their staged payloads are gone.
-The pinned Boto3 client additionally uploads a deterministic 512 MiB object as
-eight sequential 64 MiB parts, reads the complete object back, and reads a
-range crossing a persisted part boundary. Both reads are compared with the
-local SHA-256 fixture, and upload/full-read/range-read timings are retained
-without credentials or object names.
-Its byte-round-trip checks also cover empty and ordinary Git blobs, literal
-Crab/LFS pointer text, COPY, and small multipart completion. Given
-`--xet-fixture <local-source>`, it additionally verifies full, closed, open, and
-suffix Xet reads, conditions, full COPY, and multipart range copy against the
-SDK-published source selected by `--xet-key`. The packaged-image job supplies
-that source alongside the large LFS fixture.
-It separately initializes a native capsule-protocol repository through the
-gateway, adopts and publishes it through the CLI, repeats Boto3's byte and
-listing checks against that logical bucket, and retains `boto3-native-proof.json`.
-The native write soak also retains metrics and the last 100 warning/error records
-before process-restart qualification, so checkpoint failures remain diagnosable.
-S3-authored ordinary and LFS
-objects must then appear through a native Git clone; CLI Xet hydration and LFS
-pull must reproduce the source bytes. This keeps native-protocol qualification
-independent of the SDK fixture's legacy layout.
-The same packaged-image job runs an identity-free ecosystem matrix against the
-gateway: AWS CLI and Boto3 (including SigV4 presigning), DuckDB CLI and Python,
-LanceDB, Spark S3A, PyArrow, Pandas, Polars, fsspec/s3fs, Dask, MinIO,
-smart_open, awswrangler, PyIceberg, Delta Lake, Java AWS SDK v2, Go AWS SDK v2,
-and s3cmd. Each fixture performs the client's normal object, dataframe, or
-table-format write/read path and checks exact bytes, rows, aggregates, ranges,
-listings, snapshots, or transaction versions as appropriate. Dependency
-versions and per-client timings are retained in
-`crab.s3-gateway-ecosystem` evidence.
-Finally, it kills the gateway while RustFS holds one live part, one frozen part,
-and one eligible synthetic missing-session orphan. The replacement must remove
-the orphan and release its capacity within two completed maintenance scans while
-leaving both protected parts intact; explicit teardown must then reclaim those
-fixture payloads too.
+## Stop the stack
 
 Stop containers without deleting repository data:
 
@@ -180,6 +125,70 @@ docker compose -f crates/crab-s3-gateway/deploy/compose.yaml down --volumes
 Never use `down --volumes` for a production deployment or a stack whose RustFS
 volume contains data that must be retained.
 
+## What CI verifies
+
+The [packaged-image workflow](../../../.github/workflows/s3-gateway.yml)
+checks that uploads survive instance replacement. RustFS owns repository data
+and the upload catalog. Scratch files and gateway caches are disposable.
+
+```text
+Primary   → start upload → write non-final part → recreate primary
+Standby   → list durable part → upload final part → complete object
+Both      → read object → compare every byte
+```
+
+### Recovery and transfer checks
+
+| Test | Required result |
+| --- | --- |
+| Restart during cleanup | Remove the eligible missing-session orphan and release capacity within two completed scans. Preserve live and frozen parts until teardown. |
+| Multipart state | For 8 MiB and 64 MiB parts, each record stays within 64 KiB. Sizes differ by at most 64 bytes. Abort removes both payloads. |
+| Boto3 | Upload 512 MiB as eight sequential 64 MiB parts. Verify full and cross-part reads against the SHA-256 fixture. Record all three timings. |
+| Streaming SigV4 | Check decoded bytes and `Content-Encoding` for a multi-chunk PUT. A bad signature must prevent publication. |
+| AWS CLI | Test header and presigned requests with temporary credentials. Missing or incorrect session tokens return `InvalidToken`. Scan logs and metrics for credential material. |
+
+### Listing budget
+
+Traverse 10,032 deduplicated Xet keys in eleven pages of up to 1,000 keys.
+Stay within both two minutes and 125% of direct RustFS traversal time.
+
+- Preserve byte order without duplicates.
+- Resume a late prefix exactly and collapse delimiter subtrees.
+- Write no Xet reconstruction scratch.
+
+### Client coverage
+
+Boto3 checks empty and ordinary Git blobs, literal Crab/LFS pointer text,
+COPY and small multipart completion. The job supplies an SDK-published
+`--xet-fixture` and `--xet-key` alongside the large LFS fixture.
+
+- Compare full, closed, open and suffix Xet reads, conditions, full COPY
+  and multipart range copy with the source.
+- Initialize a separate native Capsule repository through the gateway.
+  Adopt and publish through the CLI. Repeat Boto3 byte and listing checks.
+- Clone through Git and verify S3-authored ordinary and LFS files. CLI Xet
+  hydration and LFS pull must reproduce the source bytes.
+
+The [ecosystem runner](#ecosystem-qualification-runner) checks each client's
+normal writes and reads, including rows, aggregates, ranges, listings,
+snapshots or transaction versions as applicable.
+
+| Area | Clients |
+| --- | --- |
+| Object storage | AWS CLI, Boto3 including presigning, MinIO, s3cmd, Java and Go AWS SDK v2 |
+| Dataframes and files | PyArrow, Pandas, Polars, fsspec/s3fs, Dask, smart_open, awswrangler |
+| Queries and tables | DuckDB CLI and Python, LanceDB, Spark S3A, PyIceberg, Delta Lake |
+
+### Evidence
+
+- Retain `crab.s3-gateway-evidence` for 90 days. Bind it to the exact source
+  and image digest. Record checks, versions, fixture digest, requests, bytes,
+  latency, resident working set, disk usage and terminal state.
+- Keep `boto3-native-proof.json` and the native soak metrics and last 100
+  warning/error records before restart.
+- Record dependency versions and timings per client in `crab.s3-gateway-ecosystem`.
+  Exclude endpoint, repository, object and credential identities from reports.
+
 ## Sustained-write qualification runner
 
 The repository includes a dependency-free signed-request workload runner for a
@@ -187,6 +196,7 @@ dedicated gateway, with an optional direct S3-compatible baseline. It sends
 deterministic 4 KiB `PutObject` requests from 16 concurrent writers, paginates
 the resulting keys, and records p50/p95 latency, throughput, failed requests,
 duplicate listing entries, missing acknowledged keys, and unexpected keys.
+
 It also retains complete time windows and compares the first and terminal
 cohorts so an acceptable aggregate cannot hide progressive degradation.
 Credentials are read only from the environment; they are never command-line
@@ -206,11 +216,15 @@ python3 -B crab/scripts/e2e/s3_gateway_workload.py \
 Use an isolated prefix and bucket for every run. Add `--baseline-endpoint` and
 `--baseline-bucket` plus the `S3_BASELINE_WORKLOAD_*` credentials when a direct
 transport comparison is useful. That baseline is not a substitute for direct
-Crab SDK committed-write evidence. The report is identity-free and the command
-returns nonzero on any failed request, lost acknowledged key, unexpected key,
-duplicate listing entry, terminal throughput below 80% of the startup cohort,
-or terminal p95 latency above 150% of startup. With a baseline it additionally
-requires at least 90% of baseline throughput and no more than 125% of its p95.
+Crab SDK committed-write evidence. The report excludes identities.
+
+The runner fails if no write succeeds, any request fails or listing results
+contain missing, unexpected or duplicate keys. It also checks these thresholds.
+
+| Comparison | Minimum throughput | Maximum p95 latency |
+| --- | --- | --- |
+| Last vs. first cohort on each endpoint | 80% | 150% |
+| Full gateway run vs. optional direct baseline | 90% | 125% |
 
 ## Ecosystem qualification runner
 

@@ -1,0 +1,163 @@
+# Browse a repository
+
+Use the section links to return to a list. Use the tabs beneath them to
+switch between open items in the same repository.
+
+## Navigation
+
+| Action | Result |
+| --- | --- |
+| Switch sections | Resume the last URL during this sign-in. Settings always opens at its entry page. Creation forms leave saved URLs alone. |
+| Select the current section | Return to its starting page. Datasets and Tables start at the last Git revision, then remember their own choices. |
+| Open a file | Code, Blame and Edit share a tab. A new line link wins over the saved position. |
+| Open an issue or pull request | Each has its own tab. Pull requests retain the selected subpage. |
+| Open a split, dataset file or table | Each opens a tab. Panels and snapshots update the current tab. |
+
+On section links, use Left/Right, Home or End to move focus and Enter to open.
+On phones, **Pulls** opens pull requests. **Repository files** opens the tree
+and path search. Use the parent link or **..** to go up.
+
+### Manage open items
+
+- **Find** with the magnifier or Alt+Shift+O. Combine path, revision, type,
+  number, title, split or table terms. Use ↑/↓, Enter or Escape.
+- **Open the menu** with right-click, long press or Shift+F10. The **…**
+  button acts on the selected tab.
+- **Pin** to group tabs on the left. Drag to the blue line or choose
+  **Move tab left** or **Move tab right** within a group.
+- **Close** an unpinned tab with ×, middle-click or Delete. The next tab
+  on the right takes focus, then the left. Back can reopen the URL.
+
+Closing other tabs or tabs to either side spares pins. **Close unpinned tabs**
+keeps only pins. **Close all tabs** includes pins. Editing a multiline field
+prompts for confirmation on close, even after undo.
+
+### What survives a refresh
+
+The URL selects the active view. Session storage keeps pins, order and positions
+for the current sign-in and browser tab. Without storage, the strip works in memory.
+
+| View | Saved state |
+| --- | --- |
+| All open items | Page position until closed. Background content and searchable titles load when visited. |
+| Files | Code or Preview, horizontal offset and tree expansion per commit. Refresh preserves tree scroll. Switching files reveals the active row. |
+| Grids and tables | Row and column offsets, schema and statistics scroll. Restoring a tab never runs SQL or downloads a snapshot. |
+
+Save edits before leaving. The layout excludes editor text, unsent comments
+and SQL. See [draft recovery](recovery.md) for editor-specific behavior.
+
+## File workspace
+
+```text
+Branch / path / Copy path                          Top
+Explorer   │ Code / Blame                      │ Symbols
+           │ Source                            │ Outline
+```
+
+[The workspace](../src/features/repository/files/workspace.tsx) measures
+the sticky navigation row. Keep toolbar borders separate from body borders
+and the resize gutter transparent. Breadcrumbs scroll independently of Copy path.
+
+- Use Primer light/dark colors, blue focus, neutral hover, thin borders and
+  6px corners. Joined actions keep their outline on hover.
+- Both panes start at 320px. Use 16px viewer gutters, 32px search fields
+  and rows, and 28px file actions. Both searches share the same input.
+- Keep headers reachable above the footer. Tablets retain the tree column.
+  Narrow panes stack Symbols below source. Phones put the tree above it.
+- Center both 3×24px grips in the viewport. Preserve 24px mouse and 44px
+  touch targets, tree scrollbar access and the pointer's grab offset.
+- Use layout offsets for Symbols to avoid fractional transforms. Keep short
+  panels compact and long outlines internally scrollable. Support arrow
+  resizing, double-click reset and pointer capture.
+
+### Find a symbol or a file
+
+| Tool | Scope |
+| --- | --- |
+| **Go to file** | Server search includes unopened directories. |
+| **Find in file tree** | Prepared paths in the [changed-file tree](https://trees.software/docs). |
+| **Filter by path** | Both the tree and displayed diffs. |
+| **Symbols** | Name matches in the current file, excluding strings and comments. No scope or overload resolution. |
+
+The explorer uses Pierre Trees' `complete` icons. The diff tree adds Git status,
+thread counts and expand/collapse actions beside **Changed files**.
+
+Symbol rows show kind, name and line. Choose a symbol to see definitions and
+references, then **All symbols** to return. Each preview highlights every
+occurrence on that line. Line and symbol links preserve horizontal scroll.
+
+### Compare or edit files
+
+[The diff toolbar](../src/features/repository/diff/workspace.tsx) applies
+Split/Unified, whitespace, viewed-file and theme choices across files.
+Below 900px, the stacked layout scrolls to the selected file and disables Split.
+
+- Commit and comparison diffs open Markdown in Preview. Pull request reviews
+  and thread links open raw lines so comments stay anchored.
+- Keep one filename header per file. Distinguish omitted text from binary
+  content and link to the blob at that revision.
+- Create and Edit share [CodeMirror](../src/features/repository/files/code-editor.tsx).
+  Filename and theme changes preserve selection, undo, indentation and drafts.
+- Preview resolves links relative to the draft directory. Cancelling the
+  shared commit review keeps the draft.
+
+Use one [Highlights](https://diffs.com/docs#highlights) backend per browser
+thread for source, diffs, symbol previews, Markdown and editors. Incremental
+UTF-16 changes update viewport decorations. WebAssembly requires `wasm-unsafe-eval`.
+
+## SQL workbench
+
+| Format | Browser read |
+| --- | --- |
+| CSV or TSV up to 50 MB | Detect a Unicode byte order mark, then try UTF-8, then Windows-1252. Only the query copy changes. |
+| Larger CSV or TSV | Stream UTF-8 over HTTP. Raw downloads keep the original bytes. |
+| JSON and Parquet | Stream over HTTP. |
+| Arrow and SQLite | Load in isolated memory. |
+
+The heading shows engine, format and encoding. CodeMirror owns completion
+and shortcuts inside the shared `InputGroup`. Align schema and result headers
+above the column filters. Use [shared controls](design.md) for charts and history.
+
+Explain preserves DuckDB diagram whitespace with horizontal scrolling.
+SQLite shows step columns. Failed or cancelled runs keep the last completed
+result's presentation mode.
+
+## Check repository navigation
+
+Run from `packages/ui/` with the [browser test setup](../README.md#checks).
+
+```sh
+npm run test:browser -- --grep \
+  'repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging|file tree'
+```
+
+For a live check, start a [local server](../../../crates/crab-server/docs/development.md)
+with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-listener).
+
+1. Open two files at different lines, filtered issues, pull requests on
+   **Files changed**, dataset splits and tables. Enter distinct drafts and SQL.
+2. At phone width, verify each URL, draft and tree. Reselect a section and use Back.
+3. After loading, focus, pin, drag in both groups and search tabs.
+   Check that these actions start no repository requests.
+4. Refresh on an issue. Verify order, pins and URL. Background files and
+   datasets should stay unloaded. Close other tabs and verify pins survive.
+
+## Check Iceberg Tables
+
+Run the mocked [Tables](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+suite with Arrow results and local DuckDB from `packages/ui/`.
+
+```sh
+npm run test:browser -- iceberg-tables.e2e.ts
+```
+
+For a live comparison, build the UI, then run
+`cargo build -p crab-server --locked --bins` from the repository root.
+
+1. Follow the [PyIceberg demo](../../../crates/crab-server/tests/demo_iceberg.py).
+2. Open `team/private` on `iceberg-demo` and inspect `demo.events`.
+3. Compare the server sample and local rows with PyIceberg before and after
+   selecting the first snapshot.
+4. Reload and verify the full commit and snapshot ID.
+
+[Back to the UI README](../README.md)

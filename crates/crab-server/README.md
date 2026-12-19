@@ -31,9 +31,11 @@ deploy. Historical runtime receipts do not qualify this implementation.
 | Downloads | Large file downloads, optionally through a CDN | [Downloads](docs/downloads.md) |
 
 With the [Hugging Face Hub listener](docs/huggingface.md) enabled, teams can
-upload and download models and datasets with `hf`. The [Crab CLI](../crab-cli/README.md)
-works independently with direct access to object storage. Direct access to
-Crab Server from the Crab CLI is planned.
+upload and download models and datasets with `hf`.
+
+For the CLI in this checkout, see [hosted sign-in](../crab-cli/README.md#sign-in-to-crab-server)
+and [server API coverage](docs/github-api.md#crab-cli-extensions). The CLI
+can also [access object storage directly](../crab-cli/docs/storage.md).
 
 ## How it works
 
@@ -155,7 +157,7 @@ The [reference index](docs/README.md) lists every page. Common starting points:
 Start with [AGENTS.md](AGENTS.md) for entry points, ownership, and invariants.
 The main path is `src/main.rs` → `src/cli/mod.rs` → `src/server/mod.rs` →
 request handlers. Publication continues into `crab-write`. The frontend lives
-in [`packages/ui`](../../packages/ui). [Source layout](docs/architecture.md#source-layout)
+in [`packages/ui`](../../packages/ui/README.md). [Source layout](docs/architecture.md#source-layout)
 lists the internal owners.
 
 Build the frontend before Rust checks. Focused HTTP authentication coverage:
