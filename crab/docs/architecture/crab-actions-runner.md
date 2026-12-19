@@ -1667,6 +1667,13 @@ released the charge. Repeating retirement returned the identical failure
 receipt. The paced task test hit the PID limit once at 494 children.
 Neither run left test containers or custom networks.
 
+A repeat on Linux ARM64 with the pre-v4 SDK fixture completed in 304.14
+seconds. The paced test reached the 1,024-task cgroup limit at 493
+children, observed one kernel refusal, acknowledged live output and
+retired the child after cancellation. The memory and output overflow
+cases also retired before the next allocation. Unpaced bursts and
+fleet-wide output storage remain unqualified.
+
 #### Fleet placement and disk contention
 
 The split-role qualification uses Crab's 10-second serving lease, default
@@ -1686,9 +1693,13 @@ scratch directory. Run one probe at a time.
 
 ```sh
 mkdir scratch
-TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --trials 3
 ```
 
+Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
+default is one trial. Repeated trials run serially and stop on the first
+failed test, missing I/O stall evidence, leftover container or changed
+network inventory. The probe never removes unfamiliar resources.
 The writer reuses 8 MiB and syncs 64 KiB per iteration with a 25 ms pause.
 The report measures the share of elapsed time when at least one task in
 the guest was stalled on I/O. Check the exit code, both node log seals,
@@ -1704,6 +1715,13 @@ I/O pressure respectively. Each routed and retired a job at capacity,
 streamed the next job, sealed both logs and verified the deleted generation
 after handoff. No containers or custom bridges remained. These were two
 nodes on one host using a local SQLite bucket.
+
+A three-trial repeat with the existing ARM64 Cellar 0.2.2 fleet fixture
+completed in 79.61, 91.28 and 88.34 seconds including the pressure
+writer. Guest I/O stalls occupied 28.8%, 14.0% and 17.2% of those
+intervals. Both nodes sealed their logs in each trial. The dedicated
+daemon had no remaining containers and the network IDs matched before
+and after each trial. This excludes whole-host loss and partitions.
 
 #### Recovery across two hosts
 
