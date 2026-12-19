@@ -1,11 +1,17 @@
 # Cloudflare CDN for private R2 repositories
 
-Use one dedicated private R2 bucket, one Worker on a custom hostname, and one
-Crab binding per repository. Xet objects are shared across a bucket, so anyone
-with this Worker's viewer token can read the bucket's immutable Xet objects.
-Keep bucket public access and its R2 development URL disabled. Crab uses
-separate R2 API credentials for writes and mutable metadata. The CDN binding
-is available in the direct CLI qualification build.
+Use a dedicated private R2 bucket and one Worker on a custom hostname
+per repository. Keep public access and the R2 development URL disabled.
+
+**A viewer token covers immutable Xet objects across the bucket.**
+Repositories sharing a bucket can share those objects.
+
+```text
+Immutable reads → Worker with viewer token → R2
+Metadata writes and mutable reads → native R2 API
+```
+
+Use the direct CLI qualification build for this CDN binding.
 
 ## Generate the deployment
 
@@ -26,11 +32,14 @@ node crab/deploy/cdn/cloudflare/setup.mjs \
 The setup generates a Wrangler configuration and a matching
 `[[cdn]]` snippet from the same R2 endpoint, bucket, repository prefix, and
 hostname. The Worker name and cache namespace are stable for those inputs.
+
 The generated deployment disables the Worker's development and preview URLs
 and keeps the viewer token in a private, Git-ignored file. Reuse the generated
 directory for redeployments. For jurisdictional R2 buckets, use the
 jurisdiction-specific endpoint and apply your required data residency policy
-to the Worker and cache. [R2 data location](https://developers.cloudflare.com/r2/reference/data-location/) · [Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/)
+to the Worker and cache.
+
+[R2 data location](https://developers.cloudflare.com/r2/reference/data-location/) · [Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/)
 
 ## Deploy the Worker
 
@@ -56,9 +65,12 @@ attachment is safe when the hostname already points to this Worker.
 If Browser Integrity Check blocks CLI requests, add a Configuration Rule
 scoped to the exact Worker hostname and set Browser Integrity Check to Off
 for that hostname. The Worker checks the viewer token before every cache
-lookup. On a range miss it fetches the exact interval from R2 and caches it at
+lookup.
+
+On a range miss it fetches the exact interval from R2 and caches it at
 the serving data center. Whole-object reads and individual ranges each have
-an 8 MiB transfer limit. [Worker Domains API](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/) · [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code) · [Configuration Rules](https://developers.cloudflare.com/rules/configuration-rules/settings/) · [Workers Cache API](https://developers.cloudflare.com/workers/reference/how-the-cache-works/#cache-api)
+an 8 MiB transfer limit.
+[Worker Domains API](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/) · [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code) · [Configuration Rules](https://developers.cloudflare.com/rules/configuration-rules/settings/) · [Workers Cache API](https://developers.cloudflare.com/workers/reference/how-the-cache-works/#cache-api)
 
 ## Configure and verify a client
 
@@ -73,6 +85,8 @@ For rotation, coordinate client updates with the Worker deploy. Replace
 `viewer-token` with a new private file containing 32 random bytes encoded
 as unpadded base64url, then repeat the deploy command.
 
+### Verify the read path
+
 In qualification builds, Git, capsule, LFS, and xorb reads get up to 30 seconds
 per attempt across range requests, verification, and any permitted native
 restart. Each edge request in these attempts gets up to 10 seconds. Both
@@ -83,6 +97,8 @@ Use a published Crab v2 repository with a root-authenticated sample and run
 native R2 and that requests for mutable data are denied. Use fresh client
 caches to verify a cache fill and a repeat hit. An invalid viewer token must
 receive HTTP 403 after warmup. [R2 credentials](https://crab.build/docs/cli/authentication/static-credentials#cloudflare-r2-example)
+
+### Roll back to direct reads
 
 To roll back a client to direct R2, remove its generated `[[cdn]]` block.
 For release evidence, use the [provider qualification guide](../../../docs/guides/provider-qualification.md).

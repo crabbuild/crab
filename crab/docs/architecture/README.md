@@ -7,6 +7,20 @@ The [crate map](../../../crates/AGENTS.md#code-map) describes which crate owns
 each operation and the [architecture checks](../../scripts/check-architecture-gates.py)
 enforce dependency boundaries.
 
+## Trace a repository read
+
+```text
+Browser → Crab Server → authorized repository view
+Direct CLI ───────────→ captured repository view
+                          ├─ Git objects → tree and history
+                          └─ File recipe → verified bytes
+```
+
+Start with [the captured metadata](../../../crates/crab-metadata/README.md)
+to see what stays fixed during a read. Then compare
+[Git object lookup](../../../crates/crab-remote-git/README.md) with
+[file reconstruction](../../../crates/crab-read/README.md).
+
 ## Documents
 
 | Document | Scope |
@@ -45,10 +59,14 @@ workflow syntax, repository documentation whitespace, and JSON evidence checks.
 Rust, VFS, browser, and web checks follow that job directly. `Required CI status`
 remains the final gate and rejects failed or cancelled checks, including preflight.
 
+### Which tests run
+
 Web source and content changes share one dependency installation, production
 build, and link check. Source changes also run TypeScript, ESLint, and Vitest;
 content-only changes retain their build and link checks. The workspace test job
-and the isolated Linux VFS job together run the full Rust suite. The VFS job
+and the isolated Linux VFS job together run the full Rust suite.
+
+The VFS job
 enables both FUSE and NFS and runs one fixture at a time with live diagnostics.
 The embedded frontend build typechecks the browser specs once for all four shards.
 
@@ -57,9 +75,13 @@ Every target still builds and qualifies its own runtime and the packaged targets
 run their own smoke checks. Releases and manual runs execute the full native
 suite on every target.
 
+### When CI saves build caches
+
 Architecture and native workflow jobs cache the external target directories
 used by Cargo. Static auth-helper and release-archive packaging checks share
 the architecture guardrail job. Cache mappings use paths relative to the workspace,
-as required by `Swatinem/rust-cache`. These jobs and the main Rust job restore caches on PRs
+as required by `Swatinem/rust-cache`.
+
+These jobs and the main Rust job restore caches on PRs
 but save them only on `main` and `crab-v2`, so per-PR entries do not evict the
 base-branch artifacts that other PRs can reuse. Cold builds still run every check.

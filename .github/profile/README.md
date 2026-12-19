@@ -1,58 +1,41 @@
 # Crab
 
-**Serverless Git for large files.**
+Crab Server hosts Git repositories in your own object storage. Teams can
+review changes, explore datasets and work with large files using Git and
+Git LFS. The server manages sign-in, repository permissions and publication.
 
-Crab is a Git remote helper for teams working with models, datasets, game
-assets, media, and other large files. Repositories live directly in cloud object
-storage such as S3, Google Cloud Storage, or Azure Blob Storage, with no servers,
-databases, or LFS endpoints to operate.
+[Website](https://crab.build) · [Documentation](https://crab.build/docs) ·
+[Source](https://github.com/crabbuild/crab)
 
-[Website](https://crab.build) · [Docs](https://crab.build/docs) ·
-[CLI docs](https://crab.build/docs/cli) ·
-[Desktop docs](https://crab.build/docs/desktop)
+## Choose a way to connect
 
-## Why Crab
-
-- **Bring your own bucket** — store repository data in cloud storage you control.
-- **Keep standard Git workflows** — clone, commit, push, branch, and review with
-  familiar Git commands.
-- **Upload less data** — content-defined chunking and deduplication send only
-  the pieces that changed.
-- **Hydrate on demand** — clone quickly with lightweight pointer files, then
-  materialize the large files you actually need.
-- **Use a desktop app when you want one** — browse repositories, preview files,
-  hydrate or dehydrate content, diff changes, and work over SSH.
-
-## Quick Start
-
-```bash
-curl -fsSL https://crab.build/install.sh | bash
-crab install --global
-
-cd my-project
-crab init --storage-provider s3 crab://my-bucket/my-repo
-crab setup
-crab ship -m "initial commit"
+```text
+Managed team   Git, browser or API → Crab Server → object storage
+Serverless     Git → git-remote-crab → object storage
 ```
 
-Crab supports S3, Google Cloud Storage, and Azure Blob Storage. Configure the
-matching cloud credentials first, then point Crab at the bucket or container
-where the repository should live.
+Both paths support S3, Google Cloud Storage and Azure Blob. The
+independent Crab CLI can access storage directly with provider credentials.
 
-## What We Build
+## Try Crab Server
 
-- **Crab CLI** — Rust command-line tool and `git-remote-crab` helper.
-- **Crab Desktop** — Electron app with a Rust sidecar for repository browsing,
-  previews, hydration controls, terminal workflows, and remote workspaces.
-- **Crab SDK** — Rust read-side library for repository, snapshot, prefetch, and
-  walk operations.
-- **Python bindings** — PyO3/maturin bindings for Python consumers.
-- **Docs and guides** — product docs, architecture notes, and workflow guides at
-  [crab.build/docs](https://crab.build/docs).
+From the root of a [Crab checkout](https://github.com/crabbuild/crab),
+start the local demo with Docker Compose v2.
 
-## Learn More
+```sh
+docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
+```
 
-- [Getting started](https://crab.build/docs/cli/getting-started)
-- [CLI command reference](https://crab.build/docs/cli/reference)
-- [Desktop app documentation](https://crab.build/docs/desktop)
-- [How Crab compares to Git LFS](https://crab.build/blog/crab-vs-git-lfs)
+Open [crab/hello](http://127.0.0.1:8788/crab/hello) and select a file.
+The demo trusts the local operator. Read the [deployment guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md)
+before giving other people access.
+
+## Explore the project
+
+| Goal | Start here |
+| --- | --- |
+| Host repositories for a team | [Crab Server](https://crab.build/docs/server) |
+| Use a serverless Git remote | [CLI guides](https://crab.build/docs/cli) |
+| Browse files and work over SSH | [Crab Desktop](https://github.com/crabbuild/crab/blob/main/packages/desktop/README.md) |
+| Build a Rust integration | [Rust SDK](https://crab.build/docs/sdk) |
+| Make a first change | [Contributor walkthrough](https://github.com/crabbuild/crab#development) |

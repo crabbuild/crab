@@ -1,19 +1,32 @@
-# Results lab: classification + forecasting
+# Results lab for classification and forecasting
 
-A dependency-free Python 3.10+ example with four real experiment configurations.
-Synthetic data, fixed seeds, actual fitting, separate train/validation/test data.
-No downloaded datasets or Python packages.
+Compare two model designs at two regularization strengths. The lab uses
+fixed seeds and synthetic training, validation and test data. You need
+Git, Crab and Python 3.10 or newer. No external packages are required.
+
+```text
+prepare ─┬─ train → evaluate → classification metrics
+         └─ forecast         → demand and residuals
+```
+
+## Run the lab
+
+[The driver](run-demo.py) uses `crab run` from Crab `2.0.0-alpha.1`.
+If you built the CLI from this checkout, [run the sweep manually](#run-the-sweep-manually).
+
+For an offline report, run the driver from this directory. Choose a new
+destination. The driver initializes Git, starts two workers and saves a
+comparison of all four runs.
 
 ```bash
 python3 run-demo.py --destination /path/to/new/results-lab
 ```
 
-The destination must not exist. The driver creates a local Git repository,
-queues linear and interaction-feature models at two regularization strengths,
-runs two workers, then freezes an immutable comparison. Open the created
-repository in Crab → **Data Workflows → Results**, select all four runs and set
-the linear/L2 0.001 run as baseline. Open `reports/results-lab.html` for the
-self-contained interactive report; it works offline.
+## Compare the runs
+
+1. Open the new repository in Crab Desktop and choose **Data Workflows → Results**.
+2. Select all four runs. Use the linear model with L2 set to `0.001` as your baseline.
+3. Open `reports/results-lab.html` for a self-contained offline view.
 
 | View | What to explore |
 | --- | --- |
@@ -23,13 +36,15 @@ self-contained interactive report; it works offline.
 | Decision lab | Move the threshold slider, choose a cohort, brush a score range; confusion matrices update per run |
 | Forecast | Demand, fitted forecast, residual bands and residuals; choose validation or test period |
 
-The four stages are `prepare → train → evaluate`, plus an independent
-`prepare → forecast` branch. Detailed chart declarations live in the top-level `plots` list; stage `plots`
-entries declare the generated paths. Model JSON files are declared artifacts. Effective
-parameters, metrics, templates, source data, logs and stage lineage are captured
-through the normal experiment/Results path.
+The top-level `plots` list in [crab.yaml](crab.yaml) defines the charts.
+Stage-level `plots` entries identify the generated paths. The model JSON
+files are artifacts. Results captures parameters, metrics, templates, source
+data, logs and stage lineage.
 
-To run the sweep yourself from a committed copy:
+## Run the sweep manually
+
+Start in a standalone copy of this directory with the files committed to
+Git. The last command should list four successful runs.
 
 ```bash
 crab data run --validate
@@ -38,8 +53,10 @@ crab exp start --jobs 2
 crab results list --json
 ```
 
-The driver also writes run IDs, the report ID, raw normalized charts and frozen
-run documents under `reports/`. `--crab /path/to/crab` selects a specific build.
+Only the driver exports the offline report, IDs, normalized charts and
+frozen runs to `reports/`. Use its `--crab /path/to/crab` option to select
+the executable.
+
 A remote is optional for local use. Configure one before publishing reports.
 
 ## Use your own visualization
@@ -47,46 +64,47 @@ A remote is optional for local use. Configure one before publishing reports.
 `templates/*.json` are ordinary Vega-Lite 5 specifications. Crab supplies
 `<DVC_METRIC_DATA>`, selected x/y, revision/grouping, labels and other supported
 DVC anchors. All source-row fields remain available to authored templates:
-`cohort`, `lower`, `upper`, `panel`, `actual`, `split`, and so on. Select one y
-field when each row represents one observation; selecting several y fields
-creates one long row per measure. JSON/YAML preserve auxiliary value types;
-CSV/TSV normalize numbers and empty cells, leaving other cells as text.
+`cohort`, `lower`, `upper`, `panel`, `actual`, `split`, and so on.
 
-Compose layers, facets and concatenated views; add bound parameters, filters,
-calculations and selections. Keep the data anchor at a shared parent rather
-than duplicating it in every child. These examples use documented Vega-Lite
-[composition](https://vega.github.io/vega-lite/docs/spec.html),
-[parameters](https://vega.github.io/vega-lite/docs/parameter.html), and
+| Task | How to build the view |
+| --- | --- |
+| Plot observations | Select one y field for one row per observation, or several for one row per measure. |
+| Preserve types | JSON and YAML retain auxiliary types. CSV and TSV normalize numbers and empty cells. Other cells remain text. |
+| Combine views | Put the data anchor on a shared parent. Layer, facet or concatenate the children. |
+| Link interactions | Simple compatible curves share a cursor automatically. Define selections and bound parameters for compound views. |
+| Describe the chart | Add a top-level `description` and describe meaningful marks. Use live expressions for changing values. |
+
+Generated brush targets stay interactive without adding empty screen-reader
+marks. See Vega-Lite [composition](https://vega.github.io/vega-lite/docs/spec.html),
+[parameters](https://vega.github.io/vega-lite/docs/parameter.html) and
 [selections](https://vega.github.io/vega-lite/docs/selection.html).
 
-Give compound views a top-level `description` and meaningful reference marks
-a description, including a live expression when their value changes. Generated
-brush hit regions remain interactive without adding empty screen-reader marks.
+**Offline limits.** The bundled renderer rejects external data, URLs and
+supplied JavaScript. Results limits runs, series, points and bytes.
+If dropping rows would change a diagnostic, Results rejects the view.
+Aggregate upstream or split the chart into smaller plots.
 
-Charts use the bundled offline renderer. External data/URLs and supplied
-JavaScript are refused. Results retains its existing run/series/point/byte
-budgets; statistical/compound views are refused when reducing rows would change
-their meaning. Aggregate upstream or split a large diagnostic into smaller
-plots. Automatic synchronized cursors apply to compatible simple curves;
-compound templates own their declared interactions.
+## Interpret the results
 
-## Interpretation
+| Output | What it measures |
+| --- | --- |
+| Customer labels | A nonlinear stochastic generator creates the example labels. |
+| Forecast bands | The trend can include weekly seasonality. Bands use 1.96 times the validation residual RMS. Test coverage can differ from 95%. |
+| Wilson intervals | Binomial sampling uncertainty within a run. They do not measure variation across training runs. |
+| Decision lab | Sliders filter saved predictions. The trained model and frozen metrics stay unchanged. |
+| Confusion matrix | Missing class pairs have zero counts. An empty selection shows no marks. |
 
-This is a visualization and workflow example, not a model recommendation.
-Customer labels come from a nonlinear stochastic generator. Forecasts fit a
-trend, optionally with weekly seasonality. Forecast bands use 1.96 times the
-validation residual RMS; they illustrate residual uncertainty and do not promise
-95% test coverage. Wilson intervals show binomial sampling uncertainty, not
-between-training-run uncertainty. Decision-lab controls explore retained test
-predictions; they do not retrain or change frozen metrics. Confusion matrices fill unobserved class pairs with explicit zero counts;
-all-empty selections show no marks. A captured benchmark manifest contains hashes of both datasets and the evaluator
-source, plus the two held-out split definitions.
+The benchmark manifest records hashes for both datasets and the evaluator
+source, along with the two held-out split definitions. This lab demonstrates
+the visualization workflow and makes no model recommendation.
 
 ## Native acceptance
 
-The packaged desktop qualification includes `results-complex.spec.ts`: execute
-four configurations through the native queue, interact with every plot group,
-restart with the selection and zoom intact, then publish and retrieve a report
-without working workflow/template files. The case captures 14 native screenshots.
-Compound views use the Results content width; wider authored layouts remain
-scrollable. Guide colors inherit the application theme.
+The packaged desktop test `results-complex.spec.ts` captures 14 screenshots.
+
+1. Queue all four configurations and interact with each plot group.
+2. Restart the app and verify that selection and zoom persist.
+3. Publish and retrieve a report without the workflow or template files.
+
+Compound views use the Results pane width. Wider layouts scroll, and
+guide colors follow the application theme.

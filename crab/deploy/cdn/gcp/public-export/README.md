@@ -5,6 +5,13 @@ Cloud CDN backend for approved, repository-local Git and LFS objects. The
 source bucket remains the native origin for Crab metadata and writes. The
 export preserves the source repository prefix and its immutable object paths.
 
+```text
+Private source → approved inventory → separate export bucket
+Public reader  → Cloud Armor → Cloud CDN → approved objects
+```
+
+## Review what becomes public
+
 With the default `enable_public_delivery = false`, the export bucket enforces
 public access prevention and the HTTPS forwarding rule is absent. The writer
 service account has object creation and read permissions for the immutable
@@ -16,10 +23,14 @@ object metadata directly from GCS. The bucket-scoped custom role grants
 `storage.objects.get`. It has no list or write permission. The qualification
 project must permit that disclosure. [Cloud Storage public access](https://docs.cloud.google.com/storage/docs/access-control/making-data-public) · [Cloud Storage versioning](https://docs.cloud.google.com/storage/docs/object-versioning)
 
+### How Cloud Armor filters requests
+
 Cloud Armor checks the exact configured hostname, HTTPS GET method, empty
 query, canonical immutable key and hash fanout before serving cached data.
 All other requests are denied. The distribution preserves raw bytes.
 [Cloud Armor edge policies](https://docs.cloud.google.com/armor/docs/security-policy-overview) · [Cloud CDN backend bucket](https://docs.cloud.google.com/cdn/docs/setting-up-cdn-with-bucket)
+
+## Publish the approved inventory
 
 1. Apply the module in an isolated qualification project with public delivery
    disabled. Specify a new `bucket_name`, the live `source_origin`, the
@@ -64,6 +75,11 @@ All other requests are denied. The distribution preserves raw bytes.
    `export_origin` set to `export_origin`, and the fixture's `base_url` and
    repository prefix after qualification. In `publication`, set the
    absolute receipt `path` and publisher-reported `sha256`.
+
+## Check the Terraform plan locally
+
+Run from the repository root with Terraform and the Python environment
+from step 2, including `google-cloud-storage==3.17.1`.
 
 Run local plan checks without creating cloud resources.
 

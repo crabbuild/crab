@@ -2,26 +2,39 @@
 
 The [public export fixture](public-export/README.md) uses a separate Front Door distribution and Blob account.
 
-This Bicep template targets a dedicated resource group in the Azure public
-cloud. The request path is Crab → classic Standard API Management (APIM) →
-Front Door Premium → private Blob container.
+Use a dedicated resource group in Azure public cloud. The private path
+checks the token before serving even a cached response.
+
+```text
+Crab → API Management (APIM) → Front Door Premium
+                                     ↓ cache miss
+                                Private Blob container
+```
 
 APIM validates the Crab issuer's short-lived RS256 token on each GET before
 forwarding any request to the cache. The token authorizes one physical key
-family in the fixture repository. APIM sends the exact approved path to a
+family in the fixture repository.
+
+APIM sends the exact approved path to a
 fixed HTTPS backend, strips viewer credentials, and streams the response with
 `Cache-Control: private, no-store`. Front Door WAF blocks direct connections
-outside the APIM instance's exclusive socket addresses. The Front Door
+outside the APIM instance's exclusive socket addresses.
+
+The Front Door
 system-assigned identity has Blob Data Reader on the fixture container.
 
 Use a Crab build with `--features provider-cdn-qualification` for live tests.
 Default builds serve reads from the authorized native origin.
 
+## Choose a scope
+
 The default profile covers repository-local Git and LFS objects. Setting
 `protectedViewSuffix` pins APIM viewer authorization to one materialized
 v2 view and its view-local Xet families. The hierarchical namespace
 supports the reference issuer's directory-scoped user delegation
-SAS for native Blob operations. Blob anonymous access and Shared Key access
+SAS for native Blob operations.
+
+Blob anonymous access and Shared Key access
 are disabled. The Blob endpoint remains reachable by authorized native
 clients. Microsoft lists managed-identity origin authentication as preview.
 Qualify its behavior in the test subscription before relying on it.

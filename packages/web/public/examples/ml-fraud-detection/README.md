@@ -1,30 +1,53 @@
 # Crab ML fraud-detection example
 
-This dependency-free Python 3 example exercises a four-stage Crab workflow:
+Run this four-stage workflow with Git, the current Crab CLI and Python 3.
+It uses the Python standard library and can run entirely locally.
 
 ```text
-transactions.csv -> raw.csv -> features.csv -> fraud-model.pkl -> metrics + plot
+transactions.csv → ingest → raw.csv
+                             ↓
+                          features → features.csv
+                                          ↓
+                                        train → fraud-model.pkl
+                                                     ↓
+                                                  evaluate
+                                                     ↓
+                                               metrics + plot
 ```
 
-Run it from this directory in a Git repository with the `crab` CLI installed:
+## Validate and run
+
+Use a standalone copy of this directory and initialize Git there if needed.
+Check that [the workflow](crab.yaml) shows four stages.
+
+These commands use the CLI built from this checkout. With Crab
+`2.0.0-alpha.1`, use `crab run` for `crab data run` and `crab workflow`
+for `crab data workflow` throughout this example.
 
 ```bash
 git init
 crab data run --validate
 crab data workflow dag
 crab data run --parallelism 2 --json
+```
+
+## Inspect the result
+
+Load the pickle model only if you trust its source and contents.
+
+```bash
 crab data workflow status --json
 crab metrics show
 crab plots show --json
 python3 src/smoke_model.py
 python3 src/check_quality_gate.py
+```
+
+## Verify cache reuse
+
+```bash
 crab data run --parallelism 2 --json
 ```
 
-The final run should report a cache hit for all four stages. No Python packages
-outside the standard library are required. A Crab remote is optional for these
-local commands; configure one before using remote cache, experiment sharing, or
-clean-client examples from the accompanying guides.
-
-The model uses Python pickle to match the artifact examples. Load pickle files
-only when their source and content identity are trusted.
+Expect cache hits for all four stages. Configure a remote before trying
+remote cache, experiment sharing or a clean-client run.

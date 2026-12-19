@@ -5,20 +5,38 @@ Front Door Premium distribution for one repository's approved Git and LFS
 objects. The distribution maps its only viewer route to the dedicated
 container. It preserves the repository prefix and exact object bytes.
 
+```text
+Private source → approved Git and LFS objects → export container
+                                                   ↑
+Public reader → Front Door Premium ─────────────────┘
+```
+
+## Review what becomes public
+
 The default deployment disables public Blob access and the viewer route.
 The route and public origin access share a gate for explicit activation,
 a separate source account in Azure public cloud, a canonical repository
-prefix, and the approved inventory SHA-256. The prefix limit is 64 characters
+prefix, and the approved inventory SHA-256.
+
+The prefix limit is 64 characters
 so the escaped WAF expressions fit Azure's limits. The storage account uses
 hierarchical namespaces, disables shared-key access, and has no retained
-soft deletes. [Azure WAF custom rules](https://learn.microsoft.com/en-us/azure/web-application-firewall/afds/waf-front-door-custom-rules) · [Front Door limits](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits#azure-front-door-limits)
+soft deletes.
+[Azure WAF custom rules](https://learn.microsoft.com/en-us/azure/web-application-firewall/afds/waf-front-door-custom-rules) · [Front Door limits](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/azure-subscription-service-limits#azure-front-door-limits)
+
+### What anonymous viewers can read
 
 When enabled, anonymous callers can read the approved blobs directly.
 `Blob` access exposes individual blobs without allowing container listing.
 The separate export account limits the scope of that disclosure. Front Door
-requires HTTPS on its default hostname. The attached WAF checks GET, an empty
+requires HTTPS on its default hostname.
+
+The attached WAF checks GET, an empty
 query, the exact immutable key and matching hash fanout on cache hits and
-misses. [Azure anonymous Blob access](https://learn.microsoft.com/en-us/azure/storage/blobs/anonymous-read-access-configure) · [Blob snapshots and hierarchical namespaces](https://learn.microsoft.com/en-us/azure/storage/blobs/snapshots-overview)
+misses.
+[Azure anonymous Blob access](https://learn.microsoft.com/en-us/azure/storage/blobs/anonymous-read-access-configure) · [Blob snapshots and hierarchical namespaces](https://learn.microsoft.com/en-us/azure/storage/blobs/snapshots-overview)
+
+## Publish the approved inventory
 
 1. Deploy in a dedicated resource group with `enablePublicDelivery = false`.
    Supply the live `sourceOrigin`, `repositoryPrefix`, a new export account and
@@ -67,10 +85,13 @@ misses. [Azure anonymous Blob access](https://learn.microsoft.com/en-us/azure/st
    In `publication`, set the absolute receipt `path` and publisher-reported
    `sha256`.
 
+## Check the template locally
+
 Compile and inspect the ARM template without provisioning resources.
 
 ```sh
-bicep build crab/deploy/cdn/azure/public-export/main.bicep --outfile /tmp/crab-azure-public.json
-python3 crab/deploy/cdn/azure/public-export/tests/check_fixture.py /tmp/crab-azure-public.json
+cdn_arm=$(mktemp -d)
+bicep build crab/deploy/cdn/azure/public-export/main.bicep --outfile "$cdn_arm/fixture.json"
+python3 crab/deploy/cdn/azure/public-export/tests/check_fixture.py "$cdn_arm/fixture.json"
 python3 crab/deploy/cdn/azure/public-export/test_publish_export.py
 ```
