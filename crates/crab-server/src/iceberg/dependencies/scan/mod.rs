@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -36,6 +36,10 @@ use super::{
 // DataFusion consumes one frame at a time. Bound total I/O separately
 // from the resident frame and decompression limits.
 const MAX_READ: u64 = 1 << 30;
+// Only distributed scalar scans can spend the larger streaming allowance.
+// Neither a local fallback nor the two sides of a join inherit it.
+const SCALAR_READ: u64 = 2 << 30;
+const MAX_DELETES: u64 = 1_000_000;
 const MAX_REQUESTS: u64 = 16_384;
 const MAX_EXPANDED: u64 = 64 << 20;
 
@@ -43,17 +47,16 @@ const MAX_EXPANDED: u64 = 64 << 20;
 pub(super) struct Budget {
     bytes: AtomicU64,
     requests: AtomicU64,
-    scanning: AtomicBool,
+    scan_limit: AtomicU64,
 }
 
 impl Budget {
     pub(super) fn charge(&self, len: u64) -> Result<(), CatalogError> {
         // Delete validation can retain data across files. It keeps its
         // smaller limit until masks are finalized and streaming begins.
-        let (limit, requests) = if self.scanning.load(Ordering::Relaxed) {
-            (MAX_READ, MAX_REQUESTS)
-        } else {
-            (MAX_TRANSFER as u64, 2048)
+        let (limit, requests) = match self.scan_limit.load(Ordering::Relaxed) {
+            0 => (MAX_TRANSFER as u64, 2048),
+            bytes => (bytes, MAX_REQUESTS),
         };
         if self.requests.fetch_add(1, Ordering::Relaxed) >= requests
             || len > limit
@@ -243,7 +246,7 @@ struct File {
     path: String,
     source: Arc<Source>,
     rows: u64,
-    deleted: Vec<u64>,
+    deleted: roaring::RoaringTreemap,
 }
 
 struct Open {
@@ -379,7 +382,7 @@ impl Planner {
                 path,
                 source: Arc::new(source),
                 rows: file.claim.rows,
-                deleted: Vec::new(),
+                deleted: Default::default(),
             });
         }
         Ok(())
@@ -460,7 +463,7 @@ pub(in crate::iceberg) async fn plan_scan(
                 deletes = deletes.saturating_add(vector.cardinality)
             }
         }
-        if deletes > u64::from(MAX_ROWS) {
+        if deletes > MAX_DELETES {
             return Err(unsupported("Query exceeds the delete row budget"));
         }
         let mut verified = lineage::Verifier::new(
@@ -473,19 +476,21 @@ pub(in crate::iceberg) async fn plan_scan(
             .check(repository, layout, &root, &live, upper)
             .await?;
         let masks = deletes::State::new(snapshot, &live, &verified, &root)?.masks();
+        // One equality key may match millions of rows. Keep the bitmap
+        // compressed until writing the bounded frame for a selected group.
         for (path, deleted) in masks {
             let (source, claim, _) = verified.data_source(&path)?;
             files.push(File {
                 path,
                 source,
                 rows: claim.rows,
-                deleted: deleted.into_iter().collect(),
+                deleted,
             });
         }
     } else {
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
-    budget.scanning.store(true, Ordering::Relaxed);
+    budget.scan_limit.store(MAX_READ, Ordering::Relaxed);
     Ok(Scan {
         files,
         projection,
@@ -507,6 +512,15 @@ const PARALLEL: usize = 4;
 // manifests. Delete masks and split generations need independent verification.
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::iceberg) struct Page(Vec<(String, u64, u64)>);
+
+impl Page {
+    pub(in crate::iceberg) fn large(&self) -> bool {
+        self.0
+            .iter()
+            .fold(0u64, |sum, (_, size, _)| sum.saturating_add(*size))
+            > MAX_READ
+    }
+}
 
 impl Scan {
     pub(in crate::iceberg) fn pages(&self, slots: &[usize], count: usize) -> Vec<Page> {
@@ -538,7 +552,7 @@ impl Scan {
             prefetch: plan.prefetch,
             ..Default::default()
         };
-        scan.budget.scanning.store(true, Ordering::Relaxed);
+        scan.budget.scan_limit.store(SCALAR_READ, Ordering::Relaxed);
         for (path, size, rows) in page.0 {
             let object = key(repository, layout, &root, &path)?;
             let mut source = Source::new(layout.store(), object, size);
@@ -547,7 +561,7 @@ impl Scan {
                 path,
                 source: Arc::new(source),
                 rows,
-                deleted: Vec::new(),
+                deleted: Default::default(),
             });
         }
         scan.metrics.files = scan.files.len();
@@ -637,7 +651,7 @@ impl Scan {
             hash.update(file.path.as_bytes());
             hash.update(&file.source.size.to_le_bytes());
             hash.update(&file.rows.to_le_bytes());
-            hash.update(&(file.deleted.len() as u64).to_le_bytes());
+            hash.update(&file.deleted.len().to_le_bytes());
             for pos in &file.deleted {
                 hash.update(&pos.to_le_bytes());
             }
@@ -646,7 +660,16 @@ impl Scan {
 
     // Apply the assignment only after delete validation. Retain the same
     // path order within each split for stable reads and file-relative masks.
-    pub(in crate::iceberg) fn partition(&mut self, index: usize, count: usize, slots: Vec<usize>) {
+    pub(in crate::iceberg) fn partition(
+        &mut self,
+        index: usize,
+        count: usize,
+        slots: Vec<usize>,
+        scalar: bool,
+    ) {
+        if scalar {
+            self.budget.scan_limit.store(SCALAR_READ, Ordering::Relaxed);
+        }
         self.max_rows /= count as u64;
         if let Some(open) = &mut self.cursors[0].open {
             open.groups = open
@@ -710,8 +733,10 @@ impl Scan {
             let mut window = Vec::new();
             let mut size = 0;
             while let Some(group) = open.groups.as_slice().first() {
-                let start = file.deleted.partition_point(|i| *i < group.rows.start);
-                let end = file.deleted.partition_point(|i| *i < group.rows.end);
+                let deleted = file.deleted.range_cardinality(group.rows.clone());
+                if deleted > (MAX_TRANSFER / 4) as u64 {
+                    return Err(unsupported("Query exceeds the delete mask frame budget"));
+                }
                 let header = if open.footer.is_empty() {
                     16
                 } else {
@@ -721,7 +746,7 @@ impl Scan {
                 let length = group
                     .columns
                     .iter()
-                    .try_fold(header + (end - start) * 4, |n, r| {
+                    .try_fold(header + deleted as usize * 4, |n, r| {
                         n.checked_add(12)?
                             .checked_add(usize::try_from(r.end - r.start).ok()?)
                     })
@@ -733,7 +758,10 @@ impl Scan {
                 {
                     break;
                 }
-                if length > MAX_TRANSFER || self.transferred + length as u64 + 4 > MAX_READ {
+                if length > MAX_TRANSFER
+                    || self.transferred + length as u64 + 4
+                        > self.budget.scan_limit.load(Ordering::Relaxed)
+                {
                     return Err(limit());
                 }
                 let group = open.groups.next().ok_or_else(limit)?;
@@ -754,7 +782,7 @@ impl Scan {
                 self.metrics.selected_groups += 1;
                 self.metrics.selected_rows += count;
                 self.metrics.peak_group_bytes = self.metrics.peak_group_bytes.max(length);
-                window.push((group, start..end, std::mem::take(&mut open.footer), length));
+                window.push((group, deleted, std::mem::take(&mut open.footer), length));
             }
             self.metrics.prefetched_groups += window.len() - 1;
             self.metrics.peak_window_bytes = self.metrics.peak_window_bytes.max(size);
@@ -795,10 +823,14 @@ impl Scan {
                     bytes.extend_from_slice(&footer);
                 }
                 bytes.extend_from_slice(&group.index.to_le_bytes());
-                bytes.extend_from_slice(&(deleted.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&(deleted as u32).to_le_bytes());
                 // Positions in the source file include any skipped groups.
-                for pos in &file.deleted[deleted] {
-                    bytes.extend_from_slice(&((*pos - group.rows.start) as u32).to_le_bytes());
+                if deleted != 0 {
+                    let mut offsets = file.deleted.iter();
+                    offsets.advance_to(group.rows.start);
+                    for pos in offsets.take(deleted as usize) {
+                        bytes.extend_from_slice(&((pos - group.rows.start) as u32).to_le_bytes());
+                    }
                 }
                 for range in group.columns {
                     let chunk = chunks
@@ -834,7 +866,7 @@ async fn prefetch_overlaps_four_ranges_and_delivers_in_order() {
         path: path.to_string(),
         source: Arc::new(Source::new(&store, path, 5)),
         rows: 5,
-        deleted: Vec::new(),
+        deleted: Default::default(),
     };
     let mut scan = Scan {
         files: vec![file],
@@ -842,6 +874,7 @@ async fn prefetch_overlaps_four_ranges_and_delivers_in_order() {
         max_rows: 5,
         ..Default::default()
     };
+    scan.budget.scan_limit.store(MAX_READ, Ordering::Relaxed);
     scan.cursors[0].open = Some(Open {
         groups: (0..5u64)
             .map(|i| Group {

@@ -80,8 +80,10 @@ impl Workload {
 
     pub(super) fn assign(&self, prepared: &mut Prepared, index: usize, count: usize) {
         let layout = self.layout(count);
+        let scalar =
+            matches!(prepared.plan.plans.as_slice(), [p] if p.additive && p.exchange.is_none());
         for (input, slots) in prepared.inputs.iter_mut().zip(layout.slots) {
-            input.scan.partition(index, count, slots);
+            input.scan.partition(index, count, slots, scalar);
         }
     }
 
