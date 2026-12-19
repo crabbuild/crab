@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use crab_metadata::iceberg_avro::ParseResult;
 use crab_storage::{Store, StoreLayout};
@@ -29,7 +30,7 @@ use super::{
     CatalogError, TableMetadata, check_snapshot, deletes, key, lineage,
     manifest_cache::Index,
     physical, scan_manifests,
-    source::Source,
+    source::{Source, Validator},
     tree,
 };
 
@@ -298,7 +299,6 @@ pub(in crate::iceberg) struct Scan {
     cursors: [Cursor; 2],
     transferred: u64,
     prefetch: bool,
-    data_only: bool,
     metrics: Metrics,
 }
 
@@ -497,7 +497,6 @@ pub(in crate::iceberg) async fn plan_scan(
         budget,
         max_rows,
         prefetch: plan.prefetch,
-        data_only: index.is_empty(),
         metrics,
         ..Default::default()
     })
@@ -508,30 +507,62 @@ pub(in crate::iceberg) async fn plan_scan(
 const WINDOW: usize = 2 << 20;
 const PARALLEL: usize = 4;
 
-// Only data-only whole-file assignments can be rebuilt without reopening
-// manifests. Delete masks and split generations need independent verification.
+pub(in crate::iceberg) const PAGE_BYTES: usize = 1 << 20;
+
+#[derive(Serialize, Deserialize)]
+struct Assignment {
+    path: String,
+    size: u64,
+    rows: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    mask: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validator: Option<Validator>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
-pub(in crate::iceberg) struct Page(Vec<(String, u64, u64)>);
+pub(in crate::iceberg) struct Page(Vec<Assignment>);
 
 impl Page {
     pub(in crate::iceberg) fn large(&self) -> bool {
         self.0
             .iter()
-            .fold(0u64, |sum, (_, size, _)| sum.saturating_add(*size))
+            .fold(0u64, |sum, f| sum.saturating_add(f.size))
             > MAX_READ
     }
 }
 
 impl Scan {
     pub(in crate::iceberg) fn pages(&self, slots: &[usize], count: usize) -> Vec<Page> {
-        if !self.data_only || self.cursors[0].open.is_some() || slots.len() != self.files.len() {
+        if self.cursors[0].open.is_some() || slots.len() != self.files.len() {
             return Vec::new();
         }
         let mut pages: Vec<_> = (0..count).map(|_| Page::default()).collect();
+        let mut remaining = vec![PAGE_BYTES; count];
         for (file, &slot) in self.files.iter().zip(slots) {
-            pages[slot]
-                .0
-                .push((file.path.clone(), file.source.size, file.rows));
+            let Ok(validator) = file.source.validator() else {
+                return Vec::new();
+            };
+            // Bound allocation before serializing dense masks. The scheduler
+            // checks the complete JSON frame before committing any digest.
+            let mut mask = Vec::new();
+            if !file.deleted.is_empty() {
+                let size = file.deleted.serialized_size().div_ceil(3) * 4;
+                let Some(left) = remaining[slot].checked_sub(size) else {
+                    return Vec::new();
+                };
+                remaining[slot] = left;
+                if file.deleted.serialize_into(&mut mask).is_err() {
+                    return Vec::new();
+                }
+            }
+            pages[slot].0.push(Assignment {
+                path: file.path.clone(),
+                size: file.source.size,
+                rows: file.rows,
+                mask: STANDARD.encode(mask),
+                validator,
+            });
         }
         pages
     }
@@ -552,20 +583,53 @@ impl Scan {
             prefetch: plan.prefetch,
             ..Default::default()
         };
-        scan.budget.scan_limit.store(SCALAR_READ, Ordering::Relaxed);
-        for (path, size, rows) in page.0 {
+        let limit = if plan.exchange.is_some() {
+            MAX_READ
+        } else {
+            SCALAR_READ
+        };
+        scan.budget.scan_limit.store(limit, Ordering::Relaxed);
+        for Assignment {
+            path,
+            size,
+            rows,
+            mask,
+            validator,
+        } in page.0
+        {
             let object = key(repository, layout, &root, &path)?;
             let mut source = Source::new(layout.store(), object, size);
             source.scan = Some(scan.budget.clone());
+            if let Some(validator) = validator {
+                source.pin(validator)?;
+            }
+            let deleted = if mask.is_empty() {
+                Default::default()
+            } else {
+                let invalid = || unsupported("Invalid Iceberg delete assignment");
+                let data = STANDARD.decode(mask).map_err(|_| invalid())?;
+                let mut input = data.as_slice();
+                let bitmap =
+                    roaring::RoaringTreemap::deserialize_from(&mut input).map_err(|_| invalid())?;
+                if !input.is_empty() || bitmap.max().is_some_and(|pos| pos >= rows) {
+                    return Err(invalid());
+                }
+                bitmap
+            };
             scan.files.push(File {
                 path,
                 source: Arc::new(source),
                 rows,
-                deleted: Default::default(),
+                deleted,
             });
         }
         scan.metrics.files = scan.files.len();
         Ok(scan)
+    }
+
+    pub(in crate::iceberg) fn background_limit(&self, count: usize) {
+        let limit = (24u64 << 30).min((128u64 << 30) / count as u64);
+        self.budget.scan_limit.store(limit, Ordering::Relaxed);
     }
 
     pub(in crate::iceberg) fn restrict(
@@ -638,17 +702,17 @@ impl Scan {
     }
 
     pub(in crate::iceberg) fn fingerprint(&self, hash: &mut blake3::Hasher) {
-        if let (Some(open), [file]) = (&self.cursors[0].open, self.files.as_slice()) {
+        if let Some(open) = &self.cursors[0].open {
             // Whole-file reads may lack a provider validator. Larger files
             // must bind every range on every peer to the same generation.
             hash.update(blake3::hash(&open.tail).as_bytes());
             hash.update(blake3::hash(&open.footer).as_bytes());
-            file.source.fingerprint(hash);
         }
         hash.update(&(self.files.len() as u64).to_le_bytes());
         for file in &self.files {
             hash.update(&(file.path.len() as u64).to_le_bytes());
             hash.update(file.path.as_bytes());
+            file.source.fingerprint(hash);
             hash.update(&file.source.size.to_le_bytes());
             hash.update(&file.rows.to_le_bytes());
             hash.update(&file.deleted.len().to_le_bytes());

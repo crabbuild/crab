@@ -697,15 +697,20 @@ async fn concurrent_claims_keep_pins_when_a_retry_rejoins_a_full_pool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease() {
+async fn map_barrier_routes_and_reclaims_buckets_only_under_the_winning_lease() {
     use crate::{
         app,
         auth::Identity,
         cells::repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Select},
-        iceberg::query::change,
+        iceberg::{query::change, scheduler::shuffle},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let h = Harness::with_ci_key("iceberg-checkpoints").await;
+    let provider = std::sync::Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let h = Harness::with_ci_key_store(
+        "iceberg-checkpoints",
+        crab_storage::Store::new(provider.clone()),
+    )
+    .await;
     let repo = h
         .server
         .repositories
@@ -727,6 +732,7 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     .await
     .unwrap();
     apply(Action::Start(Job {
+        background: false,
         actor: Identity {
             issuer: "test".into(),
             subject: "actor".into(),
@@ -736,7 +742,7 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         placement: 1,
         request: "{}".into(),
         commit: "pin".into(),
-        partitions: 2,
+        partitions: 3,
         exchange: Some("e".repeat(64)),
         pages: Vec::new(),
         fingerprint: "a".repeat(64),
@@ -744,25 +750,44 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     .await
     .unwrap();
     let done = |slot, buckets| Action::Complete {
+        spill: None,
         slot,
         buckets,
         metrics: "[]".into(),
     };
-    let small = vec![STANDARD.encode(b"first"), STANDARD.encode(b"second")];
+    let small = vec![
+        STANDARD.encode(b"first"),
+        STANDARD.encode(b"second"),
+        STANDARD.encode(b"third"),
+    ];
     let large = vec![
         STANDARD.encode(vec![1; MAX_PART]),
         STANDARD.encode(vec![2; MAX_PART]),
+        STANDARD.encode(vec![3; MAX_PART]),
     ];
     apply(done(0, small.clone())).await.unwrap();
-    assert!(apply(done(2, vec![small[0].clone()])).await.is_err());
+    assert!(apply(done(3, vec![small[0].clone()])).await.is_err());
     apply(done(0, large.clone())).await.unwrap();
     let oversized = STANDARD.encode(vec![3; MAX_PART + 1]);
     assert!(
-        apply(done(1, vec![oversized, small[1].clone()]))
+        apply(done(1, vec![oversized, small[1].clone(), small[2].clone()]))
             .await
             .is_err()
     );
     apply(done(1, large.clone())).await.unwrap();
+    let data = vec![9; MAX_PART + 1];
+    let spill = shuffle::store(&repo, owner.request, &[b"first", &data, b"third"])
+        .await
+        .unwrap();
+    assert_eq!(provider.take_requests(), (1, 0)); // conditional PUT readback
+    apply(Action::Complete {
+        slot: 2,
+        spill: Some(spill),
+        buckets: vec![],
+        metrics: "[]".into(),
+    })
+    .await
+    .unwrap();
     // Rejected cleanup must roll back every staged chunk deletion.
     assert!(
         change(&h.server, &repo, stale, Action::Release)
@@ -816,16 +841,16 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
         )
         .unwrap()
     };
-    for (b, select) in [Select::Stage(0), Select::Task(3)].into_iter().enumerate() {
+    for (b, select) in [Select::Stage(0), Select::Task(4)].into_iter().enumerate() {
         let stage = read(select).await.unwrap();
         let parts = stage.parts.into_iter().collect::<Option<Vec<_>>>().unwrap();
         assert_eq!(parts[0].data, small[b]);
         assert_eq!(parts[1].data, large[b]);
-        assert_eq!(parts[1].bytes, MAX_PART * 2);
+        assert_eq!(parts[1].bytes, MAX_PART * 3);
     }
-    assert!(read(Select::Task(4)).await.is_none());
+    assert!(read(Select::Task(6)).await.is_none());
     apply(Action::Defer).await.unwrap();
-    assert!(read(Select::Task(3)).await.is_none());
+    assert!(read(Select::Task(4)).await.is_none());
     let next = Attempt {
         lease: Uuid::now_v7(),
         ..owner
@@ -839,24 +864,44 @@ async fn map_barrier_routes_inline_and_chunked_buckets_under_the_winning_lease()
     assert!(apply(Action::Release).await.is_err());
     let resumed = app::query_output(
         cell.client
-            .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+            .query::<Inspect>(&cell.target, None, (next, Select::Task(4)))
             .await,
     )
     .unwrap()
     .unwrap();
     assert_eq!(resumed.parts[1].as_ref().unwrap().data, large[1]);
+    let (id, offset, block) = resumed.parts[2]
+        .as_ref()
+        .unwrap()
+        .external
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        shuffle::read(&repo, next.request, *id, *offset, block)
+            .await
+            .unwrap(),
+        data
+    );
+    assert_eq!(provider.take_requests(), (1, 0)); // one range GET, no HEAD
+    assert!(
+        shuffle::read(&repo, next.request, *id, 0, block)
+            .await
+            .is_err()
+    );
     change(&h.server, &repo, next, Action::Release)
         .await
         .unwrap();
     assert!(
         app::query_output(
             cell.client
-                .query::<Inspect>(&cell.target, None, (next, Select::Task(3)))
+                .query::<Inspect>(&cell.target, None, (next, Select::Task(4)))
                 .await
         )
         .unwrap()
         .is_none()
     );
+    let prefix = repo.layout.table_upload_prefix().join("shuffle-v1");
+    assert!(repo.store.list_prefix(&prefix).await.unwrap().is_empty());
     h.close().await;
 }
 
@@ -1377,6 +1422,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     submit(
         original,
         Action::Start(Job {
+            background: true,
             actor: Identity {
                 issuer: "test".into(),
                 subject: "actor".into(),
@@ -1507,13 +1553,28 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug worker first, starts ten Cell hosts and reads over 16 GiB"]
 async fn scalar_checksum_beyond_sixteen_gib() {
+    scalar_checksum(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first, starts two Cell hosts and reads over 32 GiB"]
+async fn scalar_checksum_beyond_thirty_two_gib_in_background() {
+    scalar_checksum(true).await;
+}
+
+#[cfg(unix)]
+async fn scalar_checksum(background: bool) {
     use datafusion::arrow::{
         array::{Decimal128Array, Int64Array},
         ipc::reader::StreamReader,
     };
     use object_store::ObjectStoreExt;
 
-    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 9], async |h, _| {
+    let peers = if background { 1 } else { 9 };
+    let files = if background { 600 } else { 270 };
+    let groups = files * 4;
+    crate::server::peer_e2e_tests::query_cluster(&vec![2 << 30; peers], async |h, _| {
         let (h, _s3, key, alice, path) = tables(h).await;
         let repo = h
             .server
@@ -1542,7 +1603,7 @@ async fn scalar_checksum_beyond_sixteen_gib() {
         })
         .await
         .unwrap();
-        let paths: Vec<_> = (0..270)
+        let paths: Vec<_> = (0..files)
             .map(|i| format!("{root}/data/{i}.parquet"))
             .collect();
         for location in &paths {
@@ -1568,9 +1629,15 @@ async fn scalar_checksum_beyond_sixteen_gib() {
         assert_eq!(status, StatusCode::OK, "{body}");
         let session = h.json("/api/session", &alice).await;
         let start = std::time::Instant::now();
+        let mut url = format!("{}/api/repos/team/private/tables/query", h.origin);
+        let mut sql = String::from("SELECT count(*) AS n, sum(id) AS s FROM t");
+        if background {
+            url.push_str("?background=true");
+            sql.push_str(" WHERE id > 0");
+        }
         let response = h
             .http
-            .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+            .post(url)
             .header("cookie", &alice)
             .header("origin", &h.origin)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
@@ -1578,10 +1645,37 @@ async fn scalar_checksum_beyond_sixteen_gib() {
             .timeout(std::time::Duration::from_secs(60))
             .json(&json!({"request_id":Uuid::now_v7(),"rev":"dev",
                 "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
-                "sql":"SELECT count(*) AS n, sum(id) AS s FROM t"}))
+                "sql":sql}))
             .send()
             .await
             .unwrap();
+        let response = if background {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let receipt: Value = response.json().await.unwrap();
+            let id = receipt["id"].as_str().unwrap();
+            let history = "/api/repos/team/private/tables/queries";
+            tokio::time::timeout(std::time::Duration::from_secs(315), async {
+                loop {
+                    let runs = h.json(history, &alice).await;
+                    assert_eq!(runs[0]["id"], id);
+                    if runs[0]["state"] != "running" {
+                        assert_eq!(runs[0]["state"], "completed", "{runs}");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            h.http
+                .get(format!("{}{history}?result={id}", h.origin))
+                .header("cookie", &alice)
+                .send()
+                .await
+                .unwrap()
+        } else {
+            response
+        };
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -1593,10 +1687,12 @@ async fn scalar_checksum_beyond_sixteen_gib() {
         let scan = &inputs[0]["scan"];
         let bytes = response.bytes().await.unwrap();
         eprintln!("Elapsed {:?}, scan {scan}", start.elapsed());
-        assert!(scan["read_bytes"].as_u64().unwrap() > 16u64 << 30);
-        assert_eq!(scan["remote_tasks"], 9);
+        assert!(
+            scan["read_bytes"].as_u64().unwrap() > (if background { 32u64 } else { 16u64 }) << 30
+        );
+        assert_eq!(scan["remote_tasks"], peers);
         assert_eq!(scan["task_replays"], 0);
-        assert_eq!(scan["selected_groups"], 1080);
+        assert_eq!(scan["selected_groups"], groups);
         let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
         let batch = rows.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
@@ -1608,7 +1704,7 @@ async fn scalar_checksum_beyond_sixteen_gib() {
                 .downcast_ref::<Int64Array>()
                 .unwrap()
                 .value(0),
-            N * 1080
+            (N - i64::from(background)) * groups
         );
         assert_eq!(
             batch
@@ -1617,7 +1713,7 @@ async fn scalar_checksum_beyond_sixteen_gib() {
                 .downcast_ref::<Decimal128Array>()
                 .unwrap()
                 .value(0),
-            i128::from(N * (N - 1) / 2) * 1080
+            i128::from(N * (N - 1) / 2) * i128::from(groups)
         );
         h.close().await;
     })

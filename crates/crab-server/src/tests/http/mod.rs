@@ -454,7 +454,10 @@ impl Harness {
         client: Arc<crate::cells::CellClient>,
         fleet: crate::iceberg::scheduler::Fleet,
     ) -> Self {
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        // All hosts share one transport. Bind its opaque object validators
+        // to this fleet just as a resolved provider binds them in production.
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_target_identity(*blake3::hash(Uuid::now_v7().as_bytes()).as_bytes());
         Self::keyed(
             "query-fleet",
             store,

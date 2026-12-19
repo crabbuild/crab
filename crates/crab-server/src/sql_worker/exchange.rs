@@ -240,7 +240,14 @@ pub(super) async fn run(
             .collect::<std::result::Result<Vec<_>, _>>()?;
         while let Some(batch) = stream.try_next().await? {
             let column = batch.column(index).as_any();
-            let bucket = |v: Option<i64>| v.unwrap_or_default().rem_euclid(parts as i64) as usize;
+            // Mix high bits too. Sequential IDs with a common stride otherwise
+            // collapse onto one reducer when the width divides that stride.
+            let bucket = |v: Option<i64>| {
+                let x = v.unwrap_or_default() as u64;
+                let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (x ^ (x >> 31)) as usize % parts
+            };
             let keys: Vec<_> = if let Some(a) = column.downcast_ref::<Int64Array>() {
                 a.iter().map(bucket).collect()
             } else if let Some(a) = column.downcast_ref::<Int32Array>() {

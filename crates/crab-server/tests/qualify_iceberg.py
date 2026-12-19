@@ -1445,6 +1445,23 @@ def native_scale(tables):
         result, scan = query("SELECT COUNT(*) AS n, SUM(id) AS s FROM a", "fragmented")
         assert result == [{"n": 512, "s": 512 * 512}], result
         assert scan["selected_files"] == 1025 and scan["remote_tasks"] == 2
+        assert scan["manifests"] == 2 and scan["reads"] < 2200 and scan["task_replays"] == 0, scan
+
+        # One hot key appears in every mapper. Long independent keys force
+        # external blocks even after compression. A local fallback cannot pass.
+        schema = pa.schema([("k", pa.string())])
+        sides = ("left_keys", "right_keys")
+        for name in sides:
+            side = tables.create_table(f"qualification.{name}", schema=schema)
+            for part in range(3):
+                keys = [hashlib.sha512(f"{part}/{i}".encode()).hexdigest() for i in range(29500)]
+                keys.extend(["hot"] * 500)
+                side.append(pa.table({"k": keys}, schema=schema))
+        sql = "SELECT COUNT(*) AS n FROM a JOIN b ON a.k = b.k"
+        result, scan = query(sql, *sides)
+        assert result == [{"n": 3 * 29500 + 1500 ** 2}], result
+        assert scan["remote_tasks"] == scan["remote_reducers"] == 2, scan
+        assert scan["checkpoint_bytes"] > 9 * 256 * 1024 and scan["task_replays"] == 0, scan
 
         grouped = tables.create_table("qualification.grouped", schema=SCHEMA)
         for _ in range(3):

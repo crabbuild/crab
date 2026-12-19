@@ -161,7 +161,7 @@ pub(super) fn table(
             // from validated manifest counts. Self-joins retain equal caps.
             InputKind::Iceberg if plan.is_some_and(|p| p.join_key.is_some()) => MAX_SUM_ROWS,
             _ if plan.is_some_and(|p| p.join) => 100_000,
-            InputKind::Iceberg => MAX_SUM_ROWS,
+            InputKind::Iceberg | InputKind::BackgroundIceberg => MAX_SUM_ROWS,
             InputKind::Dataset => 16 << 20,
             InputKind::FullDataset { rows } => rows,
         },

@@ -4,6 +4,8 @@ use crate::Result;
 const MAX_ACTIVE_CELLS: usize = 10_000;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+const MAX_MAP_BYTES: u64 =
+    (crate::iceberg::scan_plan::BUCKET_BYTES * crate::iceberg::scan_plan::EXCHANGE_SLOTS) as u64;
 const FILE_DESCRIPTOR_RESERVE_MINIMUM: usize = 128;
 // A projection may hold hydration buffers, verified chunks, selected
 // Parquet data and decoded values until its reader and decoder finish.
@@ -86,7 +88,7 @@ impl CellCapacityReport {
     pub(crate) fn iceberg_slots(&self) -> usize {
         // Reserve half the node for non-query work. Each extra worker needs
         // the full decode allowance plus its own exchange and transport buffers.
-        let memory = self.resources.memory_bytes / 2 / (544 * MIB);
+        let memory = self.resources.memory_bytes / 2 / (512 * MIB + 4 * MAX_MAP_BYTES);
         self.resources
             .job_credits
             .min(memory as usize)
@@ -98,7 +100,7 @@ impl CellCapacityReport {
         // buffers and worker overhead. Budget four copies of the task frame.
         let spare = (self.resources.memory_bytes / 2 / self.iceberg_slots() as u64)
             .saturating_sub(512 * MIB);
-        (spare / 4).min(8 * MIB) as usize
+        (spare / 4).min(MAX_MAP_BYTES) as usize
     }
 
     pub(super) fn hub_write_budget_mib(&self) -> usize {

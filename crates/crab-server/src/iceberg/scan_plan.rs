@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InputKind {
     Iceberg,
+    BackgroundIceberg,
     Dataset,
     FullDataset { rows: u64 },
 }
@@ -87,7 +88,7 @@ pub(crate) enum Comparison {
 // fan-out and keeps a separate limit for its map and reducer buffers.
 pub(crate) const SCALAR_SLOTS: usize = 16;
 pub(crate) const EXCHANGE_SLOTS: usize = 4;
-pub(crate) const BUCKET_BYTES: usize = 512 * 1024;
+pub(crate) const BUCKET_BYTES: usize = 8 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {

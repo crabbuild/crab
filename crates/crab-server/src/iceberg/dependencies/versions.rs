@@ -19,6 +19,7 @@ enum Mode {
     All,
     TableData,
     NativeTableData,
+    Shuffle,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,13 @@ impl Default for Provider {
 }
 
 impl Provider {
+    pub(in crate::iceberg) fn shuffle() -> Self {
+        Self {
+            mode: Mode::Shuffle,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn paused() -> Self {
         Self {
             gate: Some(tokio::sync::Semaphore::new(0)),
@@ -84,9 +92,12 @@ impl std::fmt::Display for Provider {
 impl ObjectStore for Provider {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         // Leave metadata CAS and all non-data traffic on the native fixture.
-        if self.mode != Mode::All
-            && !(path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"))
-        {
+        let tracked = match self.mode {
+            Mode::All => true,
+            Mode::Shuffle => path.as_ref().contains("/table-uploads/shuffle-v1/"),
+            _ => path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"),
+        };
+        if !tracked {
             return self.inner.get_opts(path, opts).await;
         }
         let counter = if opts.head { &self.heads } else { &self.gets };
@@ -97,7 +108,7 @@ impl ObjectStore for Provider {
         let mut result = self.inner.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.
         // Preserve the backend's own version, range metadata and payload.
-        if self.mode == Mode::NativeTableData {
+        if matches!(self.mode, Mode::NativeTableData | Mode::Shuffle) {
             return Ok(result);
         }
         result.meta.version = if self.suspended.load(Ordering::Relaxed) {

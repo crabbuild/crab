@@ -6,7 +6,7 @@ use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history 
 use crate::{
     auth::Identity,
     cells::{Error, Result},
-    iceberg::scan_plan::{EXCHANGE_SLOTS, SCALAR_SLOTS},
+    iceberg::scan_plan::{BUCKET_BYTES, EXCHANGE_SLOTS, SCALAR_SLOTS},
 };
 
 const RETRY_MS: i64 = 15 * 60_000;
@@ -25,6 +25,8 @@ pub(crate) struct Attempt {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Job {
+    #[serde(default)]
+    pub background: bool,
     pub actor: Identity,
     pub ownership: u32,
     pub placement: u64,
@@ -47,7 +49,20 @@ impl Job {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct Block {
+    pub len: usize,
+    pub digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Spill {
+    pub id: Uuid,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Part {
+    pub external: Option<(Uuid, u64, Block)>,
     pub data: String,
     pub bytes: usize,
     pub metrics: String,
@@ -55,6 +70,7 @@ pub(crate) struct Part {
 
 #[derive(Serialize, Deserialize)]
 enum Payload {
+    External(Spill),
     Inline(Vec<String>),
     Chunks(Vec<usize>),
 }
@@ -88,7 +104,9 @@ pub(crate) enum Action {
         commit: Option<String>,
     },
     Start(Job),
+    Renew,
     Complete {
+        spill: Option<Spill>,
         slot: usize,
         buckets: Vec<String>,
         metrics: String,
@@ -113,6 +131,7 @@ pub(crate) enum Outcome {
     Resumed(Job),
     RecoverBackground(Job),
     Accepted,
+    Reclaim(Vec<Uuid>),
     Conflict,
     Expired,
     Busy,
@@ -225,19 +244,30 @@ impl Ledger {
             return Outcome::Expired;
         }
         match action {
+            Action::Renew => {
+                let Some(binding) = self
+                    .binding
+                    .as_ref()
+                    .filter(|b| b.background.is_some() && b.expires > now)
+                else {
+                    return Outcome::Expired;
+                };
+                self.active = Some((attempt, (now + LEASE_MS).min(binding.expires + LEASE_MS)));
+            }
             Action::Start(job)
                 if self.work.is_none()
                     && (2..=SCALAR_SLOTS).contains(&job.partitions)
                     && (job.exchange.is_none() || job.partitions <= EXCHANGE_SLOTS)
                     && (job.pages.is_empty()
-                        || (job.exchange.is_none()
-                            && job.pages.len() == job.partitions
+                        || (job.pages.len() == job.partitions
                             && job.pages.iter().all(|p| p.len() == 64)))
                     && job.request.len() <= 24 * 1024
                     && job.fingerprint.len() == 64
                     && job.exchange.as_ref().is_none_or(|hash| hash.len() == 64)
                     && self.binding.iter().any(|b| {
-                        b.request == request && b.commit.as_ref() == Some(&job.commit)
+                        b.background.is_some() == job.background
+                            && b.request == request
+                            && b.commit.as_ref() == Some(&job.commit)
                     }) =>
             {
                 let count = job.partitions * if job.exchange.is_some() { 2 } else { 1 };
@@ -277,6 +307,7 @@ impl Ledger {
         attempt: Attempt,
         slot: usize,
         buckets: Vec<String>,
+        spill: Option<Spill>,
         metrics: String,
     ) -> Result<MutationResult<Outcome>> {
         if !matches!(self.active,Some((owner,until)) if owner==attempt && until>cx.now_ms()) {
@@ -295,7 +326,17 @@ impl Ledger {
         let max_part = work.job.part_limit();
         if slot >= work.slots.len()
             || metrics.len() > if wide { 2048 } else { 4096 }
-            || buckets.len() != width
+            || match &spill {
+                Some(s) => {
+                    width == 1
+                        || !buckets.is_empty()
+                        || s.blocks.len() != width
+                        || s.blocks
+                            .iter()
+                            .any(|b| !(5..=BUCKET_BYTES + 4).contains(&b.len))
+                }
+                None => buckets.len() != width,
+            }
             || buckets.iter().any(|b| {
                 b.len() < 4
                     || !b.len().is_multiple_of(4)
@@ -321,7 +362,10 @@ impl Ledger {
         // Bound inline payloads to 24 KiB across all slots. Small Arrow
         // results need no extra chunk documents on completion, read or release.
         let inline = if wide { 24 * 1024 / n } else { 3 * 1024 };
-        let payload = if buckets.iter().map(String::len).sum::<usize>() <= inline {
+        let payload = if let Some(spill) = spill {
+            bytes = spill.blocks.iter().map(|b| b.len).sum();
+            Payload::External(spill)
+        } else if buckets.iter().map(String::len).sum::<usize>() <= inline {
             Payload::Inline(buckets)
         } else {
             let mut chunks = Vec::with_capacity(width);
@@ -453,7 +497,13 @@ impl Read for Inspect {
                 continue;
             };
             let mut data = String::new();
+            let mut external = None;
             match receipt.payload {
+                Payload::External(spill) => {
+                    let mut blocks = spill.blocks.into_iter();
+                    let offset = blocks.by_ref().take(bucket).map(|b| b.len as u64).sum();
+                    external = Some((spill.id, offset, blocks.next().ok_or(Error::Unavailable)?));
+                }
                 Payload::Inline(values) => {
                     data = values.into_iter().nth(bucket).ok_or(Error::Unavailable)?
                 }
@@ -467,6 +517,7 @@ impl Read for Inspect {
                 }
             }
             parts.push(Some(Part {
+                external,
                 data,
                 bytes: receipt.bytes,
                 metrics: receipt.metrics,
@@ -664,12 +715,13 @@ fn change(
         || matches!(action, Action::Defer) && ledger.work.is_none()
         || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
     if let Action::Complete {
+        spill,
         slot,
         buckets,
         metrics,
     } = action
     {
-        return ledger.complete(cx, attempt, slot, buckets, metrics);
+        return ledger.complete(cx, attempt, slot, buckets, spill, metrics);
     }
     // Only distributed cleanup can stage writes before a domain rejection.
     // Keep its savepoint so a stale lease cannot delete a sibling's chunks.
@@ -679,7 +731,18 @@ fn change(
         if cleanup {
             ledger.clear_chunks(cx)?;
         }
-        let registering = matches!(action, Action::Start(_));
+        // Return private keys only after a fenced release. A deferred or
+        // sealed attempt still needs its immutable blocks for recovery.
+        let mut reclaim = Vec::new();
+        if cleanup && let Some(work) = &ledger.work {
+            for slot in work.slots.iter().flatten() {
+                if let Payload::External(spill) = &slot.payload {
+                    reclaim.push(spill.id);
+                }
+            }
+        }
+        let registering = matches!(action, Action::Start(_))
+            || matches!(action, Action::Renew) && ledger.work.is_none();
         let outcome = ledger.apply(now, attempt, action);
         if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
             return Ok(MutationResult::Rejected(outcome));
@@ -691,7 +754,12 @@ fn change(
         {
             // Keep the receipt through the last lease that can start inside the
             // retry window. An abandoned local attempt still expires in 90 s.
-            history.retain_for_recovery(cx, run, binding.expires + LEASE_MS)?;
+            let until = if ledger.work.is_some() {
+                binding.expires
+            } else {
+                now
+            };
+            history.retain_for_recovery(cx, run, until + LEASE_MS)?;
         }
         let outcome = match outcome {
             Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
@@ -708,6 +776,9 @@ fn change(
         }
         if cleanup {
             cx.delete_document(&id)?;
+            if !reclaim.is_empty() {
+                return Ok(MutationResult::Success(Outcome::Reclaim(reclaim)));
+            }
         } else {
             cx.put_document(&id, &ledger)?;
         }
@@ -738,6 +809,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            background: false,
             actor: Identity {
                 issuer: "test".into(),
                 subject: "actor".into(),
@@ -788,6 +860,40 @@ mod tests {
         assert_eq!(
             ledger.apply(now, attempt, Action::Start(plan)),
             Outcome::Accepted
+        );
+    }
+
+    #[test]
+    fn only_a_live_background_owner_can_extend_a_lease() {
+        let owner = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let now = (owner.request.as_u128() >> 80) as i64;
+        let mut ledger = Ledger::default();
+        ledger.apply(
+            now,
+            owner,
+            Action::Claim {
+                digest: "d".into(),
+                commit: Some("a".into()),
+            },
+        );
+        assert_eq!(ledger.apply(now, owner, Action::Renew), Outcome::Expired);
+        ledger.binding.as_mut().unwrap().background = Some(owner.lease);
+        let later = now + LEASE_MS / 2;
+        assert_eq!(ledger.apply(later, owner, Action::Renew), Outcome::Accepted);
+        let stale = Attempt {
+            lease: Uuid::now_v7(),
+            ..owner
+        };
+        assert_eq!(
+            ledger.apply(now + LEASE_MS, stale, Action::Renew),
+            Outcome::Expired
+        );
+        assert_eq!(
+            ledger.apply(later + LEASE_MS, owner, Action::Renew),
+            Outcome::Expired
         );
     }
 
