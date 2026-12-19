@@ -24,7 +24,12 @@ case $(uname -s) in
     tar -xf ../curl-*.tar.xz
     cp zlib-*/LICENSE "$prefix/zlib-LICENSE"
     cp curl-*/COPYING "$prefix/curl-COPYING"
-    tar -xOf ../busybox-*.tgz busybox-w32/LICENSE > "$prefix/busybox-LICENSE"
+    tar -xf ../busybox-w32.tar.gz
+    cp busybox-w32-*/LICENSE "$prefix/busybox-LICENSE"
+    # Use the native MSYS2 toolchain for the shell used by Git hooks and filters.
+    make -C busybox-w32-* CROSS_COMPILE= mingw64_defconfig
+    make -C busybox-w32-* CROSS_COMPILE= -j4 busybox.exe
+    cp busybox-w32-*/busybox.exe "$prefix/bin/sh.exe"
 
     # Link only the two supplied libraries and Windows system APIs (Schannel).
     build_static() {

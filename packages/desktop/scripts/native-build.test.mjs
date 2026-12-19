@@ -43,7 +43,7 @@ for (const [platform, os, arch, index] of [["darwin", "mac", "arm64", 3], ["linu
     if (platform === "darwin") files.push("libexec/git-core/git-credential-osxkeychain");
     if (platform === "win32") files.push(
       "libexec/git-core/git-credential-wincred.exe", "bin/sh.exe", "busybox-LICENSE", "zlib-LICENSE", "curl-COPYING",
-      "source/busybox-w32-FRP-6354-g5f09fb446.tgz", "source/zlib-1.4.tar.gz", "source/curl-8.24.0.tar.xz",
+      "source/busybox-w32.tar.gz", "source/zlib-1.4.tar.gz", "source/curl-8.24.0.tar.xz",
     );
     for (const file of files) {
       await mkdir(path.dirname(path.join(git, file)), { recursive: true });

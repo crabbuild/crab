@@ -8,17 +8,12 @@ import { verifyLinuxAbi } from "./remote-runtime.mjs";
 
 const version = "2.56.1";
 const gitSource = [`https://www.kernel.org/pub/software/scm/git/git-${version}.tar.xz`, "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"];
-const busybox = "https://frippery.org/files/busybox";
-const release = "FRP-6354-g5f09fb446";
+const busybox = "5f09fb446adf81d005f0aad9dc47eca19ac3b74c";
 const windowsSources = [
   ["https://zlib.net/fossils/zlib-1.4.tar.gz", "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"],
   ["https://curl.se/download/curl-8.24.0.tar.xz", "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"],
-  [`${busybox}/busybox-w32-${release}.tgz`, "950d2c73e979e54c65c7723668406d1d6e740fc474f41516a82ddae805fbf24b"],
+  [`https://github.com/rmyorston/busybox-w32/archive/${busybox}.tar.gz`, "5fe1444e4a15aa6b5f96590016df1ac994803eaf2d4042a5ec856289ad924839", "busybox-w32.tar.gz"],
 ];
-const shells = {
-  x64: [`${busybox}/busybox-w64-${release}.exe`, "95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0"],
-  arm64: [`${busybox}/busybox-w64a-${release}.exe`, "ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969"],
-};
 const sources = platform => platform === "win32" ? [gitSource, ...windowsSources] : [gitSource];
 const core = "libexec/git-core";
 
@@ -29,7 +24,7 @@ export function gitDigest(directory, platform) {
   const ext = windows ? ".exe" : "";
   const required = [
     "COPYING", "README.md", "source/build-git.sh", "source/Apache-2.0.txt",
-    ...sources(platform).map(([url]) => `source/${path.basename(url)}`),
+    ...sources(platform).map(([url, , file = path.basename(url)]) => `source/${file}`),
     "share/git-core/templates/info/exclude", "libexec/git-core/git-submodule",
     ...["bin/git", "bin/git-upload-pack", "bin/git-receive-pack", `${core}/git-remote-http`, `${core}/git-remote-https`].map(name => name + ext),
   ];
@@ -80,8 +75,8 @@ export async function stageGit(destination) {
   const directory = path.resolve(destination, "git");
   const source = path.join(directory, "source");
   await mkdir(source, { recursive: true });
-  for (const [url, checksum] of sources(process.platform)) {
-    await writeFile(path.join(source, path.basename(url)), await download(url, checksum));
+  for (const [url, checksum, file = path.basename(url)] of sources(process.platform)) {
+    await writeFile(path.join(source, file), await download(url, checksum));
   }
   await copyFile(new URL("./git-runtime.md", import.meta.url), path.join(directory, "README.md"));
   await copyFile(new URL("../../../LICENSE", import.meta.url), path.join(source, "Apache-2.0.txt"));
@@ -96,7 +91,6 @@ export async function stageGit(destination) {
   }
   if (process.platform === "darwin") env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
   execFileSync(bash, [...(windows ? ["--login"] : []), "build-git.sh"], { cwd: source, env, stdio: "inherit" });
-  if (windows) await writeFile(path.join(directory, "bin/sh.exe"), await download(...shells[process.arch]));
   if (process.platform === "linux") {
     verifyLinuxAbi(path.join(directory, "bin/git"));
     verifyLinuxAbi(path.join(directory, core, "git-remote-https"));
