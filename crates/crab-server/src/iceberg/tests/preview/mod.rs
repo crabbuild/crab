@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(unix)]
+mod scale;
 use apache_avro::{Schema, Writer, types::Value as Avro};
 use std::sync::Arc;
 

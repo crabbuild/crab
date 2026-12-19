@@ -26,6 +26,7 @@ enum Mode {
 pub(in crate::iceberg) struct Provider {
     mode: Mode,
     inner: Arc<dyn ObjectStore>,
+    physical: Option<Arc<dyn ObjectStore>>,
     gets: AtomicUsize,
     heads: AtomicUsize,
     suspended: AtomicBool,
@@ -37,6 +38,7 @@ impl Default for Provider {
         Self {
             mode: Mode::All,
             inner: Arc::new(InMemory::new()),
+            physical: None,
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
@@ -46,6 +48,15 @@ impl Default for Provider {
 }
 
 impl Provider {
+    #[cfg(unix)]
+    pub(in crate::iceberg) fn physical(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            physical: Some(store),
+            mode: Mode::NativeTableData,
+            ..Default::default()
+        }
+    }
+
     pub(in crate::iceberg) fn shuffle() -> Self {
         Self {
             mode: Mode::Shuffle,
@@ -105,7 +116,10 @@ impl ObjectStore for Provider {
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
         }
-        let mut result = self.inner.get_opts(path, opts).await?;
+        // The physical fixture keeps only immutable Parquet inputs on disk.
+        // Catalog CAS and manifest publication still need a mutable provider.
+        let source = self.physical.as_ref().unwrap_or(&self.inner);
+        let mut result = source.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.
         // Preserve the backend's own version, range metadata and payload.
         if matches!(self.mode, Mode::NativeTableData | Mode::Shuffle) {
@@ -141,7 +155,12 @@ impl ObjectStore for Provider {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let objects = self.inner.list(prefix);
+        if let Some(disk) = &self.physical {
+            use futures_util::StreamExt;
+            return objects.chain(disk.list(prefix)).boxed();
+        }
+        objects
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

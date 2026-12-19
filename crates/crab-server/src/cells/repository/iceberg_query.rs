@@ -6,7 +6,7 @@ use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history 
 use crate::{
     auth::Identity,
     cells::{Error, Result},
-    iceberg::scan_plan::{BUCKET_BYTES, EXCHANGE_SLOTS, SCALAR_SLOTS},
+    iceberg::scan_plan::{MAP_BYTES, MAX_SLOTS},
 };
 
 const RETRY_MS: i64 = 15 * 60_000;
@@ -44,7 +44,7 @@ pub(crate) struct Job {
 impl Job {
     pub(crate) fn part_limit(&self) -> usize {
         // Preserve the 1 MiB raw stage read budget at every width.
-        MAX_PART.min(MAX_PART * EXCHANGE_SLOTS / self.partitions)
+        MAX_PART.min((1 << 20) / self.partitions)
     }
 }
 
@@ -256,8 +256,7 @@ impl Ledger {
             }
             Action::Start(job)
                 if self.work.is_none()
-                    && (2..=SCALAR_SLOTS).contains(&job.partitions)
-                    && (job.exchange.is_none() || job.partitions <= EXCHANGE_SLOTS)
+                    && (2..=MAX_SLOTS).contains(&job.partitions)
                     && (job.pages.is_empty()
                         || (job.pages.len() == job.partitions
                             && job.pages.iter().all(|p| p.len() == 64)))
@@ -322,8 +321,8 @@ impl Ledger {
         } else {
             1
         };
-        let wide = n > EXCHANGE_SLOTS;
         let max_part = work.job.part_limit();
+        let wide = max_part < MAX_PART;
         if slot >= work.slots.len()
             || metrics.len() > if wide { 2048 } else { 4096 }
             || match &spill {
@@ -333,7 +332,8 @@ impl Ledger {
                         || s.blocks.len() != width
                         || s.blocks
                             .iter()
-                            .any(|b| !(5..=BUCKET_BYTES + 4).contains(&b.len))
+                            .any(|b| !(5..=MAP_BYTES + 4).contains(&b.len))
+                        || s.blocks.iter().map(|b| b.len - 4).sum::<usize>() > MAP_BYTES
                 }
                 None => buckets.len() != width,
             }
@@ -361,7 +361,7 @@ impl Ledger {
         }
         // Bound inline payloads to 24 KiB across all slots. Small Arrow
         // results need no extra chunk documents on completion, read or release.
-        let inline = if wide { 24 * 1024 / n } else { 3 * 1024 };
+        let inline = (24 * 1024 / work.slots.len()).min(3 * 1024);
         let payload = if let Some(spill) = spill {
             bytes = spill.blocks.iter().map(|b| b.len).sum();
             Payload::External(spill)
@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn wider_scalar_plans_preserve_the_stage_budget_and_reject_wide_shuffles() {
+    fn wide_plans_preserve_stage_limits_and_require_complete_page_sets() {
         let attempt = Attempt {
             request: Uuid::now_v7(),
             lease: Uuid::now_v7(),
@@ -843,14 +843,14 @@ mod tests {
                 commit: Some(plan.commit.clone()),
             },
         );
-        plan.partitions = SCALAR_SLOTS;
-        assert_eq!(plan.part_limit() * plan.partitions, 1 << 20);
+        plan.partitions = MAX_SLOTS + 1;
         plan.exchange = Some("a".repeat(64));
         assert_eq!(
             ledger.apply(now, attempt, Action::Start(plan.clone())),
             Outcome::Conflict
         );
-        plan.exchange = None;
+        plan.partitions = MAX_SLOTS;
+        assert_eq!(plan.part_limit() * plan.partitions, 1 << 20);
         plan.pages = vec!["a".repeat(64)];
         assert_eq!(
             ledger.apply(now, attempt, Action::Start(plan.clone())),

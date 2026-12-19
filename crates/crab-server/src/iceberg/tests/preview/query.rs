@@ -5,7 +5,7 @@ async fn setup() -> (Harness, Listener, Key, String, String) {
     tables(Harness::with_ci_key("iceberg-query").await).await
 }
 
-async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
+pub(super) async fn tables(h: Harness) -> (Harness, Listener, Key, String, String) {
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;
     let s3 = serve(&h).await;
@@ -348,7 +348,7 @@ async fn populate(
 }
 
 #[cfg(unix)]
-async fn publish_files(
+pub(super) async fn publish_files(
     h: &Harness,
     s3: &Listener,
     key: &Key,

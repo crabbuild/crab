@@ -543,6 +543,15 @@ pub(crate) async fn query_cluster(
     peer_memory: &[u64],
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    query_cluster_on(peer_memory, store, run).await;
+}
+
+pub(crate) async fn query_cluster_on(
+    peer_memory: &[u64],
+    store: crab_storage::Store,
+    run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
+) {
     let local = tempfile::tempdir().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
     let files = crate::tests::tls::IdentityFiles::generate();
@@ -561,7 +570,8 @@ pub(crate) async fn query_cluster(
         first.transport.stream_http.clone(),
     );
     let harness =
-        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet).await;
+        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet, store)
+            .await;
     let mut hosts = Vec::new();
     for (i, &memory) in peer_memory.iter().enumerate() {
         hosts.push(

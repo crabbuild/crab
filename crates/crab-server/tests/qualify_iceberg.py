@@ -1432,6 +1432,32 @@ def native_scale(tables):
             print(sql, round(time.monotonic() - start, 3), scan, flush=True)
             return pa.ipc.open_stream(response.content).read_all().to_pylist(), scan
 
+        if sys.argv[1] == "wide-shuffle":
+            import base64
+            hosts = int(os.environ["CRAB_ICEBERG_HOSTS"])
+            assert 5 <= hosts <= 16
+            schema = pa.schema([("id", pa.int64()), ("event", pa.string())])
+            wide = tables.create_table("qualification.wide", schema=schema, properties={
+                "write.parquet.compression-codec": "uncompressed",
+            })
+            # MIN needs every projected value. A single key sends the whole
+            # input to one reducer, including one >8 MiB block per mapper.
+            rng = random.Random(422)
+            rows_per_file = 1152
+            minima = []
+            for _ in range(hosts):
+                events = [base64.b64encode(rng.randbytes(6144)).decode("ascii") for _ in range(rows_per_file)]
+                minima.append(min(events))
+                wide.append(pa.table({"id": [42] * rows_per_file, "event": events}, schema=schema))
+            assert len(list(wide.scan().plan_files())) == hosts
+            result, scan = query("SELECT id, MIN(event) AS low, COUNT(*) AS n FROM a GROUP BY id", "wide")
+            assert result == [{"id": 42, "low": min(minima), "n": hosts * rows_per_file}]
+            assert scan["remote_tasks"] == scan["remote_reducers"] == hosts - 1, scan
+            assert scan["task_replays"] == 0 and scan["selected_files"] == hosts, scan
+            assert scan["checkpoint_bytes"] > hosts * (8 << 20) + hosts ** 2 * 1024, scan
+            print("Wide shuffle matched", hosts, "hosts", flush=True)
+            return
+
         fragmented = tables.create_table("qualification.fragmented", schema=SCHEMA)
         fragmented.update_spec().add_identity("id").commit()
         fragmented.append(pa.table({"id": range(1025)}))
@@ -1538,7 +1564,7 @@ def native_scale(tables):
 
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale"):
+    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1547,7 +1573,7 @@ def main():
         s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
         tables = catalog("dev")
         tables.create_namespace("qualification")
-        if phase == "native-scale":
+        if phase in ("native-scale", "wide-shuffle"):
             native_scale(tables)
             return
         tables.create_table("qualification.events", schema=SCHEMA).append(rows(0, 1, 2, 3))
