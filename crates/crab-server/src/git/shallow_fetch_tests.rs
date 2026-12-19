@@ -9,6 +9,43 @@ use crate::tests::git::{git, success};
 use crate::tests::server as fixtures;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn git_negotiates_a_common_ancestor_before_pushing_a_diverged_branch() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    let commits = linear_history(path).await;
+    success(path, &["push", &url, "main"]).await;
+    success(path, &["switch", "-c", "topic", &commits[1]]).await;
+    success(path, &["commit", "--allow-empty", "-m", "topic"]).await;
+    let common = success(
+        path,
+        &[
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "--negotiate-only",
+            "--negotiation-tip=HEAD",
+            &url,
+        ],
+    )
+    .await;
+    assert!(common.lines().any(|oid| oid == commits[1]));
+    success(path, &["-c", "push.negotiate=true", "push", &url, "topic"]).await;
+    let clone = tempfile::tempdir().unwrap();
+    success(clone.path(), &["clone", &url, "."]).await;
+    assert_eq!(
+        success(clone.path(), &["rev-parse", "origin/topic"]).await,
+        success(path, &["rev-parse", "HEAD"]).await
+    );
+    success(clone.path(), &["fsck", "--strict"]).await;
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
     let server = fixtures::fixture().await;
     let (url, stop, http) = serve(&server).await;

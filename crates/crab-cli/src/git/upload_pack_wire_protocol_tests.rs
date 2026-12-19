@@ -74,7 +74,6 @@ fn rejects_unadvertised_fetch_arguments_before_planning() {
     for argument in [
         "want-ref refs/heads/main",
         "packfile-uris https",
-        "wait-for-done",
         "server-option trace=1",
     ] {
         let error = parse_fetch(&[format!("want {}", "a".repeat(40)), argument.to_owned()])

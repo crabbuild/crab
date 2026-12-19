@@ -69,6 +69,9 @@ def round_trip(root, env):
     assert json.loads(releases)["schema"] == "release.list"
     first, first_oid = commit()
     run("crab", "push", "origin", "HEAD:refs/heads/main", cwd=writer)
+    common = run("git", "-c", "protocol.version=2", "fetch", "--negotiate-only",
+                 "--negotiation-tip=HEAD", "origin", cwd=writer)
+    assert common.splitlines() == [first_oid.strip()]
     home("reader-home")
     run("crab", "clone", "--branch", "main", "--lazy", remote, "reader")
     assert run("git", "rev-parse", "HEAD", cwd=reader) == first_oid

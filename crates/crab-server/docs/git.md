@@ -233,6 +233,25 @@ browse indexes. An import fetch uses its pinned capture. Discovery never
 authorizes an object request. Fetch still opens the verified repository and
 checks visibility.
 
+#### Negotiate a push from an older branch
+
+If the remote has advanced and your checkout lacks its advertised tips,
+Git can resend history the server already has. From the checkout, try
+negotiation for one push to a remote named `origin`.
+
+```sh
+git -c push.negotiate=true push origin HEAD
+```
+
+Git asks for common history before building its pack. This costs an extra
+exchange and can save bandwidth when branches diverge. The server advertises
+protocol v2 `wait-for-done`. It answers negotiation-only rounds with visible
+common object IDs or `NAK`, without sending a pack. Acknowledgment here
+does not publish a ref. Receive still checks the incoming pack, dependencies,
+leases and current policy before making the ref visible in storage.
+
+#### Admission and transfer limits
+
 Concurrent `ls-refs` and push advertisements on the same repository owner
 can share a capture if they join before the first storage read. Each request
 still applies its own visibility scope and protocol options. A request arriving

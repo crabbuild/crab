@@ -209,7 +209,7 @@ pub(crate) async fn advertise_read(
         "version 2\n",
         "agent=crab-http\n",
         "ls-refs=unborn\n",
-        "fetch=shallow filter\n",
+        "fetch=shallow filter wait-for-done\n",
     ] {
         wire::write_packet(&mut bytes, line.as_bytes(), None, &cancel).await?;
     }
@@ -387,6 +387,17 @@ pub(crate) async fn upload_pack_read(
                 .iter()
                 .map(|reference| reference.name.clone())
                 .collect::<Vec<_>>();
+            // A negotiation-only push has no wants to plan. Use the same
+            // scoped snapshot as fetch, never physical pack membership.
+            if request.wants.is_empty() {
+                let common = request.visible_haves(&visibility, &refs);
+                wire::write_acknowledgments(&mut response, &common, &cancel).await?;
+                return Ok((
+                    [("content-type", "application/x-git-upload-pack-result")],
+                    response,
+                )
+                    .into_response());
+            }
             let semantic = UploadPackRequest {
                 wants: request.wants.clone(),
                 haves: request.haves.clone(),
@@ -407,16 +418,16 @@ pub(crate) async fn upload_pack_read(
                 ),
             };
             if !request.done {
-                wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
-                if source.common_haves().is_empty() {
-                    wire::write_packet(&mut response, b"NAK\n", None, &cancel).await?;
-                    wire::write_flush(&mut response, &cancel).await?;
+                if request.wait_for_done || source.common_haves().is_empty() {
+                    wire::write_acknowledgments(&mut response, source.common_haves(), &cancel)
+                        .await?;
                     return Ok((
                         [("content-type", "application/x-git-upload-pack-result")],
                         response,
                     )
                         .into_response());
                 }
+                wire::write_packet(&mut response, b"acknowledgments\n", None, &cancel).await?;
                 for oid in source.common_haves() {
                     wire::write_packet(
                         &mut response,

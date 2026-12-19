@@ -13,8 +13,8 @@ use crab_metadata::git_visibility::GitVisibilityIndex;
 use crab_read::plan_upload_pack;
 use crab_read::upload_pack_wire::{
     FetchRequest, LsRefsRequest, MAX_PACKET_BYTES, flush_cancellable, parse_fetch, parse_ls_refs,
-    read_command_request, write_all_cancellable, write_delimiter, write_flush, write_packet,
-    write_response_end,
+    read_command_request, write_acknowledgments, write_all_cancellable, write_delimiter,
+    write_flush, write_packet, write_response_end,
 };
 use crab_read::{
     FetchAdmissionPolicy, UPLOAD_PACK_MAX_DURATION, UploadPackFilter, UploadPackRequest,
@@ -735,12 +735,21 @@ where
                 // request is a cold clone or changing the visibility proof;
                 // otherwise a complete-view promotion can regenerate the
                 // entire repository for an ordinary incremental fetch.
-                merge_negotiated_haves(
-                    &mut negotiated_haves,
-                    &mut negotiated_have_set,
-                    &fetch.haves,
-                )?;
+                // A push probe has no wants. Its haves cannot become thin
+                // bases for a later, independent fetch on this connection.
+                if !fetch.wants.is_empty() {
+                    merge_negotiated_haves(
+                        &mut negotiated_haves,
+                        &mut negotiated_have_set,
+                        &fetch.haves,
+                    )?;
+                }
                 if refs.is_empty() {
+                    if fetch.wants.is_empty() {
+                        write_acknowledgments(writer, &[], cancellation).await?;
+                        write_response_end(writer, cancellation).await?;
+                        continue;
+                    }
                     return reject_protocol_request(
                         writer,
                         protocol("fetch requested an object from an empty repository"),
@@ -830,7 +839,13 @@ where
                 }
                 let (repository, proof) = (&*repository, &*proof);
                 if !fetch.done {
-                    let common_haves = common_haves(proof, &fetch, &visible_ref_names);
+                    let common_haves = match proof {
+                        UploadPackVisibilityProof::Materialized(visibility) => {
+                            fetch.visible_haves(visibility, &visible_ref_names)
+                        }
+                        // A historical transition is not a proof of current visibility.
+                        UploadPackVisibilityProof::TipBound { .. } => Vec::new(),
+                    };
                     let transition_ready = match proof {
                         UploadPackVisibilityProof::TipBound { transitions, .. } => {
                             tip_bound_transitions_cover_wants(
@@ -843,8 +858,9 @@ where
                         }
                         UploadPackVisibilityProof::Materialized(_) => false,
                     };
-                    if common_haves.is_empty() && !transition_ready {
-                        write_acknowledgments(writer, cancellation).await?;
+                    if fetch.wait_for_done || (common_haves.is_empty() && !transition_ready) {
+                        write_acknowledgments(writer, &common_haves, cancellation).await?;
+                        write_response_end(writer, cancellation).await?;
                     } else {
                         if transition_ready {
                             // Reuse the proven cut point without ACKing historical haves
@@ -1005,7 +1021,8 @@ fn tip_bound_fetch_eligible(
         && visible_ref_names
             .iter()
             .any(|name| name.starts_with("refs/tags/"));
-    policy.allow_tip_sha_in_want
+    (request.done || !request.wait_for_done)
+        && policy.allow_tip_sha_in_want
         && !request.wants.is_empty()
         && !include_tags_requires_complete_view
         && request.shallow.is_empty()
@@ -1177,7 +1194,7 @@ async fn write_capabilities<W: AsyncWrite + Unpin>(
     write_data(writer, b"ls-refs=unborn\n", cancellation).await?;
     write_data(
         writer,
-        b"fetch=shallow deepen deepen-relative deepen-since deepen-not filter thin-pack no-progress include-tag ofs-delta\n",
+        b"fetch=shallow deepen deepen-relative deepen-since deepen-not filter thin-pack no-progress include-tag ofs-delta wait-for-done\n",
         cancellation,
     )
     .await?;
@@ -1235,39 +1252,6 @@ async fn write_ls_refs<W: AsyncWrite + Unpin>(
         line.push('\n');
         write_data(writer, line.as_bytes(), cancellation).await?;
     }
-    write_flush(writer, cancellation).await?;
-    write_response_end(writer, cancellation)
-        .await
-        .map_err(CrabError::from)
-}
-
-fn common_haves(
-    proof: &UploadPackVisibilityProof,
-    request: &FetchRequest,
-    visible_ref_names: &[String],
-) -> Vec<ObjectId> {
-    match proof {
-        UploadPackVisibilityProof::Materialized(visibility) => request
-            .haves
-            .iter()
-            .copied()
-            .filter(|have| {
-                have.as_bytes().try_into().ok().is_some_and(|oid| {
-                    visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
-                })
-            })
-            .collect(),
-        // Historical transition bases can finish negotiation without an ACK.
-        UploadPackVisibilityProof::TipBound { .. } => Vec::new(),
-    }
-}
-
-async fn write_acknowledgments<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    cancellation: &CancellationToken,
-) -> Result<()> {
-    write_data(writer, b"acknowledgments\n", cancellation).await?;
-    write_data(writer, b"NAK\n", cancellation).await?;
     write_flush(writer, cancellation).await?;
     write_response_end(writer, cancellation)
         .await

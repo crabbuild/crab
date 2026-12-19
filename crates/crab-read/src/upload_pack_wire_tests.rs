@@ -9,6 +9,70 @@ fn packet(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn wait_for_done_allows_negotiation_but_never_a_wantless_pack() {
+    let wait = "wait-for-done".to_owned();
+    let have = format!("have {}", "a".repeat(40));
+    let want = format!("want {}", "b".repeat(40));
+    let request = parse_fetch(&[wait.clone(), have.clone()]).unwrap();
+    assert!(request.wait_for_done && !request.done && request.wants.is_empty());
+    assert!(
+        parse_fetch(&[wait.clone(), want, "done".into()])
+            .unwrap()
+            .done
+    );
+    for invalid in [
+        vec![have.clone()],
+        vec![wait.clone(), have.clone(), "done".into()],
+        vec![wait.clone(), wait, have.clone()],
+        vec!["wait-for-done true".into(), have],
+    ] {
+        assert!(parse_fetch(&invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[tokio::test]
+async fn negotiation_only_acknowledges_visible_haves_once_without_ready_or_pack() {
+    let visible = "a".repeat(40);
+    let hidden = "b".repeat(40);
+    let index = GitVisibilityIndex::new(
+        1,
+        "a".repeat(64),
+        "b".repeat(64),
+        [
+            ("refs/heads/main".into(), vec![visible.clone()]),
+            ("refs/heads/hidden".into(), vec![hidden.clone()]),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let request = parse_fetch(&[
+        "wait-for-done".into(),
+        format!("have {hidden}"),
+        format!("have {visible}"),
+        format!("have {visible}"),
+        format!("have {}", "c".repeat(40)),
+    ])
+    .unwrap();
+    for (refs, line) in [
+        (
+            vec!["refs/heads/main".to_owned()],
+            format!("ACK {visible}\n"),
+        ),
+        (Vec::new(), "NAK\n".into()),
+    ] {
+        let common = request.visible_haves(&index, &refs);
+        let mut output = Vec::new();
+        write_acknowledgments(&mut output, &common, &CancellationToken::new())
+            .await
+            .unwrap();
+        let mut expected = packet(b"acknowledgments\n");
+        expected.extend(packet(line.as_bytes()));
+        expected.extend_from_slice(b"0000");
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
 fn combines_repeated_fetch_filters() {
     let request = parse_fetch(&[
         "want aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
