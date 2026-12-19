@@ -402,10 +402,17 @@ pruned by partition. Memory also includes per-file descriptors, identity
 hashes, row ranges and the manifest list. It still grows with file count.
 
 With selected delete manifests the verifier needs cross-manifest state.
-It keeps the 1,024-entry and 16 MiB metadata budgets. Delete planning admits
-2,048 logical reads, 32 MiB and 100,000 delete rows. These reads count toward
-the task's 16,384 logical reads and 1 GiB per input. Each task's worker pipe
-has a separate 1 GiB cumulative allowance per input. Each encoded frame fits
+The 16 MiB encoded limit still applies. A separate 32 MiB estimate charges
+for each retained manifest, entry, path, partition and delete target. This
+estimate is an admission control, not a measurement of resident memory.
+Delete planning admits 2,048 logical reads, 32 MiB and one million delete
+records or vector positions per input. The scanner keeps masks compressed
+and emits offsets only for selected groups. The browser limits are separate.
+
+Planning reads count toward the task's 16,384 logical reads and 1 GiB per
+input. Distributed single-input scalar counts and integer sums have 2 GiB
+per task. The worker pipe has an independent cumulative allowance of the
+same size. Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
 32 MiB and each group's expanded projected columns fit 64 MiB. Completed
 groups release their buffers before the next demand. The browser's separate
 whole-snapshot preview still admits at most 64 manifests and 64 live entries.
@@ -464,7 +471,9 @@ The task budget reserves half of effective
 memory for server work. Each slot reserves 512 MiB for the worker and decode buffers.
 One quarter of the remainder, capped at 8 MiB, must cover four 256 KiB
 partition payloads. A 1 GiB profile declines delegated tasks. RPCs time
-out after ten seconds inside the 45-second execution deadline.
+out after ten seconds, except for scalar assignment pages describing more
+than 1 GiB of files. Those have 35 seconds inside the same 45-second
+statement deadline. The ten-second request body timeout still applies.
 
 Each replica opens its own retained Git reader and resolves the pinned
 tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
@@ -510,7 +519,7 @@ logical fingerprint and consume committed Arrow buckets without reopening
 manifests or reconstructing delete masks. Each partition gets its own bounded
 read and transfer allowance. N tasks share the row limit. Per-group
 memory limits are unchanged. A 16-way scalar scan therefore admits at
-most 16 GiB of reads before retries and the 45-second deadline still applies.
+most 32 GiB of reads before retries and the 45-second deadline still applies.
 Manifest and delete planning can repeat on peers. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
@@ -521,8 +530,13 @@ that exceeds its budget can cause a fresh local execution at the same pin.
   [Arrow exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
   Mappers use Euclidean remainder for integers and the first four bytes
   of the BLAKE3 digest of UTF-8 keys as a little-endian unsigned integer
-  modulo the partition count for strings. Nulls use one bucket. Each
-  reducer reapplies the original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
+  modulo the partition count for strings. Nulls use one bucket.
+  For a single table grouped on one projected key with only non-distinct
+  counts and integer sums, each mapper evaluates the filters and aggregates
+  before partitioning. Reducers group the partial rows again and add the
+  counts and widened sums. The plan fingerprint binds the key position.
+  Other shapes exchange projected rows and each reducer reapplies the
+  original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
   build side to prune a probe. A grouped join requires the same named join
   key as its grouping column. For global counts and integer sums over
   eligible joins, each reducer computes an aggregate on its complete key
@@ -885,6 +899,18 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
   iceberg::tests::preview::query::five_replicas -- --ignored
 ```
 
+For a larger scan on one machine, run the ten-host test. It stages 270
+distinct object keys with shared in-memory Parquet backing, then publishes
+through the catalog and submits SQL through the authenticated HTTP route.
+It requires over 16 GiB of logical reads, all 1,080 groups, nine remote
+tasks, no replays and the exact count and sum. The fixture exercises column
+transfer and decoding. It cannot measure network or cold object storage throughput.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
+  iceberg::tests::preview::query::scalar_checksum_beyond_sixteen_gib -- --ignored --nocapture
+```
+
 For the byte and pruning checks start a fresh `iceberg::tests::fleet_demo_server`
 with the demo settings above and run the following in the second shell.
 The fixture writes over 1 GiB to the disposable store. It needs the Python
@@ -896,7 +922,10 @@ CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
 ```
 
 This phase tests a point lookup and sum across 1,025 identity partitions,
-a 100,001-row probe against one dimension row and a distributed count and
+a global predicate with 100,001 equality keys, a grouped exchange of
+3,145,728 rows with less than 64 KiB of raw mapper IPC, pinned reads
+during eight successive appends, a 100,001-row
+probe against one dimension row and a distributed count and
 sum of 18 batches of seeded 64-bit integers. DuckDB computes an independent
 reference from the input batches. The gate requires more than 1 GiB of
 measured data reads, two remote scans, no replays and 18 planned manifests.
