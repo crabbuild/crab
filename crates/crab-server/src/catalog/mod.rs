@@ -1545,6 +1545,23 @@ impl CatalogStore {
         description: String,
         members: Vec<RepositoryMember>,
     ) -> Result<CatalogRecord, CatalogError> {
+        self.adopt_repository_at_state(owner, name, prefix, description, members, None)
+            .await
+    }
+
+    /// Adopt an offline repository, optionally requiring a specific capsule state digest.
+    ///
+    /// All writers and GC must remain stopped through catalog publication. The Git
+    /// view and the catalog are separate objects with no cross-store transaction.
+    pub async fn adopt_repository_at_state(
+        &self,
+        owner: String,
+        name: String,
+        prefix: String,
+        description: String,
+        members: Vec<RepositoryMember>,
+        expected_state: Option<&str>,
+    ) -> Result<CatalogRecord, CatalogError> {
         let record = CatalogRecord {
             id: Uuid::now_v7(),
             owner,
@@ -1592,6 +1609,12 @@ impl CatalogStore {
             },
         )
         .await?;
+        let digest = view.state_digest();
+        if expected_state.is_some_and(|expected| expected != digest) {
+            return Err(CatalogError::Invalid(
+                "Git snapshot does not match the expected state",
+            ));
+        }
         crab_read::capsule_protocol::verify_reachable_dependencies(
             &layout,
             &view,
@@ -1606,6 +1629,15 @@ impl CatalogStore {
             &tokio_util::sync::CancellationToken::new(),
         )
         .await?;
+        // The deep scan can outlast a ref update. Recheck both the root and
+        // visible ref transactions before registering the verified snapshot.
+        let root = crab_metadata::capsule_protocol::load_root(&layout).await?;
+        let current = crab_read::capsule_protocol::read_activity_from_root(&layout, &root).await?;
+        if current.state_digest() != digest {
+            return Err(CatalogError::Invalid(
+                "Git snapshot changed during adoption",
+            ));
+        }
         self.insert(record).await
     }
 

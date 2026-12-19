@@ -325,7 +325,8 @@ latency, sustained pack throughput and cloud failover still need qualification.
 ### Large-file recovery
 
 Run the [storage recovery fixture](../../../crates/crab-server/docs/git.md#recovering-large-files)
-with the counting proxy to measure downloads after losing local server state.
+with the counting proxy to measure offline copies and downloads after losing
+local server state.
 
 ```sh
 python3 -B crab/scripts/e2e/benchmark_hosted_git.py \
@@ -350,6 +351,28 @@ Budget for one client request and one logical payload per download. A
 depend on the selected compressed chunks and catalog pages. Neither path
 retains another payload or adds idle polling. Deep adoption separately
 reads all referenced content, so plan for the entire reachable history.
+
+The same fixture counts [offline content transfers](../../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+after restoring the Git snapshot. These local RustFS windows include the
+snapshot checks, pack reads, catalog inspection and payload verification.
+They exclude the initial Git backup, adoption and client checkout.
+
+| Operation | GET | Range GET | HEAD | LIST | PUT | POST | DELETE | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| New bucket, one shard, one xorb and three LFS versions | 24 | 17 | 3 | 8 | 8 | 6 | 0 | 16,785,264 | 21,043,223 |
+| Repeat with all content present | 17 | 17 | 0 | 8 | 0 | 0 | 0 | 0 | 16,838,622 |
+| Same shared root, one missing historical LFS version | 18 | 17 | 1 | 8 | 2 | 2 | 0 | 4,194,699 | 16,839,777 |
+
+All eight LISTs were under `v2/`. Budget for ref pagination and metadata
+ranges as history grows. Each distinct Xet body costs a destination GET.
+A miss adds a source GET, conditional PUT and provider-dependent verification
+read. Shared roots need only one read per body. LFS verifies an existing
+destination by streaming it, or streams the missing version from the source
+through verified publication. Multipart requests scale with part count.
+Retries can repeat requests. For 1 TiB of distinct payloads, a complete
+retry still reads about 1 TiB plus Git and catalog data, with no new
+payloads retained. A fresh destination retains the missing bodies once.
+The command has no background worker.
 
 ### End-to-end qualification
 

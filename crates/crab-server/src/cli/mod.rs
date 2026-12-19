@@ -540,6 +540,9 @@ struct CreateRepository {
 struct AdoptRepository {
     #[command(flatten)]
     identity: RepositoryIdentity,
+    /// Require the capsule state_digest reported by crab storage copy-content.
+    #[arg(long)]
+    expected_state: Option<String>,
 }
 
 #[derive(Args)]
@@ -1478,12 +1481,13 @@ async fn repository(
             let members = identity.members(config.auth.is_some())?;
             let ready = CatalogStore::with_config(config, async move |catalog| {
                 let record = catalog
-                    .adopt_repository(
+                    .adopt_repository_at_state(
                         identity.owner,
                         identity.name,
                         identity.prefix,
                         identity.description,
                         members,
+                        arguments.expected_state.as_deref(),
                     )
                     .await?;
                 catalog.initialize_repository(record.id).await?;

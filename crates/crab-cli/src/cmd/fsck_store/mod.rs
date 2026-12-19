@@ -231,7 +231,7 @@ impl StoreChecker {
                 )
             })
             .await?;
-        let issues = catalog::check_objects(&layout, &state.view, &state.lookup).await?;
+        let issues = catalog::check_objects(&layout, &state.view, &state.lookup, None).await?;
 
         if issues.is_empty() {
             // Keep the authenticated Git database across phases. Catalog bodies
@@ -1152,64 +1152,57 @@ fn insert_history_pointer<T: Clone + PartialEq>(
     Ok(())
 }
 
-async fn install_capsule_git_packs(
-    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    layout: crab_storage::StoreLayout<crab_storage::Store>,
-    git_dir: std::path::PathBuf,
-    max_input_bytes: u64,
-) -> crab_read::Result<Vec<std::path::PathBuf>> {
-    // Paged frontier captures own authenticated source ranges even before a
-    // checkpoint exists. The shared installer also handles resident capsules.
-    crab_read::capsule_protocol::install_git_packs_from_store(
-        view,
-        &layout,
-        &git_dir,
-        max_input_bytes,
-        None,
-        &CancellationToken::new(),
-    )
-    .await
-    .map(|installed| installed.paths)
-}
-
 async fn check_capsule_git_connectivity(
     store: &Store,
     router: &StoreLayout,
     state: &CapsuleFsckState,
 ) -> Result<tempfile::TempDir> {
-    let workspace = tempfile::tempdir()?;
-    crab_git::initialize_bare_git_dir(workspace.path())?;
-    let storage = store.as_storage().clone();
     let layout = crab_storage::StoreLayout::with_global_prefix(
-        storage.clone(),
+        store.as_storage().clone(),
         router.repo_prefix().to_owned(),
         router.global_prefix().to_owned(),
     );
-    let refs = state
-        .view
+    let (workspace, _) = scan_capsule_git(&layout, &state.view, &CancellationToken::new()).await?;
+    Ok(workspace)
+}
+
+async fn scan_capsule_git(
+    layout: &crab_storage::StoreLayout<crab_storage::Store>,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    cancel: &CancellationToken,
+) -> Result<(tempfile::TempDir, crab_git::walk::PointerScan)> {
+    let workspace = tempfile::tempdir()?;
+    crab_git::initialize_bare_git_dir(workspace.path())?;
+    crab_read::capsule_protocol::install_git_packs_from_store(
+        view,
+        layout,
+        workspace.path(),
+        MAX_FSCK_FRONTIER_BYTES,
+        None,
+        cancel,
+    )
+    .await?;
+    let refs = view
         .refs()
         .iter()
         .map(|(name, oid)| (name.clone(), oid.clone()))
         .collect::<Vec<_>>();
-    // The checker retains this authenticated view through every phase. Borrow
-    // it during installation instead of duplicating all frontier metadata.
-    install_capsule_git_packs(
-        &state.view,
-        layout,
-        workspace.path().to_owned(),
-        MAX_FSCK_FRONTIER_BYTES,
-    )
-    .await?;
-
-    let git_dir = workspace.path().to_owned();
-    let scan = tokio::task::spawn_blocking(move || {
-        crab_git::walk::scan_pointers(&git_dir, &refs, CAPSULE_GIT_SCAN_LIMITS, &|| false)
+    let cancel = cancel.clone();
+    // Keep the temporary database alive through both the ref walk and the
+    // outstanding large-blob verification, including during cancellation.
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let cancelled = || cancel.is_cancelled();
+        let scan = crab_git::walk::scan_pointers(
+            workspace.path(),
+            &refs,
+            CAPSULE_GIT_SCAN_LIMITS,
+            &cancelled,
+        )?;
+        crab_git::batch::verify_git_dir_blobs(workspace.path(), &scan.unchecked_blobs, &cancelled)?;
+        Ok((workspace, scan))
     })
     .await
-    .map_err(|error| CrabError::Internal(format!("Git connectivity scan failed: {error}")))??;
-    crab_git::batch::verify_git_dir_blobs(workspace.path(), &scan.unchecked_blobs, &|| false)
-        .map_err(CrabError::Io)?;
-    Ok(workspace)
+    .map_err(|error| CrabError::Io(std::io::Error::other(error)))?
 }
 
 impl FsckChecker for StoreChecker {
@@ -1725,6 +1718,8 @@ fn unix_now() -> i64 {
 }
 
 mod catalog;
+mod transfer;
+pub use transfer::CopyContent;
 
 #[cfg(test)]
 mod verification_tests;

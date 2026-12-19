@@ -179,8 +179,9 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
                       benchmark=None, observe=None):
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
-            return subprocess.check_output(args, cwd=cwd, env=env, input=data,
-                                           stderr=subprocess.PIPE, timeout=120)
+            runner = run_client if args[0] == "crab" else subprocess.run
+            return runner(args, cwd=cwd, env=env, input=data, capture_output=True,
+                          timeout=120, check=True).stdout
 
         def start(*args, stdout=subprocess.DEVNULL):
             child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout,
@@ -321,6 +322,21 @@ state_key_file = "{root}/state"
   fail_duration 3s
   lb_try_duration 2s
  }}"""
+        recovery_proxy = ""
+        if scenario == "interop":
+            import hosted_interop
+            # A fresh clone must never satisfy a pointer from the original bucket.
+            recovered_endpoint = f"http://127.0.0.1:{port()}"
+            recovery_proxy = f"""{recovered_endpoint} {{
+ bind 127.0.0.1
+ @destination path /{hosted_interop.RECOVERED_BUCKET} /{hosted_interop.RECOVERED_BUCKET}/*
+ handle @destination {{
+  reverse_proxy {env["AWS_ENDPOINT_URL"]}
+ }}
+ handle {{
+  respond 403
+ }}
+}}"""
         access_log = "log {\n  output stdout\n  format json\n }" if observe else ""
         (root / "Caddyfile").write_text(f'''{{
  admin off
@@ -332,6 +348,7 @@ state_key_file = "{root}/state"
  {access_log}
 {drop_created} reverse_proxy {upstream}
 }}
+{recovery_proxy}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
         server = [binary, "--config", root / "server.toml"]
@@ -358,7 +375,6 @@ state_key_file = "{root}/state"
                     time.sleep(0.3)
 
         if scenario == "interop":
-            import hosted_interop
             initial, original = hosted_interop.seed(root, run, server, env["AWS_ENDPOINT_URL"])
 
         app = serve()
@@ -431,7 +447,7 @@ state_key_file = "{root}/state"
                 # SIGTERM preserves ownership. Allow SERVING_LEASE in
                 # cells/runtime.rs to expire before starting an offline writer.
                 expires = time.monotonic() + 10
-                hosted_interop.offline(root, run, tips, env["AWS_ENDPOINT_URL"])
+                hosted_interop.offline(root, run, tips, env["AWS_ENDPOINT_URL"], recovered_endpoint)
                 time.sleep(max(0, expires - time.monotonic()))
                 hosted_interop.rebuild(run, server, env["AWS_ENDPOINT_URL"], original)
                 # Restore the catalog and Cells from the same object root on an empty disk.

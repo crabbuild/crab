@@ -13,6 +13,7 @@ use `crab storage auth`. If both exist, [choose the destination explicitly](docs
 | Use a managed repository | [Sign in](#sign-in-to-crab-server) and [select a remote](docs/repositories.md#clone-fetch-and-pull-through-the-selected-git-remote) |
 | Review or plan work | [Issues, pull requests, projects and releases](docs/collaboration.md) |
 | Connect directly to a bucket | [Configure storage](docs/storage.md) and [clone or hydrate](docs/workflows.md) |
+| Move a repository between standalone and managed storage | [Copy and verify Xet and LFS content](docs/storage.md#move-large-files-between-storage-roots) |
 | Update existing scripts | [Command changes](#upgrade-serverless-commands) |
 | Contribute | [Build from source](#build-from-source) and [run checks](#development) |
 

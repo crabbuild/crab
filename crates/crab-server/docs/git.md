@@ -55,7 +55,25 @@ isolated by copying only the repository's authorized dependencies. The server
 does not search outside its configured root. A copy of `v2/` alone can retain
 the Git history while losing the data behind pointers.
 
-Run `repository adopt` on a new placement with explicit members. It verifies
+For example, a standalone repository at `s3://example/repositories/team/project`
+can become a managed repository under `storage.url = "s3://example/repositories"`.
+Here the Git and LFS paths stay in place and the Xet root changes. Stop the
+service, direct writers and GC. Follow the [offline copy procedure](../../crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+with operator storage credentials, then pin adoption to its result.
+
+```sh
+set -eu
+report=$(crab storage copy-content \
+  --from-root s3://example --from-prefix repositories/team/project \
+  --to-root s3://example/repositories --to-prefix team/project --json)
+state=$(printf '%s' "$report" | jq -er '.data.state_digest')
+crab-server --config server.toml repository adopt \
+  --owner team --name project --prefix team/project \
+  --members-file members.toml --expected-state "$state"
+```
+
+Revoke direct write access before starting managed writes. The server can
+also adopt an already complete snapshot independently of the CLI. It verifies
 the reachable objects before publishing the catalog entry. A missing shard,
 xorb or historical LFS object blocks adoption. Restore the missing bytes
 from backup and retry. Verify commit IDs and file contents from a clean client.
@@ -74,8 +92,9 @@ on isolated RustFS with the [development prerequisites](development.md#meet-the-
 Git, Git LFS, the AWS CLI, Caddy and OpenSSL. The fixture publishes directly,
 then pushes through Git LFS and the hosted Crab CLI. It compares native
 Xet bytes and three LFS versions after offline recovery in another bucket,
-a cold restart and separate adoption without browse indexes. Its recursive
-shared-prefix copies are specific to a disposable single-repository bucket.
+a cold restart and separate adoption without browse indexes. The recovered
+CLI clone can access only the destination bucket. The scenario also checks
+an unrelated xorb, missing content, retries and stale snapshots.
 
 ```sh
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py \

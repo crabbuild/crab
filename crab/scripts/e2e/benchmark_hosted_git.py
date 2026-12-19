@@ -313,7 +313,12 @@ def hosted(root, env, binary, *, scenario, run_client):
                 before = traffic.counts.copy()
                 start = len(traffic.requests)
                 result = run_client(argv, **kwargs)
-                if "--content" in argv and result.returncode == 0:
+                if argv[:3] == ("crab", "storage", "copy-content") and result.returncode == 0:
+                    report = json.loads(result.stdout)["data"]
+                    print(json.dumps(dict(copy_content={key: report[key] for key in
+                                                        ("xet_objects", "xet_created", "lfs_objects", "lfs_uploaded")},
+                                          storage=traffic.counts - before)), flush=True)
+                elif "--content" in argv and result.returncode == 0:
                     # Includes concurrent maintenance. Keep payloads and credentials out of logs.
                     print(json.dumps(dict(content=argv[argv.index("--content") + 1],
                                           bytes=len(result.stdout), requests=len(traffic.requests) - start,
@@ -333,7 +338,7 @@ if __name__ == "__main__":
     parser.add_argument("crab", type=Path)
     parser.add_argument("server", type=Path)
     parser.add_argument("repo", nargs="*", help="Local source repository[:subdirectory], at most 100 entries")
-    parser.add_argument("--interop", action="store_true", help="Measure large-file reads during storage recovery")
+    parser.add_argument("--interop", action="store_true", help="Measure large-file transfers and reads during recovery")
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--control", type=Path, help="Additional server build preceding the baseline")
     parser.add_argument("--cold-runs", type=int, default=1, help="Restarts before each warm tree load")

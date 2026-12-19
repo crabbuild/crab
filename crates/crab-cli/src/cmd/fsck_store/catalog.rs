@@ -1,5 +1,5 @@
 //! Complete object and per-file recipe inspection from a locally grouped capture.
-use super::{CrabError, FsckIssue, MAX_FSCK_SHARD_BYTES, Result};
+use super::{CrabError, FsckIssue, MAX_FSCK_SHARD_BYTES, Result, transfer::XetCopy};
 use crab_metadata::capsule_protocol::{
     FileCatalogEntry, PointerCatalogEntry, PointerCatalogLookup, PointerCatalogObject,
 };
@@ -10,26 +10,64 @@ use crab_xet::{
     shard::ShardReader,
     xorb::{format::MAX_XORB_SIZE, parser::XorbParser},
 };
+use object_store::path::Path;
 use std::{collections::BTreeSet, io::Cursor, sync::Arc};
 
 pub(super) async fn check_objects(
     layout: &StoreLayout<Store>,
     view: &CapsuleRepositoryView,
     lookup: &PointerCatalogLookup,
+    copy: Option<&mut XetCopy<'_>>,
 ) -> Result<Vec<FsckIssue>> {
     let mut catalog = view
         .pointer_catalog_inspection()
         .await?
         .group_by_shard()
         .await?;
-    let result = check_entries(layout, lookup, &mut catalog).await;
-    catalog.finish(result).await
+    let copying = copy.is_some();
+    let result = check_entries(layout, lookup, &mut catalog, copy).await;
+    let issues = catalog.finish(result).await?;
+    if copying && let Some(issue) = issues.first() {
+        return Err(CrabError::Protocol(format!("cannot copy content: {issue}")));
+    }
+    Ok(issues)
+}
+
+async fn read_body(
+    source: &StoreLayout<Store>,
+    copy: Option<&XetCopy<'_>>,
+    key: impl Fn(&StoreLayout<Store>) -> Path,
+    limit: u64,
+) -> crab_storage::Result<(bytes::Bytes, Option<Path>)> {
+    // Validate a destination hit against the same authenticated descriptor.
+    // Only a missing key warrants reading the source and uploading its bytes.
+    let missing = if let Some(target) = copy.filter(|target| !target.shared) {
+        let path = key(target.layout);
+        match target
+            .layout
+            .store()
+            .get_with_etag_bounded(&path, limit)
+            .await
+        {
+            Ok((bytes, _)) => return Ok((bytes, None)),
+            Err(StorageError::NotFound { .. }) => Some(path),
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let (bytes, _) = source
+        .store()
+        .get_with_etag_bounded(&key(source), limit)
+        .await?;
+    Ok((bytes, missing))
 }
 
 async fn check_entries(
     layout: &StoreLayout<Store>,
     lookup: &PointerCatalogLookup,
     catalog: &mut crab_metadata::capsule_protocol::PointerCatalogShardInspection,
+    mut copy: Option<&mut XetCopy<'_>>,
 ) -> Result<Vec<FsckIssue>> {
     let expected = catalog.counts();
     let mut seen = crab_metadata::capsule_protocol::PointerCatalogCounts::default();
@@ -37,9 +75,23 @@ async fn check_entries(
     let mut current: Option<ShardState> = None;
     let mut files = Vec::new();
     while let Some(entry) = catalog.next_entry().await? {
+        if let Some(target) = copy.as_deref() {
+            crate::core::error::check_cancelled(target.cancel)?;
+            if let Some(issue) = issues.first() {
+                return Err(CrabError::Protocol(format!("cannot copy content: {issue}")));
+            }
+        }
         match entry {
             PointerCatalogEntry::File { hash, entry } => {
                 seen.files += 1;
+                if let Some(target) = copy.as_deref_mut()
+                    && let Some(size) = target.required.remove(&hash)
+                    && size != entry.size()
+                {
+                    return Err(CrabError::Protocol(format!(
+                        "reachable pointer size differs from catalog for {hash}"
+                    )));
+                }
                 let state = current.as_ref().ok_or_else(|| {
                     CrabError::Protocol("grouped file precedes its shard".to_owned())
                 })?;
@@ -72,18 +124,22 @@ async fn check_entries(
                         }
                         let parsed = MerkleHash::from_hex(&hash)
                             .map_err(|source| CrabError::Io(std::io::Error::other(source)))?;
-                        let body = match layout
-                            .store()
-                            .get_with_etag_bounded(&layout.xorb_path(&parsed), entry.encoded_size())
-                            .await
+                        let (body, missing) = match read_body(
+                            layout,
+                            copy.as_deref(),
+                            |root| root.xorb_path(&parsed),
+                            entry.encoded_size(),
+                        )
+                        .await
                         {
-                            Ok((body, _)) => body,
+                            Ok(result) => result,
                             Err(StorageError::NotFound { .. }) => {
                                 issues.push(FsckIssue::missing_xorb(&hash));
                                 continue;
                             }
                             Err(source) => return Err(source.into()),
                         };
+                        let verified = body.clone();
                         let checked_hash = hash.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             validate_catalog_xorb(&checked_hash, &entry, body)
@@ -92,6 +148,8 @@ async fn check_entries(
                         .map_err(|source| CrabError::Io(std::io::Error::other(source)))?;
                         if let Err(detail) = result {
                             issues.push(FsckIssue::corrupt_xorb(&hash, detail));
+                        } else if let Some(target) = copy.as_deref_mut() {
+                            target.put(missing, verified).await?;
                         }
                     }
                     PointerCatalogObject::Shard { hash, entry } => {
@@ -106,15 +164,15 @@ async fn check_entries(
                         }
                         let parsed = MerkleHash::from_hex(&hash)
                             .map_err(|source| CrabError::Io(std::io::Error::other(source)))?;
-                        let body = match layout
-                            .store()
-                            .get_with_etag_bounded(
-                                &layout.shard_path(&parsed),
-                                entry.encoded_size(),
-                            )
-                            .await
+                        let (body, missing) = match read_body(
+                            layout,
+                            copy.as_deref(),
+                            |root| root.shard_path(&parsed),
+                            entry.encoded_size(),
+                        )
+                        .await
                         {
-                            Ok((body, _)) => body,
+                            Ok(result) => result,
                             Err(StorageError::NotFound { .. }) => {
                                 issues.push(FsckIssue::missing_shard(&hash));
                                 continue;
@@ -132,6 +190,7 @@ async fn check_entries(
                                     .to_owned(),
                             ));
                         }
+                        let verified = body.clone();
                         let checked_hash = hash.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             prepare_shard(&checked_hash, &entry, &dependencies, body)
@@ -140,6 +199,9 @@ async fn check_entries(
                         .map_err(|source| CrabError::Io(std::io::Error::other(source)))?;
                         match result {
                             Ok(shard) => {
+                                if let Some(target) = copy.as_deref_mut() {
+                                    target.put(missing, verified).await?;
+                                }
                                 current = Some(ShardState {
                                     hash,
                                     validated: Some(Arc::new(shard)),
@@ -157,6 +219,11 @@ async fn check_entries(
         return Err(CrabError::Protocol(
             "grouped catalog cardinalities differ from the complete proof".to_owned(),
         ));
+    }
+    if let Some((hash, _)) = copy.and_then(|target| target.required.first_key_value()) {
+        return Err(CrabError::Protocol(format!(
+            "reachable pointer {hash} is absent from the catalog"
+        )));
     }
     Ok(issues)
 }

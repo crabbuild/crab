@@ -681,6 +681,35 @@ async fn adopt_accepts_a_reachable_lfs_pointer_with_verified_content() {
 }
 
 #[tokio::test]
+async fn adopt_rejects_a_different_snapshot_before_creating_the_catalog_entry() {
+    let catalog = catalog();
+    let layout = catalog
+        .root
+        .repository_layout(catalog.root.repository_prefix("team/project").unwrap());
+    let id = blake3::hash(b"team-project").to_hex().to_string();
+    crab_write::capsule_protocol::initialize(&layout, &id, "refs/heads/main")
+        .await
+        .unwrap();
+    let result = catalog
+        .adopt_repository_at_state(
+            "team".into(),
+            "project".into(),
+            "team/project".into(),
+            String::new(),
+            vec![],
+            Some(&"0".repeat(64)),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(CatalogError::Invalid(
+            "Git snapshot does not match the expected state"
+        ))
+    ));
+    assert!(catalog.load().await.unwrap().0.repositories.is_empty());
+}
+
+#[tokio::test]
 async fn adopted_repository_requires_empty_cell_and_ready_transition_is_idempotent() {
     let catalog = catalog();
     let layout = catalog

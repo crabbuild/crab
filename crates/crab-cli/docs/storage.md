@@ -84,6 +84,71 @@ sequenceDiagram
 A push must leave the remote branch unchanged if required content fails to
 upload. To follow the reverse path, see [hydration](workflows.md#lazy-clone).
 
+## Move large files between storage roots
+
+Crab CLI can host a serverless Git remote without Crab Server. For managed
+repositories, use [Crab Server over HTTPS](repositories.md) so the server
+authorizes reads and coordinates writes. Both products read the same Git
+snapshot. Changing the storage root also changes where they look for shared
+Xet data.
+
+Use `crab storage copy-content` for an **offline operator handoff** within
+one trust boundary. The operator needs provider credentials for both roots.
+Keep writers and garbage collection stopped on both sides through verification
+and cutover. Retain the original backup until the new location passes checks.
+
+1. Restore the same consistent Git snapshot (`v2/`, including its referenced
+   objects) at the destination if the physical repository changes. Keep that
+   destination private. The command neither copies Git nor publishes refs.
+2. Set each root to the bucket URL for a standalone remote or the full
+   `storage.url` for a managed deployment. Supply the physical repository
+   prefix relative to each root. Use provider URLs and credentials from the
+   environment. A hosted access token cannot authorize this operation.
+3. Copy dependencies. For example, to restore a managed backup to a new
+   standalone S3 bucket, run the following after restoring Git.
+
+```sh
+crab storage copy-content \
+  --from-root s3://managed/repositories --from-prefix team/project \
+  --to-root s3://recovered --to-prefix team/project --json
+```
+
+4. Verify with a clean client restricted to the new bucket. Compare refs,
+   commit IDs and file contents with the backup. Check the provider and any
+   replication settings before enabling writes.
+
+```sh
+crab clone --no-lazy crab://recovered/team/project restored
+cd restored
+git fsck --strict
+crab lfs fetch --all
+```
+
+When a direct clone names a different location from the tracked `crab.toml`,
+Crab records the clone URL in `.crab/local.toml` before checkout. Git history
+and tracked policy stay unchanged. Native hydration and LFS use this local
+location while it matches the direct Git `origin`. An HTTPS origin cannot
+activate that override. The command does not migrate provider credentials,
+replication settings or access policies.
+
+For the reverse direction, [pin server adoption to the reported snapshot](../../crab-server/docs/git.md#recovering-large-files).
+The command checks the visible Git state before and after copying. A state
+digest identifies that snapshot. The handoff spans several independent writes.
+If it changes, stop writers and restore matching snapshots before retrying.
+
+The transfer verifies catalogued shards and xorbs, checks native pointer
+bindings and copies each distinct reachable LFS version, including past
+commits. It never enumerates the shared bucket. Catalogued objects can
+contain deduplicated data shared with other repositories. Treat them as
+whole objects and keep them inside the same trust boundary.
+
+An interrupted transfer can leave verified objects in place. Retry the same
+command. Conflicting content fails the transfer. The JSON report separates
+objects checked (`xet_objects`, `lfs_objects`) from new writes (`xet_created`,
+`lfs_uploaded`). A retry can still transfer bytes to check existing content.
+For full service recovery, preserve the [durable Cellar state](../../crab-server/CELLAR.md#object-storage-layout)
+as well.
+
 ## Supported storage backends
 
 Crab accepts provider-prefixed URLs during setup, then records a canonical `crab://` Git remote:
