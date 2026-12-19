@@ -420,7 +420,7 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
                 .unwrap()
                 .output
                 .unwrap();
-            if row.finished {
+            if row.finished() {
                 assert!(row.permitted.is_empty());
                 break;
             }

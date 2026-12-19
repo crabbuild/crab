@@ -37,7 +37,7 @@ pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Key>> {
         return Ok(None);
     };
     let mut entry = Lookup::execute(ctx, id)?
-        .filter(|row| row.finished && row.source_wake == Some(time))
+        .filter(|row| row.finished() && row.source_wake == Some(time))
         .ok_or(Error::Invalid("Missing Actions source expiry"))?;
     entry.schedule_source(ctx, Some(ctx.now_ms().saturating_add(RETRY_MS)))?;
     ctx.put_document(&index(id), &entry)?;
@@ -71,7 +71,7 @@ impl Mutation for Expire {
         let mut row = Lookup::execute(ctx, id)?
             .filter(|entry| entry.run == run)
             .ok_or(Error::RequestConflict)?;
-        if !row.finished
+        if !row.finished()
             || row.pending
             || !row.permitted.is_empty()
             || !row.executing.is_empty()

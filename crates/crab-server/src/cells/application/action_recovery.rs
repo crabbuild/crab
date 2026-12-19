@@ -92,34 +92,40 @@ pub(super) async fn run(
         .transaction_sync(|s| Ok(actions::due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
     let Some(work) = work else { return Ok(()) };
-    let (run, jobs) = match work {
+    let (run, jobs) = match &work {
         actions::Work::Dispatch(run, job) => {
             storage.sync().await.map_err(Error::sdk)?;
             if let Some(executor) = executor
-                && let Err(error) = action_dispatch::drive(context, executor, &run, job).await
+                && let Err(error) = action_dispatch::drive(context, executor, run, *job).await
             {
                 tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
             }
             return Ok(());
         }
         actions::Work::Retire(run, jobs) => (run, Some(jobs)),
-        actions::Work::Finish(run) => (run, None),
+        actions::Work::Finish(run, _) => (run, None),
     };
     // A local timeout must be durable before crossing the sandbox boundary.
     storage.sync().await.map_err(Error::sdk)?;
-    if let Err(error) = retire(context, &run, jobs.as_ref()).await {
+    if let Err(error) = retire(context, run, jobs).await {
         tracing::warn!(run=%run.key.run, %error, "Actions executor retirement pending");
         return Ok(());
     }
     if let Some(jobs) = jobs {
         return storage
-            .transaction_sync(|s| Ok(actions::retired(&Transaction::alarm(s, now), &jobs, &run)?))
+            .transaction_sync(|s| Ok(actions::retired(&Transaction::alarm(s, now), jobs, run)?))
             .map_err(Error::sdk);
     }
+    let actions::Work::Finish(run, status) = work else {
+        return Err(Error::RequestConflict);
+    };
     let key = run.key;
-    let result =
-        command_from_alarm::<queue::Finish>(context, Address::Repository(key.repository), run)
-            .await;
+    let result = command_from_alarm::<queue::Finish>(
+        context,
+        Address::Repository(key.repository),
+        (run, status),
+    )
+    .await;
     if !matches!(result,Ok(saved) if saved==key) {
         tracing::warn!(run=%key.run,"Actions result delivery pending");
         return Ok(());

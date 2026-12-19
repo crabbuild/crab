@@ -499,18 +499,18 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
 pub(super) enum Work {
     Dispatch(Run, usize),
     Retire(Run, BTreeSet<usize>),
-    Finish(Run),
+    Finish(Run, String),
 }
 
 // All outcomes retain their retry until the Repository releases the slot.
 pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
     let run = ctx.document::<Run>(STATE)?.ok_or(Error::NotInitialized)?;
-    match ctx.document::<Terminal>(RESULT)? {
+    let status = match ctx.document::<Terminal>(RESULT)? {
         Some(result) if result.delivered => {
             super::action_logs::cleanup(ctx, &run)?;
             return Ok(None);
         }
-        Some(_) => {}
+        Some(result) => result.status,
         None if ctx.now_ms() < run.queue_deadline_ms => {
             if let Some(jobs) = ctx.document(RETIRING)? {
                 ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 30_000)))?;
@@ -527,10 +527,13 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
             return Ok(None);
         }
-        None => finish(ctx, "timed_out")?,
-    }
+        None => {
+            finish(ctx, "timed_out")?;
+            "timed_out".into()
+        }
+    };
     ctx.set_alarm(Some(ctx.now_ms() + 30_000))?;
-    Ok(Some(Work::Finish(run)))
+    Ok(Some(Work::Finish(run, status)))
 }
 
 pub(super) fn retired(ctx: &Transaction<'_>, jobs: &BTreeSet<usize>, run: &Run) -> Result<()> {

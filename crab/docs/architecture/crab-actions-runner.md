@@ -2479,13 +2479,23 @@ GC and compaction cannot change retained inputs. Revocation and log probes pass.
 **Dependencies:** Phase 3. **Owners:** publication/PR writers, native checks,
 API/UI, settings and schema preparation.
 
+The [Actions tab](../../../packages/ui/src/features/actions/index.tsx)
+supports manual default-branch submissions, run history, dependency lists,
+writer log pages and cancellation. History reads up to 21 ledger records
+in one Repository operation. Terminal status travels with the existing
+retirement receipt. No new object-store requests or per-run lookups are
+needed to list history. The browser refreshes active history every ten
+seconds and active detail or an empty live log page every three seconds.
+Discovery is independent of polling. Run IDs and pagination use the
+existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+
 - Reserve native events independently of external webhook subscriptions. Cover
   stock HTTP Git, browser, S3 and hosted SDK publication through their shared owner; PR
   open/reopen/head changes use canonical comparison/activity writers.
 - Add native workflow provenance and required policy references. Publish through
   permanent Repository receipts and preserve exact-head/candidate read snapshots.
-- Add run history/details/logs, workflow selection, dispatch, cancellation and
-  rerun with durable submission recovery and visible unsupported/error states.
+- Extend the browser with typed inputs, reruns, graph navigation, artifacts
+  and durable submission recovery across reloads.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection,

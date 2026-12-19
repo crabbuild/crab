@@ -524,6 +524,43 @@ pub(super) async fn logs(
     Ok(Json(value).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoryPage {
+    before: Option<Uuid>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn history(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<(String, String)>,
+    axum::extract::Query(page): axum::extract::Query<HistoryPage>,
+) -> Result<Response> {
+    let repo = app::repository(&server, &principal, &path)?;
+    let limit = page.limit.unwrap_or(20);
+    if !(1..=20).contains(&limit) {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    let request = queue::History {
+        repository: repo.id,
+        epoch: repo.ownership_epoch,
+        before: page.before,
+        limit,
+    };
+    let value = app::query_output(
+        cell.client
+            .query::<queue::History>(repo.id, None, request)
+            .await,
+    )?;
+    let current = app::repository(&server, &principal, &path)?;
+    if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
+        return Err(Error::NotFound);
+    }
+    Ok(Json(value).into_response())
+}
+
 pub(super) async fn run(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
