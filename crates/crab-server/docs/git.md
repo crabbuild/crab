@@ -25,7 +25,7 @@ Renaming a repository can leave its storage prefix unchanged.
 
 For a replacement node with `cells.durability = "object"`, preserve the
 complete storage root, deployment configuration and keys. Cellar restores
-its durable state into the new local data directory. For a Git-only handoff,
+its durable state into the new local data directory. For an offline Git-only restore,
 stop direct writers and [adopt the existing repository](development.md#create-or-adopt-repositories)
 with explicit grants. Adoption verifies dependencies and initializes an
 empty collaboration Cell. Never initialize a replacement Cell over a missing
@@ -34,6 +34,22 @@ catalog-ready repository.
 Keep managed writes on HTTPS. Direct bucket writes bypass branch rules,
 Cell decisions and webhook reservations. Use scoped storage access for
 operator recovery only.
+
+### Switch publication while serving reads
+
+Use the [live handoff procedure](../../crab-cli/docs/storage.md#hand-off-a-live-repository)
+when the managed and direct remotes share the same physical repository.
+Stage a new server with `repository adopt --from-generation` while the
+standalone writer serves traffic. Check HTTPS reads before activation.
+The object-store writer gate blocks a switch while a publication or
+unresolved Cell decision holds the repository. Activation changes the
+authorized shared prefix and generation together. Clients still need
+the active remote and its credentials. The command never redirects clients
+or changes bucket policy.
+
+To return to standalone, reverse the transfer while Crab Server is up.
+Retain the catalog and Cells to resume the same managed identity later.
+Use offline recovery when the bucket or physical Git prefix changes.
 
 ### Recovering large files
 
@@ -57,7 +73,7 @@ the Git history while losing the data behind pointers.
 
 For example, a standalone repository at `s3://example/repositories/team/project`
 can become a managed repository under `storage.url = "s3://example/repositories"`.
-Here the Git and LFS paths stay in place and the Xet root changes. Stop the
+Here the Git and LFS paths stay in place and the Xet root changes. For an offline restore, stop the
 service, direct writers and GC. Follow the [offline copy procedure](../../crab-cli/docs/storage.md#move-large-files-between-storage-roots)
 with operator storage credentials, then pin adoption to its result.
 
@@ -90,7 +106,9 @@ additional permanent copy of the payload.
 Run the [interoperability scenario](../../../crab/scripts/e2e/hosted_interop.py)
 on isolated RustFS with the [development prerequisites](development.md#meet-the-prerequisites),
 Git, Git LFS, the AWS CLI, Caddy and OpenSSL. The fixture publishes directly,
-then pushes through Git LFS and the hosted Crab CLI. It compares native
+stages HTTPS reads, switches writers in both directions and rejects retired
+writers. It adds native Xet data and another LFS version between preparation
+and activation. It compares native
 Xet bytes and three LFS versions after offline recovery in another bucket,
 a cold restart and separate adoption without browse indexes. The recovered
 CLI clone can access only the destination bucket. The scenario also checks

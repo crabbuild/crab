@@ -352,7 +352,7 @@ depend on the selected compressed chunks and catalog pages. Neither path
 retains another payload or adds idle polling. Deep adoption separately
 reads all referenced content, so plan for the entire reachable history.
 
-The same fixture counts [offline content transfers](../../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+The original single-branch fixture counted [offline content transfers](../../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
 after restoring the Git snapshot. These local RustFS windows include the
 snapshot checks, pack reads, catalog inspection and payload verification.
 They exclude the initial Git backup, adoption and client checkout.
@@ -373,6 +373,43 @@ Retries can repeat requests. For 1 TiB of distinct payloads, a complete
 retry still reads about 1 TiB plus Git and catalog data, with no new
 payloads retained. A fresh destination retains the missing bodies once.
 The command has no background worker.
+
+### Live handoff cost
+
+The [live procedure](../../../crates/crab-cli/docs/storage.md#hand-off-a-live-repository)
+keeps Git and LFS in place. Preparation and activation each verify reachable
+Git, Xet and LFS history. Only missing native dependencies are copied.
+At 1 TiB of distinct reachable payloads, budget about 1 TiB of reads per
+pass plus Git, catalog and provider verification reads. A moving snapshot
+can cause up to three passes per command. Adoption separately verifies
+the managed snapshot. No background replication or idle polling runs.
+
+The live RustFS fixture added a second branch with a 4 MiB native file
+between preparation and activation. On return, the hosted CLI pushed a
+third 4 MiB LFS version after preparation. Counts include concurrent server
+work in each window. They exclude adoption, client pushes and downloads.
+There were no POSTs or DELETEs in these windows.
+
+| Operation | GET | Range GET | HEAD | LIST | PUT | Bytes sent to storage | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prepare managed, copy one shard and one xorb | 42 | 9 | 13 | 5 | 33 | 4,213,461 | 12,638,664 |
+| Activate managed, copy two more objects | 114 | 24 | 20 | 25 | 55 | 4,240,865 | 16,943,916 |
+| Prepare standalone, verify two LFS versions | 138 | 38 | 20 | 31 | 56 | 59,392 | 16,978,462 |
+| Activate standalone, verify three LFS versions | 127 | 38 | 22 | 23 | 61 | 59,874 | 21,161,171 |
+| Check active generation | 1 | 0 | 0 | 0 | 0 | 0 | 230 |
+
+Neither direction uploaded LFS bodies. The first move retained two new
+shards and two xorbs at the managed root. Returning reused all four
+standalone objects. The independent offline restore of this larger fixture
+sent 20,987,903 bytes to a new bucket. A repeat verified the full snapshot
+with no writes.
+
+The [admission tests](../../../crates/crab-coordination/src/gc_fence/renewal_tests.rs)
+count the uncontended, committed path. Paired writers keep their existing
+8 GET, 2 HEAD and 6 PUT budget. Plain standalone Git pushes add a repository
+claim costing 4 GET, 2 HEAD and 4 PUT, including two backend clock samples.
+A new domain adds ten initialization PUTs. No LIST or DELETE is needed
+for those claims. Heartbeats and contention can add requests.
 
 ### End-to-end qualification
 

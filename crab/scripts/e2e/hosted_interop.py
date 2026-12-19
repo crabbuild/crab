@@ -13,6 +13,8 @@ REMOTE = f"crab://crab-test/repositories/{REPO}"
 BUCKET = "s3://crab-test"
 MANAGED = f"{BUCKET}/repositories"
 RECOVERED_BUCKET = "crab-recovered"
+DIRECT = (BUCKET, f"repositories/{REPO}", MANAGED, REPO)
+REVERSE = (MANAGED, REPO, BUCKET, f"repositories/{REPO}")
 
 
 def payload(seed):
@@ -44,8 +46,7 @@ def seed(root, run, server, endpoint):
     unrelated = f"xorbs/aa/{'a' * 64}"
     aws = ("aws", "--endpoint-url", endpoint)
     run(*aws, "s3", "cp", "-", f"{BUCKET}/.crab/{unrelated}", data=b"unrelated")
-    direct = (BUCKET, f"repositories/{REPO}", MANAGED, REPO)
-    first = copy_content(run, *direct)
+    first = copy_content(run, *DIRECT, "--live", "prepare")
     assert first["xet_objects"] == first["xet_created"] >= 2
     assert first["lfs_objects"] == 1 and first["lfs_uploaded"] == 0
     listing = json.loads(run(*aws, "s3api", "list-objects-v2", "--bucket", "crab-test",
@@ -55,11 +56,13 @@ def seed(root, run, server, endpoint):
     # Withhold one newly created fixture object, then resume just that copy.
     run(*aws, "s3", "mv", f"{BUCKET}/{keys[0]}", f"{BUCKET}/withheld")
     reject_incomplete(run, server, REPO, b"xorbs")
-    resumed = copy_content(run, *direct)
+    resumed = copy_content(run, *DIRECT, "--live", "prepare")
     assert resumed["state_digest"] == first["state_digest"] and resumed["xet_created"] == 1
-    # Change writer authority once. Only the server may publish after adoption.
+    assert first["generation"] == resumed["generation"] and first["active_root"] == ".crab"
+    # Catalog preparation cannot take over the direct writer's role.
+    identity = adopt(run, server, REPO, None, generation=first["generation"])
     initial = run("git", "rev-parse", "HEAD", cwd=writer).strip()
-    return initial, adopt(run, server, REPO, resumed["state_digest"])
+    return initial, identity, resumed
 
 
 def copy_git(run, endpoint, destination):
@@ -67,10 +70,10 @@ def copy_git(run, endpoint, destination):
         f"{MANAGED}/{REPO}/v2/", f"{destination}/v2/")
 
 
-def copy_content(run, source, prefix, destination, target):
+def copy_content(run, source, prefix, destination, target, *flags):
     result = json.loads(run("crab", "storage", "copy-content", "--from-root", source,
                             "--from-prefix", prefix, "--to-root", destination, "--to-prefix", target,
-                            "--json"))
+                            *flags, "--json"))
     assert result["schema"] == "storage.copy-content"
     return result["data"]
 
@@ -85,16 +88,61 @@ def reject_incomplete(run, server, repo, evidence, expected=None):
         raise AssertionError("Adopted incomplete repository")
 
 
-def adopt(run, server, repo, expected):
+def adopt(run, server, repo, expected, generation=None):
     owner, name = repo.split("/")
     pin = ("--expected-state", expected) if expected is not None else ()
+    if generation:
+        pin = ("--from-generation", generation)
     record = run(*server, "repository", "adopt", *pin, "--owner", owner, "--name", name,
                  "--prefix", repo, "--members-file", "-",
                  data=b'members = [{ subject = "alice-id", name = "Alice", access = "admin" }]')
     return json.loads(record)["id"]
 
 
-def exercise_interop(home, run, cli, browser, restore):
+def migrate(root, run, phase, generation):
+    writer = root / "seed"
+    if phase == "manage":
+        # Introduce a new native dependency while HTTPS is already serving reads.
+        run("git", "switch", "-c", "during", cwd=writer)
+        (writer / "extra.xet").write_bytes(payload("during"))
+        run("crab", "add", "extra.xet", cwd=writer)
+        run("git", "commit", "-m", "Concurrent native file", cwd=writer)
+        run("crab", "push", "origin", "during", cwd=writer)
+        tip = run("git", "rev-parse", "HEAD", cwd=writer).strip().decode()
+        active = copy_content(run, *DIRECT, "--live", "activate", "--generation", generation)
+        assert active["xet_created"] > 0 and active["active_root"] == "repositories/.crab"
+        # A plain branch creation must also respect the new authority.
+        try:
+            run("git", "push", "origin", "HEAD:refs/heads/rejected", cwd=writer)
+        except subprocess.CalledProcessError:
+            assert not run("git", "ls-remote", "origin", "refs/heads/rejected", cwd=writer)
+        else:
+            raise AssertionError("A retired direct writer published a Git ref")
+        return tip
+    if phase == "prepare-return":
+        return copy_content(run, *REVERSE, "--live", "prepare")
+    if phase == "return":
+        active = copy_content(run, *REVERSE, "--live", "activate", "--generation", generation)
+        assert active["active_root"] == ".crab" and active["lfs_objects"] == 3
+        run("crab", "clone", "--no-lazy", REMOTE, "live-return")
+        returned = root / "live-return"
+        assert (returned / "weights.xet").read_bytes() == payload("native")
+        assert (returned / "model.bin").read_bytes() == payload("crab")
+        run("git", "push", "origin", "HEAD:refs/heads/standalone", cwd=returned)
+        return active
+    # Reject an ABA replay, then restore managed authority for the disaster recovery checks.
+    try:
+        copy_content(run, *DIRECT, "--live", "activate", "--generation", generation)
+    except subprocess.CalledProcessError as error:
+        assert b"generation changed" in error.stderr + error.stdout
+    else:
+        raise AssertionError("Replayed an old activation")
+    status = copy_content(run, *DIRECT, "--live", "status")
+    assert status["active_root"] == ".crab"
+    return copy_content(run, *DIRECT, "--live", "activate", "--generation", status["generation"])
+
+
+def exercise_interop(home, run, cli, browser, restore, prepared, migrate):
     # This client has only its HTTPS login, with no access to the bucket.
     cli("auth", "setup-git")
     run("git", "lfs", "install")
@@ -106,6 +154,13 @@ def exercise_interop(home, run, cli, browser, restore):
 
     tips = [git("rev-parse", "HEAD")]
     assert (writer / "model.bin").read_bytes() == payload("direct")
+    run("git", "push", "origin", "HEAD:refs/heads/early", cwd=writer, fail=True)
+    assert not git("ls-remote", "origin", "refs/heads/early")
+    tip = migrate("manage", prepared["generation"])
+    git("fetch", "origin", "during")
+    assert git("rev-parse", "FETCH_HEAD").decode() == tip
+    assert run("crab", "repo", "read-file", "-R", REPO, "extra.xet", "--ref", tip,
+               "--content", "xet") == payload("during")
     for client in ("git", "crab"):
         (writer / "model.bin").write_bytes(payload(client))
         (writer / client).write_text(f"{client}\n")
@@ -113,10 +168,19 @@ def exercise_interop(home, run, cli, browser, restore):
         git("commit", "-m", client)
         run(client, "push", "origin", "main", cwd=writer)
         tips.append(git("rev-parse", "HEAD"))
+        if client == "git":
+            reverse = migrate("prepare-return")
+            assert reverse["lfs_objects"] == 2
     receipt, = (writer / ".git/crab/xet").glob("*/last.json")
     transfer = json.loads(receipt.read_text())
     assert transfer["oid"] == hashlib.sha256(payload("crab")).hexdigest()
     assert transfer["uploaded"] == len(payload("crab"))
+    returned = migrate("return", reverse["generation"])
+    assert returned["state_digest"] != reverse["state_digest"]
+    assert git("ls-remote", "origin", "refs/heads/standalone").startswith(tips[-1])
+    run("git", "push", "origin", "HEAD:refs/heads/retired", cwd=writer, fail=True)
+    assert not git("ls-remote", "origin", "refs/heads/retired")
+    assert migrate("resume", prepared["generation"])["active_root"] == "repositories/.crab"
     restore(tips)
     for repo in (REPO, REBUILT):
         name = repo.split("/")[1]

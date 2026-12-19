@@ -375,7 +375,7 @@ state_key_file = "{root}/state"
                     time.sleep(0.3)
 
         if scenario == "interop":
-            initial, original = hosted_interop.seed(root, run, server, env["AWS_ENDPOINT_URL"])
+            initial, original, prepared = hosted_interop.seed(root, run, server, env["AWS_ENDPOINT_URL"])
 
         app = serve()
         run(*server, "cells", "initialize-directory")
@@ -440,6 +440,9 @@ state_key_file = "{root}/state"
             return
         credential = browser.sign_in(issuer, origin)
         if scenario == "interop":
+            def migrate(phase, generation=None):
+                return hosted_interop.migrate(root, run, phase, generation)
+
             def restore(tips):
                 assert tips[0] == initial
                 app.terminate()
@@ -455,7 +458,7 @@ state_key_file = "{root}/state"
                 serve()
 
             return exercise(root, env, browser, credential, scenario=scenario,
-                            run_client=run_client, restore=restore)
+                            run_client=run_client, restore=restore, migration=(prepared, migrate))
         if scenario in ("collaboration", "repo-admin", "discussions", "discovery", "planning", "releases"):
             from hosted_collaboration import collaborate
             bob = Browser(root, host)
@@ -495,7 +498,7 @@ def isolated_client(root, env):
     return home, client
 
 
-def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None):
+def exercise(root, env, browser, credential, *, scenario, run_client, failover=None, restore=None, migration=None):
     token = credential["token"]
     credentials = [token.encode(), b"X-Amz-Signature="]
     home, client = isolated_client(root, env)
@@ -535,7 +538,7 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
 
     if scenario == "interop":
         from hosted_interop import exercise_interop
-        return exercise_interop(home, run, cli, browser, restore)
+        return exercise_interop(home, run, cli, browser, restore, *migration)
     if scenario in ("team", "failover"):
         from hosted_team import exercise_team
 

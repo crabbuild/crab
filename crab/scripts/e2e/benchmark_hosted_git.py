@@ -315,9 +315,10 @@ def hosted(root, env, binary, *, scenario, run_client):
                 result = run_client(argv, **kwargs)
                 if argv[:3] == ("crab", "storage", "copy-content") and result.returncode == 0:
                     report = json.loads(result.stdout)["data"]
-                    print(json.dumps(dict(copy_content={key: report[key] for key in
-                                                        ("xet_objects", "xet_created", "lfs_objects", "lfs_uploaded")},
-                                          storage=traffic.counts - before)), flush=True)
+                    fields = ("xet_objects", "xet_created", "lfs_objects", "lfs_uploaded")
+                    phase = argv[argv.index("--live") + 1] if "--live" in argv else "offline"
+                    print(json.dumps(dict(copy_content={key: report[key] for key in fields if key in report},
+                                          phase=phase, storage=traffic.counts - before)), flush=True)
                 elif "--content" in argv and result.returncode == 0:
                     # Includes concurrent maintenance. Keep payloads and credentials out of logs.
                     print(json.dumps(dict(content=argv[argv.index("--content") + 1],
