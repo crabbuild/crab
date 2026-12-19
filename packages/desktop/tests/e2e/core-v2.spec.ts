@@ -565,6 +565,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
         rmSync(previousApp, { recursive: true, force: true });
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
       }
+      // A sidecar ping can succeed before React subscribes to repository-open events.
+      await expect(page.locator("aside").getByRole("button", { name: "Open Repository", exact: true })).toBeVisible();
       const handle = await call(page, "open_local", { repo_id: "runtime-recovery", path: repository });
       await page.evaluate(({ handle, repository }) => {
         window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path: repository } }));

@@ -107,7 +107,8 @@ def fixture_environment(work: Path, output: Path, endpoint: str, bucket: str,
     global_git = work / "gitconfig"
     global_git.touch()
     cache = work / "cache"
-    cache.mkdir()
+    # The SDK rejects existing cache roots accessible to other users.
+    cache.mkdir(mode=0o700)
     environment.update({
         "AWS_ACCESS_KEY_ID": secrets.token_hex(10),
         "AWS_SECRET_ACCESS_KEY": secrets.token_hex(24),
