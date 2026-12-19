@@ -294,6 +294,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
         allow_deletions: false,
         required_checks: vec![],
         required_integrations: vec![],
+        required_workflows: Vec::new(),
     });
     let external_policy = set_branch_protections(
         &h,

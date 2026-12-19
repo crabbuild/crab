@@ -1,4 +1,5 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
+pub(crate) mod gate;
 pub(crate) mod permits;
 pub(crate) mod publication;
 pub(crate) mod pull;
@@ -385,6 +386,10 @@ impl Read for Submission {
 
 const RUNS: &str = "actions/v1/runs/";
 
+fn automatic_receipt(event: Uuid) -> String {
+    format!("actions/v1/push-receipts/{event}")
+}
+
 fn index(id: Uuid) -> String {
     format!("{RUNS}{id}")
 }
@@ -669,7 +674,7 @@ impl Admit {
             update: None,
         };
         let receipt = if run.automatic() {
-            format!("actions/v1/push-receipts/{}", binding.submission)
+            automatic_receipt(binding.submission)
         } else {
             binding.key()
         };

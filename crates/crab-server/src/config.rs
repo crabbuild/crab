@@ -390,6 +390,9 @@ pub struct BranchProtection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub required_integrations: Vec<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub required_workflows: Vec<uuid::Uuid>,
 }
 
 /// A provider subject's explicit repository permission.
@@ -948,6 +951,7 @@ pub(crate) fn valid_branch_protections(rules: &[BranchProtection]) -> bool {
                 rule.require_up_to_date || rule.require_merge_queue,
                 &rule.required_checks,
                 &rule.required_integrations,
+                &rule.required_workflows,
             )
             && protected.insert(&rule.branch)
     })
@@ -958,11 +962,18 @@ pub(crate) fn valid_protection_requirements(
     require_up_to_date: bool,
     required_checks: &[String],
     required_integrations: &[uuid::Uuid],
+    required_workflows: &[uuid::Uuid],
 ) -> bool {
     let mut checks = HashSet::new();
-    let mut integrations = HashSet::new();
+    let valid_ids = |ids: &[uuid::Uuid]| {
+        let mut unique = HashSet::new();
+        ids.len() <= 16 && ids.iter().all(|id| !id.is_nil() && unique.insert(id))
+    };
     approvals <= 20
-        && (!require_up_to_date || !required_checks.is_empty() || !required_integrations.is_empty())
+        && (!require_up_to_date
+            || !required_checks.is_empty()
+            || !required_integrations.is_empty()
+            || !required_workflows.is_empty())
         && required_checks.len() <= 50
         && required_checks.iter().all(|check| {
             check.trim() == check
@@ -971,10 +982,8 @@ pub(crate) fn valid_protection_requirements(
                 && !check.chars().any(char::is_control)
                 && checks.insert(check.to_lowercase())
         })
-        && required_integrations.len() <= 16
-        && required_integrations
-            .iter()
-            .all(|id| !id.is_nil() && integrations.insert(id))
+        && valid_ids(required_integrations)
+        && valid_ids(required_workflows)
 }
 
 pub(crate) const DEFAULT_REPOSITORY_BRANCH: &str = "main";

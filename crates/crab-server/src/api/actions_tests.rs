@@ -1250,6 +1250,7 @@ jobs:
             h.json(RUNS, &alice).await["runs"].as_array().unwrap().len(),
             count
         );
+        run.clone()
     };
     let push = async |branch: &str| {
         std::fs::write(path.join("additional"), uuid::Uuid::now_v7().to_string()).unwrap();
@@ -1267,10 +1268,7 @@ jobs:
     std::fs::write(path.join("base-change"), "new").unwrap();
     let updated = commit("update base").await;
     assert!(git::with_http_token(path, &token, &["push", &remote, "main"]).await);
-    verify(&resumed, &updated, "synchronize", 4, 6).await;
-    h.server.cancellation.cancel();
-    worker.await.unwrap().unwrap();
-    h.close().await;
+    let advisory = verify(&resumed, &updated, "synchronize", 4, 6).await;
     let updates = std::mem::take(&mut *origin.requests.lock().unwrap());
     eprintln!("Actions pull updates trial {updates:?}");
     assert!(
@@ -1280,6 +1278,95 @@ jobs:
             && updates.deletes <= 576
     );
     assert!(updates.read_bytes <= 64 * 1024 * 1024 && updates.written_bytes <= 16 * 1024 * 1024);
+
+    let pull = "/api/repos/team/private/pulls/5";
+    let listing = h.json(ROUTE, &alice).await;
+    let workflow = &listing["pull_request_workflow"]["id"];
+    assert!(workflow.is_string());
+    assert_eq!(workflow, &advisory["workflow"]);
+    let protect = async |ids: Value| {
+        h.write(
+            Method::PUT,
+            "/api/repos/team/private/settings/branch-protections",
+            &alice,
+            json!({
+                "expected_version":1,"rules":[{"branch":"main","required_workflows":ids}]
+            }),
+        )
+        .await
+    };
+    assert_eq!(
+        protect(json!([workflow, workflow])).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    protect(json!([workflow])).await.error_for_status().unwrap();
+    let merge = async |head: &str| {
+        let detail = h.json(pull, &alice).await;
+        h.write(Method::POST,&format!("{pull}/merge"),&alice,json!({
+            "request_id":uuid::Uuid::now_v7(),"version":detail["version"],"method":"merge_commit","base_oid":updated,"head_oid":head,"message":"Merge tested proposal"
+        })).await
+    };
+    // A new requirement fences the existing success and schedules a fresh
+    // comparison without a browser, a new push or an external webhook.
+    let before = h.json(pull, &alice).await;
+    assert_eq!(before["merge_requirements"]["checks_satisfied"], false);
+    let required = verify(&resumed, &updated, "synchronize", 5, 9).await;
+    let detail = h.json(pull, &alice).await;
+    let checks = &detail["merge_requirements"];
+    assert_eq!(checks["checks_satisfied"], true, "{checks}");
+    assert_eq!(checks["checks"][0]["workflow_id"], *workflow);
+    assert_eq!(checks["checks"][0]["tested_sha"], required["commit"]);
+    assert_eq!(
+        checks["checks"][0]["actions_run_id"],
+        required["key"]["run"]
+    );
+    // A writer's successful status with the exact same name cannot rescue
+    // an edited workflow or reuse the previous proposed head.
+    git::success(path, &["switch", "feature"]).await;
+    std::fs::write(&file, source.replace("echo verified", "exit 1")).unwrap();
+    let untrusted = push("feature").await;
+    h.write(Method::POST,&format!("/api/repos/team/private/statuses/{untrusted}"),&alice,json!({
+        "request_id":uuid::Uuid::now_v7(),"context":checks["checks"][0]["context"],"state":"success"
+    })).await.error_for_status().unwrap();
+    let blocked = merge(&untrusted).await;
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "merge_blocked"
+    );
+    assert_eq!(
+        repo.open_view().await.unwrap().refs()["refs/heads/main"],
+        updated
+    );
+    std::fs::write(&file, source).unwrap();
+    let fixed = push("feature").await;
+    verify(&fixed, &updated, "synchronize", 6, 3).await;
+    let result = merge(&fixed)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let published = repo.open_view().await.unwrap().refs()["refs/heads/main"].clone();
+    assert_ne!(published, updated);
+    assert_eq!(
+        h.json(pull, &alice).await["merge"]["commit_oid"],
+        published,
+        "{result}"
+    );
+    h.server.cancellation.cancel();
+    worker.await.unwrap().unwrap();
+    h.close().await;
+    let gate = std::mem::take(&mut *origin.requests.lock().unwrap());
+    eprintln!("Actions required workflow trial {gate:?}");
+    assert!(
+        gate.gets + gate.heads <= 8192
+            && gate.lists <= 512
+            && gate.puts <= 1536
+            && gate.deletes <= 576
+    );
+    assert!(gate.read_bytes <= 64 * 1024 * 1024 && gate.written_bytes <= 16 * 1024 * 1024);
 }
 
 #[cfg(target_os = "linux")]
@@ -1561,6 +1648,8 @@ jobs:
                 pull: 1,
                 candidate: None,
                 contexts: vec![check["name"].as_str().unwrap().into()],
+                workflows: vec![],
+                comparison: None,
                 connections: vec![],
                 pipelines: vec![],
             };

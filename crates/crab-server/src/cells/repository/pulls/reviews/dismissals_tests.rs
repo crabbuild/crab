@@ -277,6 +277,7 @@ async fn protected_branch_policy_versions_and_invalid_states_leave_no_dismissal(
                 allow_deletions: false,
                 required_checks: vec![],
                 required_integrations: vec![],
+                required_workflows: Vec::new(),
             }],
         },
     )
@@ -600,6 +601,7 @@ async fn persisted_protections_override_the_configured_seed_in_both_directions()
                 allow_deletions: false,
                 required_checks: vec![],
                 required_integrations: vec![],
+                required_workflows: Vec::new(),
             }],
         },
     )

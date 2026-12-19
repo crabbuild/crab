@@ -689,6 +689,10 @@ impl RefPolicy {
             .iter()
             .flat_map(|rule| rule.required_integrations.iter().copied())
             .collect();
+        let mut workflows: HashSet<_> = protection
+            .iter()
+            .flat_map(|rule| rule.required_workflows.iter().copied())
+            .collect();
         let mut names = Vec::new();
         let mut bypass_options = Vec::new();
         let mut accepted = 0;
@@ -733,6 +737,7 @@ impl RefPolicy {
                 allow_deletions: false,
                 required_checks: Vec::new(),
                 required_integrations: Vec::new(),
+                required_workflows: Vec::new(),
             });
             rule.required_approvals = rule.required_approvals.max(ruleset.required_approvals);
             rule.required_code_owner_reviews |= ruleset.required_code_owner_reviews;
@@ -746,6 +751,13 @@ impl RefPolicy {
                     .iter()
                     .filter(|check| checks.insert(check.to_lowercase()))
                     .cloned(),
+            );
+            rule.required_workflows.extend(
+                ruleset
+                    .required_workflows
+                    .iter()
+                    .filter(|id| workflows.insert(**id))
+                    .copied(),
             );
             rule.required_integrations.extend(
                 ruleset
@@ -789,19 +801,24 @@ pub(crate) async fn replace(
     let fenced = |rules: &[BranchProtection]| -> HashSet<_> {
         rules
             .iter()
-            .filter(|rule| rule.require_merge_queue || !rule.allow_deletions)
+            .filter(|rule| {
+                rule.require_merge_queue
+                    || !rule.allow_deletions
+                    || !rule.required_workflows.is_empty()
+            })
             .map(|rule| {
                 (
                     format!("refs/heads/{}", rule.branch),
                     rule.require_merge_queue,
                     rule.allow_deletions,
+                    rule.required_workflows.clone(),
                 )
             })
             .collect()
     };
     let names = fenced(&current.rules)
         .symmetric_difference(&fenced(&rules))
-        .map(|(name, _, _)| name.clone())
+        .map(|(name, ..)| name.clone())
         .collect::<HashSet<_>>();
     if names.is_empty() {
         return replace_rules(server, repo, expected_version, rules).await;
@@ -814,7 +831,7 @@ pub(crate) async fn replace(
     tracker.spawn(async move {
         let server = server.as_ref();
         let repo = repo.as_ref();
-        // Queue and deletion policy changes share a lease with ref publication.
+        // Queue, deletion and workflow rules share a lease with ref publication.
         // Drain the Cell mutation and release it even if the HTTP caller leaves.
         let result = crab_remote::publication::with_leases(
             &repo.store,
@@ -921,6 +938,7 @@ pub(crate) fn protection_record(rule: BranchProtection) -> BranchProtectionRecor
         allow_deletions: rule.allow_deletions,
         required_checks: rule.required_checks,
         required_integrations: rule.required_integrations,
+        required_workflows: rule.required_workflows,
     }
 }
 
@@ -942,6 +960,7 @@ fn branch_protections(settings: BranchProtectionSettings) -> Result<BranchProtec
                 allow_deletions: rule.allow_deletions,
                 required_checks: rule.required_checks,
                 required_integrations: rule.required_integrations,
+                required_workflows: rule.required_workflows,
             })
             .collect(),
     };

@@ -9,7 +9,7 @@ use super::{
 use crate::cells::{
     Result,
     application::{Read, Transaction},
-    repository::{CLASS, CommitStatusRecord, ListCommitStatuses, integrations},
+    repository::{CLASS, CommitStatusRecord, ListCommitStatuses, actions::gate, integrations},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -18,6 +18,8 @@ pub(crate) struct Input {
     pub pull: u64,
     pub candidate: Option<String>,
     pub contexts: Vec<String>,
+    pub workflows: Vec<Uuid>,
+    pub comparison: Option<gate::Comparison>,
     pub connections: Vec<Uuid>,
     /// Operator pipeline bindings and revisions installed for the repository.
     pub pipelines: Vec<(Uuid, [u8; 32])>,
@@ -27,6 +29,7 @@ pub(crate) struct Input {
 pub(crate) struct Reports {
     pub statuses: Vec<Status>,
     pub runs: Vec<Run>,
+    pub workflow: Option<gate::Evidence>,
     pub connections: Vec<integrations::RequiredConnection>,
 }
 
@@ -170,6 +173,13 @@ fn reports(
     Ok(Reports {
         statuses,
         runs,
+        // PR test merges and exact prospective candidates are distinct
+        // targets. A candidate needs its own execution evidence.
+        workflow: if input.workflows.is_empty() || candidate {
+            None
+        } else {
+            Some(gate::select(context, input)?)
+        },
         connections: integrations::required_connections(
             context,
             oid,

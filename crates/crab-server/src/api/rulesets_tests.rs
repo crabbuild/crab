@@ -292,6 +292,75 @@ async fn branch_and_tag_rulesets_guard_http_and_native_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn workflow_requirements_layer_by_id_and_block_without_an_enrolled_executor() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let (work, remote, base) = seed(&h, &alice).await;
+    let path = work.path();
+    git::success(path, &["switch", "-c", "feature"]).await;
+    git::success(path, &["commit", "--allow-empty", "-m", "feature"]).await;
+    git::success(path, &["push", remote.as_str(), "feature"]).await;
+    let head = git::success(path, &["rev-parse", "HEAD"]).await;
+    h.write(Method::POST,&format!("{REPO}/pulls"),&alice,json!({
+        "request_id":Uuid::now_v7(),"title":"Feature","body":"","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"
+    })).await.error_for_status().unwrap();
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let mut native = rule("PR builds", "branch", "~DEFAULT_BRANCH");
+    native["required_workflows"] = json!([first, second]);
+    h.write(
+        Method::PUT,
+        RULESETS,
+        &alice,
+        json!({"expected_version":0,"rulesets":[native]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let pull = format!("{REPO}/pulls/1");
+    let layered = h.json(&pull, &alice).await;
+    let checks = layered["merge_requirements"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["context"], "ci/test");
+    assert_eq!(checks[1]["provider"], "crab_actions");
+    // Replace the fixture's review and CI rules so only native evidence
+    // can prevent this otherwise eligible fast-forward.
+    h.write(
+        Method::PUT,
+        &format!("{REPO}/settings/branch-protections"),
+        &alice,
+        json!({"expected_version":0,"rules":[{"branch":"main","required_workflows":[first]}]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let merged = h.json(&pull, &alice).await;
+    let checks = merged["merge_requirements"]["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["workflow_id"], first.to_string());
+    assert_eq!(checks[1]["workflow_id"], second.to_string());
+    assert!(checks.iter().all(|check| check["state"].is_null()));
+    assert_eq!(merged["merge_requirements"]["checks_satisfied"], false);
+    let response = h
+        .write(
+            Method::POST,
+            &format!("{pull}/merge"),
+            &alice,
+            json!({
+                "request_id":Uuid::now_v7(),"version":merged["version"],
+                "method":"fast_forward","base_oid":base,"head_oid":head
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "merge_blocked"
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pull_requirements_layer_classic_and_matching_rulesets_at_publication() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
