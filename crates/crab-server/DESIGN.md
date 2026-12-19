@@ -423,7 +423,6 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Commit | Queue final publication. Recheck authorization, archive state and snapshot. Obtain the Repository Cell decision and materialize the refs. |
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
-
 All replicas contend for the same fixed slots beneath the deployment root at
 `.crab/http-server/v1/admission`. Each five-minute slot lease renews every
 third of its lifetime. Response-body or worker completion releases it;
@@ -492,7 +491,7 @@ The HTTP boundary performs these checks before publication:
 - Content type is `application/x-git-receive-pack-request`
 - Content encoding is absent or `identity`
 - One shared Git transfer permit is available, otherwise HTTP 429
-- Body remains within 2 GiB and the five-minute cooperative budget
+- Body remains within 8 GiB and the 30-minute cooperative budget
 
 The request can contain bounded `shallow <oid>` declarations before its first ref command. They describe the client but do not prove server connectivity. Every omitted parent must still resolve from committed remote visibility.
 
@@ -520,13 +519,9 @@ The server rejects corrupt, truncated, overlong, or trailing data before any ref
 
 ### Bound reconstruction work
 
-| Input | Limit |
-| --- | ---: |
-| Pack bytes | 2 GiB |
-| Incoming objects | 1,000,000 |
-| One inflated object | 64 MiB |
-| Aggregate inflation | 8 GiB |
-| Delta depth | 128 |
+The [receive limits](docs/git.md#apply-receive-limits) constrain pack size,
+object counts, inflation and delta depth independently. The server applies
+them through [receive validation](src/git/receive/validate.rs).
 
 Decoded objects and delta programs use disk spools instead of retaining the complete pack in memory. Cancellation checks run between chunks and delta instructions.
 
@@ -982,15 +977,7 @@ The receive path layers independent bounds so one generous resource does not byp
 | Resource | Current bound |
 | --- | ---: |
 | Concurrent Git fetch, push, and LFS work | 4 per process |
-| HTTP receive body | 2 GiB |
-| Whole receive budget | 5 minutes |
-| Ref commands | 1,024 |
-| Incoming objects | 1,000,000 |
-| Individual Git object | 64 MiB |
-| Pack inflation | 8 GiB |
-| Delta depth | 128 |
-| Graph steps | 1,000,000 |
-| Remote graph bytes | 512 MiB |
+| Request, pack and graph limits | [Git receive limits](docs/git.md#apply-receive-limits) |
 | Pointer dependencies | 1,024 |
 | One dependency | Pointer-format and provider limits |
 | Aggregate dependency bytes | No separate logical-byte cap |
