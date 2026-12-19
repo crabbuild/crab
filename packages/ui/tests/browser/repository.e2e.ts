@@ -904,6 +904,124 @@ test("repository tabs keep data selections separate and skip creation forms", as
   );
 });
 
+test("native Actions retries the same submission and shows job logs and cancellation", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97033";
+  const path = ".github/workflows/build.yml";
+  const run = {
+    path,
+    commit: oid,
+    queued_ms: 1730000000000,
+    reference: "refs/heads/main",
+  };
+  const base = "**/api/repos/team/project/actions";
+  let cancelled = false;
+  const submissions: string[] = [];
+  await page.route(base + "/workflows?*", (route) =>
+    route.fulfill({
+      json: { commit: oid, workflows: [{ path, diagnostic: null }] },
+    }),
+  );
+  await page.route(base + "/runs?*", (route) =>
+    route.fulfill({
+      json: {
+        runs: [
+          {
+            ...run,
+            id,
+            status: cancelled ? "cancelled" : "queued",
+            execution_enabled: true,
+          },
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
+    const request = route.request();
+    expect(request.method()).toBe("POST");
+    expect(request.headers()["x-crab-repository-id"]).toBe(
+      "00000000-0000-4000-8000-000000000099",
+    );
+    const body = request.postDataJSON();
+    expect(body.expected_commit).toBe(oid);
+    expect(body.inputs).toEqual({ lint: true });
+    submissions.push(body.submission_id);
+    if (submissions.length === 1) return route.abort();
+    return route.fulfill({ status: 202, json: { run: { key: { run: id } } } });
+  });
+  await page.route(base + "/runs/" + id + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run,
+        execution_enabled: true,
+        status: cancelled ? "cancelled" : "queued",
+        executor_jobs: cancelled ? [] : ["build[0]"],
+        jobs: [
+          {
+            id: "build[0]",
+            runner: "ubuntu-24.04",
+            needs: [],
+            state: cancelled ? "cancelled" : "queued",
+          },
+          {
+            id: "test",
+            runner: "ubuntu-latest",
+            needs: ["build[0]"],
+            state: cancelled ? "cancelled" : "blocked",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(base + "/runs/" + id + "/jobs/*/logs?*", (route) => {
+    const url = new URL(route.request().url());
+    expect(decodeURIComponent(url.pathname)).toContain("/build[0]/logs");
+    const cursor = Number(url.searchParams.get("cursor"));
+    return route.fulfill({
+      json: {
+        next: cursor + 1,
+        complete: false,
+        eof: false,
+        step: {
+          index: 1,
+          part: cursor,
+          partial: true,
+          stdout: { lines: [cursor ? "build ready" : "[redacted]"] },
+          stderr: { lines: [] },
+        },
+      },
+    });
+  });
+  await page.route(base + "/runs/" + id + "/cancel?*", (route) => {
+    expect(route.request().method()).toBe("POST");
+    cancelled = true;
+    return route.fulfill({ status: 202 });
+  });
+  await page.goto("/team/project");
+  await page.getByRole("link", { name: "Actions", exact: true }).click();
+  await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
+  await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await page.getByRole("button", { name: "Run workflow" }).click();
+  await page.getByRole("button", { name: "Retry submission" }).click();
+  await expect(page).toHaveURL("/team/project/actions/runs/" + id);
+  expect(submissions).toEqual([expect.any(String), submissions[0]]);
+  await expect(page.getByText("Needs build[0]")).toBeVisible();
+  await expect(page.getByText("[redacted]")).toBeVisible();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByText("build ready")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel run" }).click();
+  await expect(
+    page.getByText("cancelled", { exact: true }).first(),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "All workflow runs" }).click();
+  await expect(
+    page.getByRole("link", { name: /build.yml.*cancelled/ }),
+  ).toBeVisible();
+});
+
 test("all repository tabs fit a phone and arrow keys only move focus", async ({
   page,
 }) => {

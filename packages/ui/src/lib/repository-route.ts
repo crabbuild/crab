@@ -12,6 +12,7 @@ export interface RepositoryRoute {
   pull?: string;
   pullTab?: string;
   pullCommit?: string;
+  run?: string;
   release?: string;
   milestone?: string;
   project?: string;
@@ -94,6 +95,7 @@ export function repoHref(
     pull,
     pull_tab,
     pull_commit,
+    run,
     release,
     milestone,
     project,
@@ -150,6 +152,8 @@ export function repoHref(
         : milestone
           ? `/milestones/${encodeURIComponent(milestone)}`
           : "/milestones";
+  } else if (view === "actions") {
+    suffix = run ? `/actions/runs/${encodeURIComponent(run)}` : "/actions";
   } else if (view === "releases") {
     suffix =
       action === "new"
@@ -345,6 +349,16 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
         return { ...route, view: "milestones", action: "new" };
       if (/^[1-9]\d*$/.test(tail[0]))
         return { ...route, view: "milestones", milestone: tail[0] };
+      return null;
+    }
+    if (page === "actions") {
+      if (!tail.length) return { ...route, view: page };
+      if (
+        tail.length === 2 &&
+        tail[0] === "runs" &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(tail[1])
+      )
+        return { ...route, view: page, run: tail[1] };
       return null;
     }
     if (page === "releases") {
