@@ -484,6 +484,7 @@ struct MergeRequirements {
     unresolved_conversations: Option<u64>,
     head_up_to_date: Option<bool>,
     checks_satisfied: bool,
+    refreshing_workflow: bool,
     checks: Vec<RequiredCheck>,
     candidate_checks: Option<Vec<RequiredCheck>>,
     satisfied: bool,
@@ -623,7 +624,7 @@ async fn requirements(
     let protection = policy.protection.as_ref();
     let outcomes = match protection {
         Some(rule) => tokio::try_join!(
-            required_checks::load(server, repo, rule, pull, base_oid, head_oid, tested_oid),
+            required_checks::load(server, repo, rule, pull, base_oid, head_oid, target),
             async {
                 if rule.require_conversation_resolution {
                     review_threads::storage::unresolved_conversations(server, repo, pull.number)
@@ -717,6 +718,15 @@ async fn requirements(
     requirements.last_push_approval = last_push_approval;
     requirements.satisfied &=
         last_push_approval.is_none_or(|status| matches!(status, last_push::Report::Approved));
+    // A predecessor landing can invalidate only the PR workflow. Keep the
+    // existing queue deadline while it refreshes, without relaxing any
+    // review or other check requirement for admission or publication.
+    requirements.refreshing_workflow = requirements.satisfied
+        && !requirements.checks_satisfied
+        && requirements.checks.iter().all(|check| {
+            check.state() == Some(StatusState::Success) || check.waiting_for_workflow()
+        });
+    requirements.satisfied &= requirements.checks_satisfied;
     Ok(requirements)
 }
 
@@ -834,6 +844,7 @@ fn merge_requirements(
             unresolved_conversations: None,
             head_up_to_date: None,
             checks_satisfied: true,
+            refreshing_workflow: false,
             checks,
             candidate_checks: None,
             satisfied: true,
@@ -882,7 +893,8 @@ fn merge_requirements(
         checks_satisfied,
         checks,
         candidate_checks: None,
-        satisfied: reviews_satisfied && checks_satisfied,
+        refreshing_workflow: false,
+        satisfied: reviews_satisfied,
     }
 }
 

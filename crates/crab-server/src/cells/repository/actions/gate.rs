@@ -9,6 +9,7 @@ pub(crate) struct Available {
     pub id: Uuid,
     pub path: String,
     pub reference: String,
+    pub merge_group: bool,
 }
 
 impl Read for Available {
@@ -38,6 +39,7 @@ impl Read for Available {
             id: *id,
             path: policy.path,
             reference: policy.reference,
+            merge_group: policy.merge_group,
         }))
     }
 }
@@ -72,11 +74,13 @@ pub(crate) struct Comparison {
     pub version: u64,
     pub base: String,
     pub parents: Parents,
+    pub queue: Option<queue::Publication>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Evidence {
     Blocked(String),
+    Needed(Box<queue::Request>),
     Current {
         workflow: Uuid,
         run: Uuid,
@@ -88,6 +92,7 @@ pub(crate) enum Evidence {
 pub(in crate::cells::repository) fn select(
     ctx: &mut Transaction<'_>,
     input: &required::Input,
+    candidate: bool,
 ) -> Result<Evidence> {
     let blocked = |reason: &str| Ok(Evidence::Blocked(reason.to_owned()));
     let Some(comparison) = &input.comparison else {
@@ -115,8 +120,37 @@ pub(in crate::cells::repository) fn select(
     else {
         return blocked("The required workflow identity is unavailable on the approved branch.");
     };
-    let Some((event, _)) = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(input.pull))? else {
-        return blocked("No workflow has been scheduled for this comparison.");
+    let (event, target) = if candidate {
+        let Some(publication) = comparison
+            .queue
+            .as_ref()
+            .filter(|p| Some(&p.commit) == input.candidate.as_ref())
+        else {
+            return blocked("A published queue candidate is required.");
+        };
+        if !policy.merge_group {
+            return blocked("The signed approval does not include a merge group plan.");
+        }
+        match queue::select(
+            ctx,
+            input.pull,
+            comparison.version,
+            *workflow,
+            &input.head,
+            publication,
+        )? {
+            queue::Selection::Current(event, target) => (event, Some(target)),
+            queue::Selection::Needed(request) => return Ok(Evidence::Needed(Box::new(request))),
+            queue::Selection::Unavailable => {
+                return blocked("Waiting for the current queue attempt.");
+            }
+        }
+    } else {
+        let Some((event, _)) = ctx.document::<(Uuid, Option<Uuid>)>(&pull::latest(input.pull))?
+        else {
+            return blocked("No workflow has been scheduled for this comparison.");
+        };
+        (event, None)
     };
     let Some(saved) = ctx.document::<Saved>(&automatic_receipt(event))? else {
         return if ctx.document::<pull::Pending>(&pull::key(event))?.is_some() {
@@ -139,6 +173,10 @@ pub(in crate::cells::repository) fn select(
             && p.base_ref == origin.base_ref
     });
     if !current
+        || origin.group() != target.as_ref()
+        || target
+            .as_ref()
+            .is_some_and(|g| g.publication.commit != run.commit)
         || origin.number != input.pull
         || origin.base_oid != comparison.base
         || origin.head_oid != input.head

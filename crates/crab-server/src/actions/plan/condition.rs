@@ -130,20 +130,26 @@ impl Context<'_> {
     }
 
     fn lookup(&self, token: &str) -> Check<Operand> {
-        // PR-specific values come from the admitted comparison. Keep them
-        // out of signed planning inputs and defer only supported step fields.
+        // Only a verified comparison can supply these runtime fields.
+        // Do not let a preview stand in for a published candidate.
         if self.step.is_some()
-            && self.github.get("event_name").and_then(Value::as_str) == Some("pull_request")
             && let Some(name) = token.strip_prefix("github.")
+            && let Some(event) = self.github.get("event_name").and_then(Value::as_str)
             && matches!(
-                name,
-                "ref"
-                    | "ref_name"
-                    | "sha"
-                    | "event.action"
-                    | "event.number"
-                    | "event.pull_request.head.sha"
-                    | "event.pull_request.base.sha"
+                (event, name),
+                (
+                    "pull_request" | "merge_group",
+                    "ref" | "ref_name" | "sha" | "event.action"
+                ) | (
+                    "pull_request",
+                    "event.number" | "event.pull_request.head.sha" | "event.pull_request.base.sha"
+                ) | (
+                    "merge_group",
+                    "event.merge_group.head_sha"
+                        | "event.merge_group.base_sha"
+                        | "event.merge_group.base_ref"
+                        | "event.merge_group.head_ref"
+                )
             )
         {
             return Ok(self.github.get(name).cloned());

@@ -171,7 +171,8 @@ impl Mutation for Report {
         {
             return Err(Error::RequestConflict);
         }
-        if row.finished()
+        if !queue::authorized(ctx, &row.run)?
+            || row.finished()
             || row.stop.is_some()
             || !row.executing.contains(&job)
             || !row.permitted.contains(&job)

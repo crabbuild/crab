@@ -18,6 +18,9 @@ pub(crate) enum Event {
         branch: String,
         changed_paths: Option<Vec<String>>,
     },
+    MergeGroup {
+        base: String,
+    },
     PullRequest {
         base: String,
         activity: String,
@@ -35,6 +38,7 @@ impl Event {
                 branch,
                 changed_paths,
             } => ("push", branch, changed_paths, None),
+            Self::MergeGroup { base } => ("merge_group", base, &None, Some("checks_requested")),
             Self::PullRequest {
                 base,
                 activity,
@@ -52,6 +56,15 @@ impl Event {
             other if names(Some(other))?.contains(&name) => &Value::Null,
             _ => return Ok(false),
         };
+        if matches!(self, Self::MergeGroup { .. }) {
+            if !options.is_null() {
+                fields(options, &["types"])?;
+            }
+            return match options.get("types") {
+                None => Ok(true),
+                Some(v) => Ok(names(Some(v))?.contains(&"checks_requested")),
+            };
+        }
         if !options.is_null() {
             fields(
                 options,
@@ -170,6 +183,34 @@ pub(super) fn compile(pattern: &str) -> Check<Pattern<'_>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn merge_groups_require_a_distinct_trigger() {
+        let group = Event::MergeGroup {
+            base: "main".into(),
+        };
+        assert!(!group.matches(&json!("pull_request")).unwrap());
+        assert!(
+            group
+                .matches(&json!(["pull_request", "merge_group"]))
+                .unwrap()
+        );
+        assert!(
+            group
+                .matches(&json!({"merge_group":{"types":["checks_requested"]}}))
+                .unwrap()
+        );
+        assert!(
+            !group
+                .matches(&json!({"merge_group":{"types":["destroyed"]}}))
+                .unwrap()
+        );
+        assert!(
+            group
+                .matches(&json!({"merge_group":{"paths":["**"]}}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn large_literal_lists_keep_order_without_expanding_the_wildcard_budget() {

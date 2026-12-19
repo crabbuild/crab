@@ -30,6 +30,7 @@ pub(crate) struct Push {
 pub(crate) struct Policy {
     pub on_pull_request: bool,
     pub include_updates: bool,
+    pub merge_group: bool,
     pub repository: Uuid,
     pub epoch: u32,
     pub reference: String,

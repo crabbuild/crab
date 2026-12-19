@@ -92,7 +92,10 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
         oid
     };
     let source = ActionSource::capture(repo, event, &commit).map_err(source_error)?;
-    let names = BTreeSet::from([origin.base_ref.clone(), origin.head_ref.clone()]);
+    let mut names = BTreeSet::from([origin.base_ref.clone(), origin.head_ref.clone()]);
+    if origin.group().is_some() {
+        names.insert(origin.reference());
+    }
     let deletion = {
         let source = &source;
         let pending = &pending;
@@ -120,6 +123,15 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
                 .transaction
                 .as_ref()
                 .is_none_or(|tx| live.visible_ref_transactions().get(changed) == Some(tx))
+                && origin.group().is_none_or(|g| {
+                    let name = origin.reference();
+                    g.publication.commit == commit
+                        && live.refs().get(&name) == Some(&commit)
+                        && live.visible_ref_transactions().get(&name)
+                            == Some(&g.publication.transaction)
+                        && Parents::capture(&live, &origin.base_ref, &origin.head_ref)
+                            == origin.parents
+                })
                 && live.head() == origin.base_ref
                 && live.refs().get(&origin.base_ref) == Some(&origin.base_oid)
                 && live.refs().get(&origin.head_ref) == Some(&origin.head_oid);
@@ -136,24 +148,24 @@ pub(super) async fn process(server: &Server, pending: Pending) -> Result<()> {
                 resolve(server, repo, event, Step::Absent(expected)).await?;
                 return Ok(None);
             } else {
-                let merge = match built {
-                    Some(m) => m,
-                    None => Box::pin(crate::api::action_merge(server, repo, origin))
-                        .await?
-                        .ok_or(ReceiveError::BranchChanged)?,
+                let objects = if origin.group().is_some() {
+                    // Retain the queue's already published commit even when
+                    // the candidate ref is later replaced or removed.
+                    Vec::new()
+                } else {
+                    let merge = match built {
+                        Some(m) => m,
+                        None => Box::pin(crate::api::action_merge(server, repo, origin))
+                            .await?
+                            .ok_or(ReceiveError::BranchChanged)?,
+                    };
+                    if merge.oid.to_string() != commit {
+                        return Err(ReceiveError::BranchChanged);
+                    }
+                    merge.objects
                 };
-                if merge.oid.to_string() != commit {
-                    return Err(ReceiveError::BranchChanged);
-                }
-                Box::pin(source.publish(
-                    server,
-                    repo,
-                    fence.as_ref(),
-                    &writers,
-                    &cancel,
-                    merge.objects,
-                ))
-                .await?
+                Box::pin(source.publish(server, repo, fence.as_ref(), &writers, &cancel, objects))
+                    .await?
             };
             #[cfg(test)]
             if pending.interrupt_after_capture {
@@ -239,10 +251,15 @@ async fn plan_merge(
         let discovery = discovery.clone();
         let path = pending.path.clone();
         let reference = origin.base_ref.clone();
-        let event = plan::Event::PullRequest {
-            activity: origin.activity.name().into(),
-            base: reference.trim_start_matches("refs/heads/").into(),
-            changed_paths,
+        let base = reference.trim_start_matches("refs/heads/").into();
+        let event = if origin.group().is_some() {
+            plan::Event::MergeGroup { base }
+        } else {
+            plan::Event::PullRequest {
+                activity: origin.activity.name().into(),
+                base,
+                changed_paths,
+            }
         };
         tokio::task::spawn_blocking(move || plan::preview(&discovery, &path, event, &reference))
             .await

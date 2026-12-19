@@ -4,6 +4,7 @@ pub(crate) mod permits;
 pub(crate) mod publication;
 pub(crate) mod pull;
 pub(crate) mod push;
+pub(crate) mod queue;
 pub(crate) mod refresh;
 pub(crate) mod reports;
 pub(crate) mod retention;
@@ -909,6 +910,15 @@ impl State {
             if !self.eligible(&candidate, ctx.now_ms()) {
                 continue;
             }
+            // The planning quota can exceed the installed host capacity.
+            // Keep the waiter in place until the previous child retires. A
+            // Cellar refusal after a durable open would terminate this job.
+            if candidate.run.enrollment.is_some()
+                && self.occupied >= crate::cells::enrollment::EXECUTOR_SLOTS
+            {
+                self.waiters.push_front(next);
+                break;
+            }
             let job = candidate
                 .waiting
                 .pop_first()
@@ -1057,6 +1067,7 @@ impl Mutation for Finish {
                 // An old run can finish after cancellation, grant expiry or
                 // path reuse. Preserve its outcome without publishing success.
                 let eligible = entry.stop.is_none()
+                    && queue::authorized(ctx, &run)?
                     && ledger.registry.as_ref().is_some_and(|registry| {
                         registry.epoch == run.owner_epoch
                             && registry.workflows.get(&run.path) == Some(&run.workflow)

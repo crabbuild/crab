@@ -7,6 +7,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+// The scheduler and the local Cellar resource profile share this bound.
+// Retained output keeps a slot occupied through confirmed retirement.
+pub(super) const EXECUTOR_SLOTS: usize = 1;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
@@ -36,6 +40,7 @@ struct TrustedBranch {
     on_pull_request: bool,
     #[serde(default)]
     include_updates: bool,
+    merge_group_plan_digest: Option<String>,
 }
 
 impl Approval {
@@ -45,6 +50,12 @@ impl Approval {
             (None, Some(branch)) => {
                 !(branch.on_push && branch.on_pull_request)
                     && (!branch.include_updates || branch.on_pull_request)
+                    && branch
+                        .merge_group_plan_digest
+                        .as_ref()
+                        .is_none_or(|digest| {
+                            branch.include_updates && hex(digest, 64) && digest != &self.plan_digest
+                        })
                     && branch.reference.starts_with("refs/heads/")
                     && crab_git::validate_push_refname(&branch.reference).is_ok()
                     && branch
@@ -237,6 +248,7 @@ impl Enrollment {
         Some(super::repository::actions::push::Policy {
             on_pull_request: branch.on_pull_request,
             include_updates: branch.include_updates,
+            merge_group: branch.merge_group_plan_digest.is_some(),
             repository: self.approval.repository,
             epoch: self.approval.owner_epoch,
             reference: branch.reference.clone(),
@@ -248,10 +260,19 @@ impl Enrollment {
 
     pub fn approve(&self, run: &Run, now: i64) -> Option<&str> {
         let policy = &self.approval;
+        let digest = if run.pull.as_ref().is_some_and(|p| p.group().is_some()) {
+            policy
+                .trusted_branch
+                .as_ref()?
+                .merge_group_plan_digest
+                .as_ref()?
+        } else {
+            &policy.plan_digest
+        };
         (run.key.repository == policy.repository
             && run.owner_epoch == policy.owner_epoch
             && policy.covers(run)
-            && run.plan_digest == policy.plan_digest
+            && &run.plan_digest == digest
             && policy.expires_ms > now)
             .then_some(&self.digest)
     }
@@ -289,11 +310,9 @@ impl Enrollment {
                 graph,
                 self.approval.image.clone(),
                 self.approval.fence_image.clone(),
-                // Cellar also charges retained output against the host slot
-                // count. One slot bounds unread spools after a container exits.
                 super::sandbox::Resources {
                     instance: "compute-2",
-                    slots: 1,
+                    slots: EXECUTOR_SLOTS as u64,
                     memory_bytes: 4 << 30,
                 },
             )

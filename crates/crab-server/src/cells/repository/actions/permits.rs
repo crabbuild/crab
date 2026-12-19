@@ -105,6 +105,7 @@ impl Read for Authority {
             || row.pending
             || row.grant_at.is_some()
             || !row.permitted.contains(&job)
+            || !queue::authorized(ctx, &row.run)?
             || !executor.authorizes(&row.run, ctx.now_ms())
             || assignment.executor != executor.executor()
             || !state(ctx)?.is_some_and(|state| state.eligible(&row, ctx.now_ms()))
@@ -179,7 +180,8 @@ impl Mutation for ExecutorPermit {
                     return Err(Error::RequestConflict);
                 }
                 let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
-                if row.pending
+                if !queue::authorized(ctx, run)?
+                    || row.pending
                     || row.grant_at.is_some()
                     || !ledger.eligible(&row, ctx.now_ms())
                     || !row.permitted.contains(&job)
