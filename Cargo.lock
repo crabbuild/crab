@@ -2357,9 +2357,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-container"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "540954671c6752d80a7aeb407b9d076f9b8372e36d4fa159991ed23a7701c336"
+checksum = "5ce6374b1a6619ec72bf536092e7f1fe718742beb4cc523330381acaebc3d3f2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2391,9 +2391,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-egress"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd3932974068567289707394b5d8db6f678a5a6fb1074dd42b6bdd5ddd3d5ffb"
+checksum = "24f5756d587cb69496a8ac9c2881208eecfdcda9e98a178f9710c97e74794455"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2407,15 +2407,15 @@ dependencies = [
 
 [[package]]
 name = "cellar-logic"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04299c97fa1f55dca2b1ccf9bb5af951719098e1216001806bb5ab22248eea0"
+checksum = "74d43fcb6adf1a28ea2cd78a1fe9a3ef661a6db670b6dbbf24ef0f225db5c9d7"
 
 [[package]]
 name = "cellar-ltx"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28ddd13fd9867c0595a31c365f2dac6eecc70bf228fc65bbb4563eb277b30618"
+checksum = "414e874f8b629452620b9e89b133d0aa4c57283d76ecae3657ad72d457b42ab6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2438,9 +2438,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-main"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90cce032c235b85f1e877d20a55bb35446c1123fcd666d5c9c3adc9e76647212"
+checksum = "c8aee5860360548e9bcf26bc0d5628e6b80f394a5d95592cefea6e517307db73"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2514,9 +2514,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-native"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e8fa967e2dc98dc0dc6526baade6404da98d02cd8bbf40ff39b1ba49395bd7f"
+checksum = "e39426b65fac733d0c098eff4fd71dd75405ade4dbaefe36ad4ffa8a8124a9ec"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2555,9 +2555,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-raft"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8bc794c1593faf9691f81b3dd9ce6a5da6de67f9e30c3f044ae927bfe780723"
+checksum = "ed7a11d3426bb0ee30590dad47c8acf78928c8432839690f839ec2ec36ceb0b5"
 dependencies = [
  "bytes",
  "cellar-raft-proto",
@@ -2571,9 +2571,9 @@ dependencies = [
 
 [[package]]
 name = "cellar-raft-engine"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "257f658836d557087a7c604b1cadcd5b186b2eda4e02709fdbe745daa827a4e3"
+checksum = "b85f498e635a9e9d6c380886bf0f3c14be206f5e46eb0028d58c4d3585b2baf4"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -6436,7 +6436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b305d85504de270ad3525d726a6b69cc59ee7b2269b014387651107ab9f0755b"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]

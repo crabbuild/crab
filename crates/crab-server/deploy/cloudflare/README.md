@@ -13,7 +13,7 @@ Operator → Cloudflare Access → one container → private R2 bucket
 The container has 1 vCPU, 3 GiB of memory and 20 GB of ephemeral disk.
 Cellar persists application state in object storage.
 
-The native runtime's [release gates](../../CELLAR.md) still apply. Cellar 0.2.2
+The native runtime's [release gates](../../CELLAR.md) still apply. Cellar 0.2.3
 carries the SQLite WAL-reset fix; provider, fault and resource qualification
 remain required. Successful cloud smoke tests do not qualify this profile for
 critical repositories or a server release.

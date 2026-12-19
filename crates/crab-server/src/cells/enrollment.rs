@@ -181,7 +181,7 @@ impl Enrollment {
         {
             return Err(Error::Invalid("Invalid Actions release catalog"));
         }
-        if approval.profile != "crab-steps-v4"
+        if approval.profile != "crab-steps-v5"
             || approval.log_lines.len() > 16
             || approval
                 .log_lines
@@ -250,6 +250,13 @@ impl Enrollment {
                 graph,
                 self.approval.image.clone(),
                 self.approval.fence_image.clone(),
+                // Cellar also charges retained output against the host slot
+                // count. One slot bounds unread spools after a container exits.
+                super::sandbox::Resources {
+                    instance: "compute-2",
+                    slots: 1,
+                    memory_bytes: 4 << 30,
+                },
             )
             .map_err(Error::sdk)?,
         );

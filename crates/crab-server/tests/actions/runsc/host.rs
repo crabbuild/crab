@@ -254,8 +254,19 @@ pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
     .unwrap();
     host.config.runtime.handler_budget = Duration::from_secs(10);
     host.config.actor.core.operation_deadline_ms = Some(15_000);
-    host.services.containers =
-        Some(sandbox::engine(&mut host.graph, profile.image.clone(), profile.fence).unwrap());
+    host.services.containers = Some(
+        sandbox::engine(
+            &mut host.graph,
+            profile.image.clone(),
+            profile.fence,
+            sandbox::Resources {
+                instance: "basic",
+                slots: 2,
+                memory_bytes: 1 << 30,
+            },
+        )
+        .unwrap(),
+    );
     let (node, address) = launch(host).await;
     (node, address, profile.image)
 }

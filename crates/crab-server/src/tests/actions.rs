@@ -37,7 +37,7 @@ pub(crate) fn signed(
     }))
     .unwrap();
     policy["catalog_sha256"] = json!(format!("{:x}", Sha256::digest(&catalog)));
-    policy["profile"] = json!("crab-steps-v4");
+    policy["profile"] = json!("crab-steps-v5");
     policy["executor"] = json!(public(key));
     let document = serde_json::to_vec(&policy).unwrap();
     std::fs::write(&config.catalog, &catalog).unwrap();

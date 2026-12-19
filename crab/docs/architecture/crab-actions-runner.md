@@ -1,18 +1,19 @@
 # Crab Actions: Cellar sandbox runner design and implementation plan
 
-Status: Phases 0 and 1 in progress. A Linux Cellar child ran the unchanged Node
+Status: Phases 0–4 are in progress. A Linux Cellar child ran the unchanged Node
 workflow with local checkout and setup-node actions under `runsc`.
 [Cellar 0.2.2](https://github.com/crabbuild/cellar/releases/tag/v0.2.2) includes
 the [late helper fix](https://github.com/crabbuild/cellar/pull/395). The server
-exposes discovery, event previews and manual planning. An opt-in signed
+exposes discovery, manual dispatch, plan previews and opted-in branch pushes. An opt-in signed
 [executor profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
 admits only reviewed short shell jobs. General workflow execution remains gated.
 
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
 Crab pins the published `cellar-main` SDK and the `cellar-container`
-adapter at 0.2.2, built from
-`f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
+adapter at [0.2.3](https://crates.io/crates/cellar-main/0.2.3), built from
+`a0a5abecb90e8c76ea64ab68d75df61d2831b522`. Earlier results for 0.2.2
+refer to `f8ce5f3e59754919ab6d3c44f81686c0f628fcc9`.
 
 See [Phase 0 results and remaining gates](#phase-0-results-and-remaining-gates).
 
@@ -1165,10 +1166,10 @@ checkout SHA and both upload and download artifact actions.
 
 #### Cellar qualification
 
-Crab's lockfile resolves the same 0.2.2 SDK artifact as the published
+Crab's lockfile resolves the same 0.2.3 SDK artifact as the published
 adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites.
-Four support files live outside the published packages. The script reads
+Five support files live outside the published packages. The script reads
 their committed bytes from a local Cellar checkout using the revision recorded
 by both crates. It leaves the checkout and registry untouched.
 
@@ -1179,7 +1180,7 @@ to repeat the tests without network access.
 
 ```sh
 scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/ac.XXXXXX") || exit
-export TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/target" CARGO_BUILD_BUILD_DIR="$scratch/build"
+export TMPDIR="$scratch"
 python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch"
 ```
 
@@ -1792,7 +1793,7 @@ loss of the orchestration host with a surviving executor and object store.
 
 Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
 execution-host loss, production-profile pressure, broader traffic checks and credential tracing
-remain open. Two release constraints also block production readiness.
+remain open. The earlier 0.2.2 qualification identified two release constraints.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.
@@ -1821,8 +1822,28 @@ bytes in `memory.peak`. In both tests, stopping the original container
 freed compute capacity while its unread output still blocked execution.
 The old target replayed, the original frame remained readable and a new
 command started only after retirement. The temporary harness used the
-upstream checkout independently. Crab still uses 0.2.2. Repeat on a
-released SDK with concurrent collectors before enabling execution.
+upstream checkout independently.
+
+Crab now uses the published 0.2.3 SDK and adapter. The enrolled
+`crab-steps-v5` profile selects one `compute-2` instance with 4 GiB
+of capacity. The SDK charges a retained spool against that one slot
+through the last reader. Its encrypted payload is limited to 8 MiB
+and 4,096 frames. Reissue approvals and drain peers before changing
+the runtime. Repeat the pressure and partition trials on this release,
+including competing collectors, before production deployment. The
+standalone `basic` qualification fixture keeps its original limits.
+
+On Linux ARM64 the 0.2.3 split-role fixture completed three consecutive
+`basic` trials on one 3-vCPU, 6 GiB VM. The API peer routed to the
+runner, refused a second allocation at capacity and retired the first.
+The surviving peer read the same deletion receipt after handoff.
+With the bounded writer syncing an 8 MiB file, elapsed times were
+31.95, 25.21 and 24.65 seconds. Linux I/O PSI `some` measured 9.2%,
+4.7% and 3.8% over 1,073, 849 and 840 syncs. Each trial restored the
+initial Docker inventory after fixture cleanup. These trials cover
+neither whole-host loss nor the larger enrolled resource profile.
+The published adapter's seven child execution tests and one named
+allocation test also passed on macOS.
 
 ### Phase 1 — durable admission, parser and workflow-run state
 
@@ -2235,7 +2256,7 @@ Collect cold and warm provider measurements on larger repositories before rollou
 
 #### Manual admission evidence
 
-The focused server suite uses the published Cellar 0.2.2 SDK. It covers
+The earlier focused server suite used the published Cellar 0.2.2 SDK. It covers
 the manual admission exit scenario with a bounded planning subset.
 The admission fixtures below use the default configuration with execution disabled.
 

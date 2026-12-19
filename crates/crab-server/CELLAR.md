@@ -1,12 +1,13 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.2.2`](https://github.com/crabbuild/cellar/releases/tag/v0.2.2)
+published [`cellar-main = 0.2.3`](https://crates.io/crates/cellar-main/0.2.3)
 SDK, imported as `cellar`.
 
-The matching `cellar-container` adapter is a dev dependency for
-[native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification).
-The serving node has no container engine or execution class. The CLI and
+The matching `cellar-container` adapter supports
+[native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
+and signed executor enrollment. By default the serving node installs
+no container engine or execution class. The CLI and
 management route report the SDK version selected in the workspace lockfile.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -42,10 +43,10 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.2.2 serializes reload capture with checkpoint work. Reload therefore
+- Cellar 0.2.3 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.2.2 is not qualified.
+  qualified. Rollback against state written by 0.2.3 is not qualified.
 
 ### Cell classes
 
@@ -175,7 +176,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v4` |
+   | `profile` | `crab-steps-v5` |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
@@ -215,10 +216,17 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v4` profile runs up to eight steps in a shared workspace.
+The `crab-steps-v5` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. The repository ledger now records the
 terminal status in place of a boolean. Review and sign a new approval
-before enabling the larger checkout and scoped inventory limits. The parent evaluates each step with the latest
+before enabling the new resource profile. Provision capacity for one
+`compute-2` sandbox (2 vCPUs, 4 GiB) plus the host, daemon and server.
+Cellar reserves one output spool per host slot. Unread output can
+therefore block another command even after container exit. The enrolled
+engine has one slot. The standalone `basic` pressure probe has its own
+smaller limits. This profile still needs disk and PID qualification.
+
+The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.
 The shell receives a clean environment plus evaluated workflow values.
 A skipped named step records a skipped outcome. A later successful cleanup
@@ -421,10 +429,10 @@ configuration.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.2.2 requires path-style S3 for explicit endpoints and
+- Cellar 0.2.3 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.2.2's supported credential
+- Azure authentication is limited to Cellar 0.2.3's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -451,7 +459,7 @@ lifetime race:
 - Foreground VFS reads keep their own reader and hydration references.
 - Paged handoff keeps the complete L0 chain. Epoch GC pins that chain while the
   fill is disabled.
-- The 0.2.2 hydrator still looks up the VFS inside its page loop.
+- The 0.2.3 hydrator still looks up the VFS inside its page loop.
 
 Re-enable background hydration only after two things happen: an SDK lifetime
 fix is released, and the ten-repository process qualification passes with it.
@@ -2707,7 +2715,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.2.2 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.2.3 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

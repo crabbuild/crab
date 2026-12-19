@@ -10,10 +10,17 @@ pub(super) const BINDING: &str = "SANDBOXES";
 
 type SdkResult<T> = <HandlerFuture<T> as Future>::Output;
 
+pub(super) struct Resources {
+    pub instance: &'static str,
+    pub slots: u64,
+    pub memory_bytes: u64,
+}
+
 pub(super) fn engine(
     graph: &mut DeploymentGraph,
     image: String,
     fence: String,
+    resources: Resources,
 ) -> SdkResult<cellar::container::EngineOptions> {
     let deployment = &mut graph.primary;
     deployment.options.do_classes.push(CLASS.into());
@@ -26,14 +33,17 @@ pub(super) fn engine(
         .push(cellar::container::ContainerSpec {
             class_name: CLASS.into(),
             image,
-            instance_type: Some("basic".into()),
-            max_instances: Some(2),
+            instance_type: Some(resources.instance.into()),
+            max_instances: Some(resources.slots),
             runtime: Some("runsc".into()),
             exposed_ports: Vec::new(),
         });
     deployment.fence_image = Some(fence);
     Ok(cellar::container::EngineOptions {
-        capacity: Some(cellar::container::CapacityLimits::new(2, 1 << 30)?),
+        capacity: Some(cellar::container::CapacityLimits::new(
+            resources.slots,
+            resources.memory_bytes,
+        )?),
         socket: "/var/run/docker.sock".into(),
         namespace: None,
         runtime: None,
