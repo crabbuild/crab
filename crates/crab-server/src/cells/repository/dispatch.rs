@@ -41,6 +41,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == file_commands::Freeze::ID
         || id == file_commands::FreezeIceberg::ID
         || id == git_publication::Decide::ID
+        || id == git_publication::DecideBatch::ID
         || id == git_publication::Finish::ID
         || id == git_publication::ReserveRoot::ID
         || id == git_publication::ReleaseRoot::ID;
@@ -84,6 +85,9 @@ pub(in crate::cells) fn dispatch_mutation(
         search::index::ensure_ready(context)?;
     }
     let result = match id {
+        git_publication::DecideBatch::ID => {
+            invoke_mutation::<git_publication::DecideBatch>(context, input)
+        }
         git_publication::Decide::ID => invoke_mutation::<git_publication::Decide>(context, input),
         git_publication::Finish::ID => invoke_mutation::<git_publication::Finish>(context, input),
         git_publication::ReserveRoot::ID => {
@@ -467,6 +471,9 @@ pub(in crate::cells) fn dispatch_read(
     match id {
         asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
         asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
+        git_publication::GetPending::ID => {
+            invoke_read::<git_publication::GetPending>(context, input)
+        }
         git_publication::Get::ID => invoke_read::<git_publication::Get>(context, input),
         git_publication::BillingPosition::ID => {
             invoke_read::<git_publication::BillingPosition>(context, input)

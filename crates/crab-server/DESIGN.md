@@ -747,6 +747,40 @@ Each wait is cancellable and bounded to 30 seconds. Reads never take this
 mutex. A catalog replacement or owner handoff can create another queue, so
 every writer still needs the storage leases and the managed Cell decision.
 
+### Group independent Git pushes
+
+After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
+up to 16 ready pushes to different existing branches of one personal repository.
+Each push must change paths. The first writer collects waiters while acquiring
+the LFS and ruleset leases. There is no timer. Imports, organization billing,
+branch creation or deletion, tags, HEAD changes, API writes and multi-ref
+requests keep their individual publication turns.
+
+1. Each writer retains its plan, ref and GC leases. The group reads the LFS
+   locks once. Each writer checks its own subject and paths, revalidates
+   authorization and rulesets, reserves its own events and pins its capsule.
+2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
+   owner epoch, placement agreement and distinct refs, attempts and transactions.
+   One durable decision records the prepared descriptors. A writer that fails
+   its checks before submission drops out of the group.
+3. Writers materialize their own ref updates concurrently. Each Git response
+   still requires its own object-store visibility proof. Separate clients
+   can observe different completion times. An atomic multi-ref push retains
+   one transaction.
+4. Completion and pin retirement address one attempt at a time. Recovery
+   drains outstanding decisions in order under the original lease rules.
+   An uncertain command response keeps the pins for recovery.
+
+The object store remains authoritative for Git, Xet and LFS. Grouping adds
+no pack format or extra manifest. Retain the entire storage root, including
+shared Xet objects, and the durable Cellar data for pending work and collaboration.
+A copy of the Git prefix alone cannot restore a managed service.
+
+The pending Cell document uses the existing object shape for a single
+decision and an array for a group. Upgrade all potential owners before
+enabling writes on the new build. Drain pending groups before downgrading.
+An older owner cannot repair a grouped document.
+
 ### Acquire resources in one order
 
 The order is fixed:

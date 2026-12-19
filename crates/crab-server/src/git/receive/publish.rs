@@ -473,7 +473,7 @@ pub(super) async fn publish_pack(
 // The Cell has one pending decision. Allow time for the previous ref update
 // to reach storage before competing for LFS and policy leases. Storage leases
 // and the Cell epoch still fence other processes and replaced catalog entries.
-async fn publication_turn<'a>(
+pub(super) async fn publication_turn<'a>(
     entry: &'a Repository,
     cancel: &CancellationToken,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>> {
@@ -832,7 +832,7 @@ fn sends_publication_webhook(
 }
 
 struct RefMutation<'a> {
-    fence: Option<&'a Fence>,
+    fence: Option<Fence>,
     writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -1169,7 +1169,7 @@ async fn publish_attempt(
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();
     let mut mutation = RefMutation {
-        fence: attempt.fence.as_ref(),
+        fence: attempt.fence,
         writers,
         updates: &request.updates,
         previous: &view,
@@ -1399,59 +1399,68 @@ async fn publish_attempt(
             .await
     }
     .map_err(validate::map_error)?;
-    let turn = publication_turn(entry, cancel).await?;
-    let outcome = if changed_path_hashes.is_empty() {
-        commit_prepared(
-            server,
-            principal,
-            entry,
-            artifacts,
-            mutation,
-            attempt.plan_id.as_deref(),
-            cancel,
+    let plan = attempt.plan_id.as_deref();
+    // Branch moves already hold exclusive ref leases. Namespace changes,
+    // imports and billing reservations require their own ordering.
+    let can_batch = input.wire
+        && matches!(input.publication, Publication::NativePush)
+        && mutation.fence.is_some()
+        && mutation.initial_head.is_none()
+        && principal.import_grant().is_none()
+        && entry.owning_organization().is_none()
+        && !changed_path_hashes.is_empty()
+        && matches!(mutation.updates, [update] if update.name.starts_with("refs/heads/")
+            && update.old.is_some() && update.new.is_some());
+    let outcome = if can_batch {
+        Box::pin(
+            entry
+                .git_batches
+                .run(server, entry, cancel, move |ticket, locks, scoped| {
+                    Box::pin(async move {
+                        check_locks(principal, &changed_path_hashes, &locks)?;
+                        if let Some(fence) = &mut mutation.fence {
+                            fence.ticket =
+                                ticket.map(|ticket| (ticket, mutation.updates[0].name.clone()));
+                        }
+                        commit_authorized(
+                            server, principal, entry, artifacts, mutation, plan, &scoped,
+                        )
+                        .await
+                    })
+                }),
         )
         .await
     } else {
-        let subject = principal.identity().ok_or(ReceiveError::Forbidden)?.subject;
-        // Lock endpoints take this lease for every mutation. Keep the final lock
-        // read and journal commit together so replicas cannot create a lock between them.
-        crab_remote::publication::with_internal_lease(
-            &entry.store,
-            &entry.layout,
-            LFS_LOCKS_RESOURCE,
-            input.publication.lease_ttl(),
-            cancel,
-            move |lease_cancel| async move {
-                check_cancelled(&lease_cancel)?;
-                let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
-                let locks = tokio::select! {
-                    () = lease_cancel.cancelled() => return Err(ReceiveError::Cancelled),
-                    result = manager.list_page(None, None, None, MAX_ACTIVE_LFS_LOCKS + 1) => result?,
-                };
-                if locks.len() > MAX_ACTIVE_LFS_LOCKS {
-                    return Err(ReceiveError::LfsLockLimit);
-                }
-                if locks.iter().any(|lock| {
-                    lock.owner != subject
-                        && changed_path_hashes.contains(blake3::hash(lock.path.as_bytes()).as_bytes())
-                }) {
-                    return Err(ReceiveError::Locked);
-                }
-                commit_prepared(
-                    server,
-                    principal,
-                    entry,
-                    artifacts,
-                    mutation,
-                    attempt.plan_id.as_deref(),
-                    &lease_cancel,
-                )
-                .await
-            },
-        )
-        .await
+        let _turn = publication_turn(entry, cancel).await?;
+        if changed_path_hashes.is_empty() {
+            commit_prepared(server, principal, entry, artifacts, mutation, plan, cancel).await
+        } else {
+            // Lock endpoints take this lease for every mutation. Keep the final lock
+            // read and journal commit together so replicas cannot create a lock between them.
+            crab_remote::publication::with_internal_lease(
+                &entry.store,
+                &entry.layout,
+                LFS_LOCKS_RESOURCE,
+                input.publication.lease_ttl(),
+                cancel,
+                move |lease_cancel| async move {
+                    let locks = active_locks(entry, &lease_cancel).await?;
+                    check_locks(principal, &changed_path_hashes, &locks)?;
+                    commit_prepared(
+                        server,
+                        principal,
+                        entry,
+                        artifacts,
+                        mutation,
+                        plan,
+                        &lease_cancel,
+                    )
+                    .await
+                },
+            )
+            .await
+        }
     };
-    drop(turn);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(ReceiveError::Locked) if request.report_status => {
@@ -1713,6 +1722,37 @@ async fn committed_pull_branch(
         crate::api::stacked_pulls::validate_replay(server, entry, &update.name, edit).await?;
     }
     Ok(true)
+}
+
+pub(super) async fn active_locks(
+    entry: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Vec<crab_lfs::LockRecord>> {
+    check_cancelled(cancel)?;
+    let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
+    let locks = tokio::select! {
+        () = cancel.cancelled() => return Err(ReceiveError::Cancelled),
+        result = manager.list_page(None, None, None, MAX_ACTIVE_LFS_LOCKS + 1) => result?,
+    };
+    if locks.len() > MAX_ACTIVE_LFS_LOCKS {
+        return Err(ReceiveError::LfsLockLimit);
+    }
+    Ok(locks)
+}
+
+fn check_locks(
+    principal: &Principal,
+    changed_path_hashes: &BTreeSet<[u8; 32]>,
+    locks: &[crab_lfs::LockRecord],
+) -> Result<()> {
+    let subject = principal.identity().ok_or(ReceiveError::Forbidden)?.subject;
+    if locks.iter().any(|lock| {
+        lock.owner != subject
+            && changed_path_hashes.contains(blake3::hash(lock.path.as_bytes()).as_bytes())
+    }) {
+        return Err(ReceiveError::Locked);
+    }
+    Ok(())
 }
 
 async fn commit_prepared(
@@ -2020,7 +2060,7 @@ async fn commit_authorized(
         tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
     }
     let lease_ttl = mutation.publication.lease_ttl();
-    let outcome = if let Some(fence) = mutation.fence {
+    let outcome = if let Some(fence) = &mutation.fence {
         let authority = fence.publication_authority(server, entry, mutation.writers);
         let outcome = artifacts
             .commit_authorized(plan_id, lease_ttl, cancel, Some(authority))
@@ -2052,7 +2092,7 @@ async fn commit_authorized(
             && let Err(error) = fence::retarget(
                 server,
                 entry,
-                mutation.fence,
+                mutation.fence.as_ref(),
                 mutation.writers,
                 root,
                 Head {

@@ -24,6 +24,7 @@ pub(crate) enum Proposal {
 pub(crate) struct Fence {
     epoch: u64,
     attempt: Uuid,
+    pub(super) ticket: Option<(super::batch::Ticket, String)>,
 }
 
 impl Fence {
@@ -55,6 +56,7 @@ impl Fence {
         Ok(Some(Self {
             epoch,
             attempt: Uuid::now_v7(),
+            ticket: None,
         }))
     }
 
@@ -129,28 +131,38 @@ impl Fence {
             retire_fenced_pin(repo, pin).await;
             return Err(authority(error));
         }
-        let result = client
-            .command::<git_publication::Decide>(
-                repo.id,
-                identity,
-                git_publication::Decision {
-                    attempt: self.attempt,
-                    epoch: self.epoch,
-                    placement: repo.identity.placement_generation(),
-                    update,
-                    materialized: false,
-                    billing_owner,
-                    billing_acknowledged_at_ms: None,
-                    billing_sequence: None,
-                    billing_activation: None,
-                },
-            )
-            .await
-            .map_err(authority)?;
-        if !result.output {
+        let decision = git_publication::Decision {
+            attempt: self.attempt,
+            epoch: self.epoch,
+            placement: repo.identity.placement_generation(),
+            update,
+            materialized: false,
+            billing_owner,
+            billing_acknowledged_at_ms: None,
+            billing_sequence: None,
+            billing_activation: None,
+        };
+        let accepted = match &self.ticket {
+            Some((ticket, reference)) => {
+                ticket
+                    .submit(git_publication::Member {
+                        reference: reference.clone(),
+                        decision,
+                    })
+                    .await?
+            }
+            None => {
+                client
+                    .command::<git_publication::Decide>(repo.id, identity, decision)
+                    .await
+                    .map_err(authority)?
+                    .output
+            }
+        };
+        if !accepted {
             retire_fenced_pin(repo, pin).await;
         }
-        Ok(result.output)
+        Ok(accepted)
     }
 
     pub(crate) async fn finished(&self, server: &Server, repo: &Repository) {
@@ -219,6 +231,7 @@ pub(crate) async fn retarget(
     let fence = fence.map(|parent| Fence {
         epoch: parent.epoch,
         attempt: Uuid::now_v7(),
+        ticket: None,
     });
     if let Some(fence) = &fence
         && !fence
@@ -251,14 +264,26 @@ pub(crate) async fn recover(
             .await
             .map_err(authority)?;
     }
-    let Some(pending) = client
-        .query::<git_publication::Get>(repo.id, None, ())
+    let pending = client
+        .query::<git_publication::GetPending>(repo.id, None, ())
         .await
         .map_err(authority)?
-        .output
-    else {
-        return Ok(());
-    };
+        .output;
+    // Drain in decision order. Each repair rechecks the first outstanding
+    // member after acquiring its leases, just as for a standalone decision.
+    for member in pending {
+        recover_one(server, repo, member, cancel).await?;
+    }
+    Ok(())
+}
+
+async fn recover_one(
+    server: &Server,
+    repo: &Repository,
+    pending: git_publication::Decision,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let client = server.cells().ok_or_else(unavailable)?;
     if repo.identity.placement_generation() != pending.placement {
         return Err(unavailable());
     }
@@ -520,11 +545,12 @@ fn activation_observer(
             // The pending Cell decision supplies the original payer even if
             // enrollment changes while the provider write is being recovered.
             let pending = client
-                .query::<git_publication::Get>(repository, None, ())
+                .query::<git_publication::GetPending>(repository, None, ())
                 .await
                 .map_err(authority)?
                 .output
-                .filter(|pending| {
+                .into_iter()
+                .find(|pending| {
                     pending.attempt == attempt
                         && pending.placement == placement
                         && !pending.materialized
@@ -565,6 +591,8 @@ fn unavailable() -> ReceiveError {
     authority(CellError::Unavailable).into()
 }
 
-fn authority(error: impl std::error::Error + Send + Sync + 'static) -> crab_write::WriteError {
+pub(super) fn authority(
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> crab_write::WriteError {
     crab_write::WriteError::PublicationAuthority(Box::new(error))
 }
