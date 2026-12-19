@@ -2617,8 +2617,18 @@ in one Repository operation. Terminal status travels with the existing
 retirement receipt. No new object-store requests or per-run lookups are
 needed to list history. The browser refreshes active history every ten
 seconds and active detail or an empty live log page every three seconds.
-Discovery is independent of polling. Run IDs and pagination use the
+Before the first flush, repeated 404 responses use the same polling
+interval. Discovery is independent of polling. Run IDs and pagination use the
 existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+
+The [log viewer](../../../packages/ui/src/features/actions/logs.tsx)
+lets a writer follow the selected job. It reads each next cursor in order,
+retaining only the preceding page while waiting. At most 64 populated
+pages exist per job. Waiting adds up to 20 reads per visible minute.
+Pausing reads the displayed page again. Losing the active claim triggers
+a final refresh. The browser stops polling at expiry, completion or
+retirement. Each request uses the existing authorized Repository and
+ActionRun reads. It adds no Git object lookups or background scans.
 
 [Trusted branch pushes](../../../crates/crab-server/docs/checks.md#trusted-branch-pushes)
 opt in through an expiring signed approval. The publication decision

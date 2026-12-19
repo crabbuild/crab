@@ -1020,8 +1020,14 @@ test("native Actions retries the same submission and shows job logs and cancella
     const url = new URL(route.request().url());
     expect(decodeURIComponent(url.pathname)).toContain("/build[0]/logs");
     const cursor = Number(url.searchParams.get("cursor"));
+    if (cursor === 2)
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "Log access revoked" } },
+      });
     return route.fulfill({
       json: {
+        cursor,
         next: cursor + 1,
         complete: false,
         eof: false,
@@ -1102,6 +1108,9 @@ test("native Actions retries the same submission and shows job logs and cancella
   await expect(page.getByText("[redacted]")).toBeVisible();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.getByText("build ready")).toBeVisible();
+  await page.getByRole("button", { name: "Follow output" }).click();
+  await expect(page.getByRole("alert")).toContainText("Log access revoked");
+  await expect(page.getByText("build ready")).toHaveCount(0);
   await page.getByRole("button", { name: "Cancel run" }).click();
   await expect(
     page.getByText("cancelled", { exact: true }).first(),
@@ -1152,6 +1161,87 @@ test("native Actions retries the same submission and shows job logs and cancella
   ).toBeVisible();
   await expect(page.getByText("refs/pull/7/merge")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toHaveCount(0);
+});
+
+test("native Actions waits for the first log, follows new parts and stops at expiry", async ({
+  page,
+}) => {
+  const id = "01941d40-a8b2-74ee-b639-8d0671d97036";
+  const run = "**/api/repos/team/project/actions/runs/" + id;
+  let retired = false;
+  const cursors: number[] = [];
+  await page.route(run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          path: ".github/workflows/ci.yml",
+          reference: "refs/heads/main",
+          commit: oid,
+          queued_ms: Date.now(),
+        },
+        status: retired ? "success" : "queued",
+        execution_enabled: true,
+        executor_jobs: retired ? [] : ["lint"],
+        jobs: [
+          {
+            id: "lint",
+            state: retired ? "success" : "queued",
+            runner: "ubuntu-latest",
+            needs: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(run + "/jobs/lint/logs?*", (route) => {
+    const cursor = Number(
+      new URL(route.request().url()).searchParams.get("cursor"),
+    );
+    cursors.push(cursor);
+    if (cursors.length <= 2) return route.fulfill({ status: 404, json: {} });
+    if (retired)
+      return route.fulfill({
+        json: { expired: true, purged: true, complete: true },
+      });
+    const waiting = cursor === 1 && cursors.filter((c) => c === 1).length <= 2;
+    return route.fulfill({
+      json: {
+        cursor,
+        next: waiting ? cursor : cursor + 1,
+        complete: cursor === 1 && !waiting,
+        eof: cursor === 1 && !waiting,
+        step: waiting
+          ? null
+          : {
+              index: 0,
+              part: cursor,
+              partial: cursor === 0,
+              exit: cursor ? 0 : null,
+              stdout: { lines: [cursor ? "lint passed" : "[redacted]"] },
+              stderr: { lines: [] },
+            },
+      },
+    });
+  });
+  await page.goto("/team/project/actions/runs/" + id);
+  await expect(page.getByText("Waiting for the first log page…")).toBeVisible();
+  await expect(page.getByText("[redacted]")).toBeVisible({ timeout: 10000 });
+  await page.getByRole("button", { name: "Follow output" }).click();
+  await expect.poll(() => cursors).toEqual([0, 0, 0, 1]);
+  await expect(page.getByText("[redacted]")).toBeVisible();
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(page.getByText("[redacted]")).toBeVisible();
+  await page.getByRole("button", { name: "Follow output" }).click();
+  await expect(page.getByText("lint passed")).toBeVisible();
+  await expect(page.getByText("Step 1 · Part 2 · Exit 0")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Next", exact: true }),
+  ).toBeDisabled();
+  expect(cursors).toEqual([0, 0, 0, 1, 0, 1, 1]);
+  retired = true;
+  await expect(page.getByText("These logs have expired.")).toBeVisible();
+  await expect(page.getByText("lint passed")).toHaveCount(0);
+  expect(cursors).toEqual([0, 0, 0, 1, 0, 1, 1, 1]);
 });
 
 test("all repository tabs fit a phone and arrow keys only move focus", async ({

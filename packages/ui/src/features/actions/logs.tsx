@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
+import {
+  endpoint,
+  request,
+  RequestFailure,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 
 interface Stream {
   lines: string[];
@@ -9,6 +15,7 @@ interface Stream {
 }
 interface LogPage {
   expired?: boolean;
+  cursor: number;
   complete: boolean;
   eof: boolean;
   next: number;
@@ -22,6 +29,25 @@ interface LogPage {
   } | null;
 }
 
+// Before the first flush, 404 means no output yet. Return a value so
+// repeated misses use the same visibility-aware polling as an empty page.
+async function firstPage(...args: Parameters<typeof request<LogPage>>) {
+  const start = performance.now();
+  try {
+    return await request<LogPage>(...args);
+  } catch (error) {
+    if (!(error instanceof RequestFailure) || error.status !== 404) throw error;
+    return {
+      data: null,
+      timing: {
+        url: args[0],
+        roundtrip: performance.now() - start,
+        server: null,
+      },
+    };
+  }
+}
+
 export function Logs({
   repo,
   id,
@@ -33,55 +59,53 @@ export function Logs({
   job: string;
   live: boolean;
 }) {
-  const [cursor, setCursor] = useState(0);
-  const log = useRequest<LogPage>(
+  const [{ cursor, previous }, seek] = useState<{
+    cursor: number;
+    previous?: LogPage;
+  }>({ cursor: 0 });
+  const log = useRequest<LogPage | null>(
     endpoint(repo, `actions/runs/${id}/jobs/${encodeURIComponent(job)}/logs`, {
       cursor: String(cursor),
     }),
     repo.id,
-    undefined,
+    cursor === 0 ? firstPage : undefined,
     {
-      // Recheck an empty page once when the final claim disappears.
       revision: live ? "active" : "retired",
       interval: (page) =>
-        live && !page.complete && !page.expired && !page.step ? 3000 : null,
+        live && !page?.complete && !page?.expired && !page?.step ? 3000 : null,
     },
   );
-  // The first durable page does not exist until a step or stream flushes.
-  const missing = log.status === 404;
-  const retry = log.retry;
+  const current = log.data;
   useEffect(() => {
-    if (!missing || !live) return;
-    const timer = setTimeout(() => {
-      if (!document.hidden) retry();
-    }, 3000);
-    const resume = () => {
-      if (!document.hidden) retry();
-    };
-    document.addEventListener("visibilitychange", resume);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [missing, live, retry]);
-  if (missing)
-    return (
-      <p className="text-sm" role="status">
-        {live
-          ? "Waiting for the first log page…"
-          : "No log was recorded for this job."}
-      </p>
-    );
+    if (!previous) return;
+    if (log.error || current?.expired || (current?.eof && current.step)) {
+      seek({ cursor });
+    } else if (current?.step && !document.hidden) {
+      seek({ cursor: current.next, previous: current });
+    }
+  }, [cursor, previous, current, log.error]);
+
+  // Keep only the last populated page while waiting for its successor.
+  // A refusal or expiry must replace the previous output immediately.
+  const waiting =
+    previous && (log.loading || (current?.step === null && !current.expired));
+  const visible = waiting ? { ...log, data: previous, loading: false } : log;
   return (
-    <Result state={log}>
+    <Result state={visible}>
       {(page) =>
-        page.expired ? (
+        !page ? (
+          <p className="text-sm" role="status">
+            {live
+              ? "Waiting for the first log page…"
+              : "No log was recorded for this job."}
+          </p>
+        ) : page.expired ? (
           <p>These logs have expired.</p>
         ) : (
           <>
             {page.step ? (
               <div className="grid min-w-0 gap-2">
-                <h3 className="text-sm font-medium">
+                <h3 aria-live="polite" className="text-sm font-medium">
                   Step {page.step.index + 1} · Part {page.step.part + 1}
                   {page.step.exit != null && ` · Exit ${page.step.exit}`}
                 </h3>
@@ -97,24 +121,44 @@ export function Logs({
                 {live ? "Waiting for output…" : "End of available output."}
               </p>
             )}
-            <div className="flex items-center gap-3 text-xs">
+            {!live && current && !current.complete && (
+              <p className="text-sm text-muted-foreground" role="status">
+                The job stopped before all output was collected.
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-3 text-xs">
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!cursor}
-                onClick={() => setCursor(cursor - 1)}
+                disabled={!page.cursor}
+                onClick={() => seek({ cursor: page.cursor - 1 })}
               >
                 Previous
               </Button>
-              Page {cursor + 1}
+              Page {page.cursor + 1}
               <Button
                 size="sm"
                 variant="outline"
-                disabled={page.eof || !page.step}
-                onClick={() => setCursor(page.next)}
+                disabled={!!previous || page.eof || !page.step}
+                onClick={() => seek({ cursor: page.next })}
               >
                 Next
               </Button>
+              {live && !page.eof && page.step && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    seek(
+                      previous
+                        ? { cursor: page.cursor }
+                        : { cursor: page.next, previous: page },
+                    )
+                  }
+                >
+                  {previous ? "Pause" : "Follow output"}
+                </Button>
+              )}
             </div>
           </>
         )

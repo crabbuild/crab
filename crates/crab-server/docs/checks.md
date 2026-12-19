@@ -752,6 +752,12 @@ returns 204. Unknown runs and runs from a previous ownership epoch return
 
 #### Execution logs
 
+In **Actions**, open a run and select a job. Writers can choose **Follow
+output** once the first page arrives. The viewer keeps the last page
+visible until the next one arrives. Use **Pause** to read at your own pace
+or **Previous** to review earlier output. If collection ends early, the
+viewer marks the log incomplete.
+
 Repository writers can read one page at a time with
 `GET /api/repos/{owner}/{name}/actions/runs/{run}/jobs/{job}/logs?cursor=0`.
 URL-encode the expanded ID from `jobs[].id` as one path segment.
