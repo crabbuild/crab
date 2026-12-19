@@ -1,0 +1,220 @@
+//! Bind a trusted branch update to the publication decision and durable planning work.
+use super::*;
+
+const WAKE: &str = "actions/v1/push-wake/";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub plan: String,
+    pub previous: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Push {
+    pub binding: Binding,
+    pub origin: Origin,
+    pub reference: String,
+    pub commit: String,
+    pub path: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct Policy {
+    pub repository: Uuid,
+    pub epoch: u32,
+    pub reference: String,
+    pub path: String,
+    pub enrollment: String,
+    pub expires_ms: i64,
+}
+
+impl Policy {
+    fn matches(&self, push: &Push, now: i64) -> bool {
+        self.repository == push.binding.repository
+            && self.epoch == push.binding.owner_epoch
+            && self.reference == push.reference
+            && self.path == push.path
+            && self.enrollment == push.binding.fingerprint
+            && self.expires_ms > now
+    }
+}
+
+pub(super) fn key(id: Uuid) -> String {
+    format!("actions/v1/push/{id}")
+}
+
+fn wake(at: i64, id: Uuid) -> String {
+    format!("{WAKE}{at:016x}/{id}")
+}
+
+// Decide persists the event and charges capacity before exposing either the
+// user's ref or the two internal roots. A retry of Decide skips this step.
+pub(in crate::cells::repository) fn reserve(ctx: &mut Transaction<'_>, push: &Push) -> Result<()> {
+    let binding = &push.binding;
+    if !ctx
+        .executor
+        .and_then(|host| host.push_policy())
+        .is_some_and(|policy| policy.matches(push, ctx.now_ms()))
+        || Submission::execute(ctx, binding.clone())?.is_some()
+    {
+        return Err(Error::RequestConflict);
+    }
+    let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+    if ledger.queued >= 100 {
+        return Err(Error::Invalid("Actions queue is full"));
+    }
+    // Start identity tracking even when this is the first publication and
+    // there has never been a manual dispatch to seed the workflow registry.
+    ledger.registry.get_or_insert_with(|| Registry {
+        epoch: binding.owner_epoch,
+        generation: 0,
+        head: None,
+        workflows: BTreeMap::new(),
+    });
+    ledger.queued += 1;
+    ctx.put_document(STATE, &ledger)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Pending {
+    pub push: Push,
+    pub transaction: String,
+    pub workflow: Option<Uuid>,
+    pub deleting: bool,
+    at: i64,
+}
+
+pub(in crate::cells::repository) fn published(
+    ctx: &mut Transaction<'_>,
+    push: Push,
+    transaction: String,
+) -> Result<()> {
+    let workflow = state(ctx)?
+        .and_then(|s| s.registry)
+        .filter(|r| r.epoch == push.binding.owner_epoch)
+        .and_then(|r| r.workflows.get(&push.path).copied());
+    let id = push.binding.submission;
+    let at = ctx.now_ms();
+    ctx.put_document(
+        &key(id),
+        &Pending {
+            push,
+            transaction,
+            workflow,
+            deleting: false,
+            at,
+        },
+    )?;
+    ctx.put_document(&wake(at, id), &(at, id))?;
+    schedule(ctx)
+}
+
+pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
+    Ok(ctx
+        .documents_after(WAKE, None, 1)?
+        .into_iter()
+        .next()
+        .map(|(_, value)| value))
+}
+
+pub(crate) enum Work {
+    Expire(Key),
+    Plan(Box<Pending>),
+}
+
+pub(in crate::cells) fn due(ctx: &mut Transaction<'_>) -> Result<Option<Work>> {
+    let Some((at, id)) = next(ctx)?.filter(|(at, _)| *at <= ctx.now_ms()) else {
+        return Ok(None);
+    };
+    let mut pending = ctx
+        .document::<Pending>(&key(id))?
+        .filter(|p| p.at == at && p.push.binding.submission == id)
+        .ok_or(Error::RequestConflict)?;
+    ctx.delete_document(&wake(at, id))?;
+    pending.at = ctx.now_ms().saturating_add(30_000);
+    ctx.put_document(&wake(pending.at, id), &(pending.at, id))?;
+    ctx.put_document(&key(id), &pending)?;
+    schedule(ctx)?;
+    Ok(Some(Work::Plan(Box::new(pending))))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Resolve {
+    pub event: Uuid,
+    pub transaction: String,
+    pub outcome: Outcome,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Outcome {
+    Planned(Option<Box<crate::actions::plan::Plan>>),
+    Removed(String),
+}
+
+impl Mutation for Resolve {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6112;
+    type Input = Self;
+    type Output = bool;
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<bool>> {
+        let id = input.event;
+        let Some(mut pending) = ctx.document::<Pending>(&key(id))? else {
+            // A late worker must never remove the roots of an admitted run.
+            return Ok(MutationResult::Success(false));
+        };
+        if pending.transaction != input.transaction {
+            return Err(Error::RequestConflict);
+        }
+        match input.outcome {
+            Outcome::Planned(plan) => {
+                if pending.deleting {
+                    return Ok(MutationResult::Success(true));
+                }
+                let push = &pending.push;
+                let mut accepted = false;
+                if let (Some(workflow), Some(plan), Some(host)) =
+                    (pending.workflow, plan, ctx.executor)
+                    && host
+                        .push_policy()
+                        .is_some_and(|p| p.matches(push, ctx.now_ms()))
+                    && !plan.jobs.is_empty()
+                {
+                    let proof = Admit {
+                        binding: push.binding.clone(),
+                        commit: push.commit.clone(),
+                        transaction: input.transaction,
+                    };
+                    let decision = proof.enqueue(
+                        ctx,
+                        workflow,
+                        push.reference.clone(),
+                        push.path.clone(),
+                        *plan,
+                        Some(push.origin.clone()),
+                    )?;
+                    accepted = matches!(decision, MutationResult::Success(Decision::Accepted(_)));
+                }
+                if !accepted {
+                    // Persist the irrevocable no-run decision before the worker
+                    // takes any Git leases to remove this event's private refs.
+                    pending.deleting = true;
+                    ctx.put_document(&key(id), &pending)?;
+                    return Ok(MutationResult::Success(true));
+                }
+            }
+            Outcome::Removed(transaction) => {
+                if !pending.deleting || blake3::Hash::from_hex(&transaction).is_err() {
+                    return Err(Error::RequestConflict);
+                }
+                let mut ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
+                ledger.queued = ledger.queued.checked_sub(1).ok_or(Error::RequestConflict)?;
+                ctx.put_document(STATE, &ledger)?;
+            }
+        }
+        ctx.delete_document(&wake(pending.at, id))?;
+        ctx.delete_document(&key(id))?;
+        schedule(ctx)?;
+        Ok(MutationResult::Success(false))
+    }
+}

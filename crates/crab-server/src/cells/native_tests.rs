@@ -1141,7 +1141,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     wrong.server_source = "0".repeat(40);
     assert!(enrollment::Enrollment::load(&wrong).await.is_err());
     let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
-    let (expirations, _receiver) = tokio::sync::mpsc::channel(1);
+    let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
         executor: Some(executor.clone()),
         node: application::OwnerNode {
@@ -1149,7 +1149,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
             advertise: "localhost".into(),
             generation: "1".into(),
         },
-        expirations,
+        source_work,
     };
     let application = application::compiled(Some(Arc::new(host))).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

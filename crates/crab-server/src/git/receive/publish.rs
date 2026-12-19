@@ -197,6 +197,7 @@ enum Recovery {
 }
 
 struct PublishAttempt {
+    capture: Option<ActionSource>,
     fence: Option<Fence>,
     directory: Arc<crate::local_disk::StagingDirectory>,
     plan_id: Option<String>,
@@ -527,7 +528,7 @@ async fn run_request(
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
     }
-    let fence = if input.defer_readiness {
+    let mut fence = if input.defer_readiness {
         // The import grant writes an unpublished destination under its job
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
@@ -598,7 +599,26 @@ async fn run_request(
             None
         }
     });
+    let mut capture = None;
+    if let (Some(fence), Some(plan)) = (&mut fence, plan_id.as_deref())
+        && let Some(push) = super::action_push::capture(
+            server,
+            &entry,
+            principal,
+            &input.publication,
+            &request.updates,
+            plan,
+        )?
+    {
+        capture = Some(ActionSource::capture(
+            &entry,
+            push.binding.submission,
+            &push.commit,
+        )?);
+        fence.push = Some(push);
+    }
     let attempt = PublishAttempt {
+        capture,
         fence,
         directory,
         plan_id: plan_id.clone(),
@@ -609,6 +629,7 @@ async fn run_request(
         .updates
         .iter()
         .map(|update| update.name.clone())
+        .chain(attempt.capture.iter().flat_map(ActionSource::names))
         .chain(
             attempt
                 .stacks()
@@ -1299,12 +1320,18 @@ async fn publish_attempt(
     let scratch = server
         .local_staging
         .scratch(Arc::clone(&attempt.directory))?;
+    // Internal refs share the public transaction and its ref/GC leases.
+    // Keep auth, webhook and protocol acknowledgements on the original commands.
+    let mut edits = request.updates.clone();
+    if let Some(capture) = &attempt.capture {
+        edits.extend_from_slice(&capture.updates);
+    }
     let prepared = match crab_remote::prepare::prepare_capsule_with_commit_observer(
         repository.clone(),
         visibility,
         scratch,
         pack,
-        request.updates.clone(),
+        edits,
         visibility_bases,
         cancel,
         options,
@@ -1695,7 +1722,8 @@ async fn committed_transaction(
         .iter()
         .map(|edit| (edit.ref_name(), (edit.expected_old(), edit.new_oid())))
         .collect::<BTreeMap<_, _>>();
-    if updates.len() != receipt_updates.len()
+    if (updates.len() != receipt_updates.len()
+        && !super::action_push::has_pair(entry.id, plan_id, updates, receipt.transaction().edits()))
         || updates.iter().any(|update| {
             let expected_old = update.old.map(|oid| oid.to_string());
             let new_oid = update.new.map(|oid| oid.to_string());
@@ -2119,12 +2147,12 @@ pub(crate) struct ActionSource {
 }
 
 impl ActionSource {
-    pub(crate) fn manual(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
+    pub(crate) fn capture(repo: &Repository, event: uuid::Uuid, commit: &str) -> Result<Self> {
         let target = gix_hash::ObjectId::from_hex(commit.as_bytes())
             .map_err(|_| ReceiveError::BranchChanged)?;
         let prefix = format!("{}/{event}", crate::git::ACTIONS_EVENTS);
         let plan = blake3::hash(format!("{}:{prefix}:{target}", repo.id).as_bytes()).to_string();
-        // Manual dispatch reads the definition and local calls at the selected revision.
+        // Push and manual dispatch read local calls at the selected revision.
         let updates = ["source", "definition"].map(|kind| crab_git::receive_plan::RefUpdate {
             name: format!("{prefix}/{kind}"),
             old: None,
@@ -2137,19 +2165,76 @@ impl ActionSource {
         repo: &Repository,
         run: &crate::cells::actions::Run,
     ) -> Result<Self> {
-        let mut source = Self::manual(repo, run.event, &run.commit)?;
-        if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
+        let source = Self::capture(repo, run.event, &run.commit)?;
+        if let Some(origin) = &run.push {
+            source
+                .verify_push(repo, &run.reference, origin, &run.source_transaction)
+                .await?;
+        } else if source.receipt(repo).await?.as_deref() != Some(&run.source_transaction) {
             return Err(ReceiveError::BranchChanged);
         }
+        Ok(source.deletion(&run.source_transaction))
+    }
+
+    pub(crate) async fn push_roots(
+        repo: &Repository,
+        pending: &crate::cells::repository::actions::push::Pending,
+    ) -> Result<Self> {
+        let push = &pending.push;
+        let source = Self::capture(repo, push.binding.submission, &push.commit)?;
+        source
+            .verify_push(repo, &push.reference, &push.origin, &pending.transaction)
+            .await?;
+        Ok(source)
+    }
+
+    async fn verify_push(
+        &self,
+        repo: &Repository,
+        reference: &str,
+        origin: &crate::cells::repository::actions::push::Origin,
+        transaction: &str,
+    ) -> Result<()> {
+        let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+            &repo.store,
+            &repo.layout,
+            &origin.plan,
+        )
+        .await?
+        .ok_or(ReceiveError::BranchChanged)?;
+        let edits = receipt.transaction().edits();
+        let commit = self.updates[0]
+            .new
+            .ok_or(ReceiveError::BranchChanged)?
+            .to_string();
+        if receipt.transaction().id()? != transaction
+            || !edits.iter().any(|e| {
+                e.ref_name() == reference
+                    && e.expected_old() == origin.previous.as_deref()
+                    && e.new_oid() == Some(commit.as_str())
+            })
+            || !self.updates.iter().all(|u| {
+                edits.iter().any(|e| {
+                    e.ref_name() == u.name
+                        && e.expected_old().is_none()
+                        && e.new_oid() == Some(commit.as_str())
+                })
+            })
+        {
+            return Err(ReceiveError::BranchChanged);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deletion(mut self, transaction: &str) -> Self {
         // The original publication binds both names and old OIDs. Cleanup
         // has its own stable plan so an unknown marker is never resubmitted.
-        source.plan =
-            blake3::hash(format!("expire:{}:{}", source.plan, run.source_transaction).as_bytes())
-                .to_string();
-        for update in &mut source.updates {
+        self.plan =
+            blake3::hash(format!("expire:{}:{transaction}", self.plan).as_bytes()).to_string();
+        for update in &mut self.updates {
             update.old = update.new.take();
         }
-        Ok(source)
+        self
     }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {

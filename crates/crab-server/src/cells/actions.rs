@@ -65,6 +65,7 @@ pub(crate) struct Run {
     pub workflow: Uuid,
     pub event: Uuid,
     pub source_transaction: String,
+    pub push: Option<super::repository::actions::push::Origin>,
     pub path: String,
     pub reference: String,
     pub commit: String,

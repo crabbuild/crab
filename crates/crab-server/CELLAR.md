@@ -64,7 +64,7 @@ The compiled application binds these Cell classes:
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
-| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual plan, job states, cancellation and queue expiry |
+| `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual or push plan, job states, cancellation and queue expiry |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -204,6 +204,16 @@ or removing the profile. Never give a job the Docker socket or host keys.
    recreation. It never grants a required check. No globs or tags are
    accepted. The signed plan still binds workflow contents, local calls,
    inputs, ref, event, matrix and action pins.
+
+   For automatic execution, preview the push event instead with
+   `{"event":"push","branch":"main"}`. Review the default branch
+   at the returned commit. Sign its matching digest with
+   `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_push":true}`.
+   Only use this for a workflow present on the default branch. It selects
+   one workflow and one branch. It cannot approve manual submissions.
+   Omitting `on_push` leaves the branch policy manual. Workflows that
+   require path comparisons cannot run automatically yet. See
+   [trusted branch pushes](docs/checks.md#trusted-branch-pushes).
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`
    to the detached 64-byte signature file path and `signing_key` to the
@@ -216,7 +226,8 @@ or removing the profile. Never give a job the Docker socket or host keys.
    the local Docker image IDs, OS and architecture. The operator must
    verify that the installed binary matches the configured source.
    Expired approvals cannot admit new work.
-4. Submit with a new submission ID. Check `run.enrollment` for the SHA-256
+4. Push a new commit to the approved branch or, for manual execution,
+   submit with a new submission ID. Check `run.enrollment` for the SHA-256
    of the signed document and `executor_jobs` for active claims. Approval
    applies to every matching submission until expiry. A changed plan or
    ownership epoch requires fresh review. Commit-scoped approvals also

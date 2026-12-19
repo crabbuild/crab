@@ -106,7 +106,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
 | `cells/enrollment.rs`, `cells/application/action_dispatch.rs`, `cells/application/checkout.rs`, `cells/sandbox.rs`, `cells/shell.cjs` | Signed executor policy, granted job dispatch, shallow Git packs, sandbox registration and step observations. |
-| `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `cells/enrollment.rs`, `cells/watchdog.rs`, `cells/action_logs.rs`, `server/management/action_sources.rs` | Manual source reservations, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, paginated run history and terminal receipts, concurrency groups, signed release and executor approvals, executor reports, host lease enforcement, worker-loss guards, redacted log pages and expiry, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
+| `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `cells/enrollment.rs`, `cells/watchdog.rs`, `cells/action_logs.rs`, `server/management/action_sources.rs` | Manual source reservations, signed push reservations and alarm-driven planning, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, paginated run history and terminal receipts, concurrency groups, signed release and executor approvals, executor reports, host lease enforcement, worker-loss guards, redacted log pages and expiry, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
@@ -333,7 +333,7 @@ submissions before HTTP effects.
 
 | Owner path | Owns |
 | --- | --- |
-| `api/actions.rs`, `actions/` | Workflow discovery, source locations, bounded expression evaluation, frozen dependency scheduling, event previews and authorized manual planning at a captured commit. Execution defaults off. Enrolled hosts can run approved plans. Writers can page through redacted job logs. Check publication stays disabled. |
+| `api/actions.rs`, `actions/` | Workflow discovery, source locations, bounded expression evaluation, frozen dependency scheduling, event previews, authorized manual planning and trusted push planning at a captured commit. Execution defaults off. Enrolled hosts can run approved plans. Writers can page through redacted job logs. Check publication stays disabled. |
 | `cells/repository/integrations/mod.rs` | CI connections, separate repository target and credential documents, bounded run history and required connections. |
 | `cells/repository/integrations/pipelines.rs` | Crab-dispatched pipeline runs: target leases, claim attempts, provider build binding, exact-SHA confirmation, and check and advisory review reports. |
 | `api/integrations/` | CI connection settings, credentials, run history, and retry. `outbound.rs` owns outbound webhook settings. |
@@ -472,6 +472,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
 - Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
+- For signed Actions push policies, `git/receive/action_push.rs` derives two private roots from the public update and immutable plan. Require one Git transaction and a durable publication decision before handing off the event. Keep private edits out of user commands and webhook payloads.
 - Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - Browser uploads stage large files through `git::lfs::upload_object` before `api/contents/` builds the pointers and tracking rules. Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.

@@ -22,6 +22,7 @@ pub(crate) enum Proposal {
 }
 
 pub(crate) struct Fence {
+    pub(super) push: Option<Box<crate::cells::repository::actions::push::Push>>,
     epoch: u64,
     attempt: Uuid,
 }
@@ -34,7 +35,10 @@ impl Fence {
         cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
-        if server.billing.is_none() && server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
+        if server.actions_push.is_none()
+            && server.billing.is_none()
+            && server.catalog().is_none_or(|catalog| catalog.is_fixture())
+        {
             return Ok(None);
         }
         let client = server.cells().ok_or_else(unavailable)?;
@@ -53,6 +57,7 @@ impl Fence {
         };
         recover_and_reap(server, repo, epoch, cancel).await?;
         Ok(Some(Self {
+            push: None,
             epoch,
             attempt: Uuid::now_v7(),
         }))
@@ -139,6 +144,7 @@ impl Fence {
                     placement: repo.identity.placement_generation(),
                     update,
                     materialized: false,
+                    push: self.push.clone(),
                     billing_owner,
                     billing_acknowledged_at_ms: None,
                     billing_sequence: None,
@@ -217,6 +223,7 @@ pub(crate) async fn retarget(
     change: git_publication::Head,
 ) -> crab_write::Result<()> {
     let fence = fence.map(|parent| Fence {
+        push: None,
         epoch: parent.epoch,
         attempt: Uuid::now_v7(),
     });

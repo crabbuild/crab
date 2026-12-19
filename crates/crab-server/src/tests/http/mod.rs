@@ -77,7 +77,8 @@ type TestPipelines =
     Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
-    pub(crate) expirations: Option<tokio::sync::mpsc::Receiver<crate::cells::actions::Key>>,
+    pub(crate) source_work:
+        Option<tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>>,
     pub(crate) origin: String,
     pub(crate) http: reqwest::Client,
     pub(crate) provider: Arc<Provider>,
@@ -760,19 +761,19 @@ impl Harness {
             .unwrap();
         repository.id = record.id;
         let mut runtime = None;
-        let mut expirations = None;
+        let mut source_work = None;
         let mut executor = None;
         let external = query.as_ref().map(|(client, _)| client.clone());
         let client = match external {
             Some(client) => client,
             None => {
-                let (cells, work) = crate::cells::runtime::TestRuntime::start_with_expirations(
+                let (cells, work) = crate::cells::runtime::TestRuntime::start_with_source_work(
                     address,
                     configure.map(|f| f(repository.id, repository.ownership_epoch)),
                 )
                 .await;
                 executor = cells.executor.clone();
-                expirations = Some(work);
+                source_work = Some(work);
                 let client = cells.client.clone();
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
                 client
@@ -787,7 +788,8 @@ impl Harness {
             .unwrap();
         // Match the deployed catalog boundary before exposing the ready repository.
         catalog.mark_cell_ready(repository.id).await.unwrap();
-        let billing_owner_node = if billing.is_some() {
+        let actions_push = executor.as_ref().and_then(|host| host.push_policy());
+        let owner_node = if billing.is_some() || actions_push.is_some() {
             Some(client.repository_owner(repository.id).await.unwrap().node)
         } else {
             None
@@ -838,7 +840,8 @@ impl Harness {
             server.auth = auth;
             server.s3 = s3;
             server.billing = billing;
-            if let Some(node) = billing_owner_node {
+            server.actions_push = actions_push;
+            if let Some(node) = owner_node {
                 // The billing fixture must take the same owner admission and
                 // publication fence as a managed write in a deployed server.
                 server.route_test_repository_owners(node);
@@ -961,7 +964,7 @@ impl Harness {
             drop_next_branch_update_reply,
             drop_next_suggestion_reply,
             download_requests,
-            expirations,
+            source_work,
             tasks: vec![task, provider_task],
         }
     }

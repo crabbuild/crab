@@ -1,6 +1,7 @@
 //! Repository-owned manual intent, quota and durable delivery to ActionRun.
 pub(crate) mod permits;
 pub(crate) mod publication;
+pub(crate) mod push;
 pub(crate) mod reports;
 pub(crate) mod retention;
 
@@ -344,6 +345,14 @@ impl Read for Submission {
         if state(ctx)?.is_none() {
             return Ok(Some(Decision::Unprepared));
         }
+        // Manual IDs are caller supplied. The same ID would name the private
+        // refs of a push that has left Git publication but has no run yet.
+        if ctx
+            .document::<push::Pending>(&push::key(binding.submission))?
+            .is_some()
+        {
+            return Ok(Some(Decision::Conflict));
+        }
         if let Some(pending) = ctx.document::<Reservation>(&binding.pending())? {
             return Ok(Some(if pending.intent.binding == binding {
                 Decision::Reserved(pending.intent.commit)
@@ -428,6 +437,7 @@ impl Read for History {
             last = Some(run.key.run);
             runs.push(serde_json::json!({
                 "id":run.key.run, "attempt":run.key.attempt, "path":run.path,
+                "trigger":if run.push.is_some() {"push"} else {"workflow_dispatch"},
                 "commit":run.commit, "reference":run.reference, "queued_ms":run.queued_ms,
                 "status":entry.phase(), "execution_enabled":run.enrollment.is_some()
             }));
@@ -544,6 +554,31 @@ impl Mutation for Admit {
             plan,
             ..
         } = intent;
+        ctx.delete_document(&key)?;
+        Self {
+            binding,
+            commit,
+            transaction,
+        }
+        .enqueue(ctx, workflow, reference, path, plan, None)
+    }
+}
+
+impl Admit {
+    fn enqueue(
+        self,
+        ctx: &mut Transaction<'_>,
+        workflow: Uuid,
+        reference: String,
+        path: String,
+        plan: crate::actions::plan::Plan,
+        push: Option<push::Origin>,
+    ) -> Result<MutationResult<Decision>> {
+        let Self {
+            binding,
+            commit,
+            transaction,
+        } = self;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
         let mut run = Run {
@@ -556,6 +591,7 @@ impl Mutation for Admit {
             workflow,
             event: binding.submission,
             source_transaction: transaction,
+            push,
             reference,
             path,
             commit,
@@ -572,6 +608,9 @@ impl Mutation for Admit {
         {
             run.enrollment = Some(enrollment.to_owned());
             run.queue_deadline_ms = run.queue_deadline_ms.min(host.expires_ms());
+        }
+        if run.push.is_some() && run.enrollment.is_none() {
+            return Ok(MutationResult::Rejected(Decision::Conflict));
         }
         // Only idle admission fixtures accelerate queue expiry. Enrolled
         // tests exercise the real lease and must span multiple renewals.
@@ -615,9 +654,13 @@ impl Mutation for Admit {
                 entry.unclaimed.insert(i, policy.group.clone());
             }
         }
-        ctx.delete_document(&key)?;
+        let receipt = if run.push.is_some() {
+            format!("actions/v1/push-receipts/{}", binding.submission)
+        } else {
+            binding.key()
+        };
         ctx.put_document(
-            &binding.key(),
+            &receipt,
             &Saved {
                 binding,
                 run: run.clone(),
@@ -650,6 +693,7 @@ pub(super) fn deadline(ctx: &Transaction<'_>) -> Result<Option<i64>> {
     Ok(next(ctx)?
         .into_iter()
         .chain(retention::next(ctx)?)
+        .chain(push::next(ctx)?)
         .chain(reports::next(ctx)?)
         .map(|(at, _)| at)
         .min())

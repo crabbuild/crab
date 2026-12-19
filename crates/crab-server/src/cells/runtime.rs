@@ -25,7 +25,7 @@ pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_
 
 pub(crate) struct RunningCells {
     pub executor: Option<Arc<super::enrollment::Enrollment>>,
-    pub expirations: tokio::sync::mpsc::Receiver<super::actions::Key>,
+    pub source_work: tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
     pub node: Node,
     pub client: Arc<CellClient>,
     pub owner: application::OwnerNode,
@@ -303,7 +303,7 @@ pub(crate) async fn start_with_buckets(
         containers: None,
         metrics: None,
     };
-    let (sender, expirations) = tokio::sync::mpsc::channel(32);
+    let (sender, source_work) = tokio::sync::mpsc::channel(32);
     let executor = match &config.cells.actions_executor {
         Some(options) => Some(Arc::new(
             super::enrollment::Enrollment::load(options).await?,
@@ -315,7 +315,7 @@ pub(crate) async fn start_with_buckets(
         Some(application) => application,
         None => application::compiled(Some(Arc::new(application::RepositoryHost {
             node: owner.clone(),
-            expirations: sender,
+            source_work: sender,
             executor: executor.clone(),
         })))?,
     };
@@ -334,7 +334,7 @@ pub(crate) async fn start_with_buckets(
         .map_err(Error::sdk)?;
     Ok(RunningCells {
         executor,
-        expirations,
+        source_work,
         fleet,
         node,
         client: Arc::new(CellClient::new(ingress)),
@@ -494,13 +494,16 @@ pub(crate) struct TestRuntime {
 #[cfg(test)]
 impl TestRuntime {
     pub(crate) async fn start(public_address: SocketAddr) -> Arc<Self> {
-        Self::start_with_expirations(public_address, None).await.0
+        Self::start_with_source_work(public_address, None).await.0
     }
 
-    pub(crate) async fn start_with_expirations(
+    pub(crate) async fn start_with_source_work(
         public_address: SocketAddr,
         executor: Option<crate::ActionsExecutorConfig>,
-    ) -> (Arc<Self>, tokio::sync::mpsc::Receiver<super::actions::Key>) {
+    ) -> (
+        Arc<Self>,
+        tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
+    ) {
         let directory = tempfile::TempDir::new().unwrap();
         let started = start_test_node(directory.path(), public_address, None, executor).await;
         (
@@ -511,7 +514,7 @@ impl TestRuntime {
                 directory: Some(directory),
                 closed: std::sync::atomic::AtomicBool::new(false),
             }),
-            started.expirations,
+            started.source_work,
         )
     }
 
