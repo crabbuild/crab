@@ -516,11 +516,35 @@ Runtime outputs remain unknown until their producer settles.
   surrounding whitespace. One invalid matrix value rejects the workflow.
   Source, ref and token overrides remain unsupported.
 
+### Trusted branch pushes
+
+A [signed executor approval](../CELLAR.md#actions-executor-enrollment)
+with `trusted_branch.on_push` set to `true` opts one repository, branch
+and workflow into automatic execution. Only use a branch where every
+writer is trusted to run arbitrary code. The workflow must be present
+on the default branch and match the signed push plan. No external
+webhook subscription or GitHub access is required.
+
+For a matching Git push or browser file publication, Crab reserves
+capacity and commits private source and definition refs alongside the
+branch. A full queue can block the publication. After publication, Crab
+plans from that exact commit even if another push has moved the branch.
+If the definition has changed, the plan cannot be approved or the event
+does not match, Crab releases those refs without starting a job. Look
+for admitted runs under **Actions**. Use the push preview above to
+diagnose a missing match or a changed digest.
+
+Automatic capture excludes imports, tags and branch deletion.
+Path-filtered push workflows, pull request triggers and native required
+checks remain unsupported. Direct object-store writes bypass the server.
+
 ### Browse native runs
 
 Open **Actions** in a signed-in repository. Expand a workflow to see
 discovery errors or submit JSON inputs for the displayed default-branch
-commit. Only writers can dispatch. After a network error, use **Retry
+commit. Writers can use **Preview jobs** to review the manual plan,
+dependencies and digest without submitting. Editing inputs clears the
+preview. Only writers can dispatch. After a network error, use **Retry
 submission** in the same form to recover the original request. Changing
 pages discards the form. Check run history before submitting again.
 
@@ -533,7 +557,7 @@ automatic push or pull request execution or publish a required check.
 run UUID order and `next`. Pass the last page's non-null `next` as
 `before` to continue. The optional `limit` accepts 1–20 and defaults to 20.
 The response excludes prior ownership epochs. Each summary includes
-the workflow path, ref, exact commit, admission time, attempt, status
+the trigger (`push` or `workflow_dispatch`), workflow path, ref, exact commit, admission time, attempt, status
 and execution eligibility. `executing` means the executor holds a claim.
 A terminal outcome appears in history after the Repository accepts the
 retirement receipt, which can follow the job detail update.
@@ -621,8 +645,9 @@ Steps share files, environment updates and outputs. Jobs receive no Git
 credentials or Internet access. The enrolled executor can renew a running
 job beyond its initial minute within the approved deadlines. On loss of
 renewal the collector stops the active command group. At lease expiry
-the live worker independently signals the bound container through Docker. A different plan,
-commit or ownership epoch stays in the planning queue. Discovery and
+the live worker independently signals the bound container through Docker. A manual submission
+outside the signed approval stays in the planning queue. A branch approval
+can cover later commits under the same signed plan and ownership epoch. Discovery and
 preview always return `execution_enabled: false`.
 
 Preview and manual admission resolve `actions/checkout` and `actions/setup-node`

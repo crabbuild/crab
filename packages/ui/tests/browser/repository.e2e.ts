@@ -914,6 +914,7 @@ test("native Actions retries the same submission and shows job logs and cancella
     path,
     commit: oid,
     queued_ms: 1730000000000,
+    trigger: "push",
     reference: "refs/heads/main",
   };
   const base = "**/api/repos/team/project/actions";
@@ -939,6 +940,22 @@ test("native Actions retries the same submission and shows job logs and cancella
       },
     }),
   );
+  await page.route(base + "/workflows/build.yml/plan?*", (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      event: "workflow_dispatch",
+      inputs: { lint: true },
+    });
+    return route.fulfill({
+      json: {
+        commit: oid,
+        plan_digest: "a".repeat(64),
+        jobs: [
+          { id: "build[0]", runner: "ubuntu-24.04", needs: [] },
+          { id: "test", runner: "ubuntu-latest", needs: ["build[0]"] },
+        ],
+      },
+    });
+  });
   await page.route(base + "/workflows/build.yml/dispatch?*", (route) => {
     const request = route.request();
     expect(request.method()).toBe("POST");
@@ -1004,6 +1021,19 @@ test("native Actions retries the same submission and shows job logs and cancella
   await page.getByRole("link", { name: "Actions", exact: true }).click();
   await expect(page.getByRole("link", { name: /build.yml/ })).toBeVisible();
   await page.locator("summary").filter({ hasText: "build.yml" }).click();
+  await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
+  await expect(page.getByText("Push", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Preview jobs" }).click();
+  const preview = page.getByRole("region", { name: "Job preview" });
+  await expect(
+    preview.getByText("Preview only. No run was submitted."),
+  ).toBeVisible();
+  await expect(preview.getByText("Needs build[0]")).toBeVisible();
+  await preview.getByText("Plan digest").click();
+  await expect(preview.getByText("a".repeat(64))).toBeVisible();
+  await page.getByLabel("Workflow inputs (JSON)").fill("{}");
+  await expect(preview).toHaveCount(0);
+  expect(submissions).toHaveLength(0);
   await page.getByLabel("Workflow inputs (JSON)").fill('{"lint":true}');
   await page.getByRole("button", { name: "Run workflow" }).click();
   await page.getByRole("button", { name: "Retry submission" }).click();
