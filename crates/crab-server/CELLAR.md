@@ -95,8 +95,11 @@ skipped and cancelled legs contributes one result. A partial group waits.
 Re-evaluation reads the saved plan and job rows without reopening Git.
 The reply identifies the attempt and the queued job indexes. Only the
 current delivery can reconcile those indexes with Repository reservations.
-The ledger has two slots and
-rotates waiting attempts after each grant. A reservation arms the same
+The ledger allows two planning permits and rotates waiting attempts after
+each grant. Enrolled jobs also respect the single installed `compute-2`
+slot. If it is occupied, the next job keeps its place until retirement
+releases capacity. Building ahead in the merge queue does not add sandbox
+slots. A reservation arms the same
 Repository alarm for delivery of the attempt's complete permit set.
 ActionRun checks the immutable run, queued job indexes and deadline before
 saving the set. Repeating a grant leaves the revision unchanged. A stale
@@ -212,8 +215,8 @@ or removing the profile. Never give a job the Docker socket or host keys.
    `{"event":"pull_request","base":"main","activity":"opened"}`
    and sign its digest with
    `"trusted_branch":{"reference":"refs/heads/main","path":".github/workflows/ci.yml","on_pull_request":true}`.
-   Include matching paths in the preview when required. Choose one
-   automatic trigger per approval. A document enabling both is invalid.
+   Include matching paths in the preview when required. A single approval
+   cannot enable both push and pull request execution.
    **This allows arbitrary code from every same-repository PR head.**
    Enable only where all branch writers are trusted to execute code.
    The selected workflow and called workflows must match the default
@@ -227,6 +230,15 @@ or removing the profile. Never give a job the Docker socket or host keys.
    Confirm the workflow's `types` filter allows the desired activities.
    Each default branch push can request a new sandbox for every open,
    matching same-repository PR. Budget capacity before opting in.
+
+   For a required workflow that also declares `merge_group`, use the
+   **Merge queue preview** or submit `{"event":"merge_group","base":"main"}`
+   to the same plan endpoint. Verify the jobs and sign the matching
+   digest as `trusted_branch.merge_group_plan_digest`. Keep the PR digest
+   in `plan_digest`. Queue enrollment requires both `on_pull_request` and
+   `include_updates`. The executor checks the event-specific digest at
+   admission and renewal. A PR-only approval cannot launch a candidate.
+   See [queue checks](docs/checks.md#test-a-merge-queue-candidate-with-crab-actions).
 
 3. In `[cells.actions_executor]` set `issuer` to the trusted issuer's
    64-digit hex public key, `policy` to the JSON file path, `signature`

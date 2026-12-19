@@ -1739,8 +1739,8 @@ for a protected branch.
 This development profile supports a single signed workflow on the
 default branch. Enable [PR updates](#pull-request-openings) only when
 every same-repository branch writer is trusted. Forks, other target
-branches and exact queue or prepared candidates cannot satisfy this
-requirement. Avoid enabling it on a branch that needs those merge paths.
+branches and manually prepared candidates cannot satisfy this requirement.
+For a merge queue, also [enroll the queue plan](#test-a-merge-queue-candidate-with-crab-actions).
 
 1. Run the workflow on a same-repository PR. Confirm that the merge
    and both parents are correct and that the run finished successfully.
@@ -1770,6 +1770,36 @@ executor retirement can satisfy the rule. A changed target, head,
 approval or workflow requirement invalidates prior evidence. A disabled
 worker or a skipped workflow can leave a requirement waiting for a new
 eligible run.
+
+### Test a merge queue candidate with Crab Actions
+
+The workflow must request checks on both events. For example, a workflow
+with these triggers can use the same checkout and test steps for each.
+
+```yaml
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+```
+
+1. Preview both events for the default branch. Have the operator
+   [sign both plan digests](../CELLAR.md#actions-executor-enrollment).
+   Verify that `pull_request_workflow.merge_group` is true in the workflow
+   list as a repository administrator.
+2. Require the workflow on the target branch and enable the merge queue.
+   Wait for the PR checks to pass, then enqueue the PR.
+3. In **Actions**, open the **Merge queue** run. Check the exact candidate
+   SHA and the commit it builds on. When the queue builds ahead, that
+   commit can be another PR's candidate. The candidate API reports
+   `required_checks` with its own `actions_run_id` and `tested_sha`.
+
+The queue requests a run only after verifying the published candidate.
+The checkout and `github.sha` use that commit. `github.ref` identifies
+`refs/crab/merge-queue/{number}`. A different candidate, order, test
+attempt or workflow policy requires fresh evidence. A missing queue
+approval leaves the required candidate check waiting. A successful head
+check alone cannot authorize publication.
 
 ## Evaluate required checks
 
