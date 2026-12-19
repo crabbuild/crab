@@ -33,6 +33,8 @@ class Traffic:
         self.trace = trace
         self.counts = Counter()
         self.requests = []
+        self.receives = 0
+        self.http_errors = Counter()
         self.storage_ms = []
         self.thread = None
 
@@ -46,6 +48,10 @@ class Traffic:
                     continue
                 if self.trace:
                     self.trace.http(event)
+                if event["status"] >= 400:
+                    self.http_errors[str(event["status"])] += 1
+                if event["request"]["uri"].endswith("/git-receive-pack") and event["status"] == 200:
+                    self.receives += 1
                 timings = {"proxy": 1000 * event["duration"]}
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):
                     for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
