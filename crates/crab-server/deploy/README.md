@@ -4,17 +4,10 @@ The server embeds Cellar 0.2.2. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
-`crab-server` has one provider-neutral runtime contract, a one-command local stack, and checked-in deployment profiles for three cloud storage providers:
+For a first run, [start the local Compose demo](#start-locally-with-docker-compose).
+For a team, [choose a provider and deploy with Helm](#deploy-for-a-team).
 
-```mermaid
-flowchart LR
-    Client[Browser / Git / LFS] --> Edge[TLS load balancer]
-    Edge --> Replicas[3+ server replicas]
-    Replicas --> Catalog[Durable CAS catalog]
-    Replicas --> State[OIDC sessions and Git tokens]
-    Replicas --> Repos[Crab repositories]
-    Catalog & State & Repos --> Root[(One object-storage root)]
-```
+![The TLS edge sends requests to replicas that share an OIDC provider and one storage root for catalog, identity state and repositories.](../../../diagram/crab-server/team-storage.svg)
 
 | Target | Deployment asset | Workload identity | Status |
 | --- | --- | --- | --- |
@@ -83,11 +76,13 @@ docker run -d --name crab-server --restart unless-stopped --stop-timeout 180 \
 Export the AWS credentials in your shell before running this command. Temporary
 credentials also require `AWS_SESSION_TOKEN`. The bucket must already exist;
 the identity needs list/read/write/delete access under `repositories/`.
+
 The server discovers the AWS region and persists it in its generated config,
 so later `docker exec` administration commands use the same signing region.
 `AWS_REGION` or `AWS_DEFAULT_REGION` can explicitly select that region. An
 S3-compatible service additionally needs `AWS_ENDPOINT_URL_S3`; its default
-region is `us-east-1`. Plain HTTP test endpoints need `AWS_ALLOW_HTTP=true`.
+region is `us-east-1`.
+Plain HTTP test endpoints need `AWS_ALLOW_HTTP=true`.
 
 Open <http://127.0.0.1:8788>. A new bucket starts with an empty repository catalog.
 Create your first repository, then open `/team/project`:
@@ -159,25 +154,25 @@ optional for frontend changes and proxies API and sign-in requests to `8788`.
 If `8788` is already in use, set `CRAB_SERVER_PORT` to a free port when running
 Compose and use that port to open the embedded UI.
 
-```mermaid
-flowchart LR
-    Browser[Browser / Git] -->|127.0.0.1:8788| Proxy[Caddy stream proxy]
-    Proxy -->|shared loopback| Server[crab-server]
-    Server -->|private Compose network| RustFS[(persistent RustFS volume)]
-    Server -. readiness .-> Management[127.0.0.1:8789]
-```
+![Host port 8788 maps to Caddy on 8080. Caddy forwards to the server on shared loopback. Only the private network reaches RustFS.](../../../diagram/crab-server/compose.svg)
 
 The proxy shares the server's network namespace. It is the only process bound
 to Docker's published port; Crab still binds to loopback and keeps its
 unauthenticated local-trust invariant. The management listener and RustFS are
-not published to the host. Compose creates the peer CA and leaf once in a
+not published to the host.
+
+Compose creates the peer CA and leaf once in a
 persistent identity volume, so ordinary container recreation remains in the
 same Cell fleet. A partial identity volume fails closed instead of silently
-creating a different fleet. The repository initializer publishes its initial native SQLite root before
+creating a different fleet.
+
+The repository initializer publishes its initial native SQLite root before
 server startup.
 Compose then waits until the catalog is valid and every repository can open its
 current Git view. This profile is for local development and evaluation, not
-remote or multi-user service. Caddy preserves the validated external loopback
+remote or multi-user service.
+
+Caddy preserves the validated external loopback
 authority, so Git LFS action URLs also follow a custom `CRAB_SERVER_PORT`.
 
 ### Operate the local stack
@@ -211,7 +206,9 @@ docker compose --file crates/crab-server/deploy/compose.yaml down
 The capacity report is the server's resource-derived admission envelope, not a
 benchmark result. It reports the configured local-disk limit and current
 filesystem free space separately, plus effective capacity as the smaller of
-that limit and the backing filesystem total. The configured limit is the
+that limit and the backing filesystem total.
+
+The configured limit is the
 admission ceiling even when the host filesystem is larger. Record it beside
 live RSS, file-descriptor, latency and RustFS measurements when qualifying a
 node profile.
@@ -230,9 +227,12 @@ therefore creates a new, empty Cell fleet. The defaults need no
 | `CRAB_TMP_SIZE` | `2g` | Bounded receive-pack and index scratch space |
 | `CRAB_SERVER_IMAGE` | `crab-server:local` | Server image name or prebuilt image reference |
 
-The local Compose stack and native process qualification pin RustFS `1.0.0-glibc` GA by its multi-platform image digest. Use a fresh
+The local Compose stack and native process qualification pin RustFS `1.0.0-glibc` GA by its multi-platform image digest.
+Use a fresh
 project and volume for qualification; earlier beta.8 records retain their original
-provider identity and do not qualify GA. The GA image has passed local
+provider identity and do not qualify GA.
+
+The GA image has passed local
 Colima startup, bucket creation, peer certificate initialization and the
 HTTP/mTLS remote-owner publication/recovery test. Full GA fleet measurements
 remain a separate gate.
@@ -276,12 +276,15 @@ prints. Sign-in accounts and passwords are managed by your identity provider.
 For a shared deployment, use an HTTPS origin and route it to the indicated
 loopback port through a reverse proxy on the same host. Preserve the original
 Host header. The wizard also accepts loopback HTTP and managed local HTTPS.
+
 The server prepares the first organization and account Directory. For a newly
 provisioned bundled RustFS bucket, setup also prepares the authentication audit
 and credential state before opening the UI and Git endpoint. For existing
 storage, complete the private preparation steps in the
 [operations guide](operations.md#replace-a-version-or-restore-a-deployment)
-before admitting public traffic. The owner can create repositories and manage
+before admitting public traffic.
+
+The owner can create repositories and manage
 membership from the organization page after signing in.
 
 The first build needs 16 GiB of memory available to Docker. With a compatible
@@ -296,10 +299,14 @@ This profile requires Docker Compose 2.24.4 or newer.
 
 Register the exact callback the wizard prints, including the port. If you use
 OIDC, supply an HTTPS issuer. After startup, the wizard exports the public CA
-certificate as `local-ca.crt` in the deployment directory. On macOS, an
+certificate as `local-ca.crt` in the deployment directory.
+
+On macOS, an
 interactive run offers to trust it for SSL in your login keychain if macOS
 can't already verify the connection. Approve the macOS prompt if it appears.
-You can rerun setup to accept later. Unattended runs and other platforms
+You can rerun setup to accept later.
+
+Unattended runs and other platforms
 export the certificate for you to import into your browser and Git client.
 Clients with a separate trust store may also need to import it. The Compose
 volume retains the CA across container recreation.
@@ -310,11 +317,14 @@ Setup saves `server.toml`, the initial organization input, and secrets in a
 private directory at `~/.config/crab-server`. Use `--directory` for another
 installation. Keep that directory and the Compose volumes with the deployment's
 backup. Rerunning setup uses the saved configuration and state key, and checks
-readiness and storage access again. Pass
+readiness and storage access again.
+
+Pass
 `--configure-only` to write the files and review or edit `server.toml` before
 starting. The [server configuration reference](server.example.toml) describes
 optional settings such as SCIM and S3 client access. Supply matching ports and
 mounts with `--compose-file` when a setting needs additional Docker wiring.
+
 Use a separate deployment directory for a different storage root.
 
 Use the same directory and Compose overrides when operating the stack:
@@ -327,7 +337,9 @@ python3 crates/crab-server/deploy/setup.py compose down
 
 The guided stack keeps the published port and shared loopback network alive
 while the Crab server restarts. Caddy resumes serving requests once Crab is
-ready. When upgrading an older guided stack whose `server` service publishes
+ready.
+
+When upgrading an older guided stack whose `server` service publishes
 the port, run `setup.py compose down` once before starting the updated stack
 with the same deployment directory and overrides. The saved data and local CA
 are retained by a normal `down`.
@@ -351,14 +363,11 @@ No repository list belongs in the server configuration. Create or adopt a
 repository once through the management CLI; every replica discovers the shared
 catalog update from object storage.
 
-```mermaid
-flowchart LR
-    Provider[Generated provider values] --> Helm[Helm release]
-    Team[Team image, OIDC, and ingress values] --> Helm
-    Secret[OIDC secret and stable state key] --> Helm
-    Identity[Cloud workload identity] --> Pods[Three or more Crab pods]
-    Helm --> Pods
-    Pods --> Root[(One storage root)]
+```text
+Provider values ────┐
+Image, OIDC, ingress ├─→ Helm release → 3+ pods → one storage root
+Secret + state key ─┘                    ↑
+                               Cloud workload identity
 ```
 
 Complete the setup in this order:
@@ -429,17 +438,24 @@ Before running it, drain and stop every server replica and every other writer
 of that repository: direct CLI/SDK processes, gateways, mirrors and maintenance,
 including older versions. Preserve the complete configured root and its matching
 external keys using the [replacement procedure](operations.md#replace-a-version-or-restore-a-deployment).
+
 Keep storage available. Run this binary once with the same configuration,
 provider credentials and scratch access; do not invoke a live management HTTP
 route or run it through a serving pod. It selects the existing catalog placement,
 preserves adopted Git identity, and prints the exact resulting format/root
-digest/ref epoch. Its authenticated metadata/frontier bound is 2 GiB. Current
+digest/ref epoch.
+
+Its authenticated metadata/frontier bound is 2 GiB. Current
 format is a no-op; repeat the identical command after a lost reply while writers
-remain stopped. A signal requests cancellation and waits for cleanup. Resume
+remain stopped. A signal requests cancellation and waits for cleanup.
+
+Resume
 only compatible writers after successful receipts for all selected repositories;
 this command does not migrate Cellar/application state or make mixed-version
 rollback safe. Existing roots for pending creation/import entries can be upgraded
-without changing catalog/application or job state. Reserved import identity is
+without changing catalog/application or job state.
+
+Reserved import identity is
 checked before effect; a missing root is an error, never an initialization request.
 After restarting compatible servers, resume the original failed import normally.
 
@@ -453,11 +469,15 @@ unauthenticated loopback deployments may omit membership.
 CASes `cell_ready`. Exact retries retain the catalog UUID and restore the
 published root before completing. `adopt` requires canonical Git objects,
 publishes `empty_cell_pending`, initializes a new empty application Cell and
-then publishes `cell_ready`. `set-members` uses one conditional catalog update
+then publishes `cell_ready`.
+
+`set-members` uses one conditional catalog update
 and reports a conflict instead of replaying a stale decision over a concurrent
 change. Browser Settings → Members uses the same revision contract and CSRF
 protection. Both paths create one durable membership audit event with the
-accepted catalog change. Only version 3 catalogs with canonical relative audit
+accepted catalog change.
+
+Only version 3 catalogs with canonical relative audit
 paths are accepted. Every running replica checks the catalog every five seconds and
 swaps routing only after all records pass Cell readiness validation; in-flight
 requests retain the previous repository handle.

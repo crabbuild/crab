@@ -113,7 +113,9 @@ that combination as implemented or silently replace it with an unbounded
 Phase 0 must establish a single execution contract for this combination. Prefer
 the existing native engine and named-child lifecycle. If a generic bounded
 process-observation or output-cursor operation is missing, implement and release
-it in Cellar, then consume that published release. Do not add a Crab fork,
+it in Cellar, then consume that published release.
+
+Do not add a Crab fork,
 dependency patch, fabricated operation name, polling shell shim, or direct Docker
 fallback. Subsequent execution phases depend on this gate.
 
@@ -157,22 +159,21 @@ The proposed product adds two native Cell classes: `ActionRun` and a dedicated
 `ActionSandbox` execution class. Each workflow-run attempt has one ActionRun;
 each runnable job attempt has its own sandbox child. Logical run/job identifiers
 remain independent of Cellar's allocation generation and container run number.
+
 Name an ActionRun from the repository UUID, logical run UUID and run attempt;
 bind all three in its initializer and route checks. A user rerun gets a new
 ActionRun identity, while the Repository index presents one logical run history.
 
-```mermaid
-flowchart LR
-    Event[Committed Git or PR event] --> Repository[Repository Cell]
-    Repository -->|Durable start outbox| Run[ActionRun Cell]
-    Run --> Catalog[Cellar SandboxCatalog]
-    Catalog -->|Authenticated allocation| Sandbox[ActionSandbox child]
-    Sandbox --> Process[Isolated step executor]
-    Process --> Logs[Bounded log transport]
-    Logs --> Store[Object storage]
-    Sandbox -->|Host execution and retirement proof| Run
-    Run -->|Durable result outbox| Repository
-    Repository --> Check[Native required check]
+```text
+Committed Git or PR event → Repository Cell
+  ↓ durable start outbox
+ActionRun Cell → SandboxCatalog → authenticated allocation
+  ↑                                      ↓
+  └─ execution and retirement proof ← ActionSandbox
+                                         ↓
+                       Isolated step → bounded logs → storage
+
+ActionRun Cell → durable result outbox → Repository Cell → check
 ```
 
 | Owner | Canonical responsibility |
@@ -297,7 +298,9 @@ and display the scope restriction; they cannot generate a green requirement.
 PR-supplied workflow edits cannot redefine their own required gate. Bind each
 required result to the policy-authorized definition captured from the target
 branch. A changed target definition makes an old result ineligible and schedules
-the new requirement. Push/manual runs qualify only if their captured definition
+the new requirement.
+
+Push/manual runs qualify only if their captured definition
 and target match the same requirement contract. Run admission includes a
 definition digest and policy revision, rather than only the workflow UUID.
 
@@ -331,7 +334,9 @@ writer/metadata owners, with their own consumers and GC proof.
 The sandbox agent launches each `run` step as a fresh noninteractive Bash process
 with `--noprofile --norc -e -o pipefail`. It sets a clean explicit environment,
 merges job and then step literals, and refuses overrides of runner-reserved
-variables. The working tree persists between steps; shell variables and process
+variables.
+
+The working tree persists between steps; shell variables and process
 state do not. Standard input is closed. Job timeout includes checkout and all
 steps; cleanup has a separate recovery deadline and can continue afterward.
 
@@ -380,7 +385,9 @@ No runnable jobs yields `invalid_workflow`.
 Independent jobs continue after another job fails; descendants of that failed
 job never start. A run completes only when every job has a final disposition and
 cleanup is accounted for. An accepted whole-run cancellation wins over late
-completion. Otherwise aggregate timeout, infrastructure failure, ordinary
+completion.
+
+Otherwise aggregate timeout, infrastructure failure, ordinary
 failure and success in that order, preserving individual job reasons. The
 absolute six-hour run deadline covers planning, queues, checkout and execution;
 it cancels remaining jobs. Cleanup can continue after that deadline.
@@ -395,7 +402,9 @@ failure with continuing cleanup and a visible operator action.
 Retries create new attempt identities and fresh sandboxes. Explicit user reruns
 reuse the original captured definition/source and create a new run attempt;
 running a newer ref is a new dispatch. The first release has no automatic rerun
-of entered commands. Pre-submission capacity refusal stays queued until the
+of entered commands.
+
+Pre-submission capacity refusal stays queued until the
 queue deadline. Unknown execution outcomes require reconciliation and can never
 be inferred successful from a timeout, missing heartbeat or missing container.
 
@@ -439,10 +448,13 @@ Cancellation linearizes in the Repository decision before returning accepted:
 it revokes admission and fences the selected result, then delivers cancellation
 to ActionRun. If successful result publication already committed, cancellation
 returns `already_completed`; otherwise cancellation wins over late completion.
+
 Repeated cancellation recovers that same decision. A rerun is refused while an
 older attempt has unconfirmed retirement, preventing duplicate live workloads.
 Concurrent rerun submissions use the logical run revision; only one advances
-the attempt. Rerun does not renew expired source retention or old authority.
+the attempt.
+
+Rerun does not renew expired source retention or old authority.
 
 ### Alarm ownership
 
@@ -501,7 +513,9 @@ infrastructure failure and retire it. Never claim process or working-tree resume
 Captured SHA strings alone do not retain Git/Xet/LFS data. Reserve internal
 `refs/crab/actions/events/<event>/...` roots for source and definition commits
 through the shared publication owner before releasing source protection. Runs
-hold references to that capture; a rerun reuses it while retained. Validate the
+hold references to that capture; a rerun reuses it while retained.
+
+Validate the
 namespace against receive, advertisement, GC and native read consumers. Existing
 reserved-namespace checks cover merge-queue refs only; Actions protection is new
 work. User operations through server admission cannot forge/remove these roots.
@@ -511,6 +525,7 @@ For a server-mediated push, reserve capture intent before publication and includ
 its source/definition retention roots in the same receipt-bound Capsule ref
 transaction as the user ref update. Shared write/ref/GC fences protect the
 transition; preserve acknowledgement of the user's original ref commands.
+
 For PR/manual/queue events, hold the existing source read-retention and ref/policy
 leases until capture-root publication is proven, then commit/admit the event.
 Release those guards only after durable roots exist or a proven nonpublication.
@@ -519,7 +534,9 @@ No later background task may try to pin a SHA already left unprotected.
 Capture intent records the plan, exact before/after values and expected roots.
 The reconciler admits work only from a matching committed publication receipt;
 it retries observation after an uncertain reply. Confirmed nonpublication
-retires unused intent. An unknown plan remains quarantined, counted and visible;
+retires unused intent.
+
+An unknown plan remains quarantined, counted and visible;
 receipt absence or elapsed grace alone cannot authorize root deletion or replay.
 Capture roots and run references have a transactional reference index, including
 pending run initialization, so expiration cannot race a newly admitted rerun.
@@ -539,7 +556,9 @@ Checkout executes inside the isolated sandbox even while credentials are in
 scope. Use a fresh Git directory, isolated HOME/config, no hooks, no submodule
 recursion and no repository/global smudge or clean drivers. Credentials are
 passed only to the trusted fetch process, never argv, the container's root
-environment or a persistent helper. Validate tree modes and pointer attributes
+environment or a persistent helper.
+
+Validate tree modes and pointer attributes
 before checkout; refuse unsupported symlinks/control-path collisions and
 hydration rather than invoking source-controlled filters with the read token.
 
@@ -569,7 +588,9 @@ blocking result; it cannot drop a publication event or overcommit compute.
 
 The queued-run limit counts active records; terminal rejection tombstones do not
 retain plans/logs or source roots. Refuse a new managed publication before its
-commit if required capture/admission metadata cannot be durably reserved. Once
+commit if required capture/admission metadata cannot be durably reserved.
+
+Once
 Git publication is committed, return/recover its committed outcome and retain
 the event's visible rejection or queue state; never report an uncommitted push
 to hide a CI error. Account pending captures, cleanup and output staging by
@@ -603,10 +624,13 @@ Policy changes revoke before acknowledging the edit. Capture the qualified
 triggering account or organization automation identity and its issuance revision;
 short renewals recheck its current repository grant and Actions ownership epoch.
 Automation-triggered pushes remain admitted through their existing independent
-automation grant and do not inherit a human bypass. Repository deletion first
+automation grant and do not inherit a human bypass.
+
+Repository deletion first
 tombstones public access/admission, then cancels and drains Actions before final
 source/output purge. Preserve a protected cleanup locator and original executor
 configuration after catalog removal; cleanup must not require a live user grant.
+
 Transfer cancels old-epoch work and starts new authority explicitly. Historical
 output disclosure still follows current access to the transferred repository.
 
@@ -654,7 +678,9 @@ Reserve quota in the same transaction as upload intent. An immutable write uses
 create-only/conditional semantics through `crab-storage`; conflicting bytes
 cannot replace a sequence. Verify existence, digest and size before indexing,
 recover a lost upload/manifest reply by exact identity, then acknowledge the
-Cellar output cursor. Accept only the next sequence per channel; a final seal
+Cellar output cursor.
+
+Accept only the next sequence per channel; a final seal
 names each channel's final position. This bounds orphan writes and prevents
 out-of-order gaps from being mistaken for completion. Encrypted local spools
 have their own host/fleet byte admission and are drained or retired on shutdown.
@@ -676,6 +702,7 @@ Repository retention owns `live -> expiring -> deleting -> expired` output/captu
 records. The first transition atomically closes rerun, upload and new read-lease
 admission. Wait for existing bounded leases, active/pending run references and
 confirmed sandbox retirement before conditional root removal or object deletion.
+
 Delete bounded exact-key batches from the sealed ledger, record progress and
 retry after failure; do not infer completeness from object listings. Incomplete
 uploads are collected by their reservation ledger. Cleanup obligations, domain
@@ -684,7 +711,9 @@ deduplication and retirement barriers are never removed by the age sweep.
 Keep compact source/definition/result digests and terminal receipt metadata after
 logs expire. Expected output expiry is displayed as expired and does not revoke
 an already accepted successful check; corruption or missing output before the
-successful seal cannot produce that check. Rerun of expired inputs is refused.
+successful seal cannot produce that check.
+
+Rerun of expired inputs is refused.
 Run/child Cell erasure follows native retirement proof and the Repository's
 permanent minimal receipt. Deleting a repository cannot abandon this ledger.
 
@@ -722,7 +751,9 @@ engine, runtime, disk quota, image, network, class routing and dependency suppor
 The initial `crab-linux` profile requests 2 vCPUs, 4 GiB memory, 16 GiB ephemeral
 job disk and at most 128 MiB encrypted output spool. Validate checkout before
 materialization against a 1 GiB logical-tree/250,000-entry ceiling as well as
-the disk reservation. These are selected deployment targets to qualify, not
+the disk reservation.
+
+These are selected deployment targets to qualify, not
 claims that the pinned engine exposes every required quota. Refuse readiness
 where the full profile cannot be enforced; adjust it only through a reviewed
 profile revision and new configuration digest.
@@ -756,7 +787,9 @@ Reruns reuse the canonical native check row for the same required-target identit
 at that SHA; immutable attempts/results remain in Actions storage. Reserve the
 slot before compute. A new identity that exceeds the current 100-checks/commit
 limit is a visible blocking admission failure, not permission to evict unrelated
-checks. Project at most 32 job summaries into the existing 50-step check output;
+checks.
+
+Project at most 32 job summaries into the existing 50-step check output;
 the native run page owns the fuller per-job steps/logs. Keep check output within
 192 KiB and annotations within 50, as required by the existing owner.
 
@@ -1034,7 +1067,9 @@ branch by renaming paths. No production/runtime acceptance is claimed.
 The audit asked: **is Cellar-backed execution the best fix, rather than merely
 a plausible runner implementation?** For the selected operator-owned Linux CI
 scope, yes: it keeps allocation, fencing, capacity and retirement with their
-existing owner. A new standalone ownership service would duplicate those
+existing owner.
+
+A new standalone ownership service would duplicate those
 contracts. Full Actions compatibility and untrusted third-party runner enrollment
 remain separate programs. The required Cellar execution extension is explicit
 upstream work, not a hidden assumption about the pinned release.
@@ -1056,6 +1091,8 @@ capture, cancel before start, cancel after exit before publication, concurrent
 reruns, parser expansion attacks, quota exhaustion across many repositories,
 expiry during active log reads/uploads, source-root expiry during admission,
 host authorization loss during a network partition, and application upgrades
-while old profile cleanup is pending. Every case must have one recoverable
+while old profile cleanup is pending.
+
+Every case must have one recoverable
 decision, truthful output, retained cleanup and an unsuccessful requirement
 unless a fully eligible success had already committed.

@@ -6,13 +6,12 @@ These Terraform roots create dedicated versioned object storage and one workload
 
 Each provider root owns the same boundary:
 
-```mermaid
-flowchart LR
-    Terraform[Provider Terraform root] --> Storage[Versioned storage]
-    Terraform --> Identity[Pod workload identity]
-    Identity --> ServiceAccount[crab-server ServiceAccount]
-    ServiceAccount --> Storage
-    Helm[Portable Helm chart] --> ServiceAccount
+```text
+Provider Terraform
+  ├─ Versioned storage ←───────────────┐
+  └─ Workload identity → crab-server ServiceAccount
+                                      ↑
+                              Portable Helm chart
 ```
 
 | Platform | Root | Creates |

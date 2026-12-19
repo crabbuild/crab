@@ -64,7 +64,9 @@ url = "s3://your-bucket/repositories"
 `[cells] durability` defaults to `"fleet"`, which permits follower-fsynced
 proof before an exact object root is published. For a fresh S3 deployment that
 requires object-root proof before every acknowledgement, set
-`durability = "object"` on every node. The object profile still retains the
+`durability = "object"` on every node.
+
+The object profile still retains the
 follower store and log transport for recovery of older log epochs. Do not roll
 an active fleet to object mode until all fleet owners have drained, every
 accepted ticket has exact object coverage, and their node logs have retired.
@@ -81,17 +83,14 @@ The root prefix is required. The server derives all catalog and identity-state
 keys below it, so two deployments share a repository universe only when their
 normalized provider, account/container, and root prefix match.
 
-```mermaid
-flowchart TB
-    Root[(provider root)]
-    Catalog[Catalog partitions under .crab/cellar/]
-    Auth[.crab/http-server/v1/auth/...]
-    Service[your-team/service]
-    Docs[your-team/docs]
-    Root --> Catalog
-    Root --> Auth
-    Root --> Service
-    Root --> Docs
+```text
+Provider root
+├── .crab/
+│   ├── cellar/                Catalog partitions
+│   └── http-server/v1/auth/   Authentication state
+└── your-team/
+    ├── service/               First repository
+    └── docs/                  Second repository
 ```
 
 Do not point the server at a bucket/container root. A nonempty application root
@@ -117,11 +116,15 @@ Do not put storage credentials in `server.toml`, source files, logs, or frontend
 Create initializes the canonical Git repository, publishes an
 `empty_cell_pending` catalog record, publishes the repository application's
 initial SQLite/LTX root, then marks the record `cell_ready`. Exact retries resume
-the same catalog UUID. Adopt authenticates the complete capsule-v2 view,
+the same catalog UUID.
+
+Adopt authenticates the complete capsule-v2 view,
 validates every embedded Git pack, performs a bounded walk of all reachable
 refs, proves every reachable Crab pointer is represented by the authenticated
 catalog, and hashes every shard/xorb body plus every reachable LFS object below
-the configured root. It then records `empty_cell_pending` and publishes a new
+the configured root.
+
+It then records `empty_cell_pending` and publishes a new
 empty application Cell. A missing, corrupt, or conflicting dependency leaves
 the catalog unchanged. Adopt never converts arbitrary object prefixes, and old
 collaboration application data is not imported.
@@ -173,16 +176,21 @@ The command resolves one existing catalog placement; no prefix override is accep
 It preserves the repository's existing identity, Git history and native content,
 upgrades through exclusive writer admission and the conditional root publisher,
 and prints JSON containing the resulting `format`, `root_digest` and `ref_epoch`.
+
 Retain that receipt with the exact binary/source version. SIGINT/SIGTERM requests
 cancellation and awaits owned cleanup; after a lost reply, repeat the same command
 while writers remain stopped. A current-format repository is an idempotent no-op.
+
 Pending creation/import entries with an existing root are supported; their
 application and job state remain unchanged. A reserved import root must match its
 existing repository UUID identity contract. Missing roots fail actionably and
-are never initialized by this command. A format upgrade alone cannot restore an
+are never initialized by this command.
+
+A format upgrade alone cannot restore an
 older import's missing full ref snapshot. Unpublished legacy jobs do not execute
 Git; keep their pending root unupgraded and use the offline inspection procedure
 in [Git imports](repository-apis.md#legacy-imports-and-offline-unpublished-retirement).
+
 A matching already-ready catalog outcome can still reconcile read-only. New
 full-snapshot jobs may resume through their original UI after any separately
 required format upgrade.
@@ -202,14 +210,18 @@ The public listener exposes `GET /livez` as a storage-independent load-balancer
 liveness probe. It accepts an IP-valued `Host` because ALB health checks address
 tasks directly, returns no runtime state, and never substitutes for readiness.
 The private management listener owns `GET /healthz`, `GET /readyz`,
-`GET /integrityz`, and `GET /metrics`. The public listener does not expose management routes. Use
+`GET /integrityz`, and `GET /metrics`.
+
+The public listener does not expose management routes. Use
 `healthcheck` to call readiness on the configured management address.
 
 `healthcheck --liveness` instead checks private `/healthz`, using the same verified
 mTLS identity and stable TLS name. Default readiness and the hosted gateway's
 existing liveness check remain unchanged. Private liveness observes the captured
 Cellar execution domain; catalog/storage readiness and reversible admission gates
-are separate. Explicit graceful drain remains live while its domain is open;
+are separate.
+
+Explicit graceful drain remains live while its domain is open;
 actual closure always returns unavailable, including after a later stop request.
 Unexpected cancellation cannot be relabeled as a graceful drain.
 
@@ -233,15 +245,19 @@ reads are retired in the Cellar migration.
 `repository create` publishes the initial native Cell before marking its catalog
 entry ready. `repository adopt` initializes an empty collaboration Cell for an
 existing Git repository; it does not import application data from another runtime.
+
 `cells capacity --json` reports admission limits. `cells runtime` reports the
 native runtime version. Existing native repositories require
 `cells rebuild-search --owner OWNER --name NAME` against the running private
-mTLS listener before admitting traffic with the indexed discussion lists. The
+mTLS listener before admitting traffic with the indexed discussion lists.
+
+The
 command resumes an interrupted rebuild without changing domain records.
 Before serving account profiles or nonempty issue/PR lists, run
 `cells initialize-directory` against that same running listener. It initializes
 a separate native Directory and leaves
 repository records unchanged; users enroll their own profiles afterward.
+
 The supported management surface and retired commands
 are listed in [CELLAR.md](../CELLAR.md).
 

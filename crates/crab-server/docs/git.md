@@ -55,6 +55,7 @@ service recovers. The server does not prompt for replacement credentials.
 In **Settings → Deploy tokens**, a signed-in repository administrator can
 create a named, read-only credential that lasts 1, 7, or 30 days. Use the
 username `crab` and store the displayed password in the CI secret store.
+
 Deploy tokens allow Git fetch and Git LFS download. They cannot push, upload
 LFS objects, or publish status checks. The secret appears once on creation.
 If the reply is lost, reload the token list, revoke the new entry if present,
@@ -85,11 +86,15 @@ Ledger format2 requires stopped-writer preparation for existing repositories via
 `cells prepare-deploy-audit --repository UUID`; the corresponding
 `deploy-audit-status` inspects readiness. These private mTLS controls also accept
 catalog-deleted repository UUIDs. Preparation preserves legacy grants and invents
-no issue/revoke history. Malformed/oversized ledgers or insufficient future revoke
+no issue/revoke history.
+
+Malformed/oversized ledgers or insufficient future revoke
 revision capacity stop preparation actionably; serving does not decode legacy.
 Retain source/native data until exact acknowledgement. The background sweep and
 `accounts reconcile-security-audit` deliver at most one deploy event per frame,
-even with browser authentication disabled. Deleted repository retention and
+even with browser authentication disabled.
+
+Deleted repository retention and
 restoration semantics remain unchanged; a restore-window deadline cannot justify
 purging an undelivered source. Large-fleet delivery latency is not qualified.
 
@@ -147,7 +152,9 @@ HTTP responses end with a flush packet and end-of-file. They do not send the res
 A repository serves as a Go module whose path is its address, such as
 `git.example.com/your_team/your_project`. Go commands request that path, or a
 package path beneath it, with `?go-get=1`. The server answers with a
-`go-import` tag that names the repository's Git URL. It builds the answer from
+`go-import` tag that names the repository's Git URL.
+
+It builds the answer from
 the path alone, so the answer reveals nothing about private repositories. Go
 then fetches over Git, which checks access as usual.
 
@@ -243,7 +250,9 @@ Under the repository's `info/lfs` URL, the adapter uses three operations.
 
 Each call requires write access and the same personal token. A locally staged session
 reserves the object size on the serving process for up to 30 minutes.
-Each process admits up to 16 staged sessions and four per grant. A restart,
+Each process admits up to 16 staged sessions and four per grant.
+
+A restart,
 expiry or ownership move can require sending the object again. No session
 can publish a Git ref. The optional base is read from this repository alone.
 
@@ -262,10 +271,14 @@ lfs_transfer_origin = "https://objects.example.com"
 Use an authenticated deployment with a dedicated storage origin, matching
 region and bucket, and a provider that enforces conditional writes and
 SHA-256 checksums. Preserve the signed host, path, query and headers.
-Keep the bucket private. Redact query strings from logs. An action is a
+Keep the bucket private.
+
+Redact query strings from logs. An action is a
 bearer URL for one method and key, valid for up to 300 seconds. Revocation
 blocks new actions and publication, but an issued URL can still be used
-until it expires. Expire abandoned or replayed staging objects under
+until it expires.
+
+Expire abandoned or replayed staging objects under
 `.crab/http-server/v1/lfs-staging/` within the storage root using a bucket
 lifecycle rule longer than the 30-minute session lifetime.
 
@@ -315,14 +328,18 @@ lifecycle rule longer than the 30-minute session lifetime.
 Repository capacity and individual transfers are separate. Crab does not impose a
 10 GiB file limit or a TB/PB repository byte limit. LFS objects follow the selected
 provider's multipart profile; S3-compatible implementations may impose a lower
-ceiling than AWS S3. Xet files span bounded xorbs and retain the existing shard,
+ceiling than AWS S3.
+
+Xet files span bounded xorbs and retain the existing shard,
 recipe and chunk-count bounds. Every pointer still receives full origin content
 verification before Git publication; a matching receipt cannot replace that proof.
 
 Large-object uploads currently reserve and spool the complete body on node-local
 staging before multipart publication. A node must have sufficient admitted disk
 capacity for that object, and transfer concurrency and thirty-minute operation
-budgets still apply. These are resource and operation limits, not repository-size
+budgets still apply.
+
+These are resource and operation limits, not repository-size
 limits. Multi-TB/PB production scale needs representative object-count, metadata,
 throughput, recovery and provider qualification; passing a multi-GB transfer does
 not establish that scale. Release assets retain their independent 512 MiB limit.
@@ -332,10 +349,14 @@ A started multipart operation keeps its permit and temporary file while it compl
 LFS object `GET` supports one RFC 9110 byte range in closed (`bytes=0-99`),
 open (`bytes=100-`), or suffix (`bytes=-100`) form. A partial response returns
 HTTP 206 with `Accept-Ranges`, `Content-Range`, `Content-Length`, and a strong
-OID-based `ETag`. A matching `If-Range` resumes the transfer; a stale validator
+OID-based `ETag`.
+
+A matching `If-Range` resumes the transfer; a stale validator
 returns the complete HTTP 200 representation so the client replaces its partial
 copy. Malformed or unsatisfiable single byte ranges return HTTP 416 with
-`Content-Range: bytes */size`. Unknown units and multi-range field values are
+`Content-Range: bytes */size`.
+
+Unknown units and multi-range field values are
 ignored, returning the complete HTTP 200 representation rather than creating an
 unbounded multipart response.
 
@@ -384,14 +405,18 @@ sequenceDiagram
 
 Lock ownership stores the authenticated provider subject, not a mutable display
 name. Responses resolve the current repository-member name and fall back to the
-subject for an old or local record. A same-owner create is idempotent. An exact
+subject for an old or local record. A same-owner create is idempotent.
+
+An exact
 unlock retry returns the existing tombstone, while a stale ID cannot release a
 replacement lock. `force: true` follows the Git LFS contract and requires write
 access, not repository-administrator access.
 
 The lock JSON body is limited to 16 KiB. Paths contain 1–4,096 UTF-8 bytes and
 must be valid repository-relative Git paths. Page limits range from 1 through
-100; IDs and cursors contain at most 128 bytes. One request has a 30-second
+100; IDs and cursors contain at most 128 bytes.
+
+One request has a 30-second
 budget and shares bounded server admission. `ref` and `refspec` remain
 authorization hints as defined by version 1 of the protocol; locks are not
 branch-scoped.
@@ -399,11 +424,15 @@ branch-scoped.
 Lock create and unlock operations share one durable repository guard with Git
 publication. Receive validates every newly introduced commit, hashes its exact
 raw Git paths, and rechecks as many as 10,000 active lock records immediately
-before committing the ref transaction. Additions, deletions, content or mode
+before committing the ref transaction.
+
+Additions, deletions, content or mode
 changes, tree/leaf replacements, and both sides of a rename count as changes.
 Merge commits are compared with every parent. A change followed by a revert in
 the same push still counts; comparing only the final trees would let an
-intermediate locked edit bypass policy. Storage, coordination, cancellation,
+intermediate locked edit bypass policy.
+
+Storage, coordination, cancellation,
 and lock-limit failures reject the push rather than skipping enforcement.
 
 When `locksverify` is unset, Git LFS probes the endpoint and may print the exact
@@ -447,19 +476,13 @@ The server preserves every submitted OID. It never synthesizes a replacement com
 
 ### Follow publication from request to readable ref
 
-```mermaid
-flowchart LR
-    A[Authenticate, spool, and parse]
-    B[Acquire ref leases and GC fences]
-    C[Open and pin one snapshot]
-    D[Quarantine and validate]
-    E[Prepare pack and visibility]
-    F[Prove dependencies and upload]
-    G[Recheck policy and commit marker]
-    H[Attempt read readiness]
-    I[Report known status]
-
-    A --> B --> C --> D --> E --> F --> G --> H --> I
+```text
+Receive   Authenticate → spool → parse
+Protect   Ref leases → GC fences → pin snapshot
+Prepare   Quarantine → validate → plan pack and visibility
+Upload    Prove dependencies → write immutable objects
+Commit    Recheck policy → commit journal marker
+Report    Attempt read readiness → report known status
 ```
 
 The server acquires sorted ref leases, the shared namespace lease for creates or deletes, and both GC fence domains. It rechecks authorization and archive state immediately before commitment.
@@ -504,7 +527,12 @@ The current symbolic HEAD cannot be deleted. Git reports `deletion is prohibited
 
 A disconnect or deadline signals cancellation. Owned workers retain transfer admission and renew GC fences until cleanup finishes. Cancellation before the active marker leaves refs unchanged.
 
-After a marker attempt, the transaction can be committed even when the client loses the response. The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan. Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
+After a marker attempt, the transaction can be committed even when the client loses the response.
+The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan.
+
+Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction.
+
+An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
 
 Successful ref commitment and read readiness are distinct. The server can acknowledge a known journal commit while later catalog work remains pending. A subsequent read runs repair under generation-owner election.
 

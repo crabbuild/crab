@@ -1,21 +1,16 @@
 # `crab-server` system and write design
 
-This design explains how `crab-server` discovers repositories, runs as a
-replica-safe multi-cloud service, authenticates users, accepts exact native Git
-pushes, and makes committed objects readable without a checkout. It defines the
-storage, deployment, ownership, cancellation, and recovery boundaries.
+Follow a Git push from the [HTTP boundary](#validate-receive-framing-and-authorization)
+through [journal commit](#commit-the-ref-journal) to [read readiness](#make-committed-refs-readable).
+No checkout is required.
 
-> **Current status:** The runtime has a provider-neutral storage root, durable
-> CAS repository catalog, shared identity state, dynamic replica refresh,
-> private probes and bounded Prometheus metrics, a local Compose profile, and
-> hardened Helm profiles for EKS/GKE/AKS. The chart includes a fresh-workload
-> catalog test, and one portable live gate can exercise three replicas and a
-> rolling replacement. Container CI also exercises one
-> abrupt native receive and an isolated complete-root cold restore. The ECS
-> Fargate profile cannot preserve the full shutdown budget. Static artifacts
-> and local RustFS do not constitute live cloud qualification. Additional
-> write-process crash boundaries and index-receipt reconstruction remain
-> incomplete.
+| Area | Current coverage |
+| --- | --- |
+| Replicas | Shared storage root, durable CAS catalog, shared identity, dynamic refresh, private probes and bounded metrics |
+| Deployment | Local Compose and Helm profiles for EKS, GKE and AKS. ECS Fargate cannot preserve the full shutdown budget. |
+| Checks | Fresh-workload catalog test and a portable gate for three replicas and rolling replacement |
+| Container CI | One abrupt native receive and an isolated full-root cold restore |
+| Still open | Live cloud qualification, further write-process crash tests and index-receipt reconstruction |
 
 Use [the HTTP server reference](docs/git.md#native-git-push) for operator commands and route limits. Use this document when changing receive, publication, coordination, or recovery code.
 
@@ -51,27 +46,7 @@ The server is a composition boundary, not a new Crab data service. One
 deployment points at one storage root and serves a cataloged set of repositories
 inside it.
 
-```mermaid
-flowchart LR
-    Client[Browser / Git / LFS / CI]
-    Edge[TLS edge]
-    A[Replica A]
-    B[Replica B]
-    Identity[OIDC provider]
-    Root[(Object-storage root)]
-    Catalog[CAS catalog]
-    Sessions[Flows / sessions / Git tokens]
-    Repositories[Repository prefixes]
-
-    Client --> Edge
-    Edge --> A
-    Edge --> B
-    A & B --> Identity
-    A & B --> Root
-    Root --> Catalog
-    Root --> Sessions
-    Root --> Repositories
-```
+![The TLS edge sends requests to replicas that share an OIDC provider and one storage root for catalog, identity state and repositories.](../../diagram/crab-server/team-storage.svg)
 
 The following are deliberate non-goals:
 
@@ -121,7 +96,9 @@ rules.
 
 A mutation reads a snapshot and manifest revision, validates and orders the
 next catalog state, and stages changed pages at the shard owners. The manifest
-owner compares the expected revision and commits the new snapshot. Mutations
+owner compares the expected revision and commits the new snapshot.
+
+Mutations
 with retryable conflicts reload the snapshot in a bounded loop.
 Names are unique ignoring case; prefixes and IDs are exactly unique. Only catalog
 schema version 3 is accepted. Audit references must be canonical relative paths;
@@ -129,10 +106,14 @@ older schemas and absolute-path aliases are rejected without conversion.
 
 Membership replacement is a logical catalog mutation. It retains the caller's
 complete presentation-order array, requires an administrator in authenticated
-deployments, and records a chain-linked event in the same CAS commit. The event
+deployments, and records a chain-linked event in the same CAS commit.
+
+The event
 contains the actor's stable issuer and subject, canonical membership digests,
 catalog revision, timestamp, and prior event pointer; it never contains browser,
-Git, CSRF, or provider tokens. A single pending outbox event is flushed to the
+Git, CSRF, or provider tokens.
+
+A single pending outbox event is flushed to the
 immutable `.crab/http-server/v1/audit/membership/` prefix and then becomes the
 catalog head without incrementing the logical revision. A crash leaves the
 committed pending event retryable before another mutation, never silently
@@ -158,10 +139,13 @@ sequenceDiagram
 
 `repository create` is idempotent for the same case-insensitive name and exact
 prefix. A catalog conflict can leave initialized but undiscoverable Git objects;
-this is safe and recoverable with `repository adopt`. Once the pending record is
+this is safe and recoverable with `repository adopt`.
+
+Once the pending record is
 published, exact retries retain its UUID, restore and verify the authoritative
 SQLite root, and complete the ready-state CAS. The server rejects pending records
 at startup and catalog refresh, so a partial initialization is never routable.
+
 Adopt performs the two canonical Git metadata reads, inserts an
 `empty_cell_pending` record and initializes a new empty application Cell through
 the same publication and verification path as create. Old application JSON is
@@ -170,7 +154,9 @@ not read or preserved.
 For an authenticated deployment, the administration CLI requires an initial
 administrator before either operation reaches storage. Membership can stream
 from standard input so Kubernetes operators do not need to persist repository
-identities in a ConfigMap or copy a file into a pod. Later `set-members`
+identities in a ConfigMap or copy a file into a pod.
+
+Later `set-members`
 replacements use one catalog CAS attempt: a concurrent catalog writer returns a
 conflict instead of silently rebasing a stale access-control decision.
 
@@ -184,6 +170,7 @@ At startup the server reads and validates the catalog, materializes each
 repository, and refuses readiness if the catalog is unavailable or any
 cataloged repository cannot open its current Git view. This keeps a fresh pod
 out of endpoint routing while shared read-index maintenance is still pending.
+
 Every replica polls the small catalog every five seconds. On a new version it
 constructs a complete next routing map and swaps it under a short synchronous
 write lock.
@@ -193,13 +180,10 @@ therefore remove or replace a route without invalidating a request already
 using the old handle. New requests see the complete old or complete new map;
 they never observe a partially rebuilt catalog.
 
-```mermaid
-stateDiagram-v2
-    [*] --> VersionN
-    VersionN --> Building: observe version N+1
-    Building --> VersionN: validation/open fails
-    Building --> VersionN1: complete map built
-    VersionN1 --> VersionN2: later successful refresh
+```text
+Serving version N → observe N+1 → build a complete map
+  ├─ Validation or open fails → keep serving N
+  └─ Map complete → publish N+1 → watch for the next version
 ```
 
 ## Keep identity state outside the pod
@@ -225,13 +209,18 @@ caller cancel unfinished work. Batch size is opportunistic.
 
 Logout deletes the durable parent session. Subsequent browser and Git-token
 requests therefore fail on every replica even when token objects remain for
-bounded lifecycle collection. A hashed `(issuer, subject)` reverse index points
+bounded lifecycle collection.
+
+A hashed `(issuer, subject)` reverse index points
 to each durable session, so identity revocation does not expose identities in
 object names or scan the whole auth namespace. Identity-index markers and stored
-session fields are mandatory; unindexed sessions must sign in again. The process
+session fields are mandatory; unindexed sessions must sign in again.
+
+The process
 does not interrupt a request that already passed authorization; every later
 request resolves the durable parent again and observes revocation. A 24-hour
 object lifecycle on the auth prefix collects state after its active lifetime.
+
 Replay records at `.crab/http-server/v1/logout-replays/` live outside that prefix;
 cleanup must respect signed token expiry.
 
@@ -278,32 +267,36 @@ One Helm chart owns the runtime contract:
 
 The chart owns ingress isolation but leaves provider-specific egress to the
 cluster. Every replica must reach DNS, its workload-identity endpoint, object
-storage, and the configured OIDC issuer. Port 8789 remains private and requires
+storage, and the configured OIDC issuer.
+
+Port 8789 remains private and requires
 a CA-trusted client certificate for probes and metrics; the public route
 reaches only port 8788 through TLS ingress.
 GKE Standard overlays also select metadata-server-enabled nodes; Autopilot
 overlays omit the Standard-only selector.
+
 Empty or match-all ingress peers and unrestricted IPv4 or IPv6 CIDRs fail
 rendering, so an enabled public or metrics path always names a bounded source.
 
 Before either listener binds, every process reads the catalog, performs a
 bounded list, exercises the storage-backed transfer-admission CAS, writes and
 deletes a unique probe object, and verifies that the object is no longer
-visible. The standalone `storage-probe` command performs the same sequence in
+visible.
+
+The standalone `storage-probe` command performs the same sequence in
 a fresh Helm test pod. Probe objects use the short-lived auth namespace so a
 provider lifecycle rule collects residue if the process dies between write and
 delete.
 
-```mermaid
-flowchart LR
-    Terraform[Provider Terraform] --> Provider[Non-secret provider values]
-    Team[Team values + Secret] --> Helm[Portable Helm release]
-    Provider --> Helm
-    Helm --> Fresh[Fresh-pod storage contract test]
-    Helm --> Replicas[Two-zone replicas]
-    Actions[Protected GitHub OIDC workflow] --> Live[Cross-replica live gate]
-    Replicas --> Live
-    Live --> Receipt[Secret-free JSON receipt]
+```text
+Terraform → provider values ─┐
+Team values + Secret ────────┴─→ Helm
+                                   ├─ Fresh-pod storage test
+                                   └─ Replicas in two zones
+                                              ↓
+Protected GitHub OIDC workflow → cross-replica checks
+                                              ↓
+                                    Secret-free JSON receipt
 ```
 
 S3 and GCS retain noncurrent root versions for a configurable 90-day recovery
@@ -312,17 +305,23 @@ remain unexpired because Azure's available lifecycle condition measures age
 from version creation, not from the transition to noncurrent state.
 
 On termination, Kubernetes removes the endpoint, waits 15 seconds for routing
-to converge, then gives Crab its complete ten-minute drain budget. The live
+to converge, then gives Crab its complete ten-minute drain budget.
+
+The live
 gate checks provider placement, the admitted EKS Pod Identity, GKE Workload
 Identity Federation, or AKS Workload ID contract on every original and
 replacement pod, the signed chart version, every pod's readiness, public OIDC
 initiation, direct token use against three replicas, cross-replica Git and LFS,
 lock-owner publication, uninterrupted reads during rollout, and byte-identical
-state after replacement. Its JSON receipt binds the evidence to the provider,
+state after replacement.
+
+Its JSON receipt binds the evidence to the provider,
 immutable image and chart, workload identity mechanism and ServiceAccount,
 repository, commit, payload digest, and completion time.
 The optional manual GitHub workflow uses a protected environment and a
-separate short-lived OIDC runner identity to reach an existing cluster. It
+separate short-lived OIDC runner identity to reach an existing cluster.
+
+It
 derives the expected artifacts from the tag's signed release record and
 requires explicit rollout approval and a dedicated repository, then retains
 the verified receipt. The runner does not need direct storage authority.
@@ -334,15 +333,23 @@ impossible.
 Server releases use their own annotated `crab-server-vX.Y.Z` tag and do
 not inherit the CLI's version tag. The tag must match the server crate, resolve
 to `main`, and pass the exact-source container and Compose qualification before
-publishing. The registry receives one AMD64/ARM64 image index under immutable
+publishing.
+
+The registry receives one AMD64/ARM64 image index under immutable
 version and source-commit tags, the same-version OCI Helm chart, BuildKit SBOM
-and provenance attestations, and GitHub-signed registry attestations. A
+and provenance attestations, and GitHub-signed registry attestations.
+
+A
 non-latest GitHub Release retains the packaged chart plus a signed JSON record
 that binds the release tag and source commit to both registry digests and the
-supported image platforms. The record also binds the downloadable chart
+supported image platforms.
+
+The record also binds the downloadable chart
 package's SHA-256 checksum, so an operator can install the verified file
 without resolving its mutable registry version. Deployment profiles consume
-the image manifest and chart digests from that operator handoff. The
+the image manifest and chart digests from that operator handoff.
+
+The
 exact-source qualification also scans the final runtime image and rejects
 fixable HIGH or CRITICAL vulnerabilities before publication. Existing image
 tags and chart versions fail closed instead of being replaced.
@@ -350,7 +357,9 @@ tags and chart versions fail closed instead of being replaced.
 ECS cannot mount Secrets Manager values as files, so its task entrypoint writes
 the HTTP configuration, OIDC secret, session key, and three peer mTLS files to
 disposable scratch, unsets the injected environment variables, and execs the
-same binary. Each task discovers its task-scoped `awsvpc` address through the fixed
+same binary.
+
+Each task discovers its task-scoped `awsvpc` address through the fixed
 task-local ECS metadata endpoint and substitutes only the configured peer
 advertise host. Repository, catalog, and session state never depend on that
 scratch volume.
@@ -365,15 +374,7 @@ to bind to an unspecified address and would erase that invariant. The Compose
 profile instead shares one network namespace between Crab and a small Caddy
 proxy:
 
-```mermaid
-flowchart LR
-    Host[Host 127.0.0.1] -->|published 8788 → 8080| Proxy[Caddy]
-    subgraph Namespace[shared network namespace]
-      Proxy -->|127.0.0.1:8788| Crab[Crab public listener]
-      Crab -.->|127.0.0.1:8789| Health[private management listener]
-    end
-    Crab -->|Compose-private DNS| Store[(RustFS)]
-```
+![Host port 8788 maps to Caddy on 8080. Caddy forwards to the server on shared loopback. Only the private network reaches RustFS.](../../diagram/crab-server/compose.svg)
 
 Caddy disables automatic HTTPS, preserves streaming by flushing upstream
 responses immediately, and normalizes the upstream `Host` to Crab's loopback
@@ -412,33 +413,23 @@ Every implementation change must preserve these properties:
 
 The HTTP worker owns the request after admission. A disconnected handler cannot drop stateful publication or lease cleanup.
 
-```mermaid
-flowchart TD
-    A[Validate Host, repository, token, and content headers]
-    B[Acquire a local fast-path permit]
-    B2[Claim one of four deployment-wide CAS slots]
-    C[Spool at most 2 GiB to a private temporary file]
-    D[Parse shallow lines, ref commands, and capabilities]
-    E[Acquire sorted ref leases and both GC fences]
-    F[Open one authoritative repository snapshot]
-    G[Check branch protection and ref policy]
-    H[Quarantine pack and resolve thin bases]
-    I[Validate graph, refs, pointers, and visibility]
-    J[Prepare a self-contained pack and index sidecars]
-    K[Prove dependencies and upload immutable artifacts]
-    L[Recheck authorization, archive state, and snapshot]
-    M[Commit prepared heads and the active journal marker]
-    N[Attempt read readiness]
-    O[Return Git report-status]
-
-    A --> B --> B2 --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M --> N --> O
-```
+| Stage | Work in order |
+| --- | --- |
+| Admit | Validate Host, repository, token and content headers. Take a local permit, then one of four deployment-wide CAS slots. |
+| Read | Spool up to 2 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
+| Protect | Take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
+| Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
+| Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
+| Commit | Recheck authorization, archive state and snapshot. Commit prepared heads and the active journal marker. |
+| Report | Attempt read readiness, then return Git `report-status`. |
 
 All replicas contend for the same fixed slots beneath the deployment root at
 `.crab/http-server/v1/admission`. Each five-minute slot lease renews every
 third of its lifetime. Response-body or worker completion releases it;
 renewal failure cancels the owned transfer; an abrupt process loss makes the
-slot reusable after its lease expires. This covers Git fetch and push, LFS
+slot reusable after its lease expires.
+
+This covers Git fetch and push, LFS
 upload and download, archives, and release assets without repository-specific
 configuration. Before opening either listener, startup acquires and releases
 one of 16 separate probe slots, so a missing conditional-write permission
@@ -447,7 +438,9 @@ fails before the pod can become ready without competing with live transfers.
 Native dataset projections use their own eight fixed slots in the same
 coordination namespace. Each process limits its share using the effective CPU
 and memory budgets. A projection takes its slot before binding the retained
-catalog and holds it until range workers finish. Dataset pages also have an
+catalog and holds it until range workers finish.
+
+Dataset pages also have an
 eight-page limit within shared bulk admission, leaving four bulk slots available
 to ordinary requests during dataset bursts.
 
@@ -472,17 +465,16 @@ The implementation spreads this sequence across four owners:
 
 Ref durability and read readiness are different results:
 
-```mermaid
-stateDiagram-v2
-    [*] --> Unattempted
-    Unattempted --> Rejected: validation or policy failure
-    Unattempted --> Prepared: immutable uploads complete
-    Prepared --> Rejected: pre-marker failure
-    Prepared --> Committed: marker proven
-    Prepared --> Indeterminate: marker cannot be proven or disproven
-    Committed --> Ready: catalog and visibility open
-    Committed --> Pending: readiness work fails or is superseded
-    Pending --> Ready: authorized maintenance succeeds
+```text
+Validate request
+  ├─ Validation or policy failure → rejected
+  └─ Immutable uploads complete → prepared
+       ├─ Failure before marker → rejected
+       ├─ Marker uncertain → indeterminate
+       └─ Marker proven → committed
+            ├─ Catalog and visibility open → ready
+            └─ Failed or superseded → pending
+                 └─ Authorized maintenance succeeds → ready
 ```
 
 Only `Rejected` proves that the attempted ref transaction did not commit. `Pending` describes committed refs whose derived read state still needs repair. `Indeterminate` preserves the transaction identity because current ref values cannot prove which historical attempt committed.
@@ -608,11 +600,15 @@ An empty deletion-only request needs no pack. Partial output and sidecars remain
 
 Peak temporary disk can contain the receive body, incoming spool, inflated and
 decoded objects, normalized pack and index sidecars at the same time. The
-server's 8 GiB wire limit is not a disk-capacity estimate. One caller-owned
+server's 8 GiB wire limit is not a disk-capacity estimate.
+
+One caller-owned
 scratch ledger covers quarantine and preparation through the existing shared
 Cell disk reservation. Writers admit growth first; sidecar writers admit their
 format bounds before creation. Cleanup releases bytes after workers close their
-files, without charging renames twice. Capacity refusal remains a typed cause:
+files, without charging renames twice.
+
+Capacity refusal remains a typed cause:
 HTTP 413 means the transfer exceeds total capacity, and HTTP 429 means temporary
 shared-capacity contention.
 
@@ -620,16 +616,11 @@ shared-capacity contention.
 
 `receive_plan::plan_visibility` creates a `GitVisibilityEdit` for each updated ref. Visibility is an authorization proof, not only an object inventory.
 
-```mermaid
-flowchart TD
-    NewTip[Traverse new ref tip]
-    Prior{Reach exact prior tip through a proven closure?}
-    Add[Additive evidence: prior closure plus new objects]
-    Replace[Replacement evidence: complete reachable closure]
-
-    NewTip --> Prior
-    Prior -->|Yes| Add
-    Prior -->|No| Replace
+```text
+Walk backward from the new ref tip.
+Can a proven closure reach the exact prior tip?
+  ├─ Yes → add new objects to the prior evidence
+  └─ No  → replace evidence with the full reachable closure
 ```
 
 The visibility source pins one prior ref tip and its complete closure to the admitted generation. Membership in the union of unrelated refs cannot substitute for that proof.
@@ -639,7 +630,9 @@ The planner first prunes objects already covered by the prior closure. It emits 
 Native Git receive requires an active allow rule for non-fast-forward branch
 updates. A generated pull request head rebase can replace the exact leased
 head through browser publication. Both paths honor matching block rules and
-their current bypasses. The receive plan records verified rewrites and
+their current bypasses.
+
+The receive plan records verified rewrites and
 checks the old and new trees for locked paths even when both commits were
 already visible. Final authorization rechecks policy under the shared lease.
 Replacement visibility authorizes only the rewritten ref's new history.
@@ -693,23 +686,15 @@ boundary. The HTTP adapter authenticates the repository request, stores the
 stable provider subject through `crab-lfs::LfsLockManager`, and resolves display
 names only while forming a response.
 
-```mermaid
-flowchart LR
-    Client[git-lfs lock / verify / unlock]
-    HTTP[HTTP auth and limits]
-    Manager[CAS lock manager]
-    Record[(lfs/locks/blake3(path))]
-    Plan[Validated changed-path hashes]
-    Guard[Renewing lfs-locks lease]
-    Push[receive-pack]
-    Journal[Atomic ref journal]
+```text
+Git LFS lock, verify or unlock
+  └─ HTTP auth and limits → CAS lock manager → lock record
 
-    Client --> HTTP --> Manager --> Record
-    Client -. early pre-push verification .-> Push
-    Push --> Plan --> Guard
-    HTTP --> Guard
-    Guard --> Record
-    Guard --> Journal
+Early client verification → receive-pack → changed-path hashes
+                                               ↓
+HTTP lock operations ──────────→ renewing lfs-locks lease
+                                   ├─ lfs/locks/blake3(path)
+                                   └─ atomic ref journal
 ```
 
 A conditional create makes one path exclusive across replicas. Release writes
@@ -722,7 +707,9 @@ subject.
 The receive plan retains fixed-size Blake3 identities of exact raw Git paths
 changed by every newly introduced commit. It walks to the already visible
 repository frontier, compares merge commits with every parent, expands
-tree/leaf replacements, and treats a rename as deletion plus addition. This
+tree/leaf replacements, and treats a rename as deletion plus addition.
+
+This
 history-wide proof prevents a change-and-revert pair in one push from hiding a
 locked edit. Hashing preserves non-UTF-8 Git path identity without adding
 attacker-controlled strings to the long-lived plan; a collision can only cause
@@ -732,7 +719,9 @@ Lock creation, unlock, and the final receive check share the renewing
 `lfs-locks` repository lease. Receive already holds ref leases and GC fences,
 then acquires this guard, reads at most 10,001 active records, rejects an
 over-limit set, verifies that no changed hash belongs to another subject, and
-commits the journal before releasing the guard. Therefore either the lock
+commits the journal before releasing the guard.
+
+Therefore either the lock
 mutation linearizes first and the push observes it, or the push commits first
 and the later lock applies to subsequent changes. Storage or coordination
 failure is fail-closed.
@@ -830,27 +819,14 @@ The active marker is the atomic visibility boundary. Pack uploads alone do not c
 
 A failed marker request does not prove that storage rejected the write. The metadata journal attempts bounded readback:
 
-```mermaid
-flowchart TD
-    Attempt[Attempt active marker write]
-    Result{Write returned success?}
-    Readback[Read exact marker bytes]
-    Match{Bytes match expected transaction?}
-    Frontier[Check immutable compaction frontier]
-    Descends{Every edited ref descends from transaction?}
-    Commit[Committed]
-    Reject[Confirmed not committed]
-    Unknown[RefJournalCommitUncertain]
-
-    Attempt --> Result
-    Result -->|Yes| Commit
-    Result -->|No| Readback
-    Readback --> Match
-    Match -->|Yes| Commit
-    Match -->|No or unreadable| Frontier
-    Frontier --> Descends
-    Descends -->|Yes| Commit
-    Descends -->|No proof| Unknown
+```text
+Write active marker
+  ├─ Success → committed
+  └─ Other result → read back exact marker bytes
+       ├─ Match → committed
+       └─ Different or unreadable → check compaction frontier
+            ├─ All edited refs descend from transaction → committed
+            └─ Proof missing → RefJournalCommitUncertain
 ```
 
 An absent marker counts as rejection only when every edited ref's immutable compaction frontier proves that the attempted transaction did not become authoritative. A different, oversized, or unreadable marker remains uncertain.
@@ -860,9 +836,13 @@ An absent marker counts as rejection only when every edited ref's immutable comp
 Native Git has no idempotency header or Crab recovery-token field. The HTTP
 server therefore hashes the exact receive wire body together with the
 repository and authenticated subject, and uses that stable binding as the
-publication plan identity. A repeated identical push can resolve a committed
+publication plan identity.
+
+A repeated identical push can resolve a committed
 plan receipt after a lost response or a pod restart without parsing the pack
-again. If no receipt proves commitment, the server still fails the transport
+again.
+
+If no receipt proves commitment, the server still fails the transport
 without emitting a per-ref rejection; it must not replay an ambiguous plan
 merely because the current ref value looks unchanged.
 
@@ -878,18 +858,14 @@ Journal commitment makes refs durable before the derived object catalog necessar
 
 `crab-write::generation::make_readable` composes three operations:
 
-```mermaid
-flowchart LR
-    J[Compact committed journal transactions]
-    C[Publish generation-bound object catalog]
-    V[Bind and recheck visibility]
-    R{Snapshot still current and journal clean?}
-    Ready[Ready generation]
-    Retry[Superseded or pending]
-
-    J --> C --> V --> R
-    R -->|Yes| Ready
-    R -->|No| Retry
+```text
+Compact committed transactions → publish catalog for generation
+  ↓
+Bind and recheck visibility
+  ↓
+Snapshot still current and journal clean?
+  ├─ Yes → generation ready
+  └─ No  → superseded or pending
 ```
 
 ### Compact the journal
@@ -902,7 +878,11 @@ Ref locks are released only when their holder matches the committed transaction.
 
 `generation::maintain_catalog` owns the catalog lease, planning reader, locator writer, checkpoint, and close lifecycle. It validates pack and sidecar evidence, writes current rows before sweeping stale slots, and rechecks the manifest before advancing coverage.
 
-The normal catalog path reads bounded index sidecars and pack trailers. If a standard Git `.idx` or `.rev` sidecar is absent, maintenance downloads the immutable canonical pack once under the manifest size bound, verifies its Git SHA-1, Crab BLAKE3 identity, and object count, then rebuilds both sidecars with Gitoxide in a bounded temporary directory. Content-addressed storage publishes the regenerated bytes idempotently. A present but malformed sidecar still fails closed; the repair path never overwrites existing bytes and never synthesizes visibility proof from pack contents.
+The normal catalog path reads bounded index sidecars and pack trailers.
+If a standard Git `.idx` or `.rev` sidecar is absent, maintenance downloads the immutable canonical pack once under the manifest size bound, verifies its Git SHA-1, Crab BLAKE3 identity, and object count, then rebuilds both sidecars with Gitoxide in a bounded temporary directory.
+
+Content-addressed storage publishes the regenerated bytes idempotently.
+A present but malformed sidecar still fails closed; the repair path never overwrites existing bytes and never synthesizes visibility proof from pack contents.
 
 Removed tips still require lookup even when surviving refs and new evidence do not mention them. This prevents a deletion from leaving stale locator coverage.
 

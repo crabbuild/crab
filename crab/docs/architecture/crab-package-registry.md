@@ -44,18 +44,16 @@ Crab's behavior where there is no public wire contract.
 
 ## 2. Components and ownership
 
-```mermaid
-flowchart LR
-    Clients["Docker, package managers, CI"] --> Adapters["crab-server protocol adapters"]
-    Browser["Crab UI and API clients"] --> Management["Packages management API"]
-    Adapters --> Access["Product identity and registry admission"]
-    Management --> Access
-    Access --> Operations["Shared registry operations"]
-    Operations --> Catalog["Registry Cell and transactional event log"]
-    Operations --> Payloads["Registry-scoped object storage"]
-    Catalog --> Workers["Index, webhook, copy and retention workers"]
-    Workers --> Payloads
-    Git["Crab source repositories"] --> Access
+```text
+Docker, package managers, CI → protocol adapters ─┐
+Crab UI and API clients → package management API ├─→ admission
+Crab source repositories ────────────────────────┘       ↓
+                                               registry operations
+                                                 ├─ catalog
+                                                 └─ payloads
+
+Registry Cell → event log → index, webhook, copy and retention
+                             workers → registry object storage
 ```
 
 | Owner | Responsibility and code entry point |
@@ -90,7 +88,9 @@ and API use the same supported operations.
 Persist a stable ecosystem ID and a versioned, size-bounded native metadata
 record beside the shared catalog fields. Preserve native content bytes where
 identity depends on them. Keep version comparison and release completeness
-with the adapter. Store required content edges in shared catalog records so
+with the adapter.
+
+Store required content edges in shared catalog records so
 copy, restore and GC can traverse them for every format. Dependency metadata
 describes install requirements. It grants no access and creates no retention
 edge to an unrelated package by default.
@@ -99,7 +99,9 @@ Keep the first contract internal. A new format adds a native adapter, any
 versioned metadata migration it needs, and client qualification. Core format
 branches require a demonstrated invariant shared across protocols. Add a
 shared contract suite for publish/replay, asset identity, disclosure, delete,
-and restore. Run it for OCI and npm and add protocol-specific assertions for
+and restore.
+
+Run it for OCI and npm and add protocol-specific assertions for
 multi-asset versions, mutable aliases, and generated indexes as those formats
 land. Gate new persisted metadata or locator versions on serving peer support.
 
@@ -176,31 +178,46 @@ assets. Generated indexes refer only to committed, installable bytes.
 
 Generated indexes read a package's versions, and its files where a format lists
 every file, in pages that each fit one Cell reply, so they list every live
-version. Past 20,000 versions, 100,000 files or, for an index of every package
+version.
+
+Past 20,000 versions, 100,000 files or, for an index of every package
 such as PyPI's root, 100,000 packages, an index answers 409 rather than omit
 any: clients retry a 5xx, but the index stays too large until versions are
-deleted. Package and container image lists, Cargo and NuGet search, a
+deleted.
+
+Package and container image lists, Cargo and NuGet search, a
 package's tags and registry usage likewise read in pages or SQL totals, so
-none stops at a fixed count. Tag pages and usage check versions through a
+none stops at a fixed count.
+
+Tag pages and usage check versions through a
 narrow index of each version's state, since a lookup in the versions table
 reads every row it compares in full, README included.
+
 Publication refuses a version whose stored metadata would encode past
-1 MiB, or a file record past 256 KiB, so one version always fits a page. The
+1 MiB, or a file record past 256 KiB, so one version always fits a page.
+
+The
 package page reads one version's record with counts over every version, then
 pages through the versions, newest first and deleted ones included, and
-through the chosen version's files. A yank
+through the chosen version's files.
+
+A yank
 or deprecation message holds at most 16 KiB and counts toward its version's
 metadata; one that would grow the version past 1 MiB is refused with 413.
 RubyGems downloads
 name only `{name}-{version}.gem`, which can split into a gem name and version
-in several ways. Within a registry, each gem file name therefore belongs to the
+in several ways.
+
+Within a registry, each gem file name therefore belongs to the
 first gem that publishes it.
 
 For signed and static repositories, build each index generation from one
 catalog snapshot. Upload the payloads, checksums, index files and signatures,
 then compare-and-swap the active generation. Concurrent publishers retry from
 the latest snapshot. Preserve content-addressed child index URLs for clients
-that read the prior root. For protocols with fixed child URLs, retain a
+that read the prior root.
+
+For protocols with fixed child URLs, retain a
 coherent old view when the protocol can select it and qualify revalidation
 when it cannot. A failed build leaves the previous generation readable.
 
@@ -251,7 +268,9 @@ Ship a whole-object backend first. Keep two forms of reuse measurable.
 Registry-local whole-object deduplication reuses identical layers by digest.
 Authorized OCI mounts can skip the client upload of an existing layer when
 the source and destination image repositories share the same Crab registry
-and storage domain. The mount adds destination membership only after source
+and storage domain.
+
+The mount adds destination membership only after source
 read and destination push checks. Xet chunk deduplication reuses matching byte
 ranges across distinct blobs, including versions of the same large file. The
 registry owns its physical namespace, and existence grants no client access.
@@ -269,10 +288,13 @@ reconstruction from
 [Crab preparation](../../../crates/crab-remote/src/prepare/native.rs) and
 [Crab hydration](../../../crates/crab-read/src/hydrator/mod.rs). Current native
 preparation shares the builder and candidate inventory within a preparation
-call. Its S3 caller prepares one source at a time. Registry reuse across
+call.
+
+Its S3 caller prepares one source at a time. Registry reuse across
 separate finalized uploads needs a durable chunk candidate lookup and a
 retained recipe owned by the registry. Use the existing candidate and
-reconstruction mechanics where their contracts fit. [S3 content path](../../../crates/crab-server/src/s3/content.rs),
+reconstruction mechanics where their contracts fit.
+[S3 content path](../../../crates/crab-server/src/s3/content.rs),
 [candidate storage](../../../crates/crab-metadata/src/capsule_protocol/chunk_candidates/store/mod.rs).
 
 1. **Convert.** Begin with a bounded background job on a finalized whole
@@ -301,27 +323,38 @@ OCI descriptors identify the stored byte stream. The image config's DiffID
 identifies the uncompressed tar. Chunk the original wire stream and preserve
 the descriptor digest across conversion. Gzip and zstd may reduce byte
 similarity between rebuilt layers, and gains depend on the build and layer
-layout. Start with large related checkpoints, uncompressed artifacts and
+layout.
+
+Start with large related checkpoints, uncompressed artifacts and
 controlled OCI corpora. Use layer separation and reproducible builds to
-increase reuse of unchanged OCI layers. See [OCI descriptors](https://github.com/opencontainers/image-spec/blob/v1.1.1/descriptor.md),
+increase reuse of unchanged OCI layers.
+See [OCI descriptors](https://github.com/opencontainers/image-spec/blob/v1.1.1/descriptor.md),
 [OCI DiffID](https://github.com/opencontainers/image-spec/blob/v1.1.1/config.md#layer-diffid),
 [OCI mounts and ranges](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md),
 and [Docker build cache and layering](https://docs.docker.com/build/cache/optimize/).
 
 Compare Xet with the whole-object baseline after layer deduplication. Include
 identical layers, a rebuilt image with one changed gzip or zstd layer, large
-uncompressed layers, and versioned checkpoint or data files. Measure net
+uncompressed layers, and versioned checkpoint or data files.
+
+Measure net
 physical bytes including recipes, indexes, and retained copies, object-store
 requests and transferred bytes, conversion CPU, scratch usage, and cold/warm
 full and range pull latency. Reuse contiguous spans when that meets the pull
-budget. Before enabling a profile, verify byte-identical native pulls and
+budget.
+
+Before enabling a profile, verify byte-identical native pulls and
 ranges, restore and GC racing with conversion, and an authorization denial
 when two repositories share physical bytes. Standard Docker clients still
 send new layer bytes to the registry and pull complete requested bytes or byte
-ranges. Background conversion can lower retained storage after the whole
+ranges.
+
+Background conversion can lower retained storage after the whole
 object retires and adds conversion I/O. A future ingest path that writes chunks
 directly can reduce origin writes where it finds reuse. Client transfer savings
-require whole-layer reuse or a separately qualified client protocol. See
+require whole-layer reuse or a separately qualified client protocol.
+
+See
 [Xet chunk reuse and read locality](https://huggingface.co/docs/xet/deduplication)
 and [Crab model workload evidence](../benchmarks/capsule-v2-xet-100g-rustfs-ga.md).
 
@@ -380,11 +413,15 @@ and [baseline SLSA provenance](https://slsa.dev/spec/v1.1/provenance).
 Use typed request and response models for registry create, list, read, update
 and delete, package and version list/details, multipart asset ingest and
 finalization, alias compare-and-swap, delete and restore, copy and import jobs,
-permissions, credential issue and revoke, webhooks, and usage. Draft and freeze
+permissions, credential issue and revoke, webhooks, and usage.
+
+Draft and freeze
 paths with the existing Crab API conventions before releasing R1. Page all
 catalog lists with opaque cursors tied to the authorized query. Version
 mutations return a stable publication or operation ID, and long-running jobs
-expose progress and actionable failure. GraphQL and scoped saved operations
+expose progress and actionable failure.
+
+GraphQL and scoped saved operations
 in R4 call those same application operations.
 
 The proposed REST shape uses owner-qualified collection routes and registry
@@ -410,7 +447,9 @@ The UI ships with each backend slice. Registry creation includes name,
 description, ecosystem, visibility and initial grants. Show the package list
 with search and pagination, version details with checksums and provenance,
 client-specific setup and publish instructions, and access, retention,
-storage and webhook settings. Add package links to repository views when
+storage and webhook settings.
+
+Add package links to repository views when
 authorized. A failed action shows the server outcome and a safe retry.
 Visibility changes, deletion and restore show the affected versions and
 retention consequences. Expose an ecosystem in the picker only after its
@@ -419,9 +458,12 @@ client gate passes.
 Write webhook events with the catalog mutation. Use stable IDs, per-registry
 sequence, HMAC signatures, bounded retries and operator replay. Test
 `package.published`, version updates such as yank or restore, alias changes,
-copy completion, and registry policy changes. Deliver at least once and
+copy completion, and registry policy changes.
+
+Deliver at least once and
 document that receivers deduplicate by event ID. Bound queue size, retry age
-and subscriber fan-out. Follow the [Buildkite webhook contract](https://buildkite.com/docs/apis/webhooks/package-registries)
+and subscriber fan-out.
+Follow the [Buildkite webhook contract](https://buildkite.com/docs/apis/webhooks/package-registries)
 for the package-created workflow, and [Buildkite portals](https://buildkite.com/docs/apis/graphql/portals)
 for scoped saved operations.
 
@@ -429,7 +471,9 @@ Use the deployment's configured package storage by default. Where allowed,
 administrators can attach an operator-approved storage binding per registry.
 New writes follow the current binding. An authorized relocation inventories,
 copies and verifies a pinned publication set, switches exact locators by CAS,
-and drains old reads before reclamation. Qualify S3 and GCS for BYOS and Azure
+and drains old reads before reclamation.
+
+Qualify S3 and GCS for BYOS and Azure
 for Crab's deployment matrix before advertising them. Buildkite's GCS docs
 currently label the integration preview. Track logical and physical storage
 and operation totals without presenting deduplication as billable usage.
@@ -490,11 +534,15 @@ and [Hugging Face Hub client](https://huggingface.co/docs/huggingface_hub/en/gui
 R0 and R1 are the critical path. Use npm as the first R2 adapter to validate
 the shared contract before expanding the format matrix. Then one adapter per
 pull request can proceed independently where it uses the same publish, lookup
-and lifecycle owner. R3 ecosystem work can overlap R2 client work once the
+and lifecycle owner.
+
+R3 ecosystem work can overlap R2 client work once the
 shared schema and permissions stabilize. Provider qualification and migration
 fixtures begin during R1. Start the Xet comparison after R1. Ship a qualified
 profile only after proving its retention and recovery behavior, independently
-of the rest of R5. Each milestone ships docs, metrics, and deployable smoke
+of the rest of R5.
+
+Each milestone ships docs, metrics, and deployable smoke
 proof. Dates and staffing depend on R0 protocol and provider measurements.
 
 ## 8. Composite resolution, imports, and rollout
@@ -504,11 +552,15 @@ proof. Dates and staffing depend on R0 protocol and provider measurements.
 Expose a read-only composite with one ecosystem and an ordered set of authorized
 local registries and configured upstream connectors. Reject cycles and
 cross-tenant entries. A reserved internal namespace only resolves from
-designated internal sources, including after an outage or an unpublish. Pin
+designated internal sources, including after an outage or an unpublish.
+
+Pin
 selection to the configured source, normalized coordinate and digest. Record
 origin, verification and policy decision. Cached content follows current
 authorization, approval and freshness rules. An unavailable authoritative
-source produces an actionable client error. It cannot change the selected
+source produces an actionable client error.
+
+It cannot change the selected
 origin for a pinned coordinate.
 
 Pull-through support starts with OCI, npm and PyPI. Qualify others per adapter.
@@ -523,14 +575,19 @@ Keep publisher writes on source registries.
 Provide dry-run inventory, validation and conflict reports for existing OCI
 registries, exported package repositories, hosted workflow artifacts, and
 source Git revisions. Start with OCI mirror/import by digest and generic
-directory export manifests for supported package assets. Qualify GitHub and
+directory export manifests for supported package assets.
+
+Qualify GitHub and
 Buildkite exports plus documented JFrog, Cloudsmith and Packagecloud export
 formats against pinned fixtures where supported. Preserve names, versions,
 filenames, checksums, tags and verifiable provenance. Map source grants through
 an administrator-supplied policy rather than treating foreign identities as
-Crab roles. Resume per version using durable receipts, leave conflicting
+Crab roles.
+
+Resume per version using durable receipts, leave conflicting
 immutable coordinates intact, and compare counts and digest manifests before
-cutover. See [Buildkite migration coverage](https://buildkite.com/docs/package-registries/migration).
+cutover.
+See [Buildkite migration coverage](https://buildkite.com/docs/package-registries/migration).
 
 ### Operations and release gates
 
