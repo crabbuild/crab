@@ -2412,8 +2412,10 @@ Both left an exited container and two empty bridges. The operator
 verified the immutable IDs and ownership labels before removing them.
 After resizing, the VM lost its `runsc` registration. One launch failed
 and retirement remained pending through the six-minute test deadline.
-The startup check covers a missing runtime at enrollment. Recovery from
-losing one after enrollment remains open.
+The startup check covers a missing runtime at enrollment. The
+[start check](../../../crates/crab-server/src/cells/watchdog.rs)
+also runs on the selected host before calling the container provider.
+Losing the runtime during a provider call still requires reconciliation.
 
 On the same VM with 6 GiB and the runtime restored, the unchanged
 artifact trial passed twice in 50.17 and 50.20 seconds. With the initial
@@ -2466,6 +2468,63 @@ RustFS instance. The capacity command refused 4,096, 6,144 and 6,399 MiB
 and a separate 300-descriptor trial. These limits apply to the server
 process. The Docker daemon ran outside its cgroup. These results do
 not establish survival under contention or cross-host recovery.
+
+#### Runtime outage and worker loss
+
+Use the same process test on a dedicated disposable VM. The runtime
+trials require an operator with control of that VM's Docker daemon.
+Keep the server, daemon and object store running during a runtime
+trial. Changing the runtime registration affects every job on the VM.
+
+1. Add one fault option from the table to the command above.
+2. For a runtime trial, wait for `Withdraw runsc`. Remove only the
+   `runsc` registration and reload Docker. The probe reads the daemon
+   configuration and dispatches only after the registration disappears.
+3. On `Restore runsc`, restore the approved registration and reload within
+   30 seconds. Always restore it after an interrupted trial.
+4. Expect the same ZIP and replay proof. The probe checks Docker start
+   events on the dedicated daemon to catch duplicate launches that a
+   final container count would miss.
+
+| Option | Required observation |
+| --- | --- |
+| `--runtime-outage recover` | One claim stays queued across dispatch alarms. Restoration lets the same attempt complete. |
+| `--runtime-outage cancel` | HTTP cancellation releases the claim during the outage. A fresh submission uses the slot after restoration. |
+| `--runtime-outage expire` | With no renewal the original 60-second lease expires. The cancelled run leaves no artifact and a fresh submission succeeds. |
+| `--worker-loss` | The probe kills its own serving process during a persistent sandbox command. Its guard stops the child before restart. Replay returns the same interrupted run and a new submission completes. |
+
+The host uses three local Docker reads per start attempt for daemon
+capacity and the two signed image IDs. These add no object-store requests
+and no idle polling. A lost response after provider entry remains
+ambiguous. Keep the reservation until the exact generation retires.
+
+On 2026-12-20, withdrawing `runsc` after enrollment reproduced a stuck
+launch on `3883e9987df`. Docker returned HTTP 400. Restoring the
+registration during the lease left the original claim pending through
+the six-minute deadline and 11 retirement retries. Docker recorded no
+sandbox starts. The host could not prove that the create had no effect.
+
+The same ARM64 VM ran `96b45d810a4` with a 6,400 MiB server cgroup,
+27 resident slots, Cellar 0.2.4, gVisor release-20261207.4 and a local
+RustFS instance. These are elapsed times from process test startup to
+verified restart replay. Each outage produced two starts and two
+removals across the successful jobs. None reached a failed provider
+create. Expiry held the slot through 20 refusals without renewal.
+
+| Trial | Pre-start refusals | Replay verified |
+| --- | ---: | ---: |
+| Restore during lease | 3 | 85.6 s |
+| Cancel while unavailable | 3 | 91.3 s |
+| Leave unavailable through expiry | 20 | 141.2 s |
+
+The uninterrupted control took 78.2 seconds. The worker-loss trial
+verified that the original container had stopped before restarting the
+server. The replacement returned the original submission, observed the
+cancelled run without artifacts and released its claim. The fresh run
+completed and replayed the 300,206-byte ZIP at 143.3 seconds. Docker
+recorded three distinct starts and three removals including the
+interrupted job. This tests a surviving local guard. Losing the guard
+and worker together or losing the VM still requires separate proof.
 
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
@@ -2949,8 +3008,11 @@ runs in the ActionRun alarm and in the live cross-host probe. Partial
 cancellation targets only revoked job indexes. Terminal processing checks
 all active assignments before releasing the attempt. A missing or newer
 generation cannot stand in for the original target. A failed cleanup
-retains a retry. Opening children from authorized production assignments,
-the log sink and the runner role remain open.
+retains a retry. The [enrolled server](#signed-media-through-process-restart)
+opens children from signed assignments and stores bounded redacted
+[job logs](../../../crates/crab-server/docs/checks.md#execution-logs).
+The independently deployable runner role, production release trust and
+larger object-backed logs remain open.
 
 With the shared driver, both planned handoff and abrupt API VM loss
 passed in 16.05 and 38.11 seconds on the surviving runner. Both rejected

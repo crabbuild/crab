@@ -311,8 +311,14 @@ below Cellar's 80% watermark. Check for 6,400 MiB of effective memory
 after cgroup and VM limits and at least 25 resident Cell slots after
 descriptor limits. The catalog, repository and sandbox compete for
 these slots during a run. Provision additional space for load.
-Startup checks the Docker CPU count and registered `runsc` overlay before
-accepting work. Recheck the registration after a Docker or host restart.
+Startup and each sandbox start check Docker's CPU count, the registered
+`runsc` overlay and both signed image IDs and platforms. These three
+local Docker reads run concurrently with a three-second timeout each.
+If a host loses capacity after enrollment, restore its registration or
+verified images. A pre-start refusal can retry on the original lease.
+It cannot block cancellation or destruction. A failure after provider
+submission still requires reconciliation. The executor never retries
+an ambiguous create.
 Cellar reserves one output spool per host slot. Unread output can
 therefore block another command even after container exit. The enrolled
 engine has one slot. The standalone `basic` pressure probe has its own
