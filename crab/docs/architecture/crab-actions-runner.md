@@ -2394,6 +2394,79 @@ with its signed value. Keep the host drained if any check fails. An import
 can leave an image installed. Correct the cause and rerun with the same
 media. Require the JSON receipt before signing a deployment policy.
 
+The ARM64 qualification used a disposable release key, the local action
+archives and the two images below. On an empty Docker daemon, the Linux
+installer loaded only those IDs. Its receipt matched the independent
+verification on macOS. A repeat install of both images also passed.
+An offline gVisor process reported Node 20.20.2 and 22.24.0, npm 10.9.9
+and Git 2.56.1.
+
+| Image | Selected manifest |
+| --- | --- |
+| Runner | `sha256:4304ec2297e3430866a7b7d43582b467d5243d845f5c9971e5305bba6ce7d5b5` |
+| Fence | `sha256:95d5e2f33d4dd3443768adc201d8da95c12f7678a6f1dc2afe6bce1e203ed06b` |
+
+Before the admission checks, two artifact trials on a 2-CPU, 4 GiB VM
+returned HTTP 502 on the second job. Cellar logged memory shedding.
+Both left an exited container and two empty bridges. The operator
+verified the immutable IDs and ownership labels before removing them.
+After resizing, the VM lost its `runsc` registration. One launch failed
+and retirement remained pending through the six-minute test deadline.
+The startup check covers a missing runtime at enrollment. Recovery from
+losing one after enrollment remains open.
+
+On the same VM with 6 GiB and the runtime restored, the unchanged
+artifact trial passed twice in 50.17 and 50.20 seconds. With the initial
+512 MiB server allowance it passed in 50.71 seconds. The Node workflow passed in
+120.05 seconds and the worker-loss probe in 12.01 seconds. These HTTP
+fixtures sign synthetic catalog descriptors for the installed image IDs.
+Neither HTTP trial triggered memory shedding. Both still logged missing
+wake sources during shutdown.
+
+#### Signed media through process restart
+
+Use a disposable Linux VM with the images installed above, an otherwise
+empty Docker daemon, Git, Python, OpenSSL 3 and the Linux server binary.
+Use a fresh bucket in a disposable RustFS instance. Supply local test
+credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+Set `AWS_ENDPOINT_URL_S3` to `http://127.0.0.1:PORT` and `TMPDIR` to a
+private writable volume. Run from the repository root.
+
+```sh
+python3 -B crates/crab-server/tests/actions/qualify_process.py \
+  --binary "$server" --bucket "$bucket" --media "$media" \
+  --key "$trusted_key" --source "$source"
+```
+
+The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
+verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+over Git HTTP, signs the returned plan with a disposable issuer and
+restarts with execution enabled. Expect two successful jobs, an exact
+ZIP digest and contents, the same dispatch response and download after
+another restart, no containers and the same two host bridges. Only the
+trusted local operator path is exercised. Dispose of the VM and bucket
+after inspection. Failed runs retain private keys and logs under `TMPDIR`.
+
+With Cellar 0.2.4, the 6 GiB VM admitted 20 resident Cells. In a full
+process trial with RustFS the server activated 24 distinct Cells. The
+sandbox handed off during execution, the container exited with status
+137 and the first job was cancelled. Memory shedding did not fire.
+A catalog read alone visits 17 row partitions. The server now requires
+room for the [catalog and execution Cells](../../../crates/crab-server/docs/limits.md#resource-and-lifecycle-limits)
+and a full 1 GiB below the high watermark after the sandbox charge.
+After resizing to 8 GiB, the server refused the missing runtime before
+dispatch. Restoring the overlay registration allowed the signed run
+to finish with 44 slots. The ZIP was 300,206 bytes.
+
+The ARM64 debug binary and test catalog for `3883e9987df` passed the
+process test with a 6,400 MiB server cgroup and 27 resident slots. A
+second run in the same size cgroup with a process file limit of 342
+passed with 25 slots. Both used the 8 GiB VM and a separate local
+RustFS instance. The capacity command refused 4,096, 6,144 and 6,399 MiB
+and a separate 300-descriptor trial. These limits apply to the server
+process. The Docker daemon ran outside its cgroup. These results do
+not establish survival under contention or cross-host recovery.
+
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
 and the matching action and Node archives. This checked media integrity
