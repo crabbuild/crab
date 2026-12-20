@@ -460,3 +460,144 @@ fresh push registered again and published the intended tip. Git Trace2
 recorded two config invocations, two remote invocations, pack-objects
 and index-pack in the paused process. This identifies additional local
 work without attributing the entire non-HTTP interval to Git.
+
+## One-shot CLI and RustFS profiling
+
+### Where the write time went
+
+The preceding 243 ms measurement was the combined time for two writes
+on a shared Mac. It was sensitive to storage load. Native signed HTTP
+requests reproduced **239 ms without Crab** during concurrent builds.
+The same prior CLI on quieter storage later measured 67 ms for both PUTs.
+
+RustFS 1.0.0-rc.1 used its default
+[strict durability](https://github.com/rustfs/rustfs/blob/778f1dfa2155cbbc61ad54e6896de9e29d2c4d8d/docs/operations/durability-modes.md#what-each-mode-fsyncs).
+Metadata, rollback and directory changes can require multiple flushes.
+[Rust 1.97.1 on Apple](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/fs/unix.rs#L1391-L1411)
+uses `fcntl(F_FULLFSYNC)` for file and data sync. An eight-second
+`sample` of a private RustFS doing 27 pairs of 32 KiB writes at 2 ms
+intervals recorded 2,731 thread samples in `__fcntl` and 244 in
+`__rename`. The stripped binary did not expose the individual sync
+sites. Sample counts are neither syscall counts nor elapsed times.
+
+Use an isolated loopback bucket on the same USB APFS SSD. In 36 trials
+during builds, bracket a GET, conditional SHA-256 create of 20,350 bytes
+and If-Match replacement of 4,000 bytes with full flushes of new 4 KiB
+local files. Measure HTTP time with curl's `time_total`, excluding
+process startup. GET, create and replace medians were 1.3, 79 and
+141 ms. Median paired PUT time was 239 ms. Rank correlation with the
+mean of the adjacent flush times was 0.56.
+
+| Trials by adjacent flush time | Median flush | Median PUT pair |
+| --- | ---: | ---: |
+| Fastest 12 | 19 ms | 162 ms |
+| Slowest 12 | 91 ms | 272 ms |
+
+A separate 15-trial 8 KiB probe measured 30 ms for ordinary PUT,
+29 ms for conditional checksum create and 50 ms for replacement.
+File write, ordinary fsync and full flush medians were 0.27, 0.33
+and 14 ms. These probes implicate flush latency and contention.
+They cannot assign the entire delay to a particular device or syscall.
+No storage settings, publication fences or acknowledgement order changed.
+
+### Process profile
+
+A simple named direct remote now needs one effective Git config read.
+Ambiguous targets, push URLs and rewrite rules retain Git resolution.
+On the grant path, the checked single-parent walk can supply a
+[small pack](../../../crates/crab-cli/src/git/capsule_push/small_pack.rs)
+of at most 64 full objects and 64 KiB, both before and after encoding.
+The CLI verifies reconstructed IDs, types and bytes. Pointers, shallow
+history, merges and larger changes retain the general path.
+
+Count Git children with Git Trace2 and timestamp requests with a loopback
+relay. Take the 11 ordinary four-request pushes after enrollment in each
+12-push run. Subtract the union of relay intervals from launch-to-exit
+time. This includes startup, scheduling, client HTTP work and teardown
+in the remainder. Each row reports a separate median.
+
+| Stage | Prior PR | Updated |
+| --- | ---: | ---: |
+| Git children | 6 | 1 |
+| Launch to first request | 50.7 ms | 25.6 ms |
+| Last initial GET completion to capsule PUT | 30.2 ms | 3.1 ms |
+| Last response to exit | 2.1 ms | 2.4 ms |
+| Total outside relay intervals | 84.3 ms | 31.7 ms |
+| Two PUTs | 67.3 ms | 241.5 ms |
+
+The prior run launched two config reads, two remote queries,
+`pack-objects` and `index-pack`. Storage load changed between these
+runs. Compare end-to-end performance with the paired runs below.
+
+### Same-server comparison
+
+Build as above for main `7b023af26c5`, previous PR `690c012d93d` and
+the update in `11f82a57aea`. The two PR binaries were built from working
+trees and reported their respective parents `26ea0aad536` and
+`690c012d93d`. Measurements preceded lint and comment cleanup and
+rebasing over Desktop changes through `4fe214e918b`. Those changes
+did not affect the tested feature set.
+
+1. Give each build a separate prefix on one strict RustFS. Use the
+   500-file fixture above. Enable `crab.directRefGrants` locally for
+   both PR versions. Keep main on its normal admission path.
+2. Trace 16 one-shot updates to the first branch through the relay.
+   Then bypass the relay and start each wave at a barrier. Rotate build
+   order by width. Each writer has a local clone and branch, and runs
+   `crab push origin <commit>:refs/heads/wN` for each precommitted
+   one-byte edit. Include registration and compaction when they occur.
+3. Divide completed pushes by wall time from first start to last exit.
+   Report median and nearest-rank p95 from individual process times.
+   With 16 samples p95 is the slowest push.
+
+| Writers | Pushes/build | Main/s | p50 / p95 ms | Prior PR/s | p50 / p95 ms | Updated/s | p50 / p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 1.13 | 510 / 1679 | 2.83 | 310 / 670 | 2.85 | 272 / 975 |
+| 2 | 16 | 2.82 | 619 / 1373 | 4.70 | 428 / 517 | 5.55 | 306 / 693 |
+| 4 | 16 | 3.80 | 882 / 1540 | 6.80 | 466 / 1018 | 8.64 | 376 / 852 |
+| 8 | 32 | 7.38 | 1005 / 1366 | 5.71 | 1043 / 2607 | 10.27 | 498 / 1477 |
+| 16 | 64 | 7.06 | 2108 / 3059 | 8.26 | 1418 / 3418 | 10.44 | 951 / 3874 |
+
+No push in these waves finished under 100 ms. At 16 writers the update
+completed 26% more pushes per second than the prior PR. The rate barely
+grew from eight writers and p95 regressed at one, two and 16 writers.
+These are single waves on a shared host. They cannot establish a stable
+tail or predict cloud performance.
+
+| 16 traced pushes | GET | PUT | DeleteObjects | Request / response body bytes | Final objects / bytes after all waves |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Main | 101 | 56 | 16 | 1,189,557 / 1,969,397 | 265 / 14,404,026 |
+| Prior PR | 46 | 37 | 2 | 787,621 / 549,249 | 216 / 9,426,372 |
+| Updated | 46 | 37 | 2 | 795,793 / 553,474 | 215 / 9,488,883 |
+
+No HEAD or LIST in the traced pushes. Both PR versions used two GETs
+and two PUTs on 14 updates, 13 requests on registration and 16 at
+compaction, averaging **5.31**. Full entries can cost more bytes than
+deltas. On the 14 ordinary pushes the median time outside HTTP fell
+from 130 to 30 ms while the two PUTs took 277 and 283 ms respectively.
+After removing the writers, cold clones recovered all 16 tips and all
+500 seed files for each build. Strict Git fsck passed and no pin remained.
+
+### Paired named-branch pushes
+
+Alternate which PR build runs first for each of 32 pairs per fixture
+on fresh prefixes. Enable grants for both, advance local main outside
+the timer and measure `crab push origin main` through exit without a
+relay. The seed counts exclude `crab.toml` and the edited one-byte file.
+
+| Seed files | Prior p50 / p95 ms | Updated p50 / p95 ms | Updated fastest | Updated wins | Updated under 100 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 363 / 1302 | 304 / 949 | 165 ms | 24/32 | 0/32 |
+| 1 | 294 / 864 | 228 / 503 | 91 ms | 26/32 | 2/32 |
+
+The prior build had no sub-100 ms push. An independent 32-push
+updated-only run with one seed file measured 350 / 793 ms p50 / p95
+and no sub-100 ms push. All runs passed cold recovery and strict fsck.
+The **100 ms target remains open**. On a typical 30 ms client budget,
+both durable PUTs and the initial reads together need to fit in 70 ms.
+
+Repeated the recovery checks above with this build, including missing
+and damaged caches, live migration in both directions, repository GC
+and Git, Xet and LFS byte recovery. A writer paused after upload again
+lost its ref update after GC and succeeded on fresh admission. Git
+Trace2 recorded just the config read in this writer.
