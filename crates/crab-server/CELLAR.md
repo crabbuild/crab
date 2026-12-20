@@ -344,7 +344,12 @@ Cellar 0.2.4 limits `container.exec_output` to 64 KiB. Uploads use
 arguments. The parent assembles and verifies a complete stored ZIP under
 transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
 overhead per archive, with additional memory for copies during assembly.
-The collector visits at most 1,024 paths and accepts 16 KiB of file names.
+The collector visits at most 1,024 paths. Its JSON inventory must fit in
+64 KiB. The parent selects names under one root before requesting hashes
+and file bytes. Selected names total at most 16 KiB. A nonempty selection
+requires two sandbox calls for inventory and hashes, then one per 64 KiB
+of content. Files in the job temporary directory live separately from
+step instructions, lease messages and staged chunks.
 The object-store fixture measured one PUT and one verification GET per
 new ZIP, one GET per restore or browser download, and one DELETE per
 collection attempt. No LIST or per-file object request is needed. Retries,

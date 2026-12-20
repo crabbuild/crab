@@ -1,4 +1,5 @@
 //! Bound and freeze the manual workflow graph before submitting any Cell mutation.
+pub(crate) mod artifact;
 mod catalog;
 pub(crate) use catalog::digest as inventory_digest;
 mod condition;
@@ -44,6 +45,13 @@ pub(crate) struct Concurrency {
 }
 
 impl Plan {
+    pub(crate) fn bind_identity(&mut self, key: crate::cells::actions::Key) {
+        self.github.extend([
+            ("run_id".into(), Value::from(key.run_id())),
+            ("run_attempt".into(), Value::from(key.attempt.to_string())),
+        ]);
+    }
+
     pub(crate) fn bind_pull(
         &mut self,
         pull: &crate::cells::repository::actions::pull::Origin,
@@ -478,20 +486,32 @@ fn steps(
                 }
                 for (key, raw) in args {
                     *line = Some(inputs.at(&key).line);
-                    let value = scope.resolve(&raw)?;
+                    // These inputs can depend on the admitted attempt or
+                    // previous steps. The transfer revalidates expanded values.
                     match (name, key.as_str()) {
                         ("upload-artifact" | "download-artifact", "name") => {
-                            if !value.as_str().is_some_and(|s| {
-                                artifact_path(s) && !s.contains('/') && s != "." && s.len() <= 128
-                            }) {
+                            if let Some(value) = scope.template(&raw)?
+                                && !value.as_str().is_some_and(artifact::valid_name)
+                            {
                                 return Err("invalid artifact name");
                             }
+                            continue;
                         }
                         ("upload-artifact" | "download-artifact", "path") => {
-                            if !value.as_str().is_some_and(artifact_path) {
-                                return Err("invalid artifact path");
+                            if let Some(value) = scope.template(&raw)? {
+                                let path = value.as_str().ok_or("invalid artifact path")?;
+                                if name == "upload-artifact" {
+                                    artifact::Upload::parse(path)?;
+                                } else {
+                                    artifact::destination(path)?;
+                                }
                             }
+                            continue;
                         }
+                        _ => {}
+                    }
+                    let value = scope.resolve(&raw)?;
+                    match (name, key.as_str()) {
                         ("upload-artifact", "if-no-files-found")
                             if matches!(value.as_str(), Some("ignore" | "warn" | "error")) => {}
                         ("upload-artifact", "include-hidden-files")
@@ -676,7 +696,7 @@ fn build(
                     "Use one artifact name of up to 128 bytes. Downloads require a name from this run."
                 }
                 "invalid artifact path" | "missing artifact path" => {
-                    "Use one workspace-relative file or directory. Globs, multiple paths and .git are unsupported."
+                    "Use a workspace or runner.temp path without .. or .git. Uploads allow up to 16 lines with *, ** and ! exclusions under one root. Downloads require a single directory."
                 }
                 "unsupported artifact input" => {
                     "Use name and path. Uploads also accept if-no-files-found, include-hidden-files and retention-days (0 to 30)."
@@ -1101,7 +1121,7 @@ mod tests {
         for (from, to) in [
             ("path: dist,", "path: ../private,"),
             ("path: dist,", "path: .git/config,"),
-            ("path: dist,", "path: 'dist/*',"),
+            ("path: dist,", "path: 'dist/?',"),
             ("name: bundle, path: out", "path: out"),
             ("name: bundle, path: out", "name: bundle, run-id: 1"),
             ("retention-days: 1", "retention-days: 31"),

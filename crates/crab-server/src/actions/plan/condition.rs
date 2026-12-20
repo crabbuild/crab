@@ -432,7 +432,18 @@ impl<'a> Evaluation<'a> {
                         _ => return Err("unsupported context expression"),
                     }
                 }
-                self.context.lookup(&path.join(".").to_ascii_lowercase())
+                let token = path.join(".").to_ascii_lowercase();
+                // Run IDs are assigned after admission. Defer templates and
+                // step conditions, but never leave a job predicate waiting on one.
+                if matches!(token.as_str(), "github.run_id" | "github.run_attempt")
+                    && (!self.allow_status || self.context.step.is_some())
+                {
+                    return Ok(self.context.github.get(&token["github.".len()..]).cloned());
+                }
+                if self.context.step.is_some() && token == "runner.temp" {
+                    return Ok(Some(Value::from(super::runtime::RUNNER_TEMP)));
+                }
+                self.context.lookup(&token)
             }
             Expr::UnExpr { expr, .. } => {
                 Ok(self.eval(expr, depth + 1)?.map(|v| Value::Bool(!truth(&v))))

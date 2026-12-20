@@ -1,0 +1,60 @@
+on: [push, workflow_dispatch]
+permissions: {}
+env:
+  BUILD_ID: ${{ github.run_id }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ATTEMPT: ${{ github.run_attempt }}
+    outputs:
+      bundle: bundle-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - id: produce
+        run: |
+          test "$BUILD_ID" = "$GITHUB_RUN_ID"
+          test "$ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$RUNNER_TEMP" = "${{ runner.temp }}"
+          mkdir -p "$RUNNER_TEMP/dist/sub"
+          printf artifact > "$RUNNER_TEMP/dist/sub/note"
+          printf excluded > "$RUNNER_TEMP/dist/sub/notebook"
+          printf hidden > "$RUNNER_TEMP/dist/.data"
+          printf ignored > "$RUNNER_TEMP/dist/unused"
+          head -c 300000 /dev/zero > "$RUNNER_TEMP/dist/data"
+          echo 'bad=../lease' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: refused
+        continue-on-error: true
+        with:
+          name: refused
+          path: ${{ runner.temp }}/${{ steps.produce.outputs.bad }}
+          if-no-files-found: ignore
+      - run: test "${{ steps.refused.outcome }}" = failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dist/*data
+            ${{ runner.temp }}/dist/**/note*
+            !${{ runner.temp }}/dist/sub/notebook
+          if-no-files-found: error
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        id: download
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: ${{ runner.temp }}/restored
+      - run: |
+          test "$BUILD_ID" = "$GITHUB_RUN_ID"
+          test ! -e "$RUNNER_TEMP/dist"
+          test ! -e "$GITHUB_WORKSPACE/restored"
+          test "${{ steps.download.outputs.download-path }}" = "$RUNNER_TEMP/restored"
+          cd "$RUNNER_TEMP/restored"
+          test ! -e sub/notebook
+          test ! -e unused
+          test ! -e .data
+          test "$(cat sub/note)" = artifact
+          head -c 300000 /dev/zero | cmp - data

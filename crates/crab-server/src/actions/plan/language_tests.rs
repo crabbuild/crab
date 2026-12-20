@@ -7,6 +7,46 @@ const PINNED: &str = include_str!("../../../tests/actions/node-pinned.yml");
 const ACTION: &str = include_str!("../../../tests/actions/action.yml");
 
 #[test]
+fn run_identity_is_bound_after_admission_for_steps_and_dependent_outputs() {
+    let yaml = include_str!("../../../tests/actions/artifact-context.yml");
+    let frozen = fixture(yaml).unwrap();
+    assert!(frozen.supports_executor());
+    let saved = serde_json::to_vec(&frozen).unwrap();
+    let empty = Observation::default();
+    assert!(frozen.prepare_step(&BTreeMap::new(), 0, 0, &empty).is_err());
+    let run = uuid::Uuid::now_v7();
+    let repository = uuid::Uuid::now_v7();
+    let id = run.as_u128().to_string();
+    for attempt in [1, 2] {
+        let mut plan = serde_json::from_slice::<Plan>(&saved).unwrap();
+        plan.bind_identity(crate::cells::actions::Key {
+            repository,
+            run,
+            attempt,
+        });
+        let first = plan
+            .prepare_step(&BTreeMap::new(), 0, 0, &empty)
+            .unwrap()
+            .step
+            .unwrap();
+        assert_eq!(first["env"]["BUILD_ID"], id);
+        assert_eq!(first["env"]["ATTEMPT"], attempt.to_string());
+        assert!(first["run"].as_str().unwrap().contains("/tmp/job/temp"));
+        let changes = [(0, Change::Completed(empty.clone()))].into();
+        let download = plan
+            .prepare_step(&changes, 1, 0, &empty)
+            .unwrap()
+            .step
+            .unwrap();
+        assert_eq!(download["with"]["name"], format!("bundle-{id}-{attempt}"));
+        assert_eq!(download["with"]["path"], "/tmp/job/temp/restored");
+    }
+    assert!(
+        fixture(&yaml.replace("  build:\n", "  build:\n    if: github.run_id != ''\n")).is_err()
+    );
+}
+
+#[test]
 fn matrix_templates_preserve_typed_values_and_runtime_references() {
     let plan = fixture(MATRIX).unwrap();
     assert_eq!(
@@ -196,6 +236,7 @@ fn compare_with_github_actions_language_services() {
         MATRIX,
         "on: push\njobs: {broken: {runs-on: ubuntu-latest, unknown: true}}",
         include_str!("../../../tests/actions/artifacts.yml"),
+        include_str!("../../../tests/actions/artifact-context.yml"),
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")

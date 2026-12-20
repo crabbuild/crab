@@ -4,7 +4,7 @@ use super::{
     action_dispatch::{authority, deliver_lease, report},
 };
 use crate::{
-    actions::plan::artifact_path,
+    actions::plan::{artifact, artifact_path},
     cells::{
         action_artifacts::{self, Artifact, MAX_CONTENT},
         enrollment::Enrollment,
@@ -208,29 +208,47 @@ impl Transfer<'_> {
             .map_err(Error::sdk)
     }
 
-    async fn capture(&mut self, args: &Value) -> Result<Option<Bytes>> {
+    async fn capture(
+        &mut self,
+        args: &Value,
+        upload: artifact::Upload<'_>,
+    ) -> Result<Option<Bytes>> {
         // Before submit the isolated workspace is empty.
         if self.index == 0 {
             return Ok(None);
         }
-        let base = args["path"]
-            .as_str()
-            .ok_or(INVALID)?
-            .split('/')
-            .filter(|s| *s != ".")
-            .collect::<Vec<_>>()
-            .join("/");
-        let base = if base.is_empty() { ".".into() } else { base };
+        let base = upload.base.to_owned();
+        let temp = upload.temp;
         let hidden = args["include-hidden-files"] == true || args["include-hidden-files"] == "true";
+        // Select names before requesting any file bytes. A large, unrelated
+        // sibling must not consume the selected payload or file budget.
         let raw = self
-            .inspect(json!({"path":base,"hidden":hidden,"limit":MAX_CONTENT,"files":MAX_FILES}))
+            .inspect(json!({"path":base,"temp":temp,"hidden":hidden,"limit":READ_BYTES}))
             .await?;
-        let mut files: Vec<File> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
-        if files.is_empty() {
+        let mut names: Vec<String> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+        if names.len() > 1024 || names.iter().any(|s| s.len() > 512) {
+            return Err(INVALID);
+        }
+        names.retain(|s| upload.matches(s));
+        if names.is_empty() {
             return Ok(None);
         }
+        if names.len() > MAX_FILES
+            || names.iter().map(String::len).sum::<usize>() > MAX_NAMES
+            || !names.iter().all(|s| artifact_path(s))
+        {
+            return Err(INVALID);
+        }
+        names.sort();
+        self.check(false).await?;
+        let raw = self
+            .inspect(json!({"selected":names,"temp":temp,"limit":MAX_CONTENT}))
+            .await?;
+        let files: Vec<File> = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+        if files.iter().map(|f| &f.path).ne(&names) {
+            return Err(INVALID);
+        }
         let size = selection(&files, &base, hidden)?;
-        files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut data = Vec::with_capacity(size);
         let mut ranges = Vec::new();
         let mut offset = 0;
@@ -246,7 +264,7 @@ impl Transfer<'_> {
                         self.check(!data.is_empty()).await?;
                     }
                     let block = self
-                        .inspect(json!({"ranges":ranges,"limit":offset}))
+                        .inspect(json!({"ranges":ranges,"limit":offset,"temp":temp}))
                         .await?;
                     if block.len() != offset {
                         return Err(INVALID);
@@ -274,13 +292,27 @@ impl Transfer<'_> {
         let assignment = &self.permit.assignment;
         let key = assignment.run.key;
         let job = assignment.job;
-        let name = args["name"].as_str().unwrap_or("artifact");
+        let download = step["uses"] == "actions/download-artifact@v4";
+        let name = match args.get("name") {
+            None if !download => "artifact",
+            Some(value) => value
+                .as_str()
+                .filter(|s| artifact::valid_name(s))
+                .ok_or(INVALID)?,
+            _ => return Err(INVALID),
+        };
+        let path = match args.get("path") {
+            None if download => ".",
+            Some(value) => value.as_str().ok_or(INVALID)?,
+            _ => return Err(INVALID),
+        };
         let now = unix_now_ms()?;
         let ledger = storage
             .transaction_sync(|s| Ok(action_artifacts::ledger(&Transaction::alarm(s, now))?))
             .map_err(Error::sdk)?;
         let prior = ledger.into_iter().find(|a| a.name == name);
-        if step["uses"] == "actions/download-artifact@v4" {
+        if download {
+            let (temp, destination) = artifact::destination(path).map_err(|_| INVALID)?;
             let Some(found) = prior.filter(|a| a.sealed && a.expires_ms > now) else {
                 return Ok(json!({"error":"artifact unavailable"}));
             };
@@ -299,9 +331,10 @@ impl Transfer<'_> {
                     .map_err(Error::sdk)?;
             }
             return Ok(
-                json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES)}),
+                json!({"files":files,"sha256":found.sha256,"chunks":body.len().div_ceil(PACK_CHUNK_BYTES),"temp":temp,"destination":destination}),
             );
         }
+        let upload = artifact::Upload::parse(path).map_err(|_| INVALID)?;
         if let Some(ref entry) = prior
             && (entry.job, entry.step) != (job, self.index)
         {
@@ -310,7 +343,7 @@ impl Transfer<'_> {
         let saved = if let Some(entry) = prior.filter(|a| a.sealed) {
             entry
         } else {
-            let Some(body) = self.capture(args).await? else {
+            let Some(body) = self.capture(args, upload).await? else {
                 return Ok(match args["if-no-files-found"].as_str() {
                     Some("error") => json!({"error":"no files found"}),
                     Some("ignore") => json!({}),

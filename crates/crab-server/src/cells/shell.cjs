@@ -14,6 +14,10 @@ const ticket = join(process.env.TMPDIR, "lease");
 const root = fs.mkdtempSync(join(process.env.TMPDIR, "crab-"));
 // The host's isolated artifact reader addresses the same per-job workspace.
 const workspace = join(process.env.TMPDIR, "workspace");
+// Keep workflow temporary files away from lease tickets, file commands
+// and staged chunks. Both roots live only for this sandbox generation.
+const runnerTemp = join(process.env.TMPDIR, "temp");
+fs.mkdirSync(runnerTemp);
 fs.mkdirSync(workspace);
 function requireValid(condition) {
     if (!condition) throw new Error("incomplete Actions observation");
@@ -245,8 +249,9 @@ function installPack({ chunks, sha256 }) {
     return path;
 }
 
-function restore(artifact, destination, index) {
-    const { chunks, sha256, files } = artifact;
+function restore(artifact, index) {
+    const { chunks, sha256, files, destination, temp } = artifact;
+    const base = temp ? runnerTemp : workspace;
     requireValid(Number.isInteger(chunks) && chunks > 0 && chunks <= 129);
     requireValid(Array.isArray(files) && files.length > 0 && files.length <= 128);
     const blocks = [];
@@ -277,7 +282,7 @@ function restore(artifact, destination, index) {
         const names = parts(name);
         requireValid(names.length > 0);
         const leaf = names.pop();
-        let dir = workspace;
+        let dir = base;
         for (const part of [...prefix, ...names]) {
             requireValid(fs.lstatSync(dir).isDirectory());
             dir = join(dir, part);
@@ -293,7 +298,7 @@ function restore(artifact, destination, index) {
         fs.writeFileSync(tmp, archive.subarray(start, last), { flag: "wx", mode: 0o644 });
         fs.renameSync(tmp, target);
     }
-    return join(workspace, ...prefix);
+    return join(base, ...prefix);
 }
 
 let bin;
@@ -302,7 +307,7 @@ async function execute(step, index, output, environment, artifact) {
         requireValid(artifact);
         if (artifact.error) return 1;
         if (step.uses === "actions/download-artifact@v4") {
-            const path = restore(artifact, step.with.path ?? ".", index);
+            const path = restore(artifact, index);
             fs.writeFileSync(output, "download-path=" + path + "\n");
         } else if (artifact.id) {
             fs.writeFileSync(output, "artifact-id=" + artifact.id + "\nartifact-url=" +
@@ -331,6 +336,8 @@ async function execute(step, index, output, environment, artifact) {
         return 0;
     }
     const env = { ...process.env, ...step.env, GITHUB_WORKSPACE: workspace,
+        GITHUB_RUN_ID: first.run_id, GITHUB_RUN_ATTEMPT: first.run_attempt,
+        RUNNER_TEMP: runnerTemp, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
         GITHUB_OUTPUT: output, GITHUB_ENV: environment };
     if (bin) env.PATH = bin + ":" + env.PATH;
     if (step.uses?.startsWith("actions/setup-node@")) {
@@ -338,7 +345,7 @@ async function execute(step, index, output, environment, artifact) {
         const path = join(root, "path-" + index);
         fs.writeFileSync(path, "");
         const status = await run("/probe/runtime/bin/node", ["/probe/setup-node/dist/setup/index.js"], {
-            ...env, GITHUB_PATH: path, RUNNER_TEMP: root, RUNNER_TOOL_CACHE: "/probe/cache/tool_cache",
+            ...env, GITHUB_PATH: path,
             "INPUT_NODE-VERSION": "22", INPUT_ARCHITECTURE: process.arch,
         });
         if (status === 0) {

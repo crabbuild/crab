@@ -2443,6 +2443,9 @@ cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::artifact_context_uses_the_admitted_attempt_and_fresh_runner_temp \
+  --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_streams_a_large_checkout \
   --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- --ignored --exact \
@@ -2929,6 +2932,25 @@ advance the transaction clock to exercise cleanup scheduling. Cellar
 reported missing wake sources during shutdown. Exercise lost replies,
 expiry through a restart, billing and ownership transfer before widening
 the limits or enabling this for untrusted jobs.
+
+The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+combines the common corpus inputs. The ActionRun binds decimal run and
+attempt IDs to a copy of the approved plan for step and output evaluation.
+The executor passes the same strings to the shell. Each job gets a fresh
+temporary directory. The parent [selects paths](../../../crates/crab-server/src/actions/plan/artifact.rs)
+from a bounded inventory before requesting file data. The signed Linux
+ARM64 trial passed in 66.09 seconds on Cellar 0.2.4 and gVisor. The
+producer rejected a path derived from a step output that targeted the
+lease file. The consumer restored two files and excluded the hidden file,
+an unrelated file and a sibling matched by an exclusion.
+
+The authorized HTTP download measured five GETs, three HEADs and three
+PUTs with 301,495 bytes read and 286 written. The original fixture on
+the same binary measured four GETs, three HEADs and two PUTs with
+301,394 bytes read and 187 written. Both counts include concurrent
+metadata work. Neither recorded a range read, LIST or DELETE. Selection
+uses a sandbox inventory and a digest request before 64 KiB reads.
+It adds no per-file object requests.
 
 - Extend capture to pull requests and reconcile pending publications.
   Account for each remaining reference before expiry. Cover hosted

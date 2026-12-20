@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const { createHash } = require("node:crypto");
 const { join } = require("node:path");
 const args = JSON.parse(process.argv[1]);
-const root = join(process.env.TMPDIR, "workspace");
+const root = join(process.env.TMPDIR, args.temp ? "temp" : "workspace");
 let budget = args.limit;
 function valid(value) {
     if (!value) throw new Error("invalid artifact entry");
@@ -42,6 +42,14 @@ if (args.ranges) {
         valid(inspect(path)?.isFile());
         process.stdout.write(file(path, size, start, length));
     }
+} else if (args.selected) {
+    const entries = args.selected.map(path => {
+        const stat = inspect(path);
+        valid(stat?.isFile());
+        const data = file(path, stat.size, 0, stat.size);
+        return {path, size: stat.size, sha256: createHash("sha256").update(data).digest("hex")};
+    });
+    process.stdout.write(JSON.stringify(entries));
 } else {
     const entries = [];
     let visited = 0;
@@ -60,11 +68,12 @@ if (args.ranges) {
                 dir.closeSync();
             }
         } else {
-            valid(stat.isFile() && entries.length < args.files);
-            const data = file(path, stat.size, 0, stat.size);
-            entries.push({path, size: stat.size, sha256: createHash("sha256").update(data).digest("hex")});
+            valid(stat.isFile());
+            entries.push(path);
         }
     }
     visit(args.path);
-    process.stdout.write(JSON.stringify(entries));
+    const inventory = JSON.stringify(entries);
+    valid(Buffer.byteLength(inventory) <= args.limit);
+    process.stdout.write(inventory);
 }

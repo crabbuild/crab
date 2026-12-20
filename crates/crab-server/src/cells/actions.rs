@@ -29,6 +29,12 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    // The HTTP API uses UUIDs. The Actions context needs the same identity
+    // as a decimal string, without truncation or another durable counter.
+    pub(crate) fn run_id(self) -> String {
+        self.run.as_u128().to_string()
+    }
+
     pub(super) fn name(self) -> String {
         format!("{}:{}:{}", self.repository, self.run, self.attempt)
     }
@@ -380,7 +386,7 @@ impl Mutation for Apply {
                 return demand(ctx, run.key);
             }
             ctx.put_document(OBSERVED, &changes)?;
-            let plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+            let plan = runtime_plan(ctx, &run)?;
             let Ok(states) = plan.schedule(&changes) else {
                 // Deferred input can make an expression invalid only once a
                 // dependency settles. Do not retry a deterministic error forever.
@@ -494,6 +500,17 @@ impl Read for PrepareStep {
     }
 }
 
+// Load a fresh copy for both step and output evaluation. Never write the
+// attempt-specific values back into the approved definition or its digest.
+fn runtime_plan(ctx: &Transaction<'_>, run: &Run) -> Result<Plan> {
+    let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
+    plan.bind_identity(run.key);
+    if let Some(pull) = &run.pull {
+        plan.bind_pull(pull, &run.commit);
+    }
+    Ok(plan)
+}
+
 impl PrepareStep {
     pub(super) fn instruction(
         self,
@@ -508,11 +525,8 @@ impl PrepareStep {
             return Err(Error::RequestConflict);
         }
         let changes = ctx.document(OBSERVED)?.unwrap_or_default();
-        let mut plan = ctx.document::<Plan>(PLAN)?.ok_or(Error::NotInitialized)?;
-        if let Some(pull) = &input.run.pull {
-            plan.bind_pull(pull, &input.run.commit);
-        }
-        plan.prepare_step(&changes, input.job, input.step, &input.observation)
+        runtime_plan(ctx, &input.run)?
+            .prepare_step(&changes, input.job, input.step, &input.observation)
             .map_err(Error::Invalid)
     }
 }

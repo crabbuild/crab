@@ -24,7 +24,8 @@ function collect(step, ttl = 60000, following = [], source, file_suffixes) {
             source = { commit, chunks: Math.ceil(pack.length / chunk),
                 sha256: source.sha256 ?? createHash("sha256").update(pack).digest("hex") };
         }
-        const first = { step, file_suffixes, id: step?.id, count: following.length + 1, source, log_lines: ["approved"] };
+        const first = { step, file_suffixes, id: step?.id, count: following.length + 1,
+            run_id: "12345", run_attempt: "2", source, log_lines: ["approved"] };
         const input = JSON.stringify({ first, until: Date.now() + ttl, runner: { os: "Linux" } });
         return spawnSync(process.execPath, ["-e", collector, input], {
             env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir },
@@ -106,9 +107,10 @@ test("artifact reads verify file boundaries, omit hidden files and refuse links"
         fs.writeFileSync(join(folder, "note"), "visible");
         fs.writeFileSync(join(folder, ".secret"), "hidden");
         const inspect = args => spawnSync(process.execPath, ["-e", artifactReader,
-            JSON.stringify({ limit: 4096, files: 128, path: "dist", ...args })],
+            JSON.stringify({ limit: 4096, path: "dist", ...args })],
             { env: { TMPDIR: dir }, encoding: "utf8", timeout: 5000 });
-        assert.deepEqual(JSON.parse(inspect({}).stdout), [{ path: "dist/note", size: 7,
+        assert.deepEqual(JSON.parse(inspect({}).stdout), ["dist/note"]);
+        assert.deepEqual(JSON.parse(inspect({ selected: ["dist/note"] }).stdout), [{ path: "dist/note", size: 7,
             sha256: createHash("sha256").update("visible").digest("hex") }]);
         assert.equal(JSON.parse(inspect({ hidden: true }).stdout).length, 2);
         const ranges = [["dist/note", 7, 2, 3]];
@@ -141,7 +143,7 @@ test("download rejects changed bytes, path escapes and reserved directories", ()
     const digest = createHash("sha256").update("bytes").digest("hex");
     const attempt = (name, sha256 = digest) => collect(
         { run: 'printf bytes > "$TMPDIR/artifact-1-0"' }, 60000, [
-            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256 } },
+            { step, artifact: { files: [[name, 0, 5]], chunks: 1, sha256, destination: "." } },
             { step: { run: 'test "$(cat out/file)" = bytes' } },
         ]);
     const ok = attempt("out/file");
@@ -152,6 +154,19 @@ test("download rejects changed bytes, path escapes and reserved directories", ()
     }
     assert.notEqual(attempt("out/file", "0".repeat(64)).status, 0);
 
+});
+
+test("run identity and temporary files are isolated from step overrides and control files", () => {
+    const result = collect({
+        env: { RUNNER_TEMP: "/invalid", GITHUB_RUN_ID: "0", GITHUB_RUN_ATTEMPT: "0" },
+        run: 'test "$GITHUB_RUN_ID" = 12345 && test "$GITHUB_RUN_ATTEMPT" = 2 && ' +
+            'test "$RUNNER_TEMP" = "$TMPDIR/temp" && test ! -e "$RUNNER_TEMP/step-1" && ' +
+            'printf marker > "$RUNNER_TEMP/marker"',
+    }, 60000, [{ step: { run: 'test "$(cat "$RUNNER_TEMP/marker")" = marker && test ! -e marker' } }]);
+    assert.equal(result.status, 0, result.stderr);
+    const final = JSON.parse(result.stdout.trim().split("\n").at(-1));
+    assert.equal(final.failed, false);
+    assert.deepEqual(final.files, {});
 });
 
 test("a skipped step observes an empty workspace", () => {

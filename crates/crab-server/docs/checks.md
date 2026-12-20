@@ -488,8 +488,8 @@ Runtime outputs remain unknown until their producer settles.
 - After expansion, use `strategy.job-index`, `job-total`, `max-parallel`
   and `fail-fast` under the `strategy` context. Step expressions can refer
   to `env` entries, runner properties, `job.status` and `hashFiles`.
-  Their runtime values remain deferred at preview. They cannot select a
-  runner. The internal results path evaluates job outputs using signed
+  Only the isolated Linux profile supplies `runner.temp`. Runtime values
+  cannot select a runner. The internal results path evaluates job outputs using signed
   observations. It accepts up to 32 `hashFiles` patterns against a complete
   workspace digest inventory. The public API accepts no result submissions.
 - Private step preparation uses the captured workflow, matrix leg, settled
@@ -498,6 +498,14 @@ Runtime outputs remain unknown until their producer settles.
   and step order. After failure, steps without an explicit status check
   are skipped. Preparing a step grants no launch authority.
 
+- After admission, `github.run_id` and `github.run_attempt` are strings
+  available in environment values, steps and job outputs. The shell gets
+  the same values as `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`. The run ID
+  is the decimal form of the run UUID. Keep it as text to preserve every
+  digit. Use the UUID for HTTP routes. Attempts start at `1`. Job conditions
+  and concurrency groups cannot depend on these runtime values.
+- `runner.temp` and `RUNNER_TEMP` point to a fresh directory shared by
+  steps in one job. Checkout and `hashFiles` use the workspace.
 - All events expose the top-level `github.workflow` name or file path.
   Manual and push events provide `github.event_name`, `github.ref` and
   `github.ref_name`. Pull request previews supply `github.event_name` and
@@ -785,8 +793,21 @@ locally on an approved executor.
 
 | Action | Supported inputs | Outputs |
 | --- | --- | --- |
-| `actions/upload-artifact@v4` | One workspace-relative file or directory in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
+| `actions/upload-artifact@v4` | One or more file, directory or pattern lines in `path`, optional `name` (default `artifact`) | `artifact-id`, server-relative `artifact-url`, `artifact-digest` |
 | `actions/download-artifact@v4` | One `name` from this attempt, optional destination `path` (default workspace) | `download-path` |
+
+Use paths relative to the workspace or under `${{ runner.temp }}`.
+The [temporary directory example](../tests/actions/artifact-context.yml)
+names the upload with its run ID and attempt and passes that name to
+the next job through a job output. Crab checks names and paths again
+after expanding expressions.
+
+An upload accepts up to 16 pattern lines and 4 KiB of input under one
+root. Use `*` within a path component, `**` as a complete component and
+`!` to exclude a match. Later matches take precedence. For example,
+`dist/**` followed by `!dist/private/**` keeps the paths relative to
+`dist`. Only inclusion lines determine the common directory.
+Downloads take one destination directory.
 
 Uploads skip hidden files unless `include-hidden-files` is true. An empty
 selection defaults to `if-no-files-found: warn`. Use `error` to fail or
@@ -796,8 +817,8 @@ or setting it to 0 selects 30 days.
 Names are immutable within an attempt and limited to 128 bytes. Each
 upload accepts up to 128 regular files and 16 MiB of content. Each attempt
 allows 64 reservations and 1 GiB of ZIPs. Restoring can replace regular
-files in the destination. Globs, links, `.git`, SHA-pinned artifact actions
-and cross-run downloads are outside this profile.
+files in the destination. Character classes, `?`, links, `.git`, SHA-pinned
+artifact actions and cross-run downloads are outside this profile.
 
 #### Execution logs
 

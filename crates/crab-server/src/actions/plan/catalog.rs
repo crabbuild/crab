@@ -35,12 +35,16 @@ pub(super) fn resolve(action: &str) -> Check<(&str, Pin)> {
         }
         static DIGEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             let implementation = concat!(
+                include_str!("artifact.rs"),
                 include_str!("../../cells/application/artifact_transfer.rs"),
                 include_str!("../../cells/application/artifact.cjs"),
                 include_str!("../../cells/shell.cjs"),
                 include_str!("../../cells/action_artifacts.rs"),
             );
-            format!("{:x}", Sha256::digest(implementation))
+            let mut hash = Sha256::new();
+            hash.update(super::runtime::RUNNER_TEMP);
+            hash.update(implementation);
+            format!("{:x}", hash.finalize())
         });
         let pin = Pin::Native {
             implementation_sha256: DIGEST.clone(),

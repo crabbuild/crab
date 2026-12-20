@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+// This fixed path is created inside each fresh Linux sandbox by shell.cjs.
+// It must not depend on an observation or a workflow environment override.
+pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
+
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Observation {

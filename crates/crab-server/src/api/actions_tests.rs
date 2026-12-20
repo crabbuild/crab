@@ -731,6 +731,25 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip() {
+    exercise_artifact_transfer(include_str!("../../tests/actions/artifacts.yml"), |_| {
+        "bundle".into()
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn artifact_context_uses_the_admitted_attempt_and_fresh_runner_temp() {
+    exercise_artifact_transfer(
+        include_str!("../../tests/actions/artifact-context.yml"),
+        |id| format!("bundle-{}-1", id.as_u128()),
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_artifact_transfer(source: &str, expected: fn(uuid::Uuid) -> String) {
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
@@ -739,7 +758,6 @@ async fn artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip
         time::Duration,
     };
     crate::tests::server::init_test_tracing();
-    let source = include_str!("../../tests/actions/artifacts.yml");
     let plan = crate::actions::plan::fixture(source).unwrap();
     assert!(plan.supports_executor());
     let checkout = tempfile::tempdir().unwrap();
@@ -808,7 +826,7 @@ async fn artifact_moves_between_isolated_jobs_and_downloads_as_an_authorized_zip
     };
     assert_eq!(view["artifacts"].as_array().unwrap().len(), 1);
     let record = &view["artifacts"][0];
-    assert_eq!(record["name"], "bundle");
+    assert_eq!(record["name"], expected(id.parse().unwrap()));
     let url = format!(
         "{}{detail}/artifacts/{}",
         h.origin,
