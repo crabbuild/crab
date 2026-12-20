@@ -74,12 +74,12 @@ function inventory(dir, depth, suffixes) {
         while ((entry = stream.readSync())) {
             const file = join(dir, entry.name);
             if (checkedOut && file === ".git" && entry.isDirectory()) continue;
-            requireValid(++count <= 2304 && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
+            requireValid(++count <= (checkedOut ? 8448 : 2304) && !/[\\:\x00-\x1f\ufffd]/.test(file) && entry.name.toLowerCase() !== ".git");
             if (entry.isDirectory()) inventory(file, depth + 1, suffixes);
             else {
                 requireValid(entry.isFile());
                 const path = join(workspace, file);
-                const limit = 20 * 1024 * 1024 - bytes;
+                const limit = (checkedOut ? 52 : 20) * 1024 * 1024 - bytes;
                 // Count every path and byte, even when the next expression
                 // cannot select this file. Never serialize a truncated match.
                 if (suffixes && !suffixes.some(s => file.endsWith(s))) {
@@ -177,13 +177,13 @@ function capture(stream, name, reject) {
     });
 }
 
-async function run(command, args, env, input) {
+async function run(command, args, env) {
     remaining();
     // Give each command its own process group. If the parent or Repository
     // disappears, stop the group locally without waiting for a cancel RPC.
     const child = spawn(command, args, {
         cwd: workspace, env, detached: true,
-        stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
     });
     const stop = () => {
         if (!child.pid) return;
@@ -202,10 +202,6 @@ async function run(command, args, env, input) {
             child.on("close", resolve);
             capture(child.stdout, "stdout", reject);
             capture(child.stderr, "stderr", reject);
-            if (input) {
-                child.stdin.on("error", reject);
-                child.stdin.end(input);
-            }
         });
         requireValid(status !== null && !expired);
         remaining();
@@ -216,23 +212,51 @@ async function run(command, args, env, input) {
     }
 }
 
+// Reclaim each staged chunk while assembling the pack. Until both the
+// delivery digest and Git's own checksum pass, no step can see a checkout.
+function installPack({ chunks, sha256 }) {
+    requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 192);
+    const temp = join(root, "source.pack");
+    const fd = fs.openSync(temp, "wx+");
+    const tail = Buffer.alloc(20);
+    const hash = createHash("sha256");
+    let size = 0;
+    try {
+        for (let i = 0; i < chunks; i++) {
+            remaining();
+            const path = join(process.env.TMPDIR, "pack-" + i);
+            const data = read(path, 128 * 1024);
+            requireValid(data.length > 0 && (i === chunks - 1 || data.length === 128 * 1024));
+            fs.writeFileSync(fd, data);
+            hash.update(data);
+            size += data.length;
+            fs.unlinkSync(path);
+        }
+        requireValid(hash.digest("hex") === sha256 && size >= 32);
+        // The SHA-1 trailer can straddle two chunks. Git indexes this
+        // filename in place without copying the pack again on the overlay.
+        requireValid(fs.readSync(fd, tail, 0, tail.length, size - tail.length) === tail.length);
+    } finally {
+        fs.closeSync(fd);
+    }
+    const path = join(workspace, ".git/objects/pack", "pack-" + tail.toString("hex") + ".pack");
+    fs.renameSync(temp, path);
+    return path;
+}
+
 let bin;
 async function execute(step, index, output, environment) {
     if (step.uses?.startsWith("actions/checkout@")) {
         // A self-contained shallow pack contains only this approved tree.
         // Disable templates, local filters and network fallback.
-        const { commit, chunks, sha256 } = first.source;
-        requireValid(Number.isInteger(chunks) && chunks >= 1 && chunks <= 64);
-        const pack = Buffer.concat(Array.from({length: chunks}, (_, i) =>
-            read(join(process.env.TMPDIR, "pack-" + i), 128 * 1024)));
-        requireValid(createHash("sha256").update(pack).digest("hex") === sha256);
+        const { commit } = first.source;
         requireValid(index === 0 && /^[0-9a-f]{40}$/.test(commit));
-        const git = async (args, input) => requireValid(await run("/usr/bin/git", args, {
+        const git = async args => requireValid(await run("/usr/bin/git", args, {
             ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
             GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",
-        }, input) === 0);
+        }) === 0);
         await git(["init", "--quiet", "--template=", "--object-format=sha1"]);
-        await git(["index-pack", "--stdin"], pack);
+        await git(["index-pack", installPack(first.source)]);
         fs.writeFileSync(join(workspace, ".git/shallow"), commit + "\n");
         await git(["checkout", "--quiet", "--detach", commit]);
         checkedOut = true;

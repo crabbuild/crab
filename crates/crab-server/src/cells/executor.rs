@@ -146,7 +146,7 @@ fn delivery_request(path: &str, bytes: &[u8]) -> Value {
 fn full_checkout_chunk_fits_the_sandbox_message_and_each_linux_argument() {
     use cellar::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
 
-    let request = delivery_request("/tmp/job/pack-63", &vec![0xff; PACK_CHUNK_BYTES]);
+    let request = delivery_request("/tmp/job/pack-191", &vec![0xff; PACK_CHUNK_BYTES]);
     assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_SANDBOX_MESSAGE_BYTES);
     for arg in request["options"]["cmd"].as_array().unwrap() {
         assert!(arg.as_str().unwrap().len() < 128 * 1024);

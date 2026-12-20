@@ -156,14 +156,15 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
     try {
         function git(...args) {
             const result = spawnSync("/usr/bin/git", args, {
-                cwd, maxBuffer: 10 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+                cwd, maxBuffer: 12 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
             });
             assert.equal(result.status, 0, result.stderr.toString());
             return result.stdout;
         }
         git("init", "--object-format=sha1", "--template=", ".");
-        fs.writeFileSync(join(cwd, "payload"), randomBytes(3 * 1024 * 1024));
-        for (let i = 0; i < 1000; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
+        fs.writeFileSync(join(cwd, "payload"), randomBytes(9 * 1024 * 1024));
+        fs.writeFileSync(join(cwd, "compressible"), Buffer.alloc(13 * 1024 * 1024));
+        for (let i = 0; i < 2600; i++) fs.writeFileSync(join(cwd, "file-" + i), String(i));
         for (const value of ["before", "captured"]) {
             fs.writeFileSync(join(cwd, "message"), value);
             git("add", ".");
@@ -171,10 +172,15 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
         }
         const commit = git("rev-parse", "HEAD").toString().trim();
         const pack = git("pack-objects", "--stdout", "--all");
+        assert.ok(pack.length > 8 * 1024 * 1024);
         const checkout = { id: "source", uses: "actions/checkout@v4" };
         const verify = { id: "verify", file_suffixes: ["payload"], step: { run: [
             'test "$(cat message)" = captured',
             'test "$(cat file-999)" = 999',
+            'test "$(cat file-2599)" = 2599',
+            'test "$(wc -c < compressible)" -eq 13631488',
+            'test ! -e "$TMPDIR/pack-0"',
+            'test -z "$(git status --porcelain)"',
             'test "$(git rev-list --count HEAD)" = 1',
             'test -z "$(git remote)"',
             '! git symbolic-ref -q HEAD',

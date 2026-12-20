@@ -714,11 +714,28 @@ jobs:
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
 async fn signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node() {
+    signed_checkout(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the dedicated runsc host and offline images from tests/actions"]
+async fn signed_http_dispatch_streams_a_large_checkout() {
+    signed_checkout(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn signed_checkout(large: bool) {
     use crate::tests::actions::{image, signed};
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
 
     crate::tests::server::init_test_tracing();
+    let (payload_bytes, text_bytes, files, timeout) = if large {
+        (9 * 1024 * 1024, 13 * 1024 * 1024, 2500, 360)
+    } else {
+        (768 * 1024, 2 * 1024 * 1024, 324, 200)
+    };
     let source = r#"on: workflow_dispatch
 permissions: {contents: read}
 jobs:
@@ -733,7 +750,11 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.source.outputs.commit }}"
           test "$(cat message)" = captured
-          test "$(wc -c < payload)" -eq 786432
+          test "$(wc -c < payload)" -eq PAYLOAD_BYTES
+          test "$(wc -c < compressible)" -eq TEXT_BYTES
+          test "$(git ls-files | wc -l)" -eq FILES
+          test ! -e "$TMPDIR/pack-0"
+          test "$(git rev-parse --is-shallow-repository)" = true
           test "$(cat src/sample-320)" = 320
           for i in {1..512}; do echo private; done
           printf "build ready\n"
@@ -754,7 +775,10 @@ jobs:
           test "${{ steps.record.outputs.target }}" = bin
           test "${{ steps.skipped.conclusion }}" = skipped
           test "$FLAG" = ok
-"#;
+"#
+    .replace("PAYLOAD_BYTES", &payload_bytes.to_string())
+    .replace("TEXT_BYTES", &text_bytes.to_string())
+    .replace("FILES", &files.to_string());
     let checkout = tempfile::tempdir().unwrap();
     let path = checkout.path();
     git::success(
@@ -763,21 +787,30 @@ jobs:
     )
     .await;
     std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
-    std::fs::write(path.join(".github/workflows/ci.yml"), source).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), &source).unwrap();
     std::fs::write(path.join("message"), "captured").unwrap();
     // Incompressible data crosses multiple bounded sandbox messages.
-    let mut payload = vec![0; 768 * 1024];
+    let mut payload = vec![0; payload_bytes];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut payload);
     std::fs::write(path.join("payload"), payload).unwrap();
-    std::fs::write(path.join("compressible"), vec![0; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(path.join("compressible"), vec![0; text_bytes]).unwrap();
     std::fs::create_dir(path.join("src")).unwrap();
     for i in 1..=320 {
         std::fs::write(path.join(format!("src/sample-{i}")), i.to_string()).unwrap();
     }
+    if large {
+        for i in 0..136 {
+            let dir = path.join(format!("src/dir-{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            for j in 0..16 {
+                std::fs::write(dir.join(format!("file-{j}")), format!("{i}/{j}")).unwrap();
+            }
+        }
+    }
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "approved"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
-    let plan = crate::actions::plan::fixture(source).unwrap();
+    let plan = crate::actions::plan::fixture(&source).unwrap();
     let keys = tempfile::tempdir().unwrap();
     let dir = keys.path().to_owned();
     let reviewed = commit.clone();
@@ -789,7 +822,7 @@ jobs:
         signed(&dir,&issuer,&key,json!({
             "repository":repo,"owner_epoch":epoch,"commit":reviewed,"plan_digest":plan.digest().unwrap(),
             "image":image("crab-runsc-probe"),"fence_image":image("crab-probe-fence"),
-            "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+240_000
+            "log_lines":["build ready"],"expires_ms":crate::cells::unix_now_ms().unwrap()+(timeout as i64 + 40)*1000
         }))
     }).await;
     let alice = h.login().await;
@@ -826,7 +859,7 @@ jobs:
     let detail = format!("/api/repos/team/private/actions/runs/{id}");
     let mut claimed = false;
     let mut live = None;
-    let result = tokio::time::timeout(Duration::from_secs(200), async {
+    let result = tokio::time::timeout(Duration::from_secs(timeout), async {
         loop {
             let view = h.json(&detail, &alice).await;
             claimed |= view["executor_jobs"]
@@ -927,6 +960,12 @@ jobs:
     assert_eq!(end["eof"], true);
     assert_eq!(view["jobs"][0]["state"], "success");
     assert_eq!(view["run"]["commit"], commit);
+    if large {
+        assert!(costs.gets + costs.heads <= 2048 && costs.lists <= 96);
+        assert!(costs.puts <= 384 && costs.deletes <= 96);
+        assert!(costs.read_bytes <= 96 * 1024 * 1024 && costs.written_bytes <= 4 * 1024 * 1024);
+        return;
+    }
     assert!(
         costs.gets + costs.heads <= 1024
             && costs.lists <= 64

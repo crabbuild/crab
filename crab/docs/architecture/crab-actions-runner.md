@@ -1851,7 +1851,7 @@ command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
 Crab now uses the published 0.2.4 SDK and adapter. The enrolled
-`crab-steps-v5` profile selects one `compute-2` instance with 4 GiB
+`crab-steps-v6` profile selects one `compute-2` instance with 4 GiB
 of capacity. The SDK charges a retained spool against that one slot
 through the last reader. Its encrypted payload is limited to 8 MiB
 and 4,096 frames. Reissue approvals and drain peers before changing
@@ -2211,6 +2211,9 @@ cargo test --locked -p crab-server --lib -- \
 cargo test --locked -p crab-server --lib -- \
   --ignored --exact api::actions::tests::signed_http_dispatch_checks_out_the_pushed_commit_and_runs_node \
   --test-threads=1 --nocapture
+cargo test --locked -p crab-server --lib -- \
+  --ignored --exact api::actions::tests::signed_http_dispatch_streams_a_large_checkout \
+  --test-threads=1 --nocapture
 cargo test --locked -p crab-server --lib -- --ignored --exact \
   api::actions::tests::trusted_branch_runs_two_commits_but_refuses_workflow_changes \
   api::actions::tests::push_runs_without_dispatch_and_recovers_after_a_lost_notification \
@@ -2269,6 +2272,45 @@ warnings. The in-memory Git provider counted 379 GETs (60 ranges),
 97 HEADs, 95 PUTs, 24 LISTs and no DELETEs. It read 2,169,789 bytes
 and wrote 87,064. The guard and language comparison tests passed
 separately on the same Linux ARM64 binary.
+
+The v6 control with 324 files passed in 147.64 seconds on Linux ARM64
+with Cellar 0.2.4 and gVisor. It recorded 28.77 seconds of guest I/O
+stalls and four missing wake-source warnings. The in-memory Git provider
+counted 413 GETs (60 ranges), 111 HEADs, 96 PUTs, 24 LISTs and no DELETEs.
+It read 2,141,594 bytes and wrote 87,268.
+
+The 2,500-file case adds 136 directories and uses 9 MiB of random data
+and 13 MiB of zeros. Its first attempt returned HTTP 503 before a sandbox
+started. Cellar fenced the node after missed lease renewals during
+27.66 seconds of guest I/O stalls in 43.31 seconds. The second attempt
+lasted 57.50 seconds and also returned 503 after a node fence. It left an
+unstarted fence helper and two empty bridges. The operator verified
+the image, ownership labels and immutable IDs before removing them.
+
+On the same disk and binary, the next attempt passed in 183.60 seconds
+with 26.34 seconds of guest I/O stalls. Git counted 554 GETs (164 ranges),
+136 HEADs, 95 PUTs, 22 LISTs and no DELETEs. It read 23,566,570 bytes
+and wrote 300,125. The run logged a deferred Git projection, memory
+shedding and four missing wake-source warnings. The container, cgroup
+and both test bridges were absent after cleanup.
+
+The repeat passed in 194.64 seconds with 45.33 seconds of guest I/O
+stalls. Git counted 575 GETs (177 ranges), 135 HEADs, 96 PUTs, 24 LISTs
+and no DELETEs. It read 23,076,664 bytes and wrote 301,314. Cellar
+logged two ambiguous node lease renewals, two rejections and four
+missing wake-source warnings. Both successful runs restored the initial
+Docker inventory. Both used a 2-CPU, 4 GiB, zero-swap, 1,024-PID cgroup
+on a 3 GiB VM. This verifies the settings only.
+
+These ceilings include branch movement, replay and polling. Ranges
+count toward GETs. The fixture uses local Cell buckets and measures
+in-memory Git traffic only. The trials do not qualify cloud storage costs,
+the maximum checkout size or unattended recovery after a node fence.
+
+| Files | GET + HEAD | LIST | PUT | DELETE | Read | Written |
+| --- | --- | --- | --- | --- | --- | --- |
+| 324 | 1,024 | 64 | 256 | 96 | 16 MiB | 4 MiB |
+| 2,500 | 2,048 | 96 | 384 | 96 | 96 MiB | 4 MiB |
 
 On 2026-12-19 the Linux ARM64 run at `5e7c25760f7` passed with Cellar
 0.2.2 and gVisor in 117.56 seconds. The fixture added 320 nested files,
@@ -2532,17 +2574,24 @@ authority before launch. Only the approved tree reaches the sandbox.
 No repository credential crosses that boundary. Larger trees, nested
 checkouts, machine grants and their revocation remain open.
 
-Bound the transfer to 2,048 entries, 128 directories, 16 directory levels
-and 16 MiB of blobs counted by path. Follow directory cursors in batches
-of 128. Limit each remote Git operation to 512 storage requests, 64 MiB
-fetched and 128 MiB inflated. A successful capture generates at most
-2,050 unique objects and an 8 MiB pack. Check authority before staging
-up to 64 chunks of 128 KiB and again before submission. Each delivery
-fits Cellar's 256 KiB message limit after base64 encoding and splits
-the input across arguments below Linux's per-argument limit. The collector verifies
-the complete pack digest before indexing. After recording submit intent,
-later observations do no Git work. Measure provider requests and replay
-costs before rollout.
+The v6 profile caps the selection at 8,192 entries, 1,024 directories,
+16 directory levels and 48 MiB of blobs counted by path. Read directories
+in pages of 128. Each remote Git operation has a budget of 32,768 logical
+objects, 512 storage requests, 64 MiB fetched and 128 MiB inflated.
+The resulting shallow pack contains at most 8,194 unique objects and
+occupies at most 24 MiB.
+
+The parent streams up to 192 chunks of 128 KiB from the verified temporary
+pack. Each delivery fits Cellar's 256 KiB envelope after base64 encoding
+and splits input across arguments below Linux's per-argument limit.
+Recheck the grant before every eight chunks, after staging and after arming
+the host. At most four signed renewals can cover staging. Each requires
+a confirmed write and at most 30 seconds left on a live lease. A lost
+reply cannot reset the Repository sequence. The collector removes each
+chunk as it writes the pack, verifies the delivery digest and asks Git
+to index the file in place. The 128 MiB overlay must also hold the
+worktree, block rounding, index and job outputs. After recording submit
+intent, later observations do no Git work.
 
 The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree

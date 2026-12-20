@@ -2,16 +2,18 @@
 use super::{Error, Result, actions::Run};
 use crate::server::Server;
 use crab_remote_git::{
-    DirectoryMetadata, EntryKind, GitPath, OperationContext, OperationKind, PageRequest,
-    RemoteGitRepository, RepositoryOptions,
+    DirectoryMetadata, EntryKind, GeneratedPack, GitPath, OperationContext, OperationKind,
+    PageRequest, RemoteGitRepository, RepositoryOptions,
 };
 use gix_hash::ObjectId;
 use std::collections::BTreeSet;
 
-const ENTRY_LIMIT: usize = 2048;
-const DIRECTORY_LIMIT: usize = 128;
-const BLOB_LIMIT: u64 = 16 * 1024 * 1024;
-const PACK_LIMIT: u64 = 8 * 1024 * 1024;
+// Reserve room on the 128 MiB overlay for block rounding, the Git index
+// and step outputs. The guest releases each staged chunk as it is copied.
+const ENTRY_LIMIT: usize = 8192;
+const DIRECTORY_LIMIT: usize = 1024;
+const BLOB_LIMIT: u64 = 48 * 1024 * 1024;
+const PACK_LIMIT: u64 = 24 * 1024 * 1024;
 
 async fn select(
     git: &RemoteGitRepository,
@@ -72,7 +74,7 @@ async fn select(
     Ok(Some(objects.into_iter().collect()))
 }
 
-pub(super) async fn pack(server: &Server, run: &Run) -> Result<Vec<u8>> {
+pub(super) async fn pack(server: &Server, run: &Run) -> Result<GeneratedPack> {
     let repo = server
         .repositories
         .by_id(run.key.repository)
@@ -86,6 +88,7 @@ pub(super) async fn pack(server: &Server, run: &Run) -> Result<Vec<u8>> {
         let options = RepositoryOptions::new(
             Default::default(),
             crab_remote_git::OperationLimits {
+                max_logical_objects: 32_768,
                 max_storage_requests: 512,
                 max_fetched_bytes: 64 * 1024 * 1024,
                 max_inflated_bytes: 128 * 1024 * 1024,
@@ -114,7 +117,7 @@ pub(super) async fn pack(server: &Server, run: &Run) -> Result<Vec<u8>> {
         if pack.size() > PACK_LIMIT || pack.object_count() as usize != objects.len() {
             return Err(Error::Invalid("Unsupported Actions checkout pack"));
         }
-        tokio::fs::read(pack.path()).await.map_err(Error::sdk)
+        Ok(pack)
     }
     .await;
     permit.release().await;

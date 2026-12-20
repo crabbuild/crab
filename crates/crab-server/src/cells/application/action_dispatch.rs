@@ -13,6 +13,7 @@ use crate::cells::{
 use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFailureKind};
 use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 async fn authority(
     context: &Context,
@@ -116,6 +117,70 @@ async fn heartbeat(
     Ok(true)
 }
 
+async fn stage_checkout(
+    context: &Context,
+    host: &Enrollment,
+    permit: &ExecutorPermit,
+    mut lease: Lease,
+) -> Result<(Value, Lease)> {
+    let Evidence::Catalog(child) = &permit.evidence else {
+        return Err(Error::RequestConflict);
+    };
+    let assignment = &permit.assignment;
+    let server = host
+        .server
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Unavailable)?;
+    let pack = checkout::pack(&server, &assignment.run).await?;
+    let mut file = tokio::fs::File::open(pack.path())
+        .await
+        .map_err(Error::sdk)?;
+    let mut buffer = vec![0; executor::PACK_CHUNK_BYTES];
+    let mut digest = Sha256::new();
+    let mut remaining = pack.size();
+    let mut chunks = 0_usize;
+    while remaining > 0 {
+        // Bound unobserved revocation to eight writes. Until submit, the
+        // trusted writer can replace a numbered slot after an uncertain reply.
+        if chunks.is_multiple_of(8)
+            && authority(context, assignment).await? != Some((permit.evidence.clone(), lease))
+        {
+            return Err(Error::RequestConflict);
+        }
+        let size = remaining.min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..size];
+        file.read_exact(bytes).await.map_err(Error::sdk)?;
+        if lease.until <= unix_now_ms()? {
+            return Err(Error::RequestConflict);
+        }
+        let path = format!("/tmp/job/pack-{chunks}");
+        executor::publish(context, child, &path, bytes)
+            .await
+            .map_err(Error::sdk)?;
+        digest.update(bytes);
+        remaining -= size as u64;
+        chunks += 1;
+        // Renew only after a confirmed write. The durable sequence limits
+        // retries across owner loss. No workload can run until the host arms.
+        if lease.sequence < 4
+            && lease.until < lease.deadline
+            && lease.until <= unix_now_ms()? + LEASE_MS / 2
+        {
+            lease.until = report(context, host, permit, lease, None)
+                .await?
+                .ok_or(Error::RequestConflict)?;
+            lease.sequence += 1;
+        }
+    }
+    let source = serde_json::json!({
+        "commit": assignment.run.commit,
+        "chunks": chunks,
+        "sha256": format!("{:x}", digest.finalize()),
+    });
+    Ok((source, lease))
+}
+
 pub(super) async fn drive(
     context: &Context,
     host: &Enrollment,
@@ -179,7 +244,7 @@ pub(super) async fn drive(
         )
         .await
     };
-    let (evidence, lease) = match authority(context, &assignment).await? {
+    let (evidence, mut lease) = match authority(context, &assignment).await? {
         None => {
             // Do not cross the create gate on a replayed or uncertain claim.
             if let Receipt::Reserve(_) = record(Evidence::Open).await? {
@@ -189,7 +254,6 @@ pub(super) async fn drive(
         }
         Some(claim) => claim,
     };
-    let until = lease.until;
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
@@ -203,7 +267,7 @@ pub(super) async fn drive(
                 })
                 .map_err(Error::sdk)?;
             storage.sync().await.map_err(Error::sdk)?;
-            if until <= unix_now_ms()? {
+            if lease.until <= unix_now_ms()? {
                 return Ok(());
             }
             let child = match executor::open(context, &name).await {
@@ -229,7 +293,7 @@ pub(super) async fn drive(
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready => child,
         _ => return Ok(()),
     };
-    if until <= unix_now_ms()? {
+    if lease.until <= unix_now_ms()? {
         return Ok(());
     }
     let permit = ExecutorPermit {
@@ -248,34 +312,13 @@ pub(super) async fn drive(
         .is_some_and(|s| s.starts_with("actions/checkout@"))
         && !submitted
     {
-        let server = host
-            .server
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(Error::Unavailable)?;
-        let pack = Box::pin(checkout::pack(&server, run)).await?;
-        if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || until <= unix_now_ms()?
-        {
-            return Ok(());
-        }
-        // Batch the transfer into at most 64 sandbox calls. Numbered
-        // chunks are replaceable until the single managed command starts.
-        let chunks = pack.chunks(executor::PACK_CHUNK_BYTES);
-        step["source"] = serde_json::json!({"commit":run.commit,"chunks":chunks.len(),"sha256":format!("{:x}",Sha256::digest(&pack))});
-        for (index, bytes) in chunks.enumerate() {
-            if until <= unix_now_ms()? {
-                return Ok(());
-            }
-            let path = format!("/tmp/job/pack-{index}");
-            executor::publish(context, &child, &path, bytes)
-                .await
-                .map_err(Error::sdk)?;
-        }
+        let (source, renewed) = Box::pin(stage_checkout(context, host, &permit, lease)).await?;
+        step["source"] = source;
+        lease = renewed;
         // A transfer may outlive the grant or ownership epoch. The signed
         // attempt binds the Git commit, not a particular pack encoding.
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || until <= unix_now_ms()?
+            || lease.until <= unix_now_ms()?
         {
             return Ok(());
         }
@@ -283,14 +326,14 @@ pub(super) async fn drive(
     if !submitted {
         // A lost submit reply must never leave an unguarded command. Arm
         // the child host before crossing the managed execution boundary.
-        deliver_lease(context, host, &child, until).await?;
+        deliver_lease(context, host, &child, lease.until).await?;
         if authority(context, &assignment).await? != Some((Evidence::Catalog(child.clone()), lease))
-            || until <= unix_now_ms()?
+            || lease.until <= unix_now_ms()?
         {
             return Ok(());
         }
     }
-    let cmd = executor::command(step, runner.clone(), until);
+    let cmd = executor::command(step, runner.clone(), lease.until);
     let Some(mut progress) = executor::advance(context, child.clone(), &assignment.manifest, cmd)
         .await
         .map_err(Error::sdk)?
@@ -341,7 +384,7 @@ pub(super) async fn drive(
         if progress.terminated
             || authority(context, &assignment).await?
                 != Some((Evidence::Catalog(child.clone()), lease))
-            || until <= unix_now_ms()?
+            || lease.until <= unix_now_ms()?
         {
             return Ok(());
         }

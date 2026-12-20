@@ -731,8 +731,8 @@ operator authorize a specific commit and expanded plan for up to eight
 steps per job. An authorized submission returns `execution_enabled: true`.
 Each job starts with an empty workspace. A first `actions/checkout@v4`
 step can populate it with a shallow checkout from Crab with at most
-2,048 entries (including up to 128 directories), 16 directory levels,
-16 MiB of blobs and an 8 MiB pack. The collector still limits each
+8,192 entries (including up to 1,024 directories), 16 directory levels,
+48 MiB of blobs and a 24 MiB pack. The collector still limits each
 observation to 160 candidate hashes. See the
 [workspace limits](../CELLAR.md#actions-executor-enrollment).
 `actions/setup-node@v4` can select Node 22 from the enrolled image.

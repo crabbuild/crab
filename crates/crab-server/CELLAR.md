@@ -188,7 +188,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v5` |
+   | `profile` | `crab-steps-v6` |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
@@ -271,11 +271,12 @@ or removing the profile. Never give a job the Docker socket or host keys.
 
 The ActionRun alarm drives one granted job at a time. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
-The `crab-steps-v5` profile runs up to eight steps in a shared workspace.
-Use fresh development Cells. The repository ledger now records the
-terminal status in place of a boolean. Review and sign a new approval
-before enabling the new resource profile. Provision capacity for one
-`compute-2` sandbox (2 vCPUs, 4 GiB) plus the host, daemon and server.
+The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
+Use fresh development Cells. Drain peers and sign a new approval before
+enabling v6. It increases checkout limits and allows bounded renewal
+during staging. Earlier approvals cannot enable these changes.
+Provision capacity for one `compute-2` sandbox (2 vCPUs, 4 GiB)
+plus the host, daemon and server.
 Cellar reserves one output spool per host slot. Unread output can
 therefore block another command even after container exit. The enrolled
 engine has one slot. The standalone `basic` pressure probe has its own
@@ -294,24 +295,32 @@ against an adversarial workflow.
   the approved commit as a detached, shallow Git checkout. The server
   produces a pack from the retained commit and its tree. No remote,
   credentials or other history are installed. The native checkout
-  supports 2,048 tree entries including up to 128 directories, 16
-  directory levels, 16 MiB of blob content and an 8 MiB pack. Repeated
-  files count at every path. The sandbox verifies the SHA-256
-  of the reassembled chunks before Git indexes the pack. Only regular
-  files and directories qualify. It does not hydrate LFS or Xet pointers.
+  allows 8,192 tree entries including up to 1,024 directories, 16
+  directory levels, 48 MiB of blob content and a 24 MiB pack. Repeated
+  files count at every path. The sandbox releases each staged chunk
+  as it assembles the pack, verifies SHA-256 and indexes it in place.
+  Only regular files and directories qualify. Checkout leaves LFS and
+  Xet pointers intact.
 - `actions/setup-node@v4` with `node-version: 22` runs the installed
   JavaScript action offline. The next shell uses its selected Node binary.
 - Checkout path overrides, later checkouts and working directory overrides
   are outside this profile. Other catalog revisions are subject to the
   same planner checks as manual admission.
 
-Opening and collection count toward the 60-second lease. With at most
-30 seconds left, the parent checks that the managed execution is running
-and uncancelled. It signs the next sequence, waits for the Repository
-to commit the expiry, then delivers that signed expiry to the matching
-sandbox. A retry reads the committed sequence and resends any unconfirmed
-expiry. Renewal cannot extend the original job, queue, run or approval
-deadlines. A missing submit reply alone cannot authorize renewal.
+Opening, checkout and collection count toward the 60-second lease.
+During staging the parent rechecks authority before every eight chunks
+and before launch. With at most 30 seconds left it can renew after a
+confirmed chunk write, up to four times across retries. A stalled or
+disconnected writer cannot renew. Only the fixed staging helper runs
+before the host guard is armed.
+
+After submission, renewal with at most 30 seconds left requires the
+parent to observe a running, uncancelled execution. It signs the next
+sequence, waits for the Repository to commit the expiry, then delivers
+that signed expiry to the matching sandbox. A retry reads the committed
+sequence and resends any unconfirmed expiry. Renewal cannot extend the
+original job, queue, run or approval deadlines. A missing submit reply
+alone cannot authorize renewal.
 
 The collector checks its local deadline every 200 ms during a command.
 It uses the later of wall time and startup wall time plus monotonic elapsed
@@ -358,10 +367,12 @@ Other lines become `[redacted]`. Keep secrets out of the job, including
 approved literals. The observed line order and counts remain visible.
 Use only non-secret single-line
 `NAME=value` entries in `GITHUB_OUTPUT` and `GITHUB_ENV`. The collector
-counts up to 2,304 workspace entries, 16 directory levels and 20 MiB
-of regular files, including generated files. For each observation it
-hashes up to 160 files and sends at most 32 KiB. Static `hashFiles`
-patterns narrow hashing to possible filename suffixes. Dynamic patterns
+counts all workspace entries and regular file bytes, including generated
+files. After checkout the limits are 8,448 entries and 52 MiB. Without
+checkout the limits are 2,304 entries and 20 MiB. Both allow 16 directory
+levels. Each observation hashes up to 160 files and sends at most
+32 KiB. Static `hashFiles` patterns narrow hashing to possible filename
+suffixes. Dynamic patterns
 and globs without a literal suffix need the full inventory. A step with
 no downstream file query still checks paths and sizes. Step outcomes,
 environment, runner and outputs together must fit 2 KiB. Job outputs
