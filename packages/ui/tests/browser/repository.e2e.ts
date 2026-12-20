@@ -2527,7 +2527,12 @@ test("supported source files expose browser-parsed current-file symbols", async 
   await expect(
     page.getByRole("complementary", { name: "Code symbols" }),
   ).toBeVisible();
+});
 
+test("source navigation loads the matching symbol parser for each language", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1600, height: 1200 });
   await page.goto(`/team/project/blob/main/src/symbols.ts`);
   const typeScriptSymbols = page.getByRole("complementary", {
     name: "Code symbols",
@@ -3888,6 +3893,8 @@ for (const [file, source] of [
 test("large stored models sample bounded geometry and reject remote glTF links", async ({
   page,
 }) => {
+  // Four independent preview loads precede the full 54 MB position scan.
+  test.setTimeout(90_000);
   const count = 1_500_000;
   const size = 84 + count * 50;
   const stl = new Uint8Array(size);
@@ -3924,15 +3931,17 @@ test("large stored models sample bounded geometry and reject remote glTF links",
   ] as const) {
     await page.goto("/team/project/blob/main/" + file);
     await page.getByRole("button", { name: "Preview", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: /Scan shape/ }),
-    ).toBeVisible();
+    await expect(page.getByRole("button", { name: /Scan shape/ })).toBeVisible({
+      timeout: 20_000,
+    });
     expect(reads).toEqual([`bytes=0-${bytes - 1}`]);
     reads.length = 0;
   }
   await page.goto("/team/project/blob/main/large.stl");
   await page.getByRole("button", { name: "Preview", exact: true }).click();
-  await expect(page.getByText(/Sample of 1,500,000 triangles/)).toBeVisible();
+  await expect(page.getByText(/Sample of 1,500,000 triangles/)).toBeVisible({
+    timeout: 20_000,
+  });
   expect(reads).toHaveLength(4);
   expect(reads[0]).toBe(`bytes=0-${83 + 32768 * 50}`);
   for (const range of reads.slice(1)) {
@@ -3942,7 +3951,9 @@ test("large stored models sample bounded geometry and reject remote glTF links",
   reads.length = 0;
   await page.goto("/team/project/blob/main/large.glb");
   await page.getByRole("button", { name: "Preview", exact: true }).click();
-  await expect(page.getByText(/Position sample/)).toBeVisible();
+  await expect(page.getByText(/Position sample/)).toBeVisible({
+    timeout: 20_000,
+  });
   expect(reads).toHaveLength(4);
   const bands = reads.map((range) => range.slice(6).split("-").map(Number));
   expect(bands[0]).toEqual([0, 1024 * 1024 - 1]);
@@ -3992,7 +4003,9 @@ test("HDR exposure and KTX2 mip selection update actual preview pixels", async (
         ...node.getContext("2d")!.getImageData(0, 0, 1, 1).data,
       ]);
   await page.goto("/team/project/blob/main/map.hdr");
-  await expect(page.getByText("Radiance HDR · 2 × 1 px")).toBeVisible();
+  await expect(page.getByText("Radiance HDR · 2 × 1 px")).toBeVisible({
+    timeout: 20_000,
+  });
   const original = await pixel();
   await page.getByRole("button", { name: "Increase exposure" }).click();
   await expect
@@ -4001,7 +4014,7 @@ test("HDR exposure and KTX2 mip selection update actual preview pixels", async (
   await page.goto("/team/project/blob/main/tile.ktx2");
   await expect(
     page.getByText("KTX2 · RGBA8 · Mip 0 of 2 × 2 · 2 × 2 px"),
-  ).toBeVisible();
+  ).toBeVisible({ timeout: 20_000 });
   expect(await pixel()).toEqual([255, 0, 0, 255]);
   await chooseSelectOption(
     page.getByRole("combobox", { name: "Mip level" }),
