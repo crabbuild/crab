@@ -179,8 +179,9 @@ struct RetryablePushContext<'a> {
     integration: Option<PushIntegrationSummary>,
 }
 
+/// Named Git destination resolved for direct publication.
 #[derive(Debug)]
-pub(crate) struct PushTarget {
+pub struct PushTarget {
     pub(crate) remote: String,
     pub(crate) url: String,
     pub(crate) parsed_url: CrabUrl,
@@ -204,6 +205,57 @@ struct PushIntegrationSummary {
     retry_stages: BTreeMap<String, u32>,
 }
 
+impl PushTarget {
+    /// Pin a single unambiguous direct URL before loading project environment.
+    /// Let Git resolve default destinations, push overrides and URL rewrites.
+    pub fn direct(args: &PushArgs) -> Option<Self> {
+        let name = args.remote.as_deref()?;
+        if args.stdin.is_some()
+            || name.is_empty()
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return None;
+        }
+        // Read the effective config once, including Git's includes and command
+        // scope. Never expose unrelated remote URLs in a diagnostic.
+        let pattern = format!(r"^(remote\.{name}\.(url|pushurl)$|url\.)");
+        let output = Command::new("git")
+            .args(["config", "--null", "--get-regexp", &pattern])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Self::from_config(name, &output.stdout)
+    }
+
+    fn from_config(name: &str, config: &[u8]) -> Option<Self> {
+        let record = std::str::from_utf8(config).ok()?.strip_suffix('\0')?;
+        let (key, url) = record.split_once('\n')?;
+        if key != format!("remote.{name}.url")
+            || !url.starts_with("crab://")
+            || url.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self {
+            remote: name.to_owned(),
+            url: url.to_owned(),
+            parsed_url: CrabUrl::parse(url).ok()?,
+        })
+    }
+
+    /// Publish to the exact URL selected during dispatch.
+    pub async fn run(self, args: &PushArgs, cancel: &CancellationToken) -> Result<()> {
+        execute_push(args, cancel, true, None, None, Some(self))
+            .await
+            .map(|_| ())
+    }
+}
+
 /// Entry point for `crab push`, following the existing subcommand pattern.
 ///
 /// Resolves the remote, validates the URL, opens staging, resolves refspecs,
@@ -212,7 +264,7 @@ pub async fn run_push(args: &PushArgs, cancel: &CancellationToken) -> Result<()>
     if let Some(branch) = &args.stdin {
         return stream::run(args.remote.as_deref(), branch, cancel).await;
     }
-    execute_push(args, cancel, true, None, None)
+    execute_push(args, cancel, true, None, None, None)
         .await
         .map(|_| ())
 }
@@ -222,7 +274,7 @@ pub(crate) async fn run_push_without_terminal_output(
     args: &PushArgs,
     cancel: &CancellationToken,
 ) -> Result<PushSummaryPayload> {
-    execute_push(args, cancel, false, None, None).await
+    execute_push(args, cancel, false, None, None, None).await
 }
 
 /// Run push for an explicit worktree without changing process-global cwd.
@@ -231,7 +283,7 @@ pub(crate) async fn run_push_without_terminal_output_in(
     args: &PushArgs,
     cancel: &CancellationToken,
 ) -> Result<PushSummaryPayload> {
-    execute_push(args, cancel, false, Some(repo_root), None).await
+    execute_push(args, cancel, false, Some(repo_root), None, None).await
 }
 
 async fn execute_push(
@@ -240,14 +292,20 @@ async fn execute_push(
     emit_terminal: bool,
     repo_root: Option<&Path>,
     expected_refs: Option<&BTreeMap<String, Option<String>>>,
+    mut selected: Option<PushTarget>,
 ) -> Result<PushSummaryPayload> {
     let mode = OutputMode::from_flags(args.json, args.jsonl);
     let mut retry_attempts = 0u32;
     let mut retry_stages = BTreeMap::new();
 
     loop {
+        let target = match selected.take() {
+            Some(target) => target,
+            None => resolve_push_target(args.remote.as_deref())?,
+        };
         match run_push_once(
             args,
+            target,
             cancel,
             retry_attempts,
             &retry_stages,
@@ -435,11 +493,12 @@ pub(crate) async fn run_push_prepared_refspecs(
         json: true,
         jsonl: false,
     };
-    execute_push(&args, cancel, false, None, expected_refs.as_ref()).await
+    execute_push(&args, cancel, false, None, expected_refs.as_ref(), None).await
 }
 
 async fn run_push_once(
     args: &PushArgs,
+    target: PushTarget,
     cancel: &CancellationToken,
     integration_retries: u32,
     integration_retry_stages: &BTreeMap<String, u32>,
@@ -461,7 +520,6 @@ async fn run_push_once(
             Ok(context.main_worktree_root.clone())
         })?;
 
-    let target = resolve_push_target(args.remote.as_deref())?;
     let remote_name = target.remote;
     let remote_url = target.url;
     let parsed_url = target.parsed_url;

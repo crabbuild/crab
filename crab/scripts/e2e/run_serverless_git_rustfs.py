@@ -209,14 +209,29 @@ def round_trip(root, env):
         upstream = env["AWS_ENDPOINT_URL"]
         env.update(AWS_ENDPOINT_URL=meter.url, AWS_ENDPOINT_URL_S3=meter.url)
         run("git", "config", "--local", "crab.directRefGrants", "true", cwd=writer)
+        # An effective push rewrite must force Git's complete URL check,
+        # before a dry run can claim it would publish to the original URL.
+        for key, value in (("remote.origin.pushurl", "crab://crab-test/other"),
+                           ("url.crab://crab-test/elsewhere.pushInsteadOf", remote)):
+            override = dict(env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
+            rejected = subprocess.run(["crab", "push", "--dry-run", "origin", "main"],
+                                      cwd=writer, env=override, capture_output=True, timeout=20)
+            assert rejected.returncode and b"single unchanged Git push URL" in rejected.stderr, key
+        trace = root / "push-events.jsonl"
         for change in ("register", "advance"):
             (writer / "note").write_text(change)
             run("git", "commit", "-am", change, cwd=writer)
             before = meter.snapshot()["requests"]
+            if change == "advance":
+                env["GIT_TRACE2_EVENT"] = str(trace)
             run("crab", "push", "origin", "main", cwd=writer)
         assert meter.snapshot()["requests"] - before == 4, meter.snapshot()
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+        assert commands == ["config"], commands
     finally:
         env.update(AWS_ENDPOINT_URL=upstream, AWS_ENDPOINT_URL_S3=upstream)
+        env.pop("GIT_TRACE2_EVENT", None)
         meter.close()
     tip = run("git", "rev-parse", "HEAD", cwd=writer).strip()
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip

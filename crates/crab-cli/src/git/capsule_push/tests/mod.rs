@@ -2541,3 +2541,66 @@ async fn exercise_direct_pushes(stream: bool, grants: bool) {
     .unwrap();
     assert_eq!(view.refs()[dst], winner.src);
 }
+
+#[test]
+fn small_pack_matches_git_for_nested_changes_and_duplicate_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let first = commit(repo, "initial");
+    std::fs::create_dir(repo.join("nested")).unwrap();
+    for path in ["nested/file", "second"] {
+        std::fs::write(repo.join(path), "shared").unwrap();
+    }
+    git(repo, &["add", "nested", "second"]);
+    let second = commit(repo, "next");
+    let change = RefUpdate {
+        ref_name: "refs/heads/main".into(),
+        old_sha: Some(first.clone()),
+        new_sha: second.clone(),
+        force: false,
+    };
+    let cancel = CancellationToken::new();
+    let build = |limit| {
+        let mut objects = Some(small_pack::Objects::default());
+        let candidates = incoming_native_candidates(
+            &repo.join(".git"),
+            std::slice::from_ref(&change),
+            std::slice::from_ref(&first),
+            &cancel,
+            &mut objects,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(candidates.is_empty());
+        objects.unwrap().prepare(limit, &cancel).unwrap()
+    };
+    assert!(build(32).is_none());
+    let prepared = build(0).unwrap();
+    let pack = &prepared.packs[0];
+    std::fs::write(repo.join("output.pack"), pack.pack_bytes()).unwrap();
+    std::fs::write(repo.join("output.idx"), pack.index_bytes()).unwrap();
+    std::fs::write(repo.join("output.rev"), pack.reverse_index_bytes()).unwrap();
+    git(repo, &["verify-pack", "output.idx"]);
+    let expected = git(
+        repo,
+        &[
+            "rev-list",
+            "--objects",
+            "--no-object-names",
+            &second,
+            &format!("^{first}"),
+        ],
+    );
+    assert_eq!(
+        prepared
+            .visibility_objects
+            .unwrap()
+            .into_iter()
+            .map(|oid| oid.to_string())
+            .collect::<BTreeSet<_>>(),
+        expected.lines().map(str::to_owned).collect()
+    );
+}

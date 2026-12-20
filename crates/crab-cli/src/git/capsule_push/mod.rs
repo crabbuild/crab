@@ -25,6 +25,7 @@ use crate::git::push::{
 use crate::git::remote_helper::PushSpec;
 
 mod shared_visibility;
+mod small_pack;
 
 const LOCAL_OBJECT_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
 // A global pass rereads all captured refs. Amortize it across four ordinary
@@ -698,23 +699,36 @@ async fn run_inner(
         .map_err(std::io::Error::other)?
         .map(|oids| oids.into_iter().collect::<Vec<_>>())
         .unwrap_or_default();
-    let candidates = if shallow.is_empty() {
+    let (candidates, small_pack) = if shallow.is_empty() {
+        let direct = config.direct_ref_grants && pin.is_some() && fast_forward_refs.len() == 1;
+        let limit = config.receive_max_input_size;
         let candidate_git_dir = common_git_dir.clone();
         let candidate_updates = updates.clone();
         let candidate_excluded = excluded_tips.clone().unwrap_or_default();
         let candidate_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            incoming_native_candidates(
+            let mut objects = direct.then(small_pack::Objects::default);
+            let pointers = incoming_native_candidates(
                 &candidate_git_dir,
                 &candidate_updates,
                 &candidate_excluded,
                 &candidate_cancel,
-            )
+                &mut objects,
+            )?;
+            // A partial probe proves nothing about the closure or its pointers.
+            let pack = if pointers.as_ref().is_some_and(BTreeMap::is_empty)
+                && let Some(objects) = objects
+            {
+                objects.prepare(limit, &candidate_cancel)?
+            } else {
+                None
+            };
+            Ok::<_, CrabError>((pointers, pack))
         })
         .await
         .map_err(std::io::Error::other)??
     } else {
-        None
+        (None, None)
     };
     let (literals, admitted) = if candidates.as_ref().is_some_and(BTreeMap::is_empty) {
         (BTreeMap::new(), BTreeSet::new())
@@ -788,15 +802,19 @@ async fn run_inner(
     })
     .await
     .map_err(std::io::Error::other)??;
-    let prepared = prepare_git_packs(
-        &common_git_dir,
-        &pack_refs,
-        excluded_tips.as_deref(),
-        &updates,
-        config.receive_max_input_size,
-        &literals,
-    )
-    .await?;
+    let prepared = if let Some(pack) = small_pack {
+        pack
+    } else {
+        prepare_git_packs(
+            &common_git_dir,
+            &pack_refs,
+            excluded_tips.as_deref(),
+            &updates,
+            config.receive_max_input_size,
+            &literals,
+        )
+        .await?
+    };
     if let Some(progress) = &config.progress {
         let bytes = prepared.pointers.iter().map(|pointer| pointer.size).sum();
         progress.set_pack_totals(prepared.pointers.len() as u64, bytes);
@@ -1972,6 +1990,7 @@ fn incoming_native_candidates(
     updates: &[RefUpdate],
     excluded: &[String],
     cancel: &CancellationToken,
+    objects: &mut Option<small_pack::Objects>,
 ) -> Result<Option<BTreeMap<String, u64>>> {
     if updates.is_empty() {
         return Ok(Some(BTreeMap::new()));
@@ -2002,8 +2021,15 @@ fn incoming_native_candidates(
         && let Ok(commit) = gix_object::CommitRef::from_bytes(child.data, gix_hash::Kind::Sha1)
         && commit.parents().eq([parent])
     {
+        if update.force
+            || update.old_sha.as_ref() != Some(excluded)
+            || !update.ref_name.starts_with("refs/heads/")
+        {
+            *objects = None;
+        }
         vec![oid]
     } else {
+        *objects = None;
         // A tag naming a tree or blob does not peel to a commit; Git's refusal
         // sends that push to catalog capture, as it has no first parent to compare.
         let revisions = updates
@@ -2019,7 +2045,7 @@ fn incoming_native_candidates(
             .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
             .collect::<std::io::Result<Vec<_>>>()?
     };
-    let introduced = crab_git::pointer_intent::introduced_pointer_blobs(
+    let introduced = crab_git::pointer_intent::visit_introduced_objects(
         &commits,
         crab_git::receive_plan::GraphLimits {
             max_ref_updates: updates.len(),
@@ -2046,6 +2072,13 @@ fn incoming_native_candidates(
             }))
         },
         || cancel.is_cancelled(),
+        |oid, object| {
+            if let Some(pack) = objects
+                && !pack.insert(oid, object)
+            {
+                *objects = None;
+            }
+        },
     );
     match introduced {
         Ok(pointers) => Ok(Some(

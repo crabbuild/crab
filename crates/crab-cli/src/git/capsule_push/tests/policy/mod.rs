@@ -930,6 +930,7 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
         }],
         std::slice::from_ref(&old),
         &CancellationToken::new(),
+        &mut None,
     )
     .unwrap()
     .unwrap();
@@ -1026,6 +1027,7 @@ async fn pointer_free_changes_need_no_literal_candidates_over_literal_history() 
             std::slice::from_ref(&update),
             excluded,
             &CancellationToken::new(),
+            &mut None,
         )
         .unwrap()
         .unwrap()
@@ -1086,6 +1088,7 @@ fn candidate_probe_defers_oversized_or_parentless_tips_to_catalog_capture() {
             &[update],
             std::slice::from_ref(&base),
             &CancellationToken::new(),
+            &mut None,
         );
         assert_eq!(candidates.unwrap(), None);
     }

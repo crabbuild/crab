@@ -62,7 +62,13 @@ crab push origin main
 The first eligible fast-forward registers the branch. Later Git-only pushes
 can use two reads and two writes, including a verified capsule upload.
 Registration, compaction, shared files, retries and missing checksum receipts
-can cost more. After a sweep or handoff the writer registers again.
+can cost more.
+
+For an explicit remote with a single unchanged URL, the CLI reads the
+effective Git configuration once. Small single-parent updates can reuse
+the verified object walk to build and index the pack in memory. The limit
+is 64 objects and 64 KiB of input and output each. Merges, shallow history,
+pointer updates and larger packs use the full Git path. After a sweep or handoff the writer registers again.
 
 To stop creating grants, unset the setting in each writer. Existing grants
 remain until an upgraded exclusive sweep or handoff revokes them. Keep
