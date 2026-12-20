@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -838,7 +838,7 @@ pub struct CommittedActivations(tokio::sync::watch::Sender<Option<Selection>>);
 
 struct Selection {
     layout: StoreLayout<Store>,
-    entries: BTreeMap<String, Arc<OnceLock<super::CapsuleTransactionRecord>>>,
+    entries: BTreeMap<String, Arc<tokio::sync::Mutex<Option<super::CapsuleTransactionRecord>>>>,
 }
 
 impl Selection {
@@ -1187,7 +1187,14 @@ async fn resolve_referenced_activations_inner(
                 .filter(|selection| selection.matches(router))
                 .and_then(|selection| selection.entries.get(&activation_id).cloned())
         });
-        let record = if let Some(record) = slot.as_ref().and_then(|slot| slot.get()) {
+        // Advertisements and validations can race the first origin read.
+        // Serialize only this activation. A cancelled or preparing read leaves
+        // the slot empty so the next reader consults storage again.
+        let mut slot = match &slot {
+            Some(slot) => Some(slot.lock().await),
+            None => None,
+        };
+        let record = if let Some(record) = slot.as_deref().and_then(Option::as_ref) {
             record.clone()
         } else {
             let (body, _) = router
@@ -1225,8 +1232,8 @@ async fn resolve_referenced_activations_inner(
             ));
         }
         let committed = record.status() == super::CapsuleTransactionStatus::Committed;
-        if committed && let Some(slot) = slot {
-            let _ = slot.set(record);
+        if committed && let Some(slot) = slot.as_deref_mut() {
+            slot.get_or_insert(record);
         }
         Ok::<_, MetadataError>((activation_id, committed))
     }))

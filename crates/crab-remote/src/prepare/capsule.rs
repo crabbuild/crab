@@ -729,7 +729,7 @@ impl CapsuleArtifacts {
         }
         let (transaction, capsule) = self.encode(Some(plan_id)).await?;
         let transaction_id = transaction.id()?;
-        let prepared = crab_write::capsule_protocol::prepare_publication(
+        let prepared = crab_write::capsule_protocol::prepare_group_member(
             &self.layout,
             self.base.clone(),
             &transaction,

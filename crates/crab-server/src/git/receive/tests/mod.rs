@@ -1264,7 +1264,8 @@ async fn git_publication_batch_recovers_a_whole_decision_after_owner_loss() {
 }
 
 async fn exercise_group(recover: bool) {
-    use crate::cells::repository::git_publication as cell;
+    use crate::cells::directory::IdentityKey;
+    use crate::cells::repository::{git_publication as cell, push_attribution, recent_pushes};
     use crab_metadata::capsule_protocol::{Capsule, CapsuleRefEdit, CapsuleTransaction};
     use crab_write::capsule_protocol::{open_root, prepare_publication};
     use uuid::Uuid;
@@ -1326,9 +1327,56 @@ async fn exercise_group(recover: bool) {
         plans.push((plan, transaction));
         prepared_moves.push(prepared);
     }
-    let member = |index: usize| cell::Member {
-        reference: format!("refs/heads/topic-{}", index + 1),
-        decision: decisions[index].clone(),
+    let actor = IdentityKey {
+        issuer: "fixture".into(),
+        subject: "writer".into(),
+    };
+    let version = |index: usize| push_attribution::RefVersion {
+        epoch: base.record().root().ref_epoch().to_owned(),
+        transaction: plans[index].1.id().unwrap(),
+    };
+    let member = |index: usize| {
+        let reference = format!("refs/heads/topic-{}", index + 1);
+        let edit = &plans[index].1.edits()[0];
+        cell::Member {
+            hints: cell::Hints {
+                recent: Some(recent_pushes::RecordInput {
+                    actor: actor.clone(),
+                    intent: recent_pushes::Intent {
+                        plan: plans[index].0.clone(),
+                        branches: vec![recent_pushes::Branch {
+                            name: reference.clone(),
+                            oid: edit.new_oid().unwrap().to_owned(),
+                        }],
+                    },
+                }),
+                attribution: Some(push_attribution::Attribution {
+                    publication: version(index),
+                    authority: None,
+                    actor: [7; 32],
+                    predecessors: BTreeMap::from([(reference.clone(), None)]),
+                }),
+            },
+            reference,
+            decision: decisions[index].clone(),
+        }
+    };
+    let recent = async || {
+        client
+            .query::<recent_pushes::List>(repo.id, None, actor.clone())
+            .await
+            .unwrap()
+            .output
+    };
+    let pins = async || {
+        crab_coordination::PublicationPin::displaced(
+            repo.store.inner(),
+            repo.layout.global_prefix(),
+            repo.id,
+            epoch + 1,
+        )
+        .await
+        .unwrap()
     };
     let pending = async || {
         client
@@ -1349,6 +1397,20 @@ async fn exercise_group(recover: bool) {
             .unwrap()
             .output
     );
+    assert!(recent().await.is_empty());
+    let mut mismatched = member(0);
+    mismatched.hints.attribution.as_mut().unwrap().publication = version(1);
+    assert!(
+        client
+            .command::<cell::DecideBatch>(
+                repo.id,
+                crate::app::mutation_identity().unwrap(),
+                vec![mismatched]
+            )
+            .await
+            .is_err()
+    );
+    assert!(pending().await.is_empty());
     if recover {
         assert!(
             client
@@ -1444,7 +1506,11 @@ async fn exercise_group(recover: bool) {
             async { drop(turn) },
             async {
                 hold.reached().await;
-                assert_eq!(pending().await.len(), 3);
+                let accepted = pending().await;
+                assert_eq!(accepted.len(), 3);
+                let protected = pins().await;
+                assert_eq!(protected.len(), 1);
+                assert_eq!(protected[0].attempt, accepted[0].attempt);
                 let view = repo.open_ref_view().await.unwrap();
                 for i in 1..=4 {
                     assert_eq!(view.refs().get(&format!("refs/heads/topic-{i}")), Some(&format!("{:040x}", i+10)));
@@ -1461,6 +1527,25 @@ async fn exercise_group(recover: bool) {
     super::fence::recover(&server, &repo, &cancel)
         .await
         .unwrap();
+    assert!(pins().await.is_empty());
+    let recorded = recent().await;
+    assert_eq!(recorded.len(), 3);
+    for (i, (plan, _)) in plans.iter().enumerate() {
+        assert_eq!(recorded.iter().any(|intent| intent.plan == *plan), i < 3);
+        let latest = client
+            .query::<push_attribution::Latest>(
+                repo.id,
+                None,
+                push_attribution::LatestInput {
+                    reference: format!("refs/heads/topic-{}", i + 1),
+                    visible: version(i),
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(latest, (i < 3).then_some([7; 32]));
+    }
     let mut activations = std::collections::BTreeSet::new();
     for (plan, transaction) in plans.into_iter().take(3) {
         let receipt = crab_metadata::capsule_protocol::read_capsule_plan_receipt(
@@ -1502,6 +1587,7 @@ async fn exercise_group(recover: bool) {
     let duplicates = decisions
         .into_iter()
         .map(|decision| cell::Member {
+            hints: Default::default(),
             reference: "refs/heads/duplicate".into(),
             decision,
         })

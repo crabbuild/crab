@@ -19,7 +19,12 @@ use crate::{
 pub(crate) enum Proposal {
     Capsule(Box<crab_write::capsule_protocol::PublicationCandidate>),
     Head(git_publication::Head),
-    Group(Box<crab_write::capsule_protocol::PreparedCapsulePublication>),
+    Group(
+        Box<(
+            crab_write::capsule_protocol::PreparedCapsulePublication,
+            git_publication::Hints,
+        )>,
+    ),
 }
 
 pub(crate) struct Fence {
@@ -77,6 +82,9 @@ impl Fence {
             // The owner sweep reaps displaced pins independently of traffic.
             // Pending decisions still block new publication until recovered.
             if admission.pending {
+                // A local leader may still be publishing. Recovery rereads
+                // the decision after that leader has released its turn.
+                let _turn = super::publish::publication_turn(repo, cancel).await?;
                 recover(server, repo, cancel).await?;
             }
             repo.git_activations.select(&repo.layout, admission.recent);
@@ -167,11 +175,12 @@ impl Fence {
                 (git_publication::Update::Capsule(candidate.descriptor), None)
             }
             (Proposal::Head(head), None) => (git_publication::Update::Head(head), None),
-            (Proposal::Group(prepared), Some(ticket)) if repo.owning_organization().is_none() => {
+            (Proposal::Group(group), Some(ticket)) if repo.owning_organization().is_none() => {
+                let (prepared, hints) = *group;
                 let reference = prepared.group_branch()?.to_owned();
                 (
                     git_publication::Update::Capsule(prepared.coordinated_publication()?),
-                    Some((ticket, reference, prepared)),
+                    Some((ticket, reference, prepared, hints)),
                 )
             }
             _ => return Err(crab_write::WriteError::Cancelled),
@@ -197,14 +206,15 @@ impl Fence {
             billing_activation: None,
         };
         let accepted = match group {
-            Some((ticket, reference, prepared)) => {
+            Some((ticket, reference, prepared, hints)) => {
                 ticket
                     .submit(
                         git_publication::Member {
+                            hints,
                             reference,
                             decision,
                         },
-                        *prepared,
+                        prepared,
                         writers.clone(),
                     )
                     .await?
@@ -450,10 +460,10 @@ pub(super) async fn finish_group(
         )
         .await
         .map_err(authority)?;
-    let retire = members.iter().map(|member| retire_pin(repo, pin(member)));
-    for result in futures_util::future::join_all(retire).await {
-        result.map_err(authority)?;
-    }
+    // The ordered decision owns one domain-wide pair until all members
+    // are durably materialized, including after owner replacement.
+    let first = members.first().ok_or_else(unavailable)?;
+    retire_pin(repo, pin(first)).await.map_err(authority)?;
     client
         .command::<Finish>(
             repo.id,

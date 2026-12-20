@@ -509,3 +509,50 @@ async fn single_branch_decision_preserves_replay_without_an_eager_terminal_recei
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn managed_updates_defer_rollup_but_never_exceed_the_frontier_limit() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store, "repositories/background".to_owned());
+    let initial = prepared_refs(&router, 1).await;
+    let base = publish_prepared(&router, initial).await.unwrap();
+    let limit = crab_metadata::capsule_protocol::MAX_CAPSULE_REF_FRONTIER;
+    for i in 1..=limit {
+        let edit = CapsuleRefEdit::new(
+            "refs/heads/agent-0000",
+            Some(format!("{:040x}", i + 1)),
+            Some(format!("{:040x}", i + 2)),
+            None,
+        );
+        let transaction = CapsuleTransaction::for_plan_attempt(
+            base.record().digest(),
+            &format!("{i:064x}"),
+            vec![edit],
+        )
+        .unwrap();
+        let prepared = prepare_group_member(
+            &router,
+            base.clone(),
+            &transaction,
+            super::tests::capsule(&transaction),
+        )
+        .await
+        .unwrap();
+        let frontier = prepared.refs[0]
+            .candidate
+            .visible(&Default::default())
+            .frontier()
+            .len();
+        assert_eq!(frontier, (i + 1).min(limit));
+        publish_authorized_group(&router, vec![prepared])
+            .await
+            .unwrap();
+    }
+    let head = read_ref_head(&router, base.record().root(), "refs/heads/agent-0000")
+        .await
+        .unwrap();
+    assert_eq!(
+        head.visible.oid(),
+        Some(format!("{:040x}", limit + 2).as_str())
+    );
+}

@@ -106,15 +106,16 @@ impl GcWriters {
         &self,
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        Self::pin_group(&[(self, pin)]).await
+        Self::pin_group(&[self], pin).await
     }
 
-    /// Verify all attempts after their pins are durable, including shared claims.
+    /// Protect one decision and verify all its original GC claims.
     pub async fn pin_group(
-        attempts: &[(&Self, crab_coordination::PublicationPin)],
+        attempts: &[&Self],
+        pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        let mut pins = Vec::with_capacity(attempts.len());
-        for (writers, pin) in attempts {
+        let mut pairs = Vec::with_capacity(attempts.len());
+        for writers in attempts {
             let [global, repo] = writers.leases.as_slice() else {
                 return Err(CoordinationError::Configuration {
                     key: pin.attempt.to_string(),
@@ -122,9 +123,9 @@ impl GcWriters {
                 }
                 .into());
             };
-            pins.push(([global, repo], *pin));
+            pairs.push([global, repo]);
         }
-        GcFenceLease::pin_publications(&pins).await?;
+        GcFenceLease::pin_publications(&pairs, pin).await?;
         Ok(())
     }
 

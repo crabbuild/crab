@@ -532,9 +532,6 @@ async fn run_request(
         // lease. Its Repository Cell is prepared after Git snapshot verification.
         None
     } else {
-        // Recovery must not contend with a live local publisher for its plan.
-        // Release the turn before acquiring refs and preparing the pack.
-        let _turn = publication_turn(&entry, cancel).await?;
         // Inherited organization policy and import grants have separate
         // authorities and cannot be captured by a single Repository Cell read.
         let native = input.wire
@@ -543,6 +540,13 @@ async fn run_request(
             && entry.organization.is_none()
             && entry.forked_from.is_none()
             && entry.owning_organization().is_none();
+        // Native validation can overlap the previous group. Only recovery
+        // needs the publication turn when admission finds pending work.
+        let _turn = if native {
+            None
+        } else {
+            Some(publication_turn(&entry, cancel).await?)
+        };
         Fence::start_for(server, Some(principal), &entry, cancel, native).await?
     };
     let stack = if let (Publication::PullBranch(edit), [update]) =
@@ -2038,6 +2042,7 @@ async fn commit_authorized(
             }
         }
     }
+    let mut hints = crate::cells::repository::git_publication::Hints::default();
     if let Some(plan) = plan_id
         && matches!(
             mutation.publication,
@@ -2055,13 +2060,10 @@ async fn commit_authorized(
         } else {
             None
         };
-        // Persist the candidate ahead of the ref commit so a lost response
-        // cannot erase a successful push. The browser verifies the receipt.
-        super::recent_pushes::record(server, entry, &identity, plan, mutation.updates, default)
-            .await;
+        hints.recent = super::recent_pushes::candidate(&identity, plan, mutation.updates, default);
     }
-    if let Some(plan) = plan_id
-        && let Err(error) = Box::pin(super::push_attribution::record(
+    if let Some(plan) = plan_id {
+        match Box::pin(super::push_attribution::prepare(
             server,
             entry,
             principal,
@@ -2071,10 +2073,28 @@ async fn commit_authorized(
             mutation.updates,
         ))
         .await
+        {
+            Ok(attribution) => hints.attribution = attribution,
+            Err(error) => {
+                tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not prepared")
+            }
+        }
+    }
+    // Other publication paths have no group command. Persist their hints
+    // before visibility so a lost response cannot erase a successful push.
+    if mutation
+        .fence
+        .as_ref()
+        .is_none_or(|fence| fence.ticket.is_none())
     {
-        // Git remains writable when attribution is unavailable. Merge policy
-        // cannot use an unproven publication to meet a review requirement.
-        tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
+        if let Some(recent) = hints.recent.take() {
+            super::recent_pushes::record(server, entry, recent).await;
+        }
+        if let Some(attribution) = hints.attribution.take()
+            && let Err(error) = super::push_attribution::record(server, entry, attribution).await
+        {
+            tracing::warn!(repository = %entry.id, ?error, "Git push attribution was not recorded");
+        }
     }
     let lease_ttl = mutation.publication.lease_ttl();
     let outcome = if let Some(fence) = &mutation.fence
@@ -2084,7 +2104,7 @@ async fn commit_authorized(
         let writers = mutation.writers;
         Box::pin(
             artifacts.commit_group_member(plan, cancel, |prepared| async move {
-                let proposal = fence::Proposal::Group(Box::new(prepared));
+                let proposal = fence::Proposal::Group(Box::new((prepared, hints)));
                 if fence.decide(server, entry, writers, proposal).await? {
                     Ok(())
                 } else {

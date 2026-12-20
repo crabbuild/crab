@@ -13,7 +13,7 @@ use super::{
     publish::{TTL, active_locks, publication_turn},
 };
 use crate::{
-    cells::repository::git_publication::{Decide, DecideBatch, MAX_BATCH, Member},
+    cells::repository::git_publication::{DecideBatch, MAX_BATCH, Member},
     repository::{Repository, settings},
     server::Server,
 };
@@ -66,53 +66,52 @@ impl Ticket {
     }
 }
 
-async fn decide(
-    server: &Server,
-    repo: &Repository,
-    submissions: Vec<oneshot::Receiver<Proposal>>,
-) -> Result<()> {
-    // A member that fails its own policy or dependency checks drops its ticket
-    // without submitting. Never include a rejected member in the decision.
-    let proposals = join_all(submissions)
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if proposals.is_empty() {
-        return Ok(());
-    }
+async fn decide(server: &Server, repo: &Repository, mut proposals: Vec<Proposal>) -> Result<()> {
     let client = server.cells().ok_or(ReceiveError::Cancelled)?;
     let identity = crate::app::mutation_identity()?;
-    let pins = proposals
-        .iter()
-        .map(|p| {
-            (
-                &p.writers,
-                PublicationPin {
-                    repository: repo.id,
-                    epoch: p.member.decision.epoch,
-                    attempt: p.member.decision.attempt,
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    if let Err(error) = GcWriters::pin_group(&pins).await {
-        // No Cell command has started. Explicit rejection lets every member
-        // retire any partial pins, including the global discovery copy.
-        for proposal in proposals {
-            let _ = proposal.reply.send(false);
+    // Both pins block their entire GC domain. Bind the pair to the first
+    // surviving attempt, which recovery can identify from the ordered decision.
+    loop {
+        let Some(first) = proposals.first() else {
+            return Ok(());
+        };
+        let pin = PublicationPin {
+            repository: repo.id,
+            epoch: first.member.decision.epoch,
+            attempt: first.member.decision.attempt,
+        };
+        let claims = proposals.iter().map(|p| &p.writers).collect::<Vec<_>>();
+        if let Err(error) = GcWriters::pin_group(&claims, pin).await {
+            // No command has started. Explicit rejection retires partial pins.
+            for proposal in proposals {
+                let _ = proposal.reply.send(false);
+            }
+            return Err(error.into());
         }
-        return Err(error.into());
+        // A cancelled anchor retires its own pin. Repin the remaining
+        // members before dispatch, even if they share the same leases.
+        proposals = proposals
+            .into_iter()
+            .filter_map(|p| {
+                if p.cancel.is_cancelled() {
+                    let _ = p.reply.send(false);
+                    None
+                } else {
+                    Some(p)
+                }
+            })
+            .collect();
+        if proposals
+            .first()
+            .is_some_and(|p| p.member.decision.attempt == pin.attempt)
+        {
+            break;
+        }
     }
     let mut members = Vec::new();
     let mut publications = Vec::new();
     let mut replies = Vec::new();
     for proposal in proposals {
-        // Recheck cancellation after all pin I/O, before durable dispatch.
-        if proposal.cancel.is_cancelled() {
-            let _ = proposal.reply.send(false);
-            continue;
-        }
         publications.push(proposal.prepared);
         members.push(proposal.member);
         replies.push(proposal.reply);
@@ -122,21 +121,11 @@ async fn decide(
         .map(|m| m.decision.clone())
         .collect::<Vec<_>>();
     let count = members.len();
-    let accepted = match count {
-        0 => return Ok(()),
-        1 => {
-            client
-                .command::<Decide>(repo.id, identity, members.remove(0).decision)
-                .await
-        }
-        _ => {
-            client
-                .command::<DecideBatch>(repo.id, identity, members)
-                .await
-        }
-    }
-    .map_err(super::fence::authority)?
-    .output;
+    let accepted = client
+        .command::<DecideBatch>(repo.id, identity, members)
+        .await
+        .map_err(super::fence::authority)?
+        .output;
     if count > 1 {
         tracing::info!(repository = %repo.id, count, accepted, "Git publication group decision");
     }
@@ -219,31 +208,40 @@ impl Queue {
                     server, settings::RulesetScope::Repository(repo), TTL, &lease,
                     move |scope| async move {
                         let _guard = scope.clone().drop_guard();
-                        let waiters = {
-                            let mut queue = self.0.lock().await;
-                            queue.retain(|sender| !sender.is_closed());
-                            let n = queue.len().min(MAX_BATCH - 1);
-                            queue.drain(..n).collect::<Vec<_>>()
-                        };
-                        let mut proposals = Vec::new();
-                        let mut drains = Vec::new();
-                        for sender in waiters {
-                            let (send, proposal) = oneshot::channel();
-                            let (drained, drain) = oneshot::channel();
-                            if sender.send(Grant {
-                                ticket: send,
-                                locks: Arc::clone(&locks),
-                                scope: scope.clone(),
-                                drained,
-                            }).is_ok() {
-                                proposals.push(proposal);
-                                drains.push(drain);
-                            }
-                        }
                         let (ticket, proposal) = oneshot::channel();
-                        proposals.push(proposal);
-                        let leader = member(ticket, locks, scope);
+                        let leader = member(ticket, Arc::clone(&locks), scope.clone());
                         let coordinator = async {
+                            let mut pending = vec![proposal];
+                            let mut proposals = Vec::new();
+                            let mut drains = Vec::new();
+                            // Take one more snapshot after the first wave prepares
+                            // its capsules. Never sleep for peers or extend a turn
+                            // indefinitely when writers keep arriving.
+                            for _ in 0..2 {
+                                let mut queue = self.0.lock().await;
+                                queue.retain(|sender| !sender.is_closed());
+                                let n = queue.len().min(MAX_BATCH - pending.len() - proposals.len());
+                                for sender in queue.drain(..n) {
+                                    let (send, proposal) = oneshot::channel();
+                                    let (drained, drain) = oneshot::channel();
+                                    if sender.send(Grant {
+                                        ticket: send,
+                                        locks: Arc::clone(&locks),
+                                        scope: scope.clone(),
+                                        drained,
+                                    }).is_ok() {
+                                        pending.push(proposal);
+                                        drains.push(drain);
+                                    }
+                                }
+                                drop(queue);
+                                // Rejected writers drop their tickets. No Cell
+                                // decision may include one of those writers.
+                                proposals.extend(join_all(pending.drain(..)).await.into_iter().flatten());
+                                if proposals.len() == MAX_BATCH || scope.is_cancelled() {
+                                    break;
+                                }
+                            }
                             if let Err(error) = decide(server, repo, proposals).await {
                                 tracing::warn!(repository = %repo.id, %error, "Git group publication unavailable");
                             }

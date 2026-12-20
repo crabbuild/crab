@@ -121,7 +121,7 @@ impl Mutation for Decide {
     type Output = bool;
 
     fn execute(context: &mut Transaction<'_>, decision: Decision) -> Result<MutationResult<bool>> {
-        decide(context, vec![decision])
+        decide(context, vec![decision], Vec::new())
     }
 }
 
@@ -130,8 +130,16 @@ pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Member {
+    pub(crate) hints: Hints,
     pub(crate) reference: String,
     pub(crate) decision: Decision,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Hints {
+    pub(crate) recent: Option<super::recent_pushes::RecordInput>,
+    pub(crate) attribution: Option<super::push_attribution::Attribution>,
 }
 
 pub(crate) struct DecideBatch;
@@ -143,7 +151,7 @@ impl Mutation for DecideBatch {
     type Output = bool;
 
     fn execute(context: &mut Transaction<'_>, batch: Vec<Member>) -> Result<MutationResult<bool>> {
-        if !(2..=MAX_BATCH).contains(&batch.len()) {
+        if !(1..=MAX_BATCH).contains(&batch.len()) {
             return Err(Error::Invalid("invalid Git publication batch size"));
         }
         let mut transactions = std::collections::BTreeSet::new();
@@ -152,6 +160,7 @@ impl Mutation for DecideBatch {
         for Member {
             reference,
             decision,
+            hints,
         } in &batch
         {
             let Update::Capsule(capsule) = &decision.update else {
@@ -165,14 +174,20 @@ impl Mutation for DecideBatch {
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
                 || !transactions.insert(&capsule.transaction_id)
+                || hints.attribution.as_ref().is_some_and(|hint| {
+                    hint.publication.transaction != capsule.transaction_id
+                        || hint.predecessors.len() != 1
+                        || !hint.predecessors.contains_key(reference)
+                })
+                || hints.recent.as_ref().is_some_and(|hint| {
+                    !matches!(hint.intent.branches.as_slice(), [branch] if &branch.name == reference)
+                })
             {
                 return Err(Error::Invalid("incompatible Git publication batch"));
             }
         }
-        decide(
-            context,
-            batch.into_iter().map(|member| member.decision).collect(),
-        )
+        let (members, hints) = batch.into_iter().map(|m| (m.decision, m.hints)).unzip();
+        decide(context, members, hints)
     }
 }
 
@@ -202,7 +217,11 @@ fn save(context: &Transaction<'_>, members: &[Decision]) -> Result<()> {
     }
 }
 
-fn decide(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<MutationResult<bool>> {
+fn decide(
+    context: &mut Transaction<'_>,
+    members: Vec<Decision>,
+    hints: Vec<Hints>,
+) -> Result<MutationResult<bool>> {
     for decision in &members {
         if decision.attempt.is_nil()
             || decision.placement == 0
@@ -247,6 +266,20 @@ fn decide(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<Mutat
     // One native output gate covers every prepared capsule. Provider writes
     // that make refs visible are forbidden until the command succeeds.
     save(context, &members)?;
+    // Apply the advisory indexes only on first acceptance, within this same
+    // durable command. Readers still require the visible transaction or receipt.
+    for hint in hints {
+        if let Some(recent) = hint.recent
+            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
+        {
+            tracing::debug!(?error, "Recent push hint was not recorded");
+        }
+        if let Some(attribution) = hint.attribution
+            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
+        {
+            tracing::warn!(?error, "Git push attribution was not recorded");
+        }
+    }
     Ok(MutationResult::Success(true))
 }
 

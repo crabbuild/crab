@@ -782,6 +782,52 @@ pub async fn prepare_publication_with_ref_head_bases(
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
 ) -> Result<PreparedCapsulePublication> {
+    prepare_with_maintenance(
+        router,
+        base,
+        transaction,
+        capsule,
+        push_ref_head_bases,
+        Maintenance::Inline,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum Maintenance {
+    Inline,
+    Background,
+}
+
+/// Prepare one managed branch move whose owner schedules background checkpoints.
+/// Always persist the leaf for decision recovery, even when a full frontier rolls up.
+pub async fn prepare_group_member(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    capsule: Capsule,
+) -> Result<PreparedCapsulePublication> {
+    let prepared = prepare_with_maintenance(
+        router,
+        base,
+        transaction,
+        capsule,
+        &Default::default(),
+        Maintenance::Background,
+    )
+    .await?;
+    prepared.group_branch()?;
+    Ok(prepared)
+}
+
+async fn prepare_with_maintenance(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    capsule: Capsule,
+    push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+    maintenance: Maintenance,
+) -> Result<PreparedCapsulePublication> {
     let transaction_id = transaction.id()?;
     let (snapshots, run) =
         prepare_leaf(router, &base, transaction, capsule, push_ref_head_bases).await?;
@@ -792,6 +838,17 @@ pub async fn prepare_publication_with_ref_head_bases(
     let prepared =
         futures_util::stream::iter(transaction.edits().iter().cloned().zip(snapshots).map(
             move |(edit, snapshot)| async move {
+                // Managed repositories checkpoint in the background. If that
+                // worker falls behind, keep the hard frontier bound and source
+                // retention rules of the ordinary publication path.
+                if matches!(maintenance, Maintenance::Background)
+                    && snapshot.visible.frontier().len()
+                        < crab_metadata::capsule_protocol::MAX_CAPSULE_REF_FRONTIER
+                {
+                    let mut frontier = snapshot.visible.frontier().to_vec();
+                    frontier.push(pointer.clone());
+                    return Ok((successor(snapshot, &edit, transaction_key, frontier)?, None));
+                }
                 prepare_ref_successor(
                     router,
                     snapshot,
@@ -2186,6 +2243,18 @@ async fn build_ref_successor(
     let mut frontier = snapshot.visible.frontier().to_vec();
     frontier.push(leaf.clone());
     let compacted = compact_ref_frontier(router, &mut frontier, known_leaf, recent).await?;
+    Ok((
+        successor(snapshot, edit, transaction_id, frontier)?,
+        compacted,
+    ))
+}
+
+fn successor(
+    snapshot: RefHeadSnapshot,
+    edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
+    transaction_id: &str,
+    frontier: Vec<CapsulePointer>,
+) -> Result<PreparedRefHead> {
     let state = snapshot.visible.successor(
         edit.new_oid().map(str::to_owned),
         edit.peeled_oid().map(str::to_owned),
@@ -2193,13 +2262,10 @@ async fn build_ref_successor(
         frontier,
     )?;
     let candidate = snapshot.head.commit(state)?;
-    Ok((
-        PreparedRefHead {
-            original: snapshot,
-            candidate,
-        },
-        compacted,
-    ))
+    Ok(PreparedRefHead {
+        original: snapshot,
+        candidate,
+    })
 }
 
 async fn retain_sources(

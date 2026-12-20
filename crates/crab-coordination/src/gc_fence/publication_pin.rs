@@ -122,24 +122,30 @@ impl GcFenceLease {
     /// The caller must retire both pins on failure before abandoning the attempt.
     /// This checks live ownership after both PUTs without extending either lease.
     pub async fn pin_publication_pair(&self, repo: &Self, pin: PublicationPin) -> Result<()> {
-        Self::pin_publications(&[([self, repo], pin)]).await
+        Self::pin_publications(&[[self, repo]], pin).await
     }
 
-    /// Pin a bounded decision under its original global and repository leases.
+    /// Protect one ordered decision under every member's original GC leases.
     ///
-    /// Keep all writers through dispatch. Drain this call before retiring any
-    /// partial pins so a late PUT cannot recreate a retired pin.
-    pub async fn pin_publications(attempts: &[([&Self; 2], PublicationPin)]) -> Result<()> {
-        let Some(([first, _], _)) = attempts.first() else {
+    /// Both pins block a whole domain. All members must use the same physical
+    /// repository and global root, and retain their own leases through dispatch.
+    pub async fn pin_publications(pairs: &[[&Self; 2]], pin: PublicationPin) -> Result<()> {
+        let Some(&[global, repo]) = pairs.first() else {
             return Err(malformed("publication-pins", "empty publication decision"));
         };
         let mut writers = Vec::new();
-        for &([global, repo], _) in attempts {
-            if global.holder() == repo.holder() {
-                return Err(malformed(&global.inner.path, "expected paired GC writers"));
+        for &[first, second] in pairs {
+            if first.holder() == second.holder()
+                || first.domain() != global.domain()
+                || second.domain() != repo.domain()
+            {
+                return Err(malformed(
+                    &first.inner.path,
+                    "expected matching paired GC domains",
+                ));
             }
-            for writer in [global, repo] {
-                if !Arc::ptr_eq(&first.inner.store, &writer.inner.store)
+            for writer in [first, second] {
+                if !Arc::ptr_eq(&global.inner.store, &writer.inner.store)
                     || !matches!(writer.inner.claim, Claim::Writer { .. })
                 {
                     return Err(malformed(
@@ -150,15 +156,10 @@ impl GcFenceLease {
                 writers.push(writer);
             }
         }
-        // Recovery discovers each repository pin through its global copy.
-        // Keep heartbeats running during the writes and drain even on error.
-        let writes = attempts.iter().map(|&([global, repo], pin)| async move {
-            global.create_pin(pin).await?;
-            repo.create_pin(pin).await
-        });
-        for result in futures_util::future::join_all(writes).await {
-            result?;
-        }
+        // Recovery discovers the repository pin through its global copy.
+        // Leave heartbeats free to run during both potentially slow writes.
+        global.create_pin(pin).await?;
+        repo.create_pin(pin).await?;
 
         // Serialize with release and heartbeats in the same order for every
         // group, even if attempts share claims or arrive in reverse order.
@@ -176,7 +177,7 @@ impl GcFenceLease {
             .iter()
             .zip(expiries)
             .min_by_key(|(_, expiry)| *expiry)
-            .ok_or_else(|| first.inner.lost())?;
+            .ok_or_else(|| global.inner.lost())?;
         writer.inner.validate_expiry(expiry).await
     }
 

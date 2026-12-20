@@ -39,7 +39,8 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 - For independent branch moves under one durable coordinator decision, use
   `publish_authorized_group` and `repair_authorized_group` in
   `crates/crab-write/src/capsule_protocol/group.rs`. Retain all plan, ref and
-  GC leases until the shared visibility result is known.
+  GC leases until the shared visibility result is known. Only managed moves
+  with background checkpoints may defer optional folds in `prepare_group_member`.
 - Format 3 binds a full predecessor page into the next leaf before its head
   CAS. Keep Git and catalog compaction in independent checkpoint maintenance.
   Test with `linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state`.

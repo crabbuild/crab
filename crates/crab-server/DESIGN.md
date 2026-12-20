@@ -752,7 +752,9 @@ every writer still needs the storage leases and the managed Cell decision.
 For native pushes to personal repositories without a fork or import grant,
 [admission](src/git/receive/fence.rs) reads the owner epoch, pending work,
 branch protections, rulesets and recent transaction IDs in one Repository
-Cell snapshot. A pending decision must finish before new work starts.
+Cell snapshot. Independent validation can overlap a publication turn.
+When admission finds pending work it waits for the turn, then rereads
+the decision before recovery.
 The [owner sweep](src/server/background.rs) checks for displaced pins every
 ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
 
@@ -763,10 +765,11 @@ ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
 | Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
 
 [Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
-unresolved records again. An empty projection costs extra reads. It cannot
+unresolved records again. Concurrent readers share the first verified
+read of a selected terminal record. An empty projection costs extra reads. It cannot
 change the visibility of a push. [Admission](../crab-remote/src/publication.rs)
 keeps the paired heartbeats until the last publisher drains. A lost claim
-cancels all borrowers. Each attempt retains separate durable pins.
+cancels all borrowers. One durable pin pair covers the ordered decision.
 
 The last borrower may use conditional release without a clock probe only
 if **every** borrower confirmed a durable commit. A Git rejection can
@@ -778,20 +781,23 @@ keeps ordinary release and the expired-writer quarantine.
 After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
 up to 16 ready pushes to different existing branches of one personal repository.
 Each push must change paths. The first writer collects waiters while acquiring
-the LFS and ruleset leases. There is no timer. Imports, organization billing,
+the LFS and ruleset leases. It checks the queue once more after the first
+writers prepare their capsules. There is no timer. Imports, organization billing,
 branch creation or deletion, tags, HEAD changes, API writes and multi-ref
 requests keep their individual publication turns.
 
 1. Writers retain their plan and ref leases and GC protection. They read
    LFS locks once and individually check authorization, paths and rulesets
-   and reserve events. The queue [pins each attempt](../crab-coordination/src/gc_fence/publication_pin.rs)
-   in discovery order, global before repository. It drains the writes,
-   verifies each distinct slot and incarnation and checks the earliest
-   expiry against a fresh backend clock sample before dispatch.
+   and reserve events. The queue [pins the decision](../crab-coordination/src/gc_fence/publication_pin.rs)
+   under its first attempt, global before repository. It verifies every
+   distinct slot and incarnation against fresh backend time. If the first
+   attempt cancels, the survivors must pin again before dispatch.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
    owner epoch, placement agreement and distinct refs, attempts and transactions.
-   One durable decision records the prepared descriptors. A writer that fails
-   its checks before submission drops out of the group.
+   One durable decision records the prepared descriptors and applies recent
+   push and attribution hints once, including for a single survivor. Readers
+   still require the matching receipt or visible transaction. Writers that
+   fail validation drop out before the decision.
 3. [Group publication](../crab-write/src/capsule_protocol/group.rs) writes one
    intent per plan and stages each conditional ref head. A single conditional
    update of the transaction record from preparing to committed makes every
@@ -809,6 +815,10 @@ requests keep their individual publication turns.
    commit or aborts abandoned preparations and retries the entire group.
    A replacement activation requires durable receipts for every original plan
    before cleanup. Uncertain outcomes keep the decision and pins for retry.
+
+Managed branch moves leave optional run folding to background checkpoints.
+[Preparation](../crab-write/docs/publication.md#compact-the-ref-frontier)
+still enforces the 64-segment limit and uploads each recovery leaf.
 
 The object store remains authoritative for committed Git refs, Xet and LFS.
 Retain the full storage root including shared Xet objects. Pending decisions

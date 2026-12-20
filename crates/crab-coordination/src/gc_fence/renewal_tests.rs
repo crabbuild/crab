@@ -870,37 +870,61 @@ async fn shared_publication_pins_recheck_each_slot_once_and_reject_expiry() {
     let leases = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
         .await
         .unwrap();
-    let repository = uuid::Uuid::now_v7();
-    let pins = (0..4)
-        .map(|_| {
-            (
-                [&leases[0], &leases[1]],
-                PublicationPin {
-                    repository,
-                    epoch: 1,
-                    attempt: uuid::Uuid::now_v7(),
-                },
-            )
-        })
-        .collect::<Vec<_>>();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    let pairs = [[&leases[0], &leases[1]]; 4];
     backend.requests.lock().unwrap().clear();
-    GcFenceLease::pin_publications(&pins).await.unwrap();
+    GcFenceLease::pin_publications(&pairs, pin).await.unwrap();
     let requests = backend.requests.lock().unwrap().clone();
     let count = |verb| requests.iter().filter(|request| **request == verb).count();
-    // Eight pins, two control and ledger reads per domain, one shared clock.
-    assert_eq!([count("PUT"), count("GET"), count("HEAD")], [9, 4, 1]);
+    // One domain pair, two control and ledger reads per domain, one clock.
+    assert_eq!([count("PUT"), count("GET"), count("HEAD")], [3, 4, 1]);
     backend
         .clock_advance_secs
         .store(TTL.as_secs() + 1, Ordering::SeqCst);
     assert!(matches!(
-        GcFenceLease::pin_publications(&pins).await,
+        GcFenceLease::pin_publications(&pairs, pin).await,
         Err(CoordinationError::GcFenceLost { .. })
     ));
     backend.clock_advance_secs.store(0, Ordering::SeqCst);
     for lease in &leases {
         lease.release().await.unwrap();
-        for (_, pin) in &pins {
-            pin.retire(&store, lease.domain()).await.unwrap();
-        }
+        pin.retire(&store, lease.domain()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_pin_rejects_wrong_domains_and_a_lost_nonleading_writer() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    let [global, repo] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+        .await
+        .unwrap();
+    let [other, second] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+        .await
+        .unwrap();
+    backend.requests.lock().unwrap().clear();
+    assert!(
+        GcFenceLease::pin_publications(&[[&global, &repo], [&second, &other]], pin)
+            .await
+            .is_err()
+    );
+    assert!(backend.requests.lock().unwrap().is_empty());
+    second.release().await.unwrap();
+    assert!(matches!(
+        GcFenceLease::pin_publications(&[[&global, &repo], [&other, &second]], pin).await,
+        Err(CoordinationError::GcFenceLost { .. })
+    ));
+    for lease in [global, repo, other] {
+        lease.release().await.unwrap();
+        pin.retire(&store, lease.domain()).await.unwrap();
     }
 }

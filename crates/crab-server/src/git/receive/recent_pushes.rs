@@ -13,14 +13,12 @@ use crate::{
     server::Server,
 };
 
-pub(super) async fn record(
-    server: &Server,
-    repo: &Repository,
+pub(super) fn candidate(
     actor: &Identity,
     plan: &str,
     updates: &[RefUpdate],
     default: Option<&str>,
-) {
+) -> Option<RecordInput> {
     let branches: Vec<_> = updates
         .iter()
         .filter_map(|update| {
@@ -37,7 +35,20 @@ pub(super) async fn record(
         })
         .take(MAX_BRANCHES)
         .collect();
-    if branches.is_empty() || server.cells().is_none() {
+    (!branches.is_empty()).then(|| RecordInput {
+        actor: IdentityKey {
+            issuer: actor.issuer.clone(),
+            subject: actor.subject.clone(),
+        },
+        intent: Intent {
+            plan: plan.to_owned(),
+            branches,
+        },
+    })
+}
+
+pub(super) async fn record(server: &Server, repo: &Repository, input: RecordInput) {
+    if server.cells().is_none() {
         return;
     }
     // This is advisory data. Bound its cost independently of the ref
@@ -46,20 +57,7 @@ pub(super) async fn record(
         let cell = app::repository_cell(server, repo)?;
         app::command_output(
             cell.client
-                .command::<Record>(
-                    &cell.target,
-                    app::mutation_identity()?,
-                    RecordInput {
-                        actor: IdentityKey {
-                            issuer: actor.issuer.clone(),
-                            subject: actor.subject.clone(),
-                        },
-                        intent: Intent {
-                            plan: plan.to_owned(),
-                            branches,
-                        },
-                    },
-                )
+                .command::<Record>(&cell.target, app::mutation_identity()?, input)
                 .await,
         )
     })

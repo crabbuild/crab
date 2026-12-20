@@ -83,12 +83,15 @@ Malformed state is never deduplicated or repaired by normal admission.
 
 [Publication pins](../src/gc_fence/publication_pin.rs) survive the writer
 lease. Retain every original claim while writing a global discovery pin
-and then a repository pin for each attempt. Drain every pin write before
-handling a failure. Otherwise a late write could recreate a retired pin.
+and then a repository pin. Each pin protects the whole domain. The first
+attempt in the ordered decision identifies the pair for recovery. Every
+member must share the same backend and both domains. If the first attempt
+withdraws before dispatch, pin the remaining group again. Retire the pair
+only after rejection or durable materialization of the whole decision.
 
 After the writes, verify every distinct writer slot and its control record.
 One post-check clock sample covers the earliest expiry on the same backend.
-Four attempts sharing one pair of claims require eight pin PUTs, four GETs
+Four attempts sharing one pair of claims require two pin PUTs, four GETs
 and one PUT/HEAD clock probe. Separate claims still need separate checks.
 See the [request and expiry test](../src/gc_fence/renewal_tests.rs).
 
