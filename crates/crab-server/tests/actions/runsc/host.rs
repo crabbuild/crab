@@ -85,7 +85,10 @@ impl Profile {
         let executor =
             Arc::new(ChildExecutor::native_with_executions(configuration_digest).unwrap());
         let app = Arc::new(App(if stall_start {
-            Arc::new(StalledStart(executor))
+            Arc::new(StartFault {
+                provider: executor,
+                stall: true,
+            })
         } else {
             executor
         }));
@@ -223,7 +226,7 @@ async fn launch(host: native::Prepared) -> (Node, String) {
     (node, host.url)
 }
 
-pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
+pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, String) {
     let profile = Profile::load();
     let digest = digest(profile.image.as_bytes());
     let registry = Registry::new(|ctx, event| {
@@ -241,8 +244,16 @@ pub(super) async fn workspace(path: &Path) -> (Node, String, String) {
         }))
     })
     .unwrap();
-    let executor = ChildExecutor::native_with_executions(digest).unwrap();
-    let app = sandbox::application(Arc::new(registry), Arc::new(executor));
+    let provider = Arc::new(ChildExecutor::native_with_executions(digest).unwrap());
+    let executor: Arc<dyn SandboxExecutor> = if lose_reply {
+        Arc::new(StartFault {
+            provider,
+            stall: false,
+        })
+    } else {
+        provider
+    };
+    let app = sandbox::application(Arc::new(registry), executor);
     let mut host = native::prepare_named(
         path,
         app,
@@ -414,7 +425,15 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         assert!(!allocation.group.try_exists().unwrap());
         println!("API routed {id} to runner and retired it at capacity");
         let logs = tempfile::tempdir().unwrap();
-        let result = exercise(&client, &address, "node", &profile.image, logs.path()).await;
+        let result = exercise(
+            &client,
+            &address,
+            "node",
+            &profile.image,
+            logs.path(),
+            SETTLE_BUDGET,
+        )
+        .await;
         // Only the replicated fleet can cover pending wakes on another node.
         // Read the same retired generation through the surviving peer.
         let retired = call(&client, &address, "lost", "allocation").await;
@@ -438,7 +457,7 @@ fn api_routes_to_runner_and_retires_at_capacity() {
             serde_json::from_slice::<Value>(&recovered.unwrap()).unwrap(),
             retired
         );
-        result.expect("node: expected output before exit");
+        result.expect("node qualification failed");
     });
 }
 

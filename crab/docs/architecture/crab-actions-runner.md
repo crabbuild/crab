@@ -1280,6 +1280,20 @@ output sink accepts synthetic fixtures only. Production needs redaction and
 durable object storage before acknowledgement. The fixture uses a test
 parent. It does not enroll a server or dispatch user workflows.
 
+On 2026-12-19 the Node command exited zero after 85 seconds. The
+observer had already failed its 80-second budget and left the test
+container and two bridges. After verifying their owner and removing
+them, we changed the observer to retire the original allocation before
+reporting the failure. The budget remains 80 seconds. A forced timeout
+on Linux ARM64 removed the child, cgroup and bridges without publishing
+a result in 13.55 seconds. A late exit still fails qualification.
+
+The full local rerun passed nine tests in 521.64 seconds on the same
+small profile. The Node workflow acknowledged 51 frames within budget.
+The PID probe observed one limit hit and 493 children. After restart,
+the parent recovered the success, failure, cancellation, timeout and
+overflow receipts. This single pass leaves timing under load open.
+
 On 2026-12-12 the Linux ARM64 test ran on Ubuntu 24.04, kernel 6.8.0-117,
 Docker 29.5.2 and gVisor release-20261207.4. The Go executable had SHA-256
 `5847a9c1aa5198657e64176c4db23c368ce33c788960cc92e34ad6447213aec0`.
@@ -1815,6 +1829,22 @@ seconds. The serving peer changed from `api` to `runner`. The container ID,
 catalog allocation, execution target and unread frame matched. This covers
 loss of the orchestration host with a surviving executor and object store.
 
+On 2026-12-19, two Linux ARM64 VMs ran the same Cellar 0.2.4 probe
+(`2adf99f21c41475e42304b9d9a12c920f5edd94766269373d7abef7fd5b251e7`).
+Each trial used a new Moto 5.2.7 bucket with conditional writes checked
+before launch. The runner verified the original target and unread frame,
+rejected a stale generation and replayed retirement without changing
+the tombstone. Docker returned to its original inventory each time.
+
+| Trial | Runner elapsed | Observation |
+| --- | ---: | --- |
+| Remote cancellation | 18.99 s | The container had stopped before the runner retried cancellation. |
+| Planned handoff | 15.31 s | Both logs sealed. The execution remained live through takeover. |
+| Forced API VM shutdown | 30.44 s | The surviving runner took ownership after lease expiry and found the same running job. |
+
+These trials used a test parent and the `basic` profile. The runner VM
+and object store stayed available throughout.
+
 #### Remaining Cellar gates
 
 Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
@@ -1943,9 +1973,15 @@ queue or the executor holds the job. An unknown outcome retains it.
 A typed open refusal before allocation or a newer Deleted record for
 the exact bound generation clears the executor claim. A terminal receipt
 waits for cleanup. These state transitions use the native Repository.
-ActionRun uses the executor ledger and the original parent catalog
-to retire cancelled and timed-out work. The production runner still has
-to supply the initial trusted allocation binding.
+ActionRun binds the first generation in the configured sandbox class.
+After an ambiguous start it records the original reservation. While
+the lease remains live, the next alarm can inspect that same child.
+Recovery from a reservation requires both a ready child and a running
+provider, even when the parent already saved Ready. The alarm records
+the exact allocation and checks Repository authority again before
+submission. It never repeats create to resolve a reservation. A stopped
+provider leaves the charge pending until retirement. Missing catalog
+evidence after entering the open gate still needs reconciliation.
 
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
@@ -2430,6 +2466,17 @@ The admission fixtures below use the default configuration with execution disabl
   `expired_lease_retires_running_child` passed together in 33.28 seconds.
   These fixtures exercise the managed command path separately from HTTP
   admission.
+
+- On 2026-12-19, Cellar 0.2.4 on Linux ARM64 passed
+  [lost start reply recovery](../../../crates/crab-server/tests/actions/runsc/main.rs)
+  alongside normal workspace execution, collector disconnect, lease expiry
+  and checkout message sizing in 66.61 seconds. The fixture returned
+  `Unknown` after the provider started. The parent rejected a stale scope,
+  recovered the same container, replayed the acknowledgement, completed two
+  steps and removed the container and cgroup. In the separate owner-loss
+  trial the restarted host found a stopped provider. The original reservation
+  stayed unconfirmed until retirement. Neither trial qualifies a host
+  partition during HTTP dispatch.
 
 - The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
   pushed real Git commits and previewed an unchanged Node workflow.

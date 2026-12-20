@@ -33,21 +33,24 @@ fn allocation_key(child: &SandboxAllocation) -> Value {
     ])
 }
 
-// Withhold the real provider's reply while the child still has durable
-// Starting intent. Only the fault subprocess registers this executor.
-struct StalledStart(Arc<ChildExecutor>);
+// Both faults leave durable Starting intent after a real provider start.
+// The owner-loss subprocess also needs an RPC timeout before exiting.
+struct StartFault {
+    provider: Arc<ChildExecutor>,
+    stall: bool,
+}
 
-impl SandboxExecutor for StalledStart {
+impl SandboxExecutor for StartFault {
     fn configuration_digest(&self) -> &str {
-        self.0.configuration_digest()
+        self.provider.configuration_digest()
     }
 
     fn requires_native_capacity(&self) -> bool {
-        self.0.requires_native_capacity()
+        self.provider.requires_native_capacity()
     }
 
     fn managed_executions(&self) -> bool {
-        self.0.managed_executions()
+        self.provider.managed_executions()
     }
 
     fn execute(
@@ -57,10 +60,28 @@ impl SandboxExecutor for StalledStart {
         input: Value,
     ) -> HandlerFuture<Value> {
         Box::pin(async move {
+            if !self.stall {
+                let start = operation == "container.start";
+                let result = self
+                    .provider
+                    .clone()
+                    .execute(context, operation, input)
+                    .await?;
+                if start {
+                    return Err(SandboxFailure {
+                        kind: SandboxFailureKind::Unknown,
+                    }
+                    .into());
+                }
+                return Ok(result);
+            }
             assert_eq!(operation, "container.start");
             let scope = context.identity().unwrap().scope.clone();
             fs::File::create_new("entered")?.write_all(scope.as_bytes())?;
-            self.0.clone().execute(context, operation, input).await?;
+            self.provider
+                .clone()
+                .execute(context, operation, input)
+                .await?;
             fs::File::create_new("started")?.write_all(scope.as_bytes())?;
             std::future::pending().await
         })
@@ -260,16 +281,45 @@ impl Cell for Parent {
                 let template = executor::command(step.clone(), runner.clone(), 0);
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
-                    "open" => {
+                    "lose" => {
+                        let error = executor::open(&ctx, name).await.unwrap_err();
+                        assert_eq!(
+                            error.downcast_ref::<SandboxFailure>().unwrap().kind,
+                            SandboxFailureKind::Unknown
+                        );
+                        let child = catalog.get(&ctx, name)?.unwrap();
+                        assert_eq!(child.state, SandboxAllocationState::Reserved);
+                        serde_json::to_value(child)?
+                    }
+                    "open" | "recover" => {
                         let now =
                             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
                         storage
                             .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
                         storage.sync().await?;
                         let child = executor::open(&ctx, name).await?;
+                        let child = if action == "recover" {
+                            let mut stale = child.clone();
+                            stale.execution_scope.push('0');
+                            assert!(executor::reconcile_open(&ctx, stale).await?.is_none());
+                            let ready = executor::reconcile_open(&ctx, child.clone())
+                                .await?
+                                .unwrap();
+                            assert_eq!(
+                                executor::reconcile_open(&ctx, child).await?,
+                                Some(ready.clone())
+                            );
+                            ready
+                        } else {
+                            child
+                        };
                         assert_eq!(child.state, SandboxAllocationState::Ready);
                         assert_eq!(executor::open(&ctx, name).await?, child);
-                        json!(true)
+                        if action == "recover" {
+                            serde_json::to_value(child)?
+                        } else {
+                            json!(true)
+                        }
                     }
                     "submit" if name == "partition" => {
                         let child = catalog.get(&ctx, name)?.unwrap();
@@ -471,10 +521,13 @@ impl Cell for Parent {
                 if name == "retired" && deleting {
                     assert_eq!(retired.state, SandboxAllocationState::Deleted);
                     assert_eq!(fs::read_to_string("fault")?, name);
-                    let receipt = storage
-                        .get_json(&format!("result/{}", retired.execution_scope))?
-                        .unwrap();
-                    exit_owner(&receipt);
+                    // A failed probe also retires its child. Only inject the
+                    // lost acknowledgement once the result has been sealed.
+                    if let Some(receipt) =
+                        storage.get_json(&format!("result/{}", retired.execution_scope))?
+                    {
+                        exit_owner(&receipt);
+                    }
                 }
                 retired
             } else {
@@ -520,7 +573,16 @@ impl Cell for Parent {
             } else if action == "allocation" {
                 serde_json::to_value(&child)?
             } else if action == "inspect" {
-                catalog.inspect_child(&ctx, &child).await?
+                let observed = catalog.inspect_child(&ctx, &child).await?;
+                if child.state == SandboxAllocationState::Reserved
+                    && observed["provider"]["state"] == "stopped"
+                {
+                    assert!(executor::reconcile_open(&ctx, child.clone())
+                        .await?
+                        .is_none());
+                    assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);
+                }
+                observed
             } else if action == "retire" {
                 json!(child.state == SandboxAllocationState::Deleted)
             } else {
@@ -777,13 +839,16 @@ async fn admit(client: &reqwest::Client, address: &str, name: &str) {
     }
 }
 
+const SETTLE_BUDGET: Duration = Duration::from_secs(80);
+
 async fn exercise(
     client: &reqwest::Client,
     address: &str,
     name: &str,
     image: &str,
     logs: &Path,
-) -> Result<Option<Value>, String> {
+    budget: Duration,
+) -> Result<Option<Value>, (String, &'static str)> {
     let request = async |action: &str| call(client, address, name, action).await;
     admit(client, address, name).await;
     // Check the actual child before any workflow code runs, including jobs
@@ -840,21 +905,32 @@ async fn exercise(
     let mut live = false;
     let mut loaded = false;
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(80);
-    loop {
+    let retire = async || {
+        assert_eq!(request("retire").await, true);
+        assert_absent(id);
         assert!(
-            std::time::Instant::now() < deadline,
-            "{name} did not settle"
+            !allocation.group.try_exists().unwrap(),
+            "{name} retained its cgroup"
         );
+    };
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            // Preserve the failure, but leave teardown to the owner of the
+            // exact allocation before the test loses its Cellar state.
+            eprintln!("{name} did not settle target={id} acknowledged={cursor}");
+            retire().await;
+            return Err((allocation.host, "did not settle"));
+        }
         if name == "timeout" {
             // Disconnect the client. Only the Parent alarm can stop this
             // quiet command. Check Docker before any further Cell request.
             let until = std::time::Instant::now() + Duration::from_secs(15);
             while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
-                assert!(
-                    std::time::Instant::now() < until,
-                    "alarm did not stop the job"
-                );
+                if std::time::Instant::now() >= until {
+                    retire().await;
+                    return Err((allocation.host, "alarm did not stop the job"));
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
@@ -1032,7 +1108,10 @@ async fn exercise(
     if matches!(name, "cancel" | "overflow" | "pressure" | "oom" | "tasks") {
         let stop = std::time::Instant::now() + Duration::from_secs(10);
         while !docker(&["ps", "--quiet", "--filter", &format!("id={id}")]).is_empty() {
-            assert!(std::time::Instant::now() < stop, "{name} left {id} running");
+            if std::time::Instant::now() >= stop {
+                retire().await;
+                return Err((allocation.host, "container remained running"));
+            }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
@@ -1059,15 +1138,10 @@ async fn exercise(
         assert_eq!(request("seal").await, true);
         assert!(request("result").await.is_null());
     }
-    assert_eq!(request("retire").await, true);
-    assert_absent(id);
-    assert!(
-        !allocation.group.try_exists().unwrap(),
-        "{name} retained its cgroup"
-    );
+    retire().await;
     println!("{name} target={id} live_output={live} acknowledged={cursor} retired=true");
     if cursor > 0 && !live {
-        return Err(allocation.host);
+        return Err((allocation.host, "expected output before exit"));
     }
     Ok(if let Some(outcome) = outcome {
         let receipt = request("result").await;
@@ -1150,14 +1224,28 @@ fn jobs(image: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_workspace_observations() {
+    workspace_steps(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_start_reply_recovers_running_workspace_without_replacement() {
+    workspace_steps(true).await;
+}
+
+async fn workspace_steps(lose_reply: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let (node, address, image) = host::workspace(directory.path()).await;
+    let (node, address, image) = host::workspace(directory.path(), lose_reply).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let request = async |action: &str| call(&client, &address, "workspace", action).await;
-    assert_eq!(request("open").await, true);
+    let reserved = if lose_reply {
+        Some(serde_json::from_value(request("lose").await).unwrap())
+    } else {
+        assert_eq!(request("open").await, true);
+        None
+    };
     let id = docker(&[
         "ps",
         "--all",
@@ -1169,6 +1257,11 @@ async fn managed_workspace_observations() {
         &format!("label=cellar.class={}", sandbox::CLASS),
     ]);
     let allocation = profile(&id, &image);
+    if let Some(original) = reserved {
+        let ready = serde_json::from_value(request("recover").await).unwrap();
+        assert!(executor::same_child(original, &ready));
+        profile(&id, &image);
+    }
     let until = std::time::Instant::now() + Duration::from_secs(40);
     let observation = loop {
         let result = request("advance").await;
@@ -1194,7 +1287,7 @@ async fn managed_workspace_observations() {
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnected_collector_stops_the_command_group_without_parent_calls() {
     let directory = tempfile::tempdir().unwrap();
-    let (node, address, image) = host::workspace(directory.path()).await;
+    let (node, address, image) = host::workspace(directory.path(), false).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -1278,6 +1371,27 @@ async fn expired_lease_retires_running_child() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn observer_timeout_retires_the_child_without_a_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let (node, address, image) = start(directory.path(), false).await;
+    let client = reqwest::Client::new();
+    let (host, reason) = exercise(
+        &client,
+        &address,
+        "lost",
+        &image,
+        directory.path(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    let result = call(&client, &address, "lost", "result").await;
+    stop_local(node, &host).await;
+    assert_eq!(reason, "did not settle");
+    assert!(result.is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn managed_runsc() {
     let directory = tempfile::tempdir().unwrap();
     let logs = tempfile::tempdir().unwrap();
@@ -1291,12 +1405,12 @@ async fn managed_runsc() {
         "workflow", "failure", "cancel", "timeout", "pressure", "oom", "node", "broken",
         "overflow", "tasks",
     ] {
-        match exercise(&client, &address, name, &image, logs.path()).await {
+        match exercise(&client, &address, name, &image, logs.path(), SETTLE_BUDGET).await {
             Ok(Some(result)) => receipts.push((name, result)),
             Ok(None) => {}
-            Err(host) => {
+            Err((host, reason)) => {
                 stop_local(node, &host).await;
-                panic!("{name}: expected output before exit");
+                panic!("{name}: {reason}");
             }
         }
     }
@@ -1392,7 +1506,7 @@ async fn interrupted_owner() {
     let fault = fs::read_to_string("fault").unwrap();
     let state = Path::new("state").canonicalize().unwrap();
     let stalled = matches!(fault.as_str(), "created" | "deadline");
-    let (_node, address, image) = start(&state, stalled).await;
+    let (node, address, image) = start(&state, stalled).await;
     let client = reqwest::Client::new();
     match fault.as_str() {
         "open" | "created" | "deadline" => {
@@ -1406,9 +1520,19 @@ async fn interrupted_owner() {
         }
         "unread" => exit_owner(&unread(&client, &address).await),
         "sealed" | "cancel" | "timeout" | "exited" | "retired" => {
-            exercise(&client, &address, &fault, &image, Path::new("."))
-                .await
-                .unwrap();
+            if let Err((host, reason)) = exercise(
+                &client,
+                &address,
+                &fault,
+                &image,
+                Path::new("."),
+                SETTLE_BUDGET,
+            )
+            .await
+            {
+                stop_local(node, &host).await;
+                panic!("{fault}: {reason}");
+            }
             panic!("unexpected completion reply");
         }
         _ => panic!("unknown fault"),
