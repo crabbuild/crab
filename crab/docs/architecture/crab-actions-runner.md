@@ -2312,6 +2312,31 @@ the maximum checkout size or unattended recovery after a node fence.
 | 324 | 1,024 | 64 | 256 | 96 | 16 MiB | 4 MiB |
 | 2,500 | 2,048 | 96 | 384 | 96 | 96 MiB | 4 MiB |
 
+For standalone node recovery, follow the
+[Unix supervisor guide](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing).
+The [RustFS process test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+queues a workflow without an enrolled executor. It requires a confirmed
+job reservation before denying storage, a failed lease check while the
+public port is closed, and identical run details after the replacement
+recovers. Replaying the submission must leave one run. Cancelling it
+must release the reservation. The authenticated macOS ARM64 trial
+passed in 84.09 seconds with loopback RustFS 1.0.0-rc.1, a proxy
+returning HTTP 503 and Cellar 0.2.4. The architecture workflow also
+selects this test in its Linux RustFS suite. This covers queue recovery.
+Running sandbox recovery and cross-host retirement need separate proof.
+
+Two macOS ARM64 trials used a local-mode server, a real Git push and a
+separate loopback RustFS process. Pausing RustFS for 41.5 and 71.4
+seconds fenced the serving child. The supervisor rejected one and two
+lease checks respectively. In the longer trial, half-second probes
+found the public port closed from the first restart wait until storage
+resumed. A different child returned the original queued run and permit,
+and accepted the identical submission without duplicating it, 7.3 and
+8.7 seconds after storage resumed. Cancellation released the permit in
+each case. Both supervisors exited cleanly. The longer trial logged a
+deferred Git projection before storage stopped. These trials exercised
+one host and a healthy local disk.
+
 On 2026-12-19 the Linux ARM64 run at `5e7c25760f7` passed with Cellar
 0.2.2 and gVisor in 117.56 seconds. The fixture added 320 nested files,
 768 KiB of random data and 2 MiB of compressible data. An earlier attempt

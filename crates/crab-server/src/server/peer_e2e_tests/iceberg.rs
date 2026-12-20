@@ -17,6 +17,7 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -398,24 +399,121 @@ async fn supervised_server_rejoins_after_storage_lease_fencing() {
     let (gate, endpoint, _proxy) = storage_gate().await;
     let fixture = ProcessFixture::new("supervised-rejoin").await;
     let replica = &fixture.first;
+    let catalog: Value =
+        serde_json::from_str(&run(fixture.command(replica).args(["repository", "list"])).await)
+            .unwrap();
+    let repository = catalog["repositories"][0]["id"].as_str().unwrap();
     let log_path = fixture.local.path().join("supervised.log");
     let mut supervisor = fixture
         .command(replica)
         .env("AWS_ENDPOINT_URL_S3", endpoint)
+        .env("RUST_LOG", "warn")
         .arg("supervise")
         .stderr(std::fs::File::create(&log_path).unwrap())
         .spawn()
         .unwrap();
-    let ready = || async {
-        tokio::time::timeout(Duration::from_secs(90), async {
+    let verify = async {
+        let ready = || async {
+            tokio::time::timeout(Duration::from_secs(90), async {
+                loop {
+                    if fixture
+                        .client
+                        .get(format!("{}/api/session", replica.origin))
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status().is_success())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        ready().await;
+        // A ready listener alone does not prove recovery. Confirm a durable
+        // reservation before the outage, then replay it on the replacement.
+        let origin = replica.origin.as_str();
+        let client = &fixture.client;
+        let (cookie, session, token) = prepare_writer(&fixture, &["alice-id"]).await;
+        let source = fixture.local.path().join("git");
+        run(git()
+            .args(["init", "--initial-branch=main", "--object-format=sha1"])
+            .arg(&source))
+        .await;
+        std::fs::create_dir_all(source.join(".github/workflows")).unwrap();
+        std::fs::write(
+            source.join(".github/workflows/ci.yml"),
+            "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo build}]}}",
+        ).unwrap();
+        local_git(&source, &["add", ".github"]).await;
+        local_git(&source, &["commit", "-m", "Queue build before partition"]).await;
+        let commit = local_git(&source, &["rev-parse", "HEAD"]).await;
+        let remote = format!("{origin}/git/team/private.git");
+        run(git_authenticated(token["token"].as_str().unwrap())
+            .current_dir(&source)
+            .args(["push", &remote, "HEAD:refs/heads/main"]))
+        .await;
+        let write = |path: &str| {
+            request(client, origin, &cookie, &session, Method::POST, path)
+                .header("x-crab-repository-id", repository)
+        };
+        let submission = json!({"submission_id":Uuid::now_v7(),"expected_commit":commit});
+        let dispatch = async || {
+            let response = write(&format!("{REPOSITORY}/actions/workflows/ci.yml/dispatch"))
+                .json(&submission)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED, "{}", body["error"]);
+            body
+        };
+        let accepted = dispatch().await;
+        let id = accepted["run"]["key"]["run"].as_str().unwrap();
+        let history = format!("{REPOSITORY}/actions/runs");
+        let detail = format!("{history}/{id}");
+        let read = async |path: &str| {
+            client
+                .get(format!("{origin}{path}"))
+                .header(header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let queued = tokio::time::timeout(Duration::from_secs(45), async {
             loop {
-                if fixture
-                    .client
-                    .get(format!("{}/api/session", replica.origin))
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
+                let view = read(&detail).await;
+                if view["permits_pending"] == false && view["reserved_jobs"] == json!(["build[0]"])
                 {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(queued["run"]["commit"], commit);
+        assert_eq!(queued["execution_enabled"], false);
+        gate.pause.store(STORAGE_UNAVAILABLE, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(15), gate.hit.notified())
+            .await
+            .unwrap();
+        // Only the child loses authority. Keep storage unavailable until the
+        // supervisor has reaped it and begun waiting for a safe replacement.
+        tokio::time::timeout(Duration::from_secs(140), async {
+            loop {
+                assert!(supervisor.try_wait().unwrap().is_none());
+                let log = std::fs::read_to_string(&log_path).unwrap();
+                if log.contains("serving lease expiry not confirmed") {
+                    assert!(log.contains("waiting to recover fenced Crab Server"));
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -423,34 +521,78 @@ async fn supervised_server_rejoins_after_storage_lease_fencing() {
         })
         .await
         .unwrap();
-    };
-    ready().await;
-    gate.pause.store(STORAGE_UNAVAILABLE, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(15), gate.hit.notified())
+        assert!(
+            tokio::net::TcpStream::connect(replica.origin.trim_start_matches("http://"))
+                .await
+                .is_err()
+        );
+        gate.pause.store(0, Ordering::Release);
+        ready().await;
+        assert_eq!(read(&detail).await, queued);
+        assert_eq!(dispatch().await, accepted);
+        assert_eq!(read(&history).await["runs"].as_array().unwrap().len(), 1);
+        let response = write(&format!("{detail}/cancel"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let view = read(&detail).await;
+                if view["status"] == "cancelled" {
+                    assert_eq!(view["reserved_jobs"], json!([]));
+                    assert_eq!(view["executor_jobs"], json!([]));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
         .await
         .unwrap();
-    // Only the child loses authority. Keep storage unavailable until the
-    // supervisor has reaped it and begun waiting for a safe replacement.
-    tokio::time::timeout(Duration::from_secs(140), async {
-        loop {
-            assert!(supervisor.try_wait().unwrap().is_none());
-            let log = std::fs::read_to_string(&log_path).unwrap();
-            if log.contains("waiting to recover fenced Crab Server") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        tokio::net::TcpStream::connect(replica.origin.trim_start_matches("http://"))
-            .await
-            .is_err()
-    );
+    };
+    let outcome = std::panic::AssertUnwindSafe(verify).catch_unwind().await;
+    // Dropping the supervisor alone can leave its serving child behind.
     gate.pause.store(0, Ordering::Release);
-    ready().await;
-    stop(supervisor).await;
+    if outcome.is_ok() || supervisor.try_wait().unwrap().is_none() {
+        stop(supervisor).await;
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn prepare_writer(fixture: &ProcessFixture, subjects: &[&str]) -> (String, Value, Value) {
+    let replica = &fixture.first;
+    let origin = replica.origin.as_str();
+    let client = &fixture.client;
+    run(fixture
+        .command(replica)
+        .args(["cells", "initialize-directory"]))
+    .await;
+    fixture.prepare_account_audit(replica).await;
+    run(fixture
+        .command(replica)
+        .args(["accounts", "prepare-credentials"]))
+    .await;
+    for subject in subjects {
+        provision(client, origin, subject).await;
+    }
+    let cookie = login(client, origin, "/team/private").await;
+    let session = get_session(client, origin, &cookie).await;
+    let token = issue_git_token(
+        request(
+            client,
+            origin,
+            &cookie,
+            &session,
+            Method::POST,
+            "/api/git-token",
+        )
+        .json(&json!({"owner":"team","repository":"private","access":"write"})),
+    )
+    .await;
+    (cookie, session, token)
 }
 
 async fn storage_gate() -> (
@@ -503,32 +645,7 @@ async fn iceberg_gate(query: bool) {
     .unwrap();
     let repository = repositories["repositories"][0]["id"].as_str().unwrap();
     let first = fixture.start(&fixture.first).await;
-    run(fixture
-        .command(&fixture.first)
-        .args(["cells", "initialize-directory"]))
-    .await;
-    fixture.prepare_account_audit(&fixture.first).await;
-    run(fixture
-        .command(&fixture.first)
-        .args(["accounts", "prepare-credentials"]))
-    .await;
-    for subject in ["alice-id", "bob-id"] {
-        provision(&fixture.client, a, subject).await;
-    }
-    let cookie = login(&fixture.client, a, "/team/private").await;
-    let session = get_session(&fixture.client, a, &cookie).await;
-    let token = issue_git_token(
-        request(
-            &fixture.client,
-            a,
-            &cookie,
-            &session,
-            Method::POST,
-            "/api/git-token",
-        )
-        .json(&json!({"owner":"team","repository":"private","access":"write"})),
-    )
-    .await;
+    let (cookie, session, token) = prepare_writer(&fixture, &["alice-id", "bob-id"]).await;
     let token = token["token"].as_str().unwrap();
     let credential: Value = request(
         &fixture.client,

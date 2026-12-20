@@ -5,6 +5,7 @@ use crate::{
     repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
 };
 use capacity::CellCapacityReport;
+use cellar::sdk::NodeOutcome;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
 use std::{
     sync::{
@@ -641,7 +642,8 @@ pub async fn serve(config: Config) -> Result<()> {
                 .shutdown(cellar::sdk::ShutdownMode::Preserve)
                 .await
                 .map_err(crate::cells::Error::sdk)
-                .and_then(crate::cells::runtime::finish_shutdown);
+                .map_err(crate::Error::Cell)
+                .and_then(serving_shutdown);
             let transport_result = transport.shutdown().await;
             stopped?;
             transport_result?;
@@ -980,6 +982,8 @@ pub async fn serve(config: Config) -> Result<()> {
     server.node_healthy.store(false, Ordering::Release);
     cancellation.cancel();
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
+    // Keep the joined node's outcome even if a later peer drain times out.
+    let mut cells = Ok(());
     let cleanup = async {
         // HTTP and Git work must finish before Cellar closes its event domain.
         let public_result = if public_ended {
@@ -1034,17 +1038,14 @@ pub async fn serve(config: Config) -> Result<()> {
         // Restarts preserve this logical node. Explicit scale-down releases
         // ownership and waits for a successor before the transport closes.
         let shutdown_mode = *server.shutdown_mode.borrow();
-        let cells = if node_ended {
-            Ok(())
-        } else {
-            node.shutdown(shutdown_mode)
+        if !node_ended {
+            cells = node
+                .shutdown(shutdown_mode)
                 .await
                 .map_err(crate::cells::Error::sdk)
                 .map_err(crate::Error::Cell)
-                .and_then(|outcome| {
-                    crate::cells::runtime::finish_shutdown(outcome).map_err(crate::Error::Cell)
-                })
-        };
+                .and_then(serving_shutdown);
+        }
         runtime.shutdown().await;
         management_shutdown.cancel();
         let management = if management_ended {
@@ -1065,14 +1066,34 @@ pub async fn serve(config: Config) -> Result<()> {
             .and(retention)
             .and(maintenance)
             .and(background_result)
-            .and(cells)
             .and(management)
             .and(peers)
     };
     let cleaned = tokio::time::timeout_at(deadline, cleanup)
         .await
-        .map_err(|_| crate::Error::ShutdownTimeout)?;
-    primary.and(cleaned)
+        .unwrap_or(Err(crate::Error::ShutdownTimeout));
+    serving_result(primary, cells, cleaned)
+}
+
+fn serving_shutdown(outcome: NodeOutcome) -> Result<()> {
+    if matches!(outcome, NodeOutcome::Fenced { .. }) {
+        return Err(crate::Error::CellStopped(outcome));
+    }
+    crate::cells::runtime::finish_shutdown(outcome).map_err(crate::Error::Cell)
+}
+
+fn serving_result(primary: Result<()>, cells: Result<()>, cleanup: Result<()>) -> Result<()> {
+    // A failed verification or worker can win the select before finished().
+    // Only Cellar's explicit fence authorizes replacement after process exit.
+    if matches!(cleanup, Err(crate::Error::ShutdownTimeout)) {
+        tracing::error!("server shutdown exceeded its deadline");
+    }
+    match (primary, cells, cleanup) {
+        (Err(fence @ crate::Error::CellStopped(NodeOutcome::Fenced { .. })), _, _)
+        | (_, Err(fence @ crate::Error::CellStopped(NodeOutcome::Fenced { .. })), _) => Err(fence),
+        (_, _, Err(crate::Error::ShutdownTimeout)) => Err(crate::Error::ShutdownTimeout),
+        (primary, cells, cleanup) => primary.and(cleanup).and(cells),
+    }
 }
 
 /// A hosted listener task's completion, or never while it is not running.
