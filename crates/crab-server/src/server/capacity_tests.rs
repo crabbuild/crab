@@ -19,7 +19,7 @@ fn local_resources(
 async fn minimum_profile_bounds_read_retention_and_cpu_from_process_resources() {
     let mut resources = local_resources(GIB, 32 * GIB, 1024);
     resources.job_credits = 1;
-    let report = CellCapacityReport::from_resources(resources).unwrap();
+    let report = CellCapacityReport::from_resources(resources, false).unwrap();
     let options = report.read_runtime();
     let runtime = crab_remote_git::RemoteGitRuntime::new(
         options,
@@ -37,9 +37,45 @@ fn dataset_projection_slots_follow_local_memory_and_cpu() {
     for (memory, jobs, expected) in [(1, 16, 1), (4, 16, 4), (4, 2, 2), (32, 16, 8)] {
         let mut resources = local_resources(memory * GIB, 32 * GIB, 1024);
         resources.job_credits = jobs;
-        let report = CellCapacityReport::from_resources(resources).unwrap();
+        let report = CellCapacityReport::from_resources(resources, false).unwrap();
         assert_eq!(report.dataset_projection_slots(), expected);
     }
+}
+
+#[test]
+fn actions_reservation_leaves_room_for_cells_before_shedding() {
+    // At 80% the server has exactly its minimum 512 MiB Cell budget.
+    let minimum = (4 * GIB + 512 * MIB) / 4 * 5;
+    let measure =
+        |memory| CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, 1024), true);
+    for bytes in [4 * GIB, 5 * GIB, minimum - 1] {
+        assert!(measure(bytes).is_err());
+    }
+    assert!(measure(minimum).is_ok());
+}
+
+#[test]
+fn actions_reservation_reduces_admission_without_lowering_cellar_watermarks() {
+    let host = local_resources(6 * GIB, 32 * GIB, 1024);
+    let runner = CellCapacityReport::from_resources(host, true).unwrap();
+    let full = CellCapacityReport::from_resources(host, false).unwrap();
+    let server =
+        CellCapacityReport::from_resources(local_resources(2 * GIB, 32 * GIB, 1024), false)
+            .unwrap();
+    assert_eq!(runner.admission.pressure(), full.admission.pressure());
+    assert_eq!(
+        runner.admission.max_active_cells,
+        server.admission.max_active_cells
+    );
+    assert_eq!(runner.iceberg_slots(), server.iceberg_slots());
+    assert_eq!(
+        runner.dataset_projection_slots(),
+        server.dataset_projection_slots()
+    );
+    assert_eq!(
+        runner.read_runtime().max_object_cache_bytes,
+        server.read_runtime().max_object_cache_bytes
+    );
 }
 
 #[test]
@@ -121,7 +157,8 @@ fn iceberg_peer_admission_preserves_server_headroom() {
         (2 * GIB, 32 * MIB),
     ] {
         let report =
-            CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, 1024)).unwrap();
+            CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, 1024), false)
+                .unwrap();
         assert_eq!(report.iceberg_task_bytes(), expected as usize);
     }
 }
@@ -131,7 +168,7 @@ fn concurrent_queries_are_bounded_by_memory_and_job_credits() {
     for (gib, credits, expected) in [(2, 4, 1), (4, 4, 3), (8, 2, 2), (32, 16, 4)] {
         let mut resources = local_resources(gib * GIB, 32 * GIB, 1024);
         resources.job_credits = credits;
-        let report = CellCapacityReport::from_resources(resources).unwrap();
+        let report = CellCapacityReport::from_resources(resources, false).unwrap();
         assert_eq!(report.iceberg_slots(), expected);
     }
 }

@@ -193,8 +193,9 @@ It requires a local Docker socket, runsc with the qualified 128 MiB root
 overlay, a pinned unprivileged runner image and the Cellar fence image.
 Before enabling the executor, [verify both OCI archives and the action
 inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
-with the independent Ed25519 release key. Preload the selected images
-and compare their Docker IDs to the verified receipt. The runner image must provide `/usr/bin/env`,
+with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
+on a drained host to import the selected images and check their Docker IDs.
+Keep the verified receipt. The runner image must provide `/usr/bin/env`,
 `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
 and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install
 the pinned setup-node distribution and Node 22.24.0 cache as in
@@ -304,7 +305,12 @@ Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
 Provision capacity for one `compute-2` sandbox (2 vCPUs, 4 GiB)
-plus the host, daemon and server.
+plus the host, daemon and server. Run `cells capacity --json` with the
+executor configured. The 4 GiB reservation must leave at least 512 MiB
+below Cellar's 80% watermark. Check effective memory after cgroup and VM
+limits. This is an admission floor. Provision additional space for load.
+Startup checks the Docker CPU count and registered `runsc` overlay before
+accepting work. Recheck the registration after a Docker or host restart.
 Cellar reserves one output spool per host slot. Unread output can
 therefore block another command even after container exit. The enrolled
 engine has one slot. The standalone `basic` pressure probe has its own

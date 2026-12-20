@@ -462,10 +462,12 @@ async fn start_test_node(
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+    let budget = crate::server::capacity::CellCapacityReport::from_resources(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
+        config.cells.actions_executor.is_some(),
     )
-    .unwrap();
+    .unwrap()
+    .admission;
     start_with_buckets(
         &config,
         public_address,

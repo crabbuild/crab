@@ -205,8 +205,8 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn query_memory(&mut self, bytes: u64) {
         self.cell_capacity.resources.memory_bytes = bytes;
-        self.cell_capacity.admission =
-            capacity::CellRuntimeBudget::from_resources(self.cell_capacity.resources).unwrap();
+        self.cell_capacity =
+            CellCapacityReport::from_resources(self.cell_capacity.resources, false).unwrap();
         self.iceberg =
             crate::iceberg::State::new(self.local_staging.test_cache_root(), &self.cell_capacity);
     }
@@ -527,8 +527,7 @@ pub async fn serve(config: Config) -> Result<()> {
     )?);
     let pipelines = crate::api::Pipelines::load(&config.pipelines).await?;
     std::fs::create_dir_all(&config.cells.data_dir)?;
-    let capacity =
-        CellCapacityReport::measure(&config.cells.data_dir, config.cells.local_disk_limit_bytes)?;
+    let capacity = CellCapacityReport::measure(&config.cells)?;
     let budget = capacity.admission;
     let session_dir = config
         .cells

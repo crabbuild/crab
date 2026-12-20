@@ -10,6 +10,7 @@ use std::sync::Arc;
 // The scheduler and the local Cellar resource profile share this bound.
 // Retained output keeps a slot occupied through confirmed retirement.
 pub(super) const EXECUTOR_SLOTS: usize = 1;
+pub(crate) const EXECUTOR_MEMORY_BYTES: u64 = EXECUTOR_SLOTS as u64 * (4 << 30);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,7 +314,7 @@ impl Enrollment {
                 super::sandbox::Resources {
                     instance: "compute-2",
                     slots: EXECUTOR_SLOTS as u64,
-                    memory_bytes: 4 << 30,
+                    memory_bytes: EXECUTOR_MEMORY_BYTES,
                 },
             )
             .map_err(Error::sdk)?,

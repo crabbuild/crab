@@ -136,6 +136,27 @@ pub(super) struct Watchdog {
     timers: Mutex<BTreeMap<String, Timer>>,
 }
 
+fn check_host(info: &Value) -> Result<()> {
+    if info["NCPU"].as_u64().is_none_or(|count| count < 2) {
+        return Err(Error::Invalid("Actions compute-2 requires two Docker CPUs"));
+    }
+    let args = info["Runtimes"]["runsc"]["runtimeArgs"].as_array();
+    // The runtime registration can disappear on a daemon restart. Check
+    // the qualified root overlay before a workflow can reserve a child.
+    if args.is_none_or(|args| {
+        let mut overlays = args
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|arg| arg.starts_with("--overlay"));
+        overlays.next() != Some("--overlay2=root:self,size=134217728") || overlays.next().is_some()
+    }) {
+        return Err(Error::Invalid(
+            "Actions requires runsc with the 128 MiB root overlay",
+        ));
+    }
+    Ok(())
+}
+
 impl Watchdog {
     pub(super) async fn install(
         digest: String,
@@ -145,6 +166,7 @@ impl Watchdog {
         platform: &str,
     ) -> Result<Arc<Self>> {
         let docker = engine()?;
+        check_host(&inspect(docker.get("http://localhost/info")).await?)?;
         for id in [image, fence] {
             let info = inspect(docker.get(format!("http://localhost/images/{id}/json"))).await?;
             if info["Id"] != id || info["Os"] != "linux" || info["Architecture"] != platform {

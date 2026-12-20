@@ -5,6 +5,13 @@ and a resident-cell limit derived from process memory and file descriptors.
 `cells capacity --json` reports the startup resource and admission envelope; it
 is not a throughput or production-scale qualification.
 
+With an [Actions executor](../CELLAR.md#actions-executor-enrollment),
+Crab reserves 4 GiB for the sandbox before sizing resident Cells, Git
+caches, Hub writes, dataset projections and Iceberg queries. The reported
+memory limit still describes the host or cgroup. Cellar includes the
+container reservation in its pressure measurements. Admission fails if
+less than 512 MiB remains below the high watermark after that charge.
+
 ## Locate the limit for a file
 
 | Operation | Bound | What happens |

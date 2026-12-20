@@ -35,9 +35,8 @@ pub(crate) async fn with_maintenance<T>(
     let incoming = crate::peer::incoming(internal.local_addr()?, work.clone(), stop.clone())?;
     let transport = crate::peer::PeerTransport::start(&tls).await?;
     let node_name = format!("crab-maintenance-{}", Uuid::now_v7());
-    let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
-        crate::resources::local_resources(local.path(), config.cells.local_disk_limit_bytes)?,
-    )?;
+    let budget =
+        crate::server::capacity::CellCapacityReport::measure(&maintenance.cells)?.admission;
     let started = super::runtime::start(
         &maintenance,
         public.local_addr()?,

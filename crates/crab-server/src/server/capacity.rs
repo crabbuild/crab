@@ -22,11 +22,13 @@ pub(crate) struct CellRuntimeBudget {
 pub(crate) struct CellCapacityReport {
     pub(super) version: u32,
     pub(super) resources: crate::resources::LocalResources,
-    pub(super) admission: CellRuntimeBudget,
+    pub(crate) admission: CellRuntimeBudget,
+    #[serde(skip)]
+    server_memory_bytes: u64,
 }
 
 impl CellRuntimeBudget {
-    pub(crate) fn from_resources(resources: crate::resources::LocalResources) -> Result<Self> {
+    pub(super) fn from_resources(resources: crate::resources::LocalResources) -> Result<Self> {
         if resources.memory_bytes < GIB {
             return Err(crate::Error::Config(
                 "Cellar requires at least 1 GiB effective memory",
@@ -87,7 +89,7 @@ impl CellCapacityReport {
     pub(crate) fn iceberg_slots(&self) -> usize {
         // Reserve half the node for non-query work. Each extra worker needs
         // the full decode allowance plus its own exchange and transport buffers.
-        let memory = self.resources.memory_bytes / 2 / (512 * MIB + 4 * MAX_MAP_BYTES);
+        let memory = self.server_memory_bytes / 2 / (512 * MIB + 4 * MAX_MAP_BYTES);
         self.resources
             .job_credits
             .min(memory as usize)
@@ -97,17 +99,17 @@ impl CellCapacityReport {
     pub(crate) fn iceberg_task_bytes(&self) -> usize {
         // Keep half for the server and 512 MiB for the operator pool, decode
         // buffers and worker overhead. Budget four copies of the task frame.
-        let spare = (self.resources.memory_bytes / 2 / self.iceberg_slots() as u64)
-            .saturating_sub(512 * MIB);
+        let spare =
+            (self.server_memory_bytes / 2 / self.iceberg_slots() as u64).saturating_sub(512 * MIB);
         (spare / 4).min(MAX_MAP_BYTES) as usize
     }
 
     pub(super) fn hub_write_budget_mib(&self) -> usize {
-        (self.resources.memory_bytes / 3 / MIB).min(4096) as usize
+        (self.server_memory_bytes / 3 / MIB).min(4096) as usize
     }
 
     pub(super) fn dataset_projection_slots(&self) -> usize {
-        let by_memory = (self.resources.memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
+        let by_memory = (self.server_memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
         self.resources
             .job_credits
             .min(usize::try_from(by_memory).unwrap_or(usize::MAX))
@@ -124,7 +126,7 @@ impl CellCapacityReport {
             + options.max_parsed_cache_bytes
             + options.max_blame_cache_bytes
             + options.max_negative_cache_bytes;
-        let available = usize::try_from(self.resources.memory_bytes / 8)
+        let available = usize::try_from(self.server_memory_bytes / 8)
             .unwrap_or(usize::MAX)
             .min(cached);
         // The shared reader adds fixed transient headroom to these cache caps.
@@ -142,23 +144,44 @@ impl CellCapacityReport {
         options
     }
 
-    pub(super) fn measure(directory: &std::path::Path, limit: u64) -> Result<Self> {
-        Self::from_resources(crate::resources::local_resources(directory, limit)?)
+    pub(crate) fn measure(cells: &crate::CellsConfig) -> Result<Self> {
+        let resources =
+            crate::resources::local_resources(&cells.data_dir, cells.local_disk_limit_bytes)?;
+        Self::from_resources(resources, cells.actions_executor.is_some())
     }
 
-    fn from_resources(resources: crate::resources::LocalResources) -> Result<Self> {
+    pub(crate) fn from_resources(
+        resources: crate::resources::LocalResources,
+        actions: bool,
+    ) -> Result<Self> {
+        let mut server = resources;
+        if actions {
+            let reserved = crate::cells::EXECUTOR_MEMORY_BYTES;
+            let pressure =
+                cellar::sdk::PressureConfig::from_limits(Some(resources.memory_bytes), None);
+            // Cellar charges the full container reservation while the job
+            // runs. Leave the minimum Cell budget below its high watermark.
+            if pressure
+                .high_bytes
+                .is_none_or(|high| high < reserved + 512 * MIB)
+            {
+                return Err(crate::Error::Config(
+                    "Actions requires 4 GiB for compute-2 plus 512 MiB below the Cellar memory watermark",
+                ));
+            }
+            server.memory_bytes -= reserved;
+        }
+        let mut admission = CellRuntimeBudget::from_resources(server)?;
+        // Cellar adds reservations to measured usage itself. Applying its
+        // thresholds to the smaller server budget would count them twice.
+        admission.memory_limit_bytes = resources.memory_bytes;
         Ok(Self {
             version: 2,
-            admission: CellRuntimeBudget::from_resources(resources)?,
+            admission,
+            server_memory_bytes: server.memory_bytes,
             resources,
         })
     }
-}
-
-pub(crate) fn report(directory: &std::path::Path, limit: u64) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&CellCapacityReport::measure(
-        directory, limit,
-    )?)?)
 }
 
 #[cfg(test)]
@@ -171,7 +194,7 @@ pub(crate) fn for_test() -> CellCapacityReport {
         available_file_descriptors: 10_000,
         job_credits: 4,
     };
-    CellCapacityReport::from_resources(resources).unwrap()
+    CellCapacityReport::from_resources(resources, false).unwrap()
 }
 
 #[cfg(test)]

@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn enrollment_requires_compute_capacity_and_the_qualified_runsc_overlay() {
+    let overlay = "--overlay2=root:self,size=134217728";
+    let info =
+        |cpus: u64, args: Value| json!({"NCPU": cpus,"Runtimes":{"runsc":{"runtimeArgs":args}}});
+    assert!(check_host(&info(2, json!([overlay]))).is_ok());
+    assert!(check_host(&info(1, json!([overlay]))).is_err());
+    assert!(check_host(&json!({"NCPU": 2,"Runtimes":{}})).is_err());
+    for args in [
+        json!([]),
+        json!(["--overlay2=root:self"]),
+        json!([overlay, "--overlay=false"]),
+    ] {
+        assert!(check_host(&info(2, args)).is_err());
+    }
+}
+
+#[test]
 fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
     let id = "a".repeat(64);
     let row = json!({"Id":id,"Labels":{"cellar.cell":"scope","cellar.class":CLASS},"ImageID":"image","State":"running"});

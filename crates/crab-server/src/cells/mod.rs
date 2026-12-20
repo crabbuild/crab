@@ -10,6 +10,7 @@ pub(crate) mod catalog;
 mod client;
 pub(crate) mod directory;
 mod enrollment;
+pub(crate) use enrollment::EXECUTOR_MEMORY_BYTES;
 mod executor;
 mod initializer;
 pub(crate) mod organization;

@@ -56,7 +56,9 @@ pub use server::storage::probe_storage;
 /// Returns the resource-derived Cell admission envelope for this process.
 pub fn cell_capacity(config: &Config) -> Result<Vec<u8>> {
     config.validate()?;
-    server::capacity::report(&config.cells.data_dir, config.cells.local_disk_limit_bytes)
+    Ok(serde_json::to_vec(
+        &server::capacity::CellCapacityReport::measure(&config.cells)?,
+    )?)
 }
 
 /// Initializes the empty application Cell for one newly cataloged repository.
