@@ -1230,7 +1230,12 @@ The test creates real children and reads host cgroups. Discard the VM after
 qualification, including after a failed run. Run the cases serially on
 an otherwise idle daemon. The owner-loss test deliberately exits a separate
 process without invoking Cellar shutdown. Its ignored helper runs only from
-the parent test. Do not enable ignored tests directly.
+the parent test. Run only the specific ignored cases documented below.
+
+Install the complete matching gVisor bundle. A fresh VM with only `runsc`
+and its shim failed before the first fault injection because the separate
+`gvisor-bin/gvisor_sentry` executable was missing. Verify the companion
+binaries against the same release and smoke-test a sandbox before launch.
 
 For this small profile register `runsc` with the sole runtime argument
 `--overlay2=root:self,size=134217728`. On the disposable VM with the
@@ -1845,11 +1850,71 @@ the tombstone. Docker returned to its original inventory each time.
 These trials used a test parent and the `basic` profile. The runner VM
 and object store stayed available throughout.
 
+#### Runner restart and peer partition
+
+Use the two-host setup above through `checked`, substituting the same
+test name on both hosts. Keep the API and object store alive. Verify the
+runner's sole container is running and matches the target in `witness`.
+Use a separate connection for storage so a peer outage leaves it reachable.
+These two cases require room for a single `compute-2` sandbox (2 vCPUs,
+4 GiB) plus the host services. The runner checks the effective cgroup
+limits before writing `checked`.
+
+For `host::live_runner_loss_between_hosts`, use a disposable runner VM.
+Power loss will interrupt everything on that VM.
+
+1. Save the runner's `original` file off-host for assertions. Force the
+   VM off. Verify it stopped and wait longer than the 10-second lease.
+2. Create `release` on the API. Wait for `held` before booting the runner
+   from the same disk. Restore the runtime settings and port forwards.
+3. Keep `state/` intact. Copy the saved file to `restart` on the runner.
+   Run the same test there again. Once it writes `restarted`, create
+   `recover` on the API. The same submission must return the original
+   target with unknown status, no exit code and unread output. The result
+   stays hidden until deletion and then reports incomplete logs and
+   infrastructure failure.
+
+For `host::live_partition_between_hosts`, keep both VMs running.
+
+1. Disconnect both peer forwards, including established sessions. Check
+   both peer ports are unreachable from the opposite VM and both storage
+   endpoints still respond. Wait 70 seconds, within the 100-second
+   coordination timeout and the command's 120-second lifetime.
+2. Create `release` on the API. After `held`, create `isolated` on the
+   runner. Wait for `live` before restoring the peer links. The API must
+   retain the original permit and pending deletion without a result while
+   the runner still sees the original live container.
+3. Restore both links and create `recover` on the API.
+
+In either case, require a passing API process before creating `finish` on
+the runner. The API verifies the original tombstone, repeated retirement,
+permit release and output from a new command in a different container.
+Require a passing runner process and the original empty Docker inventory.
+
+On 2026-12-19 the Cellar 0.2.4 probe
+(`b37135bf7dd8ca6d5be87a85fa1e57c94b5d87c56b3a85833cf957b8d0a9c261`)
+ran on two ARM64 Linux VMs with independent disks and a fresh Moto 5.2.7
+bucket per trial. The runner had 3 vCPUs and 6 GiB of memory. Both fault
+cases measured `cpu.max = 200000 100000`, `memory.max = 4294967296` and
+`pids.max = 1024` on the live sandbox.
+
+| Fault | Elapsed through cleanup | Observation |
+| --- | ---: | --- |
+| Forced runner power loss | 55.2 s | The API still held the permit 13.4 s after the power cut began. The same disk yielded an unknown outcome after restart. |
+| Bidirectional peer outage | 99.5 s | After 70 s of isolation, teardown left the original job live and charged. Restoring the links allowed deletion and fresh execution. |
+
+These are elapsed test times, including setup and a ten-second cleanup
+check. The test parent calls the shared Crab executor directly. This
+does not exercise the production Repository ledger, host watchdog or
+HTTP admission path. Storage stayed online. Neither trial saturated the
+resource limits.
+
 #### Remaining Cellar gates
 
 Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
-execution-host loss, production-profile pressure, broader traffic checks and credential tracing
-remain open. The earlier 0.2.2 qualification identified two release constraints.
+permanent runner loss, storage partitions, production-profile pressure,
+broader traffic checks and credential tracing remain open. The earlier
+0.2.2 qualification identified two release constraints.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.

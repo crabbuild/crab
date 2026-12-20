@@ -484,6 +484,21 @@ impl Cell for Parent {
             } else {
                 catalog.get(&ctx, name)?.unwrap()
             };
+            // Observe without repairing the binding or releasing a charge.
+            // This read must also succeed while the execution host is down.
+            if action == "charged" {
+                let permits = storage.get_json("permits")?.unwrap();
+                let held = permits.as_object().unwrap().get(name);
+                if let Some(permit) = held {
+                    assert_eq!(permit["executor"], self.executor);
+                    assert_eq!(permit["manifest"], manifest);
+                    assert_eq!(permit["target"], allocation_key(&child));
+                }
+                let charged = held.is_some();
+                return Ok(Output::Http(
+                    http::Response::from_json(&charged)?.into_http(&ctx)?,
+                ));
+            }
             if child.state != SandboxAllocationState::Deleted {
                 // Recover a missing start reply only from the original named
                 // catalog entry. A retry cannot change executor or command.
@@ -512,6 +527,30 @@ impl Cell for Parent {
                 if changed {
                     storage.sync().await?;
                 }
+            }
+            if action == "partition" {
+                // Exercise real teardown while both peers still have storage.
+                // No reply from the runner can authorize freeing its slot.
+                let error = executor::retire(&ctx, child.clone(), &manifest)
+                    .await
+                    .unwrap_err();
+                let delivery = error.downcast_ref::<event_stream::DeliveryError>();
+                assert!(
+                    matches!(
+                        delivery.map(|e| e.code),
+                        Some(
+                            event_stream::ErrorCode::Unavailable
+                                | event_stream::ErrorCode::Ambiguous
+                        )
+                    ),
+                    "{error:#}"
+                );
+                let pending = catalog.get(&ctx, name)?.unwrap();
+                assert_eq!(pending.state, SandboxAllocationState::Deleting);
+                assert!(executor::same_child(child, &pending));
+                return Ok(Output::Http(
+                    http::Response::from_json(&pending)?.into_http(&ctx)?,
+                ));
             }
             let child = if action == "retire" {
                 // Crash at the transition only. A new owner replaying a
@@ -724,6 +763,10 @@ struct Allocation {
 }
 
 fn profile(id: &str, image: &str) -> Allocation {
+    check_profile(id, image, "basic")
+}
+
+fn check_profile(id: &str, image: &str, instance: &str) -> Allocation {
     let data: Vec<Value> = serde_json::from_str(&docker(&["container", "inspect", id])).unwrap();
     let container = &data[0];
     assert_eq!(container["Id"], id);
@@ -760,11 +803,19 @@ fn profile(id: &str, image: &str) -> Allocation {
     let pids = limit("pids.max");
     println!("{id} runsc internal={network} cpu={cpu} memory={memory} pids={pids}");
     let (quota, period) = cpu.split_once(' ').unwrap();
-    assert_eq!(
-        quota.parse::<u64>().unwrap() * 4,
-        period.parse::<u64>().unwrap()
-    );
-    assert_eq!(memory, "1073741824");
+    let quota = quota.parse::<u64>().unwrap();
+    let period = period.parse::<u64>().unwrap();
+    match instance {
+        "basic" => {
+            assert_eq!(quota * 4, period);
+            assert_eq!(memory, "1073741824");
+        }
+        "compute-2" => {
+            assert_eq!(quota, period * 2);
+            assert_eq!(memory, "4294967296");
+        }
+        _ => panic!("unexpected instance {instance}"),
+    }
     assert_eq!(pids, "1024");
     Allocation {
         group: dir,
@@ -1417,7 +1468,7 @@ async fn managed_runsc() {
 
     // A lost output spool must leave the original target unknown. Resubmission
     // after reopening the same parent must never create a replacement exec.
-    let first = unread(&client, &address).await;
+    let first = unread(&client, &address, "lost").await;
     let id = first["target"]["container_id"].as_str().unwrap();
     let allocation = profile(id, &image);
     assert_stopped(
@@ -1435,12 +1486,12 @@ async fn managed_runsc() {
     retire(&client, &address, id, allocation, node, Some(&first)).await;
 }
 
-async fn unread(client: &reqwest::Client, address: &str) -> Value {
-    admit(client, address, "lost").await;
-    assert_eq!(call(client, address, "lost", "seal").await, false);
-    let first = call(client, address, "lost", "submit").await;
+async fn unread(client: &reqwest::Client, address: &str, name: &str) -> Value {
+    admit(client, address, name).await;
+    assert_eq!(call(client, address, name, "seal").await, false);
+    let first = call(client, address, name, "submit").await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while call(client, address, "lost", "read/0").await.is_null() {
+        while call(client, address, name, "read/0").await.is_null() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -1518,7 +1569,7 @@ async fn interrupted_owner() {
             call(&client, &address, "lost", action).await;
             panic!("unexpected allocation reply")
         }
-        "unread" => exit_owner(&unread(&client, &address).await),
+        "unread" => exit_owner(&unread(&client, &address, "lost").await),
         "sealed" | "cancel" | "timeout" | "exited" | "retired" => {
             if let Err((host, reason)) = exercise(
                 &client,

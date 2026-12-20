@@ -1,7 +1,21 @@
 //! Disposable node configuration shared by the local and split-role probes.
 use super::*;
 
+// Two class slots let the basic test isolate host memory refusal.
+// Fault trials instead exercise the enrolled single-slot limits.
+const BASIC: sandbox::Resources = sandbox::Resources {
+    instance: "basic",
+    slots: 2,
+    memory_bytes: 1 << 30,
+};
+const COMPUTE: sandbox::Resources = sandbox::Resources {
+    instance: "compute-2",
+    slots: 1,
+    memory_bytes: 4 << 30,
+};
+
 struct Profile {
+    resources: sandbox::Resources,
     image: String,
     fence: String,
 }
@@ -73,13 +87,22 @@ impl Profile {
             "{{.Id}}",
             "crab-probe-fence",
         ]);
-        Self { image, fence }
+        Self {
+            image,
+            fence,
+            resources: BASIC,
+        }
     }
 
     async fn prepare(&self, path: &Path, name: &str, stall_start: bool) -> native::Prepared {
-        let Self { image, fence } = self;
+        let Self {
+            image,
+            fence,
+            resources,
+        } = self;
         let configuration = format!(
-            "native_with_executions|{image}|{fence}|runsc|basic|internal|2|1073741824|root:self,size=134217728"
+            "native_with_executions|{image}|{fence}|runsc|{}|internal|{}|{}|root:self,size=134217728",
+            resources.instance, resources.slots, resources.memory_bytes
         );
         let configuration_digest = digest(configuration.as_bytes());
         let executor =
@@ -117,13 +140,19 @@ impl Profile {
     }
 
     fn attach_engine(&self, host: &mut native::Prepared) {
-        let Self { image, fence } = self;
+        let Self {
+            image,
+            fence,
+            resources,
+        } = self;
         let native::Prepared {
             services, graph, ..
         } = host;
         services.containers = Some(cellar::container::EngineOptions {
-            // Two class slots allow the host memory reservation alone to refuse a second job.
-            capacity: Some(cellar::container::CapacityLimits::new(2, 1 << 30).unwrap()),
+            capacity: Some(
+                cellar::container::CapacityLimits::new(resources.slots, resources.memory_bytes)
+                    .unwrap(),
+            ),
             socket: "/var/run/docker.sock".into(),
             namespace: None,
             runtime: None,
@@ -133,8 +162,8 @@ impl Profile {
         graph.primary.containers = vec![cellar::container::ContainerSpec {
             class_name: "Sandbox".into(),
             image: image.clone(),
-            instance_type: Some("basic".into()),
-            max_instances: Some(2),
+            instance_type: Some(resources.instance.into()),
+            max_instances: Some(resources.slots),
             runtime: Some("runsc".into()),
             exposed_ports: Vec::new(),
         }];
@@ -270,11 +299,7 @@ pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, S
             &mut host.graph,
             profile.image.clone(),
             profile.fence,
-            sandbox::Resources {
-                instance: "basic",
-                slots: 2,
-                memory_bytes: 1 << 30,
-            },
+            profile.resources,
         )
         .unwrap(),
     );
@@ -467,16 +492,36 @@ fn api_routes_to_runner_and_retires_at_capacity() {
 #[test]
 #[ignore = "requires two isolated hosts and an empty local S3 emulator"]
 fn live_parent_handoff_between_hosts() {
-    handoff(false);
+    handoff(Scenario::Parent);
 }
 
 #[test]
 #[ignore = "requires two isolated hosts and an empty local S3 emulator"]
 fn live_cancellation_between_hosts() {
-    handoff(true);
+    handoff(Scenario::Cancel);
 }
 
-fn handoff(cancel: bool) {
+#[test]
+#[ignore = "requires a disposable runner VM, a second API host and an empty local S3 emulator"]
+fn live_runner_loss_between_hosts() {
+    handoff(Scenario::RunnerLoss);
+}
+
+#[test]
+#[ignore = "requires two isolated hosts with interruptible peer links and an empty local S3 emulator"]
+fn live_partition_between_hosts() {
+    handoff(Scenario::Partition);
+}
+
+#[derive(PartialEq)]
+enum Scenario {
+    Partition,
+    Parent,
+    Cancel,
+    RunnerLoss,
+}
+
+fn handoff(scenario: Scenario) {
     let runtime = |threads| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -489,19 +534,37 @@ fn handoff(cancel: bool) {
         let role = fs::read_to_string("role").unwrap();
         let name = role.trim();
         let runner = name == "runner";
-        let profile = if runner {
+        let partition = scenario == Scenario::Partition;
+        let cancel = scenario == Scenario::Cancel;
+        let runner_loss = scenario == Scenario::RunnerLoss;
+        let mut profile = if runner {
             Profile::load()
         } else {
             assert_eq!(name, "api");
             let ids = fs::read_to_string("images").unwrap();
             let mut ids = ids.split_whitespace();
             Profile {
+                resources: BASIC,
                 image: ids.next().unwrap().into(),
                 fence: ids.next().unwrap().into(),
             }
         };
+        if runner_loss || partition {
+            profile.resources = COMPUTE;
+        }
         let directory = tempfile::tempdir().unwrap();
-        let mut host = profile.prepare(directory.path(), name, false).await;
+        // Reopen the same Cellar disk after power loss. The external
+        // witness is used only for assertions, never for node recovery.
+        let restart = runner_loss && runner && Path::new("restart").exists();
+        let data = if runner_loss && runner {
+            if !restart {
+                fs::create_dir("state").unwrap();
+            }
+            Path::new("state").canonicalize().unwrap()
+        } else {
+            directory.path().to_owned()
+        };
+        let mut host = profile.prepare(&data, name, false).await;
         let peer = if runner {
             "127.0.0.1:19881"
         } else {
@@ -538,19 +601,42 @@ fn handoff(cancel: bool) {
             .await
             .unwrap();
         };
+        if restart {
+            fs::File::create_new("restarted").unwrap();
+            wait("finish").await;
+            let (id, original): (String, Allocation) =
+                serde_json::from_slice(&fs::read("restart").unwrap()).unwrap();
+            finish_runner(&profile, node, &id, &original).await;
+            return;
+        }
         fs::File::create_new("ready").unwrap();
         if !runner {
             wait("begin").await;
             assert_eq!(call(&client, &address, "lost", "owner").await, "api");
-            let first = unread(&client, &address).await;
+            let first = unread(&client, &address, "lost").await;
             let allocation = call(&client, &address, "lost", "allocation").await;
             let frame = call(&client, &address, "lost", "read/0").await;
             fs::write(
                 "witness",
-                serde_json::to_vec(&(allocation, first["target"].clone(), frame)).unwrap(),
+                serde_json::to_vec(&(&allocation, &first["target"], frame)).unwrap(),
             )
             .unwrap();
             wait("release").await;
+            if runner_loss || partition {
+                let request = async |op: &str| call(&client, &address, "lost", op).await;
+                let pending = if partition {
+                    assert_eq!(request("charged").await, true);
+                    request("partition").await
+                } else {
+                    allocation.clone()
+                };
+                assert_eq!(request("charged").await, true);
+                assert_eq!(request("allocation").await, pending);
+                assert!(request("result").await.is_null());
+                fs::File::create_new("held").unwrap();
+                wait("recover").await;
+                recover_runner(&client, &address, &pending, &first, runner_loss).await;
+            }
             if cancel {
                 // This parent has no engine. Require a reply for exactly the
                 // runner's live execution before transferring the parent.
@@ -567,7 +653,7 @@ fn handoff(cancel: bool) {
         }
         wait("running").await;
         let id = jobs(&profile.image);
-        let original = super::profile(&id, &profile.image);
+        let original = check_profile(&id, &profile.image, profile.resources.instance);
         assert_eq!(
             docker(&[
                 "inspect",
@@ -577,8 +663,24 @@ fn handoff(cancel: bool) {
             ]),
             "runner"
         );
+        if runner_loss {
+            fs::write("original", serde_json::to_vec(&(&id, &original)).unwrap()).unwrap();
+        }
         fs::File::create_new("checked").unwrap();
+        if partition {
+            wait("isolated").await;
+            assert_eq!(jobs(&profile.image), id);
+            assert_eq!(
+                docker(&["inspect", "--format", "{{.State.Running}}", &id]),
+                "true"
+            );
+            fs::File::create_new("live").unwrap();
+            wait("finish").await;
+            finish_runner(&profile, node, &id, &original).await;
+            return;
+        }
         wait("recover").await;
+        assert!(!runner_loss, "runner must be powered off before recovery");
         let owner = call(&client, &address, "lost", "owner").await;
         let allocation = call(&client, &address, "lost", "allocation").await;
         let observed = call(&client, &address, "lost", "observe").await;
@@ -617,4 +719,61 @@ fn handoff(cancel: bool) {
         assert_eq!(retired["state"], "deleted");
         assert_eq!(retired["generation"], allocation["generation"]);
     });
+}
+
+async fn finish_runner(profile: &Profile, node: Node, id: &str, original: &Allocation) {
+    assert_absent(id);
+    assert!(!original.group.try_exists().unwrap());
+    assert!(jobs(&profile.image).is_empty());
+    let stopped = node.shutdown(ShutdownMode::Preserve).await.unwrap();
+    assert_stopped(stopped, ShutdownMode::Preserve, true);
+    finish_test_host(&original.host).await;
+}
+
+async fn recover_runner(
+    client: &reqwest::Client,
+    address: &str,
+    allocation: &Value,
+    first: &Value,
+    lost: bool,
+) {
+    let request = async |op: &str| call(client, address, "lost", op).await;
+    assert_eq!(request("owner").await, "api");
+    assert_eq!(request("allocation").await, *allocation);
+    if lost {
+        assert_eq!(allocation["state"], "ready");
+        verify_lost(client, address, first).await;
+    } else {
+        assert_eq!(allocation["state"], "deleting");
+    }
+    assert_eq!(request("charged").await, true);
+    assert_eq!(request("retire").await, true);
+    let deleted = request("allocation").await;
+    assert_eq!(deleted["state"], "deleted");
+    assert!(executor::same_child(
+        serde_json::from_value(allocation.clone()).unwrap(),
+        &serde_json::from_value(deleted.clone()).unwrap()
+    ));
+    assert_eq!(request("charged").await, false);
+    let result = request("result").await;
+    if lost {
+        assert_eq!(result["execution"]["target"], first["target"]);
+        assert_eq!(result["execution"]["state"], "unknown");
+        assert_eq!(result["outcome"], "infrastructure_failure");
+        assert_eq!(result["logs_complete"], false);
+    } else {
+        assert!(result.is_null());
+    }
+    assert_eq!(request("retire").await, true);
+    assert_eq!(request("allocation").await, deleted);
+    assert_eq!(request("result").await, result);
+    // Prove that the recovered host can execute a new command, not just
+    // open a container while a stale execution still occupies the spool.
+    let next = unread(client, address, "cancel").await;
+    assert_ne!(
+        next["target"]["container_id"].as_str().unwrap(),
+        first["target"]["container_id"]
+    );
+    assert_eq!(call(client, address, "cancel", "retire").await, true);
+    assert_eq!(call(client, address, "cancel", "charged").await, false);
 }
