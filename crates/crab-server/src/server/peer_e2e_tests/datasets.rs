@@ -221,26 +221,26 @@ async fn three_replicas_prepare_and_scan_an_entire_split() {
     })
     .await
     .unwrap();
-    for (index, server) in servers.iter().enumerate() {
+    // Both preparation and background SQL read LFS without page admission.
+    // Only interactive requests are charged to the page counters.
+    let background_requests = |server: &crate::server::Server, method: &str| -> u64 {
         let report = server.metrics.render(Default::default());
+        let method = format!(r#"method="{method}""#);
+        let line = report
+            .lines()
+            .find(|line| {
+                line.starts_with("crab_dataset_storage_requests_total{")
+                    && line.contains(r#"stage="prepare""#)
+                    && line.contains(&method)
+            })
+            .unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    for (index, server) in servers.iter().enumerate() {
         for (method, expected) in [("head", 4), ("range", 88)] {
-            let line = report
-                .lines()
-                .find(|line| {
-                    line.starts_with("crab_dataset_storage_requests_total{")
-                        && line.contains("stage=\"prepare\"")
-                        && line.contains(&format!("method=\"{method}\""))
-                })
-                .unwrap();
-            eprintln!("replica {index} {line}");
-            assert_eq!(
-                line.split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap(),
-                expected
-            );
+            let actual = background_requests(server, method);
+            eprintln!("replica {index} prepare {method}={actual}");
+            assert_eq!(actual, expected);
         }
     }
     let http = reqwest::Client::builder()
@@ -300,22 +300,13 @@ async fn three_replicas_prepare_and_scan_an_entire_split() {
         worker.abort();
         let _ = worker.await;
     }
-    let ranges = |server: &crate::server::Server| -> u64 {
-        let metrics = server.metrics.render(Default::default());
-        let line = metrics
-            .lines()
-            .find(|l| {
-                l.starts_with("crab_dataset_storage_requests_total{")
-                    && l.contains(r#"stage="page""#)
-                    && l.contains(r#"method="range""#)
-            })
-            .unwrap();
-        line.split_whitespace().nth(1).unwrap().parse().unwrap()
-    };
     for server in &servers {
         server.dataset_indexes.evict_for_qualification().await;
     }
-    let before = servers.iter().map(|s| ranges(s)).collect::<Vec<_>>();
+    let before = servers
+        .iter()
+        .map(|s| background_requests(s, "range"))
+        .collect::<Vec<_>>();
     let id = Uuid::now_v7();
     let request =
         json!({"request_id":id,"query":query,"rev":commit,"config":"default","split":"train"});
@@ -362,7 +353,7 @@ async fn three_replicas_prepare_and_scan_an_entire_split() {
     let deltas = servers
         .iter()
         .zip(before)
-        .map(|(s, n)| ranges(s) - n)
+        .map(|(s, n)| background_requests(s, "range") - n)
         .collect::<Vec<_>>();
     eprintln!("distributed query range GETs {deltas:?}");
     // The dispatchers can steal the remaining 16 groups of another lane.
