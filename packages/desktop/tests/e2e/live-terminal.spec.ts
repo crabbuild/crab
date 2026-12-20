@@ -90,6 +90,12 @@ test("installed agent CLIs report from separate background worktrees", async () 
     expect.soft(reports).toHaveLength(jobs.length);
     for (const job of jobs) {
       const status = JSON.parse(await run(cli + "wait " + job.name));
+      expect(JSON.parse(await run(cli + "status " + job.name))).toMatchObject({
+        cwd: job.cwd, state: "exited", unread: 0, reported: true,
+      });
+      expect(JSON.parse(await run(cli + "changes " + job.name))).toMatchObject({
+        cwd: job.cwd, shared: false, committed: [], working: [],
+      });
       console.log(job.name, "exit", status.exitCode);
       expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
       expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });

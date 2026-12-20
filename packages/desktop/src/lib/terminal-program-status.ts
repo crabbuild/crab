@@ -3,6 +3,11 @@
 const priority = ["blocked", "error", "working", "done", "idle"] as const;
 export type ProgramState = typeof priority[number];
 
+export const programLabels = {
+  blocked: "Needs input", error: "Failed", working: "Working", done: "Done",
+  idle: "Idle", quiet: "Quiet", unreported: "No report",
+};
+
 function validText(value: string, limit: number): boolean {
   if (value.length > 4 * Math.ceil(limit / 3)) return false;
   try {

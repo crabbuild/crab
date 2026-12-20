@@ -859,7 +859,7 @@ test("native v2 add, push, remote reconstruction, clone and hydration", async ()
 
 test("a background helper exchanges reports from an isolated worktree", async () => {
   test.skip(process.platform === "win32", "Uses a POSIX CLI fixture");
-  test.setTimeout(60_000);
+  test.setTimeout(100_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-helper-"));
   const repo = path.join(root, "repo");
   const home = path.join(root, "home");
@@ -894,13 +894,24 @@ if [ "$1" = "--model" ]; then
 fi
 test "$#" = 2
 test "$1" = exec
+case "$2" in
+  *"Follow up"*)
+    test -f inbox.json
+    crab terminal send parent continued
+    exit 0
+    ;;
+esac
 test "$(cat file)" = committed
+echo "new version" > added
+git add added
+git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm added
 echo "$2" > file
 if CRAB_DESKTOP_TOKEN=invalid crab terminal --skill > denied; then exit 1; fi
 test ! -s denied
 crab terminal context > context.json
+crab terminal signal blocked
 crab terminal send parent ready
-for i in $(seq 1 100); do
+for i in $(seq 1 300); do
   message=$(crab terminal receive)
   if [ "$message" != "[]" ]; then
     echo "$message" > inbox.json
@@ -948,14 +959,32 @@ exit 1
     await expect(dialog).toContainText("Inspect $(touch unsafe)");
     await dialog.getByRole("button", { name: "Confirm" }).click();
     const job = await read("job");
-    await expect(page.locator('[data-program-state="working"]')).toBeVisible();
+    await expect(page.locator('[data-program-state="blocked"]')).toHaveText("Needs input");
+    await expect(page.getByRole("button", { name: "Agent runs 1 unread" })).toBeVisible();
+    await command("status audit", "running");
+    expect(await read("running")).toMatchObject({ activity: "blocked", state: "running" });
     await command("wait audit", "ready");
     expect(await read("ready")).toEqual({ from: "audit", text: "ready" });
+    await expect(page.getByRole("button", { name: "Agent runs", exact: true })).toBeVisible();
     expect(git("worktree", "list", "--porcelain")).toContain("branch refs/heads/" + job.branch);
     expect(readFileSync(path.join(job.cwd, "file"), "utf8")).toContain("Inspect $(touch unsafe)");
     expect(existsSync(path.join(job.cwd, "unsafe"))).toBe(false);
     expect(readFileSync(path.join(repo, "file"), "utf8")).toBe("dirty");
     expect(JSON.parse(readFileSync(path.join(job.cwd, "context.json"), "utf8"))).toEqual({ root: job.cwd, cwd: job.cwd });
+    await command("changes audit", "files");
+    expect(await read("files")).toMatchObject({
+      base: git("rev-parse", "HEAD").trim(),
+      working: expect.arrayContaining([expect.objectContaining({ path: "file" })]),
+      committed: [expect.objectContaining({ path: "added" })],
+    });
+    await command("review audit", "review");
+    expect(await read("review")).toEqual({ opened: job.runId });
+    const review = page.getByRole("dialog", { name: /audit/ });
+    await review.getByText("file", { exact: true }).click();
+    await expect(review.locator("diffs-container")).toContainText("Inspect");
+    await review.getByText("added", { exact: true }).click();
+    await expect(review.locator("diffs-container")).toContainText("new version");
+    await review.getByRole("button", { name: "Close", exact: true }).click();
     await command("send audit 'finish now'", "sent");
     expect(await read("sent")).toEqual({ queued: true });
     await command("wait audit", "reply");
@@ -1005,6 +1034,32 @@ exit 1
     }).toBe(false);
     await expect(terminal).toBeVisible();
     await expect(page.getByText("busy", { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Agent runs" }).click();
+    await page.getByRole("button", { name: "Review changes for audit" }).click();
+    await expect(review.getByText("added", { exact: true })).toBeVisible();
+    await review.getByRole("button", { name: "Close", exact: true }).click();
+    await command("history", "retained");
+    expect(await read("retained")).toEqual([expect.objectContaining({ runId: job.runId, exitCode: 0, reported: true })]);
+    await command("continue " + job.runId + " 'Follow up'", "continued");
+    await expect(dialog).toContainText("existing worktree");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    expect(await read("continued")).toMatchObject({ cwd: job.cwd, branch: job.branch, base: job.base });
+    await command("wait audit", "follow-up");
+    expect(await read("follow-up")).toEqual({ from: "audit", text: "continued" });
+    await expect(page.locator('[data-program-state="done"]')).toBeVisible();
+    await page.reload();
+    await expect(terminal).toBeVisible();
+    await page.getByRole("button", { name: "Agent runs" }).click();
+    await page.getByRole("button", { name: "Continue audit" }).click();
+    const task = page.getByRole("dialog", { name: /New task for audit/ });
+    await task.getByRole("textbox").fill("Follow up from Desktop");
+    await task.getByRole("button", { name: "OK" }).click();
+    await expect(dialog).toContainText(job.cwd);
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.locator('[data-program-state="done"]')).toBeVisible();
+    await command("receive", "ui-report");
+    expect(await read("ui-report")).toEqual([{ from: "audit", text: "continued" }]);
+    expect(readFileSync(path.join(repo, "file"), "utf8")).toBe("dirty");
   } finally {
     try { await closeFixtureTerminals(application, repo); }
     finally { await application.close(); }

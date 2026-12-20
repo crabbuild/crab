@@ -193,7 +193,9 @@ test("helper messages are bound to the calling terminal and only foreground laun
   });
   assert.equal((await post(["receive"], { "x-crab-terminal": "another" })).status, 404);
   assert.equal((await post(["receive"], { Origin: "https://example.invalid" })).status, 404);
-  assert.equal((await post(["run", "--bg"])).status, 404);
+  for (const action of ["run", "continue", "history", "review"]) {
+    assert.equal((await post([action, "other"])).status, 404);
+  }
   assert.equal((await post(["send", "parent", "x".repeat(8192)])).status, 404);
   const event = once(client, "message");
   const response = post(["send", "parent", "ready"]);

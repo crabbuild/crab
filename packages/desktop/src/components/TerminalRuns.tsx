@@ -1,0 +1,123 @@
+import { useEffect, useState } from "react";
+import { Button } from "./ui/button";
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { rpc } from "../ipc";
+import { runChanges, type AgentRun } from "../lib/terminal-runs";
+import { programLabels } from "../lib/terminal-program-status";
+import type { TerminalHelpers } from "../lib/terminal-helpers";
+import type { OpenRepo } from "../state";
+import { DiffView } from "../views/DiffView";
+
+interface Props {
+  repo: OpenRepo;
+  runs: ReturnType<TerminalHelpers["runs"]>;
+  selected: AgentRun | null;
+  onContinue?: (run: AgentRun) => void;
+  onSelect: (run: AgentRun | null) => void;
+  onClose: () => void;
+}
+
+export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClose }: Props) {
+  return (
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent aria-describedby={undefined} className={selected
+        ? "flex h-[80vh] max-w-[90vw] flex-col gap-3 p-4" : "max-w-xl"}>
+        <DialogTitle className="truncate pr-8 text-sm">
+          {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
+        </DialogTitle>
+        {selected ? (
+          <RunReview key={selected.runId} run={selected} repo={repo} back={() => onSelect(null)} />
+        ) : (
+          <div className="max-h-[65vh] space-y-2 overflow-auto">
+            {runs.map(run => (
+              <div key={run.runId} className="flex items-center gap-3 rounded border border-border p-3 text-xs">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong>{run.name}</strong>
+                    <span>{run.agent}</span>
+                    <span className="text-muted-foreground">
+                      {run.state === "running"
+                        ? run.activity && programLabels[run.activity]
+                        : run.state === "interrupted" ? "Interrupted"
+                        : run.exitCode !== 0 ? `Exit ${run.exitCode}` : run.reported ? "Done" : "No report"}
+                    </span>
+                    {"unread" in run && run.unread > 0 && <span className="text-primary">{run.unread} unread</span>}
+                  </div>
+                  <p className="truncate font-mono" title={run.cwd}>{run.branch ?? "Shared checkout"}</p>
+                  <p className="text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>
+                </div>
+                {!("unread" in run) && (
+                  <Button size="compact" variant="outline" disabled={!onContinue}
+                    aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
+                )}
+                <Button size="compact" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)}>Review changes</Button>
+              </div>
+            ))}
+            <p className="text-xs text-muted-foreground">Review shows the current checkout. Close the helper tab and select a local parent terminal to continue with a new task.</p>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RunReview({ repo, run, back }: { repo: OpenRepo; run: AgentRun; back: () => void }) {
+  const [revision, refresh] = useState(0);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof runChanges>>>();
+  const [error, setError] = useState<string>();
+  const [selection, select] = useState<{ path: string; committed: boolean }>();
+  useEffect(() => {
+    let disposed = false;
+    let owned: string | undefined;
+    setResult(undefined);
+    setError(undefined);
+    select(undefined);
+    const release = (id: string) => void rpc.close(id).catch(error => console.error("Closing agent worktree failed", error));
+    void runChanges(repo.repo_id, run, true).then(next => {
+      owned = next.handle?.repo_id;
+      if (!disposed) setResult(next);
+      else if (owned) release(owned);
+    }).catch(err => { if (!disposed) setError(err instanceof Error ? err.message : String(err)); });
+    return () => { disposed = true; if (owned) release(owned); };
+  }, [repo.repo_id, repo.native_session_id, run, revision]);
+
+  const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
+  return (
+    <>
+      <div className="flex items-center gap-3 text-xs">
+        <Button size="compact" onClick={back}>All runs</Button>
+        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={run.cwd}>{run.cwd}</span>
+        <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
+      </div>
+      {!run.branch && <p className="text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
+      {error ? <p role="alert" className="break-words text-xs text-destructive">{error}</p> : !result
+        ? <p role="status" className="text-xs">Checking worktree…</p>
+        : <div className="flex min-h-0 flex-1 overflow-hidden rounded border border-border">
+            <div className="w-1/4 min-w-40 overflow-auto border-r border-border p-2">
+              {[false, true].map(committed => {
+                const files = committed ? result.changes.committed : result.changes.working;
+                if (committed && !run.base) return null;
+                return <div key={String(committed)} className="mb-3 text-xs">
+                  <h3 className="px-1 py-2 font-medium">{committed ? "Committed since launch" : "Working changes"} · {files.length}</h3>
+                  {files.map((file, index) => (
+                    <Button key={index} size="compact" variant="ghost" title={file.path}
+                      aria-pressed={selection?.path === file.path && selection.committed === committed}
+                      className="w-full justify-start gap-2 px-1 font-mono aria-pressed:bg-accent"
+                      onClick={() => select({ path: file.path, committed })}>
+                      <span className="whitespace-pre text-muted-foreground">{"code" in file ? file.code : file.status}</span>
+                      <span className="truncate">{file.path}</span>
+                    </Button>
+                  ))}
+                </div>;
+              })}
+            </div>
+            <div className="min-w-0 flex-1">
+              {selection ? <DiffView key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} path={selection.path}
+                base={selection.committed ? run.base : undefined} head={selection.committed ? result.changes.head : undefined} />
+                : <p className="p-4 text-xs text-muted-foreground">{result.changes.working.length || result.changes.committed.length
+                  ? "Select a file to compare versions." : "No changes in this checkout."}</p>}
+            </div>
+          </div>}
+    </>
+  );
+}

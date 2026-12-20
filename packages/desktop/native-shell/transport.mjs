@@ -113,11 +113,11 @@ export async function serve({ directory, profile, invoke, media, disconnected })
         } catch { return refuse(); }
         if (!Array.isArray(args) || !args.length || args.length > 10 ||
             args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
-            (args[0] === "run" && id !== foreground) || pending.size >= 64 ||
+            (["run", "continue", "history", "review"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
             client?.readyState !== WebSocket.OPEN) return refuse();
         const key = ++nextRequest;
         const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),
-          args[0] === "run" ? 120000 : args[0] === "wait" ? 35000 : 5000);
+          ["run", "continue"].includes(args[0]) ? 120000 : ["wait", "changes", "review"].includes(args[0]) ? 35000 : 5000);
         const renderer = client;
         response.on("close", () => {
           // A cancelled wait must not consume the next message. A launch

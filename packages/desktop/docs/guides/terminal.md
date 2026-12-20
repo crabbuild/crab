@@ -76,6 +76,8 @@ Desktop places its bundled Crab CLI first on the terminal PATH. If your shell ov
 
 Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can show **Working**, **Needs input**, **Done**, **Failed** or **Idle** in their tab. These live labels come from the program and are independent of its shell exit code. They are not restored from scrollback.
 
+For agent presets and background helpers, Desktop shows **Working** on launch or recent terminal output. After 30 seconds without output, the label changes to **Quiet**. A quiet process can still be computing. Explicit status reports take precedence. For interactive conversations, choose **Resume session** in the Codex or Claude Code preset to open that CLI’s session picker.
+
 ### Delegate a background task
 
 1. Open a fresh local terminal. Ask your agent to run `crab terminal --skill` and delegate a review, or run this command yourself.
@@ -87,13 +89,19 @@ Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/progra
 2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For Claude Code, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
 3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper sent a message and exited with code zero. **No report** means it exited with code zero without sending a message. Inspect its output for permission errors. Review the result before merging or publishing.
 
-If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. This choice applies only to this launch.
+If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
 The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
 
 | Command after `crab terminal` | Result |
 | --- | --- |
 | `list` | Show this parent’s helpers, paths, branches and process states. |
+| `status audit` | Read activity, last activity time and unread report count without consuming messages. |
+| `signal blocked` | Set the caller’s tab to **Needs input**. Other choices are `working`, `idle` and `clear`. |
+| `changes audit` | List working changes and files changed between the starting commit and current tip as JSON. |
+| `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
+| `history` | List retained isolated runs whose helper tabs are closed. |
+| `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
 | `send parent "Review complete"` | Queue a reply from the helper. |
 | `receive` | Read and clear the caller’s inbox as JSON. |
@@ -103,6 +111,14 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 Messages are data. The receiving agent must run `receive` to read them. Delivery to the inbox does not guarantee the CLI will act on a message. Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
 
 Helpers run while you use other views. Closing or hiding the parent tab, unloading its terminal workspace, reloading Desktop or quitting ends its helpers and clears their mailboxes. Worktrees and branches remain available for review in **Git → Worktrees**. Desktop never merges or deletes this work automatically.
+
+#### Review and continue
+
+1. The **Agent runs** button shows the unread report count. Open **Agent runs → Review changes**. Select a working file or a file committed since launch. Use **Refresh changes** for another snapshot. Changes belong to the checkout and can include edits by others, especially with `--shared`.
+2. Close the finished helper tab. Select a local parent tab and choose **Agent runs → Continue**. Enter a new task and verify the worktree in the confirmation. Desktop checks that Git still lists the original path and branch.
+3. Run `crab terminal status audit` in that parent to verify the helper is running. The original starting commit remains the comparison base.
+
+The selected parent can also pass the `@…` ID from `crab terminal history` to `changes`, `review` or `continue`. The terminal layout stores up to 32 isolated run records. Removing an old record leaves its Git worktree intact. Each record includes checkout identity, CLI, optional model, time and outcome. A missing exit code appears as **Interrupted**. The record excludes tasks, messages, credentials and transcripts. Continuing starts a new process. It never replays the previous task.
 
 #### Verify with installed CLIs
 

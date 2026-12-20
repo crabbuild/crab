@@ -29,8 +29,10 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
+import { TerminalRuns } from "../components/TerminalRuns";
+import type { AgentRun } from "../lib/terminal-runs";
 import { TerminalHelpers } from "@/lib/terminal-helpers";
-import { requestConfirmation } from "@/lib/application-dialogs";
+import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
 import {
@@ -160,7 +162,7 @@ import {
   type FontConfig,
   type SemanticFilter,
 } from "../lib/terminal-ux-enhancements";
-import { programStatus, type ProgramState as OscState } from "../lib/terminal-program-status";
+import { programLabels, programStatus, type ProgramState as OscState } from "../lib/terminal-program-status";
 import { publishToast } from "../lib/toasts";
 import { OpenRepo } from "../state";
 
@@ -195,7 +197,7 @@ interface Props {
   defaultSessionType?: "daemon" | "in-process";
 }
 
-type ProgramState = OscState | "unreported";
+type ProgramState = keyof typeof programLabels;
 
 interface TermTab {
   programState?: ProgramState;
@@ -227,6 +229,7 @@ interface TermInstance {
 
 /** Saved terminal profile. */
 interface TermProfile {
+  agentType?: string;
   startupCommand?: string;
   name: string;
   shell: string;
@@ -580,7 +583,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     x: number; y: number; termId: string; paneId: string;
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
-  const [helpers] = useState(() => new TerminalHelpers());
+  const [runReview, setRunReview] = useState<AgentRun | null>();
+  const [runVersion, setRunVersion] = useState(0);
+  useEffect(() => { if (!visible) setRunReview(undefined); }, [visible]);
   const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -628,7 +633,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     termId: string;
   } | null>(null);
   const [programStates, setProgramStates] = useState(new Map<string, ProgramState>());
-  const updateProgramState = useCallback((id: string, state?: ProgramState) => {
+  const showProgramState = useCallback((id: string, state?: ProgramState) => {
     setProgramStates(prev => {
       if (prev.get(id) === state) return prev;
       const next = new Map(prev);
@@ -637,6 +642,15 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       return next;
     });
   }, []);
+  const [unreadReports, setUnreadReports] = useState(0);
+  const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports));
+  const updateProgramState = useCallback((id: string, state?: OscState) => helpers.signal(id, state), [helpers]);
+  const trackingAgents = helpers.trackingAgents;
+  useEffect(() => {
+    if (!trackingAgents) return;
+    const timer = window.setInterval(() => helpers.checkActivity(), 3000);
+    return () => window.clearInterval(timer);
+  }, [helpers, trackingAgents]);
   /**
    * Tab badges: colored dot on unfocused terminal tabs indicating
    * command completion. Green for exit 0, red for non-zero.
@@ -848,6 +862,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
           shellIntegrationRef.current.get(tab.id)?.state.cwd ?? tab.cwd ??
           (tab.sshRemote ? "" : (repo.path ?? "")),
       );
+      if (helpers.history.length) layout.agentRuns = helpers.history;
       const scrollbackData: Record<string, string> = {};
       if (includeScrollback) {
         for (const { id } of layout.tabs) {
@@ -857,7 +872,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       }
       return ptyIpc.saveState({ persistenceKey, layout, scrollbackData });
     },
-    [persistenceKey, repo.path],
+    [helpers, persistenceKey, repo.path],
   );
 
   const restoredRef = useRef(false);
@@ -880,6 +895,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         if (!restoreMountedRef.current) return;
         persistenceReadyRef.current = true;
         const layout = deserializeLayout(saved.layout);
+        if (!repo.is_remote) helpers.history = layout?.agentRuns ?? [];
         const sessions = daemon.sessions;
         setDaemonSessions(sessions);
         const sessionById = new Map(sessions.map(session => [session.id, session]));
@@ -937,7 +953,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     void saveLayout().then(result => {
       if (!result.success) publishToast({ kind: "error", title: "Cannot save terminal layout", body: result.error, duration: 5000 });
     }).catch(error => console.error("Failed to save terminal layout:", error));
-  }, [splitTree, activePaneId, initialRestoreComplete, saveLayout]);
+  }, [splitTree, activePaneId, initialRestoreComplete, saveLayout, runVersion]);
 
   useEffect(() => ptyIpc.onSaveRequest(async () => {
     if (!persistenceReadyRef.current) return;
@@ -1014,7 +1030,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     spawningRef.current = true;
     void spawnTab(leaf.id, undefined, {
       name: startupRequest.name, shell: "", cwd: startupRequest.cwd ?? repo.path,
-      env: startupRequest.env, startupCommand: startupRequest.command,
+      env: startupRequest.env, startupCommand: startupRequest.command, agentType: startupRequest.agentType,
     }, startupRequest.preferDaemon && !daemonUnavailable ? "daemon" : undefined).finally(() => { spawningRef.current = false; });
     onStartupRequestHandled?.();
     // Only a new request or completed restore should trigger a launch.
@@ -1064,29 +1080,47 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   const pane = getActivePane();
   const foreground = pane?.tabs.find(tab => tab.id === pane.activeTab && !tab.sshRemote && !tab.helper)?.id;
-  useEffect(() => {
+  const handleHelper = useCallback((id: string, args: string[], controller: AbortController) => {
     const root = repo.path;
     if (!root || repo.is_remote) return;
-    return window.crab.onTermHelper((id, args, controller) => {
-      const leaf = findLeafByTab(splitTreeRef.current, id);
-      // A short-lived helper can report before React has mounted its tab.
-      if (!leaf && !helpers.owns(id)) return;
-      return helpers.handle(id, args, {
-        repoId: repo.repo_id, root, ownerPath: persistenceKey, controller,
-        foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
-          findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === id,
-        append: tab => {
-          setBroadcastMode(false);
-          setSplitTree(tree => {
-            const parent = findLeafByTab(tree, id);
-            if (!parent) return tree;
-            return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
-          });
-          updateProgramState(tab.id, "working");
-        },
-      });
+    const leaf = findLeafByTab(splitTreeRef.current, id);
+    // A short-lived helper can report before React has mounted its tab.
+    if (!leaf && !helpers.owns(id)) return;
+    const tab = leaf?.tabs.find(tab => tab.id === id);
+    if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
+    return helpers.handle(id, args, {
+      review: setRunReview,
+      repoId: repo.repo_id, root, ownerPath: persistenceKey, controller,
+      foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
+        findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === id,
+      append: tab => {
+        setBroadcastMode(false);
+        setSplitTree(tree => {
+          const parent = findLeafByTab(tree, id);
+          if (!parent) return tree;
+          return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
+        });
+      },
     });
-  }, [helpers, repo.path, repo.repo_id, repo.is_remote, persistenceKey, updateProgramState]);
+  }, [helpers, repo.path, repo.repo_id, repo.is_remote, persistenceKey]);
+
+  useEffect(() => {
+    if (repo.path && !repo.is_remote) return window.crab.onTermHelper(handleHelper);
+  }, [handleHelper, repo.path, repo.is_remote]);
+
+  async function continueRun(run: AgentRun) {
+    if (!foreground) return;
+    setRunReview(undefined);
+    const task = await requestPrompt(`New task for ${run.name} in ${run.branch} (up to 600 characters)`);
+    if (!task?.trim()) return;
+    try {
+      const pending = handleHelper(foreground, ["continue", run.runId, task], new AbortController());
+      if (!pending) throw new Error("Select a local terminal and try again.");
+      await pending;
+    } catch (error) {
+      publishToast({ kind: "error", title: "Cannot continue agent run", body: error instanceof Error ? error.message : String(error) });
+    }
+  }
 
   useEffect(() => {
     if (!visible || !foreground || !repo.path || repo.is_remote) return;
@@ -1131,6 +1165,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       }
       const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
+      if (profile?.agentType) helpers.track(id);
       pendingSpawnPaneIdsRef.current.delete(paneId);
       persistenceReadyRef.current = true;
       tabCounter.current++;
@@ -1327,7 +1362,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   function disposeTabView(tabId: string) {
     helpers.close(tabId);
-    updateProgramState(tabId);
+    showProgramState(tabId);
     pendingDataRef.current.delete(tabId);
     failedRestoreTabsRef.current.delete(tabId);
     pendingRestoreSnapshotsRef.current.delete(tabId);
@@ -1859,6 +1894,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   /** Handle command completion: set tab badge and dispatch notification. */
   function handleCommandComplete(tabId: string, completion: CommandCompletion) {
+    helpers.finishPreset(tabId, completion.exitCode);
     // Set tab badge for unfocused tabs.
     if (!completion.tabFocused) {
       const badge: "success" | "error" = completion.exitCode === 0 ? "success" : "error";
@@ -1951,6 +1987,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const off = ptyIpc.onData(({ id, data, ownerPath }) => {
       if (ownerPath && ownerPath !== persistenceKey) return;
       if (!ownerPath && !findLeafByTab(splitTreeRef.current, id)) return;
+      helpers.output(id);
       const t = terminalsRef.current.get(id);
       if (t) {
         // Strip ED 3 (\x1b[3J) — "Erase Saved Lines" — from PTY output.
@@ -1971,7 +2008,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       }
     });
     return off;
-  }, [persistenceKey]);
+  }, [helpers, persistenceKey]);
 
   // SSH remote terminal data listener
   useEffect(() => {
@@ -2025,14 +2062,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       const message = "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
       t?.status.prompt();
       t?.vt.write(message);
+      helpers.finishPreset(id, exitCode);
       const reported = helpers.exit(id, exitCode);
+      if (reported !== undefined) setRunVersion(value => value + 1);
       if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
-        updateProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+        showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
         if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
       }
     });
     return off;
-  }, [helpers, updateProgramState]);
+  }, [helpers, showProgramState]);
 
   // Listen for cold-restore events from the daemon bridge.
   // Each event represents a session that was checkpointed before a crash
@@ -2163,6 +2202,10 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   return (
     <div className="flex h-full w-full min-w-0 flex-col bg-background">
+      {visible && runReview !== undefined && (
+        <TerminalRuns repo={repo} runs={helpers.runs()} selected={runReview}
+          onContinue={foreground ? continueRun : undefined} onSelect={setRunReview} onClose={() => setRunReview(undefined)} />
+      )}
       <div
         role="group"
         aria-label="Terminal controls"
@@ -2307,6 +2350,12 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
           >
             <Search aria-hidden="true" />
           </Button>
+          {(hasHelpers || helpers.history.length > 0) && (
+            <Button size="compact" variant="ghost" onClick={() => setRunReview(null)}>
+              Agent runs
+              {unreadReports > 0 && <span className="text-primary">{unreadReports} unread</span>}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon-xs"
@@ -2842,7 +2891,7 @@ interface TerminalPaneProps {
   onPaste: (termId: string, content: string) => void;
   tabBadges: Map<string, "success" | "error">;
   programStates: Map<string, ProgramState>;
-  updateProgramState: (id: string, state?: ProgramState) => void;
+  updateProgramState: (id: string, state?: OscState) => void;
   onCommandComplete: (tabId: string, completion: CommandCompletion) => void;
   breadcrumbDefault: boolean;
   breadcrumbPerTab: Map<string, boolean>;
@@ -3326,7 +3375,7 @@ function TerminalPane({
           <PresetDropdown
             onSpawnPlain={() => onSpawnTab()}
             onSelect={preset => onSpawnTab(undefined, {
-              name: preset.name, shell: "", cwd: preset.cwd, env: preset.env, startupCommand: preset.command,
+              name: preset.name, shell: "", cwd: preset.cwd, env: preset.env, startupCommand: preset.command, agentType: preset.agentType,
             })}
           />
           <Toggle
@@ -3750,7 +3799,7 @@ function TerminalTabStrip({
                   t.programState === "blocked" ? "text-warning" : t.programState === "error" ? "text-destructive" :
                   t.programState === "done" ? "text-success" : "text-muted-foreground")}
                   data-program-state={t.programState}>
-                  {{ blocked: "Needs input", error: "Failed", working: "Working", done: "Done", idle: "Idle", unreported: "No report" }[t.programState]}
+                  {programLabels[t.programState]}
                 </span>
               )}
               {!t.programState && activeTab !== t.id && tabBadges.has(t.id) && (

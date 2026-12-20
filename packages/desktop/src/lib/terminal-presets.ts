@@ -107,7 +107,7 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     order: 0,
     visible: true,
     subOptions: [
-      { id: "claude-resume", label: "Resume last session", command: "claude --resume", description: "Continue previous conversation" },
+      { id: "claude-resume", label: "Resume session", command: "claude --resume", description: "Choose a previous conversation" },
       { id: "claude-print", label: "Non-interactive", command: "claude -p", description: "Print mode — single response, no REPL" },
       { id: "claude-dangerously-skip", label: "Full auto (skip permissions)", command: "claude --dangerously-skip-permissions", description: "Skip all permission prompts" },
       { id: "claude-verbose", label: "Verbose", command: "claude --verbose", description: "Show detailed debug output" },
@@ -130,6 +130,7 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     order: 1,
     visible: true,
     subOptions: [
+      { id: "codex-resume", label: "Resume session", command: "codex resume", description: "Choose a previous conversation" },
       { id: "codex-full-auto", label: "Full auto", command: "codex --full-auto", description: "Autonomous mode — no confirmations" },
       { id: "codex-exec", label: "Non-interactive (exec)", command: "codex exec", description: "Run once and exit" },
       { id: "codex-search", label: "With web search", command: "codex --search", description: "Enable live web search" },

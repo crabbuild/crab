@@ -171,7 +171,7 @@ test("CLI presets show host availability and execute configured paths", async ()
   const settings = path.join(root, "agent-settings.json");
   const config = { binaryPath: binary, extraArgs: ["saved argument"], env: { CLI_PROOF: proof } };
   const codexProof = path.join(root, "codex.txt");
-  writeFileSync(path.join(bin, "codex"), '#!/bin/sh\npwd > "$CODEX_PROOF"\n', { mode: 0o755 });
+  writeFileSync(path.join(bin, "codex"), '#!/bin/sh\npwd > "$CODEX_PROOF"\necho "$1" > "$CODEX_PROOF.args"\n', { mode: 0o755 });
   const save = (overrides: object) => writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
     "claude-code": { ...config, ...overrides },
     codex: { env: { PATH: bin, CODEX_PROOF: codexProof } },
@@ -189,7 +189,7 @@ test("CLI presets show host availability and execute configured paths", async ()
     await expect(page.getByRole("menuitem", { name: "Claude Code", exact: true })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Aider", exact: true })).toHaveCount(0);
     await page.getByRole("menuitem", { name: "Claude Code", exact: true }).press("ArrowRight");
-    await page.getByRole("menuitem", { name: "Resume last session", exact: true }).press("Enter");
+    await page.getByRole("menuitem", { name: "Resume session", exact: true }).press("Enter");
     await expect.poll(() => existsSync(proof) && readFileSync(proof, "utf8")).toBe("saved argument\n--resume\n");
     await expect(page.locator('[data-session-type="in-process"]')).toHaveCount(2);
     await page.getByRole("button", { name: "Find", exact: true }).click();
@@ -215,6 +215,10 @@ test("CLI presets show host availability and execute configured paths", async ()
     await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
     await page.getByRole("menuitem", { name: /Launch OpenAI Codex/ }).press("Enter");
     await expect.poll(() => existsSync(codexProof) && readFileSync(codexProof, "utf8").trim()).toBe(path.join(root, "a", "one"));
+    await menu.click();
+    await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "Resume session", exact: true }).press("Enter");
+    await expect.poll(() => readFileSync(codexProof + ".args", "utf8").trim()).toBe("resume");
   } finally {
     await app.close();
     await stopFixtureDaemons(root);

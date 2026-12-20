@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { requestConfirmation } from "../src/lib/application-dialogs";
+import { readRuns } from "../src/lib/terminal-runs";
 import { TerminalHelpers } from "../src/lib/terminal-helpers";
 
 vi.mock("../src/lib/application-dialogs", () => ({ requestConfirmation: vi.fn(), requestPrompt: vi.fn() }));
@@ -14,17 +15,18 @@ function setup() {
   const crab = {
     termAgentList: async () => [{ binary: "claude", available: true }],
     getCapabilities: async () => ({ canWorktree: true }),
-    rpc: vi.fn(async () => ({ path: "/isolated", created: true })),
+    rpc: vi.fn(async (): Promise<unknown> => ({ path: "/isolated", created: true })),
     termSpawn: vi.fn(async () => ({ id: "child" })),
     termKill: vi.fn(),
   };
   vi.stubGlobal("window", { crab });
   vi.mocked(requestConfirmation).mockResolvedValue(true);
   const owner = { repoId: "repo", root: "/repo", ownerPath: "/repo", foreground: () => true, append: vi.fn() };
-  const helpers = new TerminalHelpers();
+  const changed = vi.fn();
+  const helpers = new TerminalHelpers(changed);
   const command = (id: string, ...args: string[]) => helpers.handle(id, args, { ...owner, controller: new AbortController() });
   const launch = (...options: string[]) => command("one", "run", "--bg", "--name", "worker", ...options, "claude", "inspect");
-  return { crab, helpers, command, launch, owner };
+  return { crab, helpers, command, launch, owner, changed };
 }
 
 it("declining a launch creates neither a worktree nor a process", async () => {
@@ -159,4 +161,85 @@ it("rejects an option in place of a model name before launch", async () => {
   const { launch } = setup();
   await expect(launch("--model", "--other-flag")).rejects.toThrow("Invalid model");
   expect(requestConfirmation).not.toHaveBeenCalled();
+});
+
+it("shows quiet without declaring completion and respects explicit input requests", async () => {
+  vi.useFakeTimers();
+  const { launch, helpers, command, changed } = setup();
+  await launch();
+  vi.advanceTimersByTime(30_000);
+  helpers.checkActivity();
+  await expect(command("one", "status", "worker")).resolves.toMatchObject({ state: "running", activity: "quiet" });
+  helpers.output("child");
+  await command("child", "signal", "blocked");
+  helpers.output("child");
+  vi.advanceTimersByTime(30_000);
+  helpers.checkActivity();
+  await command("child", "signal", "clear");
+  expect(changed.mock.calls.map(([, state]) => state)).toEqual(["working", "quiet", "working", "blocked", "quiet"]);
+});
+
+it("stops tracking a preset when the interactive command finishes", () => {
+  const { helpers, changed } = setup();
+  helpers.track("preset");
+  helpers.finishPreset("preset", 1);
+  helpers.output("preset");
+  helpers.checkActivity();
+  expect(changed.mock.calls).toEqual([["preset", "working"], ["preset", "error"]]);
+});
+
+it("keeps live worktree review and unread counts scoped to the parent", async () => {
+  const { launch, command } = setup();
+  await launch();
+  await command("child", "send", "parent", "ready");
+  await expect(command("two", "changes", "worker")).rejects.toThrow();
+  await expect(command("two", "status", "worker")).rejects.toThrow();
+  await expect(command("one", "history")).resolves.toEqual([]);
+  await expect(command("one", "status", "worker")).resolves.toMatchObject({ unread: 1 });
+  await command("one", "receive");
+  await expect(command("one", "status", "worker")).resolves.toMatchObject({ unread: 0 });
+});
+
+it("retains only verified checkout metadata and requires a new task after interruption", async () => {
+  const { launch, command, helpers, crab } = setup();
+  await launch("--model", "model-1");
+  const [run] = helpers.history;
+  helpers.close("child");
+  helpers.history = readRuns([
+    { ...run, branch: undefined }, { ...run, base: "HEAD" }, { ...run, model: "--bad" },
+    { ...run, task: "discard this", inbox: ["private"] }, run,
+  ]);
+  await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: run.branch, head: "a".repeat(40) }] });
+  await Promise.all([
+    command("one", "continue", run.runId, "new task"),
+    expect(command("two", "continue", run.runId, "other task")).rejects.toThrow(),
+  ]);
+  expect(crab.termSpawn).toHaveBeenCalledTimes(2);
+  expect(crab.termSpawn).toHaveBeenLastCalledWith(expect.objectContaining({
+    cwd: run.cwd, helper: { agent: "claude", model: "model-1", task: "new task" },
+  }));
+});
+
+it("refuses review data and continuation after a branch switch", async () => {
+  const { launch, command, helpers, crab } = setup();
+  await launch();
+  const [run] = helpers.history;
+  helpers.close("child");
+  crab.rpc.mockResolvedValue({ worktrees: [{ path: run.cwd, branch: "other", head: "a".repeat(40) }] });
+  await expect(command("one", "changes", run.runId)).rejects.toThrow("unavailable");
+  await expect(command("one", "continue", run.runId, "new task")).rejects.toThrow("unavailable");
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("closes the temporary repository handle even when collecting changes fails", async () => {
+  const { launch, command, crab, helpers } = setup();
+  await launch();
+  const [run] = helpers.history;
+  crab.rpc.mockResolvedValueOnce({ worktrees: [{ path: run.cwd, branch: run.branch, head: "b".repeat(40) }] })
+    .mockResolvedValueOnce({ selected_id: null })
+    .mockResolvedValueOnce({ repo_id: "temporary" })
+    .mockRejectedValueOnce(new Error("status failed"));
+  await expect(command("one", "changes", "worker")).rejects.toThrow("status failed");
+  expect(crab.rpc).toHaveBeenLastCalledWith("close", { repo_id: "temporary" });
 });

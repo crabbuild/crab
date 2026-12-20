@@ -6,6 +6,7 @@
  * the app profile by repository or task identity via IPC to the main process.
  */
 
+import { readRuns, type AgentRun } from "./terminal-runs";
 import { createLeaf, deserializeTree, findLeaf, getAllLeaves, serializeTree, type LeafTab, type SplitNode } from "./terminal-split-tree";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -24,6 +25,7 @@ export interface PersistedSession {
 }
 
 export interface PersistedLayout {
+  agentRuns?: AgentRun[];
   version: number;
   tabs: PersistedSession[];
   splits: SplitArrangement[];
@@ -210,6 +212,7 @@ export function deserializeLayout(data: unknown): PersistedLayout | null {
     tabs,
     splits,
     activeTabIndex,
+    ...(obj.agentRuns ? { agentRuns: readRuns(obj.agentRuns) } : {}),
     ...(panes ? { panes, activePaneId: obj.activePaneId as string } : {}),
     ...(quickTerminal ? { quickTerminal } : {}),
   };
