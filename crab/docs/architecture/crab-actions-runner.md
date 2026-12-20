@@ -1138,9 +1138,11 @@ python3 -m unittest discover -s crates/crab-server/tests/actions
 The report retains rejected paths and object IDs. It separates step actions
 (`uses`) from job-level workflow references (`calls`). For each caller it
 records the reachable local workflow blob IDs (`local_workflows`) and their
-step actions (`nested_uses`). Only direct files in the captured tree that
-declare `workflow_call` supply dependencies. Missing or rejected files,
-cycles, external calls and missing triggers get review diagnostics.
+step actions (`nested_uses`). Runner labels, labels outside the Linux profile
+and review findings include all reachable local jobs. Only direct files in
+the captured tree that declare `workflow_call` supply dependencies. Missing
+or rejected files, cycles, external calls and missing triggers get review
+diagnostics relative to each caller.
 The scan never evaluates expressions, executes steps or downloads dependencies.
 Production admission must still check call depth, permissions and inputs,
 evaluate actual matrix assignments and verify the signed catalog.
@@ -1162,6 +1164,10 @@ which calls `provider-cdn-transport.yml` (blob `89cc7173be36ffd0825e8b077ace6877
 The scan found seven nested action references, including Azure and Google
 authentication actions absent from the top-level steps. Repeated calls
 share these inventory entries. Scheduling must preserve each invocation.
+
+At Crab `8246b846b0c`, the transport workflow selects a runner using an
+input expression. Both callers now report `expression in runs-on`. Inspect
+the input before assuming either caller can run on a standard Ubuntu host.
 
 A repeat at Crab `0800c98dc2b5ec26eb466701f6cad647cdc6a60f` found 21
 workflows. The 64 KiB cap still excludes `release.yml` (72,781 bytes)

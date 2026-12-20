@@ -74,8 +74,12 @@ jobs:
         leaf.write_text("""on: {workflow_call: {}}
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps: [{uses: actions/checkout@v4}, {uses: ./local-action}]
+    strategy: {matrix: {os: [ubuntu-latest, windows-2022]}}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./local-action
+      - run: echo https://github.com
 """)
         commit = self.capture()
         leaf.unlink()
@@ -86,7 +90,9 @@ jobs:
             for path in [".github/workflows/middle.yml", ".github/workflows/leaf.yml"]
         })
         self.assertEqual(row["nested_uses"], ["./local-action", "actions/checkout@v4"])
-        self.assertEqual(row["review"], ["reusable workflow"])
+        self.assertEqual(row["runner_labels"], ["ubuntu-latest", "windows-2022"])
+        self.assertEqual(row["outside_linux_profile"], ["windows-2022"])
+        self.assertEqual(row["review"], ["GitHub host in run", "reusable workflow"])
 
     def test_cycles_and_unavailable_calls_stay_visible_without_following_links(self):
         (self.workflows / "caller.yml").write_text("""on: workflow_call
@@ -103,7 +109,11 @@ jobs:
 """)
         (self.workflows / "link.yml").symlink_to("nested.yml")
         (self.workflows / "push.yml").write_text("on: push\njobs: {test: {}}")
-        row = scan(self.repo, self.capture())["workflows"][0]
+        row, _, nested, _ = scan(self.repo, self.capture())["workflows"]
+        self.assertEqual(
+            [item for item in nested["review"] if item.startswith("workflow cycle:")],
+            ["workflow cycle: .github/workflows/nested.yml"],
+        )
         self.assertCountEqual(row["review"], [
             "reusable workflow",
             "external workflow: other/repo/.github/workflows/check.yml@main",

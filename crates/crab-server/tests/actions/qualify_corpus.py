@@ -9,6 +9,8 @@ import subprocess
 
 import yaml
 
+LINUX_LABELS = {"ubuntu-latest", "ubuntu-24.04"}
+
 
 class Source(yaml.BaseLoader):
     """Preserve scalar spelling (including 'on') and reject ambiguous input."""
@@ -83,7 +85,7 @@ def inventory(data):
         "uses": sorted(uses),
         "calls": sorted(calls),
         "runner_labels": sorted(labels),
-        "outside_linux_profile": sorted(labels - {"ubuntu-latest", "ubuntu-24.04"}),
+        "outside_linux_profile": sorted(labels - LINUX_LABELS),
         "review": sorted(signals),
     }
 
@@ -95,6 +97,7 @@ def dependencies(root, files):
     resolved = {}
     nested = set()
     review = set(root["review"])
+    labels = set(root["runner_labels"])
 
     def visit(row):
         active.add(row["path"])
@@ -113,11 +116,19 @@ def dependencies(root, files):
             elif path not in resolved:
                 resolved[path] = target["oid"]
                 nested.update(target["uses"])
+                labels.update(target["runner_labels"])
+                review.update(target["review"])
                 visit(target)
         active.remove(row["path"])
 
     visit(root)
-    root.update(local_workflows=resolved, nested_uses=sorted(nested), review=sorted(review))
+    root.update(
+        local_workflows=resolved,
+        nested_uses=sorted(nested),
+        runner_labels=sorted(labels),
+        outside_linux_profile=sorted(labels - LINUX_LABELS),
+        review=sorted(review),
+    )
 
 
 def scan(repo, commit):
@@ -159,7 +170,9 @@ def scan(repo, commit):
             row["error"] = "unsupported YAML or field type"
         except ValueError as error:
             row["error"] = str(error)
-    by_path = {row["path"]: row for row in files}
+    # Only inherit direct findings. A cycle is reported relative to its
+    # caller, so following a previously expanded row would depend on file order.
+    by_path = {row["path"]: row.copy() for row in files}
     for row in files:
         if row.get("calls"):
             dependencies(row, by_path)
