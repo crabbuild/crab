@@ -1309,6 +1309,10 @@ async fn exercise_group(recover: bool) {
             .await
             .unwrap();
         decisions.push(cell::Decision {
+            policy: Some(cell::PolicyVersion {
+                protections: 0,
+                rulesets: 0,
+            }),
             attempt: Uuid::now_v7(),
             epoch,
             placement: repo.identity.placement_generation(),
@@ -1333,6 +1337,18 @@ async fn exercise_group(recover: bool) {
             .unwrap()
             .output
     };
+    let mut stale = vec![member(0), member(1)];
+    stale[0].decision.policy = Some(cell::PolicyVersion {
+        protections: 1,
+        rulesets: 0,
+    });
+    assert!(
+        !client
+            .command::<cell::DecideBatch>(repo.id, crate::app::mutation_identity().unwrap(), stale)
+            .await
+            .unwrap()
+            .output
+    );
     if recover {
         assert!(
             client
@@ -1448,6 +1464,18 @@ async fn exercise_group(recover: bool) {
         activations.insert(receipt.committed_activation_id().to_owned());
     }
     assert_eq!(activations.len(), 1);
+    let admission = client
+        .query::<cell::Admit>(repo.id, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert!(!admission.pending);
+    if !recover {
+        assert_eq!(
+            admission.recent,
+            activations.iter().cloned().collect::<Vec<_>>()
+        );
+    }
     assert_eq!(
         repo.ref_oid("refs/heads/topic-4").await.unwrap(),
         Some(format!("{:040x}", 14))

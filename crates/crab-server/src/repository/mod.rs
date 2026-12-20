@@ -80,6 +80,8 @@ pub(crate) struct Repository {
     pub(crate) identity: RepositoryIdentity,
     pending_advertisement: Mutex<Option<Arc<Advertisement>>>,
     pub(crate) git_publication: Mutex<()>,
+    pub(crate) git_activations: crab_metadata::capsule_protocol::CommittedActivations,
+    pub(crate) git_admission: crab_remote::publication::OwnerAdmission,
     pub(crate) git_batches: crate::git::receive::batch::Queue,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
@@ -257,6 +259,8 @@ impl Repository {
             config,
             store: layout.store().clone(),
             edge_reads: None,
+            git_activations: Default::default(),
+            git_admission: Default::default(),
             layout,
             identity,
             pending_advertisement: Mutex::new(None),
@@ -510,9 +514,14 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::open_ref_view_from_root(&self.layout, root)
-            .await
-            .map_err(Into::into)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
+            self.layout.clone(),
+            root,
+            Some(&self.git_activations),
+        )
+        .await?
+        .ref_view()
+        .map_err(Into::into)
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
@@ -540,9 +549,15 @@ impl Repository {
             .map_err(|source| crate::Error::Settings {
                 source: Box::new(source),
             })?;
-        crab_read::capsule_protocol::open_git_view_from_root(layout, root, GIT_VIEW_LIMITS)
-            .await
-            .map_err(Into::into)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(
+            layout.clone(),
+            root,
+            Some(&self.git_activations),
+        )
+        .await?
+        .git_view(GIT_VIEW_LIMITS)
+        .await
+        .map_err(Into::into)
     }
 
     pub(crate) async fn open_capsule_repository(
@@ -721,7 +736,7 @@ impl Repository {
         let (capture, mut indexes) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(crab_remote_git::Error::Cancelled.into()),
-            result = projection::capture(layout) => result?,
+            result = projection::capture(layout, Some(&self.git_activations)) => result?,
         };
         // A ref can move without changing the root ETag. If it moved, build
         // from the probe's verified heads instead of listing them again.

@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -631,6 +632,120 @@ where
         operation(cancel).await
     })
     .await
+}
+
+/// Overlapping publishers admitted by one repository owner share paired GC claims.
+/// Bind one instance to one physical repository. No claim survives idle time.
+#[derive(Default)]
+pub struct OwnerAdmission {
+    active: tokio::sync::Mutex<Option<Window>>,
+}
+
+struct Window {
+    layout: StoreLayout<Store>,
+    epoch: u64,
+    until: Instant,
+    active: Weak<Admission>,
+}
+
+struct Admission {
+    leases: PublicationLeases,
+    lost: CancellationToken,
+}
+
+impl OwnerAdmission {
+    async fn join(
+        &self,
+        layout: &StoreLayout<Store>,
+        epoch: u64,
+        options: LeaseOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Admission>, Error> {
+        let mut window = self.active.lock().await;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Stop accepting new work well before the first renewal. Even a
+        // continuous stream must drain each generation for GC and handoff.
+        let started = Instant::now();
+        if let Some(window) = window.as_ref()
+            && window.epoch == epoch
+            && started < window.until
+            && window.layout.repo_prefix() == layout.repo_prefix()
+            && window.layout.global_prefix() == layout.global_prefix()
+            && Arc::ptr_eq(window.layout.store().inner(), layout.store().inner())
+            && let Some(active) = window.active.upgrade()
+        {
+            return Ok(active);
+        }
+        let lost = CancellationToken::new();
+        let leases = PublicationLeases {
+            entries: Vec::new(),
+            holders: BTreeMap::new(),
+            fences: Vec::new(),
+        }
+        .with_gc_fences(layout.store(), layout, options, &lost)
+        .await?;
+        let active = Arc::new(Admission { leases, lost });
+        *window = Some(Window {
+            layout: layout.clone(),
+            epoch,
+            until: started + (options.ttl / 6).min(Duration::from_secs(10)),
+            active: Arc::downgrade(&active),
+        });
+        Ok(active)
+    }
+
+    /// Keep per-request ref exclusion while borrowing an owner-epoch GC claim.
+    /// Cancellation drains only this operation. Loss of a domain cancels all borrowers.
+    pub async fn run<T, E, F, Fut>(
+        &self,
+        layout: &StoreLayout<Store>,
+        epoch: u64,
+        names: impl IntoIterator<Item = String>,
+        ttl: Duration,
+        cancel: &CancellationToken,
+        operation: F,
+    ) -> Result<T, E>
+    where
+        E: From<Error>,
+        F: FnOnce(GcWriters, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let scope = cancel.child_token();
+        let options = LeaseOptions::renewing(ttl);
+        let refs = acquire_ref_leases(layout.store(), layout, names, options, &scope).await?;
+        let active = match self.join(layout, epoch, options, &scope).await {
+            Ok(active) => active,
+            Err(error) => {
+                refs.release().await;
+                return Err(error.into());
+            }
+        };
+        let result = if scope.is_cancelled() || active.lost.is_cancelled() {
+            Err(Error::Cancelled.into())
+        } else {
+            let work = operation(active.leases.gc_writers(), scope.clone());
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                () = active.lost.cancelled() => {
+                    scope.cancel();
+                    work.await
+                }
+                result = &mut work => result,
+            }
+        };
+        // Every strong owner calls into_inner. Exactly the last one drains
+        // both heartbeats and releases the slots, including on errors.
+        let release = async move {
+            if let Some(active) = Arc::into_inner(active) {
+                active.leases.release().await;
+            }
+        };
+        tokio::join!(release, refs.release());
+        result
+    }
 }
 
 /// Run publication under sorted ref leases and global then repository GC fences.

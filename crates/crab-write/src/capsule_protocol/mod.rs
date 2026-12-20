@@ -29,7 +29,7 @@ mod compaction;
 use compaction::compact_ref_frontier;
 mod format_upgrade;
 mod group;
-pub use group::{publish_authorized_group, repair_authorized_group};
+pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 

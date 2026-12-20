@@ -19,7 +19,8 @@ fn invalid(reason: &str) -> WriteError {
     }
 }
 
-fn group_id(descriptors: &[CoordinatedCapsulePublication]) -> Result<String> {
+/// Identify the activation for an ordered group of coordinated publications.
+pub fn group_activation_id(descriptors: &[CoordinatedCapsulePublication]) -> Result<String> {
     if !(2..=MAX_CAPSULE_GROUP_SIZE).contains(&descriptors.len()) {
         return Err(invalid("invalid group size"));
     }
@@ -59,7 +60,7 @@ pub async fn publish_authorized_group(
         .iter()
         .map(PreparedCapsulePublication::coordinated_publication)
         .collect::<Result<Vec<_>>>()?;
-    let activation = group_id(&descriptors)?;
+    let activation = group_activation_id(&descriptors)?;
     let base = publications
         .first()
         .ok_or_else(|| invalid("empty group"))?
@@ -93,7 +94,7 @@ pub async fn repair_authorized_group(
     router: &StoreLayout<Store>,
     descriptors: &[CoordinatedCapsulePublication],
 ) -> Result<RootSnapshot> {
-    let original = group_id(descriptors)?;
+    let original = group_activation_id(descriptors)?;
     let base = open_root(router).await?;
     base.record().root().require_current_format()?;
     let mut transactions = Vec::new();

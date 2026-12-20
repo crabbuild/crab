@@ -122,8 +122,8 @@ pub use source_retention::{
 };
 #[cfg(feature = "storage")]
 pub use store::{
-    RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot, capture_ref_heads,
-    capture_ref_heads_bounded, capture_ref_tips, create_root, load_capsule_run,
+    CommittedActivations, RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot,
+    capture_ref_heads, capture_ref_heads_bounded, capture_ref_tips, create_root, load_capsule_run,
     load_capsule_run_control, load_capsule_run_fetch_control, load_capsule_run_git_control,
     load_history_chain, load_history_segment, load_layered_checkpoint,
     load_layered_checkpoint_control, load_pointer_catalog, load_pointer_catalog_from_root,

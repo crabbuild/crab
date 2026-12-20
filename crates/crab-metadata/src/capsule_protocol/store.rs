@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
 
 use bytes::Bytes;
 use crab_storage::{ETag, Store, StoreLayout};
@@ -763,7 +766,7 @@ impl RefHeadSnapshot {
         router: &StoreLayout<Store>,
         root: &super::RepositoryRoot,
     ) -> Result<Self> {
-        capture_ref_head_snapshot_inner(router, root, None).await
+        capture_ref_head_snapshot_inner(router, root, None, None).await
     }
 
     /// Load the visible immutable pages without repeating mutable discovery.
@@ -825,8 +828,58 @@ pub async fn capture_ref_tips(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<super::RefTips> {
-    let snapshot = capture_ref_head_snapshot_inner(router, root, None).await?;
+    let snapshot = capture_ref_head_snapshot_inner(router, root, None, None).await?;
     super::materialize_ref_tips(root, &snapshot.heads, &snapshot.active)
+}
+
+/// Bounded owner projection of terminal transactions. Hints never supply data.
+#[derive(Default)]
+pub struct CommittedActivations(tokio::sync::watch::Sender<Option<Selection>>);
+
+struct Selection {
+    layout: StoreLayout<Store>,
+    entries: BTreeMap<String, Arc<OnceLock<super::CapsuleTransactionRecord>>>,
+}
+
+impl Selection {
+    fn matches(&self, layout: &StoreLayout<Store>) -> bool {
+        self.layout.repo_prefix() == layout.repo_prefix()
+            && Arc::ptr_eq(self.layout.store().inner(), layout.store().inner())
+    }
+}
+
+impl CommittedActivations {
+    /// Limit reuse to recent decisions from this exact physical repository.
+    pub fn select(&self, layout: &StoreLayout<Store>, recent: Vec<String>) {
+        self.0.send_modify(|state| {
+            let mut entries = BTreeMap::new();
+            let old = state.as_mut().filter(|old| old.matches(layout));
+            if let Some(old) = old {
+                for id in recent.into_iter().take(64) {
+                    let entry = old.entries.remove(&id).unwrap_or_default();
+                    entries.insert(id, entry);
+                }
+            } else {
+                entries.extend(recent.into_iter().take(64).map(|id| (id, Arc::default())));
+            }
+            *state = Some(Selection {
+                layout: layout.clone(),
+                entries,
+            });
+        });
+    }
+
+    /// Capture fresh ref inventories, reusing only previously verified commits.
+    pub async fn capture(
+        &self,
+        layout: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+    ) -> Result<RefHeadSnapshot> {
+        capture_ref_head_snapshot_inner(layout, root, None, Some(self))
+            .await?
+            .resolve_history(layout, root)
+            .await
+    }
 }
 
 /// Capture refs with a cumulative body-read budget and no checkpoint-cache reads.
@@ -843,7 +896,7 @@ pub async fn capture_ref_heads_bounded(
         max_heads,
         remaining: std::sync::atomic::AtomicU64::new(max_body_bytes),
     };
-    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget)).await?;
+    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget), None).await?;
     Ok((snapshot.heads, snapshot.active))
 }
 
@@ -873,11 +926,12 @@ async fn capture_ref_head_snapshot_inner(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
     budget: Option<&RefCaptureBudget>,
+    recent: Option<&CommittedActivations>,
 ) -> Result<RefHeadSnapshot> {
     // A checkpoint, retained GET or preceding attempt can supply a body. The
     // fresh listing must still identify it before reuse. Empty tokens
     // and S3's mutable null version do not identify content; always GET those
-    // bodies again unless an ETag identifies them. Activations are never cached.
+    // bodies again unless an ETag identifies them. Preparing transactions must always be read again.
     let origin = super::ref_head::cache::origin(router);
     // Diagnostics deliberately use physical heads; the derived checkpoint cache
     // would consume an immutable payload outside their explicit control budget.
@@ -926,7 +980,7 @@ async fn capture_ref_head_snapshot_inner(
             .cloned()
             .collect::<Vec<_>>();
         heads.sort_unstable_by(|left, right| left.ref_name().cmp(right.ref_name()));
-        let active = resolve_referenced_activations_inner(router, &heads, budget).await?;
+        let active = resolve_referenced_activations_inner(router, &heads, budget, recent).await?;
         let after = list_ref_head_objects_bounded(router, budget).await?;
         if before != after {
             before = after;
@@ -1107,13 +1161,14 @@ pub async fn resolve_referenced_activations(
     router: &StoreLayout<Store>,
     heads: &[CapsuleRefHead],
 ) -> Result<BTreeSet<String>> {
-    resolve_referenced_activations_inner(router, heads, None).await
+    resolve_referenced_activations_inner(router, heads, None, None).await
 }
 
 async fn resolve_referenced_activations_inner(
     router: &StoreLayout<Store>,
     heads: &[CapsuleRefHead],
     budget: Option<&RefCaptureBudget>,
+    recent: Option<&CommittedActivations>,
 ) -> Result<BTreeSet<String>> {
     let referenced = heads
         .iter()
@@ -1122,21 +1177,35 @@ async fn resolve_referenced_activations_inner(
         .collect::<BTreeSet<_>>();
     futures_util::stream::iter(referenced.into_iter().map(|activation_id| async move {
         let path = router.capsule_transaction_path(&activation_id);
-        let (body, _) = router
-            .store()
-            .get_with_etag_bounded(
-                &path,
-                budget.map_or(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES, |budget| {
-                    budget
-                        .remaining()
-                        .min(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
-                }),
-            )
-            .await?;
-        if let Some(budget) = budget {
-            budget.consume(body.len() as u64)?;
-        }
-        let record = super::CapsuleTransactionRecord::decode(&body)?;
+        // A cache hit still needs to match every currently listed ref. Neither
+        // the Cell hint nor an old head grants membership in a group.
+        let slot = recent.and_then(|selected| {
+            selected
+                .0
+                .borrow()
+                .as_ref()
+                .filter(|selection| selection.matches(router))
+                .and_then(|selection| selection.entries.get(&activation_id).cloned())
+        });
+        let record = if let Some(record) = slot.as_ref().and_then(|slot| slot.get()) {
+            record.clone()
+        } else {
+            let (body, _) = router
+                .store()
+                .get_with_etag_bounded(
+                    &path,
+                    budget.map_or(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES, |budget| {
+                        budget
+                            .remaining()
+                            .min(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
+                    }),
+                )
+                .await?;
+            if let Some(budget) = budget {
+                budget.consume(body.len() as u64)?;
+            }
+            super::CapsuleTransactionRecord::decode(&body)?
+        };
         if record.activation_id() != activation_id {
             return Err(corrupt(
                 &path,
@@ -1155,10 +1224,11 @@ async fn resolve_referenced_activations_inner(
                 "transaction record does not match its prepared ref heads",
             ));
         }
-        Ok::<_, MetadataError>((
-            activation_id,
-            record.status() == super::CapsuleTransactionStatus::Committed,
-        ))
+        let committed = record.status() == super::CapsuleTransactionStatus::Committed;
+        if committed && let Some(slot) = slot {
+            let _ = slot.set(record);
+        }
+        Ok::<_, MetadataError>((activation_id, committed))
     }))
     .buffer_unordered(if budget.is_some() { 1 } else { 32 })
     .try_filter_map(

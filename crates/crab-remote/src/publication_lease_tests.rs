@@ -307,3 +307,103 @@ async fn visible_commit_reclaims_a_stale_holder_inside_overlapping_admission() {
     assert_eq!((leases.len(), announced), (names.len(), true));
     leases.release().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
+    let (store, layout) = fixture(&Arc::new(Requests::default()));
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let barrier = &tokio::sync::Barrier::new(2);
+    let run = |name: &str| {
+        owner.run(
+            &layout,
+            1,
+            [name.to_owned()],
+            TTL,
+            &cancel,
+            |writers, scope| async move {
+                let holder = writers.0[0].holder().to_owned();
+                barrier.wait().await;
+                assert!(!scope.is_cancelled());
+                Ok::<_, Error>(holder)
+            },
+        )
+    };
+    let (one, two) = tokio::join!(run("refs/heads/a"), run("refs/heads/b"));
+    let holder = one.unwrap();
+    assert_eq!(holder, two.unwrap());
+    owner
+        .run(
+            &layout,
+            1,
+            ["refs/heads/a".to_owned()],
+            TTL,
+            &cancel,
+            |writers, _| async move {
+                assert_ne!(holder, writers.0[0].holder());
+                Ok::<_, Error>(())
+            },
+        )
+        .await
+        .unwrap();
+    for domain in [layout.global_prefix(), layout.repo_prefix()] {
+        GcFenceLease::acquire_sweep(store.inner(), domain, TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
+    let (_, layout) = fixture(&Arc::new(Requests::default()));
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let (owner, layout, cancel) = (&owner, &layout, &cancel);
+    owner
+        .run(
+            layout,
+            1,
+            ["refs/heads/a".to_owned()],
+            TTL,
+            cancel,
+            |first, scope| async move {
+                let cancelled = CancellationToken::new();
+                let cancelled = &cancelled;
+                let first_holder = first.0[0].holder();
+                owner
+                    .run(
+                        layout,
+                        1,
+                        ["refs/heads/b".to_owned()],
+                        TTL,
+                        cancelled,
+                        |second, child| async move {
+                            assert_eq!(first_holder, second.0[0].holder());
+                            cancelled.cancel();
+                            assert!(child.is_cancelled());
+                            Ok::<_, Error>(())
+                        },
+                    )
+                    .await?;
+                assert!(!scope.is_cancelled());
+                owner
+                    .run(
+                        layout,
+                        2,
+                        ["refs/heads/c".to_owned()],
+                        TTL,
+                        cancel,
+                        |third, _| async move {
+                            assert_ne!(first.0[0].holder(), third.0[0].holder());
+                            Ok::<_, Error>(())
+                        },
+                    )
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+}

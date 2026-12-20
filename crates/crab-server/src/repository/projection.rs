@@ -781,7 +781,7 @@ async fn read_snapshot(
 pub(crate) async fn open_view(
     layout: &StoreLayout<Store>,
 ) -> crate::Result<crab_read::capsule_protocol::CapsuleRepositoryView> {
-    let (capture, indexes) = capture(layout).await?;
+    let (capture, indexes) = capture(layout, None).await?;
     Ok(capture
         .git_view(super::GIT_VIEW_LIMITS)
         .await?
@@ -790,6 +790,7 @@ pub(crate) async fn open_view(
 
 pub(super) async fn capture(
     layout: &StoreLayout<Store>,
+    recent: Option<&crab_metadata::capsule_protocol::CommittedActivations>,
 ) -> crate::Result<(
     crab_read::capsule_protocol::CapsuleRepositoryCapture,
     Option<crab_metadata::capsule_protocol::BrowseIndexes>,
@@ -798,7 +799,7 @@ pub(super) async fn capture(
         let root = crab_metadata::capsule_protocol::load_root(layout)
             .await
             .map_err(metadata_error)?;
-        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(layout.clone(), root)
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::capture(layout.clone(), root, recent)
             .await
             .map_err(crate::Error::from)
     };

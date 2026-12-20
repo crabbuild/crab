@@ -747,6 +747,28 @@ Each wait is cancellable and bounded to 30 seconds. Reads never take this
 mutex. A catalog replacement or owner handoff can create another queue, so
 every writer still needs the storage leases and the managed Cell decision.
 
+### Admit managed Git pushes
+
+For native pushes to personal repositories without a fork or import grant,
+[admission](src/git/receive/fence.rs) reads the owner epoch, pending work,
+branch protections, rulesets and recent transaction IDs in one Repository
+Cell snapshot. A pending decision must finish before new work starts.
+The [owner sweep](src/server/background.rs) checks for displaced pins every
+ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
+
+| Operation | Owner reuse | Required origin evidence |
+| --- | --- | --- |
+| Discover refs | Up to 64 recent activation IDs select terminal records for reuse | Fresh matching head inventories and a verified committed record for each hit, including ref membership |
+| Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Live global and repository slots, separate ref leases and durable pins for each decision |
+| Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
+
+[Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
+unresolved records again. An empty projection costs extra reads. It cannot
+change the visibility of a push. [Admission](../crab-remote/src/publication.rs)
+keeps the paired heartbeats until the last publisher drains. A lost claim
+cancels all borrowers. Each pin checks the slot, incarnation and backend
+expiry after creation so GC cannot pass between admission and the decision.
+
 ### Group independent Git pushes
 
 After immutable upload, [the receive queue](src/git/receive/batch.rs) can group
@@ -756,7 +778,7 @@ the LFS and ruleset leases. There is no timer. Imports, organization billing,
 branch creation or deletion, tags, HEAD changes, API writes and multi-ref
 requests keep their individual publication turns.
 
-1. Each writer retains its plan, ref and GC leases. The group reads the LFS
+1. Each writer retains its plan and ref leases and GC protection. The group reads the LFS
    locks once. Each writer checks its own subject and paths, revalidates
    authorization and rulesets, reserves its own events and pins its capsule.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the

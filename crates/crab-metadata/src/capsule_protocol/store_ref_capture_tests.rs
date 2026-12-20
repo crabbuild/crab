@@ -630,3 +630,51 @@ async fn bounded_diagnostics_bypass_retained_ref_heads() {
         .unwrap();
     assert_eq!(store.reads.lock().unwrap().values().sum::<usize>(), 2);
 }
+
+#[tokio::test]
+async fn owner_hints_reuse_only_origin_verified_terminal_records() {
+    let (layout, root, store, preparing, _) = prepared_head_fixture().await;
+    store.replacements.lock().unwrap().clear();
+    let id = preparing.activation_id().to_owned();
+    let path = layout.capsule_transaction_path(&id);
+    let recent = CommittedActivations::default();
+    recent.select(&layout, vec![id.clone()]);
+    assert!(
+        recent
+            .capture(&layout, &root)
+            .await
+            .unwrap()
+            .active()
+            .is_empty()
+    );
+    layout
+        .store()
+        .put_overwrite(&path, preparing.commit().unwrap().encode().unwrap())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        recent.select(&layout, vec![id.clone()]);
+        assert!(
+            recent
+                .capture(&layout, &root)
+                .await
+                .unwrap()
+                .active()
+                .contains(&id)
+        );
+    }
+    assert_eq!(store.reads.lock().unwrap()[&path.to_string()], 2);
+    let (other, other_root, other_store, _, _) = prepared_head_fixture().await;
+    other_store.replacements.lock().unwrap().clear();
+    assert!(
+        recent
+            .capture(&other, &other_root)
+            .await
+            .unwrap()
+            .active()
+            .is_empty()
+    );
+    recent.select(&layout, vec![]);
+    layout.store().delete(&path).await.unwrap();
+    assert!(recent.capture(&layout, &root).await.is_err());
+}

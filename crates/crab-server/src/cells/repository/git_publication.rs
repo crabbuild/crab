@@ -7,6 +7,53 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
+const RECENT: &str = "git/publication/recent";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PolicyVersion {
+    pub(crate) protections: u64,
+    pub(crate) rulesets: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Admission {
+    pub(crate) epoch: u64,
+    pub(crate) pending: bool,
+    pub(crate) protections: Option<super::BranchProtectionSettings>,
+    pub(crate) rulesets: super::rulesets::Rulesets,
+    pub(crate) recent: Vec<String>,
+}
+
+pub(crate) struct Admit;
+
+impl Read for Admit {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 515;
+    type Input = ();
+    type Output = Admission;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+        Ok(Admission {
+            epoch: context.owner_epoch()?,
+            pending: !pending(context)?.is_empty(),
+            protections,
+            rulesets,
+            recent: context.document(RECENT)?.unwrap_or_default(),
+        })
+    }
+}
+
+// Only select candidates for verified origin reads. Recovery may have used
+// another activation, and a stale or missing hint cannot make a ref visible.
+fn remember(context: &Transaction<'_>, id: String) -> Result<()> {
+    let mut recent: Vec<String> = context.document(RECENT)?.unwrap_or_default();
+    recent.retain(|old| old != &id);
+    recent.insert(0, id);
+    recent.truncate(64);
+    context.put_document(RECENT, &recent)
+}
+
 const PENDING: &str = "git/publication/pending";
 const PENDING_ROOT: &str = "git/publication/pending-root";
 const BILLING_SEQUENCE: &str = "git/publication/billing-sequence";
@@ -19,6 +66,8 @@ pub(crate) struct Decision {
     pub(crate) placement: u64,
     pub(crate) update: Update,
     pub(crate) materialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) policy: Option<PolicyVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) billing_owner: Option<BillingOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +231,19 @@ fn decide(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<Mutat
             MutationResult::Rejected(false)
         });
     }
+    // A queued owner may only commit the exact policy it evaluated. Receipt
+    // replay above must still finish if the repository has since been archived.
+    if members.iter().any(|m| m.policy.is_some()) {
+        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+        let current = PolicyVersion {
+            protections: protections.map_or(0, |p| p.version),
+            rulesets: rulesets.version,
+        };
+        if super::settings::archived(context)? || members.iter().any(|m| m.policy != Some(current))
+        {
+            return Ok(MutationResult::Rejected(false));
+        }
+    }
     // One native output gate covers every prepared capsule. Provider writes
     // that make refs visible are forbidden until the command succeeds.
     save(context, &members)?;
@@ -223,6 +285,16 @@ impl Mutation for Finish {
                     })
                 {
                     if !retire {
+                        let capsules = members
+                            .iter()
+                            .filter_map(|m| match &m.update {
+                                Update::Capsule(capsule) => Some(capsule.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let id = crab_write::capsule_protocol::group_activation_id(&capsules)
+                            .map_err(|_| Error::Invalid("invalid Git group activation"))?;
+                        remember(context, id)?;
                         for member in &mut members {
                             member.materialized = true;
                         }
@@ -258,6 +330,16 @@ impl Mutation for Finish {
         // then finish cleaning pins even if the committed run was compacted.
         if !pending.materialized {
             pending.materialized = true;
+            if pending.policy.is_some()
+                && let Update::Capsule(capsule) = &pending.update
+            {
+                remember(
+                    context,
+                    repaired_activation
+                        .clone()
+                        .unwrap_or_else(|| capsule.activation_id.clone()),
+                )?;
+            }
             if pending.billing_owner.is_some()
                 && let Update::Capsule(capsule) = &pending.update
             {

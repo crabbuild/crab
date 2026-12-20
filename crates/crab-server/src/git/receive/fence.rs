@@ -23,7 +23,9 @@ pub(crate) enum Proposal {
 }
 
 pub(crate) struct Fence {
-    epoch: u64,
+    pub(super) epoch: u64,
+    pub(super) preflight: Option<Box<crate::repository::settings::RefPolicy>>,
+    pub(super) policy: Option<git_publication::PolicyVersion>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
 }
@@ -34,6 +36,16 @@ impl Fence {
         principal: Option<&Principal>,
         repo: &Repository,
         cancel: &CancellationToken,
+    ) -> Result<Option<Self>> {
+        Self::start_for(server, principal, repo, cancel, false).await
+    }
+
+    pub(super) async fn start_for(
+        server: &Server,
+        principal: Option<&Principal>,
+        repo: &Repository,
+        cancel: &CancellationToken,
+        native: bool,
     ) -> Result<Option<Self>> {
         #[cfg(test)]
         if server.billing.is_none() && server.catalog().is_none_or(|catalog| catalog.is_fixture()) {
@@ -53,9 +65,35 @@ impl Fence {
                 proof.epoch
             }
         };
-        recover_and_reap(server, repo, epoch, cancel).await?;
+        let preflight = if native {
+            let admission = client
+                .query::<git_publication::Admit>(repo.id, None, ())
+                .await
+                .map_err(authority)?
+                .output;
+            if admission.epoch != epoch {
+                return Err(unavailable());
+            }
+            // The owner sweep reaps displaced pins independently of traffic.
+            // Pending decisions still block new publication until recovered.
+            if admission.pending {
+                recover(server, repo, cancel).await?;
+            }
+            repo.git_activations.select(&repo.layout, admission.recent);
+            Some(Box::new(crate::repository::settings::assemble_ref_policy(
+                repo,
+                admission.protections,
+                admission.rulesets,
+                Default::default(),
+            )?))
+        } else {
+            recover_and_reap(server, repo, epoch, cancel).await?;
+            None
+        };
         Ok(Some(Self {
             epoch,
+            preflight,
+            policy: None,
             attempt: Uuid::now_v7(),
             ticket: None,
         }))
@@ -87,7 +125,7 @@ impl Fence {
     /// Pin this attempt, then ask the Repository Cell to decide it.
     ///
     /// `writers` must be the admission of the lease scope publishing to `repo`.
-    /// Renewal after each pin proves that admission was still live, so no sweep
+    /// Validation after each pin proves that admission was still live, so no sweep
     /// can pass the scope without seeing the pin.
     pub(crate) async fn decide(
         &self,
@@ -148,6 +186,7 @@ impl Fence {
             placement: repo.identity.placement_generation(),
             update,
             materialized: false,
+            policy: self.policy,
             billing_owner,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
@@ -244,6 +283,8 @@ pub(crate) async fn retarget(
 ) -> crab_write::Result<()> {
     let fence = fence.map(|parent| Fence {
         epoch: parent.epoch,
+        preflight: None,
+        policy: None,
         attempt: Uuid::now_v7(),
         ticket: None,
     });
