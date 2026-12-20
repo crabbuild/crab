@@ -421,6 +421,12 @@ Stopping the entire service control group can also stop its guards.
 Simultaneous loss of both processes or the host requires external fencing.
 After a worker crash, the Repository lease and normal retirement path
 still decide the job outcome. No command is resubmitted.
+The [process recovery trials](../../crab/docs/architecture/crab-actions-runner.md#power-loss-and-storage-isolation)
+cover a reboot with intact disks and loss of the storage connection
+on one host. A [separate trial](../../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
+restores completed jobs, log pages and artifact downloads into an empty
+Cellar directory. Losing a runner disk during execution and takeover by
+another host still require qualification.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining

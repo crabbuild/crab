@@ -2004,9 +2004,12 @@ resource limits.
 #### Remaining Cellar gates
 
 Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
-permanent runner loss, storage partitions, production-profile pressure,
-broader traffic checks and credential tracing remain open. The earlier
-0.2.2 qualification identified two release constraints.
+permanent runner loss, partitions across hosts, production-profile
+pressure, broader traffic checks and credential tracing remain open.
+See [power loss and storage isolation](#power-loss-and-storage-isolation)
+for the single-host trials.
+
+The earlier 0.2.2 qualification identified two release constraints.
 
 - The [0.2.2 resource table](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/containers/mod.rs#L139-L153)
   has no 2 vCPU, 4 GiB class. `standard-1` reserves 0.5 vCPU and 4 GiB.
@@ -2292,7 +2295,7 @@ before the alarm runs. The source cleanup worker never removes logs.
 No new direct Git or object-store calls are needed. Cell replication and
 checkpoints still carry the bounded records. Idle jobs have no log poller.
 
-Remaining gates include whole-host and partition recovery, arbitrary
+Remaining gates include permanent host loss, cross-host partitions, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
@@ -2523,8 +2526,80 @@ server. The replacement returned the original submission, observed the
 cancelled run without artifacts and released its claim. The fresh run
 completed and replayed the 300,206-byte ZIP at 143.3 seconds. Docker
 recorded three distinct starts and three removals including the
-interrupted job. This tests a surviving local guard. Losing the guard
-and worker together or losing the VM still requires separate proof.
+interrupted job. This tests a surviving local guard.
+
+#### Power loss and storage isolation
+
+Use the [signed process test](#signed-media-through-process-restart)
+with Python 3.11 or newer. Keep RustFS outside the disposable VM.
+Give the VM a dedicated loopback tunnel to that store. Use a separate
+connection for control. Each trial needs a fresh bucket. Check bucket
+availability from outside the VM throughout the fault.
+
+**Power loss can corrupt the guest disk.** Use an isolated VM with
+disposable data and a private, persistent `TMPDIR`. Keep the VM clock
+synchronized and the original Docker and server data disks attached.
+
+1. Add `--host-loss`. Wait for `Power off disposable host TRIAL`.
+   The probe has recorded one live sandbox and its original submission.
+2. Within 15 seconds, cut power to that VM without a guest shutdown.
+   Leave it off for at least 65 seconds. Boot it with the original disks.
+3. Restore the storage tunnel and qualified runtime registration.
+   Leave the exited sandbox and networks untouched. Before the 15-minute
+   test approval expires, repeat the command with `--resume-host TRIAL`
+   in place of `--host-loss`. Use the printed directory name.
+4. Expect a different Linux boot ID, the same binary, catalog receipt,
+   configuration and Cellar bridges, and no running containers. Docker
+   may recreate its default bridge. The probe checks the start history
+   separately on each boot.
+
+For **storage isolation**, leave the VM and daemon running.
+
+1. Add `--storage-partition`. On `Disconnect storage`, close only the
+   storage tunnel, including existing connections, within ten seconds.
+2. Keep it down until `Restore storage`, then restore it within 30 seconds.
+   Isolation lasts at least 65 seconds to exceed the job lease.
+3. Expect no successful cancellation response during isolation. The probe
+   requires the node lease watchdog event, server exit 75 and a stopped
+   sandbox before recovery.
+
+In both trials, expect the original submission to replay as the same
+run, now cancelled without artifacts or a claim. A new run must launch
+just two jobs and replay the same ZIP after restart. Destroy the VM
+and bucket after inspection. The reboot trial retains private state
+even on success.
+
+On 2026-12-20 the ARM64 debug server for `96b45d810a4` ran on a
+2-CPU, 8 GiB VM with a 6,400 MiB server cgroup and 27 resident slots.
+RustFS ran outside the VM. Timings include enrollment, interruption,
+recovery, two new jobs and replay of the 300,206-byte ZIP.
+
+| Fault | Observed recovery | Elapsed |
+| --- | --- | ---: |
+| VM power cut | Exited sandbox retired after boot. Original Cellar bridge IDs preserved. | 167.7 s, 170.2 s |
+| Storage tunnel closed | Server fenced after 8.5 s and 8.9 s. Tunnel down for over 65 s each time. | 144.4 s, 142.2 s |
+
+The first reboot attempt stopped at the inventory check because Docker
+changed the default bridge ID. The probe now identifies that bridge by
+name and requires unchanged IDs for all other networks. The storage
+trial exercises a refused connection. Delayed writes, asymmetric
+partitions, permanent runner loss and takeover on another machine remain
+open. The extra storage and Docker probes run only during qualification.
+
+#### Restore a completed run from object storage
+
+Run the [signed process test](#signed-media-through-process-restart)
+with `--cold-replay` in a separate trial. After both jobs finish and the
+server shuts down cleanly, the probe moves its own Cellar directory
+aside and creates an empty one at the original path. It keeps the
+server configuration, credentials, media, Docker state and bucket.
+Expect the same dispatch receipt, jobs, artifact metadata, ZIP bytes
+and every sealed log page. No sandbox may start during replay.
+
+On the same ARM64 setup the trial passed in 69 seconds. It read six
+log pages before shutdown and six after restart. The ZIP was 300,206
+bytes. This covers completed work. It leaves recovery of an active
+reservation after loss of the runner disk open.
 
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
