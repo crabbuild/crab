@@ -104,7 +104,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
 
 pub(super) async fn run(
     context: &Context,
-    opening: &tokio::sync::Mutex<()>,
+    opening: &[tokio::sync::Mutex<()>],
     host: Option<&RepositoryHost>,
 ) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
@@ -144,13 +144,22 @@ pub(super) async fn run(
             }
             return Ok(());
         }
-        actions::Work::Dispatch(run, job) => {
+        actions::Work::Dispatch(run, jobs) => {
             storage.sync().await.map_err(Error::sdk)?;
-            if let Some(executor) = host.and_then(|h| h.executor.as_deref())
-                && let Err(error) =
-                    action_dispatch::drive(context, opening, executor, run, *job).await
-            {
-                tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
+            if let Some(executor) = host.and_then(|h| h.executor.as_deref()) {
+                // Both leases run during provider I/O. Join the bounded grant
+                // here so an error never drops a sibling's pending operation.
+                let mut pending = Vec::with_capacity(jobs.len());
+                for &job in jobs {
+                    pending.push(async move {
+                        if let Err(error) =
+                            action_dispatch::drive(context, opening, executor, run, job).await
+                        {
+                            tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
+                        }
+                    });
+                }
+                futures_util::future::join_all(pending).await;
             }
             return Ok(());
         }
@@ -191,7 +200,7 @@ pub(super) async fn run(
 // Missing evidence for a bound child always keeps the Repository charge.
 async fn retire(
     context: &Context,
-    opening: &tokio::sync::Mutex<()>,
+    opening: &[tokio::sync::Mutex<()>],
     run: &actions::Run,
     jobs: Option<&std::collections::BTreeSet<usize>>,
 ) -> Result<()> {
@@ -234,7 +243,11 @@ async fn retire(
                         // Revocation is durable and Grant rejects cancelled jobs.
                         // Exclude an earlier open here. Cellar fences retired
                         // activations and checkpoints reservations before I/O.
-                        let _guard = opening.try_lock().map_err(|_| Error::Unavailable)?;
+                        let _guard = opening
+                            .get(job)
+                            .ok_or(Error::RequestConflict)?
+                            .try_lock()
+                            .map_err(|_| Error::Unavailable)?;
                         catalog.get(context, &name).map_err(Error::sdk)?
                     } else {
                         let child = catalog.get(context, &name).map_err(Error::sdk)?;

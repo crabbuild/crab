@@ -183,7 +183,7 @@ async fn stage_checkout(
 
 pub(super) async fn drive(
     context: &Context,
-    opening: &tokio::sync::Mutex<()>,
+    opening: &[tokio::sync::Mutex<()>],
     host: &Enrollment,
     run: &actions::Run,
     job: usize,
@@ -250,10 +250,13 @@ pub(super) async fn drive(
     let (evidence, mut lease) = match authority(context, &assignment).await? {
         None => {
             // Do not cross the create gate on a replayed or uncertain claim.
-            if let Receipt::Reserve(_) = record(Evidence::Open).await? {
-                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+            if !matches!(record(Evidence::Open).await?, Receipt::Reserve(_)) {
+                return Ok(());
             }
-            return Ok(());
+            let Some((Evidence::Open, lease)) = authority(context, &assignment).await? else {
+                return Ok(());
+            };
+            (Evidence::Open, lease)
         }
         Some(claim) => claim,
     };
@@ -263,7 +266,11 @@ pub(super) async fn drive(
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
-            let guard = opening.try_lock().map_err(|_| Error::Unavailable)?;
+            let guard = opening
+                .get(job)
+                .ok_or(Error::RequestConflict)?
+                .try_lock()
+                .map_err(|_| Error::Unavailable)?;
             let retry = storage
                 .transaction_sync(|s| {
                     actions::begin_open(&Transaction::alarm(s, now), job, &name)?;
@@ -301,10 +308,20 @@ pub(super) async fn drive(
                     }
                 }
             };
-            record(Evidence::Catalog(child)).await?;
-            // Re-read the acknowledged generation and lease before submission.
-            storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
-            return Ok(());
+            record(Evidence::Catalog(child.clone())).await?;
+            if child.state != SandboxAllocationState::Ready {
+                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+                return Ok(());
+            }
+            // Continue in this alarm only after Repository acknowledges
+            // the exact allocation and the original live lease.
+            if authority(context, &assignment).await?
+                != Some((Evidence::Catalog(child.clone()), lease))
+                || lease.until <= unix_now_ms()?
+            {
+                return Ok(());
+            }
+            child
         }
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Reserved => {
             if let Some(ready) = executor::reconcile_open(context, child)

@@ -424,7 +424,9 @@ pub(crate) struct RepositoryHost {
 
 #[derive(Default)]
 struct ApplicationCell {
-    opening: tokio::sync::Mutex<()>,
+    // Retirement must exclude an in-flight open for the same job, even
+    // after its slot is reassigned. Independent jobs can open together.
+    opening: Vec<tokio::sync::Mutex<()>>,
     class: &'static str,
     owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
@@ -919,6 +921,9 @@ pub(crate) fn compiled_with_xet_limit(
             Ok(Arc::new(ApplicationCell {
                 class: actions::CLASS,
                 owner: run_owner.clone(),
+                opening: (0..actions::MAX_JOBS)
+                    .map(|_| tokio::sync::Mutex::new(()))
+                    .collect(),
                 ..Default::default()
             }))
         })

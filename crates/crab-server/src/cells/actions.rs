@@ -20,6 +20,7 @@ const OBSERVED: &str = "actions/v1/observed";
 const DISPATCH_CURSOR: &str = "actions/v1/dispatch_cursor";
 const RETIRING: &str = "actions/v1/retiring";
 const PERMITS: &str = "actions/v1/permits";
+pub(super) const MAX_JOBS: usize = 32;
 pub(crate) const JOB_LIMIT: usize = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -182,7 +183,7 @@ impl Mutation for Start {
 
     fn execute(ctx: &mut Transaction<'_>, capture: Capture) -> Result<MutationResult<Demand>> {
         let Capture { run, plan } = capture;
-        if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > 32 {
+        if plan.digest()? != run.plan_digest || plan.jobs.is_empty() || plan.jobs.len() > MAX_JOBS {
             return Err(Error::Invalid("Invalid ActionRun plan"));
         }
         if let Some(prior) = ctx.document::<Run>(STATE)? {
@@ -547,7 +548,7 @@ pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -
 
 pub(super) enum Work {
     Purge(Key, u32, Vec<super::action_output::Target>),
-    Dispatch(Run, usize),
+    Dispatch(Run, BTreeSet<usize>),
     Retire(Run, BTreeSet<usize>),
     Finish(Run, String),
 }
@@ -576,19 +577,21 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
             } else {
                 BTreeSet::new()
             };
-            // Persist the turn before the RPC. A lost reply or a stalled
-            // retirement must not starve a sibling's lease renewal.
-            let count = held.len() + usize::from(retiring.is_some());
-            let turn = if count > 1 {
-                let index = ctx.document::<usize>(DISPATCH_CURSOR)?.unwrap_or(0) % count;
-                ctx.put_document(DISPATCH_CURSOR, &((index + 1) % count))?;
-                index
+            if held.len() > JOB_LIMIT {
+                return Err(Error::RequestConflict);
+            }
+            // Alternate retirement with the whole dispatch batch. Persist the
+            // turn before I/O so a failed retirement cannot starve renewals.
+            let dispatch = if !held.is_empty() && retiring.is_some() {
+                let turn = ctx.document::<usize>(DISPATCH_CURSOR)?.unwrap_or(0) % 2;
+                ctx.put_document(DISPATCH_CURSOR, &(1 - turn))?;
+                turn == 0
             } else {
-                0
+                !held.is_empty()
             };
-            if let Some(&job) = held.iter().nth(turn) {
+            if dispatch {
                 ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 3000)))?;
-                return Ok(Some(Work::Dispatch(run, job)));
+                return Ok(Some(Work::Dispatch(run, held)));
             }
             if let Some(jobs) = retiring {
                 let retry = if held.is_empty() { 30_000 } else { 3000 };
