@@ -114,7 +114,7 @@ async fn submit(
     let plan = tokio::time::timeout(DEADLINE, prepare)
         .await
         .map_err(|_| Problem::Timeout)??;
-    match change(&server, &repo, id, Action::Submit(plan)).await? {
+    match change(&server, &repo, id, Action::Submit(Box::new(plan))).await? {
         Outcome::Accepted => {
             server.dataset_indexes.wake();
             Ok(no_store((StatusCode::ACCEPTED, Json(json!({"id":id})))))

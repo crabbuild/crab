@@ -498,7 +498,8 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         return;
     };
 
-    let activations: Vec<(i64, String, Vec<u8>, String, String, i64, i64)> = query_as(
+    type GitActivation = (i64, String, Vec<u8>, String, String, i64, i64);
+    let activations: Vec<GitActivation> = query_as(
         "SELECT sequence,activation,record,provider_version,provider_etag,
                 provider_last_modified_ms,marker_last_modified_ms
          FROM crab_billing_git_activations WHERE repository=$1 ORDER BY sequence",
