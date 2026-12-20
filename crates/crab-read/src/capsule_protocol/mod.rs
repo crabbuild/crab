@@ -4310,6 +4310,28 @@ pub async fn open_ref_view_from_root_for_push(
     ref_names: &BTreeSet<String>,
 ) -> Result<CapsuleRefView> {
     let loaded = load_selected_ref_heads(router, ref_names).await?;
+    push_ref_view(router, snapshot, ref_names, loaded).await
+}
+
+/// Use a confirmed single-ref CAS receipt as the base for the next CAS under
+/// the same live pin. This view cannot prove an up-to-date read or no-op.
+pub async fn push_view_from_receipt(
+    router: &StoreLayout<Store>,
+    snapshot: crab_metadata::capsule_protocol::RootSnapshot,
+    head: crab_metadata::capsule_protocol::CapsuleRefHead,
+    etag: crab_storage::ETag,
+) -> Result<CapsuleRefView> {
+    let names = BTreeSet::from([head.ref_name().to_owned()]);
+    let body = head.encode()?;
+    push_ref_view(router, snapshot, &names, vec![Some((head, etag, body))]).await
+}
+
+async fn push_ref_view(
+    router: &StoreLayout<Store>,
+    snapshot: crab_metadata::capsule_protocol::RootSnapshot,
+    ref_names: &BTreeSet<String>,
+    loaded: Vec<Option<SelectedHead>>,
+) -> Result<CapsuleRefView> {
     let heads = loaded
         .iter()
         .filter_map(|entry| entry.as_ref().map(|(head, _, _)| head.clone()))
@@ -5408,18 +5430,16 @@ async fn capture_selected_ref_heads(
     ))
 }
 
+type SelectedHead = (
+    crab_metadata::capsule_protocol::CapsuleRefHead,
+    crab_storage::ETag,
+    Bytes,
+);
+
 async fn load_selected_ref_heads(
     router: &StoreLayout<Store>,
     ref_names: &BTreeSet<String>,
-) -> Result<
-    Vec<
-        Option<(
-            crab_metadata::capsule_protocol::CapsuleRefHead,
-            crab_storage::ETag,
-            Bytes,
-        )>,
-    >,
-> {
+) -> Result<Vec<Option<SelectedHead>>> {
     // Each I/O future owns its name so selected-ref reads remain Send when
     // composed into multithreaded callers; buffering still bounds retained names.
     futures_util::stream::iter(ref_names.iter().cloned().map(|ref_name| async move {

@@ -197,7 +197,8 @@ impl HostedPush {
         args: &PushArgs,
         cancel: &CancellationToken,
     ) -> crate::core::error::Result<()> {
-        if args.upload_concurrency.is_some()
+        if args.stdin.is_some()
+            || args.upload_concurrency.is_some()
             || args.lock_wait_secs.is_some()
             || args.manifest_cas_retries.is_some()
             || args.rebase_on_non_fast_forward

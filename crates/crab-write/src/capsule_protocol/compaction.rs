@@ -17,8 +17,29 @@ const COMPACTION_INPUT_BYTES: u128 = 64 * 1024 * 1024;
 // but cap every carry so a small append cannot repeatedly copy large sources.
 const SMALL_RUN_INPUT_BYTES: u128 = 1024 * 1024;
 const SMALL_RUN_FAN_IN: usize = 4;
+const STREAM_FAN_IN: usize = 16;
 
-fn window(frontier: &[CapsulePointer]) -> Result<Option<Range<usize>>> {
+#[derive(Default)]
+pub(super) struct RecentLeaves(Vec<CapsuleRun>);
+
+impl RecentLeaves {
+    pub(super) fn remember(&mut self, run: Option<CapsuleRun>) {
+        let Some(run) = run else {
+            self.0.clear();
+            return;
+        };
+        let retained = self.0.iter().map(|r| r.bytes().len() as u128).sum::<u128>();
+        let bytes = run.bytes().len() as u128;
+        if self.0.len() >= STREAM_FAN_IN - 1 || retained + bytes > SMALL_RUN_INPUT_BYTES {
+            self.0.clear();
+        }
+        if bytes <= SMALL_RUN_INPUT_BYTES {
+            self.0.push(run);
+        }
+    }
+}
+
+fn window(frontier: &[CapsulePointer], small_fan_in: usize) -> Result<Option<Range<usize>>> {
     if frontier.len() > MAX_CAPSULE_REF_FRONTIER {
         // The persisted ref head cannot exceed 64 segments. At that boundary
         // merge the cheapest adjacent pair, even above the normal byte budget;
@@ -94,8 +115,8 @@ fn window(frontier: &[CapsulePointer]) -> Result<Option<Range<usize>>> {
         .iter()
         .map(|pointer| pointer.capsule_count() as usize)
         .sum();
-    let recent = &suffix[suffix.len().saturating_sub(SMALL_RUN_FAN_IN)..];
-    let small = recent.len() == SMALL_RUN_FAN_IN
+    let recent = &suffix[suffix.len().saturating_sub(small_fan_in)..];
+    let small = recent.len() == small_fan_in
         && recent.iter().all(|pointer| pointer.level() == level)
         && recent
             .iter()
@@ -103,7 +124,7 @@ fn window(frontier: &[CapsulePointer]) -> Result<Option<Range<usize>>> {
             .sum::<u128>()
             <= SMALL_RUN_INPUT_BYTES;
     let fan_in = if small {
-        SMALL_RUN_FAN_IN
+        small_fan_in
     } else {
         CAPSULE_REF_COMPACTION_FAN_IN
     };
@@ -155,15 +176,27 @@ pub(super) async fn compact_ref_frontier(
     router: &StoreLayout<Store>,
     frontier: &mut Vec<CapsulePointer>,
     known_leaf: Option<&CapsuleRun>,
+    recent: &RecentLeaves,
 ) -> Result<Option<CapsuleRun>> {
-    let Some(selected) = window(frontier)? else {
+    // A sustained stream can batch retention over more tiny leaves while
+    // their verified bytes are resident. All hard frontier limits still apply.
+    let fan_in = if recent.0.is_empty() {
+        SMALL_RUN_FAN_IN
+    } else {
+        STREAM_FAN_IN
+    };
+    let Some(selected) = window(frontier, fan_in)? else {
         return Ok(None);
     };
     let pointers = frontier[selected.clone()].to_vec();
     let runs = try_join_all(pointers.iter().map(|pointer| async move {
         // Byte pressure may select an older prefix. Its final source is not
         // necessarily the new leaf, so reuse local bytes only by exact identity.
-        if let Some(leaf) = known_leaf.filter(|leaf| pointer.hash() == leaf.hash()) {
+        if let Some(leaf) = known_leaf
+            .into_iter()
+            .chain(&recent.0)
+            .find(|leaf| pointer.hash() == leaf.hash())
+        {
             return Ok::<_, WriteError>(leaf.clone());
         }
         Ok::<_, WriteError>(

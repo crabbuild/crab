@@ -2408,3 +2408,109 @@ fn failed_batch_reports_refs_earlier_batches_published() {
         .map(|name| matches!(outcomes.outcomes.get(name), Some(RefPushOutcome::Ok)));
     assert_eq!(published, [true, true, false]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_reuses_only_confirmed_cas_and_cannot_overwrite_a_competing_push() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "user.name", "Writer"]);
+    git(repo, &["config", "user.email", "writer@example.invalid"]);
+    let backend = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(InMemory::new()),
+    ));
+    let store =
+        crate::storage::store::Store::from_storage(crab_storage::Store::new(backend.clone()));
+    let router = crate::storage::StoreLayout::new(store.clone(), "repos/test".into());
+    let layout = crab_storage::StoreLayout::new(store.as_storage().clone(), "repos/test".into());
+    let dst = "refs/heads/main";
+    crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), dst)
+        .await
+        .unwrap();
+    let cfg = PushConfig {
+        git_dir: Some(repo.join(".git")),
+        ..PushConfig::default()
+    };
+    let cancel = CancellationToken::new();
+    let spec = |src| PushSpec {
+        src,
+        dst: dst.into(),
+        force: false,
+    };
+    let initial = spec(commit(repo, "initial"));
+    let (ok, _) = run(
+        &cfg,
+        &[initial],
+        &store,
+        &router,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(ok.all_ok());
+    let mut pin = PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap();
+    for version in 2..=16 {
+        let next = spec(commit(repo, &format!("version {version}")));
+        backend.reset();
+        assert!(
+            stream_update(&mut pin, &cfg, &next, &router, &[], &cancel)
+                .await
+                .unwrap()
+                .all_ok()
+        );
+        let calls = backend.request_count();
+        if version == 16 {
+            // Only the original seed predates the pin. Verified session
+            // leaves must not require one GET each at compaction.
+            assert!((4..=13).contains(&calls), "{:?}", backend.requests());
+        } else {
+            assert_eq!(
+                calls,
+                if version == 2 { 4 } else { 3 },
+                "{:?}",
+                backend.requests()
+            );
+        }
+    }
+    let previous = git(repo, &["rev-parse", "HEAD"]);
+    let winner = spec(commit(repo, "winner"));
+    let (ok, _) = run(
+        &cfg,
+        std::slice::from_ref(&winner),
+        &store,
+        &router,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(ok.all_ok());
+    git(repo, &["checkout", "--detach", &previous]);
+    let loser = spec(commit(repo, "loser"));
+    assert!(
+        !stream_update(&mut pin, &cfg, &loser, &router, &[], &cancel)
+            .await
+            .unwrap()
+            .all_ok()
+    );
+    pin.release().await.unwrap();
+    let view = crab_read::capsule_protocol::open_ref_view_from_root_for_push(
+        &layout,
+        crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap(),
+        &BTreeSet::from([dst.into()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.refs()[dst], winner.src);
+}

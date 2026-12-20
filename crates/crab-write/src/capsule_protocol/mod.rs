@@ -137,8 +137,16 @@ pub async fn open_root(router: &StoreLayout<Store>) -> Result<RootSnapshot> {
 pub struct PinnedGitRoot {
     pin: crab_coordination::DirectGitPin,
     uncertain: std::sync::atomic::AtomicBool,
+    receipt: std::sync::OnceLock<Box<DirectReceipt>>,
+    recent: compaction::RecentLeaves,
     layout: StoreLayout<Store>,
     root: RootSnapshot,
+}
+
+struct DirectReceipt {
+    head: CapsuleRefHead,
+    etag: ETag,
+    leaf: Option<CapsuleRun>,
 }
 
 impl PinnedGitRoot {
@@ -159,6 +167,8 @@ impl PinnedGitRoot {
                 layout,
                 root,
                 uncertain: false.into(),
+                receipt: Default::default(),
+                recent: Default::default(),
             })),
             Err(error) => {
                 pin.release().await?;
@@ -175,6 +185,14 @@ impl PinnedGitRoot {
     /// Long preparation must switch to renewable admission before uploading.
     pub fn live(&self) -> bool {
         self.pin.live()
+    }
+
+    /// Consume the most recent acknowledged head for an optimistic successor.
+    /// Only an exact conditional write can validate it, never a no-op.
+    pub fn take_receipt(&mut self) -> Option<(CapsuleRefHead, ETag)> {
+        let receipt = self.receipt.take()?;
+        self.recent.remember(receipt.leaf);
+        Some((receipt.head, receipt.etag))
     }
 
     /// Prepare and publish a single direct update without a coordinator leaf.
@@ -207,9 +225,10 @@ impl PinnedGitRoot {
             &transaction.id()?,
             &run_pointer(&run)?,
             Some(&run),
+            &self.recent,
         )
         .await?;
-        if let Some(compacted) = compacted {
+        let leaf = if let Some(compacted) = compacted {
             // Only coordinator repair needs a separate leaf when compaction
             // absorbed it. Byte pressure can instead fold an older prefix.
             let mut runs = vec![compacted];
@@ -231,27 +250,39 @@ impl PinnedGitRoot {
             .await;
             retained?;
             uploaded?;
+            None
         } else {
             self.layout
                 .store()
                 .put_if_absent_verified(&self.layout.capsule_path(run.hash()), run.bytes().clone())
                 .await?;
-        }
+            Some(run)
+        };
         if cancel.is_cancelled() || !self.live() {
             return Err(WriteError::Cancelled);
         }
         // A lost CAS response may leave a delayed write in flight. Preserve
         // its pin through quarantine instead of reopening the handoff gate.
-        self.uncertain
-            .store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .uncertain
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(WriteError::Internal(
+                "direct publication is unresolved".into(),
+            ));
+        }
         let result = commit_single_ref(&self.layout, head).await;
         if !matches!(result, Err(WriteError::CapsuleCommitUncertain { .. })) {
             self.uncertain
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        result?;
+        let (head, etag) = result?;
         if !self.live() {
             verify_ref_epoch(&self.layout, &self.root).await?;
+        } else {
+            let _ = self
+                .receipt
+                .set(Box::new(DirectReceipt { head, etag, leaf }));
         }
         Ok(())
     }
@@ -1782,8 +1813,16 @@ async fn prepare_ref_successor(
     known_leaf: Option<&CapsuleRun>,
     generation: u64,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
-    let (head, compacted) =
-        build_ref_successor(router, snapshot, edit, transaction_id, leaf, known_leaf).await?;
+    let (head, compacted) = build_ref_successor(
+        router,
+        snapshot,
+        edit,
+        transaction_id,
+        leaf,
+        known_leaf,
+        &Default::default(),
+    )
+    .await?;
     if compacted.is_some() {
         retain_sources(router, &head, generation).await?;
     }
@@ -1800,10 +1839,11 @@ async fn build_ref_successor(
     // avoids copying repository-sized evidence once for every edited ref. A
     // streamed leaf is already stored, so compaction reads it like any source.
     known_leaf: Option<&CapsuleRun>,
+    recent: &compaction::RecentLeaves,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
     let mut frontier = snapshot.visible.frontier().to_vec();
     frontier.push(leaf.clone());
-    let compacted = compact_ref_frontier(router, &mut frontier, known_leaf).await?;
+    let compacted = compact_ref_frontier(router, &mut frontier, known_leaf, recent).await?;
     let state = snapshot.visible.successor(
         edit.new_oid().map(str::to_owned),
         edit.peeled_oid().map(str::to_owned),
@@ -1892,7 +1932,10 @@ async fn upload_immutable_runs(router: &StoreLayout<Store>, runs: Vec<CapsuleRun
     Ok(())
 }
 
-async fn commit_single_ref(router: &StoreLayout<Store>, prepared: PreparedRefHead) -> Result<()> {
+async fn commit_single_ref(
+    router: &StoreLayout<Store>,
+    prepared: PreparedRefHead,
+) -> Result<(CapsuleRefHead, ETag)> {
     let transaction_id = prepared
         .candidate
         .visible(&std::collections::BTreeSet::new())
@@ -1902,7 +1945,7 @@ async fn commit_single_ref(router: &StoreLayout<Store>, prepared: PreparedRefHea
         })?
         .to_owned();
     match write_ref_head(router, &prepared.original, &prepared.candidate).await {
-        Ok(_) => Ok(()),
+        Ok(etag) => Ok((prepared.candidate, etag)),
         Err(WriteError::Storage(source)) => Err(WriteError::CapsuleCommitUncertain {
             transaction_id,
             source: Box::new(source),

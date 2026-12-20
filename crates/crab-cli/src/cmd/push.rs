@@ -28,6 +28,9 @@ use crate::git::push::{
 use crate::git::remote_helper::{AGENT_REBASE_FETCH_REF_FILTERING_ENV, PushSpec};
 use crate::git::url::CrabUrl;
 
+#[path = "push_stream.rs"]
+mod stream;
+
 const INTEGRATION_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(250);
 const INTEGRATION_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(3);
 const AGENT_INTEGRATION_LOCK_WAIT: Duration = Duration::from_secs(300);
@@ -41,6 +44,14 @@ pub struct PushArgs {
 
     /// Refspecs to push (default: current branch).
     pub refspecs: Vec<String>,
+
+    /// Read one full commit ID per line for an existing direct Git branch.
+    #[arg(long, value_name="refs/heads/BRANCH", conflicts_with_all = [
+        "refspecs", "force", "dry_run", "follow_tags", "json", "jsonl", "verbose",
+        "no_incremental", "rebase_on_non_fast_forward", "upload_concurrency",
+        "lock_wait_secs", "manifest_cas_retries"
+    ])]
+    pub stdin: Option<String>,
 
     /// Override the configured maximum concurrent xorb uploads.
     #[arg(long)]
@@ -198,6 +209,9 @@ struct PushIntegrationSummary {
 /// Resolves the remote, validates the URL, opens staging, resolves refspecs,
 /// and runs the push pipeline. Updates push state on success.
 pub async fn run_push(args: &PushArgs, cancel: &CancellationToken) -> Result<()> {
+    if let Some(branch) = &args.stdin {
+        return stream::run(args.remote.as_deref(), branch, cancel).await;
+    }
     execute_push(args, cancel, true, None, None)
         .await
         .map(|_| ())
@@ -405,6 +419,7 @@ pub(crate) async fn run_push_prepared_refspecs(
     let args = PushArgs {
         remote: remote.map(str::to_owned),
         refspecs: refspecs.to_vec(),
+        stdin: None,
         upload_concurrency: None,
         lock_wait_secs: None,
         manifest_cas_retries: None,

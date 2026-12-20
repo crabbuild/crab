@@ -508,6 +508,7 @@ fn test_push_args() -> PushArgs {
     PushArgs {
         remote: None,
         refspecs: Vec::new(),
+        stdin: None,
         upload_concurrency: None,
         lock_wait_secs: None,
         manifest_cas_retries: None,
