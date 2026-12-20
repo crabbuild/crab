@@ -29,6 +29,7 @@ export interface TerminalHelperCommand {
   agent: "codex" | "claude";
   task: string;
   session?: string;
+  keepReport?: boolean;
   model?: string;
 }
 

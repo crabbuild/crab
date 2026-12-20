@@ -1,9 +1,10 @@
+import { terminalViewCommand } from "./terminal-context";
 import { rpc } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { AgentResult } from "../../services/terminal-agent-output";
-import { integrateRun, isCommit, modelName, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import { integrateRun, isCommit, modelName, rangeFor, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
 interface Activity {
@@ -14,6 +15,7 @@ interface Activity {
 
 interface Helper extends AgentRun, Activity {
   parent: string;
+  ownerPath: string;
   wake?: () => void;
   output?: string;
 }
@@ -30,8 +32,8 @@ interface Owner {
   review?: (run: AgentRun) => void;
 }
 
-function record({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, reported, exitCode }: AgentRun): AgentRun {
-  return { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, reported, exitCode };
+function record({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode }: AgentRun): AgentRun {
+  return { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode };
 }
 
 // One instance per mounted checkout. Addresses are relative to the caller,
@@ -87,9 +89,10 @@ export class TerminalHelpers {
   private acknowledge(job: Helper) {
     // A durable parent link remains on disk only until the final answer is
     // consumed. Unread reports can be fetched again after a renderer restart.
-    if (job.parentId && job.exitCode !== undefined && !this.continuing.has(job.runId)) {
+    if (job.parentId && job.exitCode !== undefined) {
+      if (job.durableId) void window.crab.termAgentAck(job.durableId, job.ownerPath).catch(console.error);
       delete job.parentId;
-      this.remember(job);
+      if (!this.continuing.has(job.runId)) this.remember(job);
     }
   }
 
@@ -99,6 +102,12 @@ export class TerminalHelpers {
       if (!this.children.has(id)) count += messages.length;
     }
     this.reportsChanged?.(count);
+  }
+
+  unreadTab() {
+    for (const [id, job] of this.children) {
+      if (this.inbox.get(job.parent)?.some(message => message.from === job.name)) return id;
+    }
   }
 
   get trackingAgents() {
@@ -197,9 +206,9 @@ export class TerminalHelpers {
     }
     const selectedParent = !self && owner.foreground();
     if (action === "events" && !self) return this.events(id).read(args.slice(1), owner.controller.signal);
-    if (action === "workflow" || action === "show") {
+    if (["context", "storage", "conflicts", "workflow", "show"].includes(action)) {
       if (!selectedParent) throw new Error("Select a local parent terminal");
-      return terminalViewCommand(args, owner);
+      return terminalViewCommand(args, owner, jobs.map(([, job]) => this.describe(job)));
     }
     if (action === "history" && args.length === 1 && selectedParent) {
       return this.retained();
@@ -253,7 +262,9 @@ export class TerminalHelpers {
       if (output === undefined) throw new Error("Agent output is unavailable");
       return { name, lines: output.trimEnd().split(/\r?\n/).slice(-limit).filter((line, i) => i || line.length) };
     }
-    if ((["review", "changes", "commits", "merge", "discard"].includes(action) && args.length === 2) ||
+    const peers = [...this.children.values()].filter(job => job.parent === id && job !== child?.[1]);
+    if ((action === "changes" && args.length === 3 && ["--latest", "--all"].includes(text)) ||
+        (["review", "changes", "commits", "merge", "discard"].includes(action) && args.length === 2) ||
         (action === "diff" && name) || (action === "cherry-pick" && args.length === 3)) {
       const run = child?.[1] ?? retained;
       if (!run || self) throw new Error("No matching helper or retained run");
@@ -264,7 +275,7 @@ export class TerminalHelpers {
         this.integrating = true;
         this.continuing.add(run.runId);
         try {
-          const result = await integrateRun(owner.repoId, owner.root, run, action, text, owner.controller.signal, owner.foreground);
+          const result = await integrateRun(owner.repoId, owner.root, run, action, text, owner.controller.signal, owner.foreground, peers);
           if (action === "discard") {
             if (child) owner.remove?.(child[0]);
             this.history = this.history.filter(item => item.runId !== run.runId);
@@ -276,7 +287,10 @@ export class TerminalHelpers {
           this.integrating = false;
         }
       }
-      if (action === "changes") return (await runChanges(owner.repoId, run)).changes;
+      if (action === "changes") {
+        const range = rangeFor(run, text === "--latest");
+        return (await runChanges(owner.repoId, range, false, peers)).changes;
+      }
       if (!selectedParent || !owner.review) throw new Error("Select the parent terminal for review");
       owner.review(record(run));
       return { opened: run.runId };
@@ -295,7 +309,30 @@ export class TerminalHelpers {
       }
       return { queued: true };
     }
-    if (!child || args.length !== 2) throw new Error("Check the helper name and crab terminal --help");
+    let seconds = 30;
+    if (action === "wait") {
+      if (args.length === 4 && text === "--timeout") seconds = Number(args[3]);
+      else if (args.length !== 2) throw new Error("Expected wait <name|--any|--all|--attention> [--timeout seconds]");
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 600) throw new Error("Choose 1 to 600 seconds");
+      if (["--any", "--attention", "--all"].includes(name)) {
+        const deadline = Date.now() + seconds * 1000;
+        const stream = this.events(id);
+        for (;;) {
+          const group = jobs.filter(([key, job]) => this.children.get(key) === job).map(([, job]) => this.describe(job));
+          const finished = group.every(job => job.state === "exited");
+          const attention = group.some(job => job.activity === "blocked" || job.activity === "error" || job.exitCode);
+          const unread = group.some(job => job.unread);
+          const reason = group.length !== jobs.length ? "closed" : !group.length ? "empty"
+            : name === "--all" ? finished && "all"
+            : attention ? "attention" : unread ? "report" : finished ? "all"
+            : name === "--any" && group.some(job => job.state === "exited") && "exit";
+          const remaining = deadline - Date.now();
+          if (reason || remaining <= 0) return { reason: reason || "timeout", jobs: group };
+          await stream.changed(owner.controller.signal, remaining);
+        }
+      }
+    }
+    if (!child || (args.length !== 2 && action !== "wait")) throw new Error("Check the helper name and crab terminal --help");
     const [childId, job] = child;
     if (action === "stop" && job.exitCode === undefined) {
       await window.crab.termKill(childId);
@@ -307,7 +344,7 @@ export class TerminalHelpers {
     const index = () => messages()?.findIndex(item => item.from === job.name) ?? -1;
     if (index() < 0 && job.exitCode === undefined) {
       await new Promise<void>(resolve => {
-        const timer = setTimeout(() => job.wake?.(), 30000);
+        const timer = setTimeout(() => job.wake?.(), seconds * 1000);
         const wake = () => {
           owner.controller.signal.removeEventListener("abort", wake);
           clearTimeout(timer);
@@ -341,6 +378,8 @@ export class TerminalHelpers {
     const suffix = name + "-" + crypto.randomUUID().slice(0, 8);
     const durable = retained ? !!retained.durableId : rest[0] === "--durable";
     if (durable && !retained) rest.shift();
+    const keepReport = retained?.keepReport || (durable && rest[0] === "--keep-report") || undefined;
+    if (keepReport && !retained) rest.shift();
     const session = args[0] === "resume" ? retained?.session : undefined;
     const shared = rest[0] === "--shared";
     if (durable && shared) throw new Error("Durable helpers require an isolated worktree");
@@ -380,13 +419,15 @@ export class TerminalHelpers {
     const permissions = durable ? "This task keeps running after Desktop closes. Its final answer returns to Agent runs." : agent === "claude"
       ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
       : "Codex uses its configured permissions and provider.";
+    const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
     const approved = await requestConfirmation(
-      "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + "\nTask: " + task, owner.controller.signal,
+      "Run " + label + " as " + name + " in " + destination + "?\n" + cwd + "\n" + permissions + retention + "\nTask: " + task, owner.controller.signal,
     );
     if (!approved) throw new Error("Launch declined or expired");
     check();
+    let taskBase: string | undefined;
     if (retained) {
-      await verifyRun(owner.repoId, retained);
+      taskBase = await verifyRun(owner.repoId, retained);
     } else if (branch) {
       const result = await rpc.gitWorktreeAdd(owner.repoId, {
         path: cwd, branch, create_branch: true, start_point: "HEAD", hydration: "pointers_only",
@@ -398,7 +439,8 @@ export class TerminalHelpers {
     try {
       check();
       const { id } = await window.crab.termSpawn({
-        cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process", helper: { agent, task, model, ...(session ? { session } : {}) },
+        cwd, ownerPath: owner.ownerPath, sessionType: durable ? "daemon" : "in-process",
+        helper: { agent, task, model, ...(keepReport ? { keepReport } : {}), ...(session ? { session } : {}) },
       });
       if (owner.controller.signal.aborted) {
         await window.crab.termKill(id);
@@ -406,6 +448,7 @@ export class TerminalHelpers {
       }
       const startedAt = Date.now();
       const job: Helper = { runId: retained?.runId ?? "@" + crypto.randomUUID(), agent, model, startedAt,
+        tasks: retained?.tasks, taskBase: taskBase ?? base, keepReport, ownerPath: owner.ownerPath,
         lastActivityAt: startedAt, parent, name, cwd, branch, base, session, reported: false,
         ...(durable ? { durableId: id, parentId: parent } : {}) };
       this.remember(job);
@@ -419,23 +462,13 @@ export class TerminalHelpers {
     }
   }
 
-  restore(run: AgentRun, parent: string, result: AgentResult) {
+  restore(run: AgentRun, parent: string, result: AgentResult, ownerPath: string) {
     const id = run.durableId!;
-    const job: Helper = { ...run, reported: false, parent, parentId: parent, session: result.session ?? run.session, lastActivityAt: Date.now() };
+    const job: Helper = { ...run, ownerPath, reported: false, parent, parentId: parent, session: result.session ?? run.session, lastActivityAt: Date.now() };
     this.remember(job);
     this.children.set(id, job);
     if (result.exitCode === undefined) this.track(id, job);
     return helperTab(id, job);
-  }
-
-  async collect(repoId: string, id: string, code: number, result?: AgentResult | null) {
-    const job = this.children.get(id);
-    if (job?.branch && !job.tip) {
-      // Pin the range when Desktop collects the result. Later manual commits
-      // must not silently join a completed run's merge.
-      job.tip = await verifyRun(repoId, job).catch(() => undefined);
-    }
-    return this.exit(id, code, result);
   }
 
   exit(id: string, code: number, result?: AgentResult | null) {
@@ -443,6 +476,13 @@ export class TerminalHelpers {
     if (!job) {
       this.close(id);
       return;
+    }
+    const snapshot = result?.snapshot;
+    if (job.branch && !job.tip && snapshot?.branch === job.branch && isCommit(snapshot.head) && job.taskBase) {
+      // Never substitute today's branch head for the process owner's exit snapshot.
+      job.tip = snapshot.head;
+      job.tasks = [...job.tasks ?? [], { start: job.taskBase, end: job.tip, time: job.startedAt,
+        files: snapshot.files, truncated: snapshot.truncated }].slice(-16);
     }
     this.tracking.delete(id);
     job.exitCode = code;
@@ -474,6 +514,7 @@ export class TerminalHelpers {
       job.wake?.();
       this.tracking.delete(key);
       this.children.delete(key);
+      this.streams.get(job.parent)?.send({ type: "closed", name: job.name, runId: job.runId });
       this.inbox.delete(key);
       const messages = this.inbox.get(job.parent);
       if (messages) this.inbox.set(job.parent, messages.filter(message => message.from !== job.name));
@@ -486,26 +527,4 @@ export class TerminalHelpers {
 function helperTab(id: string, job: Helper): LeafTab {
   return { id, title: job.name, shell: "", cwd: job.cwd, helper: true, presetName: job.name,
     resolvedSessionType: job.durableId ? "daemon" : "in-process" };
-}
-
-async function terminalViewCommand([action, name, target, ...extra]: string[], owner: Owner) {
-  const id = owner.repoId;
-  if (extra.length) throw new Error("Unexpected arguments");
-  if (action === "workflow" && name === "list" && !target) return rpc.workflowList(id);
-  if (target && (target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.split("/").some(part => !part || part === ".." || part === "."))) {
-    throw new Error("Choose a repository-relative path");
-  }
-  if (target && (action === "workflow" || name === "workflow")) {
-    if (!(await rpc.workflowList(id)).files.includes(target)) throw new Error("Choose a listed workflow");
-    if (name === "status") return rpc.workflowStatus(id, target);
-    if (name === "validate") return rpc.workflowValidate(id, target);
-    if (name === "graph") return rpc.workflowDag(id, target);
-  }
-  if (action !== "show") throw new Error("Expected workflow list, validate, graph or status");
-  const file = name === "file" && target ? await rpc.stat(id, target) : undefined;
-  if (name === "commit" && isCommit(target)) await rpc.gitCommitChanges(id, target);
-  else if (!file && name !== "workflow") throw new Error("Choose a file, workflow or full commit SHA");
-  if (!owner.foreground() || owner.controller.signal.aborted) throw new Error("Select the parent terminal");
-  window.dispatchEvent(new CustomEvent("crab:terminal-show", { detail: { path: owner.root, view: name, target, file } }));
-  return { requested: name, target };
 }

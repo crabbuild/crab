@@ -112,11 +112,12 @@ export function registerTerminalSessionIpc(
     if (!session) throw new Error("Terminal session is not available for this repository");
     const id = rendererIdFromDaemonSessionId(sessionId, repoPath);
     const result = await client.request<CreateOrAttachResult>("createOrAttach", {
+      ...(router.terminalChallenge ? { challenge: router.terminalChallenge } : {}),
       sessionId, cols: session.cols ?? 120, rows: session.rows ?? 30,
       cwd: session.cwd ?? session.initialCwd ?? undefined,
     });
     bridge.registerMapping(id, sessionId, repoPath);
-    router.registerSession(id, "daemon");
+    router.registerSession(id, "daemon", result.terminalProof);
     return {
       id, daemonSessionId: sessionId,
       snapshot: result.snapshot ? snapshotReplayData(result.snapshot) : null,

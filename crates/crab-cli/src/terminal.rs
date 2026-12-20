@@ -11,23 +11,31 @@ use tokio::runtime::Builder;
 
 use crab::core::error::{CrabError, Result};
 
-const GUIDE: &str = r#"crab terminal context
+const GUIDE: &str = r#"crab terminal context [--repo|--selection|--changes|--storage|--workflows]
+crab terminal conflicts [--file <path>]
+crab terminal show conflicts
+crab terminal storage inspect <path>
+crab terminal storage changes
+crab terminal storage estimate [path]
+crab terminal show large-files --path <path>
 crab terminal show <changes|history|branches|worktrees|large-files>
-crab terminal show workflow [path]
+crab terminal show workflow [path [--stage <name>]]
 crab terminal show file <path>
 crab terminal show commit <full-sha>
 crab terminal workflow list
-crab terminal workflow <validate|status|graph> <path>
-crab terminal run --bg --name <name> [--durable] [--worktree <branch>|--shared] [--model <model>] <codex|claude> "<task>"
+crab terminal workflow <validate|status|graph|explain> <path>
+crab terminal workflow runs
+crab terminal workflow logs <run-id> [--stage <name>]
+crab terminal run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude> "<task>"
 crab terminal list
 crab terminal status <name>
 crab terminal signal <working|blocked|idle|clear>
-crab terminal changes <name|run-id>
+crab terminal changes <name|run-id> [--latest|--all]
 crab terminal review <name|run-id>
 crab terminal read <name> [--lines <1-500>]
 crab terminal events [--once] [--after <cursor>]
 crab terminal commits <name|run-id>
-crab terminal diff <name|run-id> [path] [--committed]
+crab terminal diff <name|run-id> [path] [--committed|--latest|--all]
 crab terminal merge <name|run-id>
 crab terminal cherry-pick <name|run-id> <full-sha>
 crab terminal discard <name|run-id>
@@ -36,7 +44,7 @@ crab terminal resume <name|run-id> "<follow-up>"
 crab terminal continue <run-id> "<new task>"
 crab terminal send <name|parent> "<message>"
 crab terminal receive
-crab terminal wait <name>
+crab terminal wait <name|--any|--all|--attention> [--timeout <seconds>]
 crab terminal stop <name>
 
 Verify the checkout against git rev-parse --show-toplevel before edits.
@@ -53,6 +61,9 @@ Review opens the checkout in Desktop. History lists retained isolated runs for t
 Use --durable for isolated work that should survive closing Desktop. Leave the final report in your answer.
 Resume uses the recorded CLI conversation ID. Read and events are scoped to your own helpers.
 Events streams JSON batches of activity, reports and exits. --once returns recent events without waiting.
+Use --latest to compare the last task's commits and --all for the original range.
+Group waits observe reports and exits without clearing the inbox. Read reports with receive.
+Inspect storage before transferring data. Ask before reading selected logs or resolving conflicts.
 Use commits and diff to inspect the worktree before requesting a confirmed merge or cherry-pick.
 Discard removes only a clean, finished agent worktree and keeps its branch.
 Continue starts a fresh confirmed CLI task in the retained worktree. No conversation is replayed.
@@ -98,7 +109,12 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         | ["status" | "changes" | "review" | "signal", _]
         | ["continue" | "resume" | "cherry-pick", _, _]
         | ["merge" | "discard" | "commits", _]
-        | ["workflow" | "show" | "diff" | "read" | "events", _, ..]
+        | [
+            "context" | "changes" | "storage" | "workflow" | "show" | "diff" | "read" | "events",
+            _,
+            ..,
+        ]
+        | ["conflicts", ..]
         | ["events"]
         | ["run" | "list" | "send" | "receive" | "wait" | "stop", ..] => "helper",
         _ => {
@@ -106,16 +122,31 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let port = session("CRAB_DESKTOP_PORT")?
-        .parse::<u16>()
-        .map_err(io::Error::other)?;
+    let mut token = session("CRAB_DESKTOP_TOKEN")?;
+    let mut port = session("CRAB_DESKTOP_PORT")?;
+    // A surviving daemon shell keeps its private key in memory. The profile
+    // contains only the current public port and launch nonce.
+    if let Some(path) = std::env::var_os("CRAB_DESKTOP_ENDPOINT") {
+        let endpoint = std::fs::read_to_string(path).map_err(io::Error::other)?;
+        let (current, _) = endpoint
+            .split_once(':')
+            .ok_or_else(|| io::Error::other("Invalid Desktop endpoint"))?;
+        port = current.to_owned();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+        token = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            ring::hmac::sign(&key, endpoint.as_bytes()),
+        );
+    }
+    let port = port.parse::<u16>().map_err(io::Error::other)?;
     let client = Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(match args[0] {
             "run" | "continue" | "resume" | "merge" | "cherry-pick" | "discard" => 185,
-            "changes" | "review" | "workflow" | "diff" | "commits" | "events" | "show" => 40,
-            "wait" => 40,
+            "context" | "storage" | "conflicts" | "changes" | "review" | "workflow" | "diff"
+            | "commits" | "events" | "show" => 40,
+            "wait" => 610,
             _ => 10,
         }))
         .build()
@@ -129,7 +160,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         };
         let mut request = client
             .post(format!("http://127.0.0.1:{port}/terminal/{route}"))
-            .bearer_auth(session("CRAB_DESKTOP_TOKEN")?);
+            .bearer_auth(&token);
         if route == "helper" {
             request = request
                 .header("x-crab-terminal", session("CRAB_DESKTOP_TERMINAL_ID")?)

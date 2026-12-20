@@ -28,6 +28,7 @@ import { parsePtyMode } from "./daemon/mode-selection";
 import { registerDiagnosticsUiIpc } from "./daemon/diagnostics-ui-ipc";
 import { createInProcessBridge } from "./in-process-bridge";
 import { TermRouter } from "./term-router";
+import { readResult, forgetResult } from "./terminal-checkpoints";
 import { registerTerminalPersistence } from "./terminal-persistence";
 import { registerKeychainHandlers } from "./keychain";
 import { serverCommand } from "./server-account";
@@ -1736,7 +1737,7 @@ startServices(async () => {
       await shellEnvPromise;
       const cli = payload.helper && await helperLaunch(payload.helper, true);
       const result = await daemonBridgeHandle.handleSpawn({
-        agent: cli && payload.helper ? { agent: payload.helper.agent, command: cli.file, args: cli.args } : undefined,
+        agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args } : undefined,
         ...payload,
         shell: payload.shell || getDefaultShell(),
         env: buildTerminalEnv({ ...cli?.env, ...payload.env }),
@@ -1813,12 +1814,15 @@ startServices(async () => {
   });
   termRouter.register();
 
+  const resultRoot = path.join(app.getPath("userData"), "daemon");
+  ipcMain.handle("crab:term-agent-ack", (_event, id: string, owner: string) => forgetResult(resultRoot, owner + "@@" + id));
   ipcMain.handle("crab:term-agent-result", async (_event, id: string, ownerPath: string, attach: boolean) => {
-    if (id.startsWith("term-l-")) return inProcessBridge.agentOutputs.get(id)?.result;
-    if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !ownerPath || !daemonSubsystem?.daemonClient.isConnected) {
+    if (id.startsWith("term-l-")) return inProcessBridge.agentOutputs.get(id)?.read();
+    if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !ownerPath) {
       throw new Error("Durable terminal service unavailable");
     }
     const sessionId = ownerPath + "@@" + id;
+    if (!daemonSubsystem?.daemonClient.isConnected) return readResult(resultRoot, sessionId);
     const { daemonBridge, daemonClient } = daemonSubsystem;
     if (attach) daemonBridge.registerMapping(id, sessionId, ownerPath);
     try {
@@ -1827,7 +1831,7 @@ startServices(async () => {
         if (result && result.exitCode === undefined) termRouter.registerSession(id, "daemon");
         else await daemonBridge.handleDetach(id);
       }
-      return result;
+      return result ?? readResult(resultRoot, sessionId);
     } catch (error) {
       if (attach) await daemonBridge.handleDetach(id);
       throw error;

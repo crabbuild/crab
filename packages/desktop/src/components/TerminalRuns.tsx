@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { rpc } from "../ipc";
-import { runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
+import { rangeFor, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
 import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
@@ -27,7 +27,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[65vh] space-y-2 overflow-auto">
             {runs.map(run => (
@@ -67,6 +67,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
 }
 
 function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+  const [latest, setLatest] = useState(false);
   const [revision, refresh] = useState(0);
   const [result, setResult] = useState<Awaited<ReturnType<typeof runChanges>>>();
   const [error, setError] = useState<string>();
@@ -78,13 +79,13 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
     setError(undefined);
     select(undefined);
     const release = (id: string) => void rpc.close(id).catch(error => console.error("Closing agent worktree failed", error));
-    void runChanges(repo.repo_id, run, true).then(next => {
+    void runChanges(repo.repo_id, rangeFor(run, latest), true).then(next => {
       owned = next.handle?.repo_id;
       if (!disposed) setResult(next);
       else if (owned) release(owned);
     }).catch(err => { if (!disposed) setError(err instanceof Error ? err.message : String(err)); });
     return () => { disposed = true; if (owned) release(owned); };
-  }, [repo.repo_id, repo.native_session_id, run, revision]);
+  }, [repo.repo_id, repo.native_session_id, run, revision, latest]);
 
   const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
   return (
@@ -92,14 +93,28 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
       <div className="flex items-center gap-3 text-xs">
         <Button size="compact" onClick={back}>All runs</Button>
         <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={run.cwd}>{run.cwd}</span>
+        {run.taskBase && run.taskBase !== run.base && (
+          <Button size="compact" variant="outline" onClick={() => setLatest(value => !value)}>
+            {latest ? "Show all tasks" : "Show latest task"}
+          </Button>
+        )}
         {result && result.changes.current !== result.changes.head && <span>Branch changed since exit. Review in Git → Worktrees.</span>}
-        {result && integrate && result.changes.current === result.changes.head && <>
+        {latest && <span>Latest task · switch to all tasks to merge</span>}
+        {result && !latest && integrate && result.changes.current === result.changes.head && <>
           {!!result.changes.commits.length && <Button size="compact" onClick={() => integrate("merge")}>Merge commits</Button>}
           <Button variant="outline" size="compact" disabled={!!result.changes.working.length}
             onClick={() => integrate("discard")}>Remove worktree</Button>
         </>}
         <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
       </div>
+      {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
+      {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+        <span>{result.changes.staged.length} staged · {result.changes.unstaged.length} unstaged · {result.changes.untracked.length} untracked</span>
+        {result.changes.changedAfterExit && <span className="text-warning">Checkout differs from exit snapshot or snapshot incomplete</span>}
+        {!!run.tasks?.length && <details className="max-h-24 overflow-auto"><summary>{run.tasks.length} task snapshots</summary>
+          {run.tasks.map(task => <p key={task.time}>{new Date(task.time).toLocaleString()} · {task.start.slice(0, 8)}…{task.end.slice(0, 8)} · {task.files.length}{task.truncated ? "+" : ""} local changes</p>)}
+        </details>}
+      </div>}
       {!run.branch && <p className="text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
       {error ? <p role="alert" className="break-words text-xs text-destructive">{error}</p> : !result
         ? <p role="status" className="text-xs">Checking worktree…</p>
@@ -130,7 +145,7 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
             </div>
             <div className="min-w-0 flex-1">
               {selection ? <DiffView key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} path={selection.path}
-                base={selection.committed ? run.base : undefined} head={selection.committed ? result.changes.head : undefined} />
+                base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
                 : <p className="p-4 text-xs text-muted-foreground">{result.changes.working.length || result.changes.committed.length
                   ? "Select a file to compare versions." : "No changes in this checkout."}</p>}
             </div>

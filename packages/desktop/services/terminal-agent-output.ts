@@ -1,6 +1,10 @@
 import { stripVTControlCharacters } from "node:util";
 
+import { checkoutSnapshot, type CheckoutSnapshot } from "./terminal-checkpoints";
+
 export interface AgentResult {
+  snapshot?: CheckoutSnapshot;
+  recovered?: boolean;
   session?: string;
   report?: string;
   exitCode?: number;
@@ -26,7 +30,11 @@ export class AgentOutput {
   private answer = "";
   private completed = false;
 
-  constructor(private readonly agent: "codex" | "claude") {}
+  private finalizing?: Promise<AgentResult>;
+  constructor(private readonly agent: "codex" | "claude", private readonly cwd?: string,
+    private readonly save?: (result: AgentResult) => void) {}
+
+  read() { return this.finalizing ?? this.result; }
 
   feed(chunk: string) {
     const lines = (this.partial + chunk).split("\n");
@@ -50,6 +58,11 @@ export class AgentOutput {
   finish(code: number) {
     this.feed("\n");
     this.result.exitCode = code;
+    if (this.cwd) this.finalizing = checkoutSnapshot(this.cwd).then(snapshot => {
+      this.result.snapshot = snapshot;
+      this.save?.(this.result);
+      return this.result;
+    });
     if (!code && this.completed && this.answer) this.result.report = this.answer;
   }
 
@@ -61,7 +74,7 @@ export class AgentOutput {
     const start = codex ? event.type === "thread.started" : event.type === "system" && event.subtype === "init";
     const session = codex ? event.thread_id : event.session_id;
     if (start && typeof session === "string" && sessionIdPattern.test(session)) {
-      this.result.session ??= session;
+      if (!this.result.session) { this.result.session = session; this.save?.(this.result); }
       return "Session started";
     }
     const item = object(event.item);

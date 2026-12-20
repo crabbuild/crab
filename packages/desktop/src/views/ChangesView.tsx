@@ -1,3 +1,5 @@
+import { rememberSelection } from "../lib/terminal-context";
+import { AskAgent } from "../components/PresetDropdown";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -161,6 +163,9 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
 
   // Right-pane state.
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  useEffect(() => {
+    rememberSelection(repo.repo_id, { change: selectedPath });
+  }, [repo.repo_id, selectedPath]);
   const [patch, setPatch] = useState<string | null>(null);
   const [patchLoading, setPatchLoading] = useState(false);
   const [patchError, setPatchError] = useState<string | null>(null);
@@ -758,6 +763,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
         onAction={handleToolbarAction}
         trailing={
           <div className="flex items-center gap-2">
+            {hasStaged && <AskAgent task="staged" />}
             <ToggleGroup
               type="single"
               value={mode}

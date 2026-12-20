@@ -85,6 +85,8 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await expect(finished).toHaveCount(2, { timeout: 180_000 });
     await page.keyboard.press("Control+Backquote");
     await expect(terminal).toBeVisible();
+    expect(JSON.parse(await run(cli + "wait --attention --timeout 5")).reason).toBe("report");
+    expect(JSON.parse(await run(cli + "wait --all --timeout 5")).reason).toBe("all");
     const reports: Array<{ from: string; text: string }> = JSON.parse(await run(cli + "receive"));
     console.log("Reports", reports.map(message => message.from));
     expect.soft(reports).toHaveLength(jobs.length);

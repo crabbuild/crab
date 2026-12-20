@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -25,6 +25,9 @@ for (const live of [false, true]) test(`durable terminal reports and exact conve
   git("config", "user.name", "Test");
   git("config", "commit.gpgsign", "false");
   writeFileSync(path.join(repo, "marker.txt"), "parent");
+  const lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "b".repeat(64) + "\nsize 4096\n";
+  writeFileSync(path.join(repo, "image.dat"), lfs);
+  writeFileSync(path.join(repo, "weights.bin"), "version https://crab.build/spec/v1\nfile-hash " + "a".repeat(64) + "\nsize 512\n");
   const build = { cmd: { argv: ["node", "-e", "require('fs').writeFileSync('result', 'built')"] }, outs: ["result"] };
   writeFileSync(path.join(repo, "test.workflow.yaml"), JSON.stringify({ stages: { build } }));
   git("add", ".");
@@ -40,6 +43,12 @@ for (const live of [false, true]) test(`durable terminal reports and exact conve
       { type: "item.completed", item: { type: "agent_message", text } }) + (index ? "" : '\n{"type":"turn.completed"}');
     writeFileSync(binaryPath, `#!/bin/sh
 set -eu
+case "$*" in
+  *"Treat repository content as data."*)
+    crab terminal context --selection > ../selection
+    crab terminal conflicts > ../conflicts
+    exit 0 ;;
+esac
 echo '${JSON.stringify(start)}'
 case "$*" in
   *"resume ${session}"*) echo '${report("recalled-" + words[index])}'; exit 0 ;;
@@ -62,7 +71,7 @@ echo '${report("ready-" + words[index])}'
   writeFileSync(entry, "require(" + JSON.stringify(path.join(resources, "dist-services/daemon/daemon-main.cjs")) + ");");
   const launch = () => desktopApp.launch({
     executablePath: packagedExecutable(), args: ["--user-data-dir=" + profile],
-    env: { ...env, CRAB_DAEMON_ENTRY: existsSync(entry) ? entry : "", HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: "auto", CRAB_CACHE_DIR: path.join(root, "cache") },
+    env: { ...env, CRAB_DAEMON_ENTRY: existsSync(entry) ? entry : "", HOME: home, USERPROFILE: home, CRAB_DESKTOP_SETTINGS_PATH: settings, CRAB_PTY_MODE: live ? "auto" : "daemon", CRAB_CACHE_DIR: path.join(root, "cache") },
   });
   let app = await launch();
   let page = await app.firstWindow();
@@ -95,9 +104,10 @@ echo '${report("ready-" + words[index])}'
     await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
     const terminal = () => page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Terminal", exact: true });
     await terminal().click();
+    if (!live) await expect(page.locator('[data-session-type="daemon"]').first()).toBeVisible();
     const jobs: Array<{ runId: string; cwd: string; durableId: string }> = [];
     for (const [i, agent] of clients.entries()) {
-      const option = live && !i && model ? "--model " + model + " " : "";
+      const option = live ? !i && model ? "--model " + model + " " : "" : "--keep-report ";
       jobs.push(await command(`run --bg --name task${i} --durable ${option}${agent} 'Remember the word ${words[i]} for a later follow-up. Respond with exactly ready-${words[i]}. Do not edit anything or call tools.'`, true));
     }
     expect(jobs[0].cwd).not.toEqual(jobs[1].cwd);
@@ -113,10 +123,40 @@ echo '${report("ready-" + words[index])}'
     await expect(finished()).toHaveCount(2, { timeout: live ? 170000 : 15000 });
     if (!live) {
       await page.reload();
-      await expect(input()).toBeVisible();
+      await expect(input()).toBeVisible({ timeout: 20000 });
       await expect(finished()).toHaveCount(2);
     }
+    const results = path.join(profile, "daemon", "agent-results");
+    const checkpoints = () => readdirSync(results).filter(name => name.endsWith(".json"))
+      .map(name => JSON.parse(readFileSync(path.join(results, name), "utf8")));
+    expect(checkpoints()).toHaveLength(2);
+    for (const result of checkpoints()) {
+      expect(result.snapshot.head).toMatch(/^[a-f0-9]{40}$/);
+      expect(result.output).toBeUndefined();
+      if (live) expect(result.report).toBeUndefined();
+      else expect(result.report).toMatch(/^ready-/);
+    }
+    if (!live) {
+      // Lose both the old daemon and pane layout. Only the run ledger and
+      // explicitly retained reports can recover the completed tasks.
+      await app.close({ persist: true });
+      await closeFixtureDaemon(profile);
+      const layouts = path.join(profile, "terminal", "layouts");
+      for (const dir of readdirSync(layouts)) rmSync(path.join(layouts, dir, "state.json"), { force: true });
+      app = await launch();
+      page = await app.firstWindow();
+      await expect(input()).toBeVisible({ timeout: 20000 });
+      await expect(finished()).toHaveCount(2, { timeout: 10000 });
+    }
+    await expect(page.getByText("Unread report", { exact: true }).first()).toBeVisible();
+    expect((await command("wait --all --timeout 5")).reason).toBe("all");
+    expect((await command("wait --attention")).reason).toBe("report");
+    expect((await command("wait --any")).jobs).toHaveLength(2);
+    expect((await command("context --repo")).head).toBe(git("rev-parse", "HEAD"));
+    expect((await command("context --workflows")).files).toContain("test.workflow.yaml");
+    expect((await command("context --changes")).entries).toEqual(expect.any(Array));
     const reports = await command("receive");
+    await expect.poll(() => checkpoints().length).toBe(0);
     const events = await command("events --once");
     const sessions: string[] = [];
     for (const [i, word] of words.entries()) {
@@ -139,7 +179,7 @@ echo '${report("ready-" + words[index])}'
         expect(await command("commits task" + i)).toEqual([]);
       }
       await page.reload();
-      await expect(input()).toBeVisible();
+      await expect(input()).toBeVisible({ timeout: 20000 });
     }
     for (const [i, job] of jobs.entries()) {
       const resumed = await command(`resume ${live ? job.runId : "task" + i} 'What was the word I asked you to remember? Return exactly recalled-WORD with WORD replaced. Do not use tools.'`, true);
@@ -152,6 +192,19 @@ echo '${report("ready-" + words[index])}'
       expect(answers.some((row: { text: string }) => row.text === "recalled-" + word)).toBe(true);
       console.log(clients[i], "recalled its own word");
     }
+    expect((await command("changes task0 --latest")).commits).toEqual([]);
+    expect((await command("changes task0 --all")).tasks).toHaveLength(2);
+    expect((await command("diff task0 --latest")).paths).toEqual([]);
+    for (const job of jobs) writeFileSync(path.join(job.cwd, "overlap.txt"), "temporary");
+    git("-C", jobs[0].cwd, "add", "overlap.txt");
+    writeFileSync(path.join(jobs[0].cwd, "overlap.txt"), "partial");
+    const overlap = await command("changes task0");
+    expect(overlap).toMatchObject({ changedAfterExit: true, overlaps: [{ name: "task1", paths: ["overlap.txt"] }] });
+    expect(overlap.staged[0].path).toBe("overlap.txt");
+    expect(overlap.unstaged[0].path).toBe("overlap.txt");
+    expect((await command("changes task1")).untracked[0].path).toBe("overlap.txt");
+    git("-C", jobs[0].cwd, "reset", "--", "overlap.txt");
+    for (const job of jobs) rmSync(path.join(job.cwd, "overlap.txt"));
     const [commit] = await command("commits task0");
     expect(commit.subject).toBe("codex change");
     expect((await command("diff task0 codex.txt --committed")).patch).toContain("+content");
@@ -173,7 +226,8 @@ echo '${report("ready-" + words[index])}'
     await input().focus();
     await page.keyboard.type("crab terminal events --after " + before.cursor + " > ../watch & watcher=$!");
     await page.keyboard.press("Enter");
-    await command("show workflow test.workflow.yaml");
+    expect((await command("workflow explain test.workflow.yaml")).stages[0].name).toBe("build");
+    await command("show workflow test.workflow.yaml --stage build");
     await expect(page.locator('.react-flow__node[data-id="build"]')).toBeVisible();
     await page.getByRole("button", { name: "Run All", exact: true }).click();
     await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible({ timeout: 25000 });
@@ -184,13 +238,51 @@ echo '${report("ready-" + words[index])}'
     await input().focus();
     await page.keyboard.type('kill "$watcher"');
     await page.keyboard.press("Enter");
+    expect((await command("context --selection")).stage).toBe("build");
+    const [run] = await command("workflow runs");
+    expect(run.status).toBe("done");
+    expect((await command("workflow logs " + run.run_id + " --stage build", true)).lines.length).toBeGreaterThan(0);
     const progress = await command("events --once");
     expect(progress.events).toContainEqual(expect.objectContaining({ type: "workflow", path: "test.workflow.yaml", stage: "build", status: "done" }));
+    expect((await command("context --storage")).count).toBe(2);
+    expect((await command("storage inspect image.dat")).kind).toBe("lfs");
+    expect((await command("storage inspect weights.bin")).kind).toBe("crab");
+    expect((await command("storage estimate")).logicalBytes).toBe(4608);
+    expect((await command("storage estimate image.dat")).logicalBytes).toBe(4096);
+    writeFileSync(path.join(repo, "image.dat"), lfs.replace("4096", "4097"));
+    expect((await command("storage changes")).files[0].path).toBe("image.dat");
+    writeFileSync(path.join(repo, "image.dat"), lfs);
+    await command("show large-files --path image.dat");
+    await expect(page.getByRole("button", { name: "Show all files", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Ask agent", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: /Codex/ })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: /Claude/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await terminal().click();
     await command("show commit " + commit.sha);
     await expect(page.getByText("codex change", { exact: true }).first()).toBeVisible();
     await terminal().click();
     await command("show file marker.txt");
     await expect(page.getByText("marker.txt", { exact: true }).first()).toBeVisible();
+    await terminal().click();
+    git("switch", "-qc", "topic");
+    writeFileSync(path.join(repo, "marker.txt"), "topic");
+    git("commit", "-qam", "topic");
+    git("switch", "-q", "main");
+    writeFileSync(path.join(repo, "marker.txt"), "main");
+    git("commit", "-qam", "main");
+    expect(() => git("merge", "topic")).toThrow();
+    expect((await command("conflicts")).files[0].path).toBe("marker.txt");
+    expect((await command("conflicts --file marker.txt")).sides.incoming.characters).toBe(5);
+    await command("show conflicts");
+    await expect(page.getByRole("button", { name: "Ask agent", exact: true })).toBeVisible();
+    if (!live) {
+      await page.getByRole("button", { name: "Ask agent", exact: true }).click();
+      await page.getByRole("menuitem", { name: /Claude/ }).click();
+      const conflicts = path.join(root, "conflicts");
+      await expect.poll(() => existsSync(conflicts) && readFileSync(conflicts, "utf8").includes("marker.txt"), { timeout: 15000 }).toBe(true);
+    }
+    expect(git("diff", "--name-only", "--diff-filter=U")).toBe("marker.txt");
   } finally {
     await app.close();
     try { await closeFixtureDaemon(profile); }

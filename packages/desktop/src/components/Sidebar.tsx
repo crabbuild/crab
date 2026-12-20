@@ -1,3 +1,4 @@
+import { useTerminalAttention } from "../lib/terminal-attention";
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/ui/combobox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -794,6 +795,7 @@ function RepoSidebarEntry({
   onOpenWorktreePath,
   dragHandleProps,
 }: RepoEntryProps) {
+  const attention = useTerminalAttention(repo.repo_id);
   const [expanded, setExpanded] = useState(() => !!(repo.path && expandedPaths.has(repo.path)));
   const [worktrees, setWorktrees] = useState<WorktreeEntry[] | null>(null);
   const [wtLoading, setWtLoading] = useState(false);
@@ -977,6 +979,7 @@ function RepoSidebarEntry({
           <span className={clsx("min-w-0 flex-1 truncate font-medium", repo.deferred && "opacity-60")}>
             {repo.label}
           </span>
+          {attention && <span title={"Terminal · " + attention.label} className={attention.urgent ? "text-warning" : "text-muted-foreground"}>{attention.label}</span>}
           {linkedWorktrees.length > 0 && (
             <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 text-[9px] font-medium text-primary">
               {linkedWorktrees.length + 1}

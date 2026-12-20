@@ -713,6 +713,7 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termAgentAck: (id: string, owner: string) => Promise<void>;
       termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
       termAgentCommand: (type: string, args: string[]) => Promise<{ command: string; env?: Record<string, string> }>;
@@ -736,7 +737,7 @@ declare global {
       termListShells: () => Promise<string[]>;
       termPoolHint: (cwd: string) => Promise<void>;
       termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) => Promise<{ success: boolean; error?: string }>;
-      termRestoreState: (persistenceKey: string) => Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>;
+      termRestoreState: (persistenceKey: string) => Promise<{ agentRuns?: unknown; layout: unknown | null; scrollbackData: Record<string, string> }>;
       termNotify: (req: { title: string; body: string; terminalId: string }) => void;
       termLogPath: (sessionId: string) => Promise<{ path: string; exists: boolean; sizeBytes: number }>;
       termLogRead: (sessionId: string) => Promise<{ content: string | null; error: string | null }>;

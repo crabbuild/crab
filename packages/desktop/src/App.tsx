@@ -1,3 +1,4 @@
+import { AgentLaunch } from "./components/PresetDropdown";
 import { ApplicationDialogs } from "@/components/ApplicationDialogs";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentWorktree } from "./components/AgentWorktree";
@@ -157,6 +158,12 @@ function Shell() {
   const openTerminal = useCallback(() => {
     window.dispatchEvent(new CustomEvent("crab:open-terminal"));
   }, []);
+
+  const launchAgent = (preset: StartupCommand) => {
+    if (!active?.path || active.is_remote) return;
+    setStartup({ repoId: active.repo_id, preset });
+    openTerminal();
+  };
 
   // ── Session persistence: deactivate/activate on repo switch ──────
   const sessionManager = useSession();
@@ -592,11 +599,7 @@ function Shell() {
         onShowOverview={() => window.dispatchEvent(new CustomEvent("crab:show-repository-overview"))}
         terminalActive={terminalActive}
         onOpenTerminal={openTerminal}
-        onSpawnAgentTerminal={preset => {
-          if (!active?.path) return;
-          setStartup({ repoId: active.repo_id, preset });
-          openTerminal();
-        }}
+        onSpawnAgentTerminal={launchAgent}
         activityDrawerOpen={drawerOpen}
         onToggleActivityDrawer={() => setDrawerOpen((value) => !value)}
         workspaceName={workspaceActive ? (getActiveWorkspace(state)?.name ?? null) : null}
@@ -614,14 +617,16 @@ function Shell() {
         )}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {active ? (
-            <RepoDetail
-              key={active.repo_id}
-              repo={active}
-              obscured={launcher.quick}
-              onStatus={setRepoStatus}
-              restoreEntry={nav.restoreEntry}
-              onNavigate={handleViewChanged}
-            />
+            <AgentLaunch.Provider value={active.path && !active.is_remote ? launchAgent : null}>
+              <RepoDetail
+                key={active.repo_id}
+                repo={active}
+                obscured={launcher.quick}
+                onStatus={setRepoStatus}
+                restoreEntry={nav.restoreEntry}
+                onNavigate={handleViewChanged}
+              />
+            </AgentLaunch.Provider>
           ) : nav.current?.view === "settings" ? (
             <SettingsView />
           ) : nav.current?.view === "ssh" ? (

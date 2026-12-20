@@ -1,3 +1,4 @@
+import { rememberWorkflow } from "../lib/terminal-context";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   WorkflowDefinition,
@@ -50,7 +51,7 @@ type Action =
   | { type: "set_stages"; stages: WorkflowStage[] }
   | { type: "run_started"; run_id: string; stages: string[] }
   | { type: "stage_status"; name: string; status: StageRunStatus; duration_ms?: number; error?: string }
-  | { type: "run_output"; text: string; error?: boolean }
+  | { type: "run_output"; stage?: string; text: string; error?: boolean }
   | { type: "clear_output" }
   | { type: "run_done"; status: "done" | "failed" | "cancelled"; error?: string }
   | { type: "set_error"; message: string }
@@ -151,6 +152,7 @@ function reducer(state: WorkflowEditorState, action: Action): WorkflowEditorStat
           ...state.runState,
           output: [...state.runState.output, {
             id: (state.runState.output.at(-1)?.id ?? 0) + 1,
+            stage: action.stage,
             text: action.text,
             error: action.error,
           }].slice(-500),
@@ -196,6 +198,9 @@ function reducer(state: WorkflowEditorState, action: Action): WorkflowEditorStat
 
 export function useWorkflowEditor(repoId: string, repoPath: string | undefined, active: boolean, target?: string) {
   const [state, dispatch] = useReducer(reducer, undefined, initState);
+  useEffect(() => {
+    if (state.runState && state.activeFile) rememberWorkflow(repoId, state.activeFile, state.runState);
+  }, [repoId, state.activeFile, state.runState]);
   const runIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -304,7 +309,8 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
   useEffect(() => {
     const current = stateRef.current;
     if (!active || preparingRun.current) return;
-    if (target && current.phase !== "running") void load(target);
+    if (target) setActiveTab("editor");
+    if (target && current.phase !== "running" && current.activeFile !== target) void load(target);
     else if (!current.dirty && !current.runState) void load();
   }, [active, load, target]);
 
@@ -474,7 +480,7 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
         running: "Started", cached: "Cached", done: "Completed", failed: "Failed", pending: "Not started", skipped: "Skipped",
       };
       const reason = status === "failed" && typeof data.reason === "string" ? `: ${data.reason}` : "";
-      dispatch({ type: "run_output", text: `${stage}: ${labels[status]}${reason}`, error: status === "failed" });
+      dispatch({ type: "run_output", stage, text: `${stage}: ${labels[status]}${reason}`, error: status === "failed" });
       if (state.workflow) workflowEvent(repoId, { runId: job_id, path: state.workflow.path, stage, status });
       dispatch({ type: "stage_status", name: stage, status,
         duration_ms: data.duration_ms as number | undefined,

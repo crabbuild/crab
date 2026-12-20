@@ -68,18 +68,30 @@ For another CLI, try asking “Run `crab terminal --skill`, check which model fi
 | --- | --- |
 | `crab terminal --skill` | Print Git and Crab instructions for an agent. |
 | `crab terminal context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
+| `crab terminal context --repo` | Read the owning branch, HEAD, change count, worktrees and this terminal’s helpers. Use `--selection` for selected items, `--changes` for Git status, `--storage` for pointer counts or `--workflows` for workflow paths. |
+| `crab terminal conflicts` | List unresolved paths. Append `--file <path>` to check the available merge sides. Use `show conflicts` to review them. |
+| `crab terminal storage inspect <path>` | Check file kind, pointer and hydration state. Use `storage changes` for modified tracked pointers. |
+| `crab terminal storage estimate [path]` | Total logical bytes eligible for hydration. Network transfer depends on caching and deduplication. No files are downloaded. |
+| `crab terminal show large-files --path <path>` | Focus a tracked pointer in Storage Map. |
 | `crab terminal show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
 | `crab terminal show file <path>` | Open a repository-relative file. |
 | `crab terminal show commit <sha>` | Select a commit by full SHA in the timeline. |
-| `crab terminal show workflow [path]` | Open the workflow builder, optionally at a listed workflow. |
+| `crab terminal show workflow [path [--stage <name>]]` | Open the workflow builder, optionally at a listed workflow and stage. |
 | `crab terminal workflow list` | Discover workflow files in this repository. |
 | `crab terminal workflow validate <path>` | Check the saved definition. Use `graph` for dependencies or `status` for stage freshness. |
+| `crab terminal workflow explain <path>` | Inspect saved stage inputs, outputs, graph and validation. |
+| `crab terminal workflow runs` | List up to eight recent builder runs in the active repository. |
+| `crab terminal workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
+
+**Ask agent** opens a configured Codex or Claude Code terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
 
 Only local Crab Desktop terminals support `crab terminal`. The standalone CLI omits this command. Even the bundled binary checks for a live Desktop session before returning the guide or checkout path.
 
-Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" terminal --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, open a new tab. A surviving daemon shell retains its original environment. A CLI sandbox can restrict local commands, environment variables or loopback.
+Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" terminal --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
 
 Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can show **Working**, **Needs input**, **Done**, **Failed** or **Idle** in their tab. These live labels come from the program and are independent of its shell exit code. They are not restored from scrollback.
+
+The repository and top Terminal button show the most urgent status. Select the top button to jump to that tab.
 
 For agent presets and background helpers, Desktop shows **Working** on launch or recent terminal output. After 30 seconds without output, the label changes to **Quiet**. A quiet process can still be computing. Explicit status reports take precedence. For interactive conversations, choose **Resume session** in the Codex or Claude Code preset to open that CLI’s session picker.
 
@@ -105,9 +117,9 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `signal blocked` | Set the caller’s tab to **Needs input**. Other choices are `working`, `idle` and `clear`. |
 | `read audit --lines 100` | Read recent helper output. Choose 1–500 lines, default 60, within a 65,536-character buffer. |
 | `events` | Stream newline-delimited JSON batches of activity, reports, exits and workflow progress. |
-| `changes audit` | List working changes, committed files and commits since launch. |
+| `changes audit` | List staged, unstaged and untracked paths, overlaps and commits. Append `--latest` for the latest task or `--all` for the whole run. |
 | `commits audit` | Show up to 100 commits in the range with author, subject and SHA. |
-| `diff audit [path]` | Read a working patch. Append `--committed` for the commit range. Omit the path to list choices when several files changed. |
+| `diff audit [path]` | Read a working patch. Append `--committed` or `--all` for the commit range, `--latest` for the latest task. Omit the path to list choices when several files changed. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
 | `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
@@ -116,6 +128,9 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `send parent "Review complete"` | Queue a reply from the helper. |
 | `receive` | Read and clear the caller’s inbox as JSON. |
 | `wait audit` | Consume one reply, return the exit status or time out after 30 seconds. |
+| `wait --any` | Observe the first report, exit or request for attention without reading the inbox. |
+| `wait --all` | Wait for all current helpers to exit. |
+| `wait --attention` | Watch for blocked, failed or unread helpers. Group waits end when no helpers remain active or a helper closes. Append `--timeout 120` to any wait for a limit of 1–600 seconds. |
 | `stop audit` | Request termination and keep the output tab. |
 
 Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started in this repository’s builder while subscribed. Start runs in the builder.
@@ -130,15 +145,17 @@ Ordinary helpers support two-way messages until you close or hide their parent, 
 crab terminal run --bg --name audit --durable claude "Review tracking rules and summarize risks."
 ```
 
-Leave the tabs open and quit Desktop. Reopen the same repository and terminal layout to reconnect. Durable helpers return their final answer through the daemon. Use `resume` for follow-ups. They cannot use `--shared` or live inbox commands.
+Leave the tabs open and quit Desktop. Reopen the repository. If the original parent is gone, Desktop uses another local terminal in that checkout. Durable helpers return their final answer through the daemon. Use `resume` for follow-ups. They cannot use `--shared` or live inbox commands.
 
-The daemon keeps the latest 32 finished results in memory. Its default idle timeout is 24 hours. A reboot, daemon loss or eviction can lose the report. Desktop never automatically replays a task. Worktrees remain in **Git → Worktrees**.
+The daemon holds up to 32 finished results in memory. Its default idle timeout is 24 hours. Desktop saves completion metadata separately from the pane layout. To keep a final answer through daemon loss, add `--keep-report` immediately after `--durable`. This saves up to 4,096 characters of potentially sensitive text in the local profile until acknowledged or evicted. The profile holds up to 32 checkpoints across repositories.
+
+A lost process without a recorded exit appears as **Interrupted**. Desktop never automatically replays a task. Worktrees remain in **Git → Worktrees**.
 
 #### Review and integrate
 
-1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip observed when Desktop collects the result. It can include other contributors’ changes. Shared checkouts show working changes only.
+1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. A change to the same file with identical Git status can go undetected. It can include other contributors’ changes. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
-3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in sibling worktrees and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
 
 | Command after `crab terminal` | Confirmed action |
 | --- | --- |

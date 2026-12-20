@@ -27,7 +27,11 @@ export interface IpcMainLike {
 
 export interface BrowserWindowLike {
   isDestroyed(): boolean;
-  transport?: { terminalEnv(id: string): Record<string, string> };
+  transport?: {
+    terminalEnv(id: string): Record<string, string>;
+    challenge?: string;
+    registerProof?(id: string, proof?: string): void;
+  };
   webContents: {
     send(channel: string, ...args: unknown[]): void;
   };
@@ -237,14 +241,18 @@ export class TermRouter {
    * Register an externally-created session (e.g. from reattach) so that
    * subsequent write/resize/kill calls route to the correct backend.
    */
-  registerSession(rendererId: string, type: SessionType): void {
+  registerSession(rendererId: string, type: SessionType, proof?: string): void {
+    if (proof) this.getMainWindow()?.transport?.registerProof?.(rendererId, proof);
     this.sessionTypeMap.set(rendererId, type);
   }
 
   /** Remove a renderer session from routing without killing the backend. */
   unregisterSession(rendererId: string): void {
+    this.getMainWindow()?.transport?.registerProof?.(rendererId);
     this.sessionTypeMap.delete(rendererId);
   }
+
+  get terminalChallenge() { return this.getMainWindow()?.transport?.challenge; }
 
   /** Remove all registered IPC handlers and clear internal state. */
   dispose(): void {
@@ -364,6 +372,6 @@ export class TermRouter {
       await this.inProcessBridge.handleKill(id);
     }
     // Clean up the routing entry regardless of which bridge handled it.
-    this.sessionTypeMap.delete(id);
+    this.unregisterSession(id);
   }
 }

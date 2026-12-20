@@ -2,6 +2,7 @@ import { detach, dragOut } from "../lib/detach";
 import { ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
 import { parseRepoId } from "../../services/ssh-types";
+import { setAttention } from "../lib/terminal-attention";
 import { terminalSnapshot } from "../../services/terminal-snapshot";
 import { tabVariants } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -30,7 +31,7 @@ import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
 import { TerminalRuns } from "../components/TerminalRuns";
-import type { AgentRun } from "../lib/terminal-runs";
+import { readRuns, type AgentRun } from "../lib/terminal-runs";
 import { TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
@@ -369,7 +370,7 @@ const ptyIpc = {
   saveState: (state: SaveStateRequest) =>
     (window.crab as any).termSaveState(state) as Promise<{ success: boolean; error?: string }>,
   restoreState: (persistenceKey: string) =>
-    (window.crab as any).termRestoreState(persistenceKey) as Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>,
+    window.crab.termRestoreState(persistenceKey),
   openUrl: (url: string) =>
     (window.crab as any).openUrl(url) as Promise<void>,
 };
@@ -648,6 +649,18 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     () => setRunVersion(value => value + 1)));
   const updateProgramState = useCallback((id: string, state?: OscState) => helpers.signal(id, state), [helpers]);
   useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
+  useEffect(() => {
+    setAttention(repo.repo_id, programStates, unreadReports ? helpers.unreadTab() : undefined);
+  }, [repo.repo_id, programStates, unreadReports, helpers]);
+  useEffect(() => () => setAttention(repo.repo_id), [repo.repo_id]);
+  useEffect(() => {
+    const focus = (event: Event) => {
+      const { repoId, tab } = (event as CustomEvent<{ repoId: string; tab: string }>).detail;
+      if (repoId === repo.repo_id) focusOpenTab(tab);
+    };
+    window.addEventListener("crab:focus-terminal", focus);
+    return () => window.removeEventListener("crab:focus-terminal", focus);
+  }, [repo.repo_id]);
   const trackingAgents = helpers.trackingAgents;
   useEffect(() => {
     if (!trackingAgents) return;
@@ -865,7 +878,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
           shellIntegrationRef.current.get(tab.id)?.state.cwd ?? tab.cwd ??
           (tab.sshRemote ? "" : (repo.path ?? "")),
       );
-      if (helpers.history.length) layout.agentRuns = helpers.history;
+      layout.agentRuns = helpers.history;
       const scrollbackData: Record<string, string> = {};
       if (includeScrollback) {
         for (const { id } of layout.tabs) {
@@ -880,6 +893,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   const restoredRef = useRef(false);
   const restoreMountedRef = useRef(false);
+  const pendingRuns = useRef<AgentRun[]>([]);
   const [initialRestoreComplete, setInitialRestoreComplete] = useState(false);
   useEffect(() => {
     restoreMountedRef.current = true;
@@ -898,7 +912,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         if (!restoreMountedRef.current) return;
         persistenceReadyRef.current = true;
         const layout = deserializeLayout(saved.layout);
-        if (!repo.is_remote) helpers.history = layout?.agentRuns ?? [];
+        if (!repo.is_remote) helpers.history = readRuns(saved.agentRuns);
+        pendingRuns.current = helpers.history.filter(run => run.durableId && run.parentId);
         const sessions = daemon.sessions;
         setDaemonSessions(sessions);
         const sessionById = new Map(sessions.map(session => [session.id, session]));
@@ -927,30 +942,10 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
           }
         }
         if (!restoreMountedRef.current) return;
+        for (const run of pendingRuns.current) run.parentId = tabs.get(run.parentId!)?.id ?? run.parentId;
         if (layout) {
           pendingSpawnPaneIdsRef.current.clear();
           const restored = restoreLayoutTree(layout, tabs);
-          for (const run of helpers.history) {
-            if (!run.durableId || !run.parentId || (run.exitCode !== undefined && !run.reported)) continue;
-            const parent = tabs.get(run.parentId);
-            if (!parent || parent.sshRemote) continue;
-            const leaf = findLeafByTab(restored.tree, parent.id);
-            if (!leaf) continue;
-            try {
-              const result = await window.crab.termAgentResult(run.durableId, persistenceKey, true);
-              if (!restoreMountedRef.current) return;
-              if (!result) continue;
-              const tab = helpers.restore(run, parent.id, result);
-              restored.tree = updateLeaf(restored.tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
-              queueRestoreSnapshot(pendingRestoreSnapshotsRef.current, tab.id, result.output);
-              if (result.exitCode !== undefined) {
-                const reported = await helpers.collect(repo.repo_id, tab.id, result.exitCode, result);
-                showProgramState(tab.id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported");
-              }
-            } catch (error) {
-              publishToast({ kind: "error", title: "Cannot reconnect to " + run.name, body: String(error) });
-            }
-          }
           setSplitTree(restored.tree);
           setActivePaneId(restored.activePaneId);
         } else if (tabs.size > 0) {
@@ -969,6 +964,43 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     return () => { restoreMountedRef.current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ptyModeLoading]);
+
+  // Run identity survives layout loss. Rebind only to a local shell in
+  // this checkout, never to a helper or SSH process.
+  useEffect(() => {
+    if (!initialRestoreComplete || !pendingRuns.current.length) return;
+    const parents = getAllLeaves(splitTree).flatMap(leaf => leaf.tabs)
+      .filter(tab => !tab.helper && !tab.sshRemote && !failedRestoreTabsRef.current.has(tab.id));
+    if (!parents.length) return;
+    for (const run of pendingRuns.current.splice(0)) {
+      const parent = parents.find(tab => tab.id === run.parentId) ?? parents[0];
+      const id = run.durableId!;
+      void window.crab.termAgentResult(id, persistenceKey, true).then(result => {
+        if (!restoreMountedRef.current || helpers.owns(id)) return;
+        if (!result || (result.recovered && result.exitCode === undefined)) {
+          if (result?.session) run.session = result.session;
+          delete run.parentId;
+          setRunVersion(n => n + 1);
+          return;
+        }
+        if (!findLeafByTab(splitTreeRef.current, parent.id)) {
+          pendingRuns.current.push(run);
+          setRunVersion(n => n + 1);
+          return;
+        }
+        const tab = helpers.restore(run, parent.id, result, persistenceKey);
+        queueRestoreSnapshot(pendingRestoreSnapshotsRef.current, id, result.output);
+        setSplitTree(tree => {
+          const leaf = findLeafByTab(tree, parent.id);
+          return leaf ? updateLeaf(tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] })) : tree;
+        });
+        if (result.exitCode !== undefined) {
+          const reported = helpers.exit(id, result.exitCode, result);
+          showProgramState(id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+        }
+      }).catch(error => publishToast({ kind: "error", title: "Cannot reconnect to " + run.name, body: String(error) }));
+    }
+  }, [initialRestoreComplete, splitTree, helpers, persistenceKey, repo.repo_id, showProgramState, runVersion]);
 
   // Save layout changes before any close/upgrade event can destroy the renderer.
   // Scrollback remains daemon-owned; the quit request only adds a disk checkpoint.
@@ -2096,7 +2128,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         publishToast({ kind: "error", title: "Cannot collect CLI report", body: String(error) });
         return null;
       }) : undefined;
-      const reported = await helpers.collect(repo.repo_id, id, exitCode, result);
+      const reported = helpers.exit(id, exitCode, result);
       if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
         showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
         if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);

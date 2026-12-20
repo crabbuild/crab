@@ -7,7 +7,7 @@ export function registerTerminalPersistence(ipcMain: IpcMainLike, stateDir: stri
   function statePaths(persistenceKey: string) {
     const key = createHash("sha256").update(persistenceKey).digest("hex");
     const directory = path.join(stateDir, "layouts", key);
-    return { statePath: path.join(directory, "state.json"), scrollbackDir: path.join(directory, "scrollback") };
+    return { runsPath: path.join(directory, "runs.json"), statePath: path.join(directory, "state.json"), scrollbackDir: path.join(directory, "scrollback") };
   }
 
   function scrollbackPath(directory: string, id: string) {
@@ -18,11 +18,16 @@ export function registerTerminalPersistence(ipcMain: IpcMainLike, stateDir: stri
   ipcMain.handle("crab:term-save-state", (_event, value) => {
     const req = value as { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> };
     try {
-      const { statePath, scrollbackDir } = statePaths(req.persistenceKey);
+      const { runsPath, statePath, scrollbackDir } = statePaths(req.persistenceKey);
       fs.mkdirSync(scrollbackDir, { recursive: true });
       // A partial write must not destroy the last usable layout during an
       // upgrade or crash. Both files live on the same filesystem for rename.
-      fs.writeFileSync(`${statePath}.tmp`, JSON.stringify({ version: 1, savedAt: new Date().toISOString(), layout: req.layout }), { mode: 0o600 });
+      const { agentRuns, ...layout } = req.layout as Record<string, unknown>;
+      if (Array.isArray(agentRuns)) {
+        fs.writeFileSync(runsPath + ".tmp", JSON.stringify(agentRuns), { mode: 0o600 });
+        fs.renameSync(runsPath + ".tmp", runsPath);
+      }
+      fs.writeFileSync(`${statePath}.tmp`, JSON.stringify({ version: 1, savedAt: new Date().toISOString(), layout }), { mode: 0o600 });
       fs.renameSync(`${statePath}.tmp`, statePath);
       for (const [id, content] of Object.entries(req.scrollbackData)) {
         fs.writeFileSync(scrollbackPath(scrollbackDir, id), content, { mode: 0o600 });
@@ -34,8 +39,13 @@ export function registerTerminalPersistence(ipcMain: IpcMainLike, stateDir: stri
   });
 
   ipcMain.handle("crab:term-restore-state", (_event, value) => {
+    const { runsPath, statePath, scrollbackDir } = statePaths(value as string);
+    // A lost split layout must not lose ownership of isolated tasks.
+    let records = {};
     try {
-      const { statePath, scrollbackDir } = statePaths(value as string);
+      if (fs.existsSync(runsPath)) records = { agentRuns: JSON.parse(fs.readFileSync(runsPath, "utf8")) };
+    } catch { console.warn("Unreadable agent run records"); }
+    try {
       const { layout } = JSON.parse(fs.readFileSync(statePath, "utf8"));
       const scrollbackData: Record<string, string> = {};
       for (const tab of [...(layout?.tabs ?? []), ...(layout?.quickTerminal ? [layout.quickTerminal] : [])]) {
@@ -47,9 +57,9 @@ export function registerTerminalPersistence(ipcMain: IpcMainLike, stateDir: stri
           if (fs.existsSync(file)) scrollbackData[tab.id] = fs.readFileSync(file, "utf8");
         } catch { /* Keep the layout and any other readable checkpoints. */ }
       }
-      return { layout: layout ?? null, scrollbackData };
+      return { ...records, layout: layout ?? null, scrollbackData };
     } catch {
-      return { layout: null, scrollbackData: {} };
+      return { ...records, layout: null, scrollbackData: {} };
     }
   });
   return statePaths;

@@ -966,6 +966,13 @@ exit 1
     const job = await read("job");
     await expect(page.locator('[data-program-state="blocked"]')).toHaveText("Needs input");
     await expect(page.getByRole("button", { name: "Agent runs 1 unread" })).toBeVisible();
+    const attentionButton = page.getByRole("button", { name: "Terminal", exact: true }).filter({ hasText: "Needs input" });
+    await expect(attentionButton).toBeVisible();
+    await attentionButton.click();
+    await expect(page.locator('[data-tab-id]').filter({ hasText: "audit" })).toBeVisible();
+    await page.locator('[data-tab-id]').first().click();
+    await command("wait --attention --timeout 2", "attention");
+    expect(await read("attention")).toMatchObject({ reason: "attention", jobs: [{ activity: "blocked", unread: 1 }] });
     await command("status audit", "running");
     expect(await read("running")).toMatchObject({ activity: "blocked", state: "running" });
     await command("wait audit", "ready");

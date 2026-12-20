@@ -15,7 +15,7 @@ function setup() {
   const crab = {
     termAgentList: async () => [{ binary: "claude", available: true }],
     getCapabilities: async () => ({ canWorktree: true }),
-    rpc: vi.fn(async (): Promise<unknown> => ({ path: "/isolated", created: true })),
+    rpc: vi.fn(async (): Promise<unknown> => ({ path: "/isolated", created: true, worktree: { head: "0".repeat(40) } })),
     termSpawn: vi.fn(async () => ({ id: "child" })),
     termKill: vi.fn(),
   };
@@ -291,8 +291,7 @@ it("rejects a merge when the helper branch moves after collection", async () => 
   const { helpers, launch, command, crab } = setup();
   await launch("--worktree", "test");
   const tree = { path: "/isolated", branch: "test", head: "a".repeat(40) };
-  crab.rpc.mockResolvedValueOnce({ worktrees: [tree] });
-  await helpers.collect("repo", "child", 0);
+  helpers.exit("child", 0, { output: "", snapshot: { ...tree, files: [], truncated: false } });
   crab.rpc.mockResolvedValueOnce({ worktrees: [{ ...tree, head: "b".repeat(40) }] });
   await expect(command("one", "merge", "worker")).rejects.toThrow("advanced");
   expect(requestConfirmation).toHaveBeenCalledTimes(1);
@@ -301,7 +300,7 @@ it("rejects a merge when the helper branch moves after collection", async () => 
 it("checks the parent again after integration approval", async () => {
   const { helpers, launch, command, crab } = setup();
   await launch("--worktree", "test");
-  helpers.exit("child", 0);
+  helpers.exit("child", 0, { output: "", snapshot: { head: "a".repeat(40), branch: "test", files: [], truncated: false } });
   const source = { path: "/isolated", branch: "test", head: "a".repeat(40) };
   const parent = { path: "/repo", branch: "main", head: "b".repeat(40) };
   for (const branch of ["main", "other"]) {
@@ -309,4 +308,42 @@ it("checks the parent again after integration approval", async () => {
   }
   await expect(command("one", "merge", "worker")).rejects.toThrow("changed");
   expect(crab.rpc).not.toHaveBeenCalledWith("git_merge", expect.anything());
+});
+
+it("blocks integration if the process owner could not capture the final commit", async () => {
+  const { helpers, launch, command, crab } = setup();
+  await launch("--worktree", "test");
+  helpers.exit("child", 0);
+  crab.rpc.mockResolvedValueOnce({ worktrees: [{ path: "/isolated", branch: "test", head: "a".repeat(40) }] });
+  await expect(command("one", "merge", "worker")).rejects.toThrow("Unverified");
+  expect(requestConfirmation).toHaveBeenCalledTimes(1);
+});
+
+it("wakes group observers on blocked activity, reports and exit without consuming messages", async () => {
+  const { launch, command, helpers } = setup();
+  await launch();
+  const attention = command("one", "wait", "--attention");
+  helpers.signal("child", "blocked");
+  await expect(attention).resolves.toMatchObject({ reason: "attention" });
+  helpers.signal("child", "working");
+  const report = command("one", "wait", "--any");
+  const done = command("one", "wait", "--all");
+  await command("child", "send", "parent", "ready");
+  await expect(report).resolves.toMatchObject({ reason: "report" });
+  helpers.exit("child", 0);
+  await expect(done).resolves.toMatchObject({ reason: "all" });
+  expect(await command("one", "receive")).toEqual([{ from: "worker", text: "ready" }]);
+});
+
+it("bounds group waits and wakes when a child closes", async () => {
+  vi.useFakeTimers();
+  const { launch, command, helpers } = setup();
+  await launch();
+  await expect(command("one", "wait", "--any", "--timeout", "601")).rejects.toThrow("600");
+  const wait = command("one", "wait", "--all", "--timeout", "1");
+  await vi.advanceTimersByTimeAsync(1000);
+  await expect(wait).resolves.toMatchObject({ reason: "timeout" });
+  const closing = command("one", "wait", "--all");
+  helpers.close("child");
+  await expect(closing).resolves.toMatchObject({ reason: "closed" });
 });

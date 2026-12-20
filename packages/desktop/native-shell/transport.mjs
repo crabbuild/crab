@@ -46,7 +46,10 @@ export async function serve({ directory, profile, invoke, media, disconnected })
   // A terminal gets a scoped capability for this launch. The WebView's
   // single-use page URL and privileged IPC key must never enter a shell.
   const terminalKey = randomBytes(32);
-  const terminalToken = id => createHmac("sha256", terminalKey).update(id).digest("hex");
+  const endpointFile = path.join(profile, "terminal-endpoint");
+  const attached = new Map();
+  const tokenForLaunch = id => createHmac("sha256", terminalKey).update(id).digest("hex");
+  const terminalToken = id => attached.get(id) ?? tokenForLaunch(id);
   let nextRequest = 0;
   const pending = new Map();
   let foreground;
@@ -111,14 +114,14 @@ export async function serve({ directory, profile, invoke, media, disconnected })
           for await (const chunk of request) chunks.push(chunk);
           args = JSON.parse(Buffer.concat(chunks).toString());
         } catch { return refuse(); }
-        if (!Array.isArray(args) || !args.length || args.length > 10 ||
+        if (!Array.isArray(args) || !args.length || args.length > 12 ||
             args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
-            (["run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
+            (["run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
             client?.readyState !== WebSocket.OPEN) return refuse();
         const key = ++nextRequest;
         const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),
           ["run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) ? 180000 :
-            ["wait", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
+            args[0] === "wait" ? 605000 : ["context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
         const renderer = client;
         response.on("close", () => {
           // A cancelled wait must not consume the next message. A launch
@@ -289,11 +292,25 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     server.listen(0, "127.0.0.1", resolve);
   });
   origin = new URL("http://127.0.0.1:" + server.address().port);
+  // A daemon shell can outlive the endpoint. Only the public address and
+  // challenge go on disk. Proofs from an earlier launch expire on restart.
+  const challenge = origin.port + ":" + randomBytes(32).toString("hex");
+  writeFileSync(endpointFile + ".tmp", challenge, { mode: 0o600 });
+  renameSync(endpointFile + ".tmp", endpointFile);
   return {
     url: origin.href + entry,
+    challenge,
+    registerProof(id, proof) {
+      if (proof) attached.set(id, proof);
+      else attached.delete(id);
+    },
     terminalEnv(id) {
+      const token = tokenForLaunch(id);
+      const daemon = id.startsWith("term-d-");
+      if (daemon) attached.set(id, createHmac("sha256", token).update(challenge).digest("base64"));
       return {
-        CRAB_DESKTOP_PORT: origin.port, CRAB_DESKTOP_TOKEN: terminalToken(id),
+        ...(daemon ? { CRAB_DESKTOP_ENDPOINT: endpointFile } : {}),
+        CRAB_DESKTOP_PORT: origin.port, CRAB_DESKTOP_TOKEN: token,
         CRAB_DESKTOP_TERMINAL_ID: id,
       };
     },

@@ -1,3 +1,5 @@
+import { AskAgent } from "../components/PresetDropdown";
+import { rememberSelection } from "../lib/terminal-context";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenuItem, PointMenu } from "@/components/ui/dropdown-menu";
@@ -155,7 +157,7 @@ function stageOutputs(stage: WorkflowStage) {
   return stage.outs.map(out => `${stage.name}:${artifactPath("crab.yaml", stage.wdir, out.path)}`);
 }
 
-function WorkflowEditorInner({ repo, onOpenSource, editor }: Props & { editor: ReturnType<typeof useWorkflowEditor> }) {
+function WorkflowEditorInner({ repo, onOpenSource, editor, stage, target }: Props & { stage?: string; target?: string; editor: ReturnType<typeof useWorkflowEditor> }) {
   const { state, catalog, fileErrors, operationError, busy, cancelling, layout, saveLayout, actions, statusReport, activeTab } =
     editor;
   const locked = busy || state.phase === "running";
@@ -266,14 +268,19 @@ function WorkflowEditorInner({ repo, onOpenSource, editor }: Props & { editor: R
   }, [buildGraph]);
 
   useEffect(() => {
-    setSelectedStage(null);
-    setFocusTarget(null);
+    const selected = state.activeFile === target && stage ? stage : null;
+    setSelectedStage(selected);
+    setFocusTarget(selected);
     setSelectedEdge(null);
     setContextMenu(null);
     setOutputChoice(null);
     setEditorError(null);
     history.clear();
-  }, [state.activeFile, history.clear]);
+  }, [state.activeFile, history.clear, stage, target]);
+
+  useEffect(() => {
+    rememberSelection(repo.repo_id, { workflow: state.activeFile, stage: selectedStage });
+  }, [repo.repo_id, state.activeFile, selectedStage]);
 
   useEffect(() => {
     if (nodesInitialized && activeTab === "editor" && state.activeFile !== fitViewDone.current) {
@@ -801,6 +808,7 @@ function WorkflowEditorInner({ repo, onOpenSource, editor }: Props & { editor: R
                               {state.runState && (
                                 <Panel position="top-right">
                                   <RunStatusBadge runState={state.runState} />
+                                  {state.runState.status === "failed" && <AskAgent task="workflow" />}
                                 </Panel>
                               )}
                               {showLegend && (
@@ -1111,14 +1119,14 @@ function RunStatusBadge({ runState }: { runState: import("../lib/workflow-types"
 
 // ─── Export ──────────────────────────────────────────────────────────────────
 
-export function WorkflowEditorView({ repo, onOpenSource, active, target }: Props & { active: boolean; target?: string }) {
+export function WorkflowEditorView({ repo, onOpenSource, active, target, stage }: Props & { active: boolean; stage?: string; target?: string }) {
   // Keep the save queue and run subscription alive during Git review. The
   // canvas and its keyboard shortcuts belong only to the visible editor.
   const editor = useWorkflowEditor(repo.repo_id, repo.path, active, target);
   if (!active) return null;
   return (
     <ReactFlowProvider>
-      <WorkflowEditorInner editor={editor} repo={repo} onOpenSource={onOpenSource} />
+      <WorkflowEditorInner stage={stage} target={target} editor={editor} repo={repo} onOpenSource={onOpenSource} />
     </ReactFlowProvider>
   );
 }

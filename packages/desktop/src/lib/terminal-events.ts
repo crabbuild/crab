@@ -4,7 +4,7 @@ export function workflowEvent(repoId: string, event: Omit<WorkflowEvent, "type">
   window.dispatchEvent(new CustomEvent("crab:workflow-progress", { detail: { repoId, event: { type: "workflow", ...event } } }));
 }
 
-type RunEvent = WorkflowEvent | { type: "activity" | "report" | "exit"; name: string; runId: string; activity?: string; text?: string; exitCode?: number };
+type RunEvent = WorkflowEvent | { type: "closed" | "activity" | "report" | "exit"; name: string; runId: string; activity?: string; text?: string; exitCode?: number };
 
 // Long polls replay a bounded, parent-local stream. Observing a report
 // must not drain the inbox or race another subscriber for delivery.
@@ -26,6 +26,23 @@ export class TerminalEvents {
     for (const wake of this.pending) wake();
   }
 
+  async changed(signal: AbortSignal, ms: number) {
+    signal.throwIfAborted();
+    await new Promise<void>(resolve => {
+      const wake = () => {
+        this.pending.delete(wake);
+        signal.removeEventListener("abort", wake);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      this.pending.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+    signal.throwIfAborted();
+    if (this.closed) throw new Error("Parent terminal closed");
+  }
+
   async read(args: string[], signal: AbortSignal) {
     const once = args[0] === "--once";
     const options = once ? args.slice(1) : args;
@@ -33,17 +50,7 @@ export class TerminalEvents {
     const after = options[1];
     signal.throwIfAborted();
     if (!once && after === this.cursor) {
-      await new Promise<void>(resolve => {
-        const wake = () => {
-          this.pending.delete(wake);
-          signal.removeEventListener("abort", wake);
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(wake, 25_000);
-        this.pending.add(wake);
-        signal.addEventListener("abort", wake, { once: true });
-      });
+      await this.changed(signal, 25_000);
     }
     signal.throwIfAborted();
     if (this.closed) throw new Error("Parent terminal closed");

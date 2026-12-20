@@ -1,3 +1,4 @@
+import { AskAgent } from "../components/PresetDropdown";
 import { Button } from "@/components/ui/button";
 import { tabVariants } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -106,11 +107,11 @@ function getFileIcon(path: string) {
   return { Icon: File, color: "text-primary" };
 }
 
-export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
+export function CrabFlowView({ repo, onSelectCommit, onOpenFile, initialPath }: Props & { initialPath?: string }) {
   const crabStatus = useCrabStatus(repo.repo_id);
   const fileTransfers = useFileTransfers(repo);
 
-  const [tab, setTab] = useState<Tab>("files");
+  const [tab, setTab] = useState<Tab>(initialPath ? "storage-map" : "files");
   const [phase, setPhase] = useState<FlowPhase>("browse");
   const [untrackedFiles, setFiles] = useState<LargeFileEntry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -417,7 +418,7 @@ export function CrabFlowView({ repo, onSelectCommit, onOpenFile }: Props) {
           status…
         </div>
       ) : tab === "storage-map" ? (
-        <PointerMapPanel repo={repo} onSelectCommit={onSelectCommit} />
+        <PointerMapPanel initialPath={initialPath} repo={repo} onSelectCommit={onSelectCommit} />
       ) : crabStatus.status === "error" ? (
         <div role="alert" className="m-4 flex flex-wrap items-center gap-3 break-words text-xs text-destructive">
           {crabStatus.error}
@@ -550,8 +551,9 @@ function buildPointerTree(entries: PointerEntry[]): PointerTreeNode[] {
   return sortTree(root.children.map(collapse));
 }
 
-function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCommit?: (sha: string) => void }) {
+function PointerMapPanel({ repo, onSelectCommit, initialPath }: { initialPath?: string; repo: OpenRepo; onSelectCommit?: (sha: string) => void }) {
   const fileTransfers = useFileTransfers(repo);
+  const [focused, setFocused] = useState(initialPath);
   const [data, setData] = useState<PointerEntry[] | null>(null);
   const [revision, setRevision] = useState(0);
   const [err, setErr] = useState<string | null>(null);
@@ -565,8 +567,10 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
     let cancelled = false;
     setData(null);
     setErr(null);
-    rpc
-      .pointerTop(repo.repo_id, { top_n: limit })
+    const files = focused
+      ? rpc.stat(repo.repo_id, focused).then(file => ({ entries: [{ ...file, path: focused }] }))
+      : rpc.pointerTop(repo.repo_id, { top_n: limit });
+    files
       .then((r) => {
         if (!cancelled) setData(r.entries);
       })
@@ -574,7 +578,7 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
         if (!cancelled) setErr(e.message);
       });
     return () => { cancelled = true; };
-  }, [repo.repo_id, repo.native_session_id, limit, revision]);
+  }, [repo.repo_id, repo.native_session_id, limit, revision, focused]);
 
   const totalBytes = useMemo(
     () => (data ?? []).reduce((sum, e) => sum + e.size, 0),
@@ -603,7 +607,8 @@ function PointerMapPanel({ repo, onSelectCommit }: { repo: OpenRepo; onSelectCom
       {/* Main list/tree area */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
-          {/* Main list/tree area */}
+          <AskAgent task="storage" />
+          {focused && <Button size="compact" variant="outline" onClick={() => setFocused(undefined)}>Show all files</Button>}
           <div className="flex overflow-hidden rounded border border-border">
             <Button
               variant="ghost"

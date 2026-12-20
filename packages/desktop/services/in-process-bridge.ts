@@ -183,7 +183,7 @@ export class InProcessBridge {
     // One-shot CLI processes own their PTY. Their exit status is the job result,
     // and the prompt never passes through a shell or its startup scripts.
     const shellArgs = cli?.args ?? this.getLoginShellArgs(requestedShell);
-    const stream = helper && new AgentOutput(helper.agent);
+    const stream = helper && new AgentOutput(helper.agent, requestedCwd);
     const term = pty.spawn(cli?.file ?? requestedShell, shellArgs, {
       name: "xterm-256color",
       cols: 120,

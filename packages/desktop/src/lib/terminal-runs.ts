@@ -3,7 +3,18 @@ import { fileDiffCancellable, rpc, type RepoHandle } from "../ipc";
 
 // Persist only checkout identity and outcome. A missing exit code on disk is
 // an interrupted run, never permission to replay the original instruction.
+export interface TaskRange {
+  start: string;
+  end: string;
+  time: number;
+  files: { path: string; code: string }[];
+  truncated: boolean;
+}
+
 export interface AgentRun {
+  taskBase?: string;
+  tasks?: TaskRange[];
+  keepReport?: boolean;
   runId: string;
   name: string;
   agent: "codex" | "claude";
@@ -45,7 +56,14 @@ export function readRuns(value: unknown): AgentRun[] {
         !Number.isSafeInteger(startedAt) || startedAt < 0 || startedAt > 8.64e15 ||
         (exitCode !== undefined && !Number.isInteger(exitCode)) ||
         typeof reported !== "boolean" || runs.some(run => run.runId === runId)) continue;
-    runs.push({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
+    const tasks = Array.isArray(item.tasks) ? item.tasks.slice(-16).filter((entry: TaskRange) =>
+      entry && isCommit(entry.start) && isCommit(entry.end) && Number.isSafeInteger(entry.time) &&
+      Array.isArray(entry.files) && entry.files.length <= 256 &&
+      entry.files.every(file => typeof file?.path === "string" && typeof file.code === "string"))
+      .map(({ start, end, time, files, truncated }: TaskRange) => ({ start, end, time, truncated: !!truncated,
+        files: files.map(({ path, code }) => ({ path, code })) })) : undefined;
+    runs.push({ tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
+      keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
 }
@@ -66,7 +84,26 @@ export async function verifyRun(repoId: string, run: AgentRun, trees?: Awaited<R
 
 // A review owns a separate native handle only for an isolated worktree.
 // Both the CLI and the visual diff must read that checkout, never its parent.
-export async function runChanges(repoId: string, run: AgentRun, retain = false) {
+export async function runChanges(repoId: string, run: AgentRun, retain = false, peers: AgentRun[] = []) {
+  const result = await checkoutChanges(repoId, run, retain);
+  const { working: entries, committed, overlaps } = result.changes;
+  try {
+    const paths = new Set([...entries, ...committed].map(file => file.path));
+
+    for (const peer of peers) {
+      if (!paths.size || peer.runId === run.runId || !peer.branch) continue;
+      const other = (await checkoutChanges(repoId, peer, false)).changes;
+      const common = new Set([...other.working, ...other.committed].map(file => file.path).filter(file => paths.has(file)));
+      if (common.size) overlaps.push({ name: peer.name, paths: [...common] });
+    }
+    return result;
+  } catch (error) {
+    if (result.handle) await rpc.close(result.handle.repo_id);
+    throw error;
+  }
+}
+
+async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean) {
   let handle: RepoHandle | undefined;
   const current = run.branch ? await verifyRun(repoId, run) : undefined;
   const head = run.tip ?? current;
@@ -80,7 +117,15 @@ export async function runChanges(repoId: string, run: AgentRun, retain = false) 
       rpc.gitDiffNameOnly(repoId, run.base, head).then(result => result.files),
       runCommits(repoId, run, head),
     ]) : [[], []];
-    const changes = { runId: run.runId, cwd: run.cwd, branch: run.branch, shared: !run.branch,
+    const overlaps: { name: string; paths: string[] }[] = [];
+    const previous = run.tasks?.at(-1);
+    const changedAfterExit = run.exitCode !== undefined && (current !== head || !!previous &&
+      (previous.truncated || previous.files.length !== entries.length ||
+        previous.files.some((file, i) => entries[i]?.path !== file.path || entries[i]?.code !== file.code)));
+    const changes = { overlaps, changedAfterExit, tasks: run.tasks,
+      staged: entries.filter(e => e.code !== "??" && e.code[0] !== " "),
+      unstaged: entries.filter(e => e.code !== "??" && e.code[1] !== " "),
+      untracked: entries.filter(e => e.code === "??"), runId: run.runId, cwd: run.cwd, branch: run.branch, shared: !run.branch,
       base: run.base, head, current, working: entries, committed, commits };
     const retained = retain ? handle : undefined;
     if (retain) handle = undefined;
@@ -98,8 +143,15 @@ export async function runCommits(repoId: string, run: AgentRun, tip?: string) {
   return commits.map(({ sha, subject, author }) => ({ sha, subject, author }));
 }
 
+export function rangeFor(run: AgentRun, latest: boolean) {
+  if (!latest) return run;
+  if (!run.taskBase) throw new Error("Latest task has no verified starting commit");
+  return { ...run, base: run.taskBase };
+}
+
 export async function runDiff(repoId: string, run: AgentRun, args: string[], signal: AbortSignal, nativeSession?: string | null) {
-  const committed = args.at(-1) === "--committed";
+  const committed = ["--committed", "--latest", "--all"].includes(args.at(-1) ?? "");
+  run = rangeFor(run, args.at(-1) === "--latest");
   const files = committed ? args.slice(0, -1) : args;
   if (files.length > 1) throw new Error("Choose a single file");
   const { changes, handle } = await runChanges(repoId, run, true);
@@ -128,11 +180,12 @@ export async function runDiff(repoId: string, run: AgentRun, args: string[], sig
 export type Integration = "merge" | "cherry-pick" | "discard";
 
 export async function integrateRun(repoId: string, root: string, run: AgentRun, action: Integration,
-  sha: string | undefined, signal: AbortSignal, active: () => boolean) {
+  sha: string | undefined, signal: AbortSignal, active: () => boolean, peers: AgentRun[] = []) {
   const inspect = async () => {
     const { worktrees } = await rpc.gitWorktreeList(repoId);
     const head = await verifyRun(repoId, run, worktrees);
-    if (run.tip && run.tip !== head) throw new Error("Worktree advanced after exit. Review it in Git → Worktrees.");
+    if (!run.tip) throw new Error("Unverified final commit. Review in Git → Worktrees.");
+    if (run.tip !== head) throw new Error("Worktree advanced after exit. Review it in Git → Worktrees.");
     const target = worktrees.find(tree => tree.path === root);
     if (!target || target.path === run.cwd || !target.branch || target.is_detached || !isCommit(target.head)) {
       throw new Error("Select the parent checkout on a local branch");
@@ -149,10 +202,12 @@ export async function integrateRun(repoId: string, root: string, run: AgentRun, 
     return { head, target: target.branch, base: target.head };
   };
   const before = await inspect();
+  const overlaps = action !== "discard" && peers.length ? (await runChanges(repoId, run, false, peers)).changes.overlaps : [];
+  const warning = overlaps.map(item => "\nOverlaps " + item.name + " on " + item.paths.slice(0, 5).join(", ")).join("");
   const question = action === "discard"
     ? "Remove the clean worktree at " + run.cwd + "? Git keeps branch " + run.branch + "."
     : `${action === "merge" ? "Merge" : "Cherry-pick"} ${sha ?? before.head} from ${run.branch} into ${before.target} at ${root}?\nOnly committed changes will be included.`;
-  if (!active() || !await requestConfirmation(question, signal)) throw new Error("Operation cancelled");
+  if (!active() || !await requestConfirmation(question + warning, signal)) throw new Error("Operation cancelled");
   // A terminal or another editor may have switched branches while the user read the prompt.
   const after = await inspect();
   if (!active() || signal.aborted || before.head !== after.head || before.base !== after.base || before.target !== after.target) {
