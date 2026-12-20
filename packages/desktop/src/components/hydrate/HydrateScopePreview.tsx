@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Download, Upload } from "lucide-react";
 import { useState } from "react";
 import { HydrationEntry } from "../../ipc";
 import { formatBytes } from "../../lib/format";
-import { ResolvedScope } from "../../lib/hydrateScope";
+import { storageLabel, type ResolvedScope } from "../../lib/hydrateScope";
 
 interface Props {
   hydrate: ResolvedScope;
@@ -23,7 +23,7 @@ export function HydrateScopePreview({ hydrate, dehydrate }: Props) {
 
   return (
     <div className="rounded border border-border bg-background">
-      <div className="grid grid-cols-2 divide-x divide-border">
+      <div className="flex flex-wrap divide-border">
         <PreviewCell
           icon={<Download size={12} />}
           label="Will hydrate"
@@ -75,9 +75,10 @@ function PreviewCell({
       variant="ghost"
       size="compact"
       type="button"
+      aria-expanded={expanded}
       onClick={onToggle}
       disabled={isEmpty && resolved.skipped.length === 0}
-      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition hover:bg-background/50 disabled:cursor-default disabled:hover:bg-transparent"
+      className="flex h-auto min-w-0 flex-1 basis-72 flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-xs transition hover:bg-background/50 disabled:cursor-default disabled:hover:bg-transparent"
     >
       <span className="flex items-center gap-2 text-muted-foreground">
         {icon}
@@ -127,7 +128,8 @@ function FileList({
         <>
           {shown.map((e) => (
             <div key={e.path} className="flex items-center justify-between gap-3 py-px">
-              <span className="truncate text-foreground">{e.path}</span>
+              <span title={e.path} className="min-w-0 flex-1 truncate text-foreground">{e.path}</span>
+              <span className="text-muted-foreground">{storageLabel(e.kind)}</span>
               <span className="shrink-0 text-muted-foreground">
                 {formatBytes(e.logical)}
               </span>

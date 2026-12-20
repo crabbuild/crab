@@ -1,8 +1,8 @@
 import { Button } from "@/components/ui/button";
 import { useMemo, useState } from "react";
-import { Download, Upload } from "lucide-react";
+import { Download, RefreshCw, Upload } from "lucide-react";
 import { OpenRepo, useStore } from "../state";
-import { nextJobId } from "../ipc";
+import { nextJobId, type HydrationEntry } from "../ipc";
 import { useJobLines } from "../lib/useJobLines";
 import { useHydrationStatus } from "../hooks/useHydrationStatus";
 import { useTrackedPatterns } from "../hooks/useTrackedPatterns";
@@ -14,7 +14,7 @@ import { HydrateVerb, Scope, requiresTransferConfirmation, resolveScope } from "
 
 interface Selection {
   verb: HydrateVerb;
-  paths: string[];
+  matched: HydrationEntry[];
   bytes: number;
   nativeSessionId: string;
 }
@@ -30,7 +30,7 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
 
   const canHydrate = !!repo.native_session_id && !!repo.capabilities?.canHydrateSelection;
   const canDehydrate = !!repo.native_session_id && !!repo.capabilities?.canDehydrateSelection;
-  const { byPath, summary, loading: loadingStatus, error: statusError, storageSnapshot } = useHydrationStatus(repo);
+  const { byPath, summary, refresh, loading: loadingStatus, error: statusError, storageSnapshot } = useHydrationStatus(repo);
   const enabled = !repo.deferred && !storageSnapshot;
   const tracked = useTrackedPatterns(repo, enabled);
 
@@ -47,7 +47,20 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
     [scope, entries],
   );
 
-  async function runNow({ verb, paths, nativeSessionId }: Selection) {
+  async function runNow({ verb, matched, nativeSessionId }: Selection) {
+    if (busy) return;
+    // A watcher refresh can replace the preview while confirmation is open.
+    // Never apply an old selection to a replacement session or changed files.
+    if (nativeSessionId !== repo.native_session_id || (verb === "hydrate" ? !canHydrate : !canDehydrate) ||
+        matched.some(entry => {
+          const latest = byPath.get(entry.path);
+          return !latest || entry.kind !== latest.kind || entry.state !== latest.state || entry.logical !== latest.logical;
+        })) {
+      setConfirmation(null);
+      setError("The file inventory changed. Review the selection and try again.");
+      return;
+    }
+    const paths = matched.map(entry => entry.path);
     const id = nextJobId(verb);
     setJobId(id);
     setBusy(true);
@@ -73,7 +86,8 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
     if (!nativeSessionId || (verb === "hydrate" ? !canHydrate : !canDehydrate)) return;
     const resolved = verb === "hydrate" ? resolvedHydrate : resolvedDehydrate;
     if (resolved.matched.length === 0) return;
-    const selection = { verb, paths: resolved.matched.map(entry => entry.path), bytes: resolved.bytes, nativeSessionId };
+    setError(null);
+    const selection = { verb, matched: resolved.matched, bytes: resolved.bytes, nativeSessionId };
     const heavy = requiresTransferConfirmation(verb, resolved.matched.length, resolved.bytes);
     if (heavy) {
       setConfirmation(selection);
@@ -94,11 +108,22 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
   // crab. Without this the user sees a useless picker with all-zero
   // counts and disabled buttons.
   const noTrackedFilesYet =
-    entries.length === 0 && tracked.patterns.length === 0 && !tracked.loading && !loadingStatus && !statusError;
+    entries.length === 0 && tracked.patterns.length === 0 && !tracked.loading && !loadingStatus && !statusError && !tracked.error;
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="space-y-3 border-b border-border bg-background p-4">
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto">
+      <div className="shrink-0 space-y-3 border-b border-border bg-background p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div role="status" className="text-xs text-muted-foreground">
+            {loadingStatus ? "Reading tracked files…" : summary
+              ? `${formatBytes(Number(summary.on_disk_bytes))} on disk · ${formatBytes(Number(summary.logical_bytes))} logical size`
+              : "Tracked files"}
+          </div>
+          <Button variant="outline" type="button" size="compact" disabled={busy || loadingStatus || tracked.loading}
+            onClick={() => { setError(null); refresh(); tracked.refresh(); }}>
+            <RefreshCw size={12} /> Refresh inventory
+          </Button>
+        </div>
         {summary && (
           <div className="rounded border border-border bg-background p-3 text-xs text-muted-foreground">
             <span className="text-foreground">{summary.hydrated.toLocaleString()}</span> hydrated ·{" "}
@@ -165,14 +190,14 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
           </>
         )}
 
-        {(error || statusError) && (
+        {(error || statusError || tracked.error) && (
           <div role="alert" className="rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
-            {error || statusError}
+            {error || statusError || tracked.error}
           </div>
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto bg-background p-3 font-mono text-[12px]">
+      <div className="min-h-20 flex-1 overflow-auto bg-background p-3 font-mono text-[12px]">
         {lines.length === 0 ? (
           <div className="text-muted-foreground">Progress will stream here once the job starts.</div>
         ) : (
@@ -187,7 +212,7 @@ export function HydratePage({ repo }: { repo: OpenRepo }) {
       <ConfirmHydrateDialog
         open={confirmation !== null}
         verb={confirmation?.verb ?? "hydrate"}
-        fileCount={confirmation?.paths.length ?? 0}
+        fileCount={confirmation?.matched.length ?? 0}
         totalBytes={confirmation?.bytes ?? 0}
         busy={busy}
         error={error}

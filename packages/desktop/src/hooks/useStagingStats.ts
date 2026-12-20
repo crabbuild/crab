@@ -18,7 +18,7 @@ export interface UseStagingStats {
  * Staging failures remain visible through `error`, including repositories
  * that have not initialized a staging area.
  */
-export function useStagingStats(repoId: string, repoPath: string | undefined): UseStagingStats {
+export function useStagingStats(repoId: string | undefined, repoPath: string | undefined): UseStagingStats {
   const [stats, setStats] = useState<StagingStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,7 +28,7 @@ export function useStagingStats(repoId: string, repoPath: string | undefined): U
   const inFlightRef = useRef(false);
 
   const refresh = useCallback(() => {
-    if (inFlightRef.current) return;
+    if (!repoId || inFlightRef.current) return;
     inFlightRef.current = true;
     setLoading(true);
     setError(null);
@@ -47,16 +47,17 @@ export function useStagingStats(repoId: string, repoPath: string | undefined): U
   // the existing SSH cache TTL so we don't double-poll over remote
   // connections.
   useEffect(() => {
+    if (!repoId) return;
     refresh();
     const id = setInterval(refresh, 5_000);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refresh, repoId]);
 
   // Refresh when files change inside the repo. The watcher already
   // debounces (300 ms) and we add a touch of additional debounce so
   // a `crab add foo.bin` writing many segment files only fires one
   // RPC.
-  useFileWatcher(repoPath, refresh, 800);
+  useFileWatcher(repoId ? repoPath : undefined, refresh, 800);
 
   return { stats, loading, error, refresh };
 }

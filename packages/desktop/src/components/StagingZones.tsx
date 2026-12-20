@@ -25,7 +25,7 @@ import {
   Plus,
   Undo2,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import type { TriStateValue } from "./TriStateCheckbox";
 
@@ -38,9 +38,10 @@ interface StagingZonesProps {
   entries: StatusEntry[];
   fileStates: Record<string, TriStateValue>;
   selectedPath: string | null;
+  stagedOnly: boolean;
   multiSelected: Set<string>;
   togglingPaths: Set<string>;
-  onSelect: (path: string, e: React.MouseEvent) => void;
+  onSelect: (path: string, e: React.MouseEvent, zone: "working" | "staged") => void;
   onDoubleClick: (path: string) => void;
   onToggleFile: (path: string, intent: "stage" | "unstage") => void;
   onDiscardFile?: (path: string) => void;
@@ -75,20 +76,10 @@ function statusTooltip(code: string): string {
   switch (t[0] !== " " ? t[0] : t[1]) {
     case "M": return "Modified since last commit.";
     case "A": return "Newly added to the repository.";
-    case "D": return "Deleted. Stage to remove in next commit.";
+    case "D": return "Deleted.";
     case "R": return "Renamed.";
     default: return "Has changes.";
   }
-}
-
-/** Determine if a file belongs in the "staged" zone. */
-function isStaged(state: TriStateValue): boolean {
-  return state === "full";
-}
-
-/** Determine if a file belongs in the "working" zone. */
-function isWorking(state: TriStateValue): boolean {
-  return state === "empty" || state === "partial";
 }
 
 /** MIME type for drag-and-drop data transfer. */
@@ -98,6 +89,7 @@ export function StagingZones({
   entries,
   fileStates,
   selectedPath,
+  stagedOnly,
   multiSelected,
   togglingPaths,
   onSelect,
@@ -117,13 +109,8 @@ export function StagingZones({
     const staged: StatusEntry[] = [];
     for (const e of entries) {
       const state = fileStates[e.path] ?? "empty";
-      if (isStaged(state)) {
-        staged.push(e);
-      }
-      // Partial files appear in both zones (they have both staged and unstaged hunks)
-      if (isWorking(state)) {
-        working.push(e);
-      }
+      if (state !== "empty") staged.push(e);
+      if (state !== "full") working.push(e);
     }
     return { workingEntries: working, stagedEntries: staged };
   }, [entries, fileStates]);
@@ -184,7 +171,7 @@ export function StagingZones({
               entry={e}
               state={fileStates[e.path] ?? "empty"}
               zone="staged"
-              isSelected={selectedPath === e.path}
+              isSelected={stagedOnly && selectedPath === e.path}
               isMultiSelected={multiSelected.has(e.path)}
               toggling={togglingPaths.has(e.path)}
               onSelect={onSelect}
@@ -236,7 +223,7 @@ export function StagingZones({
               entry={e}
               state={fileStates[e.path] ?? "empty"}
               zone="working"
-              isSelected={selectedPath === e.path}
+              isSelected={!stagedOnly && selectedPath === e.path}
               isMultiSelected={multiSelected.has(e.path)}
               toggling={togglingPaths.has(e.path)}
               onSelect={onSelect}
@@ -332,7 +319,7 @@ function ZoneSection({
 
 function FileRow({
   entry,
-  state: _state,
+  state,
   zone,
   isSelected,
   isMultiSelected,
@@ -351,7 +338,7 @@ function FileRow({
   isSelected: boolean;
   isMultiSelected: boolean;
   toggling: boolean;
-  onSelect: (path: string, e: React.MouseEvent) => void;
+  onSelect: (path: string, e: React.MouseEvent, zone: "working" | "staged") => void;
   onDoubleClick: (path: string) => void;
   onStage: () => void;
   onUnstage: () => void;
@@ -364,14 +351,18 @@ function FileRow({
     ? entry.path.slice(0, entry.path.lastIndexOf("/"))
     : "";
 
-  const rowRef = useRef<HTMLDivElement>(null);
+  // Partial paths can have different changes on each side, including a
+  // staged deletion followed by an untracked replacement.
+  const code = state !== "partial" ? entry.code : entry.code === "??"
+    ? (zone === "staged" ? "D" : "??")
+    : entry.code[zone === "staged" ? 0 : 1];
   const [isDragging, setIsDragging] = useState(false);
 
   const handleClick = useCallback(
     (e: React.MouseEvent) => {
-      onSelect(entry.path, e);
+      onSelect(entry.path, e, zone);
     },
-    [entry.path, onSelect],
+    [entry.path, onSelect, zone],
   );
 
   const handleDragStart = useCallback(
@@ -390,7 +381,6 @@ function FileRow({
 
   return (
     <div
-      ref={rowRef}
       draggable
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
@@ -404,31 +394,34 @@ function FileRow({
         isMultiSelected && !isSelected && "bg-primary/10 text-foreground",
         !isSelected && !isMultiSelected && "text-foreground hover:bg-accent",
       )}
-      title={statusTooltip(entry.code)}
+      title={`${entry.path} — ${statusTooltip(code)}`}
     >
       {/* Status pill */}
       <span
         className={clsx(
           "inline-flex items-center gap-1 rounded-full px-1.5 py-0 text-[10px] font-medium",
-          statusColor(entry.code),
+          statusColor(code),
           "bg-current/10",
         )}
       >
-        <span className="font-mono">{codeBadge(entry.code)}</span>
+        <span className="font-mono">{codeBadge(code)}</span>
       </span>
 
-      {/* File name */}
-      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+      <Button
+        variant="ghost"
+        size="compact"
+        type="button"
+        aria-label={`Review ${zone === "staged" ? "staged" : "unstaged"} ${entry.path}`}
+        aria-pressed={isSelected || isMultiSelected}
+        className="block min-w-0 flex-1 truncate p-0 text-left font-mono text-[11.5px]"
+      >
         {fileName}
-      </span>
-
-      {/* File name */}
-      <span className="shrink-0 text-[10px] text-muted-foreground group-hover/row:hidden">
+      </Button>
+      <span className="max-w-[40%] truncate text-[10px] text-muted-foreground group-hover/row:hidden group-focus-within/row:hidden">
         {dirPath}
       </span>
 
-      {/* Directory path (hidden on hover to make room for actions) */}
-      <span className="hidden shrink-0 items-center gap-0.5 group-hover/row:flex">
+      <span className="hidden shrink-0 items-center gap-0.5 group-hover/row:flex group-focus-within/row:flex">
         {zone === "working" && (
           <Button
             variant="ghost"

@@ -957,3 +957,114 @@ exit 1
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("reviews both sides of a partially staged file and inspects mixed pointer storage", async () => {
+  test.setTimeout(90_000);
+  const root = mkdtempSync(path.join(tmpdir(), "desktop-review-"));
+  const repo = path.join(root, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const write = (name: string, text: string) => writeFileSync(path.join(repo, name), text);
+  const pointer = (digit: string) => `version https://crab.build/spec/v1\nfile-hash ${digit.repeat(64)}\nsize 512\n`;
+  git("init", "--initial-branch=main");
+  write("weights.bin", pointer("a"));
+  write("image.dat", `version https://git-lfs.github.com/spec/v1\noid sha256:${"b".repeat(64)}\nsize 4096\n`);
+  write("review.txt", "base\n");
+  write("extra.txt", "base\n");
+  git("add", ".");
+  git("config", "user.name", "Desktop");
+  git("config", "user.email", "test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("commit", "-m", "Review fixture");
+  write("review.txt", "index edit\n");
+  git("add", "review.txt");
+  write("review.txt", "worktree edit\n");
+  write("extra.txt", "another edit\n");
+
+  const application = await desktopApp.launch({
+    executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`],
+    env: { ...process.env, HOME: root, USERPROFILE: root, CRAB_CACHE_DIR: path.join(root, "cache"), CRAB_PTY_MODE: "in-process" },
+  });
+  try {
+    const page = await application.firstWindow();
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    const radio = (name: string) => page.getByRole("radio", { name, exact: true });
+    await button("Skip").click();
+    await button("No thanks").click();
+    await expect.poll(async () => (await call(page, "ping", {})).pong).toBe(desktopVersion);
+    const handle = await call(page, "open_local", { repo_id: "review", path: repo });
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
+    const primary = page.getByRole("navigation", { name: "Primary", exact: true });
+    await primary.getByRole("button", { name: "Large Files", exact: true }).click();
+    await button("Storage Map").click();
+    await expect(page.getByText("Crab / Xet", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("Git LFS", { exact: true }).first()).toBeVisible();
+    await button("Hydrate").click();
+    await radio("Custom").click();
+    await radio("Git LFS").click();
+    await expect(page.getByText("image.dat", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("weights.bin", { exact: true })).toHaveCount(0);
+
+    await button("Select visible").click();
+    await radio("Crab / Xet").click();
+    await expect(page.getByText(/Includes hidden selections/)).toBeVisible();
+    await button("Clear all").click();
+    await expect(page.getByText(/Includes hidden selections/)).toHaveCount(0);
+
+    write("weights.bin", pointer("c"));
+    await primary.getByRole("button", { name: "Git", exact: true }).click();
+    const review = button("Review staged review.txt");
+    await review.click();
+    await expect(button("Unstage hunk")).toBeEnabled();
+    await expect(page.getByText("index edit", { exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("review-staged.png") });
+    await expect(button("Stage hunk")).toBeDisabled();
+    await radio("Unstaged").click();
+    await expect(button("Stage hunk")).toBeEnabled();
+    await expect(button("Unstage hunk")).toBeDisabled();
+    await expect(page.getByText("worktree edit", { exact: true })).toBeVisible();
+    await page.getByText("extra.txt", { exact: true }).first().click();
+    await button("Review unstaged review.txt").click({ modifiers: ["Shift"] });
+    const subject = page.getByLabel("Commit subject", { exact: true });
+    await subject.pressSequentially("Review status!");
+    await subject.press("Backspace");
+    await expect(subject).toHaveValue("Review status");
+    expect(git("diff", "--cached", "--name-only")).toBe("review.txt\n");
+    await review.click();
+    await button("Unstage hunk").click();
+    await expect.poll(() => git("show", ":review.txt")).toBe("base\n");
+    expect(readFileSync(path.join(repo, "review.txt"), "utf8")).toBe("worktree edit\n");
+    await page.getByText("weights.bin", { exact: true }).first().click();
+    await expect(page.getByRole("region", { name: "Crab pointer staging for weights.bin" })).toBeVisible();
+    await expect(button("Stage hunk")).toHaveCount(0);
+    await button("Stage entire pointer change").click();
+    await expect.poll(() => git("show", ":weights.bin")).toBe(pointer("c"));
+
+    const notebook = (source: string) => JSON.stringify({
+      cells: [{ cell_type: "code", source, outputs: [{ text: "result" }], execution_count: 1 }],
+    });
+    write("first.ipynb", notebook("first"));
+    write("second.ipynb", notebook("second"));
+    git("add", "first.ipynb", "second.ipynb");
+    write("second.ipynb", notebook("unstaged"));
+    await button("Refresh").click();
+    await expect(button("Review unstaged second.ipynb")).toBeVisible();
+    await button("Strip notebook outputs").click();
+    await expect(page.getByRole("alert").filter({ hasText: "unstaged edits" })).toBeVisible();
+    await expect(button("Commit staged changes")).toBeDisabled();
+    expect(git("show", ":second.ipynb")).toBe(notebook("second"));
+    await button("Review unstaged second.ipynb").hover();
+    await button("Stage second.ipynb").click();
+    await expect(button("Commit staged changes")).toBeEnabled();
+    await button("Commit staged changes").click();
+    await expect.poll(() => git("log", "-1", "--format=%s").trim()).toBe("Review status");
+    for (const [file, source] of [["first.ipynb", "first"], ["second.ipynb", "unstaged"]]) {
+      expect(JSON.parse(git("show", `HEAD:${file}`)).cells[0]).toMatchObject({ source, outputs: [] });
+      expect(readFileSync(path.join(repo, file), "utf8")).toBe(notebook(source));
+    }
+  } finally {
+    await application.close();
+    await closeFixtureDaemon(path.join(root, "profile"));
+    rmSync(root, { recursive: true, force: true });
+  }
+});

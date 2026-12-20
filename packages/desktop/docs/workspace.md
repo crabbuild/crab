@@ -12,7 +12,7 @@ Diagnostics** at the bottom of the rail for Health & Diagnostics.
 | --- | --- |
 | Files | Explorer and Search. Markdown has one Edit/Preview switch. |
 | Git | Changes, History, Branches, Worktrees, Stashes and Pull Requests when a forge is available |
-| Large Files | Datasets, including read-only inspection before storage setup |
+| Large Files | Track & Stage, Storage Map, Hydrate and Datasets |
 | Data Workflows | Workflow files and the stage graph |
 | SSH Connections | Remote workspaces when enabled |
 | Terminal | Full-page sessions, also available from the title bar |
@@ -116,6 +116,24 @@ alone does not delete local content.
 
 The mount stays active after closing Desktop. Reopen **On-demand mounts**
 in the same repository to manage it. The working copy stays unchanged.
+
+## Review changes before committing
+
+Open **Git → Changes → Zones**. A partially staged file appears twice.
+Select **Staged for Commit** to review what the next commit includes or
+**Working Changes** to review edits still on disk. Switch sides above the
+diff. Unstaging a hunk keeps your working copy intact. Crab and LFS
+pointers use whole-file actions. If notebook output stripping is enabled,
+stage the whole notebook or disable stripping before committing a partial
+edit. This keeps unstaged cells out of the commit.
+
+## Inspect large files
+
+Open **Large Files → Storage Map** to identify Crab/Xet and Git LFS files
+before configuring storage. In **Hydrate → Custom**, filter by path,
+storage and local state. **Select visible** affects displayed rows only.
+Changing filters keeps earlier selections. Review the count and bytes or
+choose **Clear all** before starting a transfer.
 
 ## Crab Server as a Git remote
 

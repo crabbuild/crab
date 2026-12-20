@@ -10,7 +10,7 @@ import { Fragment, useMemo } from "react";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";
 import { diffOptions } from "../lib/diffTheme";
 import { ParsedFile, ParsedHunk, parsePatch } from "../lib/parse-patch";
-import { isPointerPatch, PointerPatchKind } from "../lib/pointer-detection";
+import { pointerChange, type PointerPatchKind } from "../lib/pointer-detection";
 import { HunkToolbar } from "./HunkToolbar";
 import { PointerFileCard } from "./PointerFileCard";
 
@@ -27,34 +27,22 @@ export interface InlinePatchDiffLineAction {
   rawLine: string;
 }
 
-/** Shape passed to the whole-file pointer callbacks. `kind` is the
- *  detected pointer flavour so consumers can branch on it if they
- *  need to (e.g. policy that treats LFS differently). `hunks` is
- *  every hunk parsed for this file — consumers that don't supply
- *  a dedicated `onStageFile` callback fall back to looping the
- *  per-hunk callbacks over this list. */
-export interface InlinePatchDiffFileAction {
-  path: string;
-  kind: PointerPatchKind | null;
-  hunks: ParsedHunk[];
-}
-
 export interface InlinePatchDiffProps {
   /** Unified patch string, e.g. the output of `git diff` for one
    *  file or for multiple files. Each hunk gets its own toolbar —
    *  except pointer-file blocks, which collapse to a single
    *  whole-file card (see `PointerFileCard`). */
   patch: string;
-  canUnstage?: boolean;
+  staged?: boolean;
   onStageHunk: (action: InlinePatchDiffAction) => void;
   onUnstageHunk?: (action: InlinePatchDiffAction) => void;
   onDiscardHunk: (action: InlinePatchDiffAction) => void;
   onDiscardLine?: (action: InlinePatchDiffLineAction) => void;
   /** Whole-file owners handle pointers and binary/mode changes. Discard has
    * no text-hunk fallback: reconstruction and confirmation belong to its owner. */
-  onStageFile?: (action: InlinePatchDiffFileAction) => void;
-  onUnstageFile?: (action: InlinePatchDiffFileAction) => void;
-  onDiscardFile?: (action: InlinePatchDiffFileAction) => void;
+  onStageFile: (path: string) => void;
+  onUnstageFile: (path: string) => void;
+  onDiscardFile?: (path: string) => void;
   /** Rendered inside the right pane's scroll container when there
    *  are no hunks (e.g. the user cleared all edits). */
   emptyState?: React.ReactNode;
@@ -71,14 +59,7 @@ export interface InlinePatchDiffProps {
  * to pixel-align an absolute-positioned overlay against the
  * shadow-dom contents.
  *
- * Pointer detection: before rendering a file's hunks, we rebuild
- * the file-scoped patch string and run `isPointerPatch` against
- * it. A positive match switches the affordance for that file to a
- * single `<PointerFileCard />` — the design doc calls for whole-
- * file staging on pointer blobs because hex-aware per-hunk staging
- * is explicitly out of scope for v1. We still render the read-only
- * `<PatchDiff />` below the card so the user can see exactly what
- * will be staged; only the controls change.
+ * Pointer changes keep a read-only diff and whole-file actions.
  *
  * The per-line discard is rendered as a compact row list below
  * each hunk (only the `+`/`-` lines) — this keeps it decoupled
@@ -86,7 +67,7 @@ export interface InlinePatchDiffProps {
  */
 export function InlinePatchDiff({
   patch,
-  canUnstage = false,
+  staged = false,
   onStageHunk,
   onUnstageHunk,
   onDiscardHunk,
@@ -98,7 +79,7 @@ export function InlinePatchDiff({
 }: InlinePatchDiffProps) {
   const parsed = useMemo(() => parsePatch(patch), [patch]);
   const effective = useEffectiveTheme();
-  const options = useMemo(() => diffOptions(effective), [effective]);
+  const options = useMemo(() => ({ ...diffOptions(effective), disableFileHeader: true }), [effective]);
 
   if (parsed.files.length === 0) {
     return (
@@ -114,52 +95,24 @@ export function InlinePatchDiff({
     <div className="flex flex-col">
       {parsed.files.map((f) => {
         const fileHeader = buildFileHeader(f.oldPath, f.path);
-        const fileSubPatch = buildFileSubPatch(f, fileHeader);
-        const pointer = isPointerPatch(fileSubPatch);
+        const pointer = pointerChange(f.hunks[0]);
         return (
           <Fragment key={f.path}>
-            <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[11px]">
-              <span className="font-mono text-foreground">{f.path}</span>
-              {f.oldPath !== f.path && (
-                <span className="text-muted-foreground">
-                  (renamed from {f.oldPath})
-                </span>
-              )}
-              <span className="ml-auto text-muted-foreground">
-                {pointer.isPointer
-                  ? "pointer file"
-                  : `${f.hunks.length} hunk${f.hunks.length === 1 ? "" : "s"}`}
-              </span>
-            </div>
-            {pointer.isPointer || f.hunks.length === 0 ? (
+            {(parsed.files.length > 1 || f.oldPath !== f.path) && (
+              <div className="sticky top-0 z-10 truncate border-b border-border bg-card px-3 py-1.5 font-mono text-[11px]" title={f.path}>
+                {f.oldPath !== f.path ? `${f.oldPath} → ${f.path}` : f.path}
+              </div>
+            )}
+            {pointer || f.hunks.length === 0 ? (
               <PointerFileBlock
                 file={f}
-                kind={pointer.kind}
+                kind={pointer}
                 fileHeader={fileHeader}
-                canUnstage={canUnstage}
+                staged={staged}
                 options={options}
-                onStageFile={() =>
-                  invokeFileAction(
-                    f,
-                    pointer.kind,
-                    onStageFile,
-                    (hunk) => onStageHunk({ hunk }),
-                  )
-                }
-                onUnstageFile={
-                  onUnstageHunk || onUnstageFile
-                    ? () =>
-                        invokeFileAction(
-                          f,
-                          pointer.kind,
-                          onUnstageFile,
-                          onUnstageHunk
-                            ? (hunk) => onUnstageHunk({ hunk })
-                            : undefined,
-                        )
-                    : undefined
-                }
-                onDiscardFile={onDiscardFile ? () => onDiscardFile({ path: f.path, kind: pointer.kind, hunks: f.hunks }) : undefined}
+                onStageFile={() => onStageFile(f.path)}
+                onUnstageFile={() => onUnstageFile(f.path)}
+                onDiscardFile={onDiscardFile ? () => onDiscardFile(f.path) : undefined}
               />
             ) : (
               f.hunks.map((hunk) => (
@@ -169,7 +122,7 @@ export function InlinePatchDiff({
                   fileHeader={fileHeader}
                   hunkNumber={hunk.indexInFile + 1}
                   hunkCount={f.hunks.length}
-                  canUnstage={canUnstage}
+                  staged={staged}
                   options={options}
                   onStage={() => onStageHunk({ hunk })}
                   onUnstage={onUnstageHunk ? () => onUnstageHunk({ hunk }) : undefined}
@@ -189,7 +142,7 @@ interface PointerFileBlockProps {
   file: ParsedFile;
   kind: PointerPatchKind | null;
   fileHeader: string;
-  canUnstage: boolean;
+  staged: boolean;
   options: ReturnType<typeof diffOptions>;
   onStageFile: () => void;
   onUnstageFile?: () => void;
@@ -209,7 +162,7 @@ function PointerFileBlock({
   file,
   kind,
   fileHeader,
-  canUnstage,
+  staged,
   options,
   onStageFile,
   onUnstageFile,
@@ -220,7 +173,7 @@ function PointerFileBlock({
       <PointerFileCard
         path={file.path}
         kind={kind}
-        canUnstage={canUnstage}
+        staged={staged}
         onStageFile={onStageFile}
         onUnstageFile={onUnstageFile}
         onDiscardFile={onDiscardFile}
@@ -239,42 +192,12 @@ function PointerFileBlock({
   );
 }
 
-/**
- * Fire the whole-file callback if provided, else fan the per-hunk
- * callback out across every hunk for the file. Provided for the
- * pointer-card path only — the agent's staging verbs take an
- * array of anchors, so a dedicated `onStageFile` that passes all
- * hunks in one call is the efficient shape.
- *
- * The fallback exists so consumers of `<InlinePatchDiff />` that
- * haven't been updated to the new file-level callbacks keep
- * working. It's suboptimal (N RPCs where 1 would do) but correct:
- * the agent treats each call as an independent anchor set.
- */
-function invokeFileAction(
-  file: ParsedFile,
-  kind: PointerPatchKind | null,
-  fileCallback:
-    | ((action: InlinePatchDiffFileAction) => void)
-    | undefined,
-  perHunkFallback?: (hunk: ParsedHunk) => void,
-): void {
-  if (fileCallback) {
-    fileCallback({ path: file.path, kind, hunks: file.hunks });
-    return;
-  }
-  if (!perHunkFallback) return;
-  for (const hunk of file.hunks) {
-    perHunkFallback(hunk);
-  }
-}
-
 interface HunkBlockProps {
   hunk: ParsedHunk;
   fileHeader: string;
   hunkNumber: number;
   hunkCount: number;
-  canUnstage: boolean;
+  staged: boolean;
   options: ReturnType<typeof diffOptions>;
   onStage: () => void;
   onUnstage?: () => void;
@@ -287,7 +210,7 @@ function HunkBlock({
   fileHeader,
   hunkNumber,
   hunkCount,
-  canUnstage,
+  staged,
   options,
   onStage,
   onUnstage,
@@ -310,7 +233,7 @@ function HunkBlock({
         hunkNumber={hunkNumber}
         hunkCount={hunkCount}
         header={header}
-        canUnstage={canUnstage}
+        staged={staged}
         onStage={onStage}
         onUnstage={onUnstage}
         onDiscard={onDiscard}
@@ -443,27 +366,6 @@ function buildFileHeader(oldPath: string, newPath: string): string {
     `+++ b/${newPath}`,
     "",
   ].join("\n");
-}
-
-/**
- * Stitch a per-file sub-patch back together from parsed hunks. This
- * is only used as input to the pointer detector — the detector
- * scans the whole thing for the magic signatures, so we need a
- * single string that contains every hunk body. We can't just use
- * the original input because the caller may have passed a multi-
- * file patch; `parsePatch` already split it, so we rebuild per
- * file.
- */
-function buildFileSubPatch(file: ParsedFile, fileHeader: string): string {
-  if (file.hunks.length === 0) return fileHeader;
-  const out: string[] = [fileHeader];
-  for (const hunk of file.hunks) {
-    out.push(hunkHeader(hunk));
-    out.push("\n");
-    out.push(hunk.body);
-    if (!hunk.body.endsWith("\n")) out.push("\n");
-  }
-  return out.join("");
 }
 
 function hunkHeader(h: {

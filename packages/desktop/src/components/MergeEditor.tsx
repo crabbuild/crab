@@ -11,32 +11,12 @@ import {
   parseConflictMarkers,
   resolveConflict,
 } from "../lib/parseConflictMarkers";
-import type { PointerPatchKind } from "../lib/pointer-detection";
+import { pointerVersion, type PointerPatchKind } from "../lib/pointer-detection";
 import { useSettings } from "../settings";
 import { PointerConflictCard } from "./PointerConflictCard";
 
-// Signatures for detecting pointer content in raw file bodies.
-// These match the same patterns as `isPointerPatch` in
-// `lib/pointer-detection.ts`, but applied to raw file content
-// rather than unified patches.
-const POINTER_SIGNATURES: Array<{ pattern: string; kind: PointerPatchKind }> = [
-  { pattern: "crab.dev/v1", kind: "crab" },
-  { pattern: "version crab v1", kind: "crab" },
-  { pattern: "git-lfs.github.com/spec/v1", kind: "lfs" },
-  { pattern: "version https://git-lfs.github.com/", kind: "lfs" },
-];
-
-/**
- * Check raw file content for a Crab or LFS pointer signature.
- * Returns the detected kind, or `null` if no pointer is found.
- */
 function detectPointerContent(content: string | null): PointerPatchKind | null {
-  if (!content || content.length === 0) return null;
-  const haystack = content.toLowerCase();
-  for (const { pattern, kind } of POINTER_SIGNATURES) {
-    if (haystack.includes(pattern)) return kind;
-  }
-  return null;
+  return content ? pointerVersion(content.split(/\r?\n/, 1)[0]) : null;
 }
 
 interface Props {

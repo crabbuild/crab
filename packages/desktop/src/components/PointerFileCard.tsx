@@ -31,9 +31,8 @@ export interface PointerFileCardProps {
    *  detected kind — but we tolerate it and render as a generic
    *  "Pointer" rather than blowing up. */
   kind: PointerPatchKind | null;
-  /** Show the Unstage button as enabled. The parent derives this
-   *  from the file's tri-state (any staged content = unstageable). */
-  canUnstage?: boolean;
+  /** The preview shows the index against HEAD. */
+  staged?: boolean;
   onStageFile: () => void;
   onUnstageFile?: () => void;
   onDiscardFile?: () => void;
@@ -43,7 +42,7 @@ export interface PointerFileCardProps {
 export function PointerFileCard({
   path,
   kind,
-  canUnstage = false,
+  staged = false,
   onStageFile,
   onUnstageFile,
   onDiscardFile,
@@ -71,34 +70,35 @@ export function PointerFileCard({
           <div className="flex items-center gap-2 text-[12.5px]">
             <span className="font-medium text-foreground">{label}</span>
             <span
-              className="rounded border border-border px-1.5 py-[1px] font-mono text-[10px] text-muted-foreground"
+              className="truncate rounded border border-border px-1.5 py-[1px] font-mono text-[10px] text-muted-foreground"
               title={path}
             >
               {basename}
             </span>
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-            This change has whole-file actions. Discard restores the index
-            version after confirmation.
+            {staged ? "Unstage the entire change to keep it in your working tree."
+              : "Stage the entire change or discard it to restore the staged version."}
           </p>
         </div>
       </div>
       <div
         role="toolbar"
         aria-label="Whole-file actions"
-        className="flex items-center gap-1 border-t border-border/60 pt-3"
+        className="flex flex-wrap items-center gap-1 border-t border-border/60 pt-3"
       >
         <CardButton
           icon={<Plus size={12} />}
           label={kind ? "Stage entire pointer change" : "Stage entire file change"}
           onClick={onStageFile}
+          disabled={staged}
           tone="success"
         />
         <CardButton
           icon={<Minus size={12} />}
           label={kind ? "Unstage entire pointer change" : "Unstage entire file change"}
           onClick={() => onUnstageFile?.()}
-          disabled={!canUnstage || !onUnstageFile}
+          disabled={!staged || !onUnstageFile}
           tone="warn"
         />
         <CardButton

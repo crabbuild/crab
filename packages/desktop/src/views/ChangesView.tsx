@@ -43,7 +43,7 @@ import { getWatchPath, useFileWatcher } from "../hooks/useFileWatcher";
 import { HunkAnchor, isStaleHunkError, rpc } from "../ipc";
 import { CommandContext, executeCommand } from "../lib/command-registry";
 import { countDiscardedLines, shouldConfirmDiscard } from "../lib/discard-threshold";
-import { deriveFileStatesFromPatches } from "../lib/file-state";
+import { stagingSnapshot } from "../lib/file-state";
 import { hunkToAnchor, lineToDiscardAnchor } from "../lib/parse-patch";
 import { useSettings } from "../settings";
 import { OpenRepo } from "../state";
@@ -135,23 +135,14 @@ function toTreesStatus(code: string): GitStatus {
   }
 }
 
-/** Status code → "this file has something staged". Used to enable
- *  the Unstage toolbar button. The `X` position of the two-letter
- *  porcelain code is the index side; any non-space/non-`?` means
- *  there's a staged change. */
-function hasStagedChanges(code: string): boolean {
-  if (code === "??") return false;
-  const x = code[0];
-  return x != null && x !== " " && x !== "?";
-}
-
 const LS_CHANGES_MODE = "crab.changes.mode";
 const LS_CHANGES_SPLIT = "crab.changes.splitPct";
+const emptySnapshot = stagingSnapshot([]);
 type Mode = "list" | "tree" | "zones";
 
 function loadMode(): Mode {
   const stored = localStorage.getItem(LS_CHANGES_MODE);
-  if (stored === "tree" || stored === "zones") return stored;
+  if (stored === "list" || stored === "tree" || stored === "zones") return stored;
   return "zones"; // Default to zones for the best UX
 }
 
@@ -161,7 +152,8 @@ function loadSplit(): number {
 }
 
 export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Props) {
-  const [entries, setEntries] = useState<StatusEntry[] | null>(null);
+  const [snapshot, setSnapshot] = useState<ReturnType<typeof stagingSnapshot> | null>(null);
+  const entries = snapshot?.entries;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>(loadMode);
@@ -184,14 +176,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   const [openFileLoading, setOpenFileLoading] = useState(false);
   const [openFileError, setOpenFileError] = useState<string | null>(null);
 
-  // Whole-repo patches used to derive the per-file tri-state
-  // checkbox. One round-trip per side keeps the cost O(1) regardless
-  // of how many files are in the change set (the per-file
-  // selected-file effect still powers the right pane). Pending
-  // toggles live in `togglingPaths` so we can disable the checkbox
-  // while the op is in flight.
-  const [workTreePatch, setWorkTreePatch] = useState<string>("");
-  const [cachedPatch, setCachedPatch] = useState<string>("");
+  const [preferStaged, setPreferStaged] = useState(false);
   const [togglingPaths, setTogglingPaths] = useState<Set<string>>(() => new Set());
 
   // Multi-select state for batch operations.
@@ -221,7 +206,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   // refreshes update entries in-place without flashing a spinner.
   const hasLoadedRef = useRef(false);
   const statusRequest = useRef(0);
-  const patchRequest = useRef(0);
+
 
   const refreshStatus = useCallback(() => {
     const request = ++statusRequest.current;
@@ -231,10 +216,14 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
       .gitStatus(repo.repo_id)
       .then((r) => {
         if (request !== statusRequest.current) return;
-        setEntries(r.entries);
+        const next = stagingSnapshot(r.entries);
+        setSnapshot(next);
+        setMultiSelected(previous => new Set([...previous].filter(path => next.status.has(path))));
+        setSelectedPath(path => path && next.status.has(path) ? path : null);
+        setOpenFilePath(path => path && next.status.has(path) ? path : null);
         hasLoadedRef.current = true;
       })
-      .catch((e: Error) => { if (request === statusRequest.current) setError(e.message); })
+      .catch((e: Error) => { if (request === statusRequest.current) setError(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (request === statusRequest.current) setLoading(false); });
   }, [repo.repo_id, repo.native_session_id]);
 
@@ -248,71 +237,10 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   // useFileWatcherRoot; this hook only subscribes to events.
   useFileWatcher(getWatchPath(repo), refreshStatus);
 
-  // Fetch both sides of the staging split (worktree-vs-index and
-  // index-vs-HEAD) in parallel. Used for tri-state derivation —
-  // pathless calls so one round-trip pair covers every file.
-  const refreshPatchPair = useCallback(async () => {
-    const request = ++patchRequest.current;
-    try {
-      const [wt, cached] = await Promise.all([
-        rpc.gitDiffIndexPatch(repo.repo_id, {}),
-        rpc.gitDiffCachedPatch(repo.repo_id, {}),
-      ]);
-      if (request !== patchRequest.current) return;
-      setWorkTreePatch(wt.patch ?? "");
-      setCachedPatch(cached.patch ?? "");
-    } catch {
-      if (request !== patchRequest.current) return;
-      // Partial failure means the checkboxes render `empty` for
-      // everything — not great, but the rest of the view stays
-      // usable. A follow-up toast on the specific action that
-      // triggered this will surface the real error.
-      setWorkTreePatch("");
-      setCachedPatch("");
-    }
-  }, [repo.repo_id, repo.native_session_id]);
-
-  // Invalidate owner changes and unmount separately from entries: a status
-  // update can belong to an explicit staging refresh of this patch pair.
-  useEffect(() => () => { patchRequest.current++; }, [refreshPatchPair]);
-
-  // Re-derive the patch pair whenever the status list changes.
-  // Skip if a staging operation already refreshed the pair explicitly
-  // (avoids redundant RPC calls and visual flicker).
-  const skipPatchPairEffectRef = useRef(false);
-  useEffect(() => {
-    if (skipPatchPairEffectRef.current) {
-      skipPatchPairEffectRef.current = false;
-    } else void refreshPatchPair();
-  }, [refreshPatchPair, entries]);
-
-  const statusByPath = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const e of entries ?? []) m.set(e.path, e.code);
-    return m;
-  }, [entries]);
-
-  // Per-file tri-state derived from the batched diff pair. The
-  // derivation function also unions in any status-only paths
-  // (untracked files don't show up in `git diff`) so the
-  // checkboxes cover every row in the list.
-  const fileStates = useMemo<Record<string, TriStateValue>>(
-    () =>
-      deriveFileStatesFromPatches(
-        workTreePatch,
-        cachedPatch,
-        (entries ?? []).map((e) => e.path),
-      ),
-    [workTreePatch, cachedPatch, entries],
-  );
-
-  const stagedPaths = useMemo<string[]>(() => {
-    const paths: string[] = [];
-    for (const [path, state] of Object.entries(fileStates)) {
-      if (state === "partial" || state === "full") paths.push(path);
-    }
-    return paths;
-  }, [fileStates]);
+  const { states: fileStates, stagedPaths, wholeFiles, partialNotebook } = snapshot ?? emptySnapshot;
+  const selectedState = selectedPath ? fileStates[selectedPath] : undefined;
+  const stagedOnly = selectedState === "full" || (selectedState === "partial" && preferStaged);
+  const statusByPath = snapshot?.status;
 
   const hasStaged = stagedPaths.length > 0;
 
@@ -324,6 +252,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
 
   // Build a CommandContext from the view's available state.
   const dirtyCount = entries?.length ?? 0;
+  const hasWorkingChanges = entries?.some(entry => fileStates[entry.path] !== "full") ?? false;
   const fileTransfers = useFileTransfers(repo);
   const commandContext = useMemo<CommandContext>(
     () => ({
@@ -344,41 +273,40 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   // Toolbar actions with dynamic disabled states.
   const toolbarActions = useMemo<ToolbarAction[]>(
     () => [
-      { id: "git.stage.all", icon: Plus, label: "Stage All", disabled: dirtyCount === 0 },
+      { id: "git.stage.all", icon: Plus, label: "Stage All", disabled: !hasWorkingChanges },
       { id: "git.unstage.all", icon: Minus, label: "Unstage All", disabled: !hasStaged },
-      { id: "git.discard.all", icon: Undo2, label: "Discard All", disabled: dirtyCount === 0 || !fileTransfers.restore },
+      { id: "git.discard.all", icon: Undo2, label: "Discard All", disabled: !hasWorkingChanges || !fileTransfers.restore },
       { id: "git.push", icon: ArrowUp, label: "Push" },
       { id: "git.pull", icon: ArrowDown, label: "Pull" },
       { id: "git.fetch", icon: RefreshCw, label: "Fetch" },
     ],
-    [dirtyCount, hasStaged, fileTransfers.restore],
+    [hasWorkingChanges, hasStaged, fileTransfers.restore],
   );
 
   // Handle toolbar action clicks — route through CommandRegistry.
-  // Refresh status + patches after any staging-related command so the
+  // Refresh status after any staging-related command so the
   // UI reflects the new git state immediately.
   const handleToolbarAction = useCallback(
     async (actionId: string) => {
       const result = await executeCommand(actionId, commandContext);
       if (result.success) {
-        skipPatchPairEffectRef.current = true;
         refreshStatus();
-        await refreshPatchPair();
       }
     },
-    [commandContext, refreshStatus, refreshPatchPair],
+    [commandContext, refreshStatus],
   );
 
   // Context menu items for file right-click.
+  const contextState = contextMenu && fileStates[contextMenu.targetPath];
   const fileContextMenuItems = useMemo<MenuItemDef[]>(
     () => [
-      { id: "git.stage.file", label: "Stage", icon: Plus },
-      { id: "git.unstage.file", label: "Unstage", icon: Minus },
-      { id: "git.discard.file", label: "Discard Changes", icon: Undo2, danger: true, disabled: !fileTransfers.restore },
+      { id: "git.stage.file", label: "Stage", icon: Plus, disabled: contextState === "full" },
+      { id: "git.unstage.file", label: "Unstage", icon: Minus, disabled: contextState === "empty" },
+      { id: "git.discard.file", label: "Discard Changes", icon: Undo2, danger: true, disabled: contextState === "full" || !fileTransfers.restore },
       { id: "open.diff", label: "Open Diff", icon: FileDiff, separator: true },
       { id: "open.file", label: "Open File", icon: FileText },
     ],
-    [fileTransfers.restore],
+    [contextState, fileTransfers.restore],
   );
 
   const handleFileContextMenu = useCallback(
@@ -395,12 +323,10 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     async (path: string) => {
       const result = await executeCommand("git.discard.file", commandContext, path);
       if (result.success) {
-        skipPatchPairEffectRef.current = true;
         refreshStatus();
-        await refreshPatchPair();
       }
     },
-    [commandContext, refreshStatus, refreshPatchPair],
+    [commandContext, refreshStatus],
   );
 
   const handleOpenFile = useCallback((path: string) => { setOpenFilePath(path); }, []);
@@ -429,39 +355,42 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     setPatch(null);
     setPatchError(null);
     setPatchLoading(false);
-    if (!selectedPath || !repo.native_session_id) return;
+    if (!selectedPath || !repo.native_session_id || openFilePath) return;
     setPatchLoading(true);
     const options = { path: selectedPath, native_session_id: repo.native_session_id, signal: controller.signal };
-    const request = fileStates[selectedPath] === "full"
+    const request = stagedOnly
       ? rpc.gitDiffCachedPatch(repo.repo_id, options)
-      : rpc.gitDiffIndexPatch(repo.repo_id, { ...options, include_untracked: statusByPath.get(selectedPath) === "??" });
+      : rpc.gitDiffIndexPatch(repo.repo_id, { ...options, include_untracked: statusByPath?.get(selectedPath) === "??" });
     void request.then(result => { if (!controller.signal.aborted) setPatch(result.patch); })
       .catch((error: unknown) => { if (!controller.signal.aborted) setPatchError(error instanceof Error ? error.message : String(error)); })
       .finally(() => { if (!controller.signal.aborted) setPatchLoading(false); });
     return () => controller.abort();
-  }, [repo.repo_id, repo.native_session_id, selectedPath, statusByPath, fileStates]);
+  }, [repo.repo_id, repo.native_session_id, selectedPath, statusByPath, stagedOnly, openFilePath]);
 
   // Reset selection + patch when the repo changes so we don't show
   // stale content.
   useEffect(() => {
     setSelectedPath(null);
     setPatch(null);
-    setWorkTreePatch("");
-    setCachedPatch("");
+    setSnapshot(null);
+    setOpenFilePath(null);
+    setMultiSelected(new Set());
+    lastClickedRef.current = null;
   }, [repo.repo_id]);
 
   const selectFile = useCallback(
-    (path: string) => {
+    (path: string, staged = false) => {
+      setPreferStaged(staged);
       setSelectedPath(path);
       // Clear "open file" mode when switching to diff view
       setOpenFilePath(null);
       setOpenFileContent(null);
       // For new untracked files, automatically show full file content
       // since there's no meaningful diff to display.
-      const code = statusByPath.get(path) ?? "";
-      if (code === "??") setOpenFilePath(path);
+      const code = statusByPath?.get(path) ?? "";
+      if (code === "??" && !staged) setOpenFilePath(path);
     },
-    [statusByPath, repo.repo_id],
+    [statusByPath],
   );
 
   // Double-click opens the full diff in the editor-area tab strip
@@ -475,7 +404,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   );
 
   // Handle context menu item selection — route through CommandRegistry.
-  // Await the result and refresh status + patches so the file list
+  // Await the result and refresh status so the file list
   // updates after stage/unstage/discard.
   const handleContextMenuSelect = useCallback(
     async (actionId: string) => {
@@ -497,15 +426,13 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
 
       const result = await executeCommand(actionId, commandContext, targetPath);
       if (result.success) {
-        skipPatchPairEffectRef.current = true;
         refreshStatus();
-        await refreshPatchPair();
       }
     },
-    [commandContext, contextMenu, refreshStatus, refreshPatchPair, selectFile, onOpenDiff, handleOpenFile],
+    [commandContext, contextMenu, refreshStatus, selectFile, onOpenDiff, handleOpenFile],
   );
 
-  // Wrap a staging RPC: on success refresh the patch + status. On
+  // Wrap a staging RPC: on success refresh the status. On
   // StaleHunk error, auto-refetch and tell the user. Everything
   // else surfaces as a toast with the raw message.
   const runStagingOp = useCallback(
@@ -513,20 +440,14 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
       try {
         await op();
         if (successToast) setToast({ kind: "info", text: successToast });
-        // Suppress the entries-triggered refreshPatchPair since we
-        // call it explicitly here — avoids a redundant RPC round-trip.
-        skipPatchPairEffectRef.current = true;
         refreshStatus();
-        await refreshPatchPair();
       } catch (e) {
         if (isStaleHunkError(e)) {
           setToast({
             kind: "info",
             text: "File changed on disk — refreshing diff.",
           });
-          skipPatchPairEffectRef.current = true;
           refreshStatus();
-          await refreshPatchPair();
           return;
         }
         setToast({
@@ -535,7 +456,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
         });
       }
     },
-    [refreshStatus, refreshPatchPair],
+    [refreshStatus],
   );
 
   // Toast auto-dismiss (4 s) — simple enough that dragging in a
@@ -651,11 +572,6 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     [requestDiscard],
   );
 
-  const onDiscardFile = useCallback(
-    ({ path }: { path: string }) => { void handleDiscardFileByPath(path); },
-    [handleDiscardFileByPath],
-  );
-
   // Whole-file actions use Git paths; pointer/binary contents are not text
   // hunks. Inline text selections keep their separate anchor validation.
   const onToggleFile = useCallback(
@@ -688,7 +604,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
 
   /** Handle file selection with modifier key support for multi-select. */
   const handleFileSelect = useCallback(
-    (path: string, e: React.MouseEvent) => {
+    (path: string, e: React.MouseEvent, zone: "working" | "staged") => {
       if (e.metaKey || e.ctrlKey) {
         // Toggle individual file in multi-selection
         setMultiSelected((prev) => {
@@ -699,7 +615,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
         });
       } else if (e.shiftKey && lastClickedRef.current && entries) {
         // Range select from last clicked to current
-        const paths = entries.map((en) => en.path);
+        const paths = entries.filter(en => fileStates[en.path] !== (zone === "staged" ? "empty" : "full")).map(en => en.path);
         const lastIdx = paths.indexOf(lastClickedRef.current);
         const curIdx = paths.indexOf(path);
         if (lastIdx !== -1 && curIdx !== -1) {
@@ -708,32 +624,12 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
           setMultiSelected(range);
         }
       } else {
-        // Normal click — clear multi-select, set single selection
         setMultiSelected(new Set());
-        setSelectedPath(path);
-        // Clear open-file mode
-        setOpenFilePath(null);
-        setOpenFileContent(null);
-        // For new untracked files, automatically show full file content
-        const code = statusByPath.get(path) ?? "";
-        if (code === "??") {
-          void (async () => {
-            setOpenFilePath(path);
-            setOpenFileLoading(true);
-            try {
-              const result = await rpc.readText(repo.repo_id, path);
-              setOpenFileContent(result.text);
-            } catch {
-              // Fall through
-            } finally {
-              setOpenFileLoading(false);
-            }
-          })();
-        }
+        selectFile(path, zone === "staged");
       }
       lastClickedRef.current = path;
     },
-    [entries, statusByPath, repo.repo_id],
+    [entries, fileStates, selectFile],
   );
 
   const clearMultiSelect = useCallback(() => {
@@ -746,16 +642,14 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     setBatchBusy(true);
     try {
       await rpc.gitAddPaths(repo.repo_id, [...multiSelected]);
-      skipPatchPairEffectRef.current = true;
       refreshStatus();
-      await refreshPatchPair();
       setMultiSelected(new Set());
     } catch (e) {
       setToast({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
       setBatchBusy(false);
     }
-  }, [multiSelected, repo.repo_id, refreshStatus, refreshPatchPair]);
+  }, [multiSelected, repo.repo_id, refreshStatus]);
 
   /** Batch unstage all multi-selected files. */
   const batchUnstage = useCallback(async () => {
@@ -763,16 +657,14 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     setBatchBusy(true);
     try {
       await rpc.gitResetPaths(repo.repo_id, [...multiSelected]);
-      skipPatchPairEffectRef.current = true;
       refreshStatus();
-      await refreshPatchPair();
       setMultiSelected(new Set());
     } catch (e) {
       setToast({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
       setBatchBusy(false);
     }
-  }, [multiSelected, repo.repo_id, refreshStatus, refreshPatchPair]);
+  }, [multiSelected, repo.repo_id, refreshStatus]);
 
   /** Batch discard all multi-selected files. */
   const batchDiscard = useCallback(async () => {
@@ -780,21 +672,22 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     setBatchBusy(true);
     try {
       if ((await fileTransfers.restore([...multiSelected])) === null) return;
-      skipPatchPairEffectRef.current = true;
       refreshStatus();
-      await refreshPatchPair();
       setMultiSelected(new Set());
     } catch (e) {
       setToast({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
       setBatchBusy(false);
     }
-  }, [multiSelected, fileTransfers, refreshStatus, refreshPatchPair]);
+  }, [multiSelected, fileTransfers, refreshStatus]);
 
   // Keyboard shortcuts for batch operations
   useEffect(() => {
-    if (multiSelected.size < 2) return;
+    if (multiSelected.size < 2 || batchBusy || mode !== "zones") return;
     const handler = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
+          (e.target instanceof HTMLElement && (e.target.isContentEditable ||
+            e.target.closest('input, textarea, select, [role="textbox"], [role="dialog"], [role="alertdialog"]')))) return;
       if (e.key === "Escape") {
         clearMultiSelect();
         e.preventDefault();
@@ -811,7 +704,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [multiSelected.size, clearMultiSelect, batchStage, batchUnstage, batchDiscard]);
+  }, [multiSelected.size, batchBusy, mode, clearMultiSelect, batchStage, batchUnstage, batchDiscard]);
 
   // Summary counts at the top — mirrors the VS Code SCM view.
   const summary = useMemo(() => {
@@ -842,9 +735,6 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
     [sessionScrollRef],
   );
 
-  const selectedStatus = selectedPath ? (statusByPath.get(selectedPath) ?? "") : "";
-  const canUnstage = hasStagedChanges(selectedStatus);
-
   const onSplitResize = useCallback((size: number) => {
     if (size >= 12 && size <= 80) {
       localStorage.setItem(LS_CHANGES_SPLIT, String(size));
@@ -854,29 +744,10 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
   const onCommitSuccess = useCallback(
     (sha: string) => {
       refreshStatus();
-      void refreshPatchPair();
       onCommit?.(sha);
     },
-    [refreshStatus, refreshPatchPair, onCommit],
+    [refreshStatus, onCommit],
   );
-
-  // Clean empty state is handled in the JSX below — we can't return
-  // early here because hooks must be called unconditionally.
-
-  // Show clean empty state when there are no changes.
-  if (!loading && entries && entries.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <div className="text-center">
-          <div className="mb-2 text-2xl text-success">✓</div>
-          <div className="text-sm text-foreground">Working tree is clean</div>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            No uncommitted changes
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -891,7 +762,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
               type="single"
               value={mode}
               onValueChange={(value) => {
-                if (value) setMode(value as typeof mode);
+                if (value) { clearMultiSelect(); setMode(value as typeof mode); }
               }}
               aria-label="View mode"
               className="gap-0 overflow-hidden rounded border border-border"
@@ -924,6 +795,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
               type="button"
               className="text-muted-foreground hover:text-foreground"
               onClick={refreshStatus}
+              aria-label="Refresh"
               title="Refresh"
             >
               <RefreshCw size={11} />
@@ -994,14 +866,17 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
                   status…
                 </div>
               )}
+              {snapshot?.hasConflicts && (
+                <div role="alert" className="p-3 text-xs text-warning">Resolve merge conflicts before committing.</div>
+              )}
               {error && (
-                <div className="m-3 rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                <div role="alert" className="m-3 break-words rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
                   {error}
                 </div>
               )}
-              {!loading && entries && entries.length === 0 && (
+              {!loading && !error && entries && entries.length === 0 && (
                 <div className="p-4 text-center text-xs text-muted-foreground">
-                  Working tree is clean.
+                  Working tree is clean
                 </div>
               )}
               {!loading && entries && entries.length > 0 && mode === "zones" && (
@@ -1009,6 +884,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
                   entries={entries}
                   fileStates={fileStates}
                   selectedPath={selectedPath}
+                  stagedOnly={stagedOnly}
                   multiSelected={multiSelected}
                   togglingPaths={togglingPaths}
                   onSelect={handleFileSelect}
@@ -1048,7 +924,11 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
             </div>
             <CommitComposer
               repo={repo}
-              stagedPaths={stagedPaths}
+              stagedCount={stagedPaths.length}
+              wholeFiles={wholeFiles}
+              partialNotebook={partialNotebook}
+              blocked={!!error || !!snapshot?.hasConflicts || batchBusy || togglingPaths.size > 0}
+              onTracked={refreshStatus}
               onCommitSuccess={onCommitSuccess}
             />
           </Panel>
@@ -1069,15 +949,15 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
                 patch={patch}
                 loading={patchLoading}
                 error={patchError}
-                canUnstage={canUnstage}
-                stagedOnly={!!selectedPath && fileStates[selectedPath] === "full"}
+                onSelectSide={selectedPath && selectedState === "partial" ? staged => selectFile(selectedPath, staged) : undefined}
+                stagedOnly={stagedOnly}
                 onStageHunk={onStageHunk}
                 onUnstageHunk={onUnstageHunk}
                 onDiscardHunk={onDiscardHunk}
-                onDiscardLine={onDiscardLine}
-                onStageFile={({ path }) => onToggleFile(path, "stage")}
-                onUnstageFile={({ path }) => onToggleFile(path, "unstage")}
-                onDiscardFile={fileTransfers.restore && selectedPath && fileStates[selectedPath] !== "full" ? onDiscardFile : undefined}
+                onDiscardLine={stagedOnly ? undefined : onDiscardLine}
+                onStageFile={path => onToggleFile(path, "stage")}
+                onUnstageFile={path => onToggleFile(path, "unstage")}
+                onDiscardFile={fileTransfers.restore && selectedPath && !stagedOnly ? handleDiscardFileByPath : undefined}
                 toast={toast}
                 onDismissToast={() => setToast(null)}
               />
@@ -1417,7 +1297,7 @@ interface PatchPaneProps {
   patch: string | null;
   loading: boolean;
   error: string | null;
-  canUnstage: boolean;
+  onSelectSide?: (staged: boolean) => void;
   stagedOnly: boolean;
   onStageHunk: Parameters<typeof InlinePatchDiff>[0]["onStageHunk"];
   onUnstageHunk: Parameters<typeof InlinePatchDiff>[0]["onUnstageHunk"];
@@ -1520,7 +1400,7 @@ function PatchPane({
   patch,
   loading,
   error,
-  canUnstage,
+  onSelectSide,
   stagedOnly,
   onStageHunk,
   onUnstageHunk,
@@ -1535,12 +1415,16 @@ function PatchPane({
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-background">
       <div className="flex shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[11px] text-muted-foreground">
-        <span className="font-mono text-foreground">
+        <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={selectedPath ?? undefined}>
           {selectedPath ?? "No file selected"}
         </span>
-        <span className="ml-auto">
-          {stagedOnly ? "Index vs HEAD" : "Working tree vs Index"}
-        </span>
+        {onSelectSide ? (
+          <ToggleGroup type="single" aria-label="Diff side" value={stagedOnly ? "staged" : "working"}
+            onValueChange={value => { if (value) onSelectSide(value === "staged"); }}>
+            <ToggleGroupItem value="working" className="h-7 px-2 text-xs">Unstaged</ToggleGroupItem>
+            <ToggleGroupItem value="staged" className="h-7 px-2 text-xs">Staged</ToggleGroupItem>
+          </ToggleGroup>
+        ) : selectedPath && <span>{stagedOnly ? "Index vs HEAD" : "Working tree vs Index"}</span>}
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
         {!selectedPath && (
@@ -1567,11 +1451,11 @@ function PatchPane({
         {selectedPath && !loading && !error && patch != null && patch.trim().length > 0 && (
           <InlinePatchDiff
             patch={patch}
-            canUnstage={canUnstage}
+            staged={stagedOnly}
             onStageHunk={onStageHunk}
             onUnstageHunk={onUnstageHunk}
             onDiscardHunk={onDiscardHunk}
-            onDiscardLine={onDiscardLine}
+            onDiscardLine={stagedOnly ? undefined : onDiscardLine}
             onStageFile={onStageFile}
             onUnstageFile={onUnstageFile}
             onDiscardFile={onDiscardFile}
