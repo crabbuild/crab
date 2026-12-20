@@ -746,3 +746,27 @@ async fn direct_git_pins_exclude_sweeps_and_handoffs_until_the_last_release() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_direct_push_invalidates_paused_gc_but_read_only_resumption_does_not() {
+    let store = memory_store();
+    let seal = || async {
+        let lease = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+            .await
+            .unwrap();
+        let history = lease.writer_epoch().unwrap();
+        lease.release().await.unwrap();
+        history
+    };
+    let before = seal().await;
+    assert_eq!(seal().await, before);
+    let pin = || DirectGitPin::acquire(&store, "repo", ".crab");
+    let (a, b) = tokio::try_join!(pin(), pin()).unwrap();
+    a.unwrap().release().await.unwrap();
+    b.unwrap().release().await.unwrap();
+    let after = seal().await;
+    assert_ne!(after, before);
+    assert_eq!(seal().await, after);
+    pin().await.unwrap().unwrap().release().await.unwrap();
+    assert_ne!(seal().await, after);
+}

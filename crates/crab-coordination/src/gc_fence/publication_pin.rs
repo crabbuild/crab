@@ -164,24 +164,54 @@ impl DirectGitPin {
         create_strict(store, &pin.key, Bytes::new())
             .await
             .map_err(|source| store_error(pin.key.as_ref(), source))?;
-        let admission = match load_control(store, &path).await {
-            Ok((control, _)) if control.ready && control.sweep.is_none() => control
-                .publication
-                .as_ref()
-                .map_or(Ok(()), |root| root.require(global))
-                .map(|()| pin.live()),
-            Ok(_)
-            | Err(CoordinationError::ObjectStore {
-                source: object_store::Error::NotFound { .. },
-                ..
-            }) => Ok(false),
-            Err(error) => Err(error),
-        };
+        let admission = pin.admit(&path, global).await;
         if matches!(admission, Ok(true)) {
             return Ok(Some(pin));
         }
         pin.release().await?;
         admission.map(|_| None)
+    }
+
+    async fn admit(&self, path: &str, global: &str) -> Result<bool> {
+        for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
+            let (mut control, version) = match load_control(&self.store, path).await {
+                Ok(pair) => pair,
+                Err(CoordinationError::ObjectStore {
+                    source: object_store::Error::NotFound { .. },
+                    ..
+                }) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if !control.ready || control.sweep.is_some() {
+                return Ok(false);
+            }
+            if let Some(root) = &control.publication {
+                root.require(global)?;
+            }
+            if control.epoch == u64::MAX || control.slot_limit() < 2 {
+                return Err(malformed(path, "fence history exhausted"));
+            }
+            if control.direct_epoch == control.epoch {
+                return Ok(self.live());
+            }
+            // Pin removal must not hide a push from a paused GC journal.
+            // One CAS invalidates every plan sealed before this open interval.
+            // A competing gate or writer requires a fresh authority check.
+            control.direct_epoch = control.epoch;
+            match update(
+                &self.store,
+                &Path::from(path),
+                encode(path, &control)?,
+                version,
+            )
+            .await
+            {
+                Ok(_) => return Ok(self.live()),
+                Err(error) if conditional_conflict(&error) => continue,
+                Err(source) => return Err(store_error(path, source)),
+            }
+        }
+        Err(conflict(path))
     }
 
     /// Bound admission from before creation, including a delayed PUT response.

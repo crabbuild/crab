@@ -42,6 +42,13 @@ pub use upgrade::upgrade_gc_fence;
 pub struct GcWriterEpoch {
     pub incarnation: String,
     pub epoch: u64,
+    /// Latest destructive sweep crossed by a direct Git writer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub direct_epoch: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Read-only observation used to register a captured root against destructive GC.
@@ -129,6 +136,7 @@ enum Claim {
     Sweep {
         epoch: u64,
         writer_epoch: u64,
+        direct_epoch: u64,
         acquisition: String,
     },
 }
@@ -370,7 +378,12 @@ impl GcFenceLease {
     ///
     /// Writer claims have no complete domain history and return an error.
     pub fn writer_epoch(&self) -> Result<GcWriterEpoch> {
-        let Claim::Sweep { writer_epoch, .. } = self.inner.claim else {
+        let Claim::Sweep {
+            writer_epoch,
+            direct_epoch,
+            ..
+        } = self.inner.claim
+        else {
             return Err(CoordinationError::Configuration {
                 key: self.inner.domain.clone(),
                 origin: "writer history requires an exclusive sweep lease".to_owned(),
@@ -379,6 +392,7 @@ impl GcFenceLease {
         Ok(GcWriterEpoch {
             incarnation: self.inner.incarnation.clone(),
             epoch: writer_epoch,
+            direct_epoch,
         })
     }
 

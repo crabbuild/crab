@@ -136,6 +136,7 @@ pub async fn open_root(router: &StoreLayout<Store>) -> Result<RootSnapshot> {
 #[must_use]
 pub struct PinnedGitRoot {
     pin: crab_coordination::DirectGitPin,
+    uncertain: std::sync::atomic::AtomicBool,
     layout: StoreLayout<Store>,
     root: RootSnapshot,
 }
@@ -153,7 +154,12 @@ impl PinnedGitRoot {
             return Ok(None);
         };
         match open_root(&layout).await {
-            Ok(root) => Ok(Some(Self { pin, layout, root })),
+            Ok(root) => Ok(Some(Self {
+                pin,
+                layout,
+                root,
+                uncertain: false.into(),
+            })),
             Err(error) => {
                 pin.release().await?;
                 Err(error)
@@ -192,7 +198,16 @@ impl PinnedGitRoot {
         if !self.live() {
             return Err(WriteError::Cancelled);
         }
-        commit_single_ref(&self.layout, head).await?;
+        // A lost CAS response may leave a delayed write in flight. Preserve
+        // its pin through quarantine instead of reopening the handoff gate.
+        self.uncertain
+            .store(true, std::sync::atomic::Ordering::Release);
+        let result = commit_single_ref(&self.layout, head).await;
+        if !matches!(result, Err(WriteError::CapsuleCommitUncertain { .. })) {
+            self.uncertain
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        result?;
         if !self.live() {
             verify_ref_epoch(&self.layout, &base).await?;
         }
@@ -201,6 +216,9 @@ impl PinnedGitRoot {
 
     /// Release after draining the visibility write, even on rejection.
     pub async fn release(self) -> Result<()> {
+        if self.uncertain.into_inner() {
+            return Ok(());
+        }
         Ok(self.pin.release().await?)
     }
 }

@@ -130,6 +130,7 @@ async fn finish(
         Claim::Sweep {
             epoch: control.epoch,
             writer_epoch: control.writer_epoch,
+            direct_epoch: control.direct_epoch,
             acquisition: acquisition.clone(),
         },
     );
@@ -148,6 +149,7 @@ async fn finish(
     inner.claim = Claim::Sweep {
         epoch: control.epoch,
         writer_epoch,
+        direct_epoch: control.direct_epoch,
         acquisition,
     };
     Ok(lease)

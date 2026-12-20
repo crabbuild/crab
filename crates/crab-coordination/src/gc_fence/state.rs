@@ -49,6 +49,9 @@ pub(super) struct Control {
     pub incarnation: String,
     pub epoch: u64,
     pub writer_epoch: u64,
+    // A direct writer invalidates all older sealed plans once per sweep.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub direct_epoch: u64,
     pub ready: bool,
     #[serde(deserialize_with = "required_option")]
     pub sweep: Option<Holder>,
@@ -77,6 +80,7 @@ impl Control {
             incarnation: uuid::Uuid::now_v7().to_string(),
             epoch: 0,
             writer_epoch: 0,
+            direct_epoch: 0,
             ready: false,
             sweep: None,
             acquisition: None,
@@ -88,6 +92,9 @@ impl Control {
         validate_identity(path, self.schema_version, &self.incarnation)?;
         if let Some(root) = &self.publication {
             root.validate(path)?;
+        }
+        if self.direct_epoch > self.epoch {
+            return Err(malformed(path, "direct writer epoch exceeds sweep history"));
         }
         if !self.ready && self.sweep.is_some() {
             return Err(malformed(path, "uninitialized fence has a sweep holder"));
