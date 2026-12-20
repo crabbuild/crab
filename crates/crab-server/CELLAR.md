@@ -306,9 +306,11 @@ enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
 Provision capacity for one `compute-2` sandbox (2 vCPUs, 4 GiB)
 plus the host, daemon and server. Run `cells capacity --json` with the
-executor configured. The 4 GiB reservation must leave at least 512 MiB
-below Cellar's 80% watermark. Check effective memory after cgroup and VM
-limits. This is an admission floor. Provision additional space for load.
+executor configured. The 4 GiB reservation must leave at least 1 GiB
+below Cellar's 80% watermark. Check for 6,400 MiB of effective memory
+after cgroup and VM limits and at least 25 resident Cell slots after
+descriptor limits. The catalog, repository and sandbox compete for
+these slots during a run. Provision additional space for load.
 Startup checks the Docker CPU count and registered `runsc` overlay before
 accepting work. Recheck the registration after a Docker or host restart.
 Cellar reserves one output spool per host slot. Unread output can

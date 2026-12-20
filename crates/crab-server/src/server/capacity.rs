@@ -160,18 +160,24 @@ impl CellCapacityReport {
             let pressure =
                 cellar::sdk::PressureConfig::from_limits(Some(resources.memory_bytes), None);
             // Cellar charges the full container reservation while the job
-            // runs. Leave the minimum Cell budget below its high watermark.
-            if pressure
-                .high_bytes
-                .is_none_or(|high| high < reserved + 512 * MIB)
-            {
+            // runs. Keep the server's 1 GiB minimum below its high watermark.
+            if pressure.high_bytes.is_none_or(|high| high < reserved + GIB) {
                 return Err(crate::Error::Config(
-                    "Actions requires 4 GiB for compute-2 plus 512 MiB below the Cellar memory watermark",
+                    "Actions requires 4 GiB for compute-2 plus 1 GiB below the Cellar memory watermark",
                 ));
             }
             server.memory_bytes -= reserved;
         }
         let mut admission = CellRuntimeBudget::from_resources(server)?;
+        // A catalog read touches rows 0..=ROW_SHARDS. Leave room for the
+        // three indexes, Directory, package catalog, Repository, run and
+        // sandbox. Evicting the sandbox during polling stops its container.
+        let rows = usize::from(crate::cells::catalog::transaction::ROW_SHARDS) + 1;
+        if actions && admission.max_active_cells < rows + 3 + 5 {
+            return Err(crate::Error::Config(
+                "Actions requires more resident Cells for catalog reads and execution. Check memory and open file limits",
+            ));
+        }
         // Cellar adds reservations to measured usage itself. Applying its
         // thresholds to the smaller server budget would count them twice.
         admission.memory_limit_bytes = resources.memory_bytes;

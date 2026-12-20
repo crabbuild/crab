@@ -215,12 +215,14 @@ class ReleaseCatalog(unittest.TestCase):
     def test_install_checks_daemon_platform_and_each_loaded_identity(self):
         stages = {"runner.tar": io.BytesIO(), "fence.tar": io.BytesIO()}
         runsc = '{"runsc":{"runtimeArgs":["--overlay2=root:self,size=134217728"]}}'
-        ready = f"2 {6 << 30} {runsc}"
+        minimum = 6400 << 20
+        ready = f"2 {minimum} {runsc}"
         for results, loads in [
             (["linux/amd64"], 0),
-            (["linux/arm64", f"1 {6 << 30} {runsc}"], 0),
+            (["linux/arm64", f"1 {minimum} {runsc}"], 0),
             (["linux/arm64", f"2 {4 << 30} {runsc}"], 0),
-            (["linux/arm64", f"2 {6 << 30} {{}}"], 0),
+            (["linux/arm64", f"2 {minimum - 1} {runsc}"], 0),
+            (["linux/arm64", f"2 {minimum} {{}}"], 0),
             (["linux/arm64", ready, "wrong"], 1),
             (["linux/arm64", ready, self.fence, "wrong"], 2),
         ]:

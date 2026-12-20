@@ -167,7 +167,7 @@ def install(socket, stages, catalog):
                                                     text=True).split(maxsplit=2)
     # Cellar 0.2.4 adds the compute-2 reservation when comparing the
     # working set with its high watermark. Match server admission here.
-    require(int(cpus) >= 2 and int(memory) // 5 * 4 >= 4608 * 1024**2,
+    require(int(cpus) >= 2 and int(memory) // 5 * 4 >= 5 * 1024**3,
             "insufficient Docker capacity for compute-2 plus server headroom")
     args = json.loads(runtimes).get("runsc", {}).get("runtimeArgs") or []
     require([arg for arg in args if arg.startswith("--overlay")] == ["--overlay2=root:self,size=134217728"],

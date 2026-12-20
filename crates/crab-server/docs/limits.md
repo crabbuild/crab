@@ -10,7 +10,11 @@ Crab reserves 4 GiB for the sandbox before sizing resident Cells, Git
 caches, Hub writes, dataset projections and Iceberg queries. The reported
 memory limit still describes the host or cgroup. Cellar includes the
 container reservation in its pressure measurements. Admission fails if
-less than 512 MiB remains below the high watermark after that charge.
+less than 1 GiB remains below the high watermark after that charge or
+fewer than 25 resident Cells fit. One catalog read touches 17 row
+partitions. The other slots cover three catalog indexes, the directory,
+package registry, repository, run and sandbox. Larger workloads may
+still evict running sandboxes. Check capacity under representative load.
 
 ## Locate the limit for a file
 
