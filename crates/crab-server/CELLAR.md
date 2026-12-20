@@ -185,12 +185,49 @@ A skipped step returns null. This read changes no state and grants no
 execution authority. The executor must check the Repository lease before
 dispatch, including while revocation is in transit to ActionRun.
 
+### Private Actions runners
+
+**Qualification only.** On Cellar 0.2.4, losing a running peer can
+leave the API holding a sandbox in `deleting` indefinitely. Keep the
+claim until the original deletion is proven. Require a passing
+[runner restart trial](../../crab/docs/architecture/crab-actions-runner.md#private-runner-qualification)
+before deploying separate roles.
+
+Use only trusted fleet members. The runner is a privileged Cellar peer
+with access to repository data and the executor signing key. Jobs run
+inside its sandbox. Keep the peer listener private and require mTLS.
+Keep the engine socket off the remote API host and out of every job.
+
+| Command | `cells.actions_executor.placement` | Listeners and execution |
+| --- | --- | --- |
+| `serve` | `"remote"` | Public application and private management. Routes through Cellar without local sandbox capacity. |
+| `runner` | `"local"` | Private management and peer traffic only. Provides one sandbox slot. |
+| `serve` | `"local"` | Combined server and executor. Requires a qualified engine. |
+
+1. Complete [enrollment](#actions-executor-enrollment) on both peers.
+   Use the same storage root, signed documents and executor identity.
+   Give each peer its own `cells.data_dir`, `management_listen` and
+   `cells.peer_advertise`. Install images only on local executors.
+2. Set `placement = "remote"` inside the API's `[cells.actions_executor]`
+   table. Set `placement = "local"` on the runner. Local is the default.
+   The runner reads the standard server config but leaves `listen`
+   unbound. Omit S3, S3 gateway and Hugging Face listener settings.
+3. Start `crab-server --config runner.toml runner` on the executor.
+   Run `crab-server --config runner.toml healthcheck` there to check
+   readiness. Add `--liveness` to check the native runtime separately.
+   Readiness alone cannot prove that capacity is available.
+4. Start `crab-server --config api.toml serve` on the API host.
+   Submit an approved workflow. Verify the expected job logs and
+   terminal result, then check that `executor_jobs` is empty. Check
+   [capacity](docs/limits.md#resource-and-lifecycle-limits) on each peer.
+
 ### Actions executor enrollment
 
 Omit `cells.actions_executor` to disable execution. The first profile is
 for operator-reviewed, non-secret jobs on dedicated Linux hosts.
-It requires a local Docker socket, runsc with the qualified 128 MiB root
-overlay, a pinned unprivileged runner image and the Cellar fence image.
+A peer providing capacity needs a local Docker socket, runsc with the
+qualified 128 MiB root overlay, a pinned unprivileged runner image and
+the Cellar fence image.
 Before enabling the executor, [verify both OCI archives and the action
 inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
 with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
@@ -286,9 +323,9 @@ or removing the profile. Never give a job the Docker socket or host keys.
    to the independent 64-digit hex public key and `server_source` to the
    deployed build's 40-digit lowercase Git commit from trusted build records.
    Keep the release and issuer private keys offline. Startup checks both
-   signatures, three distinct keys, the approval and catalog bindings, and
-   the local Docker image IDs, OS and architecture. The operator must
-   verify that the installed binary matches the configured source.
+   signatures, three distinct keys and the approval and catalog bindings.
+   Local executors also check Docker image IDs, OS and architecture.
+   Verify that the installed binary matches the configured source.
    Expired approvals cannot admit new work.
 4. Push a new commit to the approved branch or, for manual execution,
    submit with a new submission ID. Check `run.enrollment` for the SHA-256
@@ -304,7 +341,7 @@ The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
-Provision capacity for one `compute-2` sandbox (2 vCPUs, 4 GiB)
+On each local executor provision one `compute-2` sandbox (2 vCPUs, 4 GiB)
 plus the host, daemon and server. Run `cells capacity --json` with the
 executor configured. The 4 GiB reservation must leave at least 1 GiB
 below Cellar's 80% watermark. Check for 6,400 MiB of effective memory

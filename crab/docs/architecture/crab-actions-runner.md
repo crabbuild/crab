@@ -198,7 +198,8 @@ host-authenticated, target-bound control; a caller-supplied run UUID is no grant
 
 ### Process topology
 
-Use the existing `crab-server` executable with a proposed `runner` subcommand.
+Use the [private runner](../../../crates/crab-server/CELLAR.md#private-actions-runners)
+through the `crab-server runner` subcommand.
 It starts a Cellar execution node and private health/peer transport, without
 public repository routes. Share native application registration and product
 contracts with the serving process. Avoid a second package or a public runner
@@ -208,7 +209,7 @@ Serving nodes admit orchestration and repository operations without an engine
 socket. Runner nodes declare the execution class, approved image/runtime and
 hard engine capacity. Phase 0 must prove Cellar class/capacity routing prevents
 execution landing on a serving node and still routes cleanup to full nodes.
-The CLI command, class names and file locations here are proposed interfaces.
+The combined server and executor remain available for single-host trials.
 
 A runner is an operator-enrolled Cellar fleet member, using the existing mTLS
 peer boundary. This design initially serves one operator trust domain. A fleet
@@ -2472,6 +2473,32 @@ and a separate 300-descriptor trial. These limits apply to the server
 process. The Docker daemon ran outside its cgroup. These results do
 not establish survival under contention or cross-host recovery.
 
+#### Private runner qualification
+
+Append one option below to the [signed process trial](#signed-media-through-process-restart)
+on a disposable Linux VM. Use a fresh bucket per trial. The harness
+requires `unshare`, `mount` and permission to make a private mount
+namespace. It hides the Docker socket from the API and leaves the
+public port occupied while starting the private runner. Both peers use
+the same signed approval and separate local directories.
+
+| Option | Required observation | Linux ARM64, Cellar 0.2.4, `981ae4f886a` |
+| --- | --- | --- |
+| `--split late` | Keep one claim for eight seconds with no runner or starts. Start the runner and finish both jobs. | Passed twice in 95.0 and 92.3 seconds |
+| `--split cancel` | Cancel a running job over HTTP, prove cleanup, then admit a new dispatch. | Passed in 102.4 seconds |
+| `--split restart` | Kill the runner during the first job. Keep the API up, wait for lease expiry, restart the runner and require cancellation, cleanup and another dispatch. | Failed the 120-second terminal check |
+
+The successful trials replayed the same 300,206-byte ZIP and six log
+pages after restart. The API reported 75 resident slots at 6,400 MiB.
+The combined profile reported 27 and passed in 95.2 seconds. These
+trials used test-signed media on one VM.
+
+After runner loss the guard stopped the original workload. The API
+acquired the child at epoch 2 and retained its record in `deleting`
+without an Engine. A missing container cannot prove retirement. Keep
+split deployment closed until a qualified Cellar release routes recovery
+to eligible peers and the restart trial passes without replaying a start.
+
 #### Runtime outage and worker loss
 
 Use the same process test on a dedicated disposable VM. The runtime
@@ -3133,7 +3160,8 @@ generation cannot stand in for the original target. A failed cleanup
 retains a retry. The [enrolled server](#signed-media-through-process-restart)
 opens children from signed assignments and stores bounded redacted
 [job logs](../../../crates/crab-server/docs/checks.md#execution-logs).
-The independently deployable runner role, production release trust and
+The [private runner](#private-runner-qualification) can join after
+dispatch. Recovery after runner loss, production release trust and
 larger object-backed logs remain open.
 
 With the shared driver, both planned handoff and abrupt API VM loss

@@ -2,7 +2,7 @@
 """Exercise installed Actions media and a server binary on a disposable Linux host."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -34,10 +34,11 @@ DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 
 
 def ports():
-    with socket.socket() as public, socket.socket() as private:
-        for listener in (public, private):
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(3)]
+        for listener in listeners:
             listener.bind(("127.0.0.1", 0))
-        return public.getsockname()[1], private.getsockname()[1]
+        return [listener.getsockname()[1] for listener in listeners]
 
 
 def wait_runtime(available):
@@ -93,6 +94,22 @@ def running_job():
             previous = active
         time.sleep(1)
     raise TimeoutError("running sandbox command")
+
+
+def wait_stopped(child):
+    # Wait for the original child to stop before a replacement
+    # process can reconcile the durable reservation.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        running = subprocess.check_output([
+            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "id=" + child,
+        ], text=True, timeout=5)
+        if not running.strip():
+            break
+        time.sleep(0.25)
+    else:
+        raise TimeoutError("sandbox still running after server exit")
+    print("Sandbox stopped before restart", flush=True)
 
 
 def boot_id():
@@ -200,7 +217,7 @@ def qualify(args, root, log):
             networks = (set(state["networks"]) - {state["bridge"]}) | {bridge}
         public = int(state["port"])
     else:
-        public, private = ports()
+        public, private, runner_port = ports()
     origin = f"http://127.0.0.1:{public}"
     server = [binary, "--config", config]
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -217,23 +234,10 @@ def qualify(args, root, log):
             return response.read() if binary else json.load(response)
 
     @contextmanager
-    def serve(*, crash=False, partition=False):
-        process = subprocess.Popen([*server, "serve"], cwd=root, env=storage, stdout=log, stderr=log)
+    def service(command, *, crash=False, partition=False):
+        process = subprocess.Popen(command, cwd=root, env=storage, stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise RuntimeError("server startup failed")
-                try:
-                    listing = request("/api/repos?owner=team&name=project")
-                    break
-                except urllib.error.HTTPError:
-                    raise
-                except urllib.error.URLError:
-                    time.sleep(0.4)
-            else:
-                raise TimeoutError("server startup")
-            yield listing["repositories"][0]["id"]
+            yield process
             if partition:
                 # This exit must precede any termination by the harness.
                 process.wait(timeout=140)
@@ -251,6 +255,50 @@ def qualify(args, root, log):
         expected = 75 if partition else -signal.SIGKILL if crash else 0
         if code != expected:
             raise RuntimeError(f"expected server exit {expected}, got {code}")
+
+    @contextmanager
+    def serve(*, crash=False, partition=False):
+        command = [*server, "serve"]
+        if args.split:
+            # Mask only this process's socket. Private propagation keeps the
+            # host daemon accessible to the independent runner and observer.
+            command = [
+                "unshare", "--mount", "--propagation", "private", "--", "sh", "-ec",
+                'mount --bind /dev/null /var/run/docker.sock; test ! -S /var/run/docker.sock; exec "$@"',
+                "sh", *command,
+            ]
+        with service(command, crash=crash, partition=partition) as process:
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError("server startup failed")
+                try:
+                    listing = request("/api/repos?owner=team&name=project")
+                    break
+                except urllib.error.HTTPError:
+                    raise
+                except urllib.error.URLError:
+                    time.sleep(0.4)
+            else:
+                raise TimeoutError("server startup")
+            yield listing["repositories"][0]["id"]
+
+    def start_runner(peers, *, crash=False):
+        command = [binary, "--config", root / "runner.toml"]
+        process = peers.enter_context(service([*command, "runner"], crash=crash))
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("private runner exited")
+            try:
+                execute(*command, "healthcheck", env=storage)
+                break
+            except subprocess.CalledProcessError:
+                time.sleep(1)
+        else:
+            raise TimeoutError("runner readiness")
+        execute(*command, "healthcheck", "--liveness", env=storage)
+        print("Private runner ready alongside isolated controller", flush=True)
 
     if resuming:
         repo = state["repo"]
@@ -316,6 +364,15 @@ server_source = "{args.source}"
 catalog = {json.dumps(str(media / 'catalog.json'))}
 catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
+    if args.split:
+        # Keep the public address occupied by the controller. The runner
+        # needs only its own peer address and local data directory.
+        runner_cells = root / "runner-cells"
+        runner_cells.mkdir()
+        runner = config.read_text().replace(f"127.0.0.1:{private}", f"127.0.0.1:{runner_port}")
+        (root / "runner.toml").write_text(runner.replace(json.dumps(str(root / "cells")), json.dumps(str(runner_cells))))
+        with config.open("a") as file:
+            file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
     print("Resident Cell limit", report["admission"]["max_active_cells"], flush=True)
 
@@ -391,19 +448,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 events.seek(offset)
                 assert any(b"node_lease_watchdog_fence" in line for line in events)
             print("Node fenced after", round(time.monotonic() - cut, 1), "seconds", flush=True)
-        # Wait for the original child to stop before a replacement
-        # process can reconcile the durable reservation.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            running = subprocess.check_output([
-                *DOCKER, "ps", "--no-trunc", "-q", "--filter", "id=" + child,
-            ], text=True, timeout=5)
-            if not running.strip():
-                break
-            time.sleep(0.25)
-        else:
-            raise TimeoutError("sandbox still running after server exit")
-        print("Sandbox stopped before restart", flush=True)
+        wait_stopped(child)
         if args.storage_partition:
             # Keep the tunnel down beyond the full execution lease even
             # when the node watchdog fences the writer much earlier.
@@ -413,7 +458,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert not storage_online(endpoint)
             wait_storage(endpoint, True)
 
-    with serve() as current:
+    with serve() as current, ExitStack() as peers:
         assert current == repo
         if interrupted or resuming:
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
@@ -427,7 +472,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         body, accepted, detail = dispatch()
         if interrupted or resuming:
             assert detail != previous
-        if args.runtime_outage:
+        if args.runtime_outage or args.split:
             while request(detail).get("executor_jobs") != ["build[0]"]:
                 if time.monotonic() - start > 30:
                     raise TimeoutError("executor claim")
@@ -436,6 +481,26 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             time.sleep(8)
             assert request(detail)["executor_jobs"] == ["build[0]"]
             assert not inventory()[0]
+        if args.split:
+            assert not starts_since(since)
+            print("Controller held the original claim without an engine", flush=True)
+            start_runner(peers, crash=args.split == "restart")
+            if args.split in ("cancel", "restart"):
+                child = running_job()
+                assert request(detail)["executor_jobs"] == ["build[0]"]
+                if args.split == "cancel":
+                    assert request(detail + "/cancel", repo, {}) == 202
+                else:
+                    # Only the runner dies. The API and its claim survive.
+                    peers.close()
+                    wait_stopped(child)
+                    time.sleep(12)  # Let the lost node's ten-second serving lease expire.
+                    start_runner(peers)
+                stopped = terminal(detail, 120)
+                assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+                assert not inventory()[0]
+                print("Split claim released", args.split, flush=True)
+        if args.runtime_outage:
             if args.runtime_outage != "recover":
                 if args.runtime_outage == "cancel":
                     assert request(detail + "/cancel", repo, {}) == 202
@@ -446,12 +511,12 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                     assert time.monotonic() - start >= 60
                 print("Claim released during outage", args.runtime_outage, flush=True)
             wait_runtime(True)
-            if args.runtime_outage != "recover":
-                # A fresh submission must be able to use the one released slot.
-                assert request(WORKFLOW + "/dispatch", repo, body) == accepted
-                previous = detail
-                body, accepted, detail = dispatch()
-                assert detail != previous
+        if args.runtime_outage in ("expire", "cancel") or args.split in ("cancel", "restart"):
+            # A fresh submission must be able to use the one released slot.
+            assert request(WORKFLOW + "/dispatch", repo, body) == accepted
+            previous = detail
+            body, accepted, detail = dispatch()
+            assert detail != previous
         view = terminal(detail, 360)
         assert view["status"] == "success", view["status"]
         assert [job["state"] for job in view["jobs"]] == ["success", "success"]
@@ -463,7 +528,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert sorted(archive.namelist()) == ["data", "sub/note"]
             assert archive.read("data") == bytes(300000) and archive.read("sub/note") == b"artifact"
 
-        if args.cold_replay:
+        if args.cold_replay or args.split:
             pages = logs(detail, view["jobs"])
 
     # Cellar retains both host bridges for restart. Never prune the daemon.
@@ -482,17 +547,18 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         replay = request(detail)
         assert replay["status"] == "success"
         assert request(path, binary=True) == payload
-        if args.cold_replay:
+        if args.cold_replay or args.split:
             assert replay["jobs"] == view["jobs"] and replay["artifacts"] == view["artifacts"]
             assert logs(detail, replay["jobs"]) == pages
-            print("Restored completed jobs and", len(pages), "log pages into empty Cellar storage", flush=True)
+            print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
     assert inventory() == (set(), retained)
     starts = starts_since(since)
     if resuming:
         assert state["child"] not in starts
-    if interrupted:
+    lost_start = interrupted or args.split in ("cancel", "restart")
+    assert len(starts) == len(set(starts)) == 2 + int(lost_start), starts
+    if lost_start:
         assert starts[0] == child
-    assert len(starts) == len(set(starts)) == 2 + int(interrupted), starts
     print("Verified two jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
 
 
@@ -505,6 +571,8 @@ def main():
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
                        help="coordinate a live runsc registration outage on a disposable host")
+    fault.add_argument("--split", choices=("late", "cancel", "restart"),
+                       help="serve without the Docker socket and run a private runner (requires mount namespaces)")
     fault.add_argument("--cold-replay", action="store_true",
                        help="restart a completed workflow with an empty local Cellar directory")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
