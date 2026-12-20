@@ -713,6 +713,9 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
+      termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
+      termReview: typeof import("../services/terminal-worktrees").reviewCheckout;
       termAgentAck: (id: string, owner: string) => Promise<void>;
       termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
@@ -1355,8 +1358,11 @@ export const rpc = {
       { repo_id, ...opts },
     ),
 
-  gitWorktreeRemove: (repo_id: string, path: string, opts: { force?: boolean } = {}) =>
-    call<{ removed: string }>("git_worktree_remove", { repo_id, path, ...opts }),
+  gitWorktreeRemove: (repo_id: string, path: string, opts: { force?: boolean; merged?: import("../services/terminal-worktrees").RemovalTarget } = {}) =>
+    call<{ removed: string }>("git_worktree_remove", { repo_id, path, ...opts }).then(result => {
+      window.dispatchEvent(new CustomEvent("crab:worktree-removed", { detail: { repo_id, path } }));
+      return result;
+    }),
 
   gitWorktreeMove: (repo_id: string, old_path: string, new_path: string) =>
     call<{ old_path: string; new_path: string }>("git_worktree_move", {
@@ -2066,6 +2072,7 @@ export interface ForgeIssue {
 }
 
 export type PullRequestStatus =
+  | "closed"
   | "draft"
   | "open"
   | "approved"

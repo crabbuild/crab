@@ -114,6 +114,8 @@ test("closing a detached terminal leaves its owner live and preserves the main p
   await assert.rejects(once(connect(origin, key), "open"));
   assert.equal((await invoke(child, "native:ready")).value, "before");
   assert.match((await invoke(child, "native:settings", { theme: "dark" })).error, /workspace/);
+  assert.match((await invoke(child, "native:terminal-focus", "test")).error, /workspace/);
+  assert.match((await invoke(child, "native:terminal-reply", 1, { value: {} })).error, /workspace/);
   assert.match((await invoke(child, "crab:term-write", "other", "text")).error, /workspace/);
   const live = once(child, "message");
   server.send("crab:term-data", { id: "test", data: "after" });
@@ -193,7 +195,7 @@ test("helper messages are bound to the calling terminal and only foreground laun
   });
   assert.equal((await post(["receive"], { "x-crab-terminal": "another" })).status, 404);
   assert.equal((await post(["receive"], { Origin: "https://example.invalid" })).status, 404);
-  for (const action of ["run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow"]) {
+  for (const action of ["capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow"]) {
     assert.equal((await post([action, "other"])).status, 404);
   }
   assert.equal((await post(["send", "parent", "x".repeat(8192)])).status, 404);

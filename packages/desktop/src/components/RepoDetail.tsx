@@ -561,7 +561,10 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
         path: string; view: string; target?: string; stage?: string; file?: { size: number; pointer_hash: string | null };
       }>).detail;
       if (path !== repo.path) return;
-      if (view === "workflow") {
+      if (view === "pr" && target && repo.forge_provider) {
+        setSelectedPr(Number(target));
+        setActiveView("pull-requests");
+      } else if (view === "workflow") {
         setStageTarget(stage);
         setWorkflowTarget(target);
         setActiveView("workflows");
@@ -584,7 +587,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     };
     window.addEventListener("crab:terminal-show", show);
     return () => window.removeEventListener("crab:terminal-show", show);
-  }, [activeView, repo.path, repo.is_remote, setActiveView, openFile]);
+  }, [activeView, repo.path, repo.is_remote, repo.forge_provider, setActiveView, openFile]);
 
   // Pinned-at-rev variant used by the commit detail view. The
   // tab's rev is fixed to the supplied sha so future rev changes in

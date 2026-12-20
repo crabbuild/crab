@@ -1,3 +1,4 @@
+import type { SelectedLineRange } from "@pierre/diffs";
 import { rememberSelection } from "../lib/terminal-context";
 import { AskAgent } from "../components/PresetDropdown";
 import { ResizableHandle } from "@/components/ui/resizable";
@@ -951,6 +952,7 @@ export function ChangesView({ repo, onOpenDiff, activeDiffPath, onCommit }: Prop
               />
             ) : (
               <PatchPane
+                repoId={repo.repo_id}
                 selectedPath={selectedPath}
                 patch={patch}
                 loading={patchLoading}
@@ -1299,6 +1301,7 @@ function ChangesTree({
 }
 
 interface PatchPaneProps {
+  repoId: string;
   selectedPath: string | null;
   patch: string | null;
   loading: boolean;
@@ -1402,6 +1405,7 @@ function FileContentPane({
 }
 
 function PatchPane({
+  repoId,
   selectedPath,
   patch,
   loading,
@@ -1418,12 +1422,19 @@ function PatchPane({
   toast,
   onDismissToast,
 }: PatchPaneProps) {
+  const range = useRef<SelectedLineRange | null>(null);
+  const selectLines = useCallback((lines: SelectedLineRange | null) => { range.current = lines; }, []);
+  useEffect(() => { range.current = null; }, [selectedPath, stagedOnly, patch]);
   return (
     <div className="relative flex h-full min-h-0 flex-col bg-background">
       <div className="flex shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[11px] text-muted-foreground">
         <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={selectedPath ?? undefined}>
           {selectedPath ?? "No file selected"}
         </span>
+        {selectedPath && <AskAgent task="diff" prepare={() => rememberSelection(repoId, {
+          diff: { path: selectedPath, comparison: stagedOnly ? "staged" : "unstaged",
+            start: range.current?.start, end: range.current?.end, side: range.current?.side, endSide: range.current?.endSide },
+        })} />}
         {onSelectSide ? (
           <ToggleGroup type="single" aria-label="Diff side" value={stagedOnly ? "staged" : "working"}
             onValueChange={value => { if (value) onSelectSide(value === "staged"); }}>
@@ -1456,6 +1467,7 @@ function PatchPane({
           )}
         {selectedPath && !loading && !error && patch != null && patch.trim().length > 0 && (
           <InlinePatchDiff
+            onLineSelected={selectLines}
             patch={patch}
             staged={stagedOnly}
             onStageHunk={onStageHunk}

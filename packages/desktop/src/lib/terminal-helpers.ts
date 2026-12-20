@@ -10,12 +10,17 @@ import type { ProgramState } from "./terminal-program-status";
 interface Activity {
   lastActivityAt: number;
   activity?: ProgramState;
+  detail?: string;
+  shownDetail?: string;
   shown?: ProgramState | "quiet";
 }
 
 interface Helper extends AgentRun, Activity {
   parent: string;
   ownerPath: string;
+  draft?: string;
+  received?: number;
+  replied?: number;
   wake?: () => void;
   output?: string;
 }
@@ -50,7 +55,7 @@ export class TerminalHelpers {
   private continuing = new Set<string>();
 
   constructor(
-    private readonly changed?: (id: string, state?: ProgramState | "quiet") => void,
+    private readonly changed?: (id: string, state?: ProgramState | "quiet", detail?: string) => void,
     private readonly reportsChanged?: (count: number) => void,
     private readonly notify?: (name: string, full?: boolean) => void,
     private readonly historyChanged?: () => void,
@@ -80,6 +85,7 @@ export class TerminalHelpers {
     queue.push({ from: job.name, text });
     this.inbox.set(job.parent, queue);
     job.reported = true;
+    job.replied = (job.replied ?? 0) + 1;
     this.events(job.parent).send({ type: "report", runId: job.runId, name: job.name, text });
     this.countReports();
     this.notify?.(job.name);
@@ -104,6 +110,8 @@ export class TerminalHelpers {
     this.reportsChanged?.(count);
   }
 
+  name(id: string) { return this.children.get(id)?.name; }
+
   unreadTab() {
     for (const [id, job] of this.children) {
       if (this.inbox.get(job.parent)?.some(message => message.from === job.name)) return id;
@@ -125,11 +133,13 @@ export class TerminalHelpers {
 
   private refresh(id: string, entry: Activity) {
     const state = this.state(entry);
-    if (entry.shown === state) return;
+    const detail = state === "quiet" ? Math.floor((Date.now() - entry.lastActivityAt) / 1000) + "s" : entry.detail;
+    if (entry.shown === state && entry.shownDetail === detail) return;
+    entry.shownDetail = detail;
     entry.shown = state;
     const job = this.children.get(id);
     if (job) this.events(job.parent).send({ type: "activity", runId: job.runId, name: job.name, activity: state });
-    this.changed?.(id, state);
+    this.changed?.(id, state, detail);
   }
 
   checkActivity() {
@@ -137,7 +147,7 @@ export class TerminalHelpers {
   }
 
   finishPreset(id: string, code: number) {
-    if (!this.children.has(id) && this.tracking.delete(id)) this.changed?.(id, code ? "error" : "done");
+    if (!this.children.has(id) && this.tracking.delete(id)) this.changed?.(id, code ? "error" : "done", code ? "Exit " + code : undefined);
   }
 
   private remember(job: Helper) {
@@ -155,21 +165,22 @@ export class TerminalHelpers {
     if (entry.shown === "quiet") this.refresh(id, entry);
   }
 
-  signal(id: string, state?: ProgramState) {
+  signal(id: string, state?: ProgramState, detail?: string) {
     const entry = this.tracking.get(id);
     if (!entry) {
-      if (!this.children.has(id)) this.changed?.(id, state);
+      if (!this.children.has(id)) this.changed?.(id, state, detail);
       return;
     }
     entry.activity = state;
+    entry.detail = detail;
     this.refresh(id, entry);
   }
 
   private describe(job: Helper) {
     const unread = this.inbox.get(job.parent)?.filter(message => message.from === job.name).length ?? 0;
     const running = job.exitCode === undefined;
-    return { ...record(job), state: running ? "running" : "exited", unread,
-      lastActivityAt: job.lastActivityAt, activity: running ? this.state(job) : undefined } as const;
+    return { ...record(job), state: running ? "running" : "exited", unread, draft: !!job.draft,
+      lastActivityAt: job.lastActivityAt, detail: running ? job.shownDetail : undefined, activity: running ? this.state(job) : undefined } as const;
   }
 
   // The user can review every run. CLI callers see only their own live
@@ -189,6 +200,10 @@ export class TerminalHelpers {
     return this.tracking.has(id) && this.children.has(id);
   }
 
+  draft(parent: string, runId: string) {
+    return [...this.children.values()].find(job => job.parent === parent && job.runId === runId)?.draft;
+  }
+
   owns(id: string) {
     return this.children.has(id);
   }
@@ -205,6 +220,15 @@ export class TerminalHelpers {
       return { signal: name };
     }
     const selectedParent = !self && owner.foreground();
+    if (action === "capabilities" && name === "--json" && args.length === 2 && selectedParent) {
+      const [agents, caps, mode] = await Promise.all([window.crab.termAgentList(),
+        window.crab.getCapabilities(owner.repoId), window.crab.getPtyMode()]);
+      return { version: 1, agents: agents.filter(a => a.available && ["codex", "claude"].includes(a.binary)).map(a => a.binary),
+        worktrees: caps.canWorktree, durable: caps.canWorktree && mode.resolvedMode === "daemon",
+        messaging: ["send", "receive", "messages", "follow-up"], storage: ["inspect", "changes", "estimate"],
+        workflows: ["list", "status", "validate", "graph", "explain", "runs", "logs"],
+        requiresConfirmation: ["run", "continue", "resume", "merge", "cherry-pick", "discard", "workflow logs"] };
+    }
     if (action === "events" && !self) return this.events(id).read(args.slice(1), owner.controller.signal);
     if (["context", "storage", "conflicts", "workflow", "show"].includes(action)) {
       if (!selectedParent) throw new Error("Select a local parent terminal");
@@ -214,6 +238,19 @@ export class TerminalHelpers {
       return this.retained();
     }
     const child = jobs.find(([, job]) => job.name === name || job.runId === name);
+    if (action === "messages" && args.length === 2 && child && !self) {
+      const [tab, job] = child;
+      return { name: job.name, queued: this.inbox.get(tab)?.length ?? 0, received: job.received ?? 0,
+        replied: job.replied ?? 0, draft: !!job.draft };
+    }
+    if (action === "follow-up" && args.length === 3 && selectedParent && child) {
+      const job = child[1];
+      if (!job.durableId || job.exitCode !== undefined) throw new Error("Choose a running durable helper");
+      if (!text.trim() || text.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(text)) throw new Error("Invalid draft");
+      job.draft = text;
+      this.historyChanged?.();
+      return { name: job.name, draft: true, submitted: false };
+    }
     const followUp = action === "resume" && child?.[1].branch && child[1].exitCode !== undefined ? child : undefined;
     let retained: AgentRun | undefined;
     if (selectedParent && followUp) retained = record(followUp[1]);
@@ -247,6 +284,7 @@ export class TerminalHelpers {
     if (action === "receive" && args.length === 1) {
       const messages = this.inbox.get(id) ?? [];
       this.inbox.delete(id);
+      if (self) self.received = (self.received ?? 0) + messages.length;
       if (!self && messages.length) {
         for (const [, job] of jobs) if (messages.some(item => item.from === job.name)) this.acknowledge(job);
         this.countReports();
@@ -262,7 +300,9 @@ export class TerminalHelpers {
       if (output === undefined) throw new Error("Agent output is unavailable");
       return { name, lines: output.trimEnd().split(/\r?\n/).slice(-limit).filter((line, i) => i || line.length) };
     }
-    const peers = [...this.children.values()].filter(job => job.parent === id && job !== child?.[1]);
+    // One TerminalHelpers instance belongs to one repository. Only path
+    // comparisons cross parent boundaries. Inbox access stays scoped above.
+    const peers = () => [...this.children.values()].filter(job => job.cwd !== (child?.[1] ?? retained)?.cwd);
     if ((action === "changes" && args.length === 3 && ["--latest", "--all"].includes(text)) ||
         (["review", "changes", "commits", "merge", "discard"].includes(action) && args.length === 2) ||
         (action === "diff" && name) || (action === "cherry-pick" && args.length === 3)) {
@@ -275,13 +315,7 @@ export class TerminalHelpers {
         this.integrating = true;
         this.continuing.add(run.runId);
         try {
-          const result = await integrateRun(owner.repoId, owner.root, run, action, text, owner.controller.signal, owner.foreground, peers);
-          if (action === "discard") {
-            if (child) owner.remove?.(child[0]);
-            this.history = this.history.filter(item => item.runId !== run.runId);
-            this.historyChanged?.();
-          }
-          return result;
+          return await integrateRun(owner.repoId, owner.root, run, action, text, owner.controller.signal, owner.foreground, peers);
         } finally {
           this.continuing.delete(run.runId);
           this.integrating = false;
@@ -289,7 +323,7 @@ export class TerminalHelpers {
       }
       if (action === "changes") {
         const range = rangeFor(run, text === "--latest");
-        return (await runChanges(owner.repoId, range, false, peers)).changes;
+        return (await runChanges(owner.repoId, range, false, peers())).changes;
       }
       if (!selectedParent || !owner.review) throw new Error("Select the parent terminal for review");
       owner.review(record(run));

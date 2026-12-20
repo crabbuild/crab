@@ -954,6 +954,12 @@ exit 1
       expect(output).toMatch(/^[{\[0-9]/);
       return JSON.parse(output);
     }
+    await terminal.focus();
+    await page.keyboard.type("printf '\\033]7501;state=blocked:msg=UGVybWlzc2lvbg==\\007'; read answer; printf '\\033]7501;state=clear\\007'");
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Needs input · Permission", { exact: true }).first()).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Needs input · Permission", { exact: true })).toHaveCount(0);
     await command("--skill", "guide");
     await expect.poll(() => existsSync(path.join(repo, "guide")) && readFileSync(path.join(repo, "guide"), "utf8"))
       .toContain("crab terminal run --bg");
@@ -992,6 +998,7 @@ exit 1
     await command("review audit", "review");
     expect(await read("review")).toEqual({ opened: job.runId });
     const review = page.getByRole("dialog", { name: /audit/ });
+    await expect(review).toContainText("Tests unverified");
     await review.getByText("file", { exact: true }).click();
     await expect(review.locator("diffs-container")).toContainText("Inspect");
     await review.getByText("added", { exact: true }).click();

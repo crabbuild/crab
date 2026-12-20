@@ -31,6 +31,7 @@ interface Props {
 // ---- Status chip styles ----
 
 const STATUS_STYLES: Record<PullRequestStatus, { bg: string; text: string; label: string; icon?: boolean }> = {
+  closed: { bg: "bg-destructive/20", text: "text-destructive", label: "Closed" },
   draft: { bg: "bg-accent/20", text: "text-muted-foreground", label: "Draft" },
   open: { bg: "bg-success/20", text: "text-success", label: "Open" },
   approved: { bg: "bg-success/20", text: "text-success", label: "Approved", icon: true },

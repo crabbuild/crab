@@ -44,6 +44,7 @@ import { registerSshIpcHandlers } from "./ssh-ipc";
 import { RemoteTerminalManager } from "./ssh-terminal";
 import { PortForwardManager } from "./ssh-port-forward";
 import { SshDatabase } from "./ssh-database";
+import { checkRemoval, reviewCheckout, worktreeStates } from "./terminal-worktrees";
 import { parseRepoId } from "./ssh-types";
 import { RpcRouter } from "./ssh-router";
 import { getProviderRegistry } from "./provider-registry";
@@ -251,7 +252,7 @@ function extractRepoIdFromParams(params: unknown): string | null {
   return null;
 }
 
-function registerIpc(storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database, crab: string) {
+function registerIpc(storageConnections: StorageConnections, localAgent: () => Promise<Agent>, db: Database.Database, crab: string, activePaths: () => Promise<string[]>) {
   // Keychain handlers for secure credential storage.
   registerKeychainHandlers(ipcMain);
   let login: AbortController | undefined;
@@ -427,6 +428,24 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     const contents = mainWindow?.webContents.id === owner ? mainWindow.webContents : undefined;
     if (contents && !contents.isDestroyed()) contents.send("crab:event", { method: "media/error", params: { media_id: id, error } });
   });
+  // Reserve a checkout across asynchronous launches and removals. A PTY
+  // being started is not visible to the daemon's session list yet.
+  const removing = new Set<string>();
+  const starting = new Map<string, string>();
+  async function startTerminal<T>(id: string, cwd: string, spawn: () => Promise<T>) {
+    if ([...removing].some(dir => cwd === dir || cwd.startsWith(dir + path.sep))) throw new Error("Worktree removal in progress");
+    starting.set(id, cwd);
+    try { return await spawn(); }
+    finally { starting.delete(id); }
+  }
+  async function checkout(repoId: string) {
+    const root = !parseRepoId(repoId) && (await localAgent()).worktreePath(repoId);
+    if (!root) throw new Error("A local checkout is required.");
+    return root;
+  }
+  ipcMain.handle("crab:term-worktrees", async (_, repoId: string) => worktreeStates(await checkout(repoId), activePaths));
+  ipcMain.handle("crab:term-review", async (_, repoId: string, base?: string, head?: string) =>
+    reviewCheckout(await checkout(repoId), base, head));
   ipcMain.handle("crab:rpc", (event, method: string, params: unknown) => rpcReply(async () => {
     if (!ALLOWED_METHODS.has(method)) throw new Error(`method not allowed: ${method}`);
     if (method === "media_open" || method === "media_close") {
@@ -435,6 +454,21 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
       if (!params || typeof params !== "object" || !("media_id" in params) || typeof params.media_id !== "string") throw new Error("Media identity is required");
       await media.close(event.sender.id, params.media_id);
       return { closed: params.media_id };
+    }
+    if (method === "git_worktree_remove") {
+      const { repo_id, path: dir, force, merged } = params as {
+        repo_id: string; path: string; force?: boolean; merged?: import("./terminal-worktrees").RemovalTarget;
+      };
+      if (parseRepoId(repo_id)) {
+        if (merged || force) throw new Error("Forced and merged cleanup require a local checkout.");
+        return requestAgent(method, { repo_id, path: dir, force: false });
+      }
+      if (removing.has(dir)) throw new Error("Worktree removal in progress");
+      removing.add(dir);
+      try {
+        await checkRemoval(await checkout(repo_id), dir, async () => [...starting.values(), ...await activePaths()], force === true, merged);
+        return await requestAgent(method, { repo_id, path: dir, force: force === true });
+      } finally { removing.delete(dir); }
     }
     return requestAgent(method, params);
   }));
@@ -1467,7 +1501,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     return { ok: !hasErrors, results };
   });
 
-  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog };
+  return { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog, startTerminal };
 }
 
 // The private stdout pipe carries only the bootstrap URL.
@@ -1526,7 +1560,13 @@ startServices(async () => {
     platform: process.platform,
     arch: process.arch,
   });
-  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog } = registerIpc(storageConnections, localAgent, db, runtime.crab);
+  const { getDefaultShell, buildTerminalEnv, shellEnvPromise, writeSessionLog, startTerminal } = registerIpc(storageConnections, localAgent, db, runtime.crab, activePaths);
+  async function activePaths() {
+    const sessions = daemonSubsystem?.daemonReady
+      ? await daemonSubsystem.daemonClient.request<import("./daemon/types").SessionInfo[]>("listSessions") : [];
+    return [...inProcessBridge.terminalPaths.values(), ...sessions.filter(s => s.isAlive)
+      .flatMap(s => [s.initialCwd, s.cwd]).filter((dir): dir is string => !!dir)];
+  }
   registerSidecarIpc(sidecarManager);
   registerLspIpc(lspManager, () => mainWindow);
   registerFileWatcher(() => mainWindow);
@@ -1732,18 +1772,19 @@ startServices(async () => {
   // optional externalRendererId so the router's ID is used for all
   // session mappings and data event forwarding.
   const daemonBridgeForRouter = {
-    handleSpawn: async (payload: Parameters<typeof inProcessBridge.handleSpawn>[0], rendererId: string) => {
-      if (!daemonBridgeHandle) throw new Error("Daemon not available");
-      await shellEnvPromise;
-      const cli = payload.helper && await helperLaunch(payload.helper, true);
-      const result = await daemonBridgeHandle.handleSpawn({
-        agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args } : undefined,
-        ...payload,
-        shell: payload.shell || getDefaultShell(),
-        env: buildTerminalEnv({ ...cli?.env, ...payload.env }),
-      }, rendererId);
-      return { daemonSessionId: result.id };
-    },
+    handleSpawn: (payload: Parameters<typeof inProcessBridge.handleSpawn>[0], rendererId: string) =>
+      startTerminal(rendererId, payload.cwd, async () => {
+        if (!daemonBridgeHandle) throw new Error("Daemon not available");
+        await shellEnvPromise;
+        const cli = payload.helper && await helperLaunch(payload.helper, true);
+        const result = await daemonBridgeHandle.handleSpawn({
+          agent: cli && payload.helper ? { agent: payload.helper.agent, keepReport: payload.helper.keepReport, command: cli.file, args: cli.args } : undefined,
+          ...payload,
+          shell: payload.shell || getDefaultShell(),
+          env: buildTerminalEnv({ ...cli?.env, ...payload.env }),
+        }, rendererId);
+        return { daemonSessionId: result.id };
+      }),
     handleWrite: async (id: string, data: string) => {
       await daemonBridgeHandle?.handleWrite(id, data);
     },
@@ -1771,9 +1812,10 @@ startServices(async () => {
   // handleSpawn(payload, rendererId) and handleWrite/Resize/Kill(id, ...).
   // InProcessBridge methods take an extra leading _evt parameter.
   const inProcessBridgeForRouter = {
-    handleSpawn: async (payload: Parameters<typeof inProcessBridge.handleSpawn>[0], rendererId: string) => {
-      await inProcessBridge.handleSpawn(payload, rendererId);
-    },
+    handleSpawn: (payload: Parameters<typeof inProcessBridge.handleSpawn>[0], rendererId: string) =>
+      startTerminal(rendererId, payload.cwd, async () => {
+        await inProcessBridge.handleSpawn(payload, rendererId);
+      }),
     handleWrite: async (id: string, data: string) => {
       inProcessBridge.handleWrite(null, id, data);
     },

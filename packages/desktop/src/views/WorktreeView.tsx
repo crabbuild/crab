@@ -1,3 +1,5 @@
+import { readRuns } from "../lib/terminal-runs";
+import { requestConfirmation } from "../lib/application-dialogs";
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/ui/combobox";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -128,6 +130,7 @@ function WorktreeViewInner({
   const capabilities = useRepoCapabilities();
   const scrollRef = useSessionScroll("worktrees");
   const [worktrees, setWorktrees] = useState<HydratedWorktreeEntry[] | null>(null);
+  const [lifecycle, setLifecycle] = useState(new Map<string, string>());
   const [estimateMap, setEstimateMap] = useState<Map<string, PushEstimate>>(new Map());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,12 +165,12 @@ function WorktreeViewInner({
       rpc
         .worktreeStatus(repoId, wt.path)
         .then((status) => [wt.path, status] as const)
-        .catch(() => [wt.path, { dirty_count: 0, ahead: null, behind: null }] as const),
+        .catch(() => [wt.path, null] as const),
     );
     Promise.all(promises).then((results) => {
       const map = new Map<string, WorktreeStatus>();
       for (const [path, status] of results) {
-        map.set(path, status);
+        if (status) map.set(path, status);
       }
       onStatusMapChange(map);
     });
@@ -190,6 +193,22 @@ function WorktreeViewInner({
     });
   }
 
+  const inspectAgents = useCallback(async () => {
+    if (repo.is_remote || !repo.path) return [];
+    const saved = await window.crab.termRunHistory(repo.path);
+    const runs = readRuns(saved.agentRuns);
+    if (!runs.length) return [];
+    const trees = await window.crab.termWorktrees(repo.repo_id);
+    return trees.flatMap(tree => {
+      const run = runs.find(item => item.cwd === tree.path && item.branch === tree.branch);
+      if (!run) return [];
+      const complete = run.exitCode !== undefined && run.tip === tree.head;
+      const eligible = complete && tree.merged && !tree.active && !tree.protectedTree;
+      const label = tree.active ? "Active" : !complete ? "Needs review" : tree.merged ? "Merged" : run.exitCode ? "Failed" : "Finished";
+      return [{ ...tree, eligible, label: run.name + " · " + label }];
+    });
+  }, [repo.is_remote, repo.path, repo.repo_id]);
+
   /**
    * Full refresh: fetches worktree list, statuses, and estimates.
    * Shows the loading spinner — use for initial load and explicit user
@@ -202,6 +221,8 @@ function WorktreeViewInner({
     }
     setLoading(true);
     setError(null);
+    void inspectAgents().then(rows => setLifecycle(new Map(rows.map(row => [row.path, row.label]))))
+      .catch(() => setLifecycle(new Map()));
     rpc
       .worktreeList(repo.repo_id)
       .then((r) => {
@@ -211,7 +232,7 @@ function WorktreeViewInner({
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
-  }, [repo.repo_id, capabilities.canWorktree]);
+  }, [repo.repo_id, capabilities.canWorktree, inspectAgents]);
 
   /**
    * Lightweight refresh triggered by file-system changes. Only updates
@@ -274,16 +295,33 @@ function WorktreeViewInner({
     }
   }
 
-  async function handleRemove(path: string, _force: boolean) {
+  async function cleanupMerged() {
+    setBusy(true);
+    try {
+      const candidates = (await inspectAgents()).filter(row => row.eligible);
+      const clean = [];
+      for (const row of candidates) {
+        if (!(await rpc.worktreeStatus(repo.repo_id, row.path)).dirty_count) clean.push(row);
+      }
+      if (!clean.length) throw new Error("No clean, inactive merged agent worktrees.");
+      if (!await requestConfirmation("Remove these merged worktrees and keep their branches?\n" +
+        clean.map(row => row.branch + " · " + row.path).join("\n"))) return;
+      for (const { path, head, branch, target } of clean) {
+        await rpc.gitWorktreeRemove(repo.repo_id, path, { merged: { head, branch, target } });
+      }
+      refresh();
+    } catch (e) {
+      refresh();
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
+  }
+
+  async function handleRemove(path: string, force: boolean) {
     if (!capabilities.canWorktree) return;
     setBusy(true);
     setError(null);
     try {
-      // Always use --force when removing from the UI. The user already
-      // confirmed via the dialog, and git refuses non-force removal for
-      // branches with unmerged commits (common for agent worktrees)
-      // even when the working tree is clean.
-      await rpc.gitWorktreeRemove(repo.repo_id, path, { force: true });
+      await rpc.gitWorktreeRemove(repo.repo_id, path, { force });
       refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -294,9 +332,13 @@ function WorktreeViewInner({
 
   /** Show the remove confirmation dialog. Checks dirty status to decide
    *  whether to show the simple or force-remove variant. */
-  function requestRemove(path: string) {
-    const status = statusMap.get(path);
-    const dirtyCount = status?.dirty_count ?? 0;
+  async function requestRemove(path: string) {
+    const status = await rpc.worktreeStatus(repo.repo_id, path).catch(error => {
+      setError(String(error));
+      return null;
+    });
+    if (!status) return;
+    const dirtyCount = status.dirty_count;
     const wt = worktrees?.find((w) => w.path === path);
     const name = wt?.meta?.display_name || dirName(path);
     setRemoveConfirm({ path, name, dirtyCount });
@@ -701,6 +743,8 @@ function WorktreeViewInner({
             <FolderTree size={11} /> Worktrees
           </span>
           <div className="flex items-center gap-1">
+            {[...lifecycle.values()].some(label => label.endsWith(" · Merged")) &&
+              <Button variant="ghost" size="compact" disabled={busy} onClick={cleanupMerged}>Clean up merged…</Button>}
             <Button
               variant="ghost"
               size="compact"
@@ -805,6 +849,7 @@ function WorktreeViewInner({
               <WorktreeCard
                 key={wt.path}
                 wt={wt}
+                lifecycle={lifecycle.get(wt.path)}
                 status={statusMap.get(wt.path)}
                 estimate={estimateMap.get(wt.path)}
                 isActive={wt.path === repo.path}
@@ -1254,6 +1299,7 @@ function WorktreeAddDialog({
 
 /** A single worktree card with status chips and actions. */
 function WorktreeCard({
+  lifecycle,
   wt,
   status,
   estimate,
@@ -1283,6 +1329,7 @@ function WorktreeCard({
   onMoveCancel,
 }: {
   wt: HydratedWorktreeEntry;
+  lifecycle?: string;
   status: WorktreeStatus | undefined;
   estimate: PushEstimate | undefined;
   isActive: boolean;
@@ -1477,7 +1524,7 @@ function WorktreeCard({
         )}
       </div>
 
-      {/* For the main worktree, still show Push/Pull on hover */}
+      {lifecycle && <p className="mt-1 break-words text-xs text-muted-foreground">{lifecycle}</p>}
       <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
         <span className="truncate font-mono">{shortBranch(wt.branch)}</span>
         {wt.head && (

@@ -116,7 +116,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
         } catch { return refuse(); }
         if (!Array.isArray(args) || !args.length || args.length > 12 ||
             args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
-            (["run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
+            (["capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
             client?.readyState !== WebSocket.OPEN) return refuse();
         const key = ++nextRequest;
         const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),

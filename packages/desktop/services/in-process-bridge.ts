@@ -85,6 +85,7 @@ export interface SpawnResult {
 // ---------------------------------------------------------------------------
 
 export class InProcessBridge {
+  readonly terminalPaths = new Map<string, string>();
   private readonly terminals = new Map<string, IPty>();
   readonly agentOutputs = new Map<string, AgentOutput>();
   private helpers = new Set<string>();
@@ -193,6 +194,7 @@ export class InProcessBridge {
     });
 
     this.terminals.set(id, term);
+    this.terminalPaths.set(id, requestedCwd);
     if (stream) {
       owner.add(id);
       this.agentOutputs.set(id, stream);
@@ -238,6 +240,7 @@ export class InProcessBridge {
         // Give the renderer time to collect the result without retaining transcripts.
         setTimeout(() => this.agentOutputs.delete(id), 60_000).unref();
       }
+      this.terminalPaths.delete(id);
       this.terminals.delete(id);
       const win = this.getMainWindow();
       if (win && !win.isDestroyed()) {

@@ -18,12 +18,13 @@ it.each(["tab", "quick terminal"])("preserves the layout and other scrollback wh
     ...(kind === "quick terminal" ? { quickTerminal: tab("unreadable") } : {}),
   };
   try {
-    handlers.get("crab:term-save-state")!(null, { persistenceKey: owner, layout, scrollbackData: { healthy: "saved output" } });
+    handlers.get("crab:term-save-state")!(null, { persistenceKey: owner, layout: { ...layout, agentRuns: [] }, scrollbackData: { healthy: "saved output" } });
     // A directory at the checkpoint path produces a real read failure on
     // every test OS, including privileged runners where chmod is ineffective.
     fs.mkdirSync(path.join(statePaths(owner).scrollbackDir, "unreadable.bin"));
+    expect(handlers.get("crab:term-restore-state")!(null, owner, true)).toEqual({ agentRuns: [] });
     expect(handlers.get("crab:term-restore-state")!(null, owner)).toEqual({
-      layout, scrollbackData: { healthy: "saved output" },
+      layout, agentRuns: [], scrollbackData: { healthy: "saved output" },
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

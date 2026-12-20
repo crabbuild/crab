@@ -634,9 +634,13 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     termId: string;
   } | null>(null);
   const [programStates, setProgramStates] = useState(new Map<string, ProgramState>());
-  const showProgramState = useCallback((id: string, state?: ProgramState) => {
+  const details = useRef(new Map<string, string>());
+  const showProgramState = useCallback((id: string, state?: ProgramState, detail?: string) => {
+    const same = details.current.get(id) === detail;
+    if (detail) details.current.set(id, detail);
+    else details.current.delete(id);
     setProgramStates(prev => {
-      if (prev.get(id) === state) return prev;
+      if (same && prev.get(id) === state) return prev;
       const next = new Map(prev);
       if (state) next.set(id, state);
       else next.delete(id);
@@ -647,10 +651,11 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports,
     (name, full) => publishToast({ kind: "info", title: "Report from " + name, body: full ? "Inbox full. Check helper output." : "Check the parent inbox or helper output." }),
     () => setRunVersion(value => value + 1)));
-  const updateProgramState = useCallback((id: string, state?: OscState) => helpers.signal(id, state), [helpers]);
+  const updateProgramState = useCallback((id: string, state?: OscState, detail?: string) => helpers.signal(id, state, detail), [helpers]);
   useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
   useEffect(() => {
-    setAttention(repo.repo_id, programStates, unreadReports ? helpers.unreadTab() : undefined);
+    setAttention(repo.repo_id, programStates, unreadReports ? helpers.unreadTab() : undefined,
+      (tab, unread) => unread ? helpers.name(tab) : details.current.get(tab));
   }, [repo.repo_id, programStates, unreadReports, helpers]);
   useEffect(() => () => setAttention(repo.repo_id), [repo.repo_id]);
   useEffect(() => {
@@ -996,7 +1001,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         });
         if (result.exitCode !== undefined) {
           const reported = helpers.exit(id, result.exitCode, result);
-          showProgramState(id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+          showProgramState(id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported", result.exitCode ? "Exit " + result.exitCode : undefined);
         }
       }).catch(error => publishToast({ kind: "error", title: "Cannot reconnect to " + run.name, body: String(error) }));
     }
@@ -1169,13 +1174,32 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (repo.path && !repo.is_remote) return window.crab.onTermHelper(handleHelper);
   }, [handleHelper, repo.path, repo.is_remote]);
 
+  useEffect(() => {
+    const removed = (event: Event) => {
+      const { repo_id, path } = (event as CustomEvent<{ repo_id: string; path: string }>).detail;
+      if (repo_id !== repo.repo_id) return;
+      for (const leaf of getAllLeaves(splitTreeRef.current)) {
+        for (const tab of leaf.tabs) {
+          if (!tab.helper || tab.cwd !== path || helpers.running(tab.id)) continue;
+          disposeTabView(tab.id);
+          removeTabFromLayout(leaf.id, tab.id);
+        }
+      }
+      helpers.history = helpers.history.filter(item => item.cwd !== path);
+      setRunVersion(n => n + 1);
+    };
+    window.addEventListener("crab:worktree-removed", removed);
+    return () => window.removeEventListener("crab:worktree-removed", removed);
+  }, [helpers, repo.repo_id]);
+
   async function continueRun(run: AgentRun, resume = false) {
     if (!foreground) return;
     setRunReview(undefined);
-    const task = await requestPrompt(`${resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`);
+    const drafting = !!run.durableId && run.exitCode === undefined && helpers.running(run.durableId);
+    const task = await requestPrompt(`${drafting ? "Draft only" : resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`, resume ? helpers.draft(foreground, run.runId) : "");
     if (!task?.trim()) return;
     try {
-      const pending = handleHelper(foreground, [resume ? "resume" : "continue", run.runId, task], new AbortController());
+      const pending = handleHelper(foreground, [drafting ? "follow-up" : resume ? "resume" : "continue", run.runId, task], new AbortController());
       if (!pending) throw new Error("Select a local terminal and try again.");
       await pending;
     } catch (error) {
@@ -2130,7 +2154,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       }) : undefined;
       const reported = helpers.exit(id, exitCode, result);
       if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
-        showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+        showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported", exitCode ? "Exit " + exitCode : undefined);
         if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
       }
     });
@@ -2967,7 +2991,7 @@ interface TerminalPaneProps {
   onPaste: (termId: string, content: string) => void;
   tabBadges: Map<string, "success" | "error">;
   programStates: Map<string, ProgramState>;
-  updateProgramState: (id: string, state?: OscState) => void;
+  updateProgramState: (id: string, state?: OscState, detail?: string) => void;
   onCommandComplete: (tabId: string, completion: CommandCompletion) => void;
   breadcrumbDefault: boolean;
   breadcrumbPerTab: Map<string, boolean>;
@@ -3238,7 +3262,7 @@ function TerminalPane({
       const setScrollbar = attachScrollbar(vt, wrapper);
       setScrollbar(scrollbarMode);
       // Detection replies belong only to the reporting PTY, even in broadcast mode.
-      const status = programStatus(state => updateProgramState(id, state), data => {
+      const status = programStatus((state, detail) => updateProgramState(id, state, detail), data => {
         void writeTerminalRef.current(id, data);
       });
       vt.onUnknownOsc(status.report);

@@ -38,13 +38,14 @@ export function registerTerminalPersistence(ipcMain: IpcMainLike, stateDir: stri
     }
   });
 
-  ipcMain.handle("crab:term-restore-state", (_event, value) => {
+  ipcMain.handle("crab:term-restore-state", (_event, value, runsOnly) => {
     const { runsPath, statePath, scrollbackDir } = statePaths(value as string);
     // A lost split layout must not lose ownership of isolated tasks.
     let records = {};
     try {
       if (fs.existsSync(runsPath)) records = { agentRuns: JSON.parse(fs.readFileSync(runsPath, "utf8")) };
     } catch { console.warn("Unreadable agent run records"); }
+    if (runsOnly) return records;
     try {
       const { layout } = JSON.parse(fs.readFileSync(statePath, "utf8"));
       const scrollbackData: Record<string, string> = {};

@@ -185,7 +185,7 @@ it("stops tracking a preset when the interactive command finishes", () => {
   helpers.finishPreset("preset", 1);
   helpers.output("preset");
   helpers.checkActivity();
-  expect(changed.mock.calls).toEqual([["preset", "working"], ["preset", "error"]]);
+  expect(changed.mock.calls).toEqual([["preset", "working", undefined], ["preset", "error", "Exit 1"]]);
 });
 
 it("keeps live worktree review and unread counts scoped to the parent", async () => {
@@ -346,4 +346,45 @@ it("bounds group waits and wakes when a child closes", async () => {
   const closing = command("one", "wait", "--all");
   helpers.close("child");
   await expect(closing).resolves.toMatchObject({ reason: "closed" });
+});
+
+it("counts received messages and replies only for the owning parent", async () => {
+  const { launch, command } = setup();
+  await launch();
+  await command("one", "send", "worker", "read this");
+  await expect(command("one", "messages", "worker")).resolves.toMatchObject({ queued: 1, received: 0, replied: 0 });
+  await command("child", "receive");
+  await command("child", "send", "parent", "done");
+  await expect(command("one", "messages", "worker")).resolves.toMatchObject({ queued: 0, received: 1, replied: 1 });
+  await expect(command("two", "messages", "worker")).rejects.toThrow();
+});
+
+it("keeps follow-ups out of the running process, other parents and saved history", async () => {
+  const { launch, helpers, command, crab } = setup();
+  await launch("--durable");
+  const [job] = helpers.history;
+  await command("one", "follow-up", "worker", "private task");
+  expect(helpers.draft("two", job.runId)).toBeUndefined();
+  expect(helpers.draft("one", job.runId)).toBe("private task");
+  helpers.exit("child", 0);
+  expect(JSON.stringify(helpers.history)).not.toContain("private task");
+  expect(crab.termSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("warns across parent terminals without exposing another helper's mailbox", async () => {
+  const { launch, helpers, command, crab } = setup();
+  await launch("--worktree", "first");
+  crab.termSpawn.mockResolvedValueOnce({ id: "second" });
+  crab.rpc.mockResolvedValueOnce({ path: "/other", created: true, worktree: { head: "0".repeat(40) } });
+  await command("two", "run", "--bg", "--name", "other", "--worktree", "second", "claude", "test");
+  await command("second", "send", "parent", "private reply");
+  const worktrees = helpers.history.map(run => ({ path: run.cwd, branch: run.branch, head: run.base }));
+  const snapshot = { head: "0".repeat(40), branch: "first", files: [{ path: "a", code: "??" }], truncated: false };
+  Object.assign(crab, { termReview: async () => ({ snapshot }) });
+  crab.rpc.mockResolvedValue({ worktrees, entries: snapshot.files, repo_id: "temp", kind: "git" });
+  await expect(command("one", "changes", "worker")).resolves.toMatchObject({
+    overlaps: [{ name: "other", branch: "second", paths: ["a"] }],
+  });
+  await expect(command("one", "receive")).resolves.toEqual([]);
+  await expect(command("two", "receive")).resolves.toEqual([{ from: "other", text: "private reply" }]);
 });

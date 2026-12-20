@@ -1,3 +1,4 @@
+import type { SelectedLineRange } from "@pierre/diffs";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -28,6 +29,7 @@ export interface InlinePatchDiffLineAction {
 }
 
 export interface InlinePatchDiffProps {
+  onLineSelected?: (lines: SelectedLineRange | null) => void;
   /** Unified patch string, e.g. the output of `git diff` for one
    *  file or for multiple files. Each hunk gets its own toolbar —
    *  except pointer-file blocks, which collapse to a single
@@ -66,6 +68,7 @@ export interface InlinePatchDiffProps {
  * from the PatchDiff's internal DOM.
  */
 export function InlinePatchDiff({
+  onLineSelected,
   patch,
   staged = false,
   onStageHunk,
@@ -79,7 +82,8 @@ export function InlinePatchDiff({
 }: InlinePatchDiffProps) {
   const parsed = useMemo(() => parsePatch(patch), [patch]);
   const effective = useEffectiveTheme();
-  const options = useMemo(() => ({ ...diffOptions(effective), disableFileHeader: true }), [effective]);
+  const options = useMemo(() => ({ ...diffOptions(effective), disableFileHeader: true,
+    enableLineSelection: !!onLineSelected, onLineSelected }), [effective, onLineSelected]);
 
   if (parsed.files.length === 0) {
     return (

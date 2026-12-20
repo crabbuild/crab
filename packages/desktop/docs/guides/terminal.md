@@ -62,11 +62,16 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 2. Leave that tab selected. The prompt asks the CLI to review staged and unstaged changes, including Crab/Xet and LFS tracking, without editing or publishing. The CLI controls permissions and what it sends to its provider.
 3. When the CLI requests **Changes**, inspect the diff in Desktop. Press Ctrl+Backtick to return to its terminal.
 
+For a narrower review, choose **Ask agent** on a commit, worktree comparison, pull request or file diff. Select lines first to focus the question. Desktop passes the selection as repository metadata. The CLI can read local files with its own permissions.
+
 For another CLI, try asking “Run `crab terminal --skill`, check which model files use LFS, then run `crab terminal show large-files`.”
 
 | Command | Result |
 | --- | --- |
 | `crab terminal --skill` | Print Git and Crab instructions for an agent. |
+| `crab terminal capabilities --json` | Check the bridge version, installed helper CLIs, worktree and daemon availability, supported operations and confirmation requirements. |
+| `crab terminal context --diff` | Read the requested comparison, path, refs and selected line range when available. |
+| `crab terminal context --pr` | Read selected pull request metadata and up to 100 paths. Use `show pr 42` to open a verified pull request. |
 | `crab terminal context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
 | `crab terminal context --repo` | Read the owning branch, HEAD, change count, worktrees and this terminal’s helpers. Use `--selection` for selected items, `--changes` for Git status, `--storage` for pointer counts or `--workflows` for workflow paths. |
 | `crab terminal conflicts` | List unresolved paths. Append `--file <path>` to check the available merge sides. Use `show conflicts` to review them. |
@@ -91,7 +96,7 @@ Desktop places its bundled Crab CLI first on the terminal PATH. If your shell ov
 
 Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can show **Working**, **Needs input**, **Done**, **Failed** or **Idle** in their tab. These live labels come from the program and are independent of its shell exit code. They are not restored from scrollback.
 
-The repository and top Terminal button show the most urgent status. Select the top button to jump to that tab.
+The repository and top Terminal button show the most urgent status. Select the top button to jump to that tab. Details include the name of an unread helper, elapsed quiet time or a failure exit code. A program can supply an explicit status message or title. Desktop limits this untrusted text to 96 characters and rejects control characters.
 
 For agent presets and background helpers, Desktop shows **Working** on launch or recent terminal output. After 30 seconds without output, the label changes to **Quiet**. A quiet process can still be computing. Explicit status reports take precedence. For interactive conversations, choose **Resume session** in the Codex or Claude Code preset to open that CLI’s session picker.
 
@@ -125,6 +130,8 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
+| `messages audit` | Check queued messages, messages retrieved by the helper, replies and draft presence. Retrieval does not prove that the agent acted on a message. |
+| `follow-up audit "Check tests"` | Save a draft for a running durable helper in this parent’s memory. After exit, choose **Review draft** in **Agent runs**, then confirm the resume. Closing the tab or quitting clears the draft. |
 | `send parent "Review complete"` | Queue a reply from the helper. |
 | `receive` | Read and clear the caller’s inbox as JSON. |
 | `wait audit` | Consume one reply, return the exit status or time out after 30 seconds. |
@@ -153,15 +160,19 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 #### Review and integrate
 
-1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. A change to the same file with identical Git status can go undetected. It can include other contributors’ changes. Shared checkouts show working changes only.
+1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
-3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in sibling worktrees and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+
+The summary separates process exit from agent claims. Line counts cover commits. Storage counts cover up to 64 changed paths and report logical pointer sizes, with unknowns shown separately. Desktop compares Git index identities and fingerprints small local files up to 1 MiB each and 8 MiB per snapshot. Large files, unreadable paths and incomplete snapshots can leave changes unverified.
 
 | Command after `crab terminal` | Confirmed action |
 | --- | --- |
 | `merge audit` | Merge the reviewed tip into the parent branch. |
 | `cherry-pick audit <sha>` | Apply one full SHA from the run’s commit list. |
 | `discard audit` | Remove a clean worktree. Git keeps its branch. |
+
+**Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Confirm the branches and paths. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
 
 The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Removing a record leaves the branch and worktree intact.
 

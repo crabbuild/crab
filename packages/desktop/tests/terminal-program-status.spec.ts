@@ -54,3 +54,14 @@ it("replies to detection without echoing report content", () => {
   status.report("7501;?:app=test");
   expect(replies).toEqual(["\x1b]7501;?:states=idle,working,done,blocked,error\x1b\\"]);
 });
+
+it("uses the highest priority program's bounded detail and rejects direction overrides", () => {
+  const updates: unknown[] = [];
+  const status = programStatus((state, detail) => updates.push([state, detail]), () => {});
+  const encode = (text: string) => Buffer.from(text).toString("base64");
+  status.report("7501;state=working:msg=" + encode("test".repeat(50)));
+  status.report("7501;state=blocked:id=input:title=" + encode("Permission needed"));
+  status.report("7501;state=blocked:id=input:msg=" + encode("wrong\u202edirection"));
+  status.report("7501;state=clear:id=input");
+  expect(updates).toEqual([["working", "test".repeat(24)], ["blocked", "Permission needed"], ["working", "test".repeat(24)]]);
+});

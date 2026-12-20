@@ -23,8 +23,9 @@ it("captures an exit offline, including staged, unstaged and untracked paths wit
   writeFileSync(path.join(root, "new file"), "new");
   stream.finish(0);
   const result = await stream.read();
-  expect(result.snapshot).toEqual({ branch: "topic", head, truncated: false, files: [
-    { code: "AM", path: "partial file" }, { code: "??", path: "new file" },
+  expect(result.snapshot).toMatchObject({ branch: "topic", head, truncated: false, files: [
+    { code: "AM", path: "partial file", fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) },
+    { code: "??", path: "new file", fingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) },
   ] });
 });
 

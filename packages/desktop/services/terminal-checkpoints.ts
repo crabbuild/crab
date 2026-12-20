@@ -1,19 +1,69 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import { constants, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pointerVersion } from "../src/lib/pointer-detection";
 import type { AgentResult } from "./terminal-agent-output";
 
 export interface CheckoutSnapshot {
   head: string;
   branch: string;
-  files: { path: string; code: string }[];
+  files: { path: string; code: string; fingerprint?: string; partial?: boolean }[];
   truncated: boolean;
+}
+
+// Index identity comes from porcelain. Raw working bytes never go through a
+// smudge filter. Metadata-only evidence cannot establish equality.
+async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], working?: WorkingFile[]) {
+  const root = await realpath(cwd);
+  let budget = 8 * 1024 * 1024;
+  for (const file of files) {
+    const indexed = file.code[1] === " ";
+    if ((indexed && !working) || file.code[1] === "D") continue;
+    const target = path.resolve(root, file.path);
+    if (!indexed) file.partial = true;
+    try {
+      if (!target.startsWith(root + path.sep) || await realpath(target) !== target) continue;
+      const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile()) continue;
+        const hash = createHash("sha256").update(file.fingerprint ?? "").update(String(stat.mode));
+        if (stat.size > Math.min(budget, 1024 * 1024)) {
+          if (!indexed) file.fingerprint = hash.update([stat.size, stat.mtimeMs, stat.ctimeMs].join("/")).digest("hex");
+          continue;
+        }
+        budget -= stat.size;
+        const buffer = Buffer.alloc(stat.size);
+        if ((await handle.read(buffer)).bytesRead !== stat.size) continue;
+        const after = await handle.stat();
+        if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) continue;
+        if (working) working.push({ path: file.path, ...workingSize(buffer) });
+        if (!indexed) file.fingerprint = hash.update(buffer).digest("hex");
+        delete file.partial;
+      } finally { await handle.close(); }
+    } catch { /* Disappeared or unreadable. Keep the partial marker. */ }
+  }
+}
+
+// The SDK stat defaults to the committed version. Reuse bounded local
+// reads during review for modified or newly staged pointer files.
+export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs"; size: number };
+function workingSize(data: Buffer): Omit<WorkingFile, "path"> {
+  if (data.length <= 4096) {
+    const lines = data.toString("utf8").split(/\r?\n/);
+    const kind = pointerVersion(lines[0]);
+    const oid = kind === "crab" ? /^file-hash [\da-f]{64}$/ : /^oid sha256:[\da-f]{64}$/;
+    const size = Number(lines.find(line => /^size \d+$/.test(line))?.slice(5));
+    if (kind && lines.some(line => oid.test(line)) && Number.isSafeInteger(size)) return { kind, size };
+  }
+  return { kind: "git", size: data.length };
 }
 
 // Capture HEAD and the two status columns in the same Git invocation.
 // Do this in the process owner: the renderer may be gone for hours.
-export function checkoutSnapshot(cwd: string): Promise<CheckoutSnapshot | undefined> {
+export function checkoutSnapshot(cwd: string, working?: WorkingFile[]): Promise<CheckoutSnapshot | undefined> {
   return new Promise(resolve => {
     execFile("git", ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--branch", "--no-renames", "-uall"],
       { cwd, timeout: 10000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } },
@@ -28,10 +78,11 @@ export function checkoutSnapshot(cwd: string): Promise<CheckoutSnapshot | undefi
             if (files.length >= 256) { truncated = true; break; }
             const code = row[0] === "?" ? "??" : row.slice(2, 4).replaceAll(".", " ");
             const file = row[0] === "?" ? row.slice(2) : row.split(" ").slice(row[0] === "u" ? 10 : 8).join(" ");
-            files.push({ path: file, code });
+            const index = row.startsWith("1 ") ? row.split(" ").slice(4, 8).join(" ") : row;
+            files.push({ path: file, code, fingerprint: createHash("sha256").update(index).digest("hex") });
           }
         }
-        resolve({ head, branch, files, truncated });
+        void fingerprint(cwd, files, working).then(() => resolve({ head, branch, files, truncated }), () => resolve(undefined));
       });
   });
 }

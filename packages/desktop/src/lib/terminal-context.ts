@@ -1,10 +1,13 @@
-import { rpc } from "../ipc";
+import { rpc, type PullRequestDetail } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import { resolveScope } from "./hydrateScope";
 import { isCommit, type AgentRun } from "./terminal-runs";
 import type { WorkflowRunState } from "./workflow-types";
 
 interface Selection {
+  pr?: Pick<PullRequestDetail, "number" | "title" | "status" | "target_branch" | "source_branch" | "head_sha"> & { paths: string[]; total: number } | null;
+  diff?: { path?: string; base?: string | null; head?: string | null; comparison: string; pr?: number;
+    start?: number; end?: number; side?: string; endSide?: string; worktree?: string | null } | null;
   branch?: string | null;
   commit?: string | null;
   file?: string | null;
@@ -22,6 +25,12 @@ const selection = new Map<string, Selection>();
 
 export function rememberSelection(id: string, fields: Selection) {
   selection.set(id, { ...selection.get(id), ...fields });
+}
+
+export function rememberPr(id: string, detail: PullRequestDetail) {
+  const { number, title, status, target_branch, source_branch, head_sha, changed_files = [] } = detail;
+  rememberSelection(id, { pr: { number, title: title.slice(0, 512), status, target_branch, source_branch, head_sha,
+    paths: changed_files.slice(0, 100).map(file => file.path), total: changed_files.length } });
 }
 
 export function forgetContext(id: string) {
@@ -75,6 +84,8 @@ export async function terminalViewCommand(args: string[], owner: Owner, jobs: Ag
     if (!owner.foreground() || signal.aborted) throw new Error("Select the parent terminal");
   };
   if (action === "context" && args.length === 2) {
+    if (name === "--pr") return selection.get(id)?.pr ?? null;
+    if (name === "--diff") return selection.get(id)?.diff ?? null;
     if (name === "--selection") return selection.get(id) ?? {};
     if (name === "--storage") return storage(id, "summary");
     if (name === "--workflows") return rpc.workflowList(id);
@@ -132,7 +143,12 @@ export async function terminalViewCommand(args: string[], owner: Owner, jobs: Ag
   if (action !== "show") throw new Error("Check the command with crab terminal --help");
   const path = focusFile ? checkPath(flag) : target;
   const file = (name === "file" || name === "large-files") && path ? await rpc.stat(id, path) : undefined;
-  if (name === "commit" && isCommit(path)) await rpc.gitCommitChanges(id, path);
+  if (name === "pr" && path && /^[1-9][0-9]{0,9}$/.test(path)) {
+    const detail = await rpc.forgePrDetail(id, Number(path));
+    if (detail.number !== Number(path)) throw new Error("Pull request unavailable");
+    check();
+    rememberPr(id, detail);
+  } else if (name === "commit" && isCommit(path)) await rpc.gitCommitChanges(id, path);
   else if (name === "large-files") {
     if (!focusFile || !file || file.kind === "git") throw new Error("Choose a tracked pointer with --path");
   } else if (!file && name !== "workflow" && !(name === "conflicts" && !path)) throw new Error("Choose a file, workflow or full commit SHA");

@@ -99,9 +99,21 @@ test("installed agent CLIs report from separate background worktrees", async () 
         cwd: job.cwd, shared: false, committed: [], working: [],
       });
       console.log(job.name, "exit", status.exitCode);
+      expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({ queued: 0, received: 1, replied: 1 });
       expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
       expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });
     }
+    // A different parent can see conflicting paths, never another parent's inbox.
+    await page.getByRole("button", { name: "New terminal", exact: true }).click();
+    expect(JSON.parse(await run(cli + "list"))).toEqual([]);
+    const peer = JSON.parse(await run(cli + "run --bg --name reviewer claude 'Respond exactly ready. Do not edit or use tools.'", true));
+    await expect(finished).toHaveCount(3, { timeout: 90000 });
+    for (const task of [jobs[0], peer]) writeFileSync(path.join(task.cwd, "common.txt"), "overlap");
+    const review = JSON.parse(await run(cli + "changes reviewer"));
+    expect(review.overlaps).toMatchObject([{ name: jobs[0].name, paths: ["common.txt"] }]);
+    expect(JSON.parse(await run(cli + "receive"))).toEqual([{ from: "reviewer", text: "ready" }]);
+    await run(cli + "review reviewer");
+    await expect(page.getByRole("dialog", { name: /reviewer/ })).toContainText("Overlaps " + jobs[0].name);
     expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("dirty");
     expect(git(repo, "branch", "--show-current")).toBe("main");
   } finally {

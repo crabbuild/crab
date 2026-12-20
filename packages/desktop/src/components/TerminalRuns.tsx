@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { rpc } from "../ipc";
@@ -27,7 +27,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview runs={runs} key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[65vh] space-y-2 overflow-auto">
             {runs.map(run => (
@@ -47,9 +47,14 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
                   <p className="truncate font-mono" title={run.cwd}>{run.branch ?? "Shared checkout"}</p>
                   <p className="text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>
                 </div>
+                {run.state === "running" && run.durableId && (
+                  <Button size="compact" variant="outline" disabled={!onContinue} onClick={() => onContinue?.(run, true)}>
+                    {run.draft ? "Edit draft" : "Draft follow-up"}
+                  </Button>
+                )}
                 {run.branch && run.state !== "running" && run.session && (
                   <Button size="compact" variant="outline" disabled={!onContinue}
-                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>Resume</Button>
+                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{"draft" in run && run.draft ? "Review draft" : "Resume"}</Button>
                 )}
                 {!("unread" in run) && (
                   <Button size="compact" variant="outline" disabled={!onContinue}
@@ -66,7 +71,9 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, on
   );
 }
 
-function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, back, integrate }: { runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+  const peers = useRef(runs);
+  peers.current = runs;
   const [latest, setLatest] = useState(false);
   const [revision, refresh] = useState(0);
   const [result, setResult] = useState<Awaited<ReturnType<typeof runChanges>>>();
@@ -79,7 +86,7 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
     setError(undefined);
     select(undefined);
     const release = (id: string) => void rpc.close(id).catch(error => console.error("Closing agent worktree failed", error));
-    void runChanges(repo.repo_id, rangeFor(run, latest), true).then(next => {
+    void runChanges(repo.repo_id, rangeFor(run, latest), true, peers.current.filter(peer => "unread" in peer && peer.cwd !== run.cwd)).then(next => {
       owned = next.handle?.repo_id;
       if (!disposed) setResult(next);
       else if (owned) release(owned);
@@ -109,8 +116,19 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
       </div>
       {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
       {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+        <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
+          {run.reported ? " · Agent report received" : ""} · Tests unverified</span>
+        <span>{result.changes.summary.files} paths · Committed +{result.changes.summary.added} −{result.changes.summary.deleted}
+          {" · "}{result.changes.summary.binary} binary</span>
+        <span>Git {result.changes.summary.storage.git} · LFS {result.changes.summary.storage.lfs} · Crab/Xet {result.changes.summary.storage.crab}
+          {" · "}{result.changes.summary.storage.pointerBytes.toLocaleString()} logical pointer bytes
+          {!!result.changes.summary.storage.unknown && " · " + result.changes.summary.storage.unknown + " unknown"}</span>
+        {result.changes.overlaps.map(peer => <span key={peer.branch} className="text-warning">
+          Overlaps {peer.name} ({peer.branch}) on {peer.paths.slice(0, 5).join(", ")}</span>)}
         <span>{result.changes.staged.length} staged · {result.changes.unstaged.length} unstaged · {result.changes.untracked.length} untracked</span>
-        {result.changes.changedAfterExit && <span className="text-warning">Checkout differs from exit snapshot or snapshot incomplete</span>}
+        {result.changes.changedAfterExit && <span className="text-warning">Checkout differs from exit snapshot or snapshot incomplete
+          {!!result.changes.changedPaths.length && " · Changed " + result.changes.changedPaths.slice(0, 5).join(", ")}
+          {!!result.changes.uncertain.length && " · Unverified " + result.changes.uncertain.slice(0, 5).join(", ")}</span>}
         {!!run.tasks?.length && <details className="max-h-24 overflow-auto"><summary>{run.tasks.length} task snapshots</summary>
           {run.tasks.map(task => <p key={task.time}>{new Date(task.time).toLocaleString()} · {task.start.slice(0, 8)}…{task.end.slice(0, 8)} · {task.files.length}{task.truncated ? "+" : ""} local changes</p>)}
         </details>}
@@ -144,7 +162,7 @@ function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentR
               })}
             </div>
             <div className="min-w-0 flex-1">
-              {selection ? <DiffView key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} path={selection.path}
+              {selection ? <DiffView key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} contextRepoId={repo.repo_id} path={selection.path}
                 base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
                 : <p className="p-4 text-xs text-muted-foreground">{result.changes.working.length || result.changes.committed.length
                   ? "Select a file to compare versions." : "No changes in this checkout."}</p>}

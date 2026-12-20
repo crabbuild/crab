@@ -7,7 +7,7 @@ export interface TaskRange {
   start: string;
   end: string;
   time: number;
-  files: { path: string; code: string }[];
+  files: import("../../services/terminal-checkpoints").CheckoutSnapshot["files"];
   truncated: boolean;
 }
 
@@ -61,7 +61,9 @@ export function readRuns(value: unknown): AgentRun[] {
       Array.isArray(entry.files) && entry.files.length <= 256 &&
       entry.files.every(file => typeof file?.path === "string" && typeof file.code === "string"))
       .map(({ start, end, time, files, truncated }: TaskRange) => ({ start, end, time, truncated: !!truncated,
-        files: files.map(({ path, code }) => ({ path, code })) })) : undefined;
+        files: files.map(({ path, code, fingerprint, partial }) => ({ path, code,
+          fingerprint: typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint) ? fingerprint : undefined,
+          partial: partial === true || undefined })) })) : undefined;
     runs.push({ tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
@@ -92,9 +94,9 @@ export async function runChanges(repoId: string, run: AgentRun, retain = false, 
 
     for (const peer of peers) {
       if (!paths.size || peer.runId === run.runId || !peer.branch) continue;
-      const other = (await checkoutChanges(repoId, peer, false)).changes;
+      const other = (await checkoutChanges(repoId, peer, false, false)).changes;
       const common = new Set([...other.working, ...other.committed].map(file => file.path).filter(file => paths.has(file)));
-      if (common.size) overlaps.push({ name: peer.name, paths: [...common] });
+      if (common.size) overlaps.push({ name: peer.name, branch: peer.branch, paths: [...common] });
     }
     return result;
   } catch (error) {
@@ -103,7 +105,7 @@ export async function runChanges(repoId: string, run: AgentRun, retain = false, 
   }
 }
 
-async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean) {
+async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, summarize = true) {
   let handle: RepoHandle | undefined;
   const current = run.branch ? await verifyRun(repoId, run) : undefined;
   const head = run.tip ?? current;
@@ -117,12 +119,45 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean) {
       rpc.gitDiffNameOnly(repoId, run.base, head).then(result => result.files),
       runCommits(repoId, run, head),
     ]) : [[], []];
-    const overlaps: { name: string; paths: string[] }[] = [];
+    const overlaps: { name: string; branch: string; paths: string[] }[] = [];
     const previous = run.tasks?.at(-1);
-    const changedAfterExit = run.exitCode !== undefined && (current !== head || !!previous &&
-      (previous.truncated || previous.files.length !== entries.length ||
-        previous.files.some((file, i) => entries[i]?.path !== file.path || entries[i]?.code !== file.code)));
-    const changes = { overlaps, changedAfterExit, tasks: run.tasks,
+    const id = handle?.repo_id ?? repoId;
+    const review = summarize ? await window.crab.termReview(id, run.base, head) : undefined;
+    const before = new Map(previous?.files.map(file => [file.path, file]));
+    const after = new Map(review?.snapshot.files.map(file => [file.path, file]));
+    const changedPaths: string[] = [];
+    const uncertain: string[] = [];
+    if (previous && review) {
+      for (const path of new Set([...before.keys(), ...after.keys()])) {
+        const left = before.get(path), right = after.get(path);
+        if (!left || !right || left.code !== right.code ||
+            left.fingerprint && right.fingerprint && left.fingerprint !== right.fingerprint) changedPaths.push(path);
+        if (left && (!left.fingerprint || left.partial) || right && (!right.fingerprint || right.partial)) uncertain.push(path);
+      }
+    }
+    const incomplete = !!(previous?.truncated || review?.snapshot.truncated || uncertain.length || run.branch && !previous);
+    const changedAfterExit = run.exitCode !== undefined && (current !== head || incomplete || changedPaths.length > 0 ||
+      !!run.branch && review?.snapshot.head !== head);
+    const paths = new Map(committed.map(file => [file.path, file.status.startsWith("D") ? run.base : head]));
+    for (const entry of entries) paths.set(entry.path, entry.code.includes("D") ? head : undefined);
+    const storage = { git: 0, lfs: 0, crab: 0, pointerBytes: 0, unknown: paths.size };
+    // Bound native metadata lookups. A deleted path is measured at its source revision.
+    if (summarize) {
+      const local = new Map(review?.working?.map(file => [file.path, file]));
+      const files = [...paths].slice(0, 64);
+      for (let i = 0; i < files.length; i += 4) {
+        await Promise.all(files.slice(i, i + 4).map(async ([path, rev]) => {
+          const info = rev ? await rpc.stat(id, path, rev).catch(() => null) : local.get(path);
+          if (!info) return;
+          storage.unknown--;
+          storage[info.kind]++;
+          if (info.kind !== "git") storage.pointerBytes += info.size;
+        }));
+      }
+    }
+    const summary = { files: paths.size, added: review?.added, deleted: review?.deleted, binary: review?.binary,
+      storage, agent: run.agent, exitCode: run.exitCode, reported: run.reported };
+    const changes = { summary, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
       staged: entries.filter(e => e.code !== "??" && e.code[0] !== " "),
       unstaged: entries.filter(e => e.code !== "??" && e.code[1] !== " "),
       untracked: entries.filter(e => e.code === "??"), runId: run.runId, cwd: run.cwd, branch: run.branch, shared: !run.branch,
@@ -180,7 +215,7 @@ export async function runDiff(repoId: string, run: AgentRun, args: string[], sig
 export type Integration = "merge" | "cherry-pick" | "discard";
 
 export async function integrateRun(repoId: string, root: string, run: AgentRun, action: Integration,
-  sha: string | undefined, signal: AbortSignal, active: () => boolean, peers: AgentRun[] = []) {
+  sha: string | undefined, signal: AbortSignal, active: () => boolean, peers: () => AgentRun[] = () => []) {
   const inspect = async () => {
     const { worktrees } = await rpc.gitWorktreeList(repoId);
     const head = await verifyRun(repoId, run, worktrees);
@@ -202,13 +237,20 @@ export async function integrateRun(repoId: string, root: string, run: AgentRun, 
     return { head, target: target.branch, base: target.head };
   };
   const before = await inspect();
-  const overlaps = action !== "discard" && peers.length ? (await runChanges(repoId, run, false, peers)).changes.overlaps : [];
-  const warning = overlaps.map(item => "\nOverlaps " + item.name + " on " + item.paths.slice(0, 5).join(", ")).join("");
+  const checkOverlaps = async () => {
+    const others = peers();
+    return action !== "discard" && others.length ? (await runChanges(repoId, run, false, others)).changes.overlaps : [];
+  };
+  const overlaps = await checkOverlaps();
+  const warning = overlaps.map(item => "\nOverlaps " + item.name + " (" + item.branch + ") on " + item.paths.slice(0, 5).join(", ")).join("");
   const question = action === "discard"
     ? "Remove the clean worktree at " + run.cwd + "? Git keeps branch " + run.branch + "."
     : `${action === "merge" ? "Merge" : "Cherry-pick"} ${sha ?? before.head} from ${run.branch} into ${before.target} at ${root}?\nOnly committed changes will be included.`;
   if (!active() || !await requestConfirmation(question + warning, signal)) throw new Error("Operation cancelled");
   // A terminal or another editor may have switched branches while the user read the prompt.
+  if (JSON.stringify(await checkOverlaps()) !== JSON.stringify(overlaps)) {
+    throw new Error("Overlapping changes changed. Review again.");
+  }
   const after = await inspect();
   if (!active() || signal.aborted || before.head !== after.head || before.base !== after.base || before.target !== after.target) {
     throw new Error("Checkout changed or terminal inactive. Review the changes again.");
