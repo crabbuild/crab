@@ -3,9 +3,9 @@ import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Codex workspace-write permits temporary files but can deny loopback.
+// Agent sandboxes can permit temporary files while denying loopback.
 // Only this helper's two mailbox operations reach the existing terminal API.
-export function openMailbox(env: Record<string, string>, failed: () => void) {
+export function openMailbox(env: Record<string, string>, failed: () => void, local?: (args: string[]) => unknown) {
   const dir = mkdtempSync(join(tmpdir(), "crab-mail-"));
   const lifetime = new AbortController();
   const token = env.CRAB_DESKTOP_TOKEN;
@@ -16,6 +16,7 @@ export function openMailbox(env: Record<string, string>, failed: () => void) {
         args.length === 3 && args[0] === "send" && args[1] === "parent" && typeof args[2] === "string")) {
       throw new Error("Invalid mailbox operation");
     }
+    if (local) return { value: local(args) };
     const response = await fetch("http://127.0.0.1:" + env.CRAB_DESKTOP_PORT + "/terminal/helper", {
       method: "POST", redirect: "error", body,
       headers: { authorization: "Bearer " + token, "x-crab-terminal": env.CRAB_DESKTOP_TERMINAL_ID },

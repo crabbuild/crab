@@ -52,12 +52,19 @@ test("installed agent CLIs report from separate background worktrees", async () 
     async function run(cmd: string, approve = false) {
       const dest = "proof" + ++i;
       await terminal.focus();
-      await page.keyboard.type(cmd + " > " + dest + " 2>stderr || cp stderr " + dest);
+      await page.keyboard.type(cmd + " > pending 2>stderr || cp stderr pending; mv pending " + dest);
       await page.keyboard.press("Enter");
-      if (approve) await page.getByRole("alertdialog").getByRole("button", { name: "Confirm" }).click({ timeout: 30000 });
       const f = path.join(repo, dest);
+      if (approve) {
+        const confirm = page.getByRole("alertdialog").getByRole("button", { name: "Confirm" });
+        await expect.poll(async () => existsSync(f) && readFileSync(f, "utf8").length > 0 || await confirm.isVisible(), { timeout: 30000 }).toBe(true);
+        if (await confirm.isVisible()) await confirm.click();
+      }
       await expect.poll(() => existsSync(f) && readFileSync(f, "utf8").trim().length > 0, { timeout: 40000 }).toBe(true);
-      return readFileSync(f, "utf8").trim();
+      const output = readFileSync(f, "utf8").trim();
+      if (approve && !output.startsWith("{")) throw new Error(output.slice(0, 200));
+      if (output.startsWith("{") && JSON.parse(output).code) throw new Error(JSON.parse(output).message);
+      return output;
     }
     expect(await run("crab status --help")).toContain("crab status");
     const cli = "crab terminal ";
@@ -87,10 +94,36 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await expect(terminal).toBeVisible();
     for (const job of jobs) {
       const tab = page.locator("[data-tab-id]").filter({ hasText: job.name });
+      if (await tab.locator("[data-program-state]").textContent() !== "Done") {
+        const { received, queued, replied } = JSON.parse(await run(cli + "messages " + job.name));
+        console.log(job.name, { received, queued, replied });
+      }
       await expect(tab.locator("[data-program-state]"), job.name).toHaveText("Done");
     }
     expect(JSON.parse(await run(cli + "wait --attention --timeout 5")).reason).toBe("report");
     expect(JSON.parse(await run(cli + "wait --all --timeout 5")).reason).toBe("all");
+    expect(JSON.parse(await run(cli + "tree")).children).toHaveLength(2);
+    expect(JSON.parse(await run(cli + "attention --json"))).toHaveLength(2);
+    expect(JSON.parse(await run(cli + "review check-codex --summary"))).toMatchObject({ readiness: "No changes" });
+    const toggle = page.getByRole("button", { name: "Toggle agent navigator" });
+    await toggle.click();
+    const rail = page.getByRole("complementary", { name: "Agent navigator" });
+    await expect(rail).toContainText("check-claude");
+    await rail.screenshot({ path: test.info().outputPath("live-navigator.png") });
+    await rail.getByRole("button", { name: "Collapse tasks" }).click();
+    await expect(rail.getByText("check-claude")).toBeHidden();
+    await rail.getByRole("button", { name: "Expand tasks" }).click();
+    await run(cli + "peek check-codex");
+    const preview = page.getByRole("dialog", { name: /check-codex/ });
+    await expect(preview.getByRole("button", { name: "Pin in split" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeHidden();
+    await page.keyboard.press("Meta+Shift+j");
+    await expect(page.getByRole("navigation", { name: "Agent task" })).toBeVisible();
+    await page.keyboard.press("Meta+Shift+ArrowDown");
+    await page.keyboard.press("Meta+Shift+ArrowUp");
+    await expect(page.getByRole("navigation", { name: "Agent task" })).toBeHidden();
+    await toggle.click();
     const reports: Array<{ from: string; text: string }> = JSON.parse(await run(cli + "receive"));
     console.log("Reports", reports.map(message => message.from));
     expect.soft(reports).toHaveLength(jobs.length);
@@ -105,11 +138,39 @@ test("installed agent CLIs report from separate background worktrees", async () 
       console.log(job.name, "exit", status.exitCode);
       expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({
         queued: 0, received: 1, replied: 1,
+        deliveries: [{ id: expect.any(String), receivedAt: expect.any(Number) }],
         lastQueuedAt: expect.any(Number), lastReceivedAt: expect.any(Number), lastRepliedAt: expect.any(Number),
       });
       expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
       expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });
     }
+    // Only the chosen tracked patch can enter a separate agent's checkout.
+    const selectedWord = randomUUID().slice(0, 8);
+    writeFileSync(path.join(jobs[0].cwd, "marker.txt"), selectedWord + "\n");
+    writeFileSync(path.join(jobs[0].cwd, "unrelated"), "private");
+    await run(cli + "review check-codex");
+    const firstReview = page.getByRole("dialog", { name: /check-codex/ });
+    await expect(firstReview).toContainText("Recheck changes");
+    await firstReview.getByText("marker.txt", { exact: true }).first().click();
+    await firstReview.getByRole("button", { name: /Ask Claude Code to review file/ }).click();
+    const handoff = page.getByRole("dialog", { name: /Review check-codex with claude/ });
+    await handoff.getByRole("textbox").fill("Read marker.txt. Return only its contents in your final answer. Do not send a separate report or edit files.");
+    await handoff.getByRole("button", { name: "OK" }).click();
+    const confirm = page.getByRole("alertdialog");
+    await expect(confirm).toContainText("+" + selectedWord);
+    await expect(confirm).not.toContainText("private");
+    await confirm.getByRole("button", { name: "Confirm" }).click();
+    const transfer = page.locator("[data-tab-id]").filter({ hasText: "review-" });
+    await expect(transfer.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="messagingFailed"],[data-program-state="unreported"]')).toBeVisible({ timeout: 90000 });
+    await expect(transfer.locator("[data-program-state]")).toHaveText("Done");
+    const handed = JSON.parse(await run(cli + "list")).find((item: { name: string }) => item.name.startsWith("review-"));
+    expect(handed.agent).toBe("claude");
+    expect(handed.cwd).not.toBe(jobs[0].cwd);
+    expect(existsSync(path.join(handed.cwd, "unrelated"))).toBe(false);
+    expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ text: selectedWord }]);
+    await transfer.hover();
+    await transfer.getByRole("button", { name: "Close terminal" }).click();
+    await expect(transfer).toHaveCount(0);
     // A different parent can see conflicting paths, never another parent's inbox.
     const tabs = page.locator("[data-tab-id][data-session-type]");
     const before = await tabs.count();
@@ -150,6 +211,11 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await expect(helper).toHaveCount(0);
     expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ runId: expect.stringMatching(/^@/), text: staged }]);
     expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("unstaged");
+    await toggle.click();
+    await rail.getByRole("button", { name: "Peek at check-claude" }).click();
+    await page.getByRole("button", { name: "Pin in split" }).click();
+    await expect(page.locator("textarea[aria-label='Terminal input']:visible")).toHaveCount(2);
+    await expect(page.getByRole("navigation", { name: "Agent task" })).toContainText("check-claude");
   } finally {
     await app.close();
     await closeFixtureDaemon(path.join(root, "profile"));

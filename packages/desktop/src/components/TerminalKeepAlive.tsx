@@ -228,14 +228,30 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
       return () => clearInterval(intervalId);
     }, []);
 
-    const [visit, setVisit] = useState<{ source: string; target: string; tab: string; name: string }>();
+    type Visit = { source: string; target: string; runId: string; name: string };
+    const visitKey = "crab.terminal.taskVisit";
+    const [visit, setVisit] = useState<Visit | undefined>(() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(visitKey) ?? "null");
+        if (saved && typeof saved.source === "string" && typeof saved.target === "string" &&
+            typeof saved.name === "string" && typeof saved.runId === "string" && /^@[a-f0-9-]{36}$/.test(saved.runId)) return saved;
+      } catch { /* Navigation is optional when profile storage is unavailable. */ }
+    });
     // A direct trip into a checkout must not evict the originating PTY,
     // even when the normal terminal cache holds only one repository.
-    const origin = visit && repos.some(r => r.repo_id === visit.source) && repos.some(r => r.repo_id === visit.target)
-      ? repoKey(visit.source) : undefined;
+    const source = visit && repos.find(r => r.path === visit.source && !r.is_remote);
+    const target = visit && repos.find(r => r.path === visit.target && !r.is_remote);
+    const origin = source && target ? source.path : undefined;
     useEffect(() => {
-      if (visit && (!origin || activeRepoId && activeRepoId !== visit.target)) setVisit(undefined);
-    }, [activeRepoId, visit, origin]);
+      if (target && activeRepoId && activeRepoId !== target.repo_id) setVisit(undefined);
+      else if (origin) setLruOrder(prev => prev.includes(origin) ? prev : [...prev, origin]);
+    }, [activeRepoId, target, origin]);
+    useEffect(() => {
+      try {
+        if (visit) localStorage.setItem(visitKey, JSON.stringify(visit));
+        else localStorage.removeItem(visitKey);
+      } catch { /* In-memory return still works. */ }
+    }, [visit]);
 
     // Enforce the cap: keep all pinned repos plus the first `effectiveCap`
     // unpinned entries from the LRU list. Pinned repos are never evicted.
@@ -294,10 +310,10 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 repo={repo}
                 persistenceKey={repo.path ?? repo.repo_id}
                 visible={isActive}
-                taskReturn={origin && visit?.target === repo.repo_id ? visit : undefined}
+                taskReturn={source && visit && target?.repo_id === repo.repo_id ? { repoId: source.repo_id, tab: visit.runId, name: visit.name } : undefined}
                 onVisitTask={openWorktree && (async (run) => {
-                  const target = await openWorktree(run.cwd);
-                  setVisit({ source: repo.repo_id, target, tab: run.tabId, name: run.name });
+                  await openWorktree(run.cwd);
+                  if (repo.path) setVisit({ source: repo.path, target: run.cwd, runId: run.runId, name: run.name });
                 })}
                 startupRequest={isActive ? startupRequest : null}
                 onStartupRequestHandled={onStartupRequestHandled}

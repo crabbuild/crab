@@ -89,6 +89,24 @@ export async function runWithEvidence(id: string, cwd: string | undefined, defin
   }
 }
 
+export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./terminal-runs").runChanges>>["changes"],
+  checks?: Awaited<ReturnType<typeof checkResults>>) {
+  if (changes.summary.exitCode === undefined) return "Exit unverified";
+  if (changes.shared) return "Shared checkout";
+  // A clean, verified tip can already be merged even when the user has
+  // removed scratch files since the exit snapshot.
+  if (changes.merged) return "Integrated";
+  if (changes.changedAfterExit || changes.incomplete) return "Recheck changes";
+  if (changes.summary.exitCode !== 0) return "Agent failed";
+  if (changes.summary.messagingFailed || !changes.summary.reported) return "Check report";
+  if (!changes.summary.files) return "No changes";
+  if (changes.overlaps.length) return "Overlapping changes";
+  if (checks?.checks.some(check => check.status === "failed")) return "Checks failed";
+  if (checks?.status === "running") return "Checks running";
+  if (checks?.status === "stale") return "Recheck workflow";
+  return checks?.status === "passed" ? "Ready for review" : "Checks unverified";
+}
+
 export async function checkResults(id: string, cwd: string, failed = false) {
   const seen = new Set<string>();
   const latest = evidence.filter(entry => {

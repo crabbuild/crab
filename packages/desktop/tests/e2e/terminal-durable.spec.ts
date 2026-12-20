@@ -59,6 +59,7 @@ case "$*" in
 esac
 echo "$$" > "../${agent}.pid"
 while ! test -f ../release; do sleep 0.1; done
+crab terminal receive > "../${agent}.inbox"
 echo content > "${agent}.txt"
 git add "${agent}.txt"
 git commit -qm "${agent} change"
@@ -83,7 +84,7 @@ echo '${report("ready-" + words[index])}'
   async function command(args: string, approve = false) {
     const dest = "../out-" + ++seq;
     await input().focus();
-    await page.keyboard.type("crab terminal " + args + " > " + dest + " 2>../err || cp ../err " + dest);
+    await page.keyboard.type("crab terminal " + args + " > ../pending 2>&1; mv ../pending " + dest);
     await page.keyboard.press("Enter");
     const file = path.join(repo, dest);
     if (approve) {
@@ -119,7 +120,8 @@ echo '${report("ready-" + words[index])}'
     const jobs: Array<{ runId: string; cwd: string; durableId: string }> = [];
     for (const [i, agent] of clients.entries()) {
       const option = live ? !i && model ? "--model " + model + " " : "" : "--keep-report ";
-      jobs.push(await command(`run --bg --name task${i} --durable ${option}${agent} 'Remember the word ${words[i]} for a later follow-up. Respond with exactly ready-${words[i]}. Do not edit anything or call tools.'`, true));
+      jobs.push(await command(`run --bg --name task${i} --durable ${option}${agent} 'Get the word from crab terminal receive, retry if empty. Remember the word for a later follow-up. Respond with ready- followed by that exact word, nothing else. Do not edit files.'`, true));
+      if (live) expect(await command("send task" + i + " " + words[i])).toEqual({ queued: true });
     }
     expect(jobs[0].cwd).not.toEqual(jobs[1].cwd);
     expect(jobs.every(job => job.durableId.startsWith("term-a-"))).toBe(true);
@@ -127,8 +129,14 @@ echo '${report("ready-" + words[index])}'
     if (!live) {
       expect(await command("follow-up task0 'Do not run this draft'")).toMatchObject({ draft: true, submitted: false });
       expect(await command("messages task0")).toMatchObject({ draft: true, queued: 0, saved: false });
+      for (const [i, word] of words.entries()) expect(await command("send task" + i + " " + word)).toEqual({ queued: true });
       expect(await command("follow-up task1 'Review after restart' --keep", true)).toMatchObject({ saved: true, submitted: false });
       await expect(call(page, "git_worktree_remove", { repo_id: "durable", path: jobs[0].cwd })).rejects.toThrow(/active terminal/);
+    }
+    if (!live) {
+      expect(await command("focus task0")).toEqual({ opened: jobs[0].runId });
+      await page.getByRole("button", { name: "Toggle agent navigator" }).click();
+      await expect(page.getByRole("navigation", { name: "Agent task" })).toContainText("task0");
     }
     await app.close({ persist: true });
     rmSync(entry);
@@ -136,8 +144,20 @@ echo '${report("ready-" + words[index])}'
     app = await launch();
     page = await app.firstWindow();
     await expect(input()).toBeVisible({ timeout: 20000 });
-    if (!live) writeFileSync(path.join(root, "release"), "");
+    if (!live) {
+      const rail = page.getByRole("complementary", { name: "Agent navigator" });
+      await expect(rail).toContainText("task1");
+      await expect(page.getByRole("navigation", { name: "Agent task" })).toContainText("task0");
+      await page.getByRole("button", { name: "Back to parent terminal" }).click();
+      await page.getByRole("button", { name: "Toggle agent navigator" }).click();
+      writeFileSync(path.join(root, "release"), "");
+    }
     await expect(finished()).toHaveCount(2, { timeout: live ? 170000 : 15000 });
+    for (const [i, client] of clients.entries()) {
+      expect(await command("messages task" + i)).toMatchObject({ queued: 0, received: 1,
+        deliveries: [{ id: expect.any(String), queuedAt: expect.any(Number), receivedAt: expect.any(Number) }] });
+      if (!live) expect(JSON.parse(readFileSync(path.join(root, client + ".inbox"), "utf8"))).toEqual([{ from: "parent", text: words[i] }]);
+    }
     if (!live) {
       await page.reload();
       await expect(input()).toBeVisible({ timeout: 20000 });
@@ -150,6 +170,7 @@ echo '${report("ready-" + words[index])}'
     for (const result of checkpoints()) {
       expect(result.snapshot.head).toMatch(/^[a-f0-9]{40}$/);
       expect(result.output).toBeUndefined();
+      expect(result.mail).toBeUndefined();
       if (live) expect(result.report).toBeUndefined();
       else expect(result.report).toMatch(/^ready-/);
     }
@@ -286,6 +307,7 @@ echo '${report("ready-" + words[index])}'
     expect((await command("merge task0", true)).head).toBe(commit.sha);
     expect(readFileSync(path.join(repo, "codex.txt"), "utf8")).toBe("content\n");
     const [other] = await command("commits task1");
+    expect(await command("review task0 --summary")).toMatchObject({ readiness: "Integrated" });
     await command("cherry-pick task1 " + other.sha, true);
     expect(readFileSync(path.join(repo, "claude.txt"), "utf8")).toBe("content\n");
     await command("discard task1", true);

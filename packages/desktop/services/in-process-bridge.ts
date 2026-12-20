@@ -188,7 +188,7 @@ export class InProcessBridge {
     const shellArgs = cli?.args ?? this.getLoginShellArgs(requestedShell);
     const stream = helper && new AgentOutput(helper.agent, requestedCwd);
     delete termEnv.CRAB_DESKTOP_MAILBOX;
-    if (stream && helper?.agent === "codex" && termEnv.CRAB_DESKTOP_TOKEN) {
+    if (stream && termEnv.CRAB_DESKTOP_TOKEN) {
       this.mailboxes.set(id, openMailbox(termEnv, () => { stream.result.messagingFailed = true; }));
     }
     let term: IPty;

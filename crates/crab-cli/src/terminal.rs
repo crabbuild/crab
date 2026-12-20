@@ -38,7 +38,12 @@ crab terminal list
 crab terminal status <name>
 crab terminal signal <working|blocked|idle|clear>
 crab terminal changes <name|run-id> [--latest|--all|--storage]
-crab terminal review <name|run-id>
+crab terminal tree
+crab terminal attention --json
+crab terminal focus <name|run-id|parent>
+crab terminal peek <name|run-id>
+crab terminal worktree open <name|run-id>
+crab terminal review <name|run-id> [--summary]
 crab terminal read <name> [--lines <1-500>]
 crab terminal events [--once] [--after <cursor>]
 crab terminal commits <name|run-id>
@@ -180,7 +185,11 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             "show",
             view @ ("changes" | "history" | "branches" | "worktrees" | "large-files"),
         ] => *view,
-        ["context" | "history"]
+        ["context" | "history" | "tree"]
+        | ["attention", "--json"]
+        | ["focus" | "peek", _]
+        | ["review", _, "--summary"]
+        | ["worktree", "open", _]
         | ["capabilities", "--json"]
         | ["messages", _]
         | ["follow-up", _, _, ..]
@@ -329,7 +338,10 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
             "events" => "ndjson: cursor, reset, events",
             "checks" => "object: checks, status",
             "diff" => "object: paths or path with patch, truncated or large file kind",
-            "messages" => "object: queued, received, replied, messagingFailed, draft, lastQueuedAt, lastReceivedAt, lastRepliedAt",
+            "tree" => "object: parent, children",
+            "attention" => "array of children needing attention",
+            "review" => "object: opened or readiness, checks, changes summary",
+            "messages" => "object: deliveries, queued, received, replied, messagingFailed, draft, lastQueuedAt, lastReceivedAt, lastRepliedAt",
             "receive" | "history" | "commits" | "list" => "array",
             "show" if syntax.starts_with("show <") => "text",
             _ => "json",
@@ -337,7 +349,7 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
         let scope = match name {
             "context" if syntax.starts_with("context ") => "caller or selected parent for options",
             "signal" | "receive" | "send" | "schema" | "help" => "caller",
-            "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
+            "tree" | "attention" | "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
             _ => "selected parent",
         };
         Some(json!({"name":name,"syntax":syntax,"result":result,"scope":scope,"confirmation":confirmed}))

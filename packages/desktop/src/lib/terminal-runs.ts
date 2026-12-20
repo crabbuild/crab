@@ -23,6 +23,10 @@ export interface AgentRun {
   session?: string;
   durableId?: string;
   parentId?: string;
+  originalParentId?: string;
+  seen?: boolean;
+  parentLabel?: string;
+  rebound?: boolean;
   cwd: string;
   branch?: string;
   base?: string;
@@ -74,7 +78,9 @@ export function readRuns(value: unknown): AgentRun[] {
           partial: partial === true || undefined })) })) : undefined;
     const savedDraft = durableId && typeof item.savedDraft === "string" && item.savedDraft.length <= 600 &&
       !/[\p{Cc}\p{Bidi_Control}]/u.test(item.savedDraft) ? item.savedDraft : undefined;
-    runs.push({ messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
+    runs.push({ originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
+      seen: item.seen === true || undefined, parentLabel: typeof item.parentLabel === "string" ? item.parentLabel.slice(0, 100) : undefined,
+      rebound: item.rebound === true || undefined, messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
@@ -169,7 +175,9 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
     }
     const summary = { files: paths.size, added: review?.added, deleted: review?.deleted, binary: review?.binary,
       storage, agent: run.agent, exitCode: run.exitCode, reported: run.reported, messagingFailed: run.messagingFailed };
-    const changes = { summary, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
+    const merged = !!(retain && run.tip && run.tip !== run.base && current === run.tip && !entries.length &&
+      (await window.crab.termWorktrees(repoId)).some(tree => tree.path === run.cwd && tree.branch === run.branch && tree.head === current && tree.merged));
+    const changes = { summary, merged, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
       staged: entries.filter(e => e.code !== "??" && e.code[0] !== " "),
       unstaged: entries.filter(e => e.code !== "??" && e.code[1] !== " "),
       untracked: entries.filter(e => e.code === "??"), runId: run.runId, cwd: run.cwd, branch: run.branch, shared: !run.branch,

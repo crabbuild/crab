@@ -1,9 +1,12 @@
+import { DeliveryQueue } from "./terminal-delivery";
+import { openMailbox } from "./terminal-mailbox";
 import { stripVTControlCharacters } from "node:util";
 
 import { checkoutSnapshot, type CheckoutSnapshot } from "./terminal-checkpoints";
 
 export interface AgentResult {
   snapshot?: CheckoutSnapshot;
+  mail?: DeliveryQueue["status"];
   recovered?: boolean;
   session?: string;
   report?: string;
@@ -40,6 +43,33 @@ export class AgentOutput {
   constructor(private readonly agent: "codex" | "claude", private readonly cwd?: string,
     private readonly save?: (result: AgentResult) => void) {}
 
+  private queue?: DeliveryQueue;
+  closeMailbox?: () => void;
+
+  startMailbox(env: Record<string, string>) {
+    // A daemon can outlive Desktop. This key authorizes only the private
+    // mailbox, never the command channel belonging to a parent shell.
+    env.CRAB_DESKTOP_TOKEN = crypto.randomUUID();
+    const queue = this.queue = new DeliveryQueue();
+    this.result.mail = queue.status;
+    this.closeMailbox = openMailbox(env, () => { this.result.messagingFailed = true; }, args => {
+      if (args[0] === "receive") return queue.receive();
+      const text = args[2];
+      if (!text.trim() || text.length > 4096 || this.result.report) throw new Error("Send one final report up to 4096 characters");
+      this.result.report = text;
+      return { queued: true };
+    });
+  }
+
+  message(text?: string) {
+    if (!this.queue) throw new Error("Agent mailbox unavailable");
+    if (text !== undefined) {
+      if (this.result.exitCode !== undefined) throw new Error("Agent exited");
+      this.queue.send(text);
+    }
+    return this.queue.status;
+  }
+
   read() { return this.finalizing ?? this.result; }
 
   feed(chunk: string) {
@@ -62,6 +92,10 @@ export class AgentOutput {
   }
 
   finish(code: number) {
+    this.closeMailbox?.();
+    this.closeMailbox = undefined;
+    if (this.queue?.status.queued) this.result.messagingFailed = true;
+    this.queue = undefined;
     this.feed("\n");
     this.result.exitCode = code;
     if (this.cwd) this.finalizing = checkoutSnapshot(this.cwd).then(snapshot => {
@@ -69,7 +103,7 @@ export class AgentOutput {
       this.save?.(this.result);
       return this.result;
     });
-    if (!code && this.completed && this.answer) this.result.report = this.answer;
+    if (!this.result.report && !code && this.completed && this.answer) this.result.report = this.answer;
   }
 
   private line(line: string): string {

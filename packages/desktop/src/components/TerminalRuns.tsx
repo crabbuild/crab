@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronRight, FileDiff, GitBranch, History, Network, Terminal } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Eye, FileDiff, GitBranch, History, Network, Terminal } from "lucide-react";
 import { cn } from "../lib/utils";
 import type { LeafTab } from "../lib/terminal-split-tree";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
-import { checkResults } from "../lib/terminal-checks";
+import { reviewReadiness, checkResults } from "../lib/terminal-checks";
 import { rpc } from "../ipc";
 import { rangeFor, runOutcome, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
@@ -19,6 +19,8 @@ interface Props {
   tabs: LeafTab[];
   active?: string | null;
   onFocus: (id: string) => void;
+  onPeek: (run: OpenRun) => void;
+  onHandoff?: (run: AgentRun, file?: string, committed?: boolean) => void;
   onVisit?: (run: OpenRun) => void;
   repo: OpenRepo;
   runs: Run[];
@@ -63,7 +65,11 @@ export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick
   );
 }
 
-export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onHandoff, runs: all, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+  const [query, setQuery] = useState("");
+  const runs = all.filter(run => [repo.label, run.branch, run.name, run.agent, run.parentLabel, run.runId, run.state,
+    "activity" in run && run.activity, "unread" in run && run.unread && "unread"].filter(Boolean)
+    .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const history = runs.filter(run => !("tabId" in run));
   function row(run: Run) {
     const open = "tabId" in run;
@@ -85,12 +91,14 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
                 <span className="truncate">{run.name}</span>
               </Button>
             ) : <strong className="truncate pl-2">{run.name}</strong>}
-            <span className="shrink-0 text-muted-foreground">{agent}{run.durableId && " · Durable"}</span>
+            <span className="shrink-0 text-muted-foreground">{agent}{open && run.state === "exited" && !run.seen && " · New"}</span>
             {open && run.unread > 0 && <span className="text-info">{run.unread} unread</span>}
           </div>
           <div className={cn("flex items-center", (!open || !run.branch) && "pl-2")}>
             <Branch run={run} onVisit={onVisit} />
           </div>
+          <p className="pl-2 text-muted-foreground">{run.durableId ? "Durable" : "App session"}
+            {(run.rebound || !open) && run.parentLabel && (run.rebound ? " · Reassigned from " : " · Parent ") + run.parentLabel}</p>
           {!open && <p className="mt-1 pl-2 text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -100,6 +108,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
             state === "error" || state === "messagingFailed" ? "text-destructive" : "text-muted-foreground")}>
             <span className="size-1.5 rounded-full bg-current" />{status}
           </span>
+          {open && <Button size="icon-xs" variant="ghost" title={"Peek at " + run.name} onClick={() => onPeek(run)}><Eye /></Button>}
           {run.draft && <Button size="xs" variant="ghost" disabled={!canContinue}
             onClick={() => onContinue?.(run, false, true)}>Clear draft</Button>}
           {run.state === "running" && run.durableId && (
@@ -130,9 +139,18 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview runs={runs} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[70vh] space-y-3 overflow-auto px-4 pb-4">
+            <input autoFocus type="search" aria-label="Search agent runs" placeholder="Search tasks, branches, parents or agents…"
+              className="h-8 w-full rounded-md border border-input bg-background px-3 text-xs" value={query}
+              onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+                if (event.key !== "Enter" || event.nativeEvent.isComposing || !runs.length) return;
+                const first = runs[0];
+                if ("tabId" in first) onFocus(first.tabId);
+                else onSelect(first);
+              }} />
+            {!runs.length && query && <p className="text-xs text-muted-foreground">No matching tasks</p>}
             {tabs.map(tab => {
               const children = runs.filter(run => "tabId" in run && run.ownerTabId === tab.id);
               if (!children.length) return null;
@@ -171,7 +189,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
   );
 }
 
-function RunReview({ repo, run, runs, back, integrate, onCheck }: { onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
   const peers = useRef(runs);
   peers.current = runs;
   const [latest, setLatest] = useState(false);
@@ -236,11 +254,19 @@ function RunReview({ repo, run, runs, back, integrate, onCheck }: { onCheck?: Pr
           <Button variant="outline" size="compact" disabled={!!result.changes.working.length}
             onClick={() => integrate("discard")}>Remove worktree</Button>
         </>}
+        {result && run.branch && run.tip && run.exitCode !== undefined && result.changes.current === run.tip &&
+          (selection || result.changes.committed.length > 0) &&
+          <Button size="compact" variant="outline" disabled={!onHandoff}
+            title={!onHandoff ? "Select the parent terminal first" : selection?.path ?? "Committed changes only"}
+            onClick={() => onHandoff?.(rangeFor(run, latest), selection?.path, selection?.committed)}>
+            Ask {run.agent === "codex" ? "Claude Code" : "Codex"} to review{selection ? " file" : " commits"}
+          </Button>}
         <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
       </div>
       {run.messagingFailed && <p className="text-xs text-destructive">Messaging failed. Review the helper output before using its report.</p>}
       {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
       {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+        <strong className="text-foreground">{reviewReadiness(result.changes, checks)}</strong>
         <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
           {run.reported ? " · Agent report received" : ""} · Checks {checks?.status ?? "unverified"}</span>
         {checks?.checks.map(check => <span key={check.id} title={check.head}>{check.path} · {check.stages.join(", ")} · {check.status}</span>)}

@@ -475,3 +475,49 @@ it("keeps a rejected reply visible when the agent sends a later report", async (
   expect(helpers.exit("child", 0)).toBe("messagingFailed");
   await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "fallback" }]);
 });
+
+it("restricts task navigation to the selected owner and hides private siblings", async () => {
+  const { helpers, launch, owner, command } = setup();
+  const run = await launch() as { runId: string };
+  const navigate = vi.fn();
+  const navigateAs = (id: string, active: boolean, ...args: string[]) =>
+    helpers.handle(id, args, { ...owner, foreground: () => active, navigate, controller: new AbortController() });
+  await expect(command("two", "tree")).resolves.toMatchObject({ children: [] });
+  await expect(navigateAs("one", false, "focus", "worker")).rejects.toThrow("parent");
+  await expect(navigateAs("two", true, "peek", run.runId)).rejects.toThrow("matching");
+  await expect(navigateAs("child", true, "worktree", "open", run.runId)).rejects.toThrow("parent");
+  expect(navigate).not.toHaveBeenCalled();
+  await navigateAs("one", true, "focus", "parent");
+  await navigateAs("one", true, "peek", "worker");
+  await navigateAs("one", true, "worktree", "open", run.runId);
+  expect(navigate.mock.calls).toEqual([["focus", "one"], ["peek", "child"], ["worktree", "child"]]);
+});
+
+it("marks a completion seen without acknowledging its report", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  helpers.signal("child", "blocked", "Choose a branch");
+  await expect(command("one", "attention", "--json")).resolves.toMatchObject([{ activity: "blocked" }]);
+  await expect(command("one", "events", "--once")).resolves.toMatchObject({
+    events: expect.arrayContaining([expect.objectContaining({ type: "assistance", text: "Choose a branch" })]),
+  });
+  helpers.exit("child", 0, { output: "", report: "complete" });
+  helpers.markSeen("child");
+  expect(helpers.runs()[0]).toMatchObject({ seen: true, unread: 1 });
+  await command("one", "receive");
+  await expect(command("one", "attention", "--json")).resolves.toEqual([]);
+});
+
+it("tracks each retrieval without retaining message bodies in history or receipts", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  await command("one", "send", "worker", "private");
+  await command("one", "send", "worker", "private");
+  const before = await command("one", "messages", "worker") as { deliveries: { id: string }[] };
+  expect(new Set(before.deliveries.map(item => item.id)).size).toBe(2);
+  expect(JSON.stringify([before, helpers.history])).not.toContain("private");
+  await command("child", "receive");
+  await expect(command("one", "messages", "worker")).resolves.toMatchObject({
+    deliveries: before.deliveries.map(({ id }) => ({ id, receivedAt: expect.any(Number) })),
+  });
+});

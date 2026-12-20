@@ -118,6 +118,7 @@ export interface ColdRestoreResumeResult {
 export type DaemonRequest =
   | { id: string; type: "createOrAttach"; payload: CreateOrAttachPayload }
   | { id: string; type: "launchAgent"; payload: CreateOrAttachPayload & { agent: "codex" | "claude"; keepReport?: boolean; args: string[]; command: string } }
+  | { id: string; type: "agentMessage"; payload: { sessionId: string; text?: string } }
   | { id: string; type: "agentResult"; payload: { sessionId: string; attach: boolean } }
   | { id: string; type: "write"; payload: { sessionId: string } }
   | { id: string; type: "resize"; payload: { sessionId: string; cols: number; rows: number } }
