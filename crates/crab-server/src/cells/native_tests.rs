@@ -30,15 +30,7 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
             Ok(output)
         })
     });
-    for class in [
-        repository::CLASS,
-        directory::CLASS,
-        organization::CLASS,
-        catalog::CLASS,
-        xet_index::CLASS,
-        package_registry_catalog::CLASS,
-        package_registry::CLASS,
-    ] {
+    for &(_, class) in runtime::CELL_BINDINGS {
         let cells = cells.clone();
         registry = registry
             .cell(class, move |context, identity| {
