@@ -139,7 +139,7 @@ fn pointer(index: usize, size: u64, count: usize) -> CapsulePointer {
 fn tiny_carries_preserve_larger_historical_runs() {
     let mut frontier = vec![pointer(0, 2 * 1024 * 1024, 4)];
     frontier.extend((1..=4).map(|index| pointer(index, 16 * 1024, 1)));
-    assert_eq!(window(&frontier).unwrap(), Some(1..5));
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), Some(1..5));
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn ordinary_compaction_keeps_original_tier_boundaries() {
             .map(|index| pointer(index, 512 * 1024, members))
             .collect::<Vec<_>>();
         assert_eq!(
-            window(&frontier).unwrap(),
+            window(&frontier, SMALL_RUN_FAN_IN).unwrap(),
             Some(0..segments),
             "level {level}"
         );
@@ -165,14 +165,14 @@ fn small_tier_completion_cannot_carry_a_larger_historical_run() {
         pointer(1, 300 * 1024, 16),
         pointer(2, 300 * 1024, 16),
     ];
-    assert_eq!(window(&frontier).unwrap(), Some(1..3));
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), Some(1..3));
 }
 
 #[test]
 fn large_seed_stays_outside_small_suffix_compaction() {
     let mut frontier = vec![pointer(0, 1024 * 1024 * 1024, 1)];
     frontier.extend((1..=4).map(|index| pointer(index, 1024, 1)));
-    assert_eq!(window(&frontier).unwrap(), Some(1..5));
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), Some(1..5));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn byte_pressure_compacts_a_bounded_prefix_without_the_newest_leaf() {
     let frontier = (0..6)
         .map(|index| pointer(index, 12 * 1024 * 1024, 1))
         .collect::<Vec<_>>();
-    assert_eq!(window(&frontier).unwrap(), Some(0..5));
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), Some(0..5));
 }
 
 #[test]
@@ -189,14 +189,14 @@ fn large_new_leaf_remains_a_stable_segment() {
         .map(|index| pointer(index, 1024, 1))
         .collect::<Vec<_>>();
     frontier.push(pointer(32, 1024 * 1024 * 1024, 1));
-    assert_eq!(window(&frontier).unwrap(), None);
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), None);
 }
 
 #[test]
 fn hard_frontier_pressure_merges_the_cheapest_eligible_adjacent_pair() {
     let mut frontier = vec![pointer(0, 1024 * 1024 * 1024, 1)];
     frontier.extend((1..=64).map(|index| pointer(index, 1024, 1)));
-    assert_eq!(window(&frontier).unwrap(), Some(1..3));
+    assert_eq!(window(&frontier, SMALL_RUN_FAN_IN).unwrap(), Some(1..3));
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn hard_frontier_pressure_keeps_run_count_within_the_wire_bound() {
     let frontier = (0..65)
         .map(|index| pointer(index, 1024, MAX_CAPSULES_PER_RUN))
         .collect::<Vec<_>>();
-    assert!(window(&frontier).is_err());
+    assert!(window(&frontier, SMALL_RUN_FAN_IN).is_err());
 }
 
 #[tokio::test]
@@ -252,10 +252,15 @@ async fn compaction_preserves_an_unread_large_source() {
         leaf = Some(run);
     }
     // Neither the giant historical body nor the known local leaf exists remotely.
-    let compacted = compact_ref_frontier(&router, &mut frontier, leaf.as_ref())
-        .await
-        .unwrap()
-        .unwrap();
+    let compacted = compact_ref_frontier(
+        &router,
+        &mut frontier,
+        leaf.as_ref(),
+        &RecentLeaves::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(frontier[0], large);
     assert_eq!(frontier.len(), 2);
     assert_eq!(compacted.capsules().len(), 4);
@@ -336,5 +341,65 @@ async fn byte_pressure_retains_selected_sources_and_preserves_the_newest_leaf() 
     let mut expected = leaves[..5].to_vec();
     actual.sort();
     expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_ring_reuses_only_verified_leaves_and_falls_back_to_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let recent = RecentLeaves {
+        directory: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    let router = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/test".to_owned(),
+    );
+    let mut frontier = Vec::new();
+    let mut expected = Vec::new();
+    let mut newest = None;
+    for position in 1..=STREAM_FAN_IN {
+        let transaction = CapsuleTransaction::new(
+            &"0".repeat(64),
+            vec![CapsuleRefEdit::new(
+                "refs/heads/main",
+                None,
+                Some(format!("{position:040x}")),
+                None,
+            )],
+        )
+        .unwrap();
+        let capsule = Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap();
+        expected.push(capsule.bytes().clone());
+        let run = crate::capsule_protocol::capsule_leaf_run(capsule).unwrap();
+        frontier.push(crate::capsule_protocol::run_pointer(&run).unwrap());
+        if position == STREAM_FAN_IN {
+            newest = Some(run);
+            break;
+        }
+        // Only the two evicted inputs have an origin copy in this fixture.
+        if position <= 2 {
+            router
+                .store()
+                .put(&router.capsule_path(run.hash()), run.bytes().clone())
+                .await
+                .unwrap();
+        }
+        recent.save(position, run).await;
+    }
+    let replacement = newest.as_ref().unwrap();
+    recent.save(STREAM_FAN_IN, replacement.clone()).await;
+    assert_eq!(dir.path().read_dir().unwrap().count(), STREAM_FAN_IN - 1);
+    let damaged = recent.slot(2).unwrap();
+    std::fs::write(damaged, vec![0; frontier[1].size() as usize]).unwrap();
+    let folded = compact_ref_frontier(&router, &mut frontier, newest.as_ref(), &recent)
+        .await
+        .unwrap()
+        .unwrap();
+    let actual = folded
+        .capsules()
+        .iter()
+        .map(|item| item.bytes().clone())
+        .collect::<Vec<_>>();
     assert_eq!(actual, expected);
 }

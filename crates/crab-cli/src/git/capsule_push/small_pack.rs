@@ -1,0 +1,135 @@
+//! Reuse the physical single-parent walk for bounded, ordinary Git updates.
+
+use super::{PreparedGitPush, Result, check_cancelled};
+use crab_git::incoming_pack::BaseObject;
+use crab_git::pack_stream::{
+    PackResolver, PackScanner, ResolvedObject, StreamLimits, WindowedSource,
+};
+use gix_hash::ObjectId;
+use std::collections::BTreeMap;
+use std::io::Error;
+use tokio_util::sync::CancellationToken;
+
+const MAX_OBJECTS: u32 = 64;
+const MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(super) struct Objects {
+    data: BTreeMap<ObjectId, BaseObject>,
+    size: usize,
+}
+
+impl Objects {
+    pub(super) fn insert(&mut self, oid: ObjectId, object: &BaseObject) -> bool {
+        if self.data.contains_key(&oid) {
+            return true;
+        }
+        if self.data.len() >= MAX_OBJECTS as usize || object.data.len() > MAX_BYTES - self.size {
+            return false;
+        }
+        self.size += object.data.len();
+        self.data.insert(
+            oid,
+            BaseObject {
+                kind: object.kind,
+                data: object.data.clone(),
+            },
+        );
+        true
+    }
+
+    pub(super) fn prepare(
+        self,
+        limit: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PreparedGitPush>> {
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        // Leave pointer handling and malformed-object diagnostics to the full
+        // path. Never treat a failed inspection as proof of a Git-only push.
+        for (oid, object) in &self.data {
+            if !matches!(
+                crab_git::receive_plan::check_object(*oid, object.kind, &object.data),
+                Ok(crab_git::PointerKind::NotAPointer)
+            ) {
+                return Ok(None);
+            }
+        }
+        let mut pack = Vec::new();
+        let objects = self
+            .data
+            .values()
+            .map(|obj| Ok((obj.kind, obj.data.len() as u64, obj.data.as_slice())));
+        let maximum = if limit == 0 {
+            MAX_BYTES as u64
+        } else {
+            limit.min(MAX_BYTES as u64)
+        };
+        match crab_git::pack_writer::write_pack(&mut pack, objects, maximum, || {
+            cancel.is_cancelled()
+        }) {
+            Ok(()) => {}
+            Err(crab_git::pack_writer::Error::Limit) => return Ok(None),
+            Err(crab_git::pack_writer::Error::Cancelled) => {
+                return Err(super::CrabError::Cancelled);
+            }
+            Err(error) => return Err(Error::other(error).into()),
+        }
+        check_cancelled(cancel)?;
+        let limits = StreamLimits {
+            max_pack_bytes: maximum,
+            max_objects: MAX_OBJECTS,
+            max_object_bytes: MAX_BYTES,
+            max_inflated_bytes: MAX_BYTES as u64,
+            max_delta_depth: 0,
+            max_cache_bytes: 0,
+        };
+        let mut scanner = PackScanner::new(limits);
+        scanner.feed(&pack).map_err(Error::other)?;
+        let table = scanner.finish().map_err(Error::other)?;
+        let mut resolver =
+            PackResolver::new(&table, limits, || cancel.is_cancelled()).map_err(Error::other)?;
+        // Full entries have no delta bases. Require every reconstructed ID,
+        // kind and body to match the checked input before using the sidecars.
+        let mut source = WindowedSource::new(
+            |_, _| Err("unexpected delta in full pack".into()),
+            table.size(),
+            table.size(),
+            1,
+        );
+        let mut expected = self.data.iter();
+        let mut verify = |object: ResolvedObject<'_>| {
+            if expected.next().is_some_and(|(id, entry)| {
+                *id == object.oid && entry.kind == object.kind && entry.data == object.data
+            }) {
+                Ok(())
+            } else {
+                Err("reconstructed Git object differs from the local walk".into())
+            }
+        };
+        resolver
+            .feed(&pack, &mut source, &mut verify)
+            .map_err(Error::other)?;
+        let indexed = resolver
+            .finish(&mut source, &mut verify)
+            .map_err(Error::other)?;
+        if indexed.object_count as usize != self.data.len() {
+            return Err(super::CrabError::Internal("incomplete Git pack".into()));
+        }
+        let pack = crab_metadata::capsule_protocol::CapsuleGitPack::new(
+            pack.into(),
+            indexed.index.into(),
+            indexed.reverse_index.into(),
+            indexed.kinds.into(),
+            indexed.checksum.to_string(),
+            u64::from(indexed.object_count),
+        )?;
+        Ok(Some(PreparedGitPush {
+            packs: vec![pack],
+            pointers: Vec::new(),
+            visibility_objects: Some(self.data.into_keys().collect()),
+            lfs_delta_empty: true,
+        }))
+    }
+}

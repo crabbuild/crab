@@ -10,7 +10,7 @@ description = "Coordination contracts for Crab active-active writes."
 
 [features]
 default = []
-object-store-lock = ["dep:bytes", "dep:futures-util", "dep:object_store", "dep:tokio-util", "dep:tracing", "dep:uuid", "tokio/macros", "tokio/rt", "tokio/time"]
+object-store-lock = ["dep:crab-metadata", "dep:bytes", "dep:futures-util", "dep:object_store", "dep:tokio-util", "dep:tracing", "dep:uuid", "tokio/macros", "tokio/rt", "tokio/time"]
 coordinator-dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
 coordinator-spanner = ["dep:google-cloud-storage", "dep:google-cloud-token", "dep:reqwest"]
 coordinator-cosmosdb = ["dep:azure_core", "dep:azure_identity", "dep:reqwest", "dep:urlencoding"]
@@ -18,6 +18,7 @@ coordinator-cosmosdb = ["dep:azure_core", "dep:azure_identity", "dep:reqwest", "
 [dependencies]
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+crab-metadata = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }

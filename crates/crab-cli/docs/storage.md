@@ -47,6 +47,33 @@ A normal `git push` also works because Git invokes `git-remote-crab` for a `crab
 
 Preview a large operation with `crab ship . --dry-run -m "Preview"`.
 
+### Reduce requests for repeated branch pushes
+
+Upgrade all clients, servers and maintenance tools that read this repository
+before enabling [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants).
+Older readers can reject the new control and ref records. Use a consistent
+object-store endpoint with conditional writes and full-object SHA-256 support.
+
+```sh
+git config --local crab.directRefGrants true
+crab push origin main
+```
+
+The first eligible fast-forward registers the branch. Later Git-only pushes
+can use two reads and two writes, including a verified capsule upload.
+Registration, compaction, shared files, retries and missing checksum receipts
+can cost more.
+
+For an explicit remote with a single unchanged URL, the CLI reads the
+effective Git configuration once. Small single-parent updates can reuse
+the verified object walk to build and index the pack in memory. The limit
+is 64 objects and 64 KiB of input and output each. Merges, shallow history,
+pointer updates and larger packs use the full Git path. After a sweep or handoff the writer registers again.
+
+To stop creating grants, unset the setting in each writer. Existing grants
+remain until an upgraded exclusive sweep or handoff revokes them. Keep
+the upgraded tools for other control format changes as well.
+
 ## Why use the CLI
 
 - **Own your storage:** Keep repository data in a bucket governed by your organization
@@ -98,6 +125,41 @@ commit can delay a switch or collection for up to five minutes plus a
 24-hour quarantine, longer with clock skew. Retry after that window.
 See [direct Git publication](../../crab-coordination/docs/leases.md#direct-git-publication)
 for the recovery rules.
+
+### Ordinary direct pushes
+
+Each `crab push origin main` reads the root and branch together after
+admission. The CLI still checks publication authority and releases the pin
+before exit. No background service is required.
+
+For Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
+`crab-push-leaf-*` files in the worktree Git directory (960 KiB total).
+These files can contain committed content. Remove them to discard the
+cache. During compaction, missing or mismatched entries cause a verified
+read from storage. The cache never supplies remote tips or permissions.
+
+### Stream consecutive Git updates
+
+For a producer that needs each commit published independently, keep one
+CLI process open for an existing branch. In a checkout with two new
+linear commits on top of the remote tip, run the following.
+
+```sh
+git rev-parse HEAD^ HEAD | crab push origin --stdin refs/heads/main
+git ls-remote origin refs/heads/main
+```
+
+Send one full lowercase commit ID per line. Wait for `ok <id>` before
+sending the next ID. The final remote tip should match `git rev-parse HEAD`.
+Close stdin when done. The first failure stops the process. Earlier
+acknowledgments remain committed. If the connection breaks, check the
+remote tip before resuming.
+
+Use a separate push for new branches, rewrites, new Xet or LFS content,
+protected remotes and active-active replication. The stream keeps its
+startup configuration and reopens storage admission after one second
+idle or before the next update after ten seconds of continuous use.
+Closing the stream lets a waiting handoff or collection proceed.
 
 ## Hand off a live repository
 

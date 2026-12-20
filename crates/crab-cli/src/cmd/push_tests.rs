@@ -508,6 +508,7 @@ fn test_push_args() -> PushArgs {
     PushArgs {
         remote: None,
         refspecs: Vec::new(),
+        stdin: None,
         upload_concurrency: None,
         lock_wait_secs: None,
         manifest_cas_retries: None,
@@ -933,4 +934,26 @@ fn resolve_push_repo_root_uses_repo_root_from_nested_cwd() {
     }
 
     assert_eq!(root, expected);
+}
+
+#[test]
+fn direct_push_requires_one_raw_url_without_overrides_or_rewrites() {
+    let direct = "remote.origin.url\ncrab://bucket/repo\0";
+    let target = PushTarget::from_config("origin", direct.as_bytes()).unwrap();
+    assert_eq!(target.remote, "origin");
+    assert_eq!(target.url, "crab://bucket/repo");
+    for record in [
+        direct.to_owned() + direct,
+        format!("{direct}remote.origin.pushurl\ncrab://bucket/other\0"),
+        format!("{direct}url.https://host/.insteadof\ncrab://\0"),
+        format!("url.crab://bucket/.pushinsteadof\nother:\0{direct}"),
+        "remote.origin.url\nhttps://host/org/repo\0".into(),
+        "remote.origin.url\ncrab://bucket/repo\nother\0".into(),
+        "remote.other.url\ncrab://bucket/repo\0".into(),
+    ] {
+        assert!(
+            PushTarget::from_config("origin", record.as_bytes()).is_none(),
+            "{record:?}"
+        );
+    }
 }

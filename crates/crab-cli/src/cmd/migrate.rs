@@ -2278,6 +2278,7 @@ fn migration_push_args(
     crate::cmd::push::PushArgs {
         remote: Some(destination.to_owned()),
         refspecs,
+        stdin: None,
         upload_concurrency: None,
         lock_wait_secs: None,
         manifest_cas_retries: None,

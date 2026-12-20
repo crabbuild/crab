@@ -79,6 +79,7 @@ pub async fn upgrade_gc_fence(
         epoch: retired.epoch - retired.writer_epoch,
         writer_epoch: retired.writer_epoch,
         direct_epoch: 0,
+        direct_refs: Default::default(),
         ready: true,
         sweep: None,
         acquisition: None,

@@ -733,10 +733,27 @@ impl Store {
     /// stream the object back and verify its BLAKE3 digest. An existing object
     /// was already read and verified by [`Self::put_if_absent`].
     pub async fn put_if_absent_verified(&self, path: &Path, bytes: Bytes) -> Result<bool> {
+        self.verified_create(path, bytes, false).await
+    }
+
+    /// Request a signed SHA-256 receipt on a single direct capsule PUT.
+    /// Missing proof, including multipart, retains full byte verification.
+    pub async fn put_direct_capsule(&self, path: &Path, bytes: Bytes) -> Result<bool> {
+        self.verified_create(path, bytes, true).await
+    }
+
+    async fn verified_create(&self, path: &Path, bytes: Bytes, checksum: bool) -> Result<bool> {
         let expected_hash = *blake3::hash(&bytes).as_bytes();
         let maximum = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let created = self.put_if_absent(path, bytes).await?;
+        let put = self.put_if_absent(path, bytes);
+        let (result, verified) = if checksum {
+            crate::s3_upload::with_checksum(put).await
+        } else {
+            (put.await, false)
+        };
+        let created = result?;
         if !created
+            || verified
             || self.immutable_write_verification == ImmutableWriteVerification::Sha256Checksum
         {
             return Ok(created);

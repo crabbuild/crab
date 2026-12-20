@@ -112,6 +112,8 @@ pub struct CapsuleRefHead {
     committed: CapsuleRefState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared: Option<CapsulePreparedRefState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<(uuid::Uuid, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ impl CapsuleRefHead {
                 frontier: Vec::new(),
             },
             prepared: None,
+            direct: None,
         };
         validate_head(&head)?;
         Ok(head)
@@ -180,6 +183,16 @@ impl CapsuleRefHead {
         &self.ref_epoch
     }
 
+    /// Bind a registered branch to its current publication domain until revocation.
+    pub fn set_direct_grant(&mut self, grant: Option<(uuid::Uuid, String)>) {
+        self.direct = grant;
+    }
+
+    /// Return the revocable token covered by this exact head's CAS.
+    pub fn direct_grant(&self) -> Option<&(uuid::Uuid, String)> {
+        self.direct.as_ref()
+    }
+
     /// Resolve the state visible at a committed-transaction snapshot.
     #[must_use]
     pub fn visible<'a>(
@@ -209,6 +222,7 @@ impl CapsuleRefHead {
             ref_epoch: self.ref_epoch.clone(),
             committed: state,
             prepared: None,
+            direct: None,
         };
         validate_head(&head)?;
         Ok(head)
@@ -226,6 +240,7 @@ impl CapsuleRefHead {
             ref_name: self.ref_name.clone(),
             ref_epoch: self.ref_epoch.clone(),
             committed: visible,
+            direct: None,
             prepared: Some(CapsulePreparedRefState {
                 activation_id,
                 state,
@@ -300,6 +315,17 @@ fn validate_head(head: &CapsuleRefHead) -> Result<()> {
         "capsule-protocol ref head",
     )?;
     validate_state(&head.committed)?;
+    if let Some((nonce, scope)) = &head.direct {
+        if nonce.get_version_num() != 7
+            || !head.ref_name.starts_with("refs/heads/")
+            || head.prepared.is_some()
+            || head.committed.oid.is_none()
+            || head.committed.transaction_id.is_none()
+        {
+            return Err(contract_error("invalid direct branch grant"));
+        }
+        validate_content_hash(scope, "direct grant scope", "capsule-protocol ref head")?;
+    }
     if let Some(prepared) = &head.prepared {
         validate_content_hash(
             &prepared.activation_id,

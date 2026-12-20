@@ -770,3 +770,49 @@ async fn completed_direct_push_invalidates_paused_gc_but_read_only_resumption_do
     pin().await.unwrap().unwrap().release().await.unwrap();
     assert_ne!(seal().await, after);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_grant_revocation_keeps_the_branch_registered_until_a_complete_sweep() {
+    let store = memory_store();
+    let control = gc_fence_path("repo").unwrap();
+    ready_control(&store, &control).await.unwrap();
+    let name = "refs/heads/work";
+    let (installer, registered) =
+        DirectGitPin::acquire_registered(&store, "repo", ".crab", Some(name))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(registered);
+    let key = crab_metadata::capsule_protocol::capsule_ref_name_key(name);
+    let path = Path::from(format!("repo/v2/refs/heads/{key}.json"));
+    store
+        .put(&path, Bytes::from_static(b"broken").into())
+        .await
+        .unwrap();
+    installer.release().await.unwrap();
+    assert!(matches!(
+        GcFenceLease::acquire_sweep(&store, "repo", TTL).await,
+        Err(CoordinationError::RefGrant { .. })
+    ));
+    assert!(
+        load_control(&store, &control)
+            .await
+            .unwrap()
+            .0
+            .direct_refs
+            .contains(name)
+    );
+    store.delete(&path).await.unwrap();
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert!(
+        load_control(&store, &control)
+            .await
+            .unwrap()
+            .0
+            .direct_refs
+            .is_empty()
+    );
+    sweep.release().await.unwrap();
+}

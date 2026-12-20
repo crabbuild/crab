@@ -2879,8 +2879,14 @@ fn run(
     let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
     let mode = command.map_or(OutputMode::Text, Cmd::output_mode);
     let schema = command.map_or("error", Cmd::schema_name);
+    let direct = match command {
+        Some(Cmd::Push(args)) => crab::cmd::push::PushTarget::direct(args),
+        _ => None,
+    };
     let server_push = match cli.as_mut().and_then(|cli| cli.cmd.as_mut()) {
-        Some(Cmd::Push(args)) => crab::cmd::hosted::publication::route(&mut args.remote, false),
+        Some(Cmd::Push(args)) if direct.is_none() => {
+            crab::cmd::hosted::publication::route(&mut args.remote, false)
+        }
         Some(Cmd::Ship {
             remote, no_push, ..
         }) => crab::cmd::hosted::publication::route(remote, *no_push),
@@ -2940,8 +2946,8 @@ fn run(
 
     let cancel = CancellationToken::new();
 
-    let worker_threads = if is_remote_helper {
-        // Each Git command owns a helper process. Pack and visibility work use
+    let worker_threads = if is_remote_helper || direct.is_some() {
+        // Each push or Git helper owns its process. Pack and visibility work use
         // blocking workers; bound async workers to avoid multiplying CPU-sized pools.
         2
     } else {
@@ -2961,7 +2967,7 @@ fn run(
             if !hosted {
                 crab::core::first_run::maybe_show_welcome(mode);
             }
-            run_cli_stub(cli, cancel, server_push, pull, fetch)
+            run_cli_stub(cli, cancel, server_push, direct, pull, fetch)
                 .await
                 .map_err(|e| (mode, schema, e))
         } else {
@@ -3115,6 +3121,7 @@ async fn run_cli_stub(
     cli: Cli,
     cancel: CancellationToken,
     server_push: Option<crab::cmd::hosted::publication::HostedPush>,
+    direct: Option<crab::cmd::push::PushTarget>,
     pull: Option<crab::cmd::pull::PullArgs>,
     fetch: Option<crab::cmd::fetch::FetchRemote>,
 ) -> Result<ExitCode> {
@@ -4594,7 +4601,9 @@ async fn run_cli_stub(
         }
         Some(Cmd::Push(ref args)) => {
             let _span = tracing::info_span!("push").entered();
-            if let Some(target) = server_push {
+            if let Some(target) = direct {
+                target.run(args, &cancel).await?;
+            } else if let Some(target) = server_push {
                 target.run(args, &cancel).await?;
             } else {
                 crab::cmd::push::run_push(args, &cancel).await?;

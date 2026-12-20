@@ -185,8 +185,63 @@ async fn scan(inner: &LeaseInner, control: &Control) -> Result<u64> {
     // Reuse the sweep's backend sample. Validate gate ownership after
     // listing and any abandoned pin cleanup, before exposing the sweep.
     super::publication_pin::ensure_empty(&inner.store, &inner.domain, control.epoch, now).await?;
+    // The gate now excludes grant installation. A writer that wins the
+    // head CAS first is included in the next capture. Every later CAS loses.
+    if !control.direct_refs.is_empty() {
+        for name in &control.direct_refs {
+            revoke(inner, name).await?;
+        }
+        let (mut closed, version) = inner.control().await?;
+        if closed.acquisition != control.acquisition || closed.direct_refs != control.direct_refs {
+            return Err(inner.lost());
+        }
+        closed.direct_refs.clear();
+        update(
+            &inner.store,
+            &Path::from(inner.path.as_str()),
+            encode(&inner.path, &closed)?,
+            version,
+        )
+        .await
+        .map_err(|source| store_error(&inner.path, source))?;
+    }
     validate(inner).await?;
     Ok(history)
+}
+
+async fn revoke(inner: &LeaseInner, name: &str) -> Result<()> {
+    use crab_metadata::capsule_protocol::{CapsuleRefHead, capsule_ref_name_key};
+    let key = format!(
+        "{}/v2/refs/heads/{}.json",
+        inner.domain,
+        capsule_ref_name_key(name)
+    );
+    let path = Path::from(key.as_str());
+    for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
+        let (bytes, version) = match get_with_version(&inner.store, &path).await {
+            Ok(pair) => pair,
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(source) => return Err(store_error(&key, source)),
+        };
+        let mut head = CapsuleRefHead::decode(&bytes)
+            .map_err(|source| CoordinationError::RefGrant { source })?;
+        if head.ref_name() != name {
+            return Err(malformed(&key, "registered head name mismatch"));
+        }
+        if head.direct_grant().is_none() {
+            return Ok(());
+        }
+        head.set_direct_grant(None);
+        let body = head
+            .encode()
+            .map_err(|source| CoordinationError::RefGrant { source })?;
+        match update(&inner.store, &path, body, version).await {
+            Ok(_) => return Ok(()),
+            Err(source) if conditional_conflict(&source) => continue,
+            Err(source) => return Err(store_error(&key, source)),
+        }
+    }
+    Err(conflict(&key))
 }
 
 async fn retire_expired(

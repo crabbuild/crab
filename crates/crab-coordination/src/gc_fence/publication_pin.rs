@@ -203,6 +203,15 @@ pub struct DirectGitPin {
     wall: std::time::SystemTime,
 }
 
+pub(super) fn eligible(name: &str) -> bool {
+    name.starts_with("refs/heads/")
+        && name.len() <= 256
+        && crab_metadata::capsule_protocol::capsule_ref_name_from_key(
+            &crab_metadata::capsule_protocol::capsule_ref_name_key(name),
+        )
+        .is_ok()
+}
+
 impl DirectGitPin {
     /// Publish before checking control. A closed gate either sees the pin
     /// in its post-close LIST or prevents this writer from entering.
@@ -212,6 +221,18 @@ impl DirectGitPin {
         repo: &str,
         global: &str,
     ) -> Result<Option<Self>> {
+        Ok(Self::acquire_registered(store, repo, global, None)
+            .await?
+            .map(|(pin, _)| pin))
+    }
+
+    /// Register a branch for revocation under the same CAS that admits its installer.
+    pub async fn acquire_registered(
+        store: &Arc<dyn ObjectStore>,
+        repo: &str,
+        global: &str,
+        branch: Option<&str>,
+    ) -> Result<Option<(Self, bool)>> {
         let path = gc_fence_path(repo)?;
         let key = Path::from(format!("{}/{DIRECT}{}", prefix(repo)?, Uuid::now_v7()));
         let pin = Self {
@@ -223,15 +244,29 @@ impl DirectGitPin {
         create_strict(store, &pin.key, Bytes::new())
             .await
             .map_err(|source| store_error(pin.key.as_ref(), source))?;
-        let admission = pin.admit(&path, global).await;
+        let mut registered = false;
+        let admission = pin
+            .admit(
+                &path,
+                global,
+                branch.filter(|name| eligible(name)),
+                &mut registered,
+            )
+            .await;
         if matches!(admission, Ok(true)) {
-            return Ok(Some(pin));
+            return Ok(Some((pin, registered)));
         }
         pin.release().await?;
         admission.map(|_| None)
     }
 
-    async fn admit(&self, path: &str, global: &str) -> Result<bool> {
+    async fn admit(
+        &self,
+        path: &str,
+        global: &str,
+        branch: Option<&str>,
+        registered: &mut bool,
+    ) -> Result<bool> {
         for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
             let (mut control, version) = match load_control(&self.store, path).await {
                 Ok(pair) => pair,
@@ -250,7 +285,13 @@ impl DirectGitPin {
             if control.epoch == u64::MAX || control.slot_limit() < 2 {
                 return Err(malformed(path, "fence history exhausted"));
             }
-            if control.direct_epoch == control.epoch {
+            let before = control.direct_refs.len();
+            *registered = branch.is_some_and(|name| {
+                control.direct_refs.contains(name)
+                    || (before < GC_FENCE_MAX_WRITERS
+                        && control.direct_refs.insert(name.to_owned()))
+            });
+            if control.direct_epoch == control.epoch && before == control.direct_refs.len() {
                 return Ok(self.live());
             }
             // Pin removal must not hide a push from a paused GC journal.

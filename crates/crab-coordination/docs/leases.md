@@ -7,7 +7,7 @@ Writer  read open control → claim slot → recheck control
                                           ├─ unchanged → upload
                                           └─ changed   → stop
 Direct  create private pin → check control → capture root → CAS ref → delete pin
-Sweep   close control → check all slots and pins → validate gate
+Sweep   close control → drain slots and pins → revoke registered heads → validate gate
 ```
 
 ## Claim a slot
@@ -107,6 +107,33 @@ admission indefinitely. Normal completion deletes only the caller's pin.
 Upgrade every participating reader of GC control before enabling these
 writers. Older strict decoders reject nonzero `direct_epoch` and older
 sweepers cannot reclaim abandoned direct pins.
+
+### Revocable branch grants
+
+An upgraded direct writer can register a branch under its transient
+pin. The control CAS records the branch and crosses the latest sweep
+epoch before the writer installs a fresh grant in a committed head.
+Control holds up to 64 names of at most 256 bytes. Excess branches use
+ordinary pins. There is no timer or background worker for grants.
+
+A successor reads the granted head from origin. The grant binds the
+provider target, repository, global prefix and branch. Only a conditional
+replacement of that head version can publish the next Git-only tip.
+An ordinary replacement or a transaction prepare drops the grant.
+Rollback must never recreate a granted version.
+
+After closing admission and draining ordinary writers, a gate reads
+each registered head and conditionally removes its grant. A competing
+push either commits first and the gate retries from that tip, or loses
+its conditional write. Only after all revocations may the same gate
+clear the registry and expose a sweep, restore or handoff. An interrupted
+scan leaves the registry for retry. The head version also fences a late
+write after an ambiguous reply. Revocation costs one GET and at most
+one successful PUT per name, plus a control GET and CAS, before retries.
+
+Keep control and heads together. A raw copy of granted heads without
+control is not a valid restore. Use the supported migration path. Older
+strict readers reject the optional control and head fields while present.
 
 ## In-place publication handoff
 

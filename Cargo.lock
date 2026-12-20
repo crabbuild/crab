@@ -3277,6 +3277,7 @@ dependencies = [
  "azure_identity",
  "blake3",
  "bytes",
+ "crab-metadata",
  "futures-util",
  "google-cloud-storage",
  "google-cloud-token",

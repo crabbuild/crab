@@ -136,6 +136,19 @@ pub fn introduced_pointer_blobs(
     read: &mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
     cancelled: impl Fn() -> bool,
 ) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
+    visit_introduced_objects(commits, limits, read, cancelled, |_, _| {})
+}
+
+/// Report the commits and changed trees and blobs inspected by
+/// [`introduced_pointer_blobs`]. Ignore repeated visits by identity.
+/// Only a successful complete walk against a visible parent proves coverage.
+pub fn visit_introduced_objects(
+    commits: &[ObjectId],
+    limits: GraphLimits,
+    read: &mut dyn FnMut(&ObjectId) -> Result<Option<BaseObject>, SourceError>,
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(ObjectId, &BaseObject),
+) -> Result<BTreeMap<ObjectId, u64>, IntentError> {
     let mut never = |_: &ObjectId, _: Kind| -> Result<bool, SourceError> { Ok(false) };
     let mut walk = Walk {
         limits,
@@ -150,9 +163,13 @@ pub fn introduced_pointer_blobs(
     let mut blobs = HashSet::new();
     let mut trees = HashSet::new();
     for commit in commits {
-        let (tree, parent) = walk.commit(*commit)?;
+        let object = walk.object(*commit, Some(Kind::Commit))?;
+        visit(*commit, &object);
+        let (tree, parent) = commit_roots(*commit, &object)?;
         let previous = match parent {
-            Some(parent) => Some(walk.commit(parent)?.0),
+            Some(parent) => {
+                Some(commit_roots(parent, &walk.object(parent, Some(Kind::Commit))?)?.0)
+            }
             None => None,
         };
         let mut pending = vec![(tree, previous)];
@@ -162,6 +179,7 @@ pub fn introduced_pointer_blobs(
                 continue;
             }
             let current = walk.object(tree, Some(Kind::Tree))?;
+            visit(tree, &current);
             let current = entries(tree, &current.data)?;
             let prior = match previous {
                 Some(oid) => Some((oid, walk.object(oid, Some(Kind::Tree))?)),
@@ -198,6 +216,7 @@ pub fn introduced_pointer_blobs(
                     pending.push((oid, before));
                 } else if !entry.mode.is_commit() && blobs.insert(oid) {
                     let blob = walk.object(oid, Some(Kind::Blob))?;
+                    visit(oid, &blob);
                     if matches!(crate::classify(&blob.data), crate::PointerKind::Crab(_)) {
                         pointers.insert(oid, blob.data.len() as u64);
                     }
@@ -206,6 +225,15 @@ pub fn introduced_pointer_blobs(
         }
     }
     Ok(pointers)
+}
+
+fn commit_roots(
+    oid: ObjectId,
+    object: &BaseObject,
+) -> Result<(ObjectId, Option<ObjectId>), IntentError> {
+    let commit = gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
+        .map_err(|source| IntentError::Decode { oid, source })?;
+    Ok((commit.tree(), commit.parents().next()))
 }
 
 fn entries(oid: ObjectId, data: &[u8]) -> Result<Vec<gix_object::tree::EntryRef<'_>>, IntentError> {
@@ -253,13 +281,6 @@ impl<C: Fn() -> bool> Walk<'_, C> {
             .filter(|n| *n <= self.limits.max_graph_steps)
             .ok_or(IntentError::Limit("graph steps"))?;
         Ok(())
-    }
-
-    fn commit(&mut self, oid: ObjectId) -> Result<(ObjectId, Option<ObjectId>), IntentError> {
-        let object = self.object(oid, Some(Kind::Commit))?;
-        let commit = gix_object::CommitRef::from_bytes(&object.data, gix_hash::Kind::Sha1)
-            .map_err(|source| IntentError::Decode { oid, source })?;
-        Ok((commit.tree(), commit.parents().next()))
     }
 
     fn object(&mut self, oid: ObjectId, kind: Option<Kind>) -> Result<BaseObject, IntentError> {

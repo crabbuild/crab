@@ -248,6 +248,7 @@ pub async fn run_ship(
         let push_args = PushArgs {
             remote: resolved_remote.clone(),
             refspecs: refspec,
+            stdin: None,
             upload_concurrency: None,
             lock_wait_secs: None,
             manifest_cas_retries: None,

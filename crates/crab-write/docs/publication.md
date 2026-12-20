@@ -77,8 +77,35 @@ performs one final `CapsuleRun::compact` on a blocking worker. Ordinary push and
 coordinated repair share this path. Four equal-level tail runs can fold early
 when their combined input is at most 1 MiB.
 
-Every older carry must fit that same
-budget, so small appends do not repeatedly copy large historical runs. Larger
+For consecutive updates under one live direct pin, the CLI can consume
+the previous confirmed head and provider token. A new ref CAS must use
+that exact token. A repeated tip needs a fresh read. An uncertain commit
+prevents further publication and preserves the pin for quarantine.
+
+A stream with recent verified leaves uses a 16-way early fold. It keeps
+at most 15 previous leaves with at most 1 MiB of encoded data for that
+fold, keyed by exact run hash. Other inputs come from storage. This
+reduces retention writes during bursts at the cost of more individual
+runs for readers between folds.
+
+An ordinary CLI push with a worktree Git directory also uses a 16-way
+early fold. The CLI reads the root and selected head concurrently under
+a fresh pin. Only confirmed immutable leaves enter the checkout cache
+after pin retirement. Each of 15 positions holds up to 64 KiB. A cache
+hit must match the current authenticated pointer, including the full
+digest. Eviction, a concurrent writer or damaged bytes can add an origin
+read. No admission or mutable head survives process exit in this cache.
+
+With [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants)
+enabled, the head and root come from origin on each invocation. Only
+the exact predecessor token can publish a successor. A compaction
+also takes a transient pin and rechecks the head before recording retention.
+Shared content still requires regular writer admission. A conditional
+single PUT to a custom S3 endpoint can prove the upload with a matching
+full-object SHA-256 receipt. Without proof the writer verifies the bytes
+by reading them back before the ref CAS.
+
+Every older carry must fit the 1 MiB input budget, so small appends do not repeatedly copy large historical runs. Larger
 inputs retain the ordinary 32-way tier boundaries, accounting for the level of
 early compacted segments instead of waiting for 32 of those segments.
 

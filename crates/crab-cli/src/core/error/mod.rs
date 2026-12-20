@@ -2192,6 +2192,7 @@ impl From<crab_metadata::error::MetadataError> for CrabError {
 impl From<crab_coordination::error::CoordinationError> for CrabError {
     fn from(error: crab_coordination::error::CoordinationError) -> Self {
         match error {
+            crab_coordination::error::CoordinationError::RefGrant { source } => source.into(),
             crab_coordination::error::CoordinationError::ObjectStore { path, source } => {
                 Self::from(crab_storage::map_object_store_error(source, &path))
             }

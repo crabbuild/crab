@@ -6,6 +6,13 @@ pub type Result<T> = std::result::Result<T, CoordinationError>;
 /// Errors raised by active-active write coordination contracts.
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinationError {
+    #[cfg(feature = "object-store-lock")]
+    #[error("invalid registered branch head: {source}")]
+    RefGrant {
+        #[source]
+        source: crab_metadata::error::MetadataError,
+    },
+
     #[error("coordination storage operation failed for {path}: {source}")]
     #[cfg(feature = "object-store-lock")]
     ObjectStore {

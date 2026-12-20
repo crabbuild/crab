@@ -25,6 +25,38 @@ const IN_FLIGHT: usize = 4;
 
 tokio::task_local! {
     static CREATE_COMPLETION: ();
+    // Single conditional PUT only. Never share a receipt between concurrent uploads.
+    static CHECKSUM: std::cell::Cell<bool>;
+}
+
+pub(crate) async fn with_checksum<T>(put: impl std::future::Future<Output = T>) -> (T, bool) {
+    CHECKSUM
+        .scope(std::cell::Cell::new(false), async {
+            let result = put.await;
+            (result, CHECKSUM.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn conditional_checksum(request: &HttpRequest) -> Option<hyper::header::HeaderValue> {
+    CHECKSUM.try_with(|proof| proof.set(false)).ok()?;
+    if request.method() != "PUT"
+        || request.uri().query().is_some()
+        || request.headers().get("if-none-match")? != "*"
+    {
+        return None;
+    }
+    request.headers().get("x-amz-checksum-sha256").cloned()
+}
+
+pub(crate) fn confirm_checksum(expected: &hyper::header::HeaderValue, headers: &hyper::HeaderMap) {
+    let mut sums = headers.get_all("x-amz-checksum-sha256").iter();
+    let mut kinds = headers.get_all("x-amz-checksum-type").iter();
+    let verified = sums.next() == Some(expected)
+        && sums.next().is_none()
+        && kinds.next().is_none_or(|kind| kind == "FULL_OBJECT")
+        && kinds.next().is_none();
+    let _ = CHECKSUM.try_with(|proof| proof.set(verified));
 }
 
 pub(crate) fn condition_completion(request: &mut HttpRequest) {
@@ -49,6 +81,7 @@ pub(crate) struct S3Store {
     inner: Arc<AmazonS3>,
     parts: Arc<Semaphore>,
     conditional_create: bool,
+    checked: Option<Arc<AmazonS3>>,
 }
 
 impl std::fmt::Display for S3Store {
@@ -58,8 +91,13 @@ impl std::fmt::Display for S3Store {
 }
 
 impl S3Store {
-    pub(crate) fn new(inner: Arc<AmazonS3>, conditional_create: bool) -> Self {
+    pub(crate) fn new(
+        inner: Arc<AmazonS3>,
+        conditional_create: bool,
+        checked: Option<Arc<AmazonS3>>,
+    ) -> Self {
         Self {
+            checked,
             inner,
             parts: Arc::new(Semaphore::new(IN_FLIGHT)),
             conditional_create,
@@ -302,6 +340,12 @@ impl ObjectStore for S3Store {
             && payload.content_length() >= MULTIPART_THRESHOLD
         {
             return self.create(path, payload, opts).await;
+        }
+        if opts.mode == PutMode::Create
+            && CHECKSUM.try_with(|_| ()).is_ok()
+            && let Some(checked) = &self.checked
+        {
+            return checked.put_opts(path, payload, opts).await;
         }
         self.inner.put_opts(path, payload, opts).await
     }

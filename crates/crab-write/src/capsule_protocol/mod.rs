@@ -132,34 +132,87 @@ pub async fn open_root(router: &StoreLayout<Store>) -> Result<RootSnapshot> {
     Ok(load_root(router).await?)
 }
 
-/// Root read after writer admission, held through one direct Git ref CAS.
+/// Direct Git publication under a transient pin or a revocable head version.
 #[must_use]
 pub struct PinnedGitRoot {
-    pin: crab_coordination::DirectGitPin,
+    pin: Option<crab_coordination::DirectGitPin>,
+    grant: Option<BranchGrant>,
     uncertain: std::sync::atomic::AtomicBool,
+    receipt: std::sync::OnceLock<Box<DirectReceipt>>,
+    recent: compaction::RecentLeaves,
     layout: StoreLayout<Store>,
     root: RootSnapshot,
+}
+
+struct BranchGrant {
+    name: String,
+    nonce: uuid::Uuid,
+    scope: String,
+    predecessor: Option<ETag>,
+}
+
+fn branch_scope(layout: &StoreLayout<Store>, name: &str) -> String {
+    let mut hash = blake3::Hasher::new();
+    // Copying a head to another bucket or endpoint must not copy authority.
+    if let Some(target) = layout.store().target_identity() {
+        hash.update(target);
+    }
+    for key in [layout.repo_prefix(), layout.global_prefix(), name] {
+        hash.update(&(key.len() as u64).to_be_bytes());
+        hash.update(key.as_bytes());
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+struct DirectReceipt {
+    head: CapsuleRefHead,
+    etag: ETag,
+    leaf: Option<CapsuleRun>,
 }
 
 impl PinnedGitRoot {
     /// Capture only after the pin excludes restores, sweeps and publication handoffs.
     pub async fn open(layout: StoreLayout<Store>) -> Result<Option<Self>> {
-        let Some(pin) = crab_coordination::DirectGitPin::acquire(
+        Ok(Self::open_with(layout, None, std::future::ready(()))
+            .await?
+            .map(|(pin, ())| pin))
+    }
+
+    /// Overlap an independent ref read with the root read, only after admission.
+    pub async fn open_with<T>(
+        layout: StoreLayout<Store>,
+        branch: Option<&str>,
+        capture: impl Future<Output = T>,
+    ) -> Result<Option<(Self, T)>> {
+        let Some((pin, registered)) = crab_coordination::DirectGitPin::acquire_registered(
             layout.store().inner(),
             layout.repo_prefix(),
             layout.global_prefix(),
+            branch,
         )
         .await?
         else {
             return Ok(None);
         };
-        match open_root(&layout).await {
-            Ok(root) => Ok(Some(Self {
-                pin,
-                layout,
-                root,
-                uncertain: false.into(),
-            })),
+        let (root, captured) = futures_util::future::join(open_root(&layout), capture).await;
+        match root {
+            Ok(root) => Ok(Some((
+                Self {
+                    pin: Some(pin),
+                    grant: branch.filter(|_| registered).map(|name| BranchGrant {
+                        name: name.to_owned(),
+                        nonce: uuid::Uuid::now_v7(),
+                        scope: branch_scope(&layout, name),
+                        predecessor: None,
+                    }),
+                    layout,
+                    root,
+                    uncertain: false.into(),
+                    receipt: Default::default(),
+                    recent: Default::default(),
+                },
+                captured,
+            ))),
             Err(error) => {
                 pin.release().await?;
                 Err(error)
@@ -167,18 +220,81 @@ impl PinnedGitRoot {
         }
     }
 
-    /// Snapshot whose repository and ref epoch remain fixed until release.
+    /// Read a revocable branch at origin. The returned authority covers
+    /// only this exact head version, never an unconditional or root write.
+    pub async fn resume_branch(
+        layout: StoreLayout<Store>,
+        name: &str,
+    ) -> Result<Option<(Self, CapsuleRefHead, ETag)>> {
+        let path = layout
+            .capsule_ref_head_path(&crab_metadata::capsule_protocol::capsule_ref_name_key(name));
+        // An epoch change must revoke the captured head, so these origin
+        // reads need no ordering. Absence still requires fresh admission.
+        let (head, root) = tokio::join!(layout.store().get_with_etag(&path), open_root(&layout));
+        let (body, etag) = match head {
+            Ok(pair) => pair,
+            Err(StorageError::NotFound { .. }) => return Ok(None),
+            Err(source) => return Err(source.into()),
+        };
+        let head = CapsuleRefHead::decode(&body)?;
+        let Some((nonce, scope)) = head.direct_grant() else {
+            return Ok(None);
+        };
+        if head.ref_name() != name || *scope != branch_scope(&layout, name) {
+            return Ok(None);
+        }
+        let root = root?;
+        if head.ref_epoch() != root.record().root().ref_epoch() {
+            return Ok(None);
+        }
+        let grant = BranchGrant {
+            name: name.to_owned(),
+            nonce: *nonce,
+            scope: scope.clone(),
+            predecessor: Some(etag.clone()),
+        };
+        Ok(Some((
+            Self {
+                pin: None,
+                grant: Some(grant),
+                layout,
+                root,
+                uncertain: false.into(),
+                receipt: Default::default(),
+                recent: Default::default(),
+            },
+            head,
+            etag,
+        )))
+    }
+
+    /// Reuse immutable small runs across one-shot pushes from this checkout.
+    pub fn cache_leaves_in(&mut self, git_dir: &std::path::Path) {
+        self.recent.directory = Some(git_dir.to_owned());
+    }
+
+    /// Captured epoch. A revoked grant can no longer commit against it.
     pub fn root(&self) -> &RootSnapshot {
         &self.root
     }
 
     /// Long preparation must switch to renewable admission before uploading.
     pub fn live(&self) -> bool {
-        self.pin.live()
+        self.pin
+            .as_ref()
+            .is_none_or(crab_coordination::DirectGitPin::live)
+    }
+
+    /// Consume the most recent acknowledged head for an optimistic successor.
+    /// Only an exact conditional write can validate it, never a no-op.
+    pub fn take_receipt(&mut self) -> Option<(CapsuleRefHead, ETag)> {
+        let receipt = self.receipt.take()?;
+        self.recent.remember(receipt.leaf);
+        Some((receipt.head, receipt.etag))
     }
 
     /// Prepare and publish a single direct update without a coordinator leaf.
-    /// A restore must drain this pin before rotating the ref epoch.
+    /// Restores must drain pins and revoke grants before rotating the ref epoch.
     pub async fn publish(
         &self,
         transaction: &CapsuleTransaction,
@@ -200,16 +316,62 @@ impl PinnedGitRoot {
             .into_iter()
             .next()
             .ok_or_else(|| WriteError::Internal("direct update lost its ref snapshot".into()))?;
-        let (head, compacted) = build_ref_successor(
+        if let Some(grant) = &self.grant
+            && (snapshot.head.ref_name() != grant.name
+                || transaction.edits()[0].new_oid().is_none()
+                || grant.predecessor.as_ref().is_some_and(|etag| {
+                    snapshot.etag.as_ref() != Some(etag)
+                        || snapshot.head.direct_grant().is_none_or(|(nonce, scope)| {
+                            *nonce != grant.nonce || *scope != grant.scope
+                        })
+                }))
+        {
+            return Err(WriteError::CapsuleRootChanged {
+                path: grant.name.clone(),
+            });
+        }
+        let (mut head, compacted) = build_ref_successor(
             &self.layout,
             snapshot,
             &transaction.edits()[0],
             &transaction.id()?,
             &run_pointer(&run)?,
             Some(&run),
+            &self.recent,
         )
         .await?;
-        if let Some(compacted) = compacted {
+        if let Some(grant) = &self.grant {
+            head.candidate
+                .set_direct_grant(Some((grant.nonce, grant.scope.clone())));
+        }
+        let leaf = if let Some(compacted) = compacted {
+            // Retention mutates a second key. Fence that operation with an
+            // ordinary pin and recheck the captured head before touching it.
+            let retention = if self.pin.is_none() {
+                let pin = crab_coordination::DirectGitPin::acquire(
+                    self.layout.store().inner(),
+                    self.layout.repo_prefix(),
+                    self.layout.global_prefix(),
+                )
+                .await?
+                .ok_or(WriteError::Cancelled)?;
+                let name = head.original.head.ref_name();
+                let current = read_ref_head(&self.layout, self.root.record().root(), name).await;
+                if !current
+                    .as_ref()
+                    .is_ok_and(|actual| actual.etag == head.original.etag)
+                {
+                    pin.release().await?;
+                    current?;
+                    return Err(WriteError::RefChanged {
+                        ref_name: name.into(),
+                        path: self.layout.repo_prefix().into(),
+                    });
+                }
+                Some(pin)
+            } else {
+                None
+            };
             // Only coordinator repair needs a separate leaf when compaction
             // absorbed it. Byte pressure can instead fold an older prefix.
             let mut runs = vec![compacted];
@@ -229,29 +391,50 @@ impl PinnedGitRoot {
                 upload_immutable_runs(&self.layout, runs),
             )
             .await;
+            if let Some(retention) = retention {
+                retention.release().await?;
+            }
             retained?;
             uploaded?;
+            None
         } else {
-            self.layout
-                .store()
-                .put_if_absent_verified(&self.layout.capsule_path(run.hash()), run.bytes().clone())
-                .await?;
-        }
+            let path = self.layout.capsule_path(run.hash());
+            let bytes = run.bytes().clone();
+            if self.grant.is_some() {
+                self.layout.store().put_direct_capsule(&path, bytes).await?;
+            } else {
+                self.layout
+                    .store()
+                    .put_if_absent_verified(&path, bytes)
+                    .await?;
+            }
+            Some(run)
+        };
         if cancel.is_cancelled() || !self.live() {
             return Err(WriteError::Cancelled);
         }
         // A lost CAS response may leave a delayed write in flight. Preserve
         // its pin through quarantine instead of reopening the handoff gate.
-        self.uncertain
-            .store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .uncertain
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(WriteError::Internal(
+                "direct publication is unresolved".into(),
+            ));
+        }
         let result = commit_single_ref(&self.layout, head).await;
         if !matches!(result, Err(WriteError::CapsuleCommitUncertain { .. })) {
             self.uncertain
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        result?;
+        let (head, etag) = result?;
         if !self.live() {
             verify_ref_epoch(&self.layout, &self.root).await?;
+        } else {
+            let _ = self
+                .receipt
+                .set(Box::new(DirectReceipt { head, etag, leaf }));
         }
         Ok(())
     }
@@ -261,7 +444,17 @@ impl PinnedGitRoot {
         if self.uncertain.into_inner() {
             return Ok(());
         }
-        Ok(self.pin.release().await?)
+        let released = match self.pin {
+            Some(pin) => pin.release().await,
+            None => Ok(()),
+        };
+        if let Some(receipt) = self.receipt.into_inner()
+            && let Some(leaf) = receipt.leaf
+        {
+            let index = receipt.head.visible(&Default::default()).frontier().len();
+            self.recent.save(index, leaf).await;
+        }
+        Ok(released?)
     }
 }
 
@@ -1782,8 +1975,16 @@ async fn prepare_ref_successor(
     known_leaf: Option<&CapsuleRun>,
     generation: u64,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
-    let (head, compacted) =
-        build_ref_successor(router, snapshot, edit, transaction_id, leaf, known_leaf).await?;
+    let (head, compacted) = build_ref_successor(
+        router,
+        snapshot,
+        edit,
+        transaction_id,
+        leaf,
+        known_leaf,
+        &Default::default(),
+    )
+    .await?;
     if compacted.is_some() {
         retain_sources(router, &head, generation).await?;
     }
@@ -1800,10 +2001,11 @@ async fn build_ref_successor(
     // avoids copying repository-sized evidence once for every edited ref. A
     // streamed leaf is already stored, so compaction reads it like any source.
     known_leaf: Option<&CapsuleRun>,
+    recent: &compaction::RecentLeaves,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
     let mut frontier = snapshot.visible.frontier().to_vec();
     frontier.push(leaf.clone());
-    let compacted = compact_ref_frontier(router, &mut frontier, known_leaf).await?;
+    let compacted = compact_ref_frontier(router, &mut frontier, known_leaf, recent).await?;
     let state = snapshot.visible.successor(
         edit.new_oid().map(str::to_owned),
         edit.peeled_oid().map(str::to_owned),
@@ -1892,7 +2094,10 @@ async fn upload_immutable_runs(router: &StoreLayout<Store>, runs: Vec<CapsuleRun
     Ok(())
 }
 
-async fn commit_single_ref(router: &StoreLayout<Store>, prepared: PreparedRefHead) -> Result<()> {
+async fn commit_single_ref(
+    router: &StoreLayout<Store>,
+    prepared: PreparedRefHead,
+) -> Result<(CapsuleRefHead, ETag)> {
     let transaction_id = prepared
         .candidate
         .visible(&std::collections::BTreeSet::new())
@@ -1902,7 +2107,7 @@ async fn commit_single_ref(router: &StoreLayout<Store>, prepared: PreparedRefHea
         })?
         .to_owned();
     match write_ref_head(router, &prepared.original, &prepared.candidate).await {
-        Ok(_) => Ok(()),
+        Ok(etag) => Ok((prepared.candidate, etag)),
         Err(WriteError::Storage(source)) => Err(WriteError::CapsuleCommitUncertain {
             transaction_id,
             source: Box::new(source),
@@ -2160,7 +2365,10 @@ async fn rollback_ref_heads(
         let path = router.capsule_ref_head_path(
             &crab_metadata::capsule_protocol::capsule_ref_name_key(original.head.ref_name()),
         );
-        let result = match original.head.encode() {
+        // A rollback must not restore a revoked grant (or its old ETag).
+        let mut restored = original.head.clone();
+        restored.set_direct_grant(None);
+        let result = match restored.encode() {
             Ok(body) => router.store().update(&path, body, etag.clone()).await,
             Err(error) => {
                 tracing::warn!(ref_name = %original.head.ref_name(), %error, "could not encode capsule ref-head rollback");
