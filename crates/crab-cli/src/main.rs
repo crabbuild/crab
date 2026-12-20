@@ -41,6 +41,9 @@ use crab::core::output::{ErrorInfo, JsonlStream, OutputMode, emit_error_json};
 use crab::git::remote_helper::{StdIo, run_remote_helper};
 use crab_remote::local::DIRECT_CDN_CHECKOUT_BINDING_ENV;
 
+#[cfg(feature = "desktop-terminal")]
+mod terminal;
+
 /// Name Git uses when exec-ing the remote helper for `crab://` URLs.
 const REMOTE_HELPER_STEM: &str = "git-remote-crab";
 
@@ -2847,6 +2850,15 @@ fn run(
 ) -> std::result::Result<ExitCode, (OutputMode, &'static str, CrabError)> {
     if !is_remote_helper && symlink_subcmd.is_none() {
         let args: Vec<OsString> = std::env::args_os().collect();
+        // Only the bundled binary can dispatch Desktop requests. Never load
+        // session credentials from a checkout's .env or install this as a symlink.
+        #[cfg(feature = "desktop-terminal")]
+        if args.get(1).is_some_and(|arg| arg == "terminal")
+            && std::env::var_os("CRAB_DESKTOP_TERMINAL_ID").is_some()
+        {
+            return terminal::run(&args[2..])
+                .map_err(|error| (OutputMode::Text, "terminal", error));
+        }
         if root_help_requested(&args) {
             crab::cmd::help::print_root_help(&Cli::command());
             return Ok(ExitCode::SUCCESS);

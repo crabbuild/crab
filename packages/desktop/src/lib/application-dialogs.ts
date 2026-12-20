@@ -56,16 +56,31 @@ export function requestPrompt(
   });
 }
 
-export function requestConfirmation(message: string, preview?: GitPreview): Promise<boolean> {
+export function requestConfirmation(message: string, option?: GitPreview | AbortSignal): Promise<boolean> {
+  const signal = option instanceof AbortSignal ? option : undefined;
+  const preview = option instanceof AbortSignal ? undefined : option;
   return new Promise((resolve) => {
-    queue.push({
+    if (signal?.aborted) return resolve(false);
+    const cancel = () => {
+      const index = queue.indexOf(request);
+      if (index < 0) return;
+      queue.splice(index, 1);
+      resolve(false);
+      notify();
+    };
+    const request: ApplicationDialog = {
       id: ++nextId,
       kind: "confirm",
       preview,
       message,
       initialValue: "",
-      resolve: (result) => resolve(result === true),
-    });
+      resolve: result => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(result === true);
+      },
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    queue.push(request);
     notify();
   });
 }

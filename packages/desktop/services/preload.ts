@@ -125,6 +125,7 @@ const api = {
       | string
       | {
           cwd: string;
+          helper?: import("./terminal-agent-command").TerminalHelperCommand;
           ownerPath?: string;
           sessionType?: "daemon" | "in-process";
           shell?: string;
@@ -233,6 +234,33 @@ const api = {
     const handler = (_e: unknown, payload: { sessionId: string; error: string }) => listener(payload);
     ipcRenderer.on("crab:term-log-error", handler);
     return () => { ipcRenderer.removeListener("crab:term-log-error", handler); };
+  },
+  focusTerminal: (id: string | null) => ipcRenderer.invoke("native:terminal-focus", id),
+  onTermHelper: (listener: (id: string, args: string[], controller: AbortController) => Promise<unknown> | undefined) => {
+    const requests = new Map<number, AbortController>();
+    const cancel = (_event: unknown, key: number) => requests.get(key)?.abort();
+    const handler = (_event: unknown, key: number, id: string, args: string[]) => {
+      const controller = new AbortController();
+      const result = listener(id, args, controller);
+      if (!result) return;
+      requests.set(key, controller);
+      void result.then(
+        value => ipcRenderer.invoke("native:terminal-reply", key, { value }),
+        error => ipcRenderer.invoke("native:terminal-reply", key, { error: error instanceof Error ? error.message : String(error) }),
+      ).finally(() => requests.delete(key));
+    };
+    ipcRenderer.on("crab:term-helper", handler);
+    ipcRenderer.on("crab:term-cancel", cancel);
+    return () => {
+      ipcRenderer.removeListener("crab:term-helper", handler);
+      ipcRenderer.removeListener("crab:term-cancel", cancel);
+      for (const controller of requests.values()) controller.abort();
+    };
+  },
+  onTermShow: (listener: (id: string, view: string) => void) => {
+    const handler = (_event: unknown, id: string, view: string) => listener(id, view);
+    ipcRenderer.on("crab:term-show", handler);
+    return () => ipcRenderer.removeListener("crab:term-show", handler);
   },
   onTermData: (listener: (evt: { id: string; data: string }) => void) => {
     const handler = (_e: unknown, payload: { id: string; data: string }) => listener(payload);

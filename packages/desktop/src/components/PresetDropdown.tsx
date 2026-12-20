@@ -37,6 +37,10 @@ import {
   type SubOption,
 } from "../lib/terminal-presets";
 
+// Both interactive CLIs accept a single positional prompt. Other tools own
+// their prompt syntax and can discover the same commands via --skill.
+const reviewPrompt = "Run crab terminal --skill and crab terminal context. Review staged and unstaged changes in this checkout, including Crab/Xet and LFS tracking where relevant. Report risks with file paths. Do not edit, stage, transfer or publish anything. Finish by running crab terminal show changes.";
+
 interface PresetActions {
   onSelect: (command: StartupCommand) => void;
   onSpawnPlain: () => void;
@@ -228,6 +232,11 @@ export function TerminalPresetMenu({
                           {preset.command}
                         </span>
                       </DropdownMenuItem>
+                      {(preset.agentType === "claude-code" || preset.agentType === "codex") && (
+                        <DropdownMenuItem onSelect={() => launch(preset, reviewPrompt)}>
+                          Review checkout in Crab
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuSeparator />
                       <DropdownMenuGroup>
                         {preset.subOptions.map((option) =>

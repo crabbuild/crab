@@ -56,7 +56,7 @@ export function ApplicationDialogs() {
           onCloseAutoFocus={restoreOwner}
           aria-describedby={undefined}
         >
-          <AlertDialogTitle className="text-sm">
+          <AlertDialogTitle className="max-h-[55vh] overflow-auto whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
             {request.message}
           </AlertDialogTitle>
           {preview && (

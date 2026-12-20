@@ -719,6 +719,7 @@ declare global {
         // New object-based overload
         (opts: {
           cwd: string;
+          helper?: import("../services/terminal-agent-command").TerminalHelperCommand;
           ownerPath?: string;
           sessionType?: "daemon" | "in-process";
           shell?: string;
@@ -791,6 +792,9 @@ declare global {
       // Subscribe to live PTY mode updates pushed from the main process.
       onPtyMode: (listener: (mode: { daemonReady: boolean; breakerOpen: boolean; configuredMode: "auto" | "daemon" | "in-process" }) => void) => () => void;
       onTermLogError: (listener: (evt: { sessionId: string; error: string }) => void) => () => void;
+      focusTerminal: (id: string | null) => Promise<void>;
+      onTermHelper: (listener: (id: string, args: string[], controller: AbortController) => Promise<unknown> | undefined) => () => void;
+      onTermShow: (listener: (id: string, view: string) => void) => () => void;
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
       onTermSaveRequest: (listener: () => Promise<void>) => () => void;

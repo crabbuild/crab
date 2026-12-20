@@ -750,8 +750,6 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
 
     const env: Record<string, string> = {
       ...baseEnv,
-      // Keep user-installed commands first in interactive terminals.
-      PATH: [baseEnv.PATH, path.dirname(crab), path.join(path.dirname(crab), "git", "bin")].filter(Boolean).join(path.delimiter),
       TERM_PROGRAM: "crab",
       TERM_PROGRAM_VERSION: app.getVersion(),
       CRAB_SHELL_INTEGRATION: "1",
@@ -772,6 +770,11 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     }
 
     if (extraEnv) Object.assign(env, extraEnv);
+    // Keep the terminal protocol paired with this Desktop release even
+    // when an older standalone Crab is installed or a preset sets PATH.
+    const runtime = path.dirname(crab);
+    env.PATH = [runtime, env.PATH, path.join(runtime, "git", "bin")].filter(Boolean).join(path.delimiter);
+    env.CRAB_BIN = crab;
     return env;
   }
 
@@ -1675,6 +1678,8 @@ startServices(async () => {
     writeSessionLog,
     app,
   });
+
+  BrowserWindow.getAllWindows()[0]?.webContents.on("render-process-gone", () => inProcessBridge.disconnectHelpers());
 
   let daemonSubsystem: Awaited<ReturnType<typeof initializeDaemonSubsystem>> | null = null;
 

@@ -57,3 +57,14 @@ it("rejects split references that would lose or duplicate panes", () => {
   saved.splits[0].children = [a.id, a.id];
   expect(deserializeLayout(saved)).toBeNull();
 });
+
+it("restores the parent without reopening a selected background helper as a shell", () => {
+  const leaf = createLeaf([
+    { id: "parent", title: "shell", shell: "/bin/sh" },
+    { id: "child", title: "audit", shell: "", helper: true },
+  ], "child");
+  const saved = deserializeLayout(captureLayout(leaf, leaf.id, () => "/repo"));
+  expect(saved).toMatchObject({
+    tabs: [{ id: "parent" }], panes: [{ tabIds: ["parent"], activeTab: "parent" }],
+  });
+});

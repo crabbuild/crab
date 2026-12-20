@@ -42,6 +42,9 @@ default = [
     "gix-pathmatch",
 ]
 
+# Local terminal bridge for the binary bundled with Crab Desktop only.
+desktop-terminal = []
+
 # SIMD-accelerated boundary scanning in the gearhash chunker.
 # The gearhash crate auto-detects AVX2 (x86_64) at runtime and uses
 # compile-time NEON on aarch64, so this feature is primarily a

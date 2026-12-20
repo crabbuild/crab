@@ -1,0 +1,162 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { requestConfirmation } from "../src/lib/application-dialogs";
+import { TerminalHelpers } from "../src/lib/terminal-helpers";
+
+vi.mock("../src/lib/application-dialogs", () => ({ requestConfirmation: vi.fn(), requestPrompt: vi.fn() }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+function setup() {
+  const crab = {
+    termAgentList: async () => [{ binary: "claude", available: true }],
+    getCapabilities: async () => ({ canWorktree: true }),
+    rpc: vi.fn(async () => ({ path: "/isolated", created: true })),
+    termSpawn: vi.fn(async () => ({ id: "child" })),
+    termKill: vi.fn(),
+  };
+  vi.stubGlobal("window", { crab });
+  vi.mocked(requestConfirmation).mockResolvedValue(true);
+  const owner = { repoId: "repo", root: "/repo", ownerPath: "/repo", foreground: () => true, append: vi.fn() };
+  const helpers = new TerminalHelpers();
+  const command = (id: string, ...args: string[]) => helpers.handle(id, args, { ...owner, controller: new AbortController() });
+  const launch = (...options: string[]) => command("one", "run", "--bg", "--name", "worker", ...options, "claude", "inspect");
+  return { crab, helpers, command, launch, owner };
+}
+
+it("declining a launch creates neither a worktree nor a process", async () => {
+  const { launch, crab } = setup();
+  vi.mocked(requestConfirmation).mockResolvedValue(false);
+  await expect(launch()).rejects.toThrow("declined");
+  expect([crab.rpc, crab.termSpawn].map(fn => fn.mock.calls.length)).toEqual([0, 0]);
+});
+
+it("cancels pending approval when a parent disappears", async () => {
+  const { launch, helpers, crab } = setup();
+  vi.mocked(requestConfirmation).mockImplementation(async () => { helpers.close("one"); return true; });
+  await expect(launch()).rejects.toThrow("no longer active");
+  expect(crab.rpc).not.toHaveBeenCalled();
+});
+
+it("preserves an isolated checkout if the CLI fails to start", async () => {
+  const { launch, crab } = setup();
+  crab.termSpawn.mockRejectedValue(new Error("missing CLI"));
+  await expect(launch("--worktree", "codex/test")).rejects.toThrow("Worktree retained at /isolated");
+  expect(crab.rpc.mock.calls).toEqual([["git_worktree_add", expect.objectContaining({
+    branch: "codex/test", start_point: "HEAD", create_branch: true, hydration: "pointers_only",
+  })]]);
+});
+
+it("shares the owning checkout only on explicit request", async () => {
+  const { launch, crab } = setup();
+  await launch("--shared");
+  expect(crab.rpc).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledWith({
+    cwd: "/repo", ownerPath: "/repo", sessionType: "in-process", helper: { agent: "claude", task: "inspect" },
+  });
+});
+
+it("restricts discovery, delivery and cancellation to direct family", async () => {
+  const { launch, command, crab } = setup();
+  await launch();
+  await expect(command("two", "list")).resolves.toEqual([]);
+  await expect(command("two", "send", "worker", "hello")).rejects.toThrow();
+  await expect(command("two", "stop", "worker")).rejects.toThrow();
+  await expect(command("child", "run")).rejects.toThrow();
+  await expect(launch()).rejects.toThrow("already in use");
+  expect(crab.termKill).not.toHaveBeenCalled();
+});
+
+it("delivers each report once, followed by the actual process exit", async () => {
+  const { launch, command, helpers } = setup();
+  await launch();
+  const waiting = command("one", "wait", "worker");
+  await command("child", "send", "parent", "reviewed");
+  helpers.exit("child", 7);
+  await expect(waiting).resolves.toEqual({ from: "worker", text: "reviewed" });
+  await expect(command("one", "wait", "worker")).resolves.toMatchObject({ exitCode: 7 });
+  await expect(command("one", "receive")).resolves.toEqual([]);
+});
+
+it("bounds inboxes and lets the recipient drain them", async () => {
+  const { launch, command } = setup();
+  await launch();
+  for (let i = 0; i < 32; i++) await command("one", "send", "worker", "data");
+  await expect(command("one", "send", "worker", "overflow")).rejects.toThrow("full");
+  await expect(command("child", "receive")).resolves.toHaveLength(32);
+  await expect(command("child", "receive")).resolves.toEqual([]);
+});
+
+it("ends a pending wait and terminates the running helper with its parent", async () => {
+  const { launch, command, helpers, crab } = setup();
+  await launch();
+  const waiting = command("one", "wait", "worker");
+  helpers.close("one");
+  await expect(waiting).rejects.toThrow("closed");
+  expect(crab.termKill).toHaveBeenCalledWith("child");
+});
+
+it("times out without stopping the helper and supports an explicit stop", async () => {
+  vi.useFakeTimers();
+  const { launch, command, crab } = setup();
+  await launch();
+  const waiting = command("one", "wait", "worker");
+  await vi.advanceTimersByTimeAsync(30000);
+  await expect(waiting).resolves.toEqual({ timeout: true });
+  expect(crab.termKill).not.toHaveBeenCalled();
+  await command("one", "stop", "worker");
+  expect(crab.termKill).toHaveBeenCalledWith("child");
+});
+
+it("interrupting wait leaves later reports for the parent", async () => {
+  const { launch, helpers, command, owner } = setup();
+  await launch();
+  const controller = new AbortController();
+  const waiting = helpers.handle("one", ["wait", "worker"], { ...owner, controller });
+  controller.abort();
+  await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+  await command("child", "send", "parent", "finished");
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "finished" }]);
+});
+
+it("waiting for one helper preserves a second helper's reports", async () => {
+  const { launch, crab, command } = setup();
+  await launch();
+  crab.termSpawn.mockResolvedValueOnce({ id: "other" });
+  await command("one", "run", "--bg", "--name", "check", "claude", "test");
+  const waiting = command("one", "wait", "worker");
+  await command("other", "send", "parent", "tested");
+  await command("child", "send", "parent", "changed");
+  await expect(waiting).resolves.toEqual({ from: "worker", text: "changed" });
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "check", text: "tested" }]);
+});
+
+it.each(["../outside", "--detach", "bad..branch"])("refuses invalid branch %s before confirmation", async branch => {
+  await expect(setup().launch("--worktree", branch)).rejects.toThrow("Invalid worktree branch");
+  expect(requestConfirmation).not.toHaveBeenCalled();
+});
+
+it("distinguishes an exit without a report from successful message delivery", async () => {
+  const { launch, command, helpers } = setup();
+  await launch();
+  helpers.exit("child", 0);
+  await expect(command("one", "wait", "worker")).resolves.toMatchObject({ exitCode: 0, reported: false });
+});
+
+it("includes a per-task model choice in the confirmation and CLI launch", async () => {
+  const { launch, crab } = setup();
+  await launch("--model", "test-model");
+  expect(requestConfirmation).toHaveBeenCalledWith(expect.stringContaining("claude (test-model)"), expect.any(AbortSignal));
+  expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({
+    helper: { agent: "claude", task: "inspect", model: "test-model" },
+  }));
+});
+
+it("rejects an option in place of a model name before launch", async () => {
+  const { launch } = setup();
+  await expect(launch("--model", "--other-flag")).rejects.toThrow("Invalid model");
+  expect(requestConfirmation).not.toHaveBeenCalled();
+});

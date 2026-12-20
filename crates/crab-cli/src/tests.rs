@@ -1367,3 +1367,14 @@ fn hosted_planning_commands_select_versioned_schemas_and_reject_ambiguous_writes
         }
     });
 }
+
+#[test]
+fn terminal_is_absent_from_the_standalone_command_tree() {
+    with_cli_command(|command| {
+        assert!(command.find_subcommand("terminal").is_none());
+        let error = command
+            .try_get_matches_from(["crab", "terminal", "--skill"])
+            .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    });
+}

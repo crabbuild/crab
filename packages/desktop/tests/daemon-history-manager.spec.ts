@@ -504,6 +504,11 @@ describe("HistoryManager", () => {
   // -------------------------------------------------------------------------
 
   describe("getSanitizedKeys", () => {
+    it("neither saves nor requests the previous window's navigation token", () => {
+      const env = { CRAB_DESKTOP_TOKEN: "fixture" };
+      expect([sanitizeEnv(env), getSanitizedKeys(env)]).toEqual([{}, []]);
+    });
+
     it("returns keys that would be stripped by sanitizeEnv", () => {
       const env = {
         PATH: "/usr/bin",

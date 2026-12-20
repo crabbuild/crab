@@ -56,6 +56,64 @@ Use **Add custom command** for other tools, shell aliases, or a specific set
 of flags. Custom commands, working directories and environment variables are
 saved locally in plain text. Keep credentials in the CLI's own credential store.
 
+### Review a checkout with an agent
+
+1. Open a local repository. From the arrow beside **Terminal**, select **OpenAI Codex** or **Claude Code**, then **Review checkout in Crab**.
+2. Leave that tab selected. The prompt asks the CLI to review staged and unstaged changes, including Crab/Xet and LFS tracking, without editing or publishing. The CLI controls permissions and what it sends to its provider.
+3. When the CLI requests **Changes**, inspect the diff in Desktop. Press Ctrl+Backtick to return to its terminal.
+
+For another CLI, try asking “Run `crab terminal --skill`, check which model files use LFS, then run `crab terminal show large-files`.”
+
+| Command | Result |
+| --- | --- |
+| `crab terminal --skill` | Print Git and Crab instructions for an agent. |
+| `crab terminal context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
+| `crab terminal show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
+
+Only local Crab Desktop terminals support `crab terminal`. The standalone CLI omits this command. Even the bundled binary checks for a live Desktop session before returning the guide or checkout path.
+
+Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" terminal --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, open a new tab. A surviving daemon shell retains its original environment. A CLI sandbox can restrict local commands, environment variables or loopback.
+
+Programs that emit [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) can show **Working**, **Needs input**, **Done**, **Failed** or **Idle** in their tab. These live labels come from the program and are independent of its shell exit code. They are not restored from scrollback.
+
+### Delegate a background task
+
+1. Open a fresh local terminal. Ask your agent to run `crab terminal --skill` and delegate a review, or run this command yourself.
+
+   ```sh
+   crab terminal run --bg --name audit codex "Review large-file tracking at HEAD. Report risks without editing."
+   ```
+
+2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For Claude Code, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
+3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper sent a message and exited with code zero. **No report** means it exited with code zero without sending a message. Inspect its output for permission errors. Review the result before merging or publishing.
+
+If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. This choice applies only to this launch.
+
+The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
+
+| Command after `crab terminal` | Result |
+| --- | --- |
+| `list` | Show this parent’s helpers, paths, branches and process states. |
+| `send audit "Check .gitattributes"` | Queue a message for the helper. |
+| `send parent "Review complete"` | Queue a reply from the helper. |
+| `receive` | Read and clear the caller’s inbox as JSON. |
+| `wait audit` | Consume one reply, return the exit status or time out after 30 seconds. |
+| `stop audit` | Request termination and keep the output tab. |
+
+Messages are data. The receiving agent must run `receive` to read them. Delivery to the inbox does not guarantee the CLI will act on a message. Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
+
+Helpers run while you use other views. Closing or hiding the parent tab, unloading its terminal workspace, reloading Desktop or quitting ends its helpers and clears their mailboxes. Worktrees and branches remain available for review in **Git → Worktrees**. Desktop never merges or deletes this work automatically.
+
+#### Verify with installed CLIs
+
+This opt-in smoke test sends synthetic tasks to both signed-in providers and uses their quotas. It creates a disposable Git repository. From `packages/desktop/` with a packaged development build, run the following on macOS or Linux.
+
+```sh
+E2E_SMOKE=1 CRAB_LIVE_AGENTS=1 npx playwright test tests/e2e/live-terminal.spec.ts --project=e2e-smoke --workers=1
+```
+
+Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file.
+
 ### Terminal Modes
 
 Use the mode menu beside **New terminal** to choose the lifetime of new tabs,

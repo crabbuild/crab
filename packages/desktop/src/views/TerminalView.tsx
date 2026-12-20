@@ -29,6 +29,7 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
+import { TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
@@ -159,6 +160,7 @@ import {
   type FontConfig,
   type SemanticFilter,
 } from "../lib/terminal-ux-enhancements";
+import { programStatus, type ProgramState as OscState } from "../lib/terminal-program-status";
 import { publishToast } from "../lib/toasts";
 import { OpenRepo } from "../state";
 
@@ -193,7 +195,10 @@ interface Props {
   defaultSessionType?: "daemon" | "in-process";
 }
 
+type ProgramState = OscState | "unreported";
+
 interface TermTab {
+  programState?: ProgramState;
   id: string;
   title: string;
   shell: string;
@@ -213,6 +218,7 @@ interface TermTab {
 }
 
 interface TermInstance {
+  status: ReturnType<typeof programStatus>;
   vt: GhosttyTerminal;
   setScrollbar: (mode: ScrollbarMode) => void;
   fit: FitAddon;
@@ -574,6 +580,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     x: number; y: number; termId: string; paneId: string;
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
+  const [helpers] = useState(() => new TerminalHelpers());
+  const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
   const [broadcastMode, setBroadcastMode] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionTypeOverride, setSessionTypeOverride] = useState<"daemon" | "in-process">();
@@ -619,6 +627,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     content: string;
     termId: string;
   } | null>(null);
+  const [programStates, setProgramStates] = useState(new Map<string, ProgramState>());
+  const updateProgramState = useCallback((id: string, state?: ProgramState) => {
+    setProgramStates(prev => {
+      if (prev.get(id) === state) return prev;
+      const next = new Map(prev);
+      if (state) next.set(id, state);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   /**
    * Tab badges: colored dot on unfocused terminal tabs indicating
    * command completion. Green for exit 0, red for non-zero.
@@ -832,8 +850,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       );
       const scrollbackData: Record<string, string> = {};
       if (includeScrollback) {
-        for (const [id, inst] of terminalsRef.current) {
-          scrollbackData[id] = terminalSnapshot(inst.vt);
+        for (const { id } of layout.tabs) {
+          const inst = terminalsRef.current.get(id);
+          if (inst) scrollbackData[id] = terminalSnapshot(inst.vt);
         }
       }
       return ptyIpc.saveState({ persistenceKey, layout, scrollbackData });
@@ -943,7 +962,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   useEffect(() => {
     if (!initialRestoreComplete) return;
     const allLeaves = getAllLeaves(splitTree);
-    const allTabs = allLeaves.flatMap((leaf) => leaf.tabs as TermTab[]);
+    const allTabs = allLeaves.flatMap(leaf => leaf.tabs.filter(tab => !tab.helper));
     const titles: Record<string, string> = {};
     for (const tab of allTabs) {
       titles[tab.id] = tab.title;
@@ -1042,6 +1061,46 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       findLeaf(splitTree, activePaneId) ?? getAllLeaves(splitTree)[0] ?? null
     );
   }, [splitTree, activePaneId]);
+
+  const pane = getActivePane();
+  const foreground = pane?.tabs.find(tab => tab.id === pane.activeTab && !tab.sshRemote && !tab.helper)?.id;
+  useEffect(() => {
+    const root = repo.path;
+    if (!root || repo.is_remote) return;
+    return window.crab.onTermHelper((id, args, controller) => {
+      const leaf = findLeafByTab(splitTreeRef.current, id);
+      // A short-lived helper can report before React has mounted its tab.
+      if (!leaf && !helpers.owns(id)) return;
+      return helpers.handle(id, args, {
+        repoId: repo.repo_id, root, ownerPath: persistenceKey, controller,
+        foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
+          findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === id,
+        append: tab => {
+          setBroadcastMode(false);
+          setSplitTree(tree => {
+            const parent = findLeafByTab(tree, id);
+            if (!parent) return tree;
+            return updateLeaf(tree, parent.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
+          });
+          updateProgramState(tab.id, "working");
+        },
+      });
+    });
+  }, [helpers, repo.path, repo.repo_id, repo.is_remote, persistenceKey, updateProgramState]);
+
+  useEffect(() => {
+    if (!visible || !foreground || !repo.path || repo.is_remote) return;
+    // A background task must never switch the checkout or steal another tab's focus.
+    const off = window.crab.onTermShow((id, view) => {
+      if (id !== foreground) return;
+      window.dispatchEvent(new CustomEvent("crab:terminal-show", { detail: { path: repo.path, view } }));
+    });
+    void window.crab.focusTerminal(foreground);
+    return () => {
+      off();
+      void window.crab.focusTerminal(null);
+    };
+  }, [visible, foreground, repo.path, repo.is_remote]);
 
   /** Get all active terminal IDs across all panes. */
   function getAllTermIds(): string[] {
@@ -1267,6 +1326,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   }
 
   function disposeTabView(tabId: string) {
+    helpers.close(tabId);
+    updateProgramState(tabId);
     pendingDataRef.current.delete(tabId);
     failedRestoreTabsRef.current.delete(tabId);
     pendingRestoreSnapshotsRef.current.delete(tabId);
@@ -1675,7 +1736,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       if (meta && e.shiftKey && e.key === "]") { e.preventDefault(); switchTab(1); return; }
       if (meta && e.shiftKey && e.key === "R") { e.preventDefault(); setQuickCmdOpen((v) => !v); return; }
       // Cmd+Shift+B: toggle broadcast mode.
-      if (meta && e.shiftKey && e.key === "B") { e.preventDefault(); setBroadcastMode((v) => !v); return; }
+      if (meta && e.shiftKey && e.key === "B") { e.preventDefault(); if (!hasHelpers) setBroadcastMode((v) => !v); return; }
       // Cmd+Shift+N: rename current tab.
       if (meta && e.shiftKey && e.key === "N") { e.preventDefault(); const pane = getActivePane(); if (pane?.activeTab) setRenamingTab(pane.activeTab); return; }
       // Cmd+Alt+L: toggle scroll lock on active tab.
@@ -1935,6 +1996,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     const off = sshTermIpc.onSessionEnded(({ terminalId }) => {
       const t = terminalsRef.current.get(terminalId);
       if (t) {
+        t.status.prompt();
         t.vt.write("\r\n\x1b[90m[SSH disconnected — press Enter to resume the remote session]\x1b[0m\r\n");
       }
     });
@@ -1960,12 +2022,17 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   useEffect(() => {
     const off = ptyIpc.onExit(({ id, exitCode }) => {
       const t = terminalsRef.current.get(id);
-      if (t) {
-        t.vt.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`);
+      const message = "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
+      t?.status.prompt();
+      t?.vt.write(message);
+      const reported = helpers.exit(id, exitCode);
+      if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
+        updateProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+        if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
       }
     });
     return off;
-  }, []);
+  }, [helpers, updateProgramState]);
 
   // Listen for cold-restore events from the daemon bridge.
   // Each event represents a session that was checkpointed before a crash
@@ -2260,7 +2327,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
               size="icon-xs"
               pressed={broadcastMode}
               onPressedChange={setBroadcastMode}
-              disabled={openTerminalTabs.length < 2 && !broadcastMode}
+              disabled={hasHelpers || (openTerminalTabs.length < 2 && !broadcastMode)}
               title="Broadcast input to all terminals (⌘⇧B)"
             >
               <Radio /> <span className="sr-only">Broadcast input</span>
@@ -2587,6 +2654,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
                 writeTerminal={writeTerminal}
                 onUpdateTabTitle={(tabId, title) => { const tabLeaf = findLeafByTab(splitTree, tabId); if (tabLeaf) setSplitTree((prev) => updateLeaf(prev, tabLeaf.id, (l) => ({ ...l, tabs: l.tabs.map((t) => t.id === tabId ? { ...t, title } : t) }))); }}
                 onPaste={handlePasteWithGuard}
+                programStates={programStates}
+                updateProgramState={updateProgramState}
                 tabBadges={tabBadges}
                 onCommandComplete={handleCommandComplete}
                 breadcrumbDefault={breadcrumbDefault}
@@ -2772,6 +2841,8 @@ interface TerminalPaneProps {
   onUpdateTabTitle: (tabId: string, title: string) => void;
   onPaste: (termId: string, content: string) => void;
   tabBadges: Map<string, "success" | "error">;
+  programStates: Map<string, ProgramState>;
+  updateProgramState: (id: string, state?: ProgramState) => void;
   onCommandComplete: (tabId: string, completion: CommandCompletion) => void;
   breadcrumbDefault: boolean;
   breadcrumbPerTab: Map<string, boolean>;
@@ -2793,7 +2864,7 @@ function TerminalPane({
   onSetActiveTab, onRenameTab, renamingTab, setRenamingTab,
   containerRefs, terminalsRef, pendingRestoreSnapshotsRef, shellIntegrationRef, pendingDataRef, bookmarkManagersRef, onContextMenu,
   availableShells, shellMenuOpen, onShellMenuToggle,
-  onAddHistory, repoCwd, writeTerminal, onUpdateTabTitle, onPaste, tabBadges, onCommandComplete,
+  onAddHistory, repoCwd, writeTerminal, onUpdateTabTitle, onPaste, tabBadges, programStates, updateProgramState, onCommandComplete,
   breadcrumbDefault, breadcrumbPerTab, onToggleBreadcrumb, fontConfig, sessionTypes,
   visible, backgroundSessionCount, onOpenSessionManager,
 }: TerminalPaneProps) {
@@ -2873,7 +2944,11 @@ function TerminalPane({
       }
     }
 
-    if (!terminalsRef.current.has(pane.activeTab)) {
+    // Parse background output even before the first selection so the
+    // unbounded startup queue cannot grow for the duration of a job.
+    for (const activeTabObj of pane.tabs) {
+      const id = activeTabObj.id;
+      if ((id !== pane.activeTab && !activeTabObj.helper) || terminalsRef.current.has(id)) continue;
       const scrollbackConfig = loadScrollbackConfig();
 
       // Ghostty enforces the row limit while parsing. Bound it once instead
@@ -2900,7 +2975,7 @@ function TerminalPane({
       const search = new SearchAddon();
       vt.loadAddon(search);
       const wrapper = document.createElement("div");
-      wrapper.dataset.terminal = pane.activeTab;
+      wrapper.dataset.terminal = id;
       wrapper.style.height = "100%";
       wrapper.style.width = "100%";
       wrapper.style.position = "absolute";
@@ -2938,11 +3013,8 @@ function TerminalPane({
 
 
 
-      const activeTabObj = pane.tabs.find((t) => t.id === pane.activeTab);
       // Apply font ligature settings.
       applyFontConfig(vt, fontConfig);
-
-      const id = pane.activeTab;
 
       vt.attachCustomKeyEventHandler((event) => {
         // On systems where the WebView uses Ctrl+V, pass the native paste
@@ -3040,11 +3112,21 @@ function TerminalPane({
 
       const setScrollbar = attachScrollbar(vt, wrapper);
       setScrollbar(scrollbarMode);
-      terminalsRef.current.set(id, { vt, fit, search, setScrollbar });
+      // Detection replies belong only to the reporting PTY, even in broadcast mode.
+      const status = programStatus(state => updateProgramState(id, state), data => {
+        void writeTerminalRef.current(id, data);
+      });
+      vt.onUnknownOsc(status.report);
+      vt.onSemanticPrompt(({ kind }) => { if (kind === "prompt-start") status.prompt(); });
+      terminalsRef.current.set(id, { vt, fit, search, setScrollbar, status });
 
       // Attach shell integration (OSC 7 cwd tracking).
       const si = attachShellIntegration(vt);
       shellIntegrationRef.current.set(id, si);
+      if (id !== pane.activeTab) {
+        wrapper.style.display = "none";
+        replayRestoreThenBufferedData(id, vt);
+      }
 
       // Click-to-move cursor within prompt region.
       // When the user clicks inside an active prompt and the shell is at a
@@ -3122,7 +3204,7 @@ function TerminalPane({
     obs.observe(container);
     return () => { obs.disconnect(); clearTimeout(focusTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pane.activeTab, theme, isActive, visible]);
+  }, [pane.activeTab, pane.tabs.length, theme, isActive, visible]);
 
   // Reapply the chosen scheme whenever the user switches it or the app's
   // light/dark mode flips. vt merges whatever keys we pass, so we hand
@@ -3229,7 +3311,7 @@ function TerminalPane({
             const snapshot = instance ? terminalSnapshot(instance.vt, 500) : "";
             detach({ kind: "terminal", title: tab.title, id: tab.id, ssh: !!tab.sshRemote, snapshot });
           }}
-          tabs={pane.tabs as TermTab[]}
+          tabs={pane.tabs.map(tab => ({ ...tab, programState: programStates.get(tab.id) }))}
           activeTab={pane.activeTab}
           tabBadges={tabBadges}
           sessionTypes={sessionTypes}
@@ -3663,7 +3745,15 @@ function TerminalTabStrip({
               <Button size="compact" variant="ghost" className="hidden group-hover:flex focus:flex"
                 title="Open terminal in new window" aria-label={"Open " + t.title + " in new window"}
                 onClick={e => { e.stopPropagation(); onDetach(t); }}><ExternalLink size={12} /></Button>
-              {activeTab !== t.id && tabBadges.has(t.id) && (
+              {t.programState && (
+                <span className={clsx("shrink-0 text-[11px] font-medium",
+                  t.programState === "blocked" ? "text-warning" : t.programState === "error" ? "text-destructive" :
+                  t.programState === "done" ? "text-success" : "text-muted-foreground")}
+                  data-program-state={t.programState}>
+                  {{ blocked: "Needs input", error: "Failed", working: "Working", done: "Done", idle: "Idle", unreported: "No report" }[t.programState]}
+                </span>
+              )}
+              {!t.programState && activeTab !== t.id && tabBadges.has(t.id) && (
                 <span
                   className={clsx(
                     "inline-block h-2 w-2 shrink-0 rounded-full",

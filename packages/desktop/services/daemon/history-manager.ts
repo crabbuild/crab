@@ -96,7 +96,9 @@ export function sanitizeEnv(
  */
 export function getSanitizedKeys(env: Record<string, string> | undefined): string[] {
   if (!env) return [];
-  return Object.keys(env).filter((key) => isSecretVar(key));
+  // The Desktop view capability expires with its window. Never ask users
+  // to re-enter it as a credential during cold restore.
+  return Object.keys(env).filter(key => key !== "CRAB_DESKTOP_TOKEN" && isSecretVar(key));
 }
 
 // ---------------------------------------------------------------------------

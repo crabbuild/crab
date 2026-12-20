@@ -1,4 +1,5 @@
-import { desktopApp, buildTerminalFixture } from "./native-app";
+import { execFileSync } from "node:child_process";
+import { desktopApp, buildTerminalFixture, nativeExecutable } from "./native-app";
 import { test, expect, type Page } from "@playwright/test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -214,6 +215,60 @@ test("CLI presets show host availability and execute configured paths", async ()
     await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
     await page.getByRole("menuitem", { name: /Launch OpenAI Codex/ }).press("Enter");
     await expect.poll(() => existsSync(codexProof) && readFileSync(codexProof, "utf8").trim()).toBe(path.join(root, "a", "one"));
+  } finally {
+    await app.close();
+    await stopFixtureDaemons(root);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("a local CLI reviews the checkout and requests Changes from its own tab", async () => {
+  test.skip(process.platform === "win32", "The fixture CLI uses a POSIX script");
+  test.setTimeout(90_000);
+  const root = mkdtempSync(path.join(tmpdir(), "review-"));
+  const cli = path.join(root, "reviewer");
+  const repo = path.join(root, "a", "one");
+  const proof = (file: string) => path.join(root, file);
+  mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q");
+  writeFileSync(path.join(repo, "sample"), "original\n");
+  git("add", "sample");
+  writeFileSync(path.join(repo, "sample"), "edited\n");
+  writeFileSync(cli, `#!/bin/sh
+set -eu
+printf '%s\\n' "$@" > "$HOME/prompt"
+crab terminal context > "$HOME/context"
+git diff -- sample > "$HOME/diff"
+printf '\\033]7501;state=blocked:app=reviewer\\007'
+read -r answer
+printf '\\033]7501;state=done\\007'
+crab terminal show changes > "$HOME/result"
+`, { mode: 0o755 });
+  writeFileSync(proof("agent-settings.json"), JSON.stringify({
+    orchestratorAgentConfigs: { codex: { binaryPath: cli, env: {
+      PATH: path.resolve(path.dirname(nativeExecutable()), process.platform === "darwin" ? "../Resources/agent" : "resources/agent")
+        + path.delimiter + process.env.PATH,
+    } } },
+  }));
+  await buildTerminalFixture(root);
+  const app = await desktopApp.launch({ executablePath: process.execPath, fixtureRoot: root, args: ["--fixture-root", root] });
+  try {
+    const page = await app.firstWindow();
+    await page.evaluate(() => window.addEventListener("crab:terminal-show", event => {
+      document.title = JSON.stringify((event as CustomEvent).detail);
+    }));
+    await page.getByRole("button", { name: "Terminal presets", exact: true }).click();
+    await page.getByRole("menuitem", { name: "OpenAI Codex", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "Review checkout in Crab" }).press("Enter");
+    await expect(page.locator('[data-program-state="blocked"]')).toHaveText("Needs input", { timeout: 15_000 });
+    expect(readFileSync(proof("prompt"), "utf8").trim().split("\n")).toEqual([expect.stringContaining("crab terminal --skill")]);
+    expect(JSON.parse(readFileSync(proof("context"), "utf8"))).toEqual({ root: repo, cwd: repo });
+    expect(readFileSync(proof("diff"), "utf8")).toContain("+edited");
+    await page.locator("textarea[aria-label='Terminal input']:visible").press("Enter");
+    await expect(page.locator('[data-program-state="done"]')).toHaveText("Done");
+    await expect.poll(() => page.title()).toBe(JSON.stringify({ path: repo, view: "changes" }));
+    expect(readFileSync(proof("result"), "utf8")).toContain("Requested changes");
   } finally {
     await app.close();
     await stopFixtureDaemons(root);

@@ -150,8 +150,10 @@ remotes such as `crab://bucket/repository`.
 ## Terminal
 
 Use the arrow beside **Terminal** to launch installed CLIs such as Claude Code
-and Codex in the current checkout. The [terminal guide](guides/terminal.md)
-covers custom commands and session recovery.
+and Codex in the current checkout. Choose **Review checkout in Crab** to
+ask the CLI to review changes and open the diff list. See the [terminal
+guide](guides/terminal.md#review-a-checkout-with-an-agent) for agent commands,
+live status labels and session recovery. You can also [delegate a background task](guides/terminal.md#delegate-a-background-task) in a separate Git worktree.
 
 Press Ctrl+Backtick to return to the previous view or reopen Terminal.
 Sessions stay alive across navigation.

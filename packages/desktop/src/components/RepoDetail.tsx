@@ -207,6 +207,21 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
   }, [activeView, setActiveView]);
 
   useEffect(() => {
+    if (activeView !== "terminal" || !repo.path || repo.is_remote) return;
+    const show = (event: Event) => {
+      const { path, view } = (event as CustomEvent<{ path: string; view: string }>).detail;
+      if (path !== repo.path) return;
+      if (view === "history") {
+        setTimelineConflictsTabRaw("timeline");
+        setActiveView("timeline");
+      } else if (view === "large-files") setActiveView("crab");
+      else if (view === "changes" || view === "branches" || view === "worktrees") setActiveView(view);
+    };
+    window.addEventListener("crab:terminal-show", show);
+    return () => window.removeEventListener("crab:terminal-show", show);
+  }, [activeView, repo.path, repo.is_remote, setActiveView]);
+
+  useEffect(() => {
     const showOverview = () => setActiveView("dashboard");
     window.addEventListener("crab:show-repository-overview", showOverview);
     return () => window.removeEventListener("crab:show-repository-overview", showOverview);

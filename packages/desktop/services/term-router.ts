@@ -27,6 +27,7 @@ export interface IpcMainLike {
 
 export interface BrowserWindowLike {
   isDestroyed(): boolean;
+  transport?: { terminalEnv(id: string): Record<string, string> };
   webContents: {
     send(channel: string, ...args: unknown[]): void;
   };
@@ -44,6 +45,7 @@ export type SessionType = "daemon" | "in-process";
 
 export interface TermSpawnPayload {
   cwd: string;
+  helper?: import("./terminal-agent-command").TerminalHelperCommand;
   ownerPath?: string;
   sessionType?: SessionType;
   shell?: string;
@@ -141,6 +143,7 @@ export interface TermRouterOptions {
 // ---------------------------------------------------------------------------
 
 export class TermRouter {
+  private readonly getMainWindow: TermRouterOptions["getMainWindow"];
   private readonly ipcMain: IpcMainLike;
   private readonly daemonBridge: DaemonBridge;
   private readonly inProcessBridge: InProcessBridge;
@@ -154,6 +157,7 @@ export class TermRouter {
   private registered = false;
 
   constructor(opts: TermRouterOptions) {
+    this.getMainWindow = opts.getMainWindow;
     this.ipcMain = opts.ipcMain;
     this.daemonBridge = opts.daemonBridge;
     this.inProcessBridge = opts.inProcessBridge;
@@ -259,6 +263,13 @@ export class TermRouter {
   // Private: spawn
   // -------------------------------------------------------------------------
 
+  private withDesktopEnv(payload: TermSpawnPayload, id: string): TermSpawnPayload {
+    const repo = payload.helper ? payload.cwd : payload.ownerPath;
+    const transport = this.getMainWindow()?.transport;
+    if (!repo || !transport) return payload;
+    return { ...payload, env: { ...payload.env, ...transport.terminalEnv(id) } };
+  }
+
   private async handleSpawn(
     payload: TermSpawnPayload,
   ): Promise<TermSpawnResult | TermSpawnError> {
@@ -281,7 +292,8 @@ export class TermRouter {
       // an old background PTY after relaunch, even in a different repository.
       const rendererId = `term-d-${randomUUID()}`;
       try {
-        await this.daemonBridge.handleSpawn(payload, rendererId);
+        const options = this.withDesktopEnv(payload, rendererId);
+        await this.daemonBridge.handleSpawn(options, rendererId);
         this.sessionTypeMap.set(rendererId, "daemon");
         return { id: rendererId, resolvedSessionType: "daemon" };
       } catch (err) {
@@ -300,7 +312,8 @@ export class TermRouter {
   ): Promise<TermSpawnResult> {
     const rendererId = `term-l-${randomUUID()}`;
     try {
-      await this.inProcessBridge.handleSpawn(payload, rendererId);
+      const options = this.withDesktopEnv(payload, rendererId);
+      await this.inProcessBridge.handleSpawn(options, rendererId);
       this.sessionTypeMap.set(rendererId, "in-process");
       return {
         id: rendererId,

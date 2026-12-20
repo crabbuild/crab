@@ -24,6 +24,12 @@ export interface DetectedAgent {
   configured?: boolean;
 }
 
+export interface TerminalHelperCommand {
+  agent: "codex" | "claude";
+  task: string;
+  model?: string;
+}
+
 interface Config {
   enabled?: boolean;
   binaryPath?: string;
@@ -60,6 +66,16 @@ async function executable(binary: string, search: string): Promise<string | unde
   }
 }
 
+export async function resolveTerminalAgent(type: unknown) {
+  const agent = agents.find(candidate => candidate.type === type);
+  if (!agent) throw new Error("Unknown terminal preset");
+  const config = (await settings())[agent.type];
+  const env = await getExpandedEnv(config?.env);
+  const file = config?.enabled !== false && await executable(config?.binaryPath?.trim() || agent.binary, env.PATH);
+  if (!file) throw new Error("The selected CLI is not executable. Check its installation or configured path.");
+  return { file, config };
+}
+
 export function registerTerminalAgentCommand(
   ipcMain: { handle(channel: string, handler: (...args: unknown[]) => unknown): void },
   defaultShell: () => string,
@@ -77,12 +93,8 @@ export function registerTerminalAgentCommand(
   });
 
   ipcMain.handle("crab:term-agent-command", async (_event, type, args) => {
-    const agent = agents.find(candidate => candidate.type === type);
-    if (!agent || !Array.isArray(args)) throw new Error("Unknown terminal preset");
-    const config = (await settings())[agent.type];
-    const env = await getExpandedEnv(config?.env);
-    const file = config?.enabled !== false && await executable(config?.binaryPath?.trim() || agent.binary, env.PATH);
-    if (!file) throw new Error("The selected CLI is not executable. Check its installation or configured path.");
+    if (!Array.isArray(args)) throw new Error("Unknown terminal preset");
+    const { file, config } = await resolveTerminalAgent(type);
 
     const shell = path.basename(defaultShell()).toLowerCase();
     const powershell = /^(?:powershell|pwsh)(?:\.exe)?$/.test(shell);
