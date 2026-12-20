@@ -362,3 +362,101 @@ root rejected a new edit. Switching back, running repository GC,
 pushing that edit and changing the Xet payload all succeeded. A second
 collection and cold clone recovered the tip and byte-identical native
 Xet and Git LFS content and passed strict fsck.
+
+## One-shot pushes with revocable branch grants
+
+**Four requests for ordinary updates. The full workload averaged 5.23.
+No timed push finished under 100 ms.** This section compares main
+`7b023af26c5` with the source committed as `d150c66e0a8`. The release
+binary was built before committing, so it prints its parent `26ea0aad536`.
+
+Use the [release build](#what-to-reproduce) and a fresh local RustFS.
+Enable [branch grants](../../../crates/crab-cli/docs/storage.md#reduce-requests-for-repeated-branch-pushes)
+only in candidate writer checkouts after upgrading every participant.
+
+1. Seed both repository prefixes with the candidate using default settings.
+   Use the same 500 random 8 KiB files, a one-byte file, main and 16
+   worker branches. Use separate writer homes and local Git clones with
+   shared objects per build. Precompute single-parent commits that change
+   the one-byte file.
+2. Run a new `crab push origin <oid>:refs/heads/w<number>` process for
+   each update. Start writers together on distinct branches. Alternate
+   which binary runs first by width, starting with main for direct timing.
+3. At one and two writers, first trace 16 updates per worker through
+   separate loopback relays, reversing binary order. Then time 16 more
+   directly. At 4, 8 and 16 writers time eight per worker directly.
+   Keep all launches, registration, cleanup and foreground compactions.
+   Switching between relay and origin changes the target identity and
+   requires a fresh grant. No persistent CLI or `--stdin` was used.
+4. Remove writers. Clone each prefix with a new home and `--no-lazy`.
+   Verify all 16 worker tips, seed bytes, absence of transient pins and
+   `git fsck --full --strict`. Both builds passed.
+
+### Direct measurement
+
+| Writers | Pushes/build | Main/s | p50 ms | p95 ms | Grants/s | p50 ms | p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 0.72 | 1,313 | 3,073 | 0.72 | 559 | 13,219 |
+| 2 | 32 | 0.78 | 1,950 | 11,529 | 1.55 | 1,250 | 2,069 |
+| 4 | 32 | 2.09 | 1,715 | 4,056 | 2.39 | 1,109 | 5,649 |
+| 8 | 64 | 2.81 | 2,660 | 3,699 | 4.66 | 1,441 | 2,961 |
+| 16 | 128 | 3.16 | 4,058 | 10,511 | 5.34 | 2,223 | 8,166 |
+
+Throughput is completed pushes divided by wave duration. Latencies
+cover process start through exit. Nearest-rank p95 at width one is the
+slowest sample. The first grant update in that direct wave took 13.2 s.
+The other 15 had a median of 510 ms. The fastest of all 272 direct grant
+pushes was 304 ms. Medians improved at every width, while p95 regressed
+at one and four writers. Shared-host stalls limit repeatability.
+
+On a fresh single-writer fixture alternate the binary order after
+every commit. Across 16 pairs, main took 1,419 / 5,262 ms p50 / p95
+and grants took 1,233 / 2,771 ms. Grants were faster in 12 pairs.
+Both cold clones passed. The size of the median improvement varied
+substantially across runs.
+
+### HTTP cost and latency
+
+| Metric | Main | Grants |
+| --- | ---: | ---: |
+| Traced pushes | 48 | 48 |
+| GET / PUT / DeleteObjects | 301 / 168 / 48 | 135 / 110 / 6 |
+| Total / mean | 517 / 10.77 | 251 / 5.23 |
+| Request / response body bytes | 3,397,751 / 5,568,480 | 2,333,441 / 1,579,089 |
+| Final visible objects / bytes | 466 / 26,127,832 | 392 / 17,192,780 |
+
+The relay counted every attempt, including 404s. No HEAD, LIST or
+conditional conflicts occurred. Main used eight calls 34 times, 11
+twice and 17–20 on 12 folds. Grants used four calls 42 times, 9–13
+for three enrollments or changes of endpoint, and 16 on three folds.
+These totals exclude separate maintenance. Revocation adds a GET and
+up to one successful PUT per registered branch, then a control GET and
+CAS. The registry is capped at 64 entries, independent of repository size.
+
+On 14 ordinary single-writer grant pushes the relay measured median
+root and head GETs of 0.7 and 1.0 ms. The conditional capsule PUT
+took 135 ms and the conditional head PUT took 110 ms. Per push the two
+writes together took 243 ms median, compared to 609 ms for main's
+three PUTs and cleanup. The grant process spent 121 ms median outside
+the union of relay intervals. These are separate medians. Durable upload
+must complete before the ref CAS. Reducing client overhead alone cannot
+reach 100 ms at those storage latencies.
+
+### Recovery checks
+
+The [RustFS smoke test](../../scripts/e2e/run_serverless_git_rustfs.py)
+meters the second ordinary `crab push origin main` through exit and
+confirms the published tip with Git. A separate live trial repeated
+the 17 edits and cache corruption probe with grants enabled. Forward
+handoff rejected the old root. Reverse handoff, two repository GC runs,
+a post-GC push and an Xet update succeeded. After deleting the writer,
+a cold clone recovered the Git tip, native Xet and LFS bytes and passed
+strict fsck.
+
+A second RustFS probe held the successful capsule PUT response before
+the ref CAS and completed repository GC. Releasing the response caused
+the stale writer to exit with code 3. Git still saw the prior tip. A
+fresh push registered again and published the intended tip. Git Trace2
+recorded two config invocations, two remote invocations, pack-objects
+and index-pack in the paused process. This identifies additional local
+work without attributing the entire non-HTTP interval to Git.
