@@ -54,22 +54,89 @@ export async function checkRemoval(root: string, dir: string, terminals: () => P
   }
 }
 
+// Limit review to local object metadata and pointer-sized blobs. Reading a
+// large blob or invoking a filter just to classify a path would hydrate it.
+async function revisionFiles(root: string, rev: string, paths: string[]) {
+  const files = new Map<string, WorkingFile>();
+  if (!paths.length) return files;
+  const listing = await git(root, "--literal-pathspecs", "ls-tree", "-zl", rev, "--", ...paths);
+  const small: { oid: string; path: string; size: number }[] = [];
+  for (const entry of listing.split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const [, type, oid, bytes] = entry.slice(0, tab).split(/ +/);
+    const path = entry.slice(tab + 1);
+    const size = Number(bytes);
+    if (type !== "blob" || !Number.isSafeInteger(size)) continue;
+    files.set(path, { path, size, kind: "git" });
+    if (size <= 4096) small.push({ oid, path, size });
+  }
+  if (!small.length) return files;
+  const batch = execute("git", ["cat-file", "--batch"], { cwd: root, encoding: "buffer",
+    timeout: 10000, maxBuffer: 512 * 1024, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+  batch.child.stdin?.on("error", () => { /* cat-file reports early termination on exit. */ });
+  batch.child.stdin?.end(small.map(item => item.oid).join("\n") + "\n");
+  const { stdout } = await batch;
+  let offset = 0;
+  for (const { oid, path, size } of small) {
+    const start = stdout.indexOf(10, offset) + 1;
+    if (!start || stdout.toString("ascii", offset, start - 1) !== oid + " blob " + size) {
+      throw new Error("Cannot verify pointer metadata");
+    }
+    const info = pointerMetadata(stdout.subarray(start, start + size));
+    if (info.kind !== "git") files.set(path, { path, kind: info.kind, size: info.size, malformed: !info.valid });
+    offset = start + size + 1;
+  }
+  return files;
+}
+
+async function storageWarnings(root: string, base: string, head: string, committed: string[], working: WorkingFile[],
+  snapshot: NonNullable<Awaited<ReturnType<typeof checkoutSnapshot>>>) {
+  const paths = [...new Set([...committed, ...snapshot.files.map(file => file.path)])].slice(0, 64);
+  const warnings: { path: string; message: string; committed: boolean }[] = [];
+  const [before, after] = await Promise.all([base, head].map(rev => revisionFiles(root, rev, paths)));
+  function inspect(path: string, old: WorkingFile | undefined, next: WorkingFile | undefined, committed: boolean) {
+    const warn = (message: string) => warnings.push({ path, message, committed });
+    if (path.split("/").at(-1) === ".gitattributes") warn("Review tracking rules");
+    if (!next) return;
+    if (next.malformed) warn("Malformed " + (next.kind === "lfs" ? "LFS" : "Crab/Xet") + " pointer");
+    else if (next.kind === "git" || next.kind === "content") {
+      if (old && old.kind !== "git") warn(committed ? "Pointer replaced by Git content" : "Pointer now has local content · verify hydration");
+      if (next.size >= 10 * 1024 * 1024) warn(committed ? "Large Git blob · check LFS/Xet tracking" : "Large local file · check tracking before staging");
+    } else if (old && old.kind !== next.kind) warn("Storage format changed");
+  }
+  for (const path of paths) {
+    if (committed.includes(path)) inspect(path, before.get(path), after.get(path), true);
+    const local = snapshot.files.find(file => file.path === path);
+    if (local) {
+      const file = working.find(item => item.path === path);
+      if (!file && !local.code.includes("D")) warnings.push({ path, message: "Storage unverified", committed: false });
+      inspect(path, after.get(path), file, false);
+    }
+  }
+  return warnings;
+}
+
 export async function reviewCheckout(root: string, base?: string, head?: string) {
   const working: WorkingFile[] = [];
   const snapshot = await checkoutSnapshot(root, working);
   if (!snapshot) throw new Error("Cannot verify working files");
   let added = 0, deleted = 0, binary = 0;
+  const committed: string[] = [];
+  if (base && head && ![base, head].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw new Error("Invalid revision");
   if (base && head && base !== head) {
-    if (![base, head].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw new Error("Invalid revision");
     const stats = await git(root, "-c", "core.bigFileThreshold=1m", "diff", "--no-ext-diff", "--no-textconv",
       "--no-renames", "--numstat", "-z", base, head, "--");
     for (const row of stats.split("\0").filter(Boolean)) {
       const [plus, minus] = row.split("\t");
+      if (committed.length < 64) committed.push(row.slice(plus.length + minus.length + 2));
       if (plus === "-") binary++;
       else { added += Number(plus); deleted += Number(minus); }
     }
   }
-  return { snapshot, working, added, deleted, binary };
+  const warnings = base && head ? await storageWarnings(root, base, head, committed, working, snapshot)
+    : [];
+  return { snapshot, working, added, deleted, binary, warnings };
 }
 
 function localPath(file: string) {

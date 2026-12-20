@@ -129,11 +129,11 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `read audit --lines 100` | Read recent helper output. Choose 1–500 lines, default 60, within a 65,536-character buffer. |
 | `events` | Stream newline-delimited JSON batches of activity, reports, exits and workflow progress. |
 | `changes audit` | List staged, unstaged and untracked paths, overlaps and commits. Append `--latest` for the latest task or `--all` for the whole run. |
-| `changes audit --storage` | Summarize Git, LFS and Crab/Xet changes and list up to 64 paths with logical sizes. |
+| `changes audit --storage` | Summarize Git, LFS and Crab/Xet changes with logical sizes and storage warnings for up to 64 paths. |
 | `commits audit` | Show up to 100 commits in the range with author, subject and SHA. |
 | `diff audit [path]` | Read a working patch. Select `--staged` or `--unstaged` for one side of the index. Append `--committed` or `--all` for the commit range, `--latest` for the latest task. Omit the path to list choices when several files changed. |
 | `tree` | List this parent’s tasks, branches, activity and unread counts. |
-| `attention --json` | List children needing input or review, including failed runs and unread reports. |
+| `attention --json` | List alerts in priority order. Closed tasks with unread reports retain their run IDs. The selected parent also sees interrupted runs awaiting recovery. |
 | `focus audit` | Select an attached task by name or run ID. Use `focus parent` to select the calling parent. |
 | `peek audit` | Preview up to 60 recent lines without typing into the task. |
 | `worktree open audit` | Verify the branch and open the isolated checkout. |
@@ -157,7 +157,7 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 
 Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started from the builder or terminal while subscribed.
 
-Use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
+Select **Open task** in an alert or use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
 
 For background Codex and Claude Code tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
 
@@ -169,7 +169,9 @@ Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. 
 
 #### Find tasks
 
-Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Select **Peek** to inspect output, queue a message from the parent or pin the existing terminal in a split. Escape closes the preview. **New** clears on viewing the completed task. Its report stays unread.
+Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Hover over a task or focus it with Tab to show **Peek** and **Review**. Use **Peek** to inspect output, queue a message from the parent or pin the terminal in a split. Escape closes the preview. The message count shows unread reports. Viewing a completed task clears **New** without reading its reports. The branch row shows commits and the number of local changes captured at exit. Select the indicator to review current changes.
+
+In the owning terminal, **Peek** shows when a message was queued or retrieved and when the agent replied. **Undelivered** means the agent exited before retrieving the message. **Interrupted** means delivery could not be verified. Use **Resume** to review and confirm a follow-up for a finished isolated conversation. Outgoing text stays in memory and is unavailable after restart.
 
 | Shortcut on macOS | Action |
 | --- | --- |
@@ -188,7 +190,9 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 
 **Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
 
-**Changes** checks readiness on demand. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+
+**Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 
 #### Keep a task running across restarts
 
@@ -210,9 +214,13 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 1. Open **Agent runs → Changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
-3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Desktop checks the evidence again after confirmation. These actions include committed work only. Resolve any conflicts in Git before proceeding.
 
-Choose **Run checks** to run a saved workflow against the finished worktree. Review the commands first. **Refresh changes** rechecks the checkout and workflow status. A moved revision, edited input or incomplete snapshot invalidates a pass. Check evidence lives only in this Desktop session.
+Choose **Run checks** to run a saved workflow against the finished worktree. Review the commands first. **Refresh changes** rechecks the checkout and workflow status. A moved revision, edited input or incomplete snapshot invalidates a pass. Desktop retains up to 32 local check records across restarts. A pass requires the checkout, workflow definition and stage freshness to match again. Logs stay in memory.
+
+For a failed check, select the parent and choose **Ask Codex to fix** or **Ask Claude Code to fix**. Review the proposed follow-up and remove sensitive output before confirming. This resumes the task’s original session.
+
+**Inspect storage** lists changed tracking rules, malformed pointers, potential pointer replacements and Git blobs of at least 10 MiB. A hydrated local file can be intentional. Review the path or use **Ask agent to fix**. Diagnostics use bounded local reads without downloading file content.
 
 The summary separates process exit from agent claims. Line counts cover commits. Storage counts cover up to 64 changed paths and report logical pointer sizes, with unknowns shown separately. Desktop compares Git index identities and fingerprints small local files up to 1 MiB each and 8 MiB per snapshot. Large files, unreadable paths and incomplete snapshots can leave changes unverified.
 
@@ -222,7 +230,7 @@ The summary separates process exit from agent claims. Line counts cover commits.
 | `cherry-pick audit <sha>` | Apply one full SHA from the run’s commit list. |
 | `discard audit` | Remove a clean worktree. Git keeps its branch. |
 
-**Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Confirm the branches and paths. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
+**Git → Worktrees → Clean up merged** lists finished agent worktrees merged into the current checkout. Check the agent, task, branches and paths before confirming. Desktop rechecks each checkout before removal and stops if its tip, branch or destination moved, a terminal is active or local files remain, including ignored files. Branches stay in Git. For individual force removal, review the affected files before typing **REMOVE**. This permanently discards local edits.
 
 The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Only explicitly kept drafts store task text in the run record. Removing a record leaves the branch and worktree intact.
 

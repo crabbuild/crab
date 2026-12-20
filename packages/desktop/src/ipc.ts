@@ -713,6 +713,7 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termChecks: (cwd: string, entry?: import("../services/terminal-persistence").CheckEvidence) => Promise<import("../services/terminal-persistence").CheckEvidence[]>;
       termRunHistory: (key: string) => Promise<{ agentRuns?: unknown }>;
       termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
       termStorage: typeof import("../services/terminal-worktrees").compareStorage;

@@ -118,6 +118,7 @@ const api = {
   // Legacy positional shim (kept until all call sites migrate):
   //   termSpawn(cwd, shell?, extraEnv?, startupCommand?)
   //   → same return type
+  termChecks: (cwd: string, entry?: unknown) => ipcRenderer.invoke("crab:term-checks", cwd, entry),
   termRunHistory: (key: string) => ipcRenderer.invoke("crab:term-restore-state", key, true),
   termWorktrees: (id: string) => ipcRenderer.invoke("crab:term-worktrees", id),
   termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),

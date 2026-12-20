@@ -114,6 +114,7 @@ fi
       await unread.click();
       const group = page.getByRole("region", { name: /^Tasks from / });
       await expect(group.getByRole("button", { name: /^Switch to task / })).toHaveCount(2);
+      await page.getByRole("dialog", { name: "Agent runs" }).screenshot({ path: test.info().outputPath("agent-runs.png") });
       await group.getByRole("button", { name: /^Switch to task staged-/ }).click();
       const task = page.getByRole("navigation", { name: "Agent task" });
       const visit = task.getByRole("button", { name: /^Open worktree for staged-/ });

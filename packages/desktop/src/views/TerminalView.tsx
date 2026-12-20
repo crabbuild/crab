@@ -168,7 +168,7 @@ import {
   type SemanticFilter,
 } from "../lib/terminal-ux-enhancements";
 import { programLabels, programStatus, type ProgramState as OscState } from "../lib/terminal-program-status";
-import { publishToast } from "../lib/toasts";
+import { dismissToast, publishToast } from "../lib/toasts";
 import { OpenRepo } from "../state";
 
 // --- Types ---
@@ -665,16 +665,44 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   }, []);
   const [unreadReports, setUnreadReports] = useState(0);
   const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports,
-    (name, full) => publishToast({ kind: "info", title: "Report from " + name, body: full ? "Inbox full. Check helper output." : "Check the parent inbox or helper output." }),
+    name => publishToast({ kind: "warning", title: "Inbox full", body: "Check the output of " + name }),
     () => setRunVersion(value => value + 1)));
   const updateProgramState = useCallback((id: string, state?: OscState, detail?: string) => helpers.signal(id, state, detail), [helpers]);
   useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
   useEffect(() => {
     setAttention(repo.repo_id, programStates, helpers.unreadTabs(),
       (tab, unread) => unread ? helpers.name(tab) : [helpers.name(tab), details.current.get(tab)].filter(Boolean).join(" · "),
-      helpers.runs().filter(run => run.state === "interrupted").map(run => ({ tab: run.runId, name: run.name })));
+      helpers.runs().filter(run => run.state === "interrupted" && !run.parentId).map(run => ({ tab: run.runId, name: run.name })));
   }, [repo.repo_id, programStates, unreadReports, helpers, runVersion]);
-  useEffect(() => () => setAttention(repo.repo_id), [repo.repo_id]);
+  const notices = useRef(new Map<string, string>());
+  useEffect(() => {
+    const alerts = attention.filter(item => item.repoId === repo.repo_id && item.urgent);
+    const shown = notices.current;
+    const keys = new Set(alerts.map(item => item.tab + "/" + item.reason));
+    for (const [key, toast] of shown) if (!keys.has(key)) {
+      dismissToast(toast);
+      shown.delete(key);
+    }
+    for (const { repoId, tab, reason, label } of alerts) {
+      const key = tab + "/" + reason;
+      if (shown.has(key)) continue;
+      const toast = publishToast({ kind: reason === "unread" ? "info" : "warning", title: label, body: repo.label,
+        action: { label: "Open task", onClick: () => {
+          dismissToast(toast);
+          window.dispatchEvent(new CustomEvent("crab:show-terminal-repo", { detail: repoId }));
+          window.dispatchEvent(new CustomEvent("crab:focus-terminal", { detail: { repoId, tab } }));
+        } } });
+      shown.set(key, toast);
+    }
+  }, [attention, repo.repo_id, repo.label]);
+  useEffect(() => {
+    const shown = notices.current;
+    return () => {
+      for (const toast of shown.values()) dismissToast(toast);
+      shown.clear();
+      setAttention(repo.repo_id);
+    };
+  }, [repo.repo_id]);
   useEffect(() => {
     const focus = (event: Event) => {
       const { repoId, tab } = (event as CustomEvent<{ repoId: string; tab: string }>).detail;
@@ -1279,12 +1307,12 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     return () => window.removeEventListener("crab:worktree-removed", removed);
   }, [helpers, repo.repo_id]);
 
-  async function continueRun(run: AgentRun, resume = false, clear = false) {
+  async function continueRun(run: AgentRun, resume = false, clear = false, prompt?: string) {
     if (!foreground) return;
     setRunReview(undefined);
     const drafting = !!run.durableId && run.exitCode === undefined && helpers.running(run.durableId);
     let keep = false;
-    const task = clear ? "--clear" : await requestPrompt(`${drafting ? "Draft a follow-up" : resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`, resume ? helpers.draft(foreground, run.runId) : "",
+    const task = clear ? "--clear" : await requestPrompt(`${drafting ? "Draft a follow-up" : resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`, prompt ?? (resume ? helpers.draft(foreground, run.runId) : ""),
       drafting ? { label: "Keep this draft in the local profile after closing Desktop", changed: value => { keep = value; } } : undefined);
     if (!task?.trim()) return;
     try {
@@ -1526,7 +1554,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       const patch = sourceRepoId ? { selection, text: await window.crab.termPatch(sourceRepoId, selection) } : undefined;
       const name = "review-" + crypto.randomUUID().slice(0, 6);
       const launch = handleHelper(foreground, ["run", "--bg", "--name", name, ...(durable ? ["--durable"] : []), agent, task],
-        new AbortController(), { head, patch, sourceRepoId, source: run });
+        new AbortController(), { head, file, patch, sourceRepoId, source: run });
       if (!launch) throw new Error("Parent terminal unavailable");
       await launch;
     } catch (error) {
@@ -2519,6 +2547,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
   return (
     <div className="flex h-full w-full min-w-0 flex-col bg-background">
       {visible && preview && runReview === undefined && <AgentPeek key={preview.tabId} run={preview} owner={persistenceKey}
+        mailbox={reportOwner === preview.ownerTabId ? helpers : undefined}
+        onResume={foreground === preview.ownerTabId && preview.state === "exited" && preview.session && preview.branch
+          ? text => { setPeek(undefined); void continueRun(preview, true, false, text?.slice(0, 600)); } : undefined}
         onMessage={foreground === preview.ownerTabId && preview.state === "running" ? async () => {
           setPeek(undefined);
           const text = await requestPrompt("Message for " + preview.name + " · delivered when the agent checks its inbox", "");
@@ -2530,7 +2561,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
             const pending = handleHelper(foreground, ["send", preview.runId, text], new AbortController());
             if (!pending) throw new Error("Task unavailable");
             await pending;
-            publishToast({ kind: "info", title: "Message queued for " + preview.name });
+            setPeek(preview.tabId);
           } catch (error) {
             publishToast({ kind: "error", title: "Message failed", body: String(error) });
           }
@@ -2646,7 +2677,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           <div
             role="group"
             aria-label="Terminal layout"
-            className="flex items-center gap-1"
+            className="flex items-center gap-1 border-l border-border pl-1.5"
           >
             <Button
               variant="ghost"
@@ -2714,14 +2745,16 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
               <ArrowLeft /><span className="truncate">Back to {taskReturn.name}</span>
             </Button>
           )}
-          {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
-            aria-label="Toggle agent navigator" title="Find task (⌘⇧F) · Agent navigator (⌘⇧K) · Next alert (⌘⇧J) · Parent / sibling (⌘⇧↑ / ↓)"
-            onClick={() => setNavigatorOpen(open => !open)}><ListTree /></Button>}
           {(hasHelpers || helpers.history.length > 0 || unreadReports > 0) && (
-            <Button size="xs" variant="ghost" onClick={() => setRunReview(null)}>
-              <Network aria-hidden="true" />Agent runs
-              {unreadReports > 0 && <span className="text-info">{unreadReports} unread</span>}
-            </Button>
+            <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
+              {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
+                className="aria-pressed:bg-accent" aria-label="Toggle agent navigator" title="Agent navigator (⌘⇧K)"
+                onClick={() => setNavigatorOpen(open => !open)}><ListTree /></Button>}
+              <Button size="xs" variant="ghost" title="Find agent runs (⌘⇧F)" onClick={() => setRunReview(null)}>
+                <Network aria-hidden="true" />Agent runs
+                {unreadReports > 0 && <span className="font-semibold tabular-nums text-info">{unreadReports}<span className="sr-only"> unread</span></span>}
+              </Button>
+            </div>
           )}
           <Button
             variant="ghost"

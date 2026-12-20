@@ -31,6 +31,7 @@ async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], workin
         if (!stat.isFile()) continue;
         const hash = createHash("sha256").update(file.fingerprint ?? "").update(String(stat.mode));
         if (stat.size > Math.min(budget, 1024 * 1024)) {
+          if (working && stat.size > 4096) working.push({ path: file.path, kind: "content", size: stat.size });
           if (!indexed) file.fingerprint = hash.update([stat.size, stat.mtimeMs, stat.ctimeMs].join("/")).digest("hex");
           continue;
         }
@@ -49,7 +50,7 @@ async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], workin
 
 // The SDK stat defaults to the committed version. Reuse bounded local
 // reads during review for modified or newly staged pointer files.
-export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs"; size: number };
+export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs" | "content"; size: number; malformed?: boolean };
 export function pointerMetadata(data: Buffer) {
   if (data.length <= 4096) {
     const lines = data.toString("utf8").split(/\r?\n/);
@@ -65,7 +66,7 @@ export function pointerMetadata(data: Buffer) {
 
 function workingSize(data: Buffer): Omit<WorkingFile, "path"> {
   const { kind, size, valid } = pointerMetadata(data);
-  return { kind: valid ? kind : "git", size };
+  return valid === false ? { kind, size, malformed: true } : { kind, size };
 }
 
 // Capture HEAD and the two status columns in the same Git invocation.

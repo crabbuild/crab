@@ -1,7 +1,8 @@
 import { onAgentEvent, rpc } from "../ipc";
 import { requestConfirmation } from "./application-dialogs";
 import { workflowEvent } from "./terminal-events";
-import { verifyRun, type AgentRun } from "./terminal-runs";
+import type { CheckEvidence as Evidence } from "../../services/terminal-persistence";
+import { fingerprint, verifyRun, type AgentRun } from "./terminal-runs";
 import type { StageRunStatus, WorkflowDefinition, WorkflowRunState } from "./workflow-types";
 
 export function workflowStageUpdate(path: string, schema: string, data: Record<string, unknown>) {
@@ -32,15 +33,6 @@ export function executionNames(definition: WorkflowDefinition, stages?: string[]
     .map(stage => stage.name) ?? stages ?? definition.stages.map(stage => stage.name);
 }
 
-type Evidence = {
-  cwd: string;
-  path: string;
-  id: string;
-  stages: string[];
-  head?: string;
-  snapshot?: string;
-  status: "running" | "failed" | "passed" | "stale";
-};
 const evidence: Evidence[] = [];
 
 async function snapshot(id: string) {
@@ -51,10 +43,17 @@ async function snapshot(id: string) {
 
 // Keep only local evidence, never infer success from an agent's prose. The
 // builder and terminal use the same runner and invalidate on checkout edits.
-export async function runWithEvidence(id: string, cwd: string | undefined, definition: WorkflowDefinition, runId: string, stages?: string[], approved?: Awaited<ReturnType<typeof snapshot>>) {
+export async function runWithEvidence(id: string, cwd: string | undefined, definition: WorkflowDefinition, runId: string, stages?: string[], approved?: Awaited<ReturnType<typeof snapshot>>, failedStage?: () => string | undefined) {
   const path = definition.path;
   const names = executionNames(definition, stages);
   const entry: Evidence = { cwd: cwd ?? "", path, id: runId, stages: names, status: "running" };
+  async function persist() {
+    if (!cwd) return;
+    // A crash during a rerun must not resurrect the previous pass.
+    const record = entry.status === "running" ? { ...entry, status: "stale" as const } : entry;
+    try { await window.crab.termChecks(cwd, record); }
+    catch (error) { console.warn("Cannot persist workflow evidence", error); }
+  }
   if (cwd) {
     evidence.unshift(entry);
     evidence.splice(32);
@@ -62,6 +61,7 @@ export async function runWithEvidence(id: string, cwd: string | undefined, defin
   try {
     const before = approved ?? (cwd ? await snapshot(id).catch(() => undefined) : undefined);
     entry.head = before?.head;
+    await persist();
     const result = await rpc.workflowRun(id, path, runId, stages);
     const after = before && await snapshot(id).catch(() => undefined);
     entry.stages = result.stage_names;
@@ -78,14 +78,17 @@ export async function runWithEvidence(id: string, cwd: string | undefined, defin
         return code !== "??" || initial.has(path) || (path !== ".gitignore" && !path.startsWith(".crab/cache/"));
       }));
       if (inputs(before) === inputs(after)) {
-        entry.snapshot = JSON.stringify(after);
+        entry.snapshot = await fingerprint(JSON.stringify([after, definition]));
         entry.status = "passed";
       }
     }
     return result;
   } catch (error) {
     entry.status = "failed";
+    entry.failedStage = failedStage?.();
     throw error;
+  } finally {
+    await persist();
   }
 }
 
@@ -109,7 +112,8 @@ export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./ter
 
 export async function checkResults(id: string, cwd: string, failed = false) {
   const seen = new Set<string>();
-  const latest = evidence.filter(entry => {
+  const savedChecks = await window.crab.termChecks(cwd).catch(() => []);
+  const latest = [...evidence, ...savedChecks].filter(entry => {
     const key = JSON.stringify([entry.path, entry.stages]);
     if (entry.cwd !== cwd || seen.has(key)) return false;
     seen.add(key);
@@ -119,7 +123,9 @@ export async function checkResults(id: string, cwd: string, failed = false) {
   const checks: Omit<Evidence, "snapshot" | "cwd">[] = [];
   for (const { snapshot: saved, cwd: _, ...check } of latest) {
     if (check.status === "passed") {
-      const status = saved === JSON.stringify(current) ? await rpc.workflowStatus(id, check.path).catch(() => null) : null;
+      const definition = current && await rpc.workflowGet(id, check.path).catch(() => null);
+      const matches = definition && current?.head === check.head && saved === await fingerprint(JSON.stringify([current, definition]));
+      const status = matches ? await rpc.workflowStatus(id, check.path).catch(() => null) : null;
       if (!check.stages.every(name => status?.stages.some(stage => stage.name === name && stage.status === "up_to_date"))) {
         check.status = "stale";
       }
@@ -196,7 +202,8 @@ export async function terminalCheck(owner: Owner, run: AgentRun | undefined, arg
     // The workflow owns its worktree handle after approval. A long run must
     // survive the short terminal request and release its handle on failure.
     started = true;
-    void runWithEvidence(id, cwd, def, run_id, selection, before).then(
+    void runWithEvidence(id, cwd, def, run_id, selection, before,
+      () => state.stages.find(stage => stage.status === "failed")?.name).then(
       () => { state.status = "done"; },
       error => { state.status = "failed"; state.error = String(error); },
     ).finally(async () => {

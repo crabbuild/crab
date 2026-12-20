@@ -9,7 +9,7 @@ import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
 for (const live of [false, true]) test(`durable terminal reports and exact conversation resume with ${live ? "installed Codex and Claude" : "fixture CLIs"}`, async () => {
   test.skip(process.platform === "win32" || (live && process.env.CRAB_LIVE_AGENTS !== "1"), "Requires POSIX and opt-in for provider use");
-  test.setTimeout(live ? 480_000 : 100_000);
+  test.setTimeout(live ? 480_000 : 180_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-run-"));
   const repo = path.join(root, "repo");
   const home = path.join(root, "home");
@@ -83,14 +83,24 @@ echo '${report("ready-" + words[index])}'
   let seq = 0;
   async function command(args: string, approve = false) {
     const dest = "../out-" + ++seq;
+    // Wait for modal focus restoration before WebKit sends the first keystroke.
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await input().focus();
+    await expect(input()).toBeFocused();
     await page.keyboard.type("crab terminal " + args + " > ../pending 2>&1; mv ../pending " + dest);
     await page.keyboard.press("Enter");
     const file = path.join(repo, dest);
     if (approve) {
       const confirm = page.getByRole("alertdialog").getByRole("button", { name: "Confirm" });
       await expect.poll(async () => existsSync(file) && readFileSync(file, "utf8").length > 0 || await confirm.isVisible(), { timeout: 15000 }).toBe(true);
-      if (await confirm.isVisible()) await confirm.click();
+      if (await confirm.isVisible()) {
+        if (args.startsWith("merge ")) {
+          await expect(page.getByRole("alertdialog")).toContainText("Checks stale");
+          await expect(page.getByRole("alertdialog")).toContainText("LFS");
+        }
+        await confirm.click();
+      }
     }
     await expect.poll(() => existsSync(file) && readFileSync(file, "utf8").trim().length > 0, { timeout: 40000 }).toBe(true);
     const text = readFileSync(file, "utf8");
@@ -152,7 +162,14 @@ echo '${report("ready-" + words[index])}'
       await page.getByRole("button", { name: "Toggle agent navigator" }).click();
       writeFileSync(path.join(root, "release"), "");
     }
-    await expect(finished()).toHaveCount(2, { timeout: live ? 170000 : 15000 });
+    await expect(finished()).toHaveCount(2, { timeout: live ? 170000 : 15000 }).catch(async error => {
+      console.log("Recovered agent states", await page.locator("[data-program-state]").evaluateAll(rows => rows.map(row => row.getAttribute("data-program-state"))));
+      for (const { durableId } of jobs) {
+        const result = await page.evaluate(([id, root]) => window.crab.termAgentResult(id, root, true), [durableId, repo]);
+        console.log("Recovered result", result?.exitCode, result?.messagingFailed, result?.mail?.received);
+      }
+      throw error;
+    });
     for (const [i, client] of clients.entries()) {
       expect(await command("messages task" + i)).toMatchObject({ queued: 0, received: 1,
         deliveries: [{ id: expect.any(String), queuedAt: expect.any(Number), receivedAt: expect.any(Number) }] });
@@ -238,6 +255,12 @@ echo '${report("ready-" + words[index])}'
       expect(answers.some((row: { text: string }) => row.text === "recalled-" + word)).toBe(true);
       console.log(clients[i], "recalled its own word");
     }
+    await page.getByRole("button", { name: "Toggle agent navigator" }).click();
+    const changesAtExit = page.getByRole("complementary", { name: "Agent navigator" }).getByRole("button", { name: /Commits/ });
+    await expect(changesAtExit).toHaveCount(2);
+    await expect(changesAtExit.first()).toContainText("Commits");
+    await expect(changesAtExit.first()).toContainText("1 local");
+    await page.getByRole("button", { name: "Toggle agent navigator" }).click();
     const initial = await command("changes task0 --latest");
     expect(initial.commits).toEqual([]);
     expect(initial.changedAfterExit).toBe(false);
@@ -266,19 +289,59 @@ echo '${report("ready-" + words[index])}'
     expect((await command("changes task0 --storage")).files).toContainEqual(expect.objectContaining({ path: "image.dat", size: 4112, kind: "lfs" }));
     git("-C", jobs[0].cwd, "restore", "image.dat", "weights.bin");
     const [commit] = await command("commits task0");
-    if (!live) {
-      const failing = { ...build, cmd: { argv: ["node", "-e", "process.exit(1)"] } };
+    writeFileSync(path.join(jobs[0].cwd, "image.dat"), "local content");
+    writeFileSync(path.join(jobs[0].cwd, "weights.bin"), "version https://crab.build/spec/v1\nsize 42\n");
+    writeFileSync(path.join(jobs[0].cwd, ".gitattributes"), "*.bin -filter");
+    expect((await command("changes task0 --storage")).warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "image.dat", message: expect.stringContaining("hydration") }),
+      expect.objectContaining({ path: "weights.bin", message: "Malformed Crab/Xet pointer" }),
+      expect.objectContaining({ path: ".gitattributes", message: "Review tracking rules" }),
+    ]));
+    await command("review task0");
+    const storage = page.getByRole("dialog", { name: /task0/ });
+    await storage.getByText(/Inspect storage ·/).click();
+    await expect(storage).toContainText("Malformed Crab/Xet pointer");
+    await storage.screenshot({ path: test.info().outputPath("storage-warning.png") });
+    await storage.getByRole("button", { name: "Ask agent to fix" }).first().click();
+    const followUp = page.getByRole("dialog", { name: /Follow-up for task0/ });
+    await expect(followUp.getByRole("textbox")).toHaveValue(/Check tracking/);
+    await expect(followUp.getByRole("textbox")).toBeFocused();
+    await page.keyboard.press("Escape");
+    git("-C", jobs[0].cwd, "restore", "image.dat", "weights.bin");
+    rmSync(path.join(jobs[0].cwd, ".gitattributes"));
+    {
+      const failing = { ...build, cmd: { argv: ["node", "-e", "console.error('fixture-failure');process.exit(1)"] } };
       writeFileSync(path.join(jobs[0].cwd, "test.workflow.yaml"), JSON.stringify({ stages: { build: failing } }));
       await command("workflow run test.workflow.yaml --stage build --agent task0", true);
       await expect.poll(async () => (await command("checks task0 --failed")).checks, { timeout: 25000 })
         .toMatchObject([{ status: "failed", stages: ["build"] }]);
+      await command("review task0");
+      await storage.getByRole("button", { name: "Ask Codex to fix" }).click();
+      const message = followUp.getByRole("textbox");
+      await expect(message).toHaveValue(/test.workflow.yaml stage build/);
+      expect(await message.inputValue()).toContain(commit.sha);
+      await message.fill((await message.inputValue()).replace("Diagnose and fix", "Diagnose only") +
+        " Do not edit files or use tools. Reply exactly acknowledged.");
+      await followUp.getByRole("button", { name: "OK" }).click();
+      const confirm = page.getByRole("alertdialog");
+      await expect(confirm).toContainText(sessions[0]);
+      await expect(confirm).toContainText("stage build");
+      await confirm.getByRole("button", { name: "Confirm" }).click();
+      const reply = await command("wait task0 --timeout 35");
+      expect(reply.text).toBe(live ? "acknowledged" : "recalled-" + words[0]);
+      expect((await command("status task0")).session).toEqual(sessions[0]);
       git("-C", jobs[0].cwd, "restore", "test.workflow.yaml");
     }
     const check = await command("workflow run test.workflow.yaml --stage build --agent task0", true);
     expect(check.head).toBe(commit.sha);
     await expect.poll(async () => (await command("checks task0")).status, { timeout: 25000 }).toBe("passed");
     expect((await command("checks task0 --failed")).checks).toEqual([]);
-    await command("review task0");
+    await app.close({ persist: true });
+    app = await launch();
+    page = await app.firstWindow();
+    await expect(input()).toBeVisible({ timeout: 20000 });
+    expect((await command("checks " + jobs[0].runId)).status).toBe("passed");
+    await command("review " + jobs[0].runId);
     const review = page.getByRole("dialog", { name: /task0/ });
     await expect(review).toContainText("Checks passed");
     const runChecks = review.getByRole("button", { name: "Run checks" });
@@ -293,29 +356,29 @@ echo '${report("ready-" + words[index])}'
     await page.keyboard.press("Escape");
     expect(readFileSync(path.join(jobs[0].cwd, "result"), "utf8")).toBe("built");
     writeFileSync(path.join(jobs[0].cwd, "marker.txt"), "later");
-    expect((await command("checks task0")).status).toBe("stale");
+    expect((await command("checks " + jobs[0].runId)).status).toBe("stale");
     git("-C", jobs[0].cwd, "restore", "marker.txt");
     rmSync(path.join(jobs[0].cwd, "result"));
     for (const file of [".crab/cache", ".crab/workflow", ".gitignore", "crab.lock"]) {
       rmSync(path.join(jobs[0].cwd, file), { recursive: true, force: true });
     }
     expect(commit.subject).toBe("codex change");
-    expect((await command("diff task0 codex.txt --committed")).patch).toContain("+content");
+    expect((await command("diff " + jobs[0].runId + " codex.txt --committed")).patch).toContain("+content");
     writeFileSync(path.join(repo, "marker.txt"), "manual edit");
-    await expect(command("merge task0")).rejects.toThrow("Commit or stash");
+    await expect(command("merge " + jobs[0].runId)).rejects.toThrow("Commit or stash");
     writeFileSync(path.join(repo, "marker.txt"), "parent");
-    expect((await command("merge task0", true)).head).toBe(commit.sha);
+    expect((await command("merge " + jobs[0].runId, true)).head).toBe(commit.sha);
     expect(readFileSync(path.join(repo, "codex.txt"), "utf8")).toBe("content\n");
-    const [other] = await command("commits task1");
-    expect(await command("review task0 --summary")).toMatchObject({ readiness: "Integrated" });
-    await command("cherry-pick task1 " + other.sha, true);
+    const [other] = await command("commits " + jobs[1].runId);
+    expect(await command("review " + jobs[0].runId + " --summary")).toMatchObject({ readiness: "Integrated" });
+    await command("cherry-pick " + jobs[1].runId + " " + other.sha, true);
     expect(readFileSync(path.join(repo, "claude.txt"), "utf8")).toBe("content\n");
-    await command("discard task1", true);
+    await command("discard " + jobs[1].runId, true);
     expect(existsSync(jobs[1].cwd)).toBe(false);
     const branch = git("-C", jobs[0].cwd, "branch", "--show-current");
     await page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Git", exact: true }).click();
     await page.getByRole("navigation", { name: "Git", exact: true }).getByRole("button", { name: "Worktrees", exact: true }).click();
-    await expect(page.getByText("task0 · Merged", { exact: true })).toBeVisible();
+    await expect(page.getByText("Codex · task0 · Merged", { exact: true })).toBeVisible();
     const cleanup = page.getByRole("button", { name: "Clean up merged…" });
     await cleanup.click();
     const confirmation = page.getByRole("alertdialog");

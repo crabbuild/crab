@@ -28,3 +28,25 @@ it.each(["tab", "quick terminal"])("preserves the layout and other scrollback wh
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+it("retains bounded workflow identities across restarts without command or log text", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "crab-checks-"));
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const open = () => {
+    registerTerminalPersistence({ handle: (name, handler) => { handlers.set(name, handler); }, removeHandler: () => {} }, root);
+    return handlers.get("crab:term-checks")!;
+  };
+  try {
+    const save = open();
+    const entry = { cwd: root, path: "test.workflow.yaml", stages: ["build"], head: "b".repeat(40), status: "passed", snapshot: "a".repeat(64) };
+    for (let id = 0; id <= 32; id++) save(null, root, { ...entry, id: String(id), output: "private", command: "private" });
+    const read = open();
+    expect(read(null, root)).toEqual(Array.from({ length: 32 }, (_, i) => ({ ...entry, id: String(32 - i) })));
+    expect(read(null, root, null)).toEqual(read(null, root));
+    expect(read(null, root + "-other")).toEqual([]);
+    expect(() => save(null, root, { ...entry, id: "bad", snapshot: "bad" })).toThrow("Invalid workflow evidence");
+    expect(fs.readFileSync(path.join(root, "checks.json"), "utf8")).not.toContain("private");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

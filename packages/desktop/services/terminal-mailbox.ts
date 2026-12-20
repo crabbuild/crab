@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdir, readSync, renameSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -58,13 +58,26 @@ export function openMailbox(env: Record<string, string>, failed: () => void, loc
   }
 
   try {
-    const watcher = watch(dir, (_, name) => {
+    function dispatch(name: string | null) {
       const match = name?.match(/^([a-f0-9]{32})\.request$/);
       if (match) void accept(match[1]).catch(failed);
-    }).on("error", failed);
+    }
+    const watcher = watch(dir, (_, name) => dispatch(name)).on("error", failed);
+    // File notifications can coalesce or omit names. Reconcile only this running
+    // helper's inbox within the CLI's 10s deadline, leaving 7s for delivery.
+    // accept unlinks the request before awaiting delivery, so it runs once.
+    const reconcile = setInterval(() => {
+      readdir(dir, (error, names) => {
+        if (lifetime.signal.aborted) return;
+        if (error) return failed();
+        names.forEach(dispatch);
+      });
+    }, 2000);
+    reconcile.unref();
     env.CRAB_DESKTOP_MAILBOX = dir;
     return () => {
       lifetime.abort();
+      clearInterval(reconcile);
       watcher.close();
       // Cleanup failure must not suppress the PTY exit event.
       try { cleanup(); } catch { console.warn("Cannot remove terminal mailbox"); }

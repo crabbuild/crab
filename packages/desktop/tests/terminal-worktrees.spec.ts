@@ -115,3 +115,21 @@ it("compares three local pointer versions without treating broken pointers as va
     working: { kind: "crab", valid: false }, transferBytes: null,
   });
 });
+
+it("diagnoses large Git blobs and pointer replacements without reading or hydrating their content", async () => {
+  writeFileSync(path.join(tree, "asset"), "version https://git-lfs.github.com/spec/v1\noid sha256:" + "1".repeat(64) + "\nsize 55\n");
+  git("-C", tree, "add", "asset");
+  git("-C", tree, "commit", "-qm", "pointer");
+  const base = git("-C", tree, "rev-parse", "HEAD");
+  writeFileSync(path.join(tree, "asset"), Buffer.alloc(10 * 1024 * 1024));
+  writeFileSync(path.join(tree, "bad pointer"), "version https://crab.build/spec/v1\nsize 32\n");
+  git("-C", tree, "add", ".");
+  git("-C", tree, "commit", "-qm", "tracking changes");
+  const head = git("-C", tree, "rev-parse", "HEAD");
+  const { warnings } = await reviewCheckout(tree, base, head);
+  expect(warnings).toEqual([
+    { path: "asset", message: "Pointer replaced by Git content", committed: true },
+    { path: "asset", message: "Large Git blob · check LFS/Xet tracking", committed: true },
+    { path: "bad pointer", message: "Malformed Crab/Xet pointer", committed: true },
+  ]);
+});

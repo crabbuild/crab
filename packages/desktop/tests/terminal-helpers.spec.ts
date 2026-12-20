@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { requestConfirmation } from "../src/lib/application-dialogs";
-import { readRuns } from "../src/lib/terminal-runs";
+import { fingerprint, readRuns, reviewEvidence } from "../src/lib/terminal-runs";
 import { TerminalHelpers } from "../src/lib/terminal-helpers";
 
 vi.mock("../src/lib/application-dialogs", () => ({ requestConfirmation: vi.fn(), requestPrompt: vi.fn() }));
@@ -210,6 +210,7 @@ it("retains only verified checkout metadata and requires a new task after interr
     { ...run, task: "discard this", inbox: ["private"] }, run,
   ]);
   await expect(command("one", "history")).resolves.toEqual([{ ...run, state: "interrupted" }]);
+  await expect(command("one", "attention", "--json")).resolves.toMatchObject([{ runId: run.runId, reason: "interrupted" }]);
   await expect(command("one", "wait", "--attention")).resolves.toMatchObject({
     reason: "attention", jobs: [{ runId: run.runId, state: "interrupted" }],
   });
@@ -300,15 +301,23 @@ it("rejects a merge when the helper branch moves after collection", async () => 
   expect(requestConfirmation).toHaveBeenCalledTimes(1);
 });
 
-it("checks the parent again after integration approval", async () => {
+it.each(["destination", "storage warnings"])("checks %s again after integration approval", async change => {
   const { helpers, launch, command, crab } = setup();
   await launch("--worktree", "test");
   helpers.exit("child", 0, { output: "", snapshot: { head: "a".repeat(40), branch: "test", files: [], truncated: false } });
   const source = { path: "/isolated", branch: "test", head: "a".repeat(40) };
   const parent = { path: "/repo", branch: "main", head: "b".repeat(40) };
-  for (const branch of ["main", "other"]) {
-    crab.rpc.mockResolvedValueOnce({ worktrees: [source, { ...parent, branch }] }).mockResolvedValueOnce({ entries: [] });
-  }
+  const snapshot = { head: source.head, branch: "test", files: [], truncated: false };
+  const warnings: { path: string; message: string; committed: boolean }[] = [];
+  Object.assign(crab, { termReview: async () => ({ snapshot, warnings }), termChecks: async () => [], termWorktrees: async () => [] });
+  crab.rpc.mockImplementation(async () => ({
+    worktrees: [source, parent], entries: [], commits: [], files: [], repo_id: "temp",
+  }));
+  vi.mocked(requestConfirmation).mockImplementation(async () => {
+    if (change === "destination") parent.branch = "other";
+    else warnings.push({ path: "asset", message: "Malformed LFS pointer", committed: false });
+    return true;
+  });
   await expect(command("one", "merge", "worker")).rejects.toThrow("changed");
   expect(crab.rpc).not.toHaveBeenCalledWith("git_merge", expect.anything());
 });
@@ -400,6 +409,10 @@ it("preserves unread reports independently of closed tabs and reused names", asy
   helpers.close("child");
   await launch();
   expect(await command("one", "status", "worker")).toMatchObject({ unread: 0 });
+  const alerts = await command("one", "attention", "--json");
+  expect(alerts).toMatchObject([{ runId: first.runId, reason: "unread", state: "closed" }]);
+  expect(await command("one", "wait", "--attention")).toMatchObject({ reason: "report", jobs: alerts });
+  expect(await command("two", "attention", "--json")).toEqual([]);
   expect(await command("one", "receive")).toEqual([{ from: "worker", text: "original", runId: first.runId }]);
   expect(helpers.reports("one")).toEqual([]);
 });
@@ -520,4 +533,41 @@ it("tracks each retrieval without retaining message bodies in history or receipt
   await expect(command("one", "messages", "worker")).resolves.toMatchObject({
     deliveries: before.deliveries.map(({ id }) => ({ id, receivedAt: expect.any(Number) })),
   });
+});
+
+it("shows an undelivered message only to its parent and never saves its text", async () => {
+  const { helpers, command, launch } = setup();
+  await launch();
+  await command("one", "send", "worker", "private note");
+  expect(await helpers.delivery("child", "two")).toBeUndefined();
+  expect(await helpers.delivery("child", "one")).toMatchObject({ deliveries: [{ state: "Queued", text: "private note" }] });
+  helpers.exit("child", 0);
+  expect(await helpers.delivery("child", "one")).toMatchObject({ deliveries: [{ state: "Undelivered" }] });
+  expect(JSON.stringify(helpers.history)).not.toContain("private note");
+});
+
+it("restores review scope and invalidates stale commits and same-path patch rewrites", async () => {
+  const { helpers, launch, crab } = setup();
+  await launch("--worktree", "source");
+  const head = "a".repeat(40);
+  const source = { ...helpers.history[0], tip: head };
+  const link = { runId: source.runId, base: source.base!, head };
+  const reviewer = { ...source, name: "review", reported: true, exitCode: 0, base: head,
+    branch: "other", runId: "@" + crypto.randomUUID(), reviewOf: link };
+  const runs = readRuns([source, reviewer]);
+  expect(await reviewEvidence("repo", source, head, runs)).toMatchObject({
+    reviewerId: reviewer.runId, scope: "Commits", status: "Reported",
+  });
+  const interrupted = { ...reviewer, exitCode: undefined, state: "interrupted" };
+  expect(await reviewEvidence("repo", source, head, [interrupted])).toMatchObject({ status: "Incomplete" });
+  const newer = "b".repeat(40);
+  expect(await reviewEvidence("repo", { ...source, tip: newer }, newer, runs)).toMatchObject({ status: "Outdated" });
+  const reviewOf = { ...link, file: "notes.txt", patch: await fingerprint("first") };
+  const restored = readRuns([{ ...reviewer, reviewOf }]);
+  const termPatch = vi.fn(async () => "first");
+  Object.assign(crab, { termPatch });
+  expect(await reviewEvidence("repo", source, head, restored)).toMatchObject({ scope: "Working patch", status: "Reported" });
+  termPatch.mockResolvedValue("second");
+  expect(await reviewEvidence("repo", source, head, restored)).toMatchObject({ status: "Outdated" });
+  expect(JSON.stringify(restored)).not.toContain("first");
 });
