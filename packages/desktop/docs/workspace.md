@@ -13,7 +13,7 @@ Diagnostics** at the bottom of the rail for Health & Diagnostics.
 | Files | Explorer and Search. Markdown has one Edit/Preview switch. |
 | Git | Changes, History, Branches, Worktrees, Stashes and Pull Requests when a forge is available |
 | Large Files | Track & Stage, Storage Map, Hydrate and Datasets |
-| Data Workflows | Workflow files and the stage graph |
+| Data Workflows | Workflow files, the stage graph, status, queue and results |
 | SSH Connections | Remote workspaces when enabled |
 | Terminal | Full-page sessions, also available from the title bar |
 
@@ -315,12 +315,18 @@ The bundled CLI owns status, queues and execution.
 
 | Action | Behavior |
 | --- | --- |
+| **Dependencies → Use a workflow output** | Select a specific input from this workflow or another file. Dragging a connection from a stage with multiple outputs also offers a choice. |
 | **Arrange**, **Fit**, **Find stage** | Preserve dependency layers, show the graph or zoom to a stage. New nodes avoid manual positions. |
 | **Edit YAML** | Edit axes and advanced settings in the working tree, including invalid definitions. |
 | Save visually | Preserve defaults, policies, named groups and output metadata. Validate before atomic replacement. Failure leaves the original intact. |
 | **Run All** or **Run Stage** | Run expanded stage names. Templates aggregate executions and report skips separately. |
+| **Status** | Check which stages are outdated and rerun them. |
 | **Output** | Show stage events, command logs and errors, including failures before stage start. Keep structured stdout separate from stderr. |
 | Cancel | Reserve the ID before dispatch. **Stopping** stays visible until the process owner confirms cleanup with a terminal response. |
+
+Switching to Git in the same repository saves pending graph edits and
+keeps a running workflow attached. Return to **Data Workflows** for the
+output or to retry a failed save.
 
 Dependencies follow artifact paths and working directories. Foreach and matrix
 templates remain editable source nodes. The parser expands edges and counts.

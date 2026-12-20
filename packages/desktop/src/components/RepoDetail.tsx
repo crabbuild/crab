@@ -863,19 +863,18 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">
-              {activeView === "terminal" ? null : activeView === "settings" ? (
+              <WorkflowEditorView key={repo.repo_id} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
+                const stat = await rpc.stat(repo.repo_id, path);
+                setRev(null);
+                openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
+                setActiveView("explorer");
+              }} />
+              {activeView === "terminal" || activeView === "workflows" ? null : activeView === "settings" ? (
                 <SettingsView />
               ) : activeView === "ssh" ? (
                 <SshView />
               ) : activeView === "crab" ? (
                 <CrabFlowView repo={repo} onSelectCommit={(sha) => { setSelectedCommit(sha); setActiveView("timeline"); }} onOpenFile={openFile} />
-              ) : activeView === "workflows" ? (
-                <WorkflowEditorView repo={repo} onOpenSource={async path => {
-                  const stat = await rpc.stat(repo.repo_id, path);
-                  setRev(null);
-                  openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
-                  setActiveView("explorer");
-                }} />
               ) : activeView === "stashes" ? (
                 <StashBrowser repo={repo} />
               ) : activeView === "changes" ? (

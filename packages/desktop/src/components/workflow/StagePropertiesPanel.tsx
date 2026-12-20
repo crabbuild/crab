@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useState } from "react";
+import { stageNameError } from "../../lib/workflow-graph";
 import { mainProcess } from "../../ipc";
 import {
   CmdKind,
@@ -36,27 +37,32 @@ import { ConditionBuilder } from "./ConditionBuilder";
 
 interface Props {
   stage: WorkflowStage;
-  workflowOutputs: Array<{ file: string; stage: string; path: string }>;
+  existingNames: string[];
+  workflowOutputs: Map<string, string>;
+  onConnect: (value: string) => void;
   runStatus: StageRunState | null;
   onUpdate: (stage: WorkflowStage) => void;
   onRename: (oldName: string, newName: string) => void;
   onDelete: () => void;
   onClose: () => void;
   onRun: () => void;
-  isRunning: boolean;
+  runDisabled: boolean;
 }
 
 export function StagePropertiesPanel({
   stage,
   runStatus,
   workflowOutputs,
+  existingNames,
+  onConnect,
   onUpdate,
   onRename,
   onDelete,
   onClose,
   onRun,
-  isRunning,
+  runDisabled,
 }: Props) {
+  const [nameError, setNameError] = useState<string | null>(null);
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
     new Set(["command", "deps", "outs"]),
   );
@@ -131,14 +137,23 @@ export function StagePropertiesPanel({
           type="text"
           className="min-w-0 flex-1 text-sm font-medium"
           defaultValue={stage.name}
+          onChange={() => setNameError(null)}
           onBlur={(e) => {
-            const newName = e.target.value.trim();
-            if (newName && newName !== stage.name) {
-              onRename(stage.name, newName);
-            }
+            const next = e.currentTarget.value.trim();
+            e.currentTarget.value = stage.name;
+            if (next === stage.name) return;
+            const error = stageNameError(next, existingNames);
+            setNameError(error);
+            if (!error) onRename(stage.name, next);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              e.currentTarget.value = stage.name;
+              setNameError(null);
+            }
+            if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
           }}
         />
         <Button
@@ -147,7 +162,7 @@ export function StagePropertiesPanel({
           type="button"
           className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
           onClick={onRun}
-          disabled={isRunning}
+          disabled={runDisabled}
           title="Run this stage"
         >
           <Play size={14} />
@@ -173,6 +188,8 @@ export function StagePropertiesPanel({
           <X size={14} />
         </Button>
       </div>
+
+      {nameError && <p role="alert" className="break-words px-3 py-2 text-xs text-destructive">{nameError}</p>}
 
       {/* Run status */}
       {runStatus && (
@@ -302,36 +319,17 @@ export function StagePropertiesPanel({
                 No dependencies. This stage will always run from scratch.
               </div>
             )}
-            {workflowOutputs.length > 0 && (
+            {workflowOutputs.size > 0 && (
               <label className="block pt-2 text-xs text-muted-foreground">
                 Use a workflow output
-                <Select
-                  value={":" + String("")}
-                  onValueChange={(selectedValue) => {
-                    const value = selectedValue.slice(1);
-                    if (!value) return;
-                    const dep: StageDep = { kind: "path", value: value };
-                    if (!stage.deps.some(existing => existing.kind === "path" && existing.value === dep.value)) onUpdate({ ...stage, deps: [...stage.deps, dep] });
-                  }}
-                >
-                  <SelectTrigger
-                    aria-label="Use a workflow output"
-                    className="mt-1 w-full text-xs"
-                  >
-                    <SelectValue />
+                <Select value="" onValueChange={onConnect}>
+                  <SelectTrigger aria-label="Use a workflow output" className="mt-1 w-full text-xs">
+                    <SelectValue placeholder="Choose an upstream output…" />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
-                      <SelectItem value={":" + String("")}>
-                        Choose an upstream output…
-                      </SelectItem>
-                      {workflowOutputs.map((output) => (
-                        <SelectItem
-                          key={`${output.file}:${output.stage}:${output.path}`}
-                          value={":" + String(output.path)}
-                        >
-                          {output.file} · {output.stage} → {output.path}
-                        </SelectItem>
+                      {Array.from(workflowOutputs, ([value, label]) => (
+                        <SelectItem key={value} value={value}>{label}</SelectItem>
                       ))}
                     </SelectGroup>
                   </SelectContent>
@@ -348,8 +346,7 @@ export function StagePropertiesPanel({
               + Add dependency
             </Button>
             <div className="mt-1 text-[10px] text-muted-foreground/60">
-              Tip: Drag a connection from another stage on the canvas to add a
-              stage dependency visually.
+              Drag between stages to connect them, or choose a specific output above.
             </div>
           </div>
         </Section>

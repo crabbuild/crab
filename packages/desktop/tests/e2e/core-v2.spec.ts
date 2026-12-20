@@ -119,11 +119,20 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await page.getByRole("button", { name: "Run All", exact: true }).click();
     await expect(sidebar.getByRole("button", { name: "New workflow", exact: true })).toBeDisabled();
     await expect(files.getByRole("button").filter({ hasText: "prepare.workflow.yaml" })).toBeDisabled();
+    const navigation = page.getByRole("navigation", { name: "Primary", exact: true });
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect(sidebar).toHaveCount(0);
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
     expect(readFileSync(path.join(repo, "model.txt"), "utf8")).toBe("preparedtrained");
     await expect(page.getByRole("region", { name: "Workflow output", exact: true })).toContainText("prepare.package: Completed");
     await page.screenshot({ path: test.info().outputPath("workflow-cross-file-run.png") });
 
+    await page.getByRole("tab", { name: "Status", exact: true }).click();
+    const status = page.getByRole("tabpanel", { name: /Status/ });
+    await expect(status.getByRole("row").filter({ hasText: "fit" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Run All", exact: true })).toHaveCount(1);
+    await page.getByRole("tab", { name: "Editor", exact: true }).click();
     await sidebar.getByRole("button", { name: "New workflow", exact: true }).click();
     const form = sidebar.getByRole("form", { name: "New workflow", exact: true });
     await form.getByRole("textbox", { name: "Workflow path", exact: true }).fill("a.yml");
@@ -135,6 +144,10 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await expect(page.locator('.react-flow__node[data-id="example"]')).toBeVisible();
     await page.locator('.react-flow__node[data-id="example"]').click();
     await inspector.getByRole("textbox", { name: "Stage command", exact: true }).fill("printf managed");
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect.poll(() => readFileSync(path.join(repo, "experiment.workflow.yaml"), "utf8")).toContain("printf managed");
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
+    await expect(page.locator('.react-flow__node[data-id="example"]')).toBeVisible();
     await sidebar.getByRole("button", { name: "Rename experiment.workflow.yaml", exact: true }).click();
     const rename = sidebar.getByRole("form", { name: "Rename workflow", exact: true });
     await rename.getByRole("textbox", { name: "Workflow path", exact: true }).fill("report.workflow.yaml");
@@ -146,6 +159,48 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await sidebar.getByRole("form", { name: "Delete workflow", exact: true }).getByRole("button", { name: "Delete workflow", exact: true }).click();
     await expect(files.getByRole("button").filter({ hasText: "report.workflow.yaml" })).toHaveCount(0);
     expect(existsSync(path.join(repo, "report.workflow.yaml"))).toBe(false);
+
+    const choices = path.join(repo, "inputs.workflow.yaml");
+    const definition = `stages:
+  source:
+    cmd: ${command("require('fs').writeFileSync('one', 'a'); require('fs').writeFileSync('two', 'b')")}
+    outs: [one, two]
+  consumer:
+    cmd: ${command("require('fs').copyFileSync('two', 'result')")}
+    outs: [result]
+`;
+    writeFileSync(choices, definition);
+    await sidebar.getByRole("button", { name: "Refresh workflows", exact: true }).click();
+    await select("inputs.workflow.yaml");
+    const producer = page.locator('.react-flow__node[data-id="source"]');
+    const consumer = page.locator('.react-flow__node[data-id="consumer"]');
+    await producer.locator(".react-flow__handle.source").dragTo(consumer.locator(".react-flow__handle.target"));
+    const chooser = page.getByRole("dialog", { name: "Choose an input for consumer" });
+    await expect(chooser.getByRole("button", { name: "source:one" })).toBeVisible();
+    await expect(chooser.getByRole("button", { name: "source:two" })).toBeVisible();
+    await chooser.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(chooser).toHaveCount(0);
+    await consumer.click();
+    const name = inspector.getByRole("textbox", { name: "Stage name", exact: true });
+    await name.fill("source");
+    await name.press("Enter");
+    await expect(inspector.getByRole("alert")).toContainText("already exists");
+    await expect(name).toHaveValue("consumer");
+    expect(readFileSync(choices, "utf8")).toBe(definition);
+    const input = inspector.getByRole("combobox", { name: "Use a workflow output" });
+    await chooseSelect(input, { label: "source:two" });
+    await expect(inspector.getByRole("button", { name: "Remove dependency source:two" })).toBeVisible();
+    await page.locator('.react-flow__node[data-id="source"]').click();
+    await chooseSelect(input, { label: "consumer:result" });
+    await expect(page.getByRole("alert").filter({ hasText: "dependency cycle" })).toBeVisible();
+    await navigation.getByRole("button", { name: "Git", exact: true }).click();
+    await expect.poll(() => readFileSync(choices, "utf8")).toMatch(/out: two/);
+    expect(readFileSync(choices, "utf8")).not.toContain("out: result");
+    await navigation.getByRole("button", { name: "Data Workflows", exact: true }).click();
+    await expect(page.locator('.react-flow__node[data-id="consumer"]')).toBeVisible();
+    await page.getByRole("button", { name: "Run All", exact: true }).click();
+    await expect.poll(() => existsSync(path.join(repo, "result")) && readFileSync(path.join(repo, "result"), "utf8")).toBe("b");
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible();
 
     writeFileSync(path.join(repo, "broken.workflow.yaml"), "stages: [");
     await sidebar.getByRole("button", { name: "Refresh workflows", exact: true }).click();

@@ -128,6 +128,15 @@ export function cycleStages(stages: WorkflowStage[], executions?: WorkflowExecut
 }
 
 
+// Keep authored and expanded names in sync with crab-workflow's StageName.
+export function stageNameError(name: string, existing: string[]): string | null {
+  if (!name) return "Stage name is required.";
+  if (name.length > 128 || !/^[a-zA-Z_][a-zA-Z0-9_-]{0,63}(@[a-zA-Z0-9_-]{1,64})?$/.test(name)) {
+    return "Use up to 64 letters, digits, underscores or hyphens, starting with a letter or underscore. An optional @suffix identifies an expansion.";
+  }
+  return existing.includes(name) ? `Stage "${name}" already exists.` : null;
+}
+
 export function renameStages(stages: WorkflowStage[], oldName: string, newName: string): WorkflowStage[] {
   const source = stages.find(stage => stage.name === oldName);
   const template = Boolean(source?.foreach || source?.matrix);

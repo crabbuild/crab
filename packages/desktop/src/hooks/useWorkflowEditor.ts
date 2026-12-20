@@ -8,7 +8,6 @@ import {
   WorkflowLayout,
   NodePosition,
   WorkflowStatusReport,
-  DagInfo,
 } from "../lib/workflow-types";
 import type { WorkflowTab } from "../components/workflow/WorkflowTabs";
 import { renameStages } from "../lib/workflow-graph";
@@ -90,52 +89,26 @@ function reducer(state: WorkflowEditorState, action: Action): WorkflowEditorStat
         error: null,
       };
 
-    case "update_stage": {
-      if (!state.workflow) return state;
-      const stages = state.workflow.stages.map((s) =>
-        s.name === action.stage.name ? action.stage : s,
-      );
-      return {
-        ...state,
-        workflow: { ...state.workflow, executions: undefined, stages },
-        dirty: true,
-      };
-    }
-
-    case "rename_stage": {
-      if (!state.workflow) return state;
-      const stages = renameStages(state.workflow.stages, action.oldName, action.newName);
-      return {
-        ...state,
-        workflow: { ...state.workflow, executions: undefined, stages },
-        dirty: true,
-      };
-    }
-
-    case "add_stage": {
-      if (!state.workflow) return state;
-      return {
-        ...state,
-        workflow: { ...state.workflow, executions: undefined, stages: [...state.workflow.stages, action.stage] },
-        dirty: true,
-      };
-    }
-
-    case "remove_stage": {
-      if (!state.workflow) return state;
-      const stages = state.workflow.stages.filter((s) => s.name !== action.name);
-      return {
-        ...state,
-        workflow: { ...state.workflow, executions: undefined, stages },
-        dirty: true,
-      };
-    }
-
+    case "update_stage":
+    case "rename_stage":
+    case "add_stage":
+    case "remove_stage":
     case "set_stages": {
-      if (!state.workflow) return state;
+      if (!state.workflow || state.phase === "running") return state;
+      let stages = state.workflow.stages;
+      switch (action.type) {
+        case "update_stage": stages = stages.map(s => s.name === action.stage.name ? action.stage : s); break;
+        case "rename_stage": stages = renameStages(stages, action.oldName, action.newName); break;
+        case "add_stage": stages = [...stages, action.stage]; break;
+        case "remove_stage": stages = stages.filter(s => s.name !== action.name); break;
+        case "set_stages": stages = action.stages; break;
+      }
+      // Results belong to the definition that ran, including stage names.
       return {
         ...state,
-        workflow: { ...state.workflow, executions: undefined, stages: action.stages },
+        phase: "editing",
+        runState: null,
+        workflow: { ...state.workflow, executions: undefined, stages },
         dirty: true,
       };
     }
@@ -220,7 +193,7 @@ function reducer(state: WorkflowEditorState, action: Action): WorkflowEditorStat
 
 // ── Hook ────────────────────────────────────────────────────────────
 
-export function useWorkflowEditor(repoId: string, repoPath?: string) {
+export function useWorkflowEditor(repoId: string, repoPath: string | undefined, active: boolean) {
   const [state, dispatch] = useReducer(reducer, undefined, initState);
   const runIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
@@ -228,23 +201,28 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
   const [catalog, setCatalog] = useState<WorkflowDefinition[]>([]);
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({});
   const [operationError, setOperationError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
   const lastSaved = useRef<WorkflowDefinition | null>(null);
+  const preparingRun = useRef(false);
   const loadVersion = useRef(0);
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Serialize disk writes. A slow autosave must not overwrite a newer edit or
   // clear its dirty flag; navigation flushes the same queue before loading.
   const persist = useCallback(async (workflow: WorkflowDefinition) => {
+    setSaving(true);
     const saved = saveQueue.current.catch(() => {}).then(async () => {
       await rpc.workflowSave(repoId, workflow);
       return rpc.workflowGet(repoId, workflow.path);
     });
     saveQueue.current = saved;
-    const resolved = await saved;
-    lastSaved.current = resolved;
+    const resolved = await saved.finally(() => {
+      if (saveQueue.current === saved) setSaving(false);
+    });
+    lastSaved.current = workflow;
     dispatch({ type: "saved", workflow, resolved });
     setCatalog(files => files.map(file => file.path === workflow.path ? resolved : file));
   }, [repoId]);
@@ -259,9 +237,11 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
   // Layout state (persisted in localStorage per workflow file).
   const [layout, setLayout] = useState<WorkflowLayout>({ positions: {} });
 
-  // Additional state for status, DAG, and active tab.
+  // One report drives both the status tab and the outdated badge.
   const [statusReport, setStatusReport] = useState<WorkflowStatusReport | null>(null);
-  const [dagInfo, setDagInfo] = useState<DagInfo | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const statusRequest = useRef(0);
   const [activeTab, setActiveTab] = useState<WorkflowTab>("editor");
 
   const loadLayout = useCallback((filePath: string) => {
@@ -302,7 +282,7 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
       setCatalog(entries.flatMap(entry => entry.workflow ? [entry.workflow] : []));
       setFileErrors(Object.fromEntries(entries.flatMap(entry => entry.error ? [[entry.path, entry.error]] : [])));
       setStatusReport(null);
-      setDagInfo(null);
+
       runIdRef.current = null;
       if (!files.length) { dispatch({ type: "set_empty", files }); return; }
       const target = filePath ?? (files.includes(stateRef.current.activeFile ?? "") ? stateRef.current.activeFile : files[0]);
@@ -320,7 +300,10 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
     } finally { if (version === loadVersion.current) setBusy(false); }
   }, [repoId, loadLayout, flush]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const current = stateRef.current;
+    if (active && !current.dirty && !current.runState && !preparingRun.current) void load();
+  }, [active, load]);
 
   const save = useCallback(async () => {
     try { await flush(); setOperationError(null); return true; }
@@ -333,39 +316,45 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     autoSaveTimer.current = setTimeout(() => {
       save();
-    }, AUTO_SAVE_DELAY_MS);
+    }, active ? AUTO_SAVE_DELAY_MS : 0);
     return () => {
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     };
-  }, [state.dirty, state.workflow, save]);
+  }, [active, state.dirty, state.workflow, save]);
 
-  // Fetch workflow status report.
   const fetchStatus = useCallback(async () => {
-    if (!state.activeFile) return;
+    const current = stateRef.current;
+    if (!current.workflow || current.dirty || current.phase === "running") return;
+    const request = ++statusRequest.current;
+    setStatusLoading(true);
+    setStatusError(null);
+    setStatusReport(null);
     try {
-      const report = await rpc.workflowStatus(repoId, state.activeFile);
-      setStatusReport(report);
-    } catch {
-      // Non-critical.
+      const result = await rpc.workflowStatus(repoId, current.workflow.path);
+      if (request === statusRequest.current) setStatusReport(result);
+    } catch (error) {
+      if (request === statusRequest.current) setStatusError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (request === statusRequest.current) setStatusLoading(false);
     }
-  }, [repoId, state.activeFile]);
+  }, [repoId]);
 
-  // Fetch DAG info.
-  const fetchDag = useCallback(async () => {
-    if (!state.activeFile) return;
-    try {
-      const dag = await rpc.workflowDag(repoId, state.activeFile);
-      setDagInfo(dag);
-    } catch {
-      // Non-critical.
+  useEffect(() => {
+    // An earlier report must never supply run targets for a new definition.
+    statusRequest.current++;
+    setStatusLoading(false);
+    if (!active || busy || state.dirty || !state.workflow || (state.phase !== "editing" && state.phase !== "done")) {
+      setStatusReport(null);
+      setStatusError(null);
+      return;
     }
-  }, [repoId, state.activeFile]);
+    if (activeTab === "status") void fetchStatus();
+  }, [active, activeTab, busy, state.workflow, state.dirty, state.phase, fetchStatus]);
 
   // Run workflow. Auto-saves if dirty before running.
   const run = useCallback(async (stages?: string[]) => {
-    if (!state.workflow) return;
-
-    if (state.phase === "running") return;
+    if (!state.workflow?.stages.length || busy || preparingRun.current || state.phase === "running") return;
+    preparingRun.current = true;
     setBusy(true);
     setOperationError(null);
     let definition: WorkflowDefinition;
@@ -374,10 +363,11 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
       definition = await rpc.workflowGet(repoId, state.workflow.path);
     } catch (error) {
       setOperationError(`Cannot run workflow: ${error instanceof Error ? error.message : String(error)}`);
-      setBusy(false);
       return;
+    } finally {
+      preparingRun.current = false;
+      setBusy(false);
     }
-    setBusy(false);
     dispatch({ type: "loaded", workflow: definition, files: state.availableFiles });
     setCatalog(files => files.map(file => file.path === definition.path ? definition : file));
 
@@ -391,12 +381,11 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
       await rpc.workflowRun(repoId, state.workflow.path, tempRunId, stages);
       if (runIdRef.current !== tempRunId) return;
       dispatch({ type: "run_done", status: "done" });
-      await fetchStatus();
     } catch (err) {
       if (runIdRef.current !== tempRunId) return;
       dispatch({ type: "run_done", status: isCancelledError(err) ? "cancelled" : "failed", error: isCancelledError(err) ? undefined : err instanceof Error ? err.message : String(err) });
     } finally { setCancelling(false); }
-  }, [repoId, state.workflow, state.phase, state.availableFiles, fetchStatus, flush]);
+  }, [repoId, state.workflow, state.phase, state.availableFiles, busy, flush]);
 
   // Run outdated stages only.
   const runOutdated = useCallback(async (stages: string[]) => {
@@ -442,6 +431,7 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
 
   // Subscribe to workflow execution events.
   useEffect(() => {
+    if (!state.workflow) return;
     const unsub = onAgentEvent((evt) => {
       // Own logs alongside run state: fast CLI notifications can arrive before
       // the output pane renders, and another repository's jobs must stay separate.
@@ -494,7 +484,9 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
     dispatch,
     layout,
     statusReport,
-    dagInfo,
+    statusLoading,
+    statusError,
+    saving,
     activeTab,
     saveLayout: (positions: Record<string, NodePosition>) => {
       if (state.activeFile) saveLayout(state.activeFile, positions);
@@ -516,7 +508,6 @@ export function useWorkflowEditor(repoId: string, repoPath?: string) {
       clearOutput: () => dispatch({ type: "clear_output" }),
       switchFile: load,
       fetchStatus,
-      fetchDag,
       setActiveTab,
       runOutdated,
     },
