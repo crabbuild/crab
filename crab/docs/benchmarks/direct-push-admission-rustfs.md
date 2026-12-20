@@ -275,3 +275,90 @@ Across both experiments, 82 of 96 streamed updates used three calls and
 the overall average was 4.35. Reaching two calls would require a qualified
 integrity guarantee for immutable uploads or a different publication
 protocol. The RustFS adapter still reads each new capsule back.
+
+## One-shot pushes with verified local leaves
+
+Compare `main` at `7b023af26c5` and the changes in `0d99e0252c1`. Both
+used the no-FUSE release configuration and local RustFS 1.0.0-rc.1.
+The candidate was built from the working tree before committing, so
+`crab version` displayed its parent `204d27317c4`.
+
+Repeat the [shared-pin fixture](#sequential-updates-under-a-shared-pin)
+with a new **process per push on both sides**. Use the candidate to
+seed both prefixes and precommit the one-byte changes. Each worker runs
+`crab push origin <oid>:refs/heads/w0` with its own branch. Include
+launch, pin cleanup and exit. Measure direct timing separately from
+the HTTP relay. No daemon or stdin stream runs between commands.
+
+### One-shot timing
+
+Both builds completed 272 timed pushes. Latency is in milliseconds.
+The table includes all first pushes. With only 16 observations at width
+one, nearest-rank p95 is the maximum.
+
+| Writers | Main/s | p50 | p95 | PR/s | p50 | p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.43 | 972 | 18,188 | 0.59 | 1,475 | 3,720 |
+| 2 | 1.17 | 1,095 | 9,204 | 0.80 | 1,077 | 20,839 |
+| 4 | 1.48 | 2,152 | 6,511 | 1.07 | 818 | 23,638 |
+| 8 | 6.01 | 1,283 | 1,869 | 6.32 | 1,065 | 2,043 |
+| 16 | 7.41 | 2,019 | 3,052 | 7.87 | 1,923 | 3,020 |
+
+Neither build finished any timed push in under 100 ms. The fastest
+candidate push took 366 ms. Throughput improved at eight and sixteen
+writers. It regressed at two and four. The candidate's first push took
+up to 20.8 and 23.6 seconds in those waves. Main's single-writer first
+push took 18.2 seconds. Concurrent builds and tests on the shared Mac
+make these timings noisy. The direct waves do not isolate the cause
+of those stalls.
+
+### One-shot requests
+
+Trace 16 more updates at one writer and 32 more at two. Count all
+requests, including verification, compaction and cleanup.
+
+| Metric | Main | PR |
+| --- | ---: | ---: |
+| One writer | 172 | 136 |
+| Two writers | 344 | 272 |
+| GET / PUT / DeleteObjects | 300 / 168 / 48 | 210 / 150 / 48 |
+| Total / mean | 516 / 10.75 | 408 / 8.50 |
+| Request / response body bytes | 4,217,612 / 7,224,205 | 3,435,632 / 4,659,025 |
+| Final visible objects / bytes | 466 / 26,121,606 | 392 / 17,185,203 |
+
+The relay saw no LIST or HEAD requests. On main 36 pushes used eight
+calls and 12 used 18–21. The PR used eight calls 45 times and 16 calls
+three times. The 21% reduction comes from fewer folds and verified
+reuse within each checkout. Other writers can evict cached inputs,
+adding up to 15 origin reads for a 16-leaf fold. The checkout retains
+at most 960 KiB of disposable capsule data. Each fresh clone recovered
+all worker tips and seed files and passed strict fsck. No pins remained.
+
+The ordinary path still exceeds four calls. It creates a pin, reads the
+gate, reads the root and branch concurrently, writes and reads back the
+capsule, conditionally updates the ref and deletes the pin. On 15
+ordinary single-writer traces the median combined time for the three
+PUTs and cleanup was 859 ms. The root and branch reads each took
+0.9 ms median and overlapped by 0.5 ms median. The median time outside
+the relay's request intervals was 146 ms. These are separate medians.
+
+A local cache cannot establish that no handoff or collection occurred
+between commands. Reaching four calls requires a different way to fence
+the ref update and verify the payload. This patch keeps both checks.
+
+### Alternating single-writer repeat and recovery
+
+Repeat on a fresh repository with one worker branch. Alternate build
+order after every matched pair of commits. In 16 pairs, main measured
+751 / 2,176 ms p50 / p95 and the candidate measured 661 / 2,974 ms.
+The candidate won only six pairs. Both clones passed. The lower request
+count is repeatable. A consistent latency improvement is unproven.
+
+A separate live trial prepared a storage handoff and published 17 edits
+with plain `crab push origin main`. One cached input was overwritten
+with same-length garbage and another removed before compaction. A repeat
+of the same tip left no pins. After activation, the old publication
+root rejected a new edit. Switching back, running repository GC,
+pushing that edit and changing the Xet payload all succeeded. A second
+collection and cold clone recovered the tip and byte-identical native
+Xet and Git LFS content and passed strict fsck.
