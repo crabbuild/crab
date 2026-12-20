@@ -1123,10 +1123,46 @@ jobs:
     stop(node.node).await;
 }
 
+// Observe the real ActionRun alarm after it returns. A Repository claim
+// alone cannot distinguish a crash before open from a lost reservation.
+struct WatchOpen {
+    cell: Arc<dyn cellar::sdk::Cell>,
+    observed:
+        tokio::sync::mpsc::Sender<(String, Option<cellar::sdk::containers::SandboxParentState>)>,
+}
+
+impl cellar::sdk::Cell for WatchOpen {
+    fn invoke(
+        self: Arc<Self>,
+        context: cellar::sdk::Context,
+        event: cellar::sdk::Invocation,
+    ) -> cellar::sdk::HandlerFuture<cellar::sdk::Output> {
+        use cellar::sdk::containers::SandboxCatalog;
+        Box::pin(async move {
+            let alarm = matches!(event, cellar::sdk::Invocation::Alarm { .. });
+            let output = self.cell.clone().invoke(context.clone(), event).await?;
+            if alarm
+                && let Some(name) = context
+                    .storage()?
+                    .get_json(&super::actions::opening_key(0))?
+            {
+                let name: String = serde_json::from_value(name)?;
+                let catalog = SandboxCatalog::open(&context)?;
+                assert!(catalog.get(&context, &name)?.is_none());
+                let state = catalog.parent(&context)?.map(|parent| parent.state);
+                self.observed.try_send((name, state)).unwrap();
+            }
+            Ok(output)
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use super::repository::actions::permits::{Active, Authority, Evidence};
+    use super::repository::actions::{CancelResult, CancelRun, Lookup};
     use crate::tests::actions::{public, signed};
+    use cellar::sdk::containers::SandboxParentState;
     use ed25519_dalek::{Signer, SigningKey};
     use std::time::Duration;
 
@@ -1169,14 +1205,36 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
         },
         source_work,
     };
-    let application = application::compiled(Some(Arc::new(host))).unwrap();
+    let cells = application::compiled(Some(Arc::new(host))).unwrap();
+    let forward = cells.clone();
+    let (observed, mut witness) = tokio::sync::mpsc::channel(32);
+    let mut registry =
+        cellar::sdk::Registry::new(move |context, event| forward.clone().invoke(context, event));
+    for &(_, class) in runtime::CELL_BINDINGS {
+        let cells = cells.clone();
+        let observed = observed.clone();
+        registry = registry
+            .cell(class, move |context, identity| {
+                let cell = cells.create_cell(context, identity)?;
+                if class == super::actions::CLASS {
+                    Ok(Arc::new(WatchOpen {
+                        cell,
+                        observed: observed.clone(),
+                    }))
+                } else {
+                    Ok(cell)
+                }
+            })
+            .unwrap();
+    }
+    let application = Arc::new(registry);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // The local node has no container service. Stop at the durable open
-    // intent. The Linux probe exercises the actual provider operations.
+    // No container service means the open intent commits before Cellar
+    // can reserve a child. The Linux probe exercises provider operations.
     let node = runtime::test_node_with_application(
         local.path(),
         listener.local_addr().unwrap(),
-        application,
+        application.clone(),
     )
     .await;
     let client = &node.client;
@@ -1268,6 +1326,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     assert!(matches!(permit.evidence, Evidence::Open));
     assert_eq!(permit.assignment.executor, public(&key));
     let mut assignment = permit.assignment;
+    let name = assignment.name().unwrap();
     let (_, lease) = client
         .query::<Authority>(repository, None, assignment.clone())
         .await
@@ -1291,5 +1350,72 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
             .output
             .is_empty()
     );
+    let opened = tokio::time::timeout(Duration::from_secs(20), witness.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened, (name.clone(), None));
     stop(node.node).await;
+    let restarted = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        application,
+    )
+    .await;
+    let client = &restarted.client;
+    let run = row.run.key.run;
+    let queued = submit(client, repository, source).await;
+    assert!(queued.permitted.is_empty());
+    assert!(matches!(
+        client
+            .command::<CancelRun>(
+                repository,
+                identity(),
+                CancelRun {
+                    repository,
+                    owner_epoch: 1,
+                    run
+                }
+            )
+            .await
+            .unwrap()
+            .output,
+        CancelResult::Accepted
+    ));
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let prior = client
+                .query::<Lookup>(repository, None, run)
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            if prior.finished() {
+                assert_eq!(prior.phase(), "cancelled");
+                assert!(prior.executing.is_empty());
+                let next = client
+                    .query::<Lookup>(repository, None, queued.run.key.run)
+                    .await
+                    .unwrap()
+                    .output
+                    .unwrap();
+                assert_eq!(next.permitted, [0].into());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some((target, state)) = witness.recv().await {
+            if target == name && state == Some(SandboxParentState::Deleted) {
+                return;
+            }
+        }
+        panic!("missing terminal sandbox catalog");
+    })
+    .await
+    .unwrap();
+    stop(restarted.node).await;
 }

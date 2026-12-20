@@ -2051,8 +2051,25 @@ Recovery from a reservation requires both a ready child and a running
 provider, even when the parent already saved Ready. The alarm records
 the exact allocation and checks Repository authority again before
 submission. It never repeats create to resolve a reservation. A stopped
-provider leaves the charge pending until retirement. Missing catalog
-evidence after entering the open gate still needs reconciliation.
+provider leaves the charge pending until retirement.
+
+When the open intent exists but the named reservation is absent, only
+a terminal attempt can close admission for all its children. ActionRun
+awaits both Cellar retirement checkpoints and checks the name again.
+Cellar retains deleted allocation names, so a reservation racing closure
+cannot pass as an unstarted job. A partial cancellation leaves admission
+open and the unresolved slot charged. See the
+[executor claim lifecycle](../../../crates/crab-server/CELLAR.md#cell-classes).
+
+On 2026-12-19 the [signed enrollment test](../../../crates/crab-server/src/cells/native_tests.rs)
+exercised this gap with Cellar 0.2.4 on macOS ARM64. It observed the
+matching intent in the ActionRun alarm before the first reservation,
+then restarted Cellar on the same disk. A second signed submission
+waited for the slot. Cancelling the first run produced a Deleted parent,
+an empty executor claim set and a grant for the waiting run. The test
+used the native Repository and ActionRun without a container service.
+It covers an interrupted open before provider contact. It does not
+prove recovery after losing a runner disk.
 
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for

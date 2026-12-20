@@ -159,7 +159,7 @@ pub(super) async fn run(
 }
 
 // Only the original ActionRun has provider authority over its catalog.
-// Missing, ambiguous or superseded targets keep the Repository charge.
+// Missing evidence for a bound child always keeps the Repository charge.
 async fn retire(
     context: &Context,
     run: &actions::Run,
@@ -191,7 +191,26 @@ async fn retire(
                     .map_err(Error::sdk)?
                     .transaction_sync(|s| Ok(actions::opening(&Transaction::alarm(s, now), job)?))
                     .map_err(Error::sdk)?;
-                let Some(name) = opening else {
+                let child = if let Some(name) = opening {
+                    if name != permit.assignment.name()? {
+                        pending = true;
+                        continue;
+                    }
+                    let catalog = cellar::sdk::containers::SandboxCatalog::open(context)
+                        .map_err(Error::sdk)?;
+                    let child = catalog.get(context, &name).map_err(Error::sdk)?;
+                    // Partial cancellation must leave sibling admission open.
+                    if child.is_none()
+                        && (jobs.is_some() || !close_unreserved(context, &catalog, &name).await?)
+                    {
+                        pending = true;
+                        continue;
+                    }
+                    child
+                } else {
+                    None
+                };
+                let Some(child) = child else {
                     let proof = ExecutorPermit {
                         assignment: permit.assignment,
                         evidence: Evidence::NotStarted,
@@ -201,13 +220,7 @@ async fn retire(
                 };
                 // A lost open reply can leave a reservation or even a ready
                 // command. Rebind only the original never-reused generation.
-                let catalog =
-                    cellar::sdk::containers::SandboxCatalog::open(context).map_err(Error::sdk)?;
-                let Some(child) = catalog.get(context, &name).map_err(Error::sdk)? else {
-                    pending = true;
-                    continue;
-                };
-                if child.generation != 1 || name != permit.assignment.name()? {
+                if child.generation != 1 {
                     pending = true;
                     continue;
                 }
@@ -241,4 +254,23 @@ async fn retire(
         return Err(Error::Unavailable);
     }
     Ok(())
+}
+
+// The open intent can survive a crash before Cellar reserves a child.
+// Close admission permanently and require every child to be retired before
+// trusting absence. A racing reservation retains its name even after deletion.
+async fn close_unreserved(
+    context: &Context,
+    catalog: &cellar::sdk::containers::SandboxCatalog,
+    name: &str,
+) -> Result<bool> {
+    catalog
+        .begin_retirement(context)
+        .await
+        .map_err(Error::sdk)?;
+    catalog
+        .finish_retirement(context)
+        .await
+        .map_err(Error::sdk)?;
+    Ok(catalog.get(context, name).map_err(Error::sdk)?.is_none())
 }

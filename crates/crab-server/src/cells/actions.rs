@@ -214,6 +214,10 @@ fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
     ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
 }
 
+pub(super) fn opening_key(job: usize) -> String {
+    format!("actions/v1/open/{job:02}")
+}
+
 // An alarm may lose the grant while awaiting the Repository. Persist
 // entry into the provider gate before opening. A revoked job without this
 // marker can release an unbound claim without inferring anything from RPCs.
@@ -221,7 +225,7 @@ pub(super) fn begin_open(ctx: &Transaction<'_>, job: usize, name: &str) -> Resul
     if !permits(ctx)?.contains(&job) {
         return Err(Error::RequestConflict);
     }
-    let key = format!("actions/v1/open/{job:02}");
+    let key = opening_key(job);
     match ctx.document::<String>(&key)? {
         Some(saved) if saved != name => Err(Error::RequestConflict),
         Some(_) => Ok(()),
@@ -230,7 +234,7 @@ pub(super) fn begin_open(ctx: &Transaction<'_>, job: usize, name: &str) -> Resul
 }
 
 pub(super) fn opening(ctx: &Transaction<'_>, job: usize) -> Result<Option<String>> {
-    ctx.document(&format!("actions/v1/open/{job:02}"))
+    ctx.document(&opening_key(job))
 }
 
 impl Mutation for Grant {

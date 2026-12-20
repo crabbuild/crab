@@ -119,19 +119,20 @@ Group displacement and writer cancellation retain existing reservations
 until ActionRun confirms removal or delivers a terminal receipt. The ledger
 counts the union of queued reservations and executor claims. The private
 executor command binds an acknowledged job to the frozen run, executor and
-manifest before open. A second request reconciles the same name. Only a
-proof of a revoked claim before opening, a definite open refusal before
-allocation or a later Deleted record for the same catalog generation
-releases that claim. A terminal receipt retries
-while any claim remains. On a partial cancellation ActionRun schedules
+manifest before open. A second request reconciles the same name. Release
+requires proof that a revoked claim never started, a definite open
+refusal before allocation or a later Deleted record for the same catalog
+generation. A terminal receipt retries while any claim remains.
+On a partial cancellation ActionRun schedules
 retirement for the cancelled grants. On timeout or terminal delivery it
 checks every active claim for that attempt. Only the original parent can
 read its Cellar catalog, stop that generation or recover its exact
 tombstone. For a ready child the parent first requests managed cancellation
 of execution `job` with the assignment's manifest digest. This fences a
-late submit. Even a lost cancel reply proceeds to destroy. Only a matching
-Deleted checkpoint releases capacity. A missing record, changed generation,
-unbound open or unconfirmed destroy retains the charge and the alarm retry.
+late submit. Even a lost cancel reply proceeds to destroy. Once a claim
+binds a child, only a matching Deleted checkpoint releases capacity.
+A missing record, changed generation or unconfirmed destroy retains the
+charge and the alarm retry.
 The parent records entry into the open operation before calling Cellar.
 An assignment binds only the first generation under `SANDBOXES`. After
 a lost start reply, a live lease lets the alarm inspect the original
@@ -139,7 +140,14 @@ reservation. Recovery requires Cellar to report a ready child and a
 running provider. The alarm records that allocation and checks authority
 again before submission. It never starts a replacement to resolve a
 reservation. Cleanup can bind the same generation after revocation.
-An uncertain open without a catalog checkpoint stays charged.
+
+An open intent can survive a crash before Cellar reserves a child. If the
+whole run has ended and the matching name is absent, ActionRun closes
+its catalog permanently. It waits for Cellar to confirm that every child
+has retired, then checks the name again. Only a still-absent name proves
+the job never started. A failed checkpoint, a concurrent reservation or
+partial cancellation keeps the claim pending. Other jobs in the same
+attempt may still need to open sandboxes after partial cancellation.
 
 Opening a claim starts a 60-second lease capped by the job timeout and
 the run and queue deadlines. The trusted assignment contains a hex Ed25519
