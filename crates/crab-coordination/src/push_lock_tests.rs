@@ -670,7 +670,7 @@ async fn try_internal_contention_skips_backend_clock_for_live_holder() {
 }
 
 #[tokio::test]
-async fn try_internal_reuses_released_tombstone_read_for_cas() {
+async fn try_internal_reuses_the_release_version_without_a_read() {
     let inner = Arc::new(InMemory::new());
     let setup_store: Arc<dyn ObjectStore> = inner.clone();
     PushLock::acquire_internal(
@@ -696,7 +696,7 @@ async fn try_internal_reuses_released_tombstone_read_for_cas() {
     });
     let mut context = PushLockAcquireContext::new(metered_store);
 
-    for expected_requests in [3, 2] {
+    for expected_requests in [3, 1] {
         requests.store(0, Ordering::Relaxed);
         let lease = context
             .try_acquire_internal("org/repo", GIT_MANIFEST_RESOURCE, Duration::from_secs(60))
@@ -706,6 +706,23 @@ async fn try_internal_reuses_released_tombstone_read_for_cas() {
         lease.release().await.unwrap();
         assert_eq!(acquisition_requests, expected_requests);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_ref_claim_uses_one_cas_and_cannot_replace_a_successor() {
+    let backend = RequestCountingStore::with_release_races(0);
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let acquire = || PushLock::acquire_ref_default(&store, "repo", "refs/heads/main");
+    acquire().await.unwrap().release().await.unwrap();
+    backend.requests.store(0, Ordering::Relaxed);
+    let lock = acquire().await.unwrap();
+    assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
+    lock.release().await.unwrap();
+
+    backend.claim_before_update.store(true, Ordering::Release);
+    assert!(
+        matches!(acquire().await, Err(CoordinationError::PushLockHeld { holder, .. }) if holder == "successor")
+    );
 }
 
 #[tokio::test]

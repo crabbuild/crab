@@ -12,10 +12,16 @@ Sweep   close control → drain slots and pins → revoke registered heads → v
 
 ## Claim a slot
 
-Nonblocking slot acquisition reuses the inspected lease's CAS token: reclaiming
-a released slot needs one GET and one conditional PUT (plus a failed create for
-a new acquisition context). A diagnostic expiry can avoid a backend-clock probe
-only when declining admission; reclaiming a live claim still checks backend age.
+A successful release writes a tombstone. The process remembers up to
+256 release versions, each bound to the exact store client and path.
+The next claimant can consume that version once and try a single conditional
+PUT. A stale version cannot replace a successor. On conflict the claimant
+reads the current holder and version before deciding whether to retry.
+
+Without a cached version, a new contender tries a conditional create.
+An existing tombstone costs an additional GET and conditional PUT.
+Nonblocking admission can decline a live claim using diagnostic expiry.
+Reclamation still checks backend age.
 
 ## Protect writers from collection
 

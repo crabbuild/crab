@@ -1,8 +1,8 @@
 //! Storage-backed short-TTL lease for serializing repository mutations.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -266,18 +266,27 @@ impl PushLockAcquireContext {
     ) -> Result<PushLock> {
         let holder = generate_holder_id();
         let expires_at = lease_expiry(ttl)?;
-        let known_existing = !self.known_paths.insert(path.clone());
-        let etag = acquire_one(
-            &self.store,
+        let body = serialize_payload(
             &path,
-            target,
-            &holder,
-            expires_at,
-            ttl,
-            known_existing,
-            &mut self.backend_clock,
-        )
-        .await?;
+            &PushLockPayload::new(&holder, expires_at, ttl.as_secs()),
+        )?;
+        let etag = match self
+            .claim(&path, target, body, ContentionCheck::Authoritative)
+            .await?
+        {
+            ContendedAcquire::Acquired(etag) => etag,
+            ContendedAcquire::Held {
+                holder,
+                expires_at_unix,
+            } => {
+                return Err(CoordinationError::PushLockHeld {
+                    ref_name: target.to_owned(),
+                    holder,
+                    expires_at_unix,
+                });
+            }
+        };
+        debug!(lock_path = %path, %holder, ttl_secs = ttl.as_secs(), "push lock acquired");
         Ok(PushLock {
             store: Arc::clone(&self.store),
             path,
@@ -286,6 +295,53 @@ impl PushLockAcquireContext {
             etag: Some(etag),
             released: false,
         })
+    }
+
+    async fn claim(
+        &mut self,
+        path: &str,
+        target: &str,
+        body: Bytes,
+        check: ContentionCheck,
+    ) -> Result<ContendedAcquire> {
+        let key = Path::from(path);
+        let first = self.known_paths.insert(path.to_owned());
+        // Only the provider can award the lease. A stale release token loses
+        // the CAS and takes the same holder/expiry check as a failed create.
+        let result = if let Some(version) = take_release(&self.store, path) {
+            update(&self.store, &key, body.clone(), version).await
+        } else if first {
+            create_strict(&self.store, &key, body.clone()).await
+        } else {
+            return acquire_contended(
+                &self.store,
+                &key,
+                target,
+                body,
+                check,
+                &mut self.backend_clock,
+            )
+            .await;
+        };
+        match result {
+            Ok(version) => Ok(ContendedAcquire::Acquired(version)),
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. }
+                | object_store::Error::NotFound { .. },
+            ) => {
+                acquire_contended(
+                    &self.store,
+                    &key,
+                    target,
+                    body,
+                    check,
+                    &mut self.backend_clock,
+                )
+                .await
+            }
+            Err(source) => Err(store_error(path, source)),
+        }
     }
 
     async fn try_acquire_path(
@@ -302,35 +358,9 @@ impl PushLockAcquireContext {
         )?;
         let mut attempt = 0_u32;
         loop {
-            let known_existing = !self.known_paths.insert(path.clone());
-            let result: Result<ContendedAcquire> = if known_existing {
-                acquire_contended(
-                    &self.store,
-                    &Path::from(path.as_str()),
-                    target,
-                    body.clone(),
-                    ContentionCheck::NonBlocking,
-                    &mut self.backend_clock,
-                )
-                .await
-            } else {
-                match create_strict(&self.store, &Path::from(path.as_str()), body.clone()).await {
-                    Ok(etag) => Ok(ContendedAcquire::Acquired(etag)),
-                    Err(object_store::Error::AlreadyExists { .. })
-                    | Err(object_store::Error::Precondition { .. }) => {
-                        acquire_contended(
-                            &self.store,
-                            &Path::from(path.as_str()),
-                            target,
-                            body.clone(),
-                            ContentionCheck::NonBlocking,
-                            &mut self.backend_clock,
-                        )
-                        .await
-                    }
-                    Err(source) => Err(store_error(&path, source)),
-                }
-            };
+            let result = self
+                .claim(&path, target, body.clone(), ContentionCheck::NonBlocking)
+                .await;
             match result {
                 Ok(ContendedAcquire::Acquired(etag)) => {
                     debug!(
@@ -639,58 +669,23 @@ impl Drop for PushLock {
     }
 }
 
-async fn acquire_one(
-    store: &Arc<dyn ObjectStore>,
-    path: &str,
-    target: &str,
-    holder: &str,
-    expires_at: u64,
-    ttl: Duration,
-    known_existing: bool,
-    backend_clock: &mut BackendClock,
-) -> Result<UpdateVersion> {
-    let object_path = Path::from(path);
-    let body = serialize_payload(
-        path,
-        &PushLockPayload::new(holder, expires_at, ttl.as_secs()),
-    )?;
-    let created = if known_existing {
-        None
-    } else {
-        match create_strict(store, &object_path, body.clone()).await {
-            Ok(etag) => Some(etag),
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => None,
-            Err(source) => return Err(store_error(path, source)),
-        }
-    };
-    let etag = match created {
-        Some(etag) => etag,
-        None => match acquire_contended(
-            store,
-            &object_path,
-            target,
-            body,
-            ContentionCheck::Authoritative,
-            backend_clock,
-        )
-        .await?
-        {
-            ContendedAcquire::Acquired(etag) => etag,
-            ContendedAcquire::Held {
-                holder,
-                expires_at_unix,
-            } => {
-                return Err(CoordinationError::PushLockHeld {
-                    ref_name: target.to_owned(),
-                    holder,
-                    expires_at_unix,
-                });
-            }
-        },
-    };
-    debug!(lock_path = %path, holder, ttl_secs = ttl.as_secs(), "push lock acquired");
-    Ok(etag)
+// Keep only successful tombstone CAS results. A weak identity prevents
+// cross-store version reuse and does not keep the backend client alive.
+struct Released {
+    store: Weak<dyn ObjectStore>,
+    path: String,
+    version: UpdateVersion,
+}
+
+static RELEASES: Mutex<VecDeque<Released>> = Mutex::new(VecDeque::new());
+
+fn take_release(store: &Arc<dyn ObjectStore>, path: &str) -> Option<UpdateVersion> {
+    let mut releases = RELEASES.lock().ok()?;
+    let store = Arc::downgrade(store);
+    let index = releases
+        .iter()
+        .rposition(|r| r.path == path && r.store.ptr_eq(&store))?;
+    releases.remove(index).map(|r| r.version)
 }
 
 async fn renew_one(
@@ -962,7 +957,22 @@ async fn release_with_known_etag_once(
         let object_path = Path::from(path);
         let body = serialize_payload(path, &PushLockPayload::released(holder))?;
         return match update(store, &object_path, body, etag).await {
-            Ok(_) => Ok(()),
+            Ok(version) => {
+                if has_cas_token(&version)
+                    && let Ok(mut releases) = RELEASES.lock()
+                {
+                    if releases.len() == 256 {
+                        releases.pop_front();
+                    }
+                    releases.push_back(Released {
+                        store: Arc::downgrade(store),
+                        path: path.to_owned(),
+                        version,
+                    });
+                }
+                Ok(())
+            }
+
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => {
                 release_if_holder(store, path, holder).await
