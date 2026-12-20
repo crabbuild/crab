@@ -481,6 +481,29 @@ test("a rejected stale comparison reloads before submitting a fresh pull request
   expect(retried.request_id).not.toBe(initial.request_id);
 });
 
+test("closing diff settings preserves a newer review thread focus", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await mockPullRequest(page);
+  await page.goto("/team/project/pull/1/files");
+  const settings = page.getByRole("button", { name: "Diff settings" });
+  await settings.click();
+  const hideViewed = page.getByRole("checkbox", { name: "Hide viewed" });
+  await expect(hideViewed).toBeVisible();
+  // Navigate after the popover unmounts, before Radix restores trigger focus.
+  await page.clock.pauseAt(
+    await page.evaluate(() => new Date(Date.now() + 100).toISOString()),
+  );
+  await page.keyboard.press("Escape");
+  await expect(hideViewed).toHaveCount(0);
+  await page.getByRole("button", { name: "Previous unresolved" }).click();
+  const thread = page.locator("#review-thread-1");
+  await expect(thread).toBeFocused();
+  await page.clock.runFor(1);
+  await expect(thread).toBeFocused();
+});
+
 test("viewed files survive reload and clear when the file changes", async ({
   page,
 }) => {
