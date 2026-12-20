@@ -713,6 +713,7 @@ declare global {
       getCapabilities: (repoId: string) => Promise<CapabilitySet>;
       // Dialogs (prompt/confirm replacements for sandboxed renderer)
       // Terminal — object-based API
+      termAgentResult: (id: string, owner: string, attach?: boolean) => Promise<import("../services/terminal-agent-output").AgentResult | null>;
       termAgentList: () => Promise<import("../services/terminal-agent-command").DetectedAgent[]>;
       termAgentCommand: (type: string, args: string[]) => Promise<{ command: string; env?: Record<string, string> }>;
       termSpawn: {

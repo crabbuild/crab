@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { rpc } from "../ipc";
-import { runChanges, type AgentRun } from "../lib/terminal-runs";
+import { runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
 import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
@@ -12,12 +12,13 @@ interface Props {
   repo: OpenRepo;
   runs: ReturnType<TerminalHelpers["runs"]>;
   selected: AgentRun | null;
-  onContinue?: (run: AgentRun) => void;
+  onContinue?: (run: AgentRun, resume?: boolean) => void;
+  onIntegrate?: (action: Integration, sha?: string) => void;
   onSelect: (run: AgentRun | null) => void;
   onClose: () => void;
 }
 
-export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClose }: Props) {
+export function TerminalRuns({ repo, runs, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent aria-describedby={undefined} className={selected
@@ -26,7 +27,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClo
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview key={selected.runId} run={selected} repo={repo} back={() => onSelect(null)} />
+          <RunReview key={selected.runId} run={selected} repo={repo} integrate={selected.branch && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[65vh] space-y-2 overflow-auto">
             {runs.map(run => (
@@ -34,7 +35,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClo
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <strong>{run.name}</strong>
-                    <span>{run.agent}</span>
+                    <span>{run.agent}{run.durableId ? " · Durable" : ""}</span>
                     <span className="text-muted-foreground">
                       {run.state === "running"
                         ? run.activity && programLabels[run.activity]
@@ -46,6 +47,10 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClo
                   <p className="truncate font-mono" title={run.cwd}>{run.branch ?? "Shared checkout"}</p>
                   <p className="text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>
                 </div>
+                {run.branch && run.state !== "running" && run.session && (
+                  <Button size="compact" variant="outline" disabled={!onContinue}
+                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>Resume</Button>
+                )}
                 {!("unread" in run) && (
                   <Button size="compact" variant="outline" disabled={!onContinue}
                     aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
@@ -53,7 +58,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClo
                 <Button size="compact" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)}>Review changes</Button>
               </div>
             ))}
-            <p className="text-xs text-muted-foreground">Review shows the current checkout. Close the helper tab and select a local parent terminal to continue with a new task.</p>
+            <p className="text-xs text-muted-foreground">Resume reopens the CLI conversation. Close the helper tab to continue with a fresh task.</p>
           </div>
         )}
       </DialogContent>
@@ -61,7 +66,7 @@ export function TerminalRuns({ repo, runs, selected, onContinue, onSelect, onClo
   );
 }
 
-function RunReview({ repo, run, back }: { repo: OpenRepo; run: AgentRun; back: () => void }) {
+function RunReview({ repo, run, back, integrate }: { repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
   const [revision, refresh] = useState(0);
   const [result, setResult] = useState<Awaited<ReturnType<typeof runChanges>>>();
   const [error, setError] = useState<string>();
@@ -87,6 +92,12 @@ function RunReview({ repo, run, back }: { repo: OpenRepo; run: AgentRun; back: (
       <div className="flex items-center gap-3 text-xs">
         <Button size="compact" onClick={back}>All runs</Button>
         <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={run.cwd}>{run.cwd}</span>
+        {result && result.changes.current !== result.changes.head && <span>Branch changed since exit. Review in Git → Worktrees.</span>}
+        {result && integrate && result.changes.current === result.changes.head && <>
+          {!!result.changes.commits.length && <Button size="compact" onClick={() => integrate("merge")}>Merge commits</Button>}
+          <Button variant="outline" size="compact" disabled={!!result.changes.working.length}
+            onClick={() => integrate("discard")}>Remove worktree</Button>
+        </>}
         <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
       </div>
       {!run.branch && <p className="text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
@@ -94,6 +105,12 @@ function RunReview({ repo, run, back }: { repo: OpenRepo; run: AgentRun; back: (
         ? <p role="status" className="text-xs">Checking worktree…</p>
         : <div className="flex min-h-0 flex-1 overflow-hidden rounded border border-border">
             <div className="w-1/4 min-w-40 overflow-auto border-r border-border p-2">
+              {result.changes.commits.map(commit => (
+                <div key={commit.sha} className="flex items-center gap-1 py-1 text-xs" title={commit.sha + " " + commit.subject}>
+                  <span className="min-w-0 flex-1 truncate"><code>{commit.sha.slice(0, 8)}</code> {commit.subject}</span>
+                  {integrate && result.changes.current === result.changes.head && <Button variant="outline" size="compact" onClick={() => integrate("cherry-pick", commit.sha)}>Cherry-pick</Button>}
+                </div>
+              ))}
               {[false, true].map(committed => {
                 const files = committed ? result.changes.committed : result.changes.working;
                 if (committed && !run.base) return null;

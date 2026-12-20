@@ -62,10 +62,10 @@ export class NodePtySubprocessHandle implements SubprocessHandle {
       }
     });
 
-    this.pty.onExit(({ exitCode }) => {
+    this.pty.onExit(({ exitCode, signal }) => {
       this.cleanup();
       for (const cb of this.exitCallbacks) {
-        cb(exitCode);
+        cb(signal ? 128 + signal : exitCode);
       }
     });
   }

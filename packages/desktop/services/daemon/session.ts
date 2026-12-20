@@ -43,6 +43,7 @@ export interface SessionOptions {
   rows: number;
   cwd?: string | null;
   subprocess: SubprocessHandle;
+  transform?: (data: string) => string;
   shellReadySupported: boolean;
   /** Called when the session exits (natural or forced). */
   onExit?: (sessionId: string, exitCode: number) => void;
@@ -100,7 +101,10 @@ export class Session {
     this.flushGate = new PostReadyFlushGate(() => this.flushStdinQueue());
 
     // Wire subprocess events
-    this.subprocess.onData((data) => this.handleSubprocessData(data));
+    this.subprocess.onData(data => {
+      const text = opts.transform ? opts.transform(data) : data;
+      if (text) this.handleSubprocessData(text);
+    });
     this.subprocess.onExit((code) => this.handleSubprocessExit(code));
 
     // Start shell-ready timeout if supported

@@ -52,6 +52,7 @@ export function sessionBelongsToRepoPath(
   const repoPrefix = repoPath + "@@";
   const separator = session.sessionId.lastIndexOf("@@");
   const rendererId = session.sessionId.slice(separator + 2);
+  if (rendererId.startsWith("term-a-")) return false;
   // UUID sessions have explicit repository/task ownership. Cwd changes must
   // not make them appear in another repository's session list.
   if (separator >= 0 && /^term-d-[0-9a-f-]{36}$/.test(rendererId)) {

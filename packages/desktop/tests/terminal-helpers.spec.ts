@@ -243,3 +243,70 @@ it("closes the temporary repository handle even when collecting changes fails", 
   await expect(command("one", "changes", "worker")).rejects.toThrow("status failed");
   expect(crab.rpc).toHaveBeenLastCalledWith("close", { repo_id: "temporary" });
 });
+
+it("reports a final answer to every subscriber without draining the parent inbox", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  const { cursor } = await command("one", "events", "--once") as { cursor: string };
+  const read = () => command("one", "events", "--after", cursor);
+  const pending = [read(), read()];
+  helpers.exit("child", 0, { output: "line 1\r\nline 2\r\n", report: "done" });
+  for (const response of pending) await expect(response).resolves.toMatchObject({
+    reset: false, events: [{ type: "report", text: "done" }, { type: "exit", exitCode: 0 }],
+  });
+  await expect(command("two", "events", "--once")).resolves.toMatchObject({ events: [] });
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "done" }]);
+  await expect(command("one", "read", "worker", "--lines", "1")).resolves.toMatchObject({ lines: ["line 2"] });
+  await expect(command("one", "read", "worker", "--lines", "501")).rejects.toThrow("500");
+});
+
+it("releases a cancelled subscriber and flags a stale cursor", async () => {
+  const { helpers, command, owner } = setup();
+  const response = await command("one", "events", "--once", "--after", "stale") as { cursor: string; reset: boolean };
+  expect(response.reset).toBe(true);
+  const controller = new AbortController();
+  const pending = helpers.handle("one", ["events", "--after", response.cursor], { ...owner, controller });
+  controller.abort();
+  await expect(pending).rejects.toThrow();
+});
+
+it("does not duplicate an explicit reply with the provider's final answer", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  await command("child", "send", "parent", "answer");
+  helpers.exit("child", 0, { output: "", report: "sent" });
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "answer" }]);
+});
+
+it("detaches durable helpers on shutdown and rejects a durable shared checkout", async () => {
+  const { helpers, launch, crab } = setup();
+  await expect(launch("--durable", "--shared")).rejects.toThrow("isolated");
+  await launch("--durable");
+  helpers.close("one", true);
+  expect(crab.termKill).not.toHaveBeenCalled();
+  expect(crab.termSpawn).toHaveBeenCalledWith(expect.objectContaining({ sessionType: "daemon" }));
+});
+
+it("rejects a merge when the helper branch moves after collection", async () => {
+  const { helpers, launch, command, crab } = setup();
+  await launch("--worktree", "test");
+  const tree = { path: "/isolated", branch: "test", head: "a".repeat(40) };
+  crab.rpc.mockResolvedValueOnce({ worktrees: [tree] });
+  await helpers.collect("repo", "child", 0);
+  crab.rpc.mockResolvedValueOnce({ worktrees: [{ ...tree, head: "b".repeat(40) }] });
+  await expect(command("one", "merge", "worker")).rejects.toThrow("advanced");
+  expect(requestConfirmation).toHaveBeenCalledTimes(1);
+});
+
+it("checks the parent again after integration approval", async () => {
+  const { helpers, launch, command, crab } = setup();
+  await launch("--worktree", "test");
+  helpers.exit("child", 0);
+  const source = { path: "/isolated", branch: "test", head: "a".repeat(40) };
+  const parent = { path: "/repo", branch: "main", head: "b".repeat(40) };
+  for (const branch of ["main", "other"]) {
+    crab.rpc.mockResolvedValueOnce({ worktrees: [source, { ...parent, branch }] }).mockResolvedValueOnce({ entries: [] });
+  }
+  await expect(command("one", "merge", "worker")).rejects.toThrow("changed");
+  expect(crab.rpc).not.toHaveBeenCalledWith("git_merge", expect.anything());
+});

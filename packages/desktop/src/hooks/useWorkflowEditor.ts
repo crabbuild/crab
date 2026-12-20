@@ -10,6 +10,7 @@ import {
   WorkflowStatusReport,
 } from "../lib/workflow-types";
 import type { WorkflowTab } from "../components/workflow/WorkflowTabs";
+import { workflowEvent } from "../lib/terminal-events";
 import { renameStages } from "../lib/workflow-graph";
 import { isCancelledError, mainProcess, onAgentEvent, rpc } from "../ipc";
 
@@ -193,7 +194,7 @@ function reducer(state: WorkflowEditorState, action: Action): WorkflowEditorStat
 
 // ── Hook ────────────────────────────────────────────────────────────
 
-export function useWorkflowEditor(repoId: string, repoPath: string | undefined, active: boolean) {
+export function useWorkflowEditor(repoId: string, repoPath: string | undefined, active: boolean, target?: string) {
   const [state, dispatch] = useReducer(reducer, undefined, initState);
   const runIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
@@ -302,8 +303,10 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
 
   useEffect(() => {
     const current = stateRef.current;
-    if (active && !current.dirty && !current.runState && !preparingRun.current) void load();
-  }, [active, load]);
+    if (!active || preparingRun.current) return;
+    if (target && current.phase !== "running") void load(target);
+    else if (!current.dirty && !current.runState) void load();
+  }, [active, load, target]);
 
   const save = useCallback(async () => {
     try { await flush(); setOperationError(null); return true; }
@@ -375,15 +378,20 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
       ?? stages ?? definition.stages.map(stage => stage.name);
     const tempRunId = crypto.randomUUID();
     runIdRef.current = tempRunId;
+    const progress = (status: WorkflowRunState["status"]) => workflowEvent(repoId, { runId: tempRunId, path: definition.path, status });
+    progress("running");
     dispatch({ type: "run_started", run_id: tempRunId, stages: stageNames });
 
     try {
       await rpc.workflowRun(repoId, state.workflow.path, tempRunId, stages);
       if (runIdRef.current !== tempRunId) return;
+      progress("done");
       dispatch({ type: "run_done", status: "done" });
     } catch (err) {
       if (runIdRef.current !== tempRunId) return;
-      dispatch({ type: "run_done", status: isCancelledError(err) ? "cancelled" : "failed", error: isCancelledError(err) ? undefined : err instanceof Error ? err.message : String(err) });
+      const status = isCancelledError(err) ? "cancelled" : "failed";
+      progress(status);
+      dispatch({ type: "run_done", status, error: status === "cancelled" ? undefined : err instanceof Error ? err.message : String(err) });
     } finally { setCancelling(false); }
   }, [repoId, state.workflow, state.phase, state.availableFiles, busy, flush]);
 
@@ -467,12 +475,13 @@ export function useWorkflowEditor(repoId: string, repoPath: string | undefined, 
       };
       const reason = status === "failed" && typeof data.reason === "string" ? `: ${data.reason}` : "";
       dispatch({ type: "run_output", text: `${stage}: ${labels[status]}${reason}`, error: status === "failed" });
+      if (state.workflow) workflowEvent(repoId, { runId: job_id, path: state.workflow.path, stage, status });
       dispatch({ type: "stage_status", name: stage, status,
         duration_ms: data.duration_ms as number | undefined,
         error: data.reason as string | undefined });
     });
     return unsub;
-  }, [state.workflow]);
+  }, [state.workflow, repoId]);
 
   return {
     state,

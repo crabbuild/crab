@@ -121,6 +121,19 @@ export class DaemonSessions implements DaemonApi {
       return result as T;
     }
     const sessionId = this.sessionId(payload);
+    if (type === "agentResult" && sessionId && !this.owners.has(sessionId)) {
+      await this.ensureConnected();
+      // Finished tasks no longer appear in listSessions. Ask surviving
+      // owners too, so an app replacement can still collect their reports.
+      for (const client of this.clients.values()) {
+        const result = await client.request<T>(type, payload, timeoutMs);
+        if (result) {
+          this.owners.set(sessionId, client);
+          return result;
+        }
+      }
+      return null as T;
+    }
     if (type === "createOrAttach") {
       const sessions = await this.listSessions();
       // A saved shell that ended on an old owner must reopen on the current
@@ -130,7 +143,7 @@ export class DaemonSessions implements DaemonApi {
     const client = sessionId ? this.owners.get(sessionId) ?? this.current : this.current;
     try {
       const result = await client.request<T>(type, payload, timeoutMs);
-      if (sessionId && type === "createOrAttach") this.owners.set(sessionId, client);
+      if (sessionId && (type === "createOrAttach" || type === "launchAgent")) this.owners.set(sessionId, client);
       return result;
     } catch (error) {
       // Only current-owner disconnects may trigger AutoRespawn. A previous

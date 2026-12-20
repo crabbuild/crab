@@ -1,0 +1,90 @@
+import { stripVTControlCharacters } from "node:util";
+
+export interface AgentResult {
+  session?: string;
+  report?: string;
+  exitCode?: number;
+  output: string;
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+function text(value: unknown) {
+  return typeof value === "string" ? value : "";
+}
+
+export const sessionIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+// Consume the CLI's machine-readable envelope, never infer a session ID
+// from a command, model response, or the user's most recent conversation.
+export class AgentOutput {
+  readonly result: AgentResult = { output: "" };
+  private partial = "";
+  private oversized = false;
+  private answer = "";
+  private completed = false;
+
+  constructor(private readonly agent: "codex" | "claude") {}
+
+  feed(chunk: string) {
+    const lines = (this.partial + chunk).split("\n");
+    this.partial = lines.pop() ?? "";
+    let output = "";
+    for (const line of lines) {
+      if (!this.oversized && line.length <= 1024 * 1024) {
+        const text = this.line(stripVTControlCharacters(line).replace(/\r/g, ""));
+        if (text) output += text.replace(/[\p{Cc}]/gu, c => c === "\n" ? "\r\n" : " ") + "\r\n";
+      }
+      this.oversized = false;
+    }
+    if (this.partial.length > 1024 * 1024) {
+      this.partial = "";
+      this.oversized = true;
+    }
+    this.result.output = (this.result.output + output).slice(-65536);
+    return output;
+  }
+
+  finish(code: number) {
+    this.feed("\n");
+    this.result.exitCode = code;
+    if (!code && this.completed && this.answer) this.result.report = this.answer;
+  }
+
+  private line(line: string): string {
+    if (!line.startsWith("{")) return line;
+    let event: Record<string, unknown>;
+    try { event = object(JSON.parse(line)); } catch { return line; }
+    const codex = this.agent === "codex";
+    const start = codex ? event.type === "thread.started" : event.type === "system" && event.subtype === "init";
+    const session = codex ? event.thread_id : event.session_id;
+    if (start && typeof session === "string" && sessionIdPattern.test(session)) {
+      this.result.session ??= session;
+      return "Session started";
+    }
+    const item = object(event.item);
+    if (event.type === "turn.failed" || event.is_error || event.type === "error") {
+      this.completed = false;
+      return text(event.message) || text(object(event.error).message) || text(event.result) || "Agent error";
+    }
+    if (codex && event.type === "turn.completed") this.completed = true;
+    const answer = codex
+      ? event.type === "item.completed" && item.type === "agent_message" && text(item.text)
+      : event.type === "result" && text(event.result);
+    if (answer) {
+      this.answer = answer.trim().slice(0, 4096);
+      this.completed = !codex;
+      return answer;
+    }
+    if (codex && item.type === "command_execution") {
+      return event.type === "item.started" ? text(item.command) : text(item.aggregated_output).slice(-8192);
+    }
+    const content = object(event.message).content;
+    if (!codex && event.type === "assistant" && Array.isArray(content)) {
+      return content.map(part => text(object(part).name) || text(object(part).text)).filter(Boolean).join("\n");
+    }
+    return "";
+  }
+}

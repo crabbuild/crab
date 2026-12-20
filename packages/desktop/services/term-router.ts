@@ -290,9 +290,11 @@ export class TermRouter {
       }
       // IDs outlive this desktop process. Counters would attach new tabs to
       // an old background PTY after relaunch, even in a different repository.
-      const rendererId = `term-d-${randomUUID()}`;
+      const rendererId = (payload.helper ? "term-a-" : "term-d-") + randomUUID();
       try {
-        const options = this.withDesktopEnv(payload, rendererId);
+        // Durable CLIs report through the daemon and can outlive this
+        // process. Do not give them an expiring Desktop command channel.
+        const options = payload.helper ? payload : this.withDesktopEnv(payload, rendererId);
         await this.daemonBridge.handleSpawn(options, rendererId);
         this.sessionTypeMap.set(rendererId, "daemon");
         return { id: rendererId, resolvedSessionType: "daemon" };

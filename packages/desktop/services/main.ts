@@ -18,7 +18,7 @@ import { FileTransfers, isFileTransfer } from "./file-transfers";
 import { MediaResources } from "./media";
 import { registerAppShutdown } from "./app-shutdown";
 import { StorageConnections } from "./storage-connections";
-import { registerTerminalAgentCommand } from "./terminal-agent-command";
+import { helperLaunch, registerTerminalAgentCommand } from "./terminal-agent-command";
 import { nativeBinaries, withGitLfs } from "./native-binaries";
 import { loadEnvGlobal,loadEnvLayered } from "./env-loader";
 import { getUserShellBaseEnv } from "./env/userShellEnv";
@@ -1734,10 +1734,12 @@ startServices(async () => {
     handleSpawn: async (payload: Parameters<typeof inProcessBridge.handleSpawn>[0], rendererId: string) => {
       if (!daemonBridgeHandle) throw new Error("Daemon not available");
       await shellEnvPromise;
+      const cli = payload.helper && await helperLaunch(payload.helper, true);
       const result = await daemonBridgeHandle.handleSpawn({
+        agent: cli && payload.helper ? { agent: payload.helper.agent, command: cli.file, args: cli.args } : undefined,
         ...payload,
         shell: payload.shell || getDefaultShell(),
-        env: buildTerminalEnv(payload.env),
+        env: buildTerminalEnv({ ...cli?.env, ...payload.env }),
       }, rendererId);
       return { daemonSessionId: result.id };
     },
@@ -1810,6 +1812,27 @@ startServices(async () => {
     getMainWindow: () => mainWindow,
   });
   termRouter.register();
+
+  ipcMain.handle("crab:term-agent-result", async (_event, id: string, ownerPath: string, attach: boolean) => {
+    if (id.startsWith("term-l-")) return inProcessBridge.agentOutputs.get(id)?.result;
+    if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !ownerPath || !daemonSubsystem?.daemonClient.isConnected) {
+      throw new Error("Durable terminal service unavailable");
+    }
+    const sessionId = ownerPath + "@@" + id;
+    const { daemonBridge, daemonClient } = daemonSubsystem;
+    if (attach) daemonBridge.registerMapping(id, sessionId, ownerPath);
+    try {
+      const result = await daemonClient.request<import("./terminal-agent-output").AgentResult | null>("agentResult", { sessionId, attach });
+      if (attach) {
+        if (result && result.exitCode === undefined) termRouter.registerSession(id, "daemon");
+        else await daemonBridge.handleDetach(id);
+      }
+      return result;
+    } catch (error) {
+      if (attach) await daemonBridge.handleDetach(id);
+      throw error;
+    }
+  });
 
   if (daemonReady && daemonSubsystem) {
     // Register diagnostics IPC handlers for the Health & Diagnostics panel.

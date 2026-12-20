@@ -879,8 +879,11 @@ set -eu
 if [ "$1" = "--allowedTools" ]; then
   test "$2" = "Bash(crab terminal receive)"
   test "$3" = "Bash(crab terminal send parent *)"
-  test "$4" = "-p"
-  test "$#" = 5
+  test "$4" = "--verbose"
+  test "$5" = "--output-format"
+  test "$6" = "stream-json"
+  test "$7" = "-p"
+  test "$#" = 8
   test "$(cat file)" = dirty
   echo "$$" > pid
   exec sleep 60
@@ -888,13 +891,15 @@ fi
 if [ "$1" = "--model" ]; then
   test "$2" = fixture
   test "$3" = exec
-  test "$#" = 4
+  test "$4" = "--json"
+  test "$#" = 5
   echo "Tool requires approval"
   exit 0
 fi
-test "$#" = 2
+test "$#" = 3
 test "$1" = exec
-case "$2" in
+test "$2" = "--json"
+case "$3" in
   *"Follow up"*)
     test -f inbox.json
     crab terminal send parent continued
@@ -905,7 +910,7 @@ test "$(cat file)" = committed
 echo "new version" > added
 git add added
 git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm added
-echo "$2" > file
+echo "$3" > file
 if CRAB_DESKTOP_TOKEN=invalid crab terminal --skill > denied; then exit 1; fi
 test ! -s denied
 crab terminal context > context.json

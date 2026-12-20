@@ -69,6 +69,11 @@ For another CLI, try asking “Run `crab terminal --skill`, check which model fi
 | `crab terminal --skill` | Print Git and Crab instructions for an agent. |
 | `crab terminal context` | Print JSON with the owning checkout and current directory. They can differ after `cd`. |
 | `crab terminal show changes` | Request a view. Other choices are `history`, `branches`, `worktrees` and `large-files`. |
+| `crab terminal show file <path>` | Open a repository-relative file. |
+| `crab terminal show commit <sha>` | Select a commit by full SHA in the timeline. |
+| `crab terminal show workflow [path]` | Open the workflow builder, optionally at a listed workflow. |
+| `crab terminal workflow list` | Discover workflow files in this repository. |
+| `crab terminal workflow validate <path>` | Check the saved definition. Use `graph` for dependencies or `status` for stage freshness. |
 
 Only local Crab Desktop terminals support `crab terminal`. The standalone CLI omits this command. Even the bundled binary checks for a live Desktop session before returning the guide or checkout path.
 
@@ -86,8 +91,8 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
    crab terminal run --bg --name audit codex "Review large-file tracking at HEAD. Report risks without editing."
    ```
 
-2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For Claude Code, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
-3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper sent a message and exited with code zero. **No report** means it exited with code zero without sending a message. Inspect its output for permission errors. Review the result before merging or publishing.
+2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
+3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero and reported. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
 If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
@@ -98,9 +103,14 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `list` | Show this parent’s helpers, paths, branches and process states. |
 | `status audit` | Read activity, last activity time and unread report count without consuming messages. |
 | `signal blocked` | Set the caller’s tab to **Needs input**. Other choices are `working`, `idle` and `clear`. |
-| `changes audit` | List working changes and files changed between the starting commit and current tip as JSON. |
+| `read audit --lines 100` | Read recent helper output. Choose 1–500 lines, default 60, within a 65,536-character buffer. |
+| `events` | Stream newline-delimited JSON batches of activity, reports, exits and workflow progress. |
+| `changes audit` | List working changes, committed files and commits since launch. |
+| `commits audit` | Show up to 100 commits in the range with author, subject and SHA. |
+| `diff audit [path]` | Read a working patch. Append `--committed` for the commit range. Omit the path to list choices when several files changed. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
+| `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
 | `send parent "Review complete"` | Queue a reply from the helper. |
@@ -108,27 +118,45 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `wait audit` | Consume one reply, return the exit status or time out after 30 seconds. |
 | `stop audit` | Request termination and keep the output tab. |
 
-Messages are data. The receiving agent must run `receive` to read them. Delivery to the inbox does not guarantee the CLI will act on a message. Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
+Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started in this repository’s builder while subscribed. Start runs in the builder.
 
-Helpers run while you use other views. Closing or hiding the parent tab, unloading its terminal workspace, reloading Desktop or quitting ends its helpers and clears their mailboxes. Worktrees and branches remain available for review in **Git → Worktrees**. Desktop never merges or deletes this work automatically.
+Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
 
-#### Review and continue
+#### Keep a task running across restarts
 
-1. The **Agent runs** button shows the unread report count. Open **Agent runs → Review changes**. Select a working file or a file committed since launch. Use **Refresh changes** for another snapshot. Changes belong to the checkout and can include edits by others, especially with `--shared`.
-2. Close the finished helper tab. Select a local parent tab and choose **Agent runs → Continue**. Enter a new task and verify the worktree in the confirmation. Desktop checks that Git still lists the original path and branch.
-3. Run `crab terminal status audit` in that parent to verify the helper is running. The original starting commit remains the comparison base.
+Ordinary helpers support two-way messages until you close or hide their parent, unload its workspace or quit Desktop. To keep an isolated task running through a Desktop restart or update, use a fresh local parent tab with the terminal daemon available.
 
-The selected parent can also pass the `@…` ID from `crab terminal history` to `changes`, `review` or `continue`. The terminal layout stores up to 32 isolated run records. Removing an old record leaves its Git worktree intact. Each record includes checkout identity, CLI, optional model, time and outcome. A missing exit code appears as **Interrupted**. The record excludes tasks, messages, credentials and transcripts. Continuing starts a new process. It never replays the previous task.
+```sh
+crab terminal run --bg --name audit --durable claude "Review tracking rules and summarize risks."
+```
+
+Leave the tabs open and quit Desktop. Reopen the same repository and terminal layout to reconnect. Durable helpers return their final answer through the daemon. Use `resume` for follow-ups. They cannot use `--shared` or live inbox commands.
+
+The daemon keeps the latest 32 finished results in memory. Its default idle timeout is 24 hours. A reboot, daemon loss or eviction can lose the report. Desktop never automatically replays a task. Worktrees remain in **Git → Worktrees**.
+
+#### Review and integrate
+
+1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip observed when Desktop collects the result. It can include other contributors’ changes. Shared checkouts show working changes only.
+2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
+3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+
+| Command after `crab terminal` | Confirmed action |
+| --- | --- |
+| `merge audit` | Merge the reviewed tip into the parent branch. |
+| `cherry-pick audit <sha>` | Apply one full SHA from the run’s commit list. |
+| `discard audit` | Remove a clean worktree. Git keeps its branch. |
+
+The selected parent can use an `@…` ID from `history` instead of a helper name for retained isolated runs. Desktop saves 32 run records with checkout identity, commit range, CLI, model, session IDs, time and outcome. The layout excludes prompts, replies and transcripts. Removing a record leaves the branch and worktree intact.
 
 #### Verify with installed CLIs
 
 This opt-in smoke test sends synthetic tasks to both signed-in providers and uses their quotas. It creates a disposable Git repository. From `packages/desktop/` with a packaged development build, run the following on macOS or Linux.
 
 ```sh
-E2E_SMOKE=1 CRAB_LIVE_AGENTS=1 npx playwright test tests/e2e/live-terminal.spec.ts --project=e2e-smoke --workers=1
+E2E_SMOKE=1 CRAB_LIVE_AGENTS=1 npx playwright test tests/e2e/live-terminal.spec.ts tests/e2e/terminal-durable.spec.ts --project=e2e-smoke --workers=1
 ```
 
-Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file.
+Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file. The recovery test changes daemon runtimes, checks independent conversation recall and exercises Git and workflow commands with fixture commits.
 
 ### Terminal Modes
 

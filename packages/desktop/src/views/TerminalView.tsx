@@ -643,8 +643,11 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     });
   }, []);
   const [unreadReports, setUnreadReports] = useState(0);
-  const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports));
+  const [helpers] = useState(() => new TerminalHelpers(showProgramState, setUnreadReports,
+    (name, full) => publishToast({ kind: "info", title: "Report from " + name, body: full ? "Inbox full. Check helper output." : "Check the parent inbox or helper output." }),
+    () => setRunVersion(value => value + 1)));
   const updateProgramState = useCallback((id: string, state?: OscState) => helpers.signal(id, state), [helpers]);
+  useEffect(() => helpers.watchWorkflows(repo.repo_id), [helpers, repo.repo_id]);
   const trackingAgents = helpers.trackingAgents;
   useEffect(() => {
     if (!trackingAgents) return;
@@ -927,6 +930,27 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         if (layout) {
           pendingSpawnPaneIdsRef.current.clear();
           const restored = restoreLayoutTree(layout, tabs);
+          for (const run of helpers.history) {
+            if (!run.durableId || !run.parentId || (run.exitCode !== undefined && !run.reported)) continue;
+            const parent = tabs.get(run.parentId);
+            if (!parent || parent.sshRemote) continue;
+            const leaf = findLeafByTab(restored.tree, parent.id);
+            if (!leaf) continue;
+            try {
+              const result = await window.crab.termAgentResult(run.durableId, persistenceKey, true);
+              if (!restoreMountedRef.current) return;
+              if (!result) continue;
+              const tab = helpers.restore(run, parent.id, result);
+              restored.tree = updateLeaf(restored.tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] }));
+              queueRestoreSnapshot(pendingRestoreSnapshotsRef.current, tab.id, result.output);
+              if (result.exitCode !== undefined) {
+                const reported = await helpers.collect(repo.repo_id, tab.id, result.exitCode, result);
+                showProgramState(tab.id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported");
+              }
+            } catch (error) {
+              publishToast({ kind: "error", title: "Cannot reconnect to " + run.name, body: String(error) });
+            }
+          }
           setSplitTree(restored.tree);
           setActivePaneId(restored.activePaneId);
         } else if (tabs.size > 0) {
@@ -968,7 +992,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       if (tab.sshRemote) void sshTermIpc.detachTerminal(tab.id);
       else if (tab.resolvedSessionType === "daemon") void ptyIpc.detachDaemonSession(tab.id);
       else void ptyIpc.kill(tab.id);
-      disposeTabView(tab.id);
+      disposeTabView(tab.id, true);
     }
   }, []);
 
@@ -1090,7 +1114,12 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (tab?.sshRemote || (tab?.helper && !helpers.owns(id))) return;
     return helpers.handle(id, args, {
       review: setRunReview,
-      repoId: repo.repo_id, root, ownerPath: persistenceKey, controller,
+      repoId: repo.repo_id, nativeSession: repo.native_session_id, root, ownerPath: persistenceKey, controller,
+      remove: child => {
+        const pane = findLeafByTab(splitTreeRef.current, child);
+        disposeTabView(child);
+        if (pane) removeTabFromLayout(pane.id, child);
+      },
       foreground: () => restoreMountedRef.current && prevVisibleRef.current &&
         findLeaf(splitTreeRef.current, activePaneIdRef.current)?.activeTab === id,
       append: tab => {
@@ -1102,19 +1131,19 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
         });
       },
     });
-  }, [helpers, repo.path, repo.repo_id, repo.is_remote, persistenceKey]);
+  }, [helpers, repo.path, repo.repo_id, repo.native_session_id, repo.is_remote, persistenceKey]);
 
   useEffect(() => {
     if (repo.path && !repo.is_remote) return window.crab.onTermHelper(handleHelper);
   }, [handleHelper, repo.path, repo.is_remote]);
 
-  async function continueRun(run: AgentRun) {
+  async function continueRun(run: AgentRun, resume = false) {
     if (!foreground) return;
     setRunReview(undefined);
-    const task = await requestPrompt(`New task for ${run.name} in ${run.branch} (up to 600 characters)`);
+    const task = await requestPrompt(`${resume ? "Follow-up" : "New task"} for ${run.name} in ${run.branch} (up to 600 characters)`);
     if (!task?.trim()) return;
     try {
-      const pending = handleHelper(foreground, ["continue", run.runId, task], new AbortController());
+      const pending = handleHelper(foreground, [resume ? "resume" : "continue", run.runId, task], new AbortController());
       if (!pending) throw new Error("Select a local terminal and try again.");
       await pending;
     } catch (error) {
@@ -1360,8 +1389,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     }
   }
 
-  function disposeTabView(tabId: string) {
-    helpers.close(tabId);
+  function disposeTabView(tabId: string, detach = false) {
+    helpers.close(tabId, detach);
     showProgramState(tabId);
     pendingDataRef.current.delete(tabId);
     failedRestoreTabsRef.current.delete(tabId);
@@ -1449,8 +1478,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
   function closeTabFromTabStrip(paneId: string, tabId: string) {
     const leaf = findLeaf(splitTreeRef.current, paneId);
-    const tab = leaf?.tabs.find((t) => t.id === tabId) as TermTab | undefined;
-    if (tab?.resolvedSessionType === "daemon") {
+    const tab = leaf?.tabs.find(t => t.id === tabId);
+    if (tab?.resolvedSessionType === "daemon" && !tab.helper) {
       hideTabImmediate(paneId, tabId);
       return;
     }
@@ -1463,7 +1492,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
    */
   async function killTab(paneId: string, tabId: string) {
     const si = shellIntegrationRef.current.get(tabId);
-    const atPrompt = si?.state.atPrompt ?? true;
+    const atPrompt = !helpers.running(tabId) && (si?.state.atPrompt ?? true);
     if (atPrompt) {
       // No command running — close immediately.
       killTabImmediate(paneId, tabId);
@@ -2057,21 +2086,24 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   // the exit status. Tab badges are set separately via handleCommandComplete
   // (shell integration path), which also runs regardless of visibility.
   useEffect(() => {
-    const off = ptyIpc.onExit(({ id, exitCode }) => {
+    const off = ptyIpc.onExit(async ({ id, exitCode }) => {
       const t = terminalsRef.current.get(id);
       const message = "\r\n\x1b[90m[Process exited with code " + exitCode + "]\x1b[0m\r\n";
       t?.status.prompt();
       t?.vt.write(message);
       helpers.finishPreset(id, exitCode);
-      const reported = helpers.exit(id, exitCode);
-      if (reported !== undefined) setRunVersion(value => value + 1);
+      const result = helpers.owns(id) ? await window.crab.termAgentResult(id, persistenceKey).catch(error => {
+        publishToast({ kind: "error", title: "Cannot collect CLI report", body: String(error) });
+        return null;
+      }) : undefined;
+      const reported = await helpers.collect(repo.repo_id, id, exitCode, result);
       if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
         showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported");
         if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
       }
     });
     return off;
-  }, [helpers, showProgramState]);
+  }, [helpers, showProgramState, persistenceKey, repo.repo_id]);
 
   // Listen for cold-restore events from the daemon bridge.
   // Each event represents a session that was checkpointed before a crash
@@ -2204,6 +2236,18 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     <div className="flex h-full w-full min-w-0 flex-col bg-background">
       {visible && runReview !== undefined && (
         <TerminalRuns repo={repo} runs={helpers.runs()} selected={runReview}
+          onIntegrate={foreground ? async (action, sha) => {
+            if (!runReview) return;
+            setRunReview(undefined);
+            try {
+              const pending = handleHelper(foreground, [action, runReview.runId, ...(sha ? [sha] : [])], new AbortController());
+              if (!pending) throw new Error("Parent terminal unavailable");
+              await pending;
+              publishToast({ kind: "success", title: action === "discard" ? "Worktree removed. Branch retained." : "Git operation completed" });
+            } catch (error) {
+              publishToast({ kind: "error", title: "Git operation stopped", body: String(error) });
+            }
+          } : undefined}
           onContinue={foreground ? continueRun : undefined} onSelect={setRunReview} onClose={() => setRunReview(undefined)} />
       )}
       <div

@@ -1111,10 +1111,10 @@ function RunStatusBadge({ runState }: { runState: import("../lib/workflow-types"
 
 // ─── Export ──────────────────────────────────────────────────────────────────
 
-export function WorkflowEditorView({ repo, onOpenSource, active }: Props & { active: boolean }) {
+export function WorkflowEditorView({ repo, onOpenSource, active, target }: Props & { active: boolean; target?: string }) {
   // Keep the save queue and run subscription alive during Git review. The
   // canvas and its keyboard shortcuts belong only to the visible editor.
-  const editor = useWorkflowEditor(repo.repo_id, repo.path, active);
+  const editor = useWorkflowEditor(repo.repo_id, repo.path, active, target);
   if (!active) return null;
   return (
     <ReactFlowProvider>

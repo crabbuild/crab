@@ -206,20 +206,8 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     };
   }, [activeView, setActiveView]);
 
-  useEffect(() => {
-    if (activeView !== "terminal" || !repo.path || repo.is_remote) return;
-    const show = (event: Event) => {
-      const { path, view } = (event as CustomEvent<{ path: string; view: string }>).detail;
-      if (path !== repo.path) return;
-      if (view === "history") {
-        setTimelineConflictsTabRaw("timeline");
-        setActiveView("timeline");
-      } else if (view === "large-files") setActiveView("crab");
-      else if (view === "changes" || view === "branches" || view === "worktrees") setActiveView(view);
-    };
-    window.addEventListener("crab:terminal-show", show);
-    return () => window.removeEventListener("crab:terminal-show", show);
-  }, [activeView, repo.path, repo.is_remote, setActiveView]);
+  const [workflowTarget, setWorkflowTarget] = useState<string>();
+  useEffect(() => { if (activeView !== "workflows") setWorkflowTarget(undefined); }, [activeView]);
 
   useEffect(() => {
     const showOverview = () => setActiveView("dashboard");
@@ -557,6 +545,31 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
     return () => window.clearTimeout(timer);
   }, [miniQuery, recent, entryByPath]);
 
+  useEffect(() => {
+    if (activeView !== "terminal" || !repo.path || repo.is_remote) return;
+    const show = (event: Event) => {
+      const { path, view, target, file } = (event as CustomEvent<{
+        path: string; view: string; target?: string; file?: { size: number; pointer_hash: string | null };
+      }>).detail;
+      if (path !== repo.path) return;
+      if (view === "workflow") {
+        setWorkflowTarget(target);
+        setActiveView("workflows");
+      } else if (view === "file" && target && file) {
+        setRev(null);
+        openFile(target, { path: target, kind: "file", size: file.size, pointer_hash: file.pointer_hash }, undefined, null);
+        setActiveView("explorer");
+      } else if (view === "history" || view === "commit") {
+        if (target) { setSelectedCommit(target); setConflictPath(null); }
+        setTimelineConflictsTabRaw("timeline");
+        setActiveView("timeline");
+      } else if (view === "large-files") setActiveView("crab");
+      else if (view === "changes" || view === "branches" || view === "worktrees") setActiveView(view);
+    };
+    window.addEventListener("crab:terminal-show", show);
+    return () => window.removeEventListener("crab:terminal-show", show);
+  }, [activeView, repo.path, repo.is_remote, setActiveView, openFile]);
+
   // Pinned-at-rev variant used by the commit detail view. The
   // tab's rev is fixed to the supplied sha so future rev changes in
   // the live Explorer don't affect it.
@@ -863,7 +876,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
           badges={conflictCount > 0 ? { timeline: conflictCount } : undefined}
           main={
             <div className="relative flex h-full w-full min-w-0 flex-col">
-              <WorkflowEditorView key={repo.repo_id} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
+              <WorkflowEditorView key={repo.repo_id} target={workflowTarget} active={activeView === "workflows"} repo={repo} onOpenSource={async path => {
                 const stat = await rpc.stat(repo.repo_id, path);
                 setRev(null);
                 openFile(path, { path, kind: "file", size: stat.size, pointer_hash: stat.pointer_hash }, undefined, null);
