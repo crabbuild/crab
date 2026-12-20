@@ -718,6 +718,7 @@ declare global {
       termWorktrees: (id: string) => ReturnType<typeof import("../services/terminal-worktrees").worktreeStates>;
       termStorage: typeof import("../services/terminal-worktrees").compareStorage;
       termPatch: typeof import("../services/terminal-worktrees").selectedPatch;
+      termIntegration: typeof import("../services/terminal-worktrees").previewIntegration;
       termReview: typeof import("../services/terminal-worktrees").reviewCheckout;
       termAgentMessage: (id: string, owner: string, text?: string, questionId?: string) => Promise<import("../services/terminal-delivery").DeliveryQueue["status"]>;
       termAgentAck: (id: string, owner: string) => Promise<void>;
@@ -1121,7 +1122,7 @@ export function nextJobId(op: string): string {
 }
 
 async function reviewGit<T>(method: "git_checkout" | "git_push_branch" | "git_push_remote" | "crab_push_structured", repo_id: string,
-  target: string, options: { job_id?: string; remote?: string; detach?: boolean; force?: boolean; force_with_lease?: boolean; set_upstream?: boolean }) {
+  target: string, options: { job_id?: string; remote?: string; detach?: boolean; force?: boolean; force_with_lease?: boolean; set_upstream?: boolean }, expectedTip?: string) {
   const checkout = method === "git_checkout";
   const publish = method === "crab_push_structured";
   const args = checkout ? { ref_name: target } : publish ? {} : { branch: target };
@@ -1131,6 +1132,7 @@ async function reviewGit<T>(method: "git_checkout" | "git_push_branch" | "git_pu
   if (parseRepoId(repo_id)) return call<T>(method, payload);
   const kind = checkout ? "checkout" : publish ? "publish" : "push";
   const preview = await call<GitPreview & { session: string }>("workspace_preview", { repo_id, target, kind, remote: options.remote });
+  if (expectedTip && preview.tip !== expectedTip) throw new Error("The reviewed branch moved. Refresh changes.");
   const action = checkout ? "Check out" : options.force || options.force_with_lease ? "Force push to" : "Push to";
   if (!await requestConfirmation(action + " " + preview.target + "?", preview)) {
     throw Object.assign(new Error("Operation cancelled"), { code: OP_CANCELLED_RPC_CODE });
@@ -1551,8 +1553,8 @@ export const rpc = {
   gitPullBranch: (repo_id: string, branch: string, opts: { remote?: string } = {}) =>
     call<{ status: number; stdout: string; stderr: string }>("git_pull_branch", { repo_id, branch, ...opts }),
 
-  gitPushBranch: (repo_id: string, branch: string, opts: { remote?: string; set_upstream?: boolean } = {}) =>
-    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_branch", repo_id, branch, opts),
+  gitPushBranch: (repo_id: string, branch: string, opts: { remote?: string; set_upstream?: boolean } = {}, expectedTip?: string) =>
+    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_branch", repo_id, branch, opts, expectedTip),
 
   gitFetchAll: (repo_id: string) =>
     call<{ status: number; stdout: string; stderr: string }>("git_fetch_all", { repo_id }),
@@ -1890,10 +1892,10 @@ export const rpc = {
     repo_id: string,
     opts: { title: string; body: string; head: string; base: string; draft: boolean },
   ) =>
-    call<{ number: number; url: string }>("forge_create_pr", {
+    call<{ pr: { number: number; url: string } }>("forge_create_pr", {
       repo_id,
       ...opts,
-    }),
+    }).then(result => result.pr),
 
   forgeListChecks: (repo_id: string, sha: string) =>
     call<{ checks: CiCheck[] }>("forge_list_checks", { repo_id, sha }),

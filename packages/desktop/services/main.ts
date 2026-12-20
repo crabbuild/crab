@@ -44,7 +44,7 @@ import { registerSshIpcHandlers } from "./ssh-ipc";
 import { RemoteTerminalManager } from "./ssh-terminal";
 import { PortForwardManager } from "./ssh-port-forward";
 import { SshDatabase } from "./ssh-database";
-import { checkRemoval, compareStorage, selectedPatch, reviewCheckout, worktreeStates } from "./terminal-worktrees";
+import { checkRemoval, compareStorage, previewIntegration, selectedPatch, reviewCheckout, worktreeStates } from "./terminal-worktrees";
 import { parseRepoId } from "./ssh-types";
 import { RpcRouter } from "./ssh-router";
 import { getProviderRegistry } from "./provider-registry";
@@ -444,6 +444,8 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     return root;
   }
   ipcMain.handle("crab:term-worktrees", async (_, repoId: string) => worktreeStates(await checkout(repoId), activePaths));
+  ipcMain.handle("crab:term-integration", async (_, repoId: string, target: string, source: string, pick: boolean) =>
+    previewIntegration(await checkout(repoId), target, source, pick));
   ipcMain.handle("crab:term-storage", async (_, repoId: string, file: string) => compareStorage(await checkout(repoId), file));
   ipcMain.handle("crab:term-patch", async (_, repoId: string, selection: Parameters<typeof selectedPatch>[1], apply?: Parameters<typeof selectedPatch>[2]) =>
     selectedPatch(await checkout(repoId), selection, apply));

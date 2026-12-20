@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { checkRemoval, compareStorage, selectedPatch, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
+import { checkRemoval, compareStorage, previewIntegration, selectedPatch, reviewCheckout, worktreeStates } from "../services/terminal-worktrees";
 
 let root: string, tree: string;
 const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -65,7 +65,7 @@ it("reports the actual pointer sizes for staged and unstaged edits without fetch
   git("-C", tree, "add", "image", "model");
   writeFileSync(path.join(tree, "image"), lfs + "34\n");
   const result = await reviewCheckout(tree);
-  expect(result.working).toEqual([{ path: "image", kind: "lfs", size: 34 }, { path: "model", kind: "crab", size: 123456789 }]);
+  expect(result.working).toEqual([{ path: "image", kind: "lfs", size: 34, hash }, { path: "model", kind: "crab", size: 123456789, hash }]);
 });
 
 it("permits only pristine native review seeds and preserves other ignored Desktop data", async () => {
@@ -132,4 +132,26 @@ it("diagnoses large Git blobs and pointer replacements without reading or hydrat
     { path: "asset", message: "Large Git blob · check LFS/Xet tracking", committed: true },
     { path: "bad pointer", message: "Malformed Crab/Xet pointer", committed: true },
   ]);
+});
+
+it("previews only the picked commit against a diverged destination and predicts conflicts without changing the index", async () => {
+  function commit(dir: string, file: string, value: string) {
+    writeFileSync(path.join(dir, file), value);
+    git("-C", dir, "add", file);
+    git("-C", dir, "commit", "-qm", file);
+    return git("-C", dir, "rev-parse", "HEAD");
+  }
+  commit(tree, "earlier", "first");
+  const tip = commit(tree, "picked", "second");
+  const target = commit(root, "other", "third");
+  const pick = await previewIntegration(root, target, tip, true);
+  expect(pick.paths).toEqual(["picked"]);
+  expect(pick.patch).toContain("+second");
+  expect((await previewIntegration(root, target, tip, false)).paths).toEqual(["earlier", "picked"]);
+  git("cherry-pick", tip);
+  expect(git("write-tree")).toBe(pick.tree);
+  const moved = commit(root, "earlier", "conflict");
+  await expect(previewIntegration(root, moved, tip, false)).rejects.toThrow(/conflicts.*earlier/);
+  expect(git("status", "--porcelain")).toBe("");
+  expect(git("rev-parse", "HEAD")).toBe(moved);
 });

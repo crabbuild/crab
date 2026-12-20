@@ -68,7 +68,7 @@ it("matches Claude Code messaging failures to their Bash tool IDs", () => {
   failed("m");
   stream.feed('{"type":"result","result":"fallback"}\n');
   stream.finish(0);
-  expect(stream.result).toMatchObject({ messagingFailed: true, exitCode: 0, report: "fallback" });
+  expect(stream.result).toMatchObject({ messagingFailed: true, messageFailure: "send", exitCode: 0, report: "fallback" });
 });
 
 it("accepts only the final OpenCode step and never an intermediate tool explanation", () => {

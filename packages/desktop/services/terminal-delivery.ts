@@ -1,4 +1,22 @@
+export const deliveryFailures = {
+  receive: "Inbox check failed. Inspect the last receipt before resuming.",
+  send: "Report delivery failed. Check the final answer before requesting another report.",
+  ask: "Question failed. Resume to clarify what was needed.",
+  ack: "Acknowledgement failed. Check the answer before resuming.",
+  mailbox: "Mailbox unavailable. Inspect the last receipt before resuming.",
+  full: "Parent inbox full. Read pending reports before resuming.",
+  interrupted: "Exited before retrieving a message. Review it before resending.",
+  unanswered: "Exited with an open question. Resume with clarification.",
+  unacknowledged: "Answer not acknowledged. Check delivery before resuming.",
+};
+
+export type DeliveryFailure = keyof typeof deliveryFailures;
+export function deliveryFailure(value: unknown): DeliveryFailure | undefined {
+  return typeof value === "string" && Object.hasOwn(deliveryFailures, value) ? value as DeliveryFailure : undefined;
+}
+
 export interface Delivery {
+  acknowledgedAt?: number;
   id: string;
   queuedAt: number;
   receivedAt?: number;
@@ -32,6 +50,8 @@ export class DeliveryQueue {
     const q = this.status.question;
     if (!q || q.id !== id || !q.receivedAt) throw new Error("Retrieve this answer before acknowledging it");
     q.acknowledgedAt ??= Date.now();
+    const receipt = this.status.deliveries.find(entry => entry.questionId === id);
+    if (receipt) receipt.acknowledgedAt = q.acknowledgedAt;
     return { questionId: id, acknowledgedAt: q.acknowledgedAt };
   }
 

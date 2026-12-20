@@ -108,8 +108,11 @@ const object = (properties, optional = {}) => ({ type: "object", properties: { .
 const list = items => ({ type: "array", items });
 const number = { type: "number" };
 const question = object({ id: string, text: string, askedAt: number }, { answeredAt: number, receivedAt: number, acknowledgedAt: number });
+const messageFailure = choice("ask", "receive", "ack", "send", "mailbox", "full", "interrupted", "unanswered", "unacknowledged");
+const report = object({ reviewerId: string, agent: string, startedAt: number, base: string, head: string, scope: string,
+  status: choice("Outdated", "Pending", "Reported", "Incomplete") }, { file: string });
 const run = object({ runId: string, name: string, agent: string, cwd: string, state: choice("running", "exited", "interrupted") },
-  { branch: string, base: string, tip: string, exitCode: number, reported: boolean, activity: string, question, delegatedBy: string, role: string });
+  { branch: string, base: string, tip: string, exitCode: number, reported: boolean, activity: string, messagingFailed: boolean, messageFailure, question, delegatedBy: string, role: string });
 const message = object({ from: string, text: string }, { questionId: string, runId: string });
 const checks = object({ status: string, checks: list(object({ path: string, status: string })) });
 const opened = object({ opened: string });
@@ -122,7 +125,7 @@ const results = {
   ask: question, reply: object({ queued: boolean, questionId: string }), ack: object({ questionId: string, acknowledgedAt: number }),
   steer: object({ accepted: boolean }), send: object({ queued: boolean }), receive: list(message),
   messages: object({ queued: number, received: number, replied: number, deliveries: list(object({ id: string, queuedAt: number },
-    { questionId: string, receivedAt: number })) }, { question }),
+    { questionId: string, receivedAt: number, acknowledgedAt: number, state: choice("queued", "received", "acknowledged", "interrupted") })) }, { question, messagingFailed: boolean, messageFailure }),
   "follow-up": object({ draft: boolean, saved: boolean }), "follow-up.clear": object({ draft: boolean }),
   list: list(run), history: list(run), tree: object({ parent: string, children: list(run) }),
   attention: list(object({ runId: string, reason: string })), read: object({ name: string, lines: list({ type: "string" }) }),
@@ -130,7 +133,8 @@ const results = {
   events: object({ cursor: string, reset: boolean, events: list(object({ type: string, runId: string })) },
     { snapshot: object({ children: list(run), reports: list(message) }) }),
   stop: object({ stopping: string }), focus: opened, peek: opened, "worktree.open": opened,
-  review: { anyOf: [opened, object({ runId: string, readiness: string, checks, files: number, storage: { type: "object" } })] },
+  review: { anyOf: [opened, object({ runId: string, readiness: string, checks, files: number, storage: { type: "object" }, openFindings: number },
+    { review: { ...report, properties: { ...report.properties, reports: list(report) }, required: [...report.required, "reports"] } })] },
   changes: { anyOf: [object({ runId: string, working: list(object({ path: string })), committed: list(object({ path: string })) }),
     object({ git: number, lfs: number, crab: number, unknown: number, truncated: boolean })] },
   diff: { anyOf: [object({ paths: list(object({ path: string })) }), object({ path: string }, { patch: { type: "string" }, truncated: boolean, kind: string })] },

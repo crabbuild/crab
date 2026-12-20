@@ -170,7 +170,7 @@ Select **Open task** in an alert or use **Terminal options** to find tasks needi
 
 For background tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
 
-**Messaging failed** means a messaging operation failed or the helper exited with unread parent messages. Check `messages audit` and the helper output. A final answer may still be available. The `messagingFailed` flag appears in status and delivery counts, and `wait --attention` surfaces the failure.
+**Messaging failed** means a messaging operation failed, a message went unread or a question was left unanswered or unacknowledged at exit. Check `messages audit` and the helper output. A final answer may still be available. The `messagingFailed` flag appears in status and delivery counts, and `wait --attention` surfaces the failure.
 
 Closing a helper tab leaves unread replies in the parent inbox. Use **Agent runs → Mark read**, `receive` or a single-run `wait` to acknowledge them. Opening the list or waiting on a group leaves them unread.
 
@@ -180,7 +180,9 @@ Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. 
 
 Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Hover over a task or focus it with Tab to show **Peek** and **Review**. Use **Peek** to inspect output, queue a message from the parent or pin the terminal in a split. Escape closes the preview. The message count shows unread reports. Viewing a completed task clears **New** without reading its reports. The branch row shows commits and the number of local changes captured at exit. Select the indicator to review current changes.
 
-In the owning terminal, **Peek** shows when a message was queued or retrieved and when the agent replied. **Undelivered** means the agent exited before retrieving the message. **Interrupted** means delivery could not be verified. Use **Resume** to review and confirm a follow-up for a finished isolated conversation. Outgoing text stays in memory and is unavailable after restart.
+Open **Peek** in the owning terminal to check delivery. **Retrieved** means the agent read its inbox. **Acknowledged** means it confirmed receipt of an answer. Neither proves the work was done.
+
+For an interrupted delivery, **Review and resend** opens the last unread message for editing. **Recover** asks the agent to confirm what it received. Check the output and approve a follow-up only if needed. Desktop never resends automatically. Outgoing text stays in memory and is unavailable after restart.
 
 | Shortcut on macOS | Action |
 | --- | --- |
@@ -203,6 +205,8 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 
 **Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 
+Expand **Review findings** to see structured issues and suggestions from current reviewers. Select a path and line to open the diff. Findings on visible new lines appear inline. Choose **Ask to fix** to edit a follow-up, or **Resolve**, **Dismiss** or **Reopen** to track a decision. Findings and decisions stay in the current Desktop session. Plain text reports remain in the inbox.
+
 #### Keep a task running across restarts
 
 Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. When closing a parent tab, select **Keep durable tasks running in a new local terminal** to transfer durable tasks and their reports. Otherwise confirming closes the tasks. Closing the entire pane has no transfer option. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
@@ -223,13 +227,17 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 1. Open **Agent runs → Changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
-3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Desktop checks the evidence again after confirmation. These actions include committed work only. Resolve any conflicts in Git before proceeding.
+3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. The confirmation shows check status, reviewer scope, overlaps and storage counts for the task. Expand **Resulting changes** to see the predicted diff against the destination. A cherry-pick previews only the chosen single-parent commit. Desktop blocks predicted conflicts and rechecks the tree, branch tips and evidence after confirmation. Resolve conflicts in Git.
+
+To publish instead, choose **Create PR**. Review the base, title and editable draft. It includes committed changes, checks, storage notes and reviewer status. Check the text for sensitive details. Desktop includes content verification results from this review for committed pointers. It omits agent conversations and finding text. **Push and create** requires a separate push confirmation. If PR creation fails after the push, the branch remains on origin.
 
 Choose **Run checks** to run a saved workflow against the finished worktree. Review the commands first. **Refresh changes** rechecks the checkout and workflow status. A moved revision, edited input or incomplete snapshot invalidates a pass. Desktop retains up to 32 local check records across restarts. A pass requires the checkout, workflow definition and stage freshness to match again. Logs stay in memory.
 
 For a failed check, select the parent and ask the original provider to fix it. Review the proposed follow-up and remove sensitive output before confirming. This resumes the task’s original session.
 
 **Inspect storage** lists changed tracking rules, malformed pointers, potential pointer replacements and Git blobs of at least 10 MiB. A hydrated local file can be intentional. Review the path or use **Ask agent to fix**. Diagnostics use bounded local reads without downloading file content.
+
+Expand **Verify large files** to see detected pointers and their total unique size. **Verify content** can download that data. Desktop reads each distinct object once per check, verifies size and SHA-256 (LFS) or BLAKE3 (Crab/Xet), and leaves working files unchanged. Cached or staged data can satisfy a check. A verified result proves access to matching bytes. Remote replication requires a separate check. Missing content, integrity failures and unavailable storage require investigation. Cancel or close the review to stop.
 
 The summary separates process exit from agent claims. Line counts cover commits. Storage counts cover up to 64 changed paths and report logical pointer sizes, with unknowns shown separately. Desktop compares Git index identities and fingerprints small local files up to 1 MiB each and 8 MiB per snapshot. Large files, unreadable paths and incomplete snapshots can leave changes unverified.
 

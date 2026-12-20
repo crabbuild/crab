@@ -1,6 +1,8 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +11,7 @@ import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
 for (const live of [false, true]) test(`durable terminal reports and exact conversation resume with ${live ? "installed Codex and Claude" : "fixture CLIs"}`, async () => {
   test.skip(process.platform === "win32" || (live && process.env.CRAB_LIVE_AGENTS !== "1"), "Requires POSIX and opt-in for provider use");
-  test.setTimeout(live ? 480_000 : 180_000);
+  test.setTimeout(live ? 600_000 : 360_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-run-"));
   const repo = path.join(root, "repo");
   const home = path.join(root, "home");
@@ -24,6 +26,8 @@ for (const live of [false, true]) test(`durable terminal reports and exact conve
   git("config", "user.email", "test@example.invalid");
   git("config", "user.name", "Test");
   git("config", "commit.gpgsign", "false");
+  // This fixture runs the filter directly without Crab's repository setup.
+  writeFileSync(path.join(repo, ".git/info/exclude"), "/.crab/staging/\n");
   writeFileSync(path.join(repo, "marker.txt"), "parent");
   const lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "b".repeat(64) + "\nsize 4096\n";
   writeFileSync(path.join(repo, "image.dat"), lfs);
@@ -95,6 +99,13 @@ echo '${report("ready-" + words[index])}'
       const confirm = page.getByRole("alertdialog").getByRole("button", { name: "Confirm" });
       await expect.poll(async () => existsSync(file) && readFileSync(file, "utf8").length > 0 || await confirm.isVisible(), { timeout: 15000 }).toBe(true);
       if (await confirm.isVisible()) {
+        if (/^(merge|cherry-pick) /.test(args)) {
+          const dialog = page.getByRole("alertdialog");
+          await dialog.getByText(/Resulting changes/).click();
+          await expect(dialog.locator("pre")).toContainText(args.startsWith("merge ") ? "codex.txt" : "claude.txt");
+          if (args.startsWith("cherry-pick ")) await expect(dialog.locator("pre")).not.toContainText("codex.txt");
+          await dialog.screenshot({ path: test.info().outputPath(args.split(" ")[0] + "-preview.png") });
+        }
         if (args.startsWith("merge ")) {
           await expect(page.getByRole("alertdialog")).toContainText("Checks stale");
           await expect(page.getByRole("alertdialog")).toContainText("LFS");
@@ -166,7 +177,7 @@ echo '${report("ready-" + words[index])}'
       console.log("Recovered agent states", await page.locator("[data-program-state]").evaluateAll(rows => rows.map(row => row.getAttribute("data-program-state"))));
       for (const { durableId } of jobs) {
         const result = await page.evaluate(([id, root]) => window.crab.termAgentResult(id, root, true), [durableId, repo]);
-        console.log("Recovered result", result?.exitCode, result?.messagingFailed, result?.mail?.received);
+        console.log("Recovered result", result?.exitCode, result?.messagingFailed, result?.messageFailure, result?.mail?.received);
       }
       throw error;
     });
@@ -297,8 +308,24 @@ echo '${report("ready-" + words[index])}'
       expect.objectContaining({ path: "weights.bin", message: "Malformed Crab/Xet pointer" }),
       expect.objectContaining({ path: ".gitattributes", message: "Review tracking rules" }),
     ]));
+    const driver = "'" + path.join(resources, "agent", "crab").replaceAll("'", "'\\''") + "' filter-process";
+    const tracked = ["verified.lfs", "verified.crab"];
+    const linked = jobs[0].cwd;
+    writeFileSync(path.join(linked, ".gitattributes"), "*.bin -filter\nverified.lfs filter=lfs -text\nverified.crab filter=crab -text\n");
+    for (const file of tracked) writeFileSync(path.join(linked, file), Buffer.alloc(2 * 1024 * 1024, 51));
+    git("-C", linked, "-c", "filter.crab.process=" + driver, "-c", "filter.lfs.process=" + driver,
+      "-c", "filter.crab.required=true", "-c", "filter.lfs.required=true", "add", "--", ...tracked);
+    writeFileSync(path.join(linked, "invalid.lfs"), lfs.replace("4096", "0"));
+    const pointers = tracked.map(file => git("-C", linked, "show", ":" + file) + "\n");
+    for (const [index, file] of tracked.entries()) writeFileSync(path.join(linked, file), pointers[index]);
     await command("review task0");
     const storage = page.getByRole("dialog", { name: /task0/ });
+    await storage.getByText(/Verify large files/).click();
+    await storage.getByRole("button", { name: "Verify content" }).click();
+    await expect(storage.getByText("Available · verified", { exact: true })).toHaveCount(2, { timeout: 45000 });
+    await expect(storage.getByText("Integrity failure", { exact: true })).toBeVisible();
+    await storage.screenshot({ path: test.info().outputPath("verified-storage.png") });
+    for (const [index, file] of tracked.entries()) expect(readFileSync(path.join(linked, file), "utf8")).toBe(pointers[index]);
     await storage.getByText(/Inspect storage ·/).click();
     await expect(storage).toContainText("Malformed Crab/Xet pointer");
     await storage.screenshot({ path: test.info().outputPath("storage-warning.png") });
@@ -308,6 +335,8 @@ echo '${report("ready-" + words[index])}'
     await expect(followUp.getByRole("textbox")).toBeFocused();
     await page.keyboard.press("Escape");
     git("-C", jobs[0].cwd, "restore", "image.dat", "weights.bin");
+    git("-C", linked, "restore", "--staged", "--", ...tracked);
+    for (const file of [...tracked, "invalid.lfs"]) rmSync(path.join(linked, file));
     rmSync(path.join(jobs[0].cwd, ".gitattributes"));
     {
       const failing = { ...build, cmd: { argv: ["node", "-e", "console.error('fixture-failure');process.exit(1)"] } };
@@ -327,6 +356,8 @@ echo '${report("ready-" + words[index])}'
       await expect(confirm).toContainText(sessions[0]);
       await expect(confirm).toContainText("stage build");
       await confirm.getByRole("button", { name: "Confirm" }).click();
+      // Confirmation closes before the resumed task replaces its exited tab.
+      await expect.poll(async () => (await command("status task0")).tasks?.length, { timeout: 60000 }).toBe(3);
       const reply = await command("wait task0 --timeout 35");
       expect(reply.text).toBe(live ? "acknowledged" : "recalled-" + words[0]);
       expect((await command("status task0")).session).toEqual(sessions[0]);
@@ -344,6 +375,53 @@ echo '${report("ready-" + words[index])}'
     await command("review " + jobs[0].runId);
     const review = page.getByRole("dialog", { name: /task0/ });
     await expect(review).toContainText("Checks passed");
+    // Keep both the Git push and the forge publication on this machine.
+    const remote = path.join(root, "origin.git");
+    git("init", "--bare", remote);
+    const posts: unknown[] = [];
+    const forge = createServer(async (request, response) => {
+      response.setHeader("content-type", "application/json");
+      if (request.method !== "POST" || !request.url?.endsWith("/pulls")) return response.end("[]");
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const pr = JSON.parse(body);
+      posts.push(pr);
+      response.end(JSON.stringify({ ...pr, number: 53, state: "open", html_url: "https://example.invalid/pull/53",
+        created_at: "", updated_at: "", head: { ref: pr.head }, base: { ref: pr.base } }));
+    });
+    forge.listen(0, "127.0.0.1");
+    await once(forge, "listening");
+    try {
+      const address = forge.address();
+      if (!address || typeof address === "string") throw new Error("Local forge unavailable");
+      const url = "http://127.0.0.1:" + address.port;
+      git("remote", "add", "origin", url + "/team/repo.git");
+      git("remote", "set-url", "--push", "origin", remote);
+      const config = path.join(repo, ".crab", "desktop", "settings.json");
+      writeFileSync(config, JSON.stringify({ forge_provider: "github", forge_owner: "team", forge_name: "repo", forge_base_url: url, forge_token: "local-fixture" }));
+      await review.getByRole("button", { name: "Create PR" }).click();
+      const draft = page.getByRole("dialog", { name: "Create Pull Request" });
+      await expect(draft.locator("#pr-body")).toHaveValue(/Workflow checks · passed/);
+      await expect(draft.locator("#pr-body")).not.toHaveValue(new RegExp(words.join("|")));
+      await draft.locator("#pr-title").fill("Verified change");
+      await draft.screenshot({ path: test.info().outputPath("pr-draft.png") });
+      const publish = draft.getByRole("button", { name: "Push and create" });
+      await publish.click();
+      const approval = page.getByRole("alertdialog");
+      await expect(approval).toContainText("Push to origin/");
+      await approval.getByRole("button", { name: "Cancel" }).click();
+      await expect(publish).toBeEnabled();
+      expect(git("-C", remote, "branch", "--list")).toBe("");
+      expect(posts).toHaveLength(0);
+      await publish.click();
+      await approval.getByRole("button", { name: "Confirm" }).click();
+      await expect(review).toContainText("Pull request #53 created", { timeout: 20000 });
+      const branch = git("-C", jobs[0].cwd, "branch", "--show-current");
+      expect(git("-C", remote, "rev-parse", branch)).toBe(commit.sha);
+      expect(posts).toMatchObject([{ title: "Verified change", head: branch, base: "main", draft: true }]);
+      rmSync(config);
+      git("remote", "remove", "origin");
+    } finally { forge.close(); }
     const runChecks = review.getByRole("button", { name: "Run checks" });
     await expect(runChecks).toBeEnabled();
     if (!live) {

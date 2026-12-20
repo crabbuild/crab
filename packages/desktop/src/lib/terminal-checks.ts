@@ -96,7 +96,7 @@ export async function runWithEvidence(id: string, cwd: string | undefined, defin
 export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./terminal-runs").runChanges>>["changes"],
   checks?: Awaited<ReturnType<typeof checkResults>>,
   review?: Awaited<ReturnType<typeof import("./terminal-runs").reviewEvidence>>,
-  task?: { state: string; activity?: keyof typeof programLabels }) {
+  task?: { state: string; activity?: keyof typeof programLabels }, openFindings = 0) {
   if (task?.state === "running") return programLabels[task.activity ?? "working"];
   if (changes.summary.exitCode === undefined) return "Exit unverified";
   if (changes.shared) return "Shared checkout";
@@ -113,6 +113,7 @@ export function reviewReadiness(changes: Awaited<ReturnType<typeof import("./ter
   if (checks?.checks.some(check => check.status === "failed")) return "Checks failed";
   if (checks?.status === "running") return "Checks running";
   if (checks?.status === "stale") return "Recheck workflow";
+  if (openFindings) return "Review findings";
   if (review?.status === "Outdated" || review?.status === "Incomplete") return "Request re-review";
   if (review?.status === "Pending") return "Review pending";
   if (changes.working.length) return "Review local edits";

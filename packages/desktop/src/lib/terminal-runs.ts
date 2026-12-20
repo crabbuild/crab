@@ -1,3 +1,4 @@
+import { deliveryFailure, type DeliveryFailure } from "../../services/terminal-delivery";
 import { isProvider, validSession, type Provider } from "../../services/terminal-providers";
 import { requestConfirmation } from "./application-dialogs";
 import { fileDiffCancellable, rpc, type RepoHandle } from "../ipc";
@@ -45,6 +46,7 @@ export interface AgentRun {
   exitCode?: number;
   reported: boolean;
   messagingFailed?: boolean;
+  messageFailure?: DeliveryFailure;
 }
 
 export async function fingerprint(value: string) {
@@ -99,7 +101,7 @@ export function readRuns(value: unknown): AgentRun[] {
       (link.file === undefined || typeof link.file === "string" && !!link.file && link.file.length <= 4096) &&
       (link.patch === undefined || link.file && typeof link.patch === "string" && /^[a-f0-9]{64}$/.test(link.patch))
       ? { runId: link.runId, base: link.base, head: link.head, file: link.file, patch: link.patch } : undefined;
-    runs.push({ reviewOf,
+    runs.push({ reviewOf, messageFailure: deliveryFailure(item.messageFailure),
       delegatedBy: typeof item.delegatedBy === "string" && /^@[a-f0-9-]{36}$/.test(item.delegatedBy) ? item.delegatedBy : undefined,
       role: typeof item.role === "string" && Object.hasOwn(roles, item.role) ? item.role : undefined,
       originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
@@ -126,26 +128,71 @@ export async function verifyRun(repoId: string, run: AgentRun, trees?: Awaited<R
 
 export function reviewTask(run: AgentRun, file?: string, committed = true) {
   const change = committed ? "commits " + run.base + ".." + run.tip : "the working patch against HEAD";
-  return "Review " + change + (file ? " for path " + JSON.stringify(file) : "") + ". Report concrete findings without editing.";
+  return "Review " + change + (file ? " for path " + JSON.stringify(file) : "") + ". Do not edit. Return only JSON " +
+    '{"findings":[{"path":"relative/file","line":1,"severity":"issue","message":"What to fix"}]}. ' +
+    "Use new file line numbers, issue or suggestion, at most 10 findings. Return an empty list if clean.";
+}
+
+export interface Finding {
+  path: string;
+  line: number;
+  severity: "issue" | "suggestion";
+  message: string;
+  state: "open" | "resolved" | "dismissed";
+}
+
+// Reviewer prose and transcripts stay in the mailbox. Only a deliberately
+// structured response can annotate a diff, and never supply an approval.
+export function parseFindings(text: string, file?: string): Finding[] {
+  let body: unknown;
+  try { body = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")); } catch { return []; }
+  if (!body || typeof body !== "object" || !("findings" in body) || !Array.isArray(body.findings)) return [];
+  return body.findings.slice(0, 10).flatMap((row: unknown) => {
+    if (!row || typeof row !== "object") return [];
+    const { path, line, severity, message } = row as Partial<Finding>;
+    if (!path || typeof path !== "string" || path.length > 512 || (file && file !== path) ||
+        path.split("/").some(part => !part || part === "." || part === "..") || /[\\\p{Cc}\p{Bidi_Control}]/u.test(path) ||
+        !line || !Number.isSafeInteger(line) || line < 1 || line > 100000000 ||
+        (severity !== "issue" && severity !== "suggestion") || typeof message !== "string" ||
+        !message.trim() || message.length > 400 || /[\p{Cc}\p{Bidi_Control}]/u.test(message)) return [];
+    return [{ path, line, severity, message, state: "open" as const }];
+  });
 }
 
 // A report belongs to the exact scope handed off, never to later edits or
 // the whole branch when only one file was selected. It is not an approval.
 export async function reviewEvidence(id: string, run: AgentRun, current: string | undefined, runs: (AgentRun & { state?: string })[]) {
-  const reviewer = runs.filter(other => other.reviewOf?.runId === run.runId)
-    .sort((a, b) => b.startedAt - a.startedAt)[0];
-  const link = reviewer?.reviewOf;
-  if (!link) return;
-  const { head, base, file, patch } = link;
-  let matches = current === head && run.tip === head;
-  if (matches && patch) {
-    const text = await window.crab.termPatch(id, { head, staged: false, file }).catch(() => undefined);
-    matches = !!text && await fingerprint(text) === patch;
+  const linked = runs.filter(other => other.reviewOf?.runId === run.runId)
+    .sort((a, b) => b.startedAt - a.startedAt);
+  if (!linked.length) return;
+  const reports = [];
+  for (const reviewer of linked) {
+    const link = reviewer.reviewOf!;
+    const { head, base, file, patch } = link;
+    let matches = current === head && run.tip === head;
+    if (matches && patch) {
+      const text = await window.crab.termPatch(id, { head, staged: false, file }).catch(() => undefined);
+      matches = !!text && await fingerprint(text) === patch;
+    }
+    const scope = patch ? "Working patch" : file ? "Committed file" : base === run.base ? "Commits" : "Commit range";
+    const status = !matches ? "Outdated" : reviewer.exitCode === undefined && reviewer.state !== "interrupted" ? "Pending" :
+      runOutcome(reviewer) === "done" ? "Reported" : "Incomplete";
+    reports.push({ reviewerId: reviewer.runId, agent: reviewer.agent, startedAt: reviewer.startedAt, base, head, file, scope, status });
   }
-  const scope = patch ? "Working patch" : file ? "Committed file" : base === run.base ? "Commits" : "Commit range";
-  const status = !matches ? "Outdated" : reviewer.exitCode === undefined && reviewer.state !== "interrupted" ? "Pending" :
-    runOutcome(reviewer) === "done" ? "Reported" : "Incomplete";
-  return { reviewerId: reviewer.runId, agent: reviewer.agent, startedAt: reviewer.startedAt, base, head, file, scope, status };
+  return { ...reports[0], reports };
+}
+
+export function currentFindings(review: Awaited<ReturnType<typeof reviewEvidence>>,
+  changes: Pick<Awaited<ReturnType<typeof runChanges>>["changes"], "committed" | "working">,
+  lookup: (id: string, startedAt: number) => Finding[] | undefined) {
+  const rows = review?.reports.flatMap(report => {
+    const items = lookup(report.reviewerId, report.startedAt);
+    const committed = report.scope !== "Working patch";
+    const paths = committed ? changes.committed : changes.working;
+    return report.status !== "Reported" ? [] : (items ?? []).filter(item => paths?.some(file => file.path === item.path))
+      .map(item => ({ item, report, committed }));
+  }) ?? [];
+  return { rows, open: rows.filter(row => row.item.state === "open").length };
 }
 
 // A review owns a separate native handle only for an isolated worktree.
@@ -226,7 +273,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       storage, agent: run.agent, exitCode: run.exitCode, reported: run.reported, messagingFailed: run.messagingFailed };
     const merged = !!(retain && run.tip && run.tip !== run.base && current === run.tip && !entries.length &&
       (await window.crab.termWorktrees(repoId)).some(tree => tree.path === run.cwd && tree.branch === run.branch && tree.head === current && tree.merged));
-    const changes = { summary, warnings: review?.warnings ?? [], merged, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
+    const changes = { summary, pointers: review?.pointers ?? [], warnings: review?.warnings ?? [], merged, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
       staged: entries.filter(e => e.code !== "??" && e.code[0] !== " "),
       unstaged: entries.filter(e => e.code !== "??" && e.code[1] !== " "),
       untracked: entries.filter(e => e.code === "??"), runId: run.runId, cwd: run.cwd, branch: run.branch, shared: !run.branch,
@@ -311,15 +358,18 @@ export async function integrateRun(repoId: string, root: string, run: AgentRun, 
     return { head, target: target.branch, base: target.head };
   };
   const before = await inspect();
-  const summary = action === "discard" ? undefined : await evidence();
+  const preview = () => window.crab.termIntegration(repoId, before.base, sha ?? before.head, action === "cherry-pick");
+  const integration = action === "discard" ? undefined : await preview();
+  const summary = integration && await evidence();
   const question = action === "discard"
     ? "Remove the clean worktree at " + run.cwd + "? Git keeps branch " + run.branch + "."
-    : `${action === "merge" ? "Merge" : "Cherry-pick"} ${sha ?? before.head} from ${run.branch} into ${before.target} at ${root}?\nOnly committed changes will be included.`;
-  if (!active() || !await requestConfirmation(question + (summary ? "\n\n" + summary.text : ""), signal)) throw new Error("Operation cancelled");
+    : `${action === "merge" ? "Merge" : "Cherry-pick"} ${sha ?? before.head} from ${run.branch} into ${before.target} at ${root}?\nOnly committed changes will be included.\nNo conflicts predicted at ${before.base.slice(0, 10)}${run.base !== before.base ? " · Destination differs from task base" : ""}.`;
+  if (!active() || !await requestConfirmation(question + (summary ? "\n\n" + summary.text : ""), signal, undefined, integration)) throw new Error("Operation cancelled");
   // A terminal or another editor may have switched branches while the user read the prompt.
   if (summary && (await evidence()).identity !== summary.identity) {
     throw new Error("Review evidence changed. Inspect the task again.");
   }
+  if (integration && (await preview()).tree !== integration.tree) throw new Error("Integration result changed. Review again.");
   const after = await inspect();
   if (!active() || signal.aborted || before.head !== after.head || before.base !== after.base || before.target !== after.target) {
     throw new Error("Checkout changed or terminal inactive. Review the changes again.");

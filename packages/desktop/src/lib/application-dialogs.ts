@@ -8,6 +8,7 @@ export interface ApplicationDialog {
   initialValue: string;
   checkbox?: { label: string; changed: (checked: boolean) => void };
   preview?: GitPreview;
+  integration?: Awaited<ReturnType<typeof window.crab.termIntegration>>;
   resolve: (result: DialogResult) => void;
 }
 
@@ -59,7 +60,7 @@ export function requestPrompt(
   });
 }
 
-export function requestConfirmation(message: string, option?: GitPreview | AbortSignal, checkbox?: ApplicationDialog["checkbox"]): Promise<boolean> {
+export function requestConfirmation(message: string, option?: GitPreview | AbortSignal, checkbox?: ApplicationDialog["checkbox"], integration?: ApplicationDialog["integration"]): Promise<boolean> {
   const signal = option instanceof AbortSignal ? option : undefined;
   const preview = option instanceof AbortSignal ? undefined : option;
   return new Promise((resolve) => {
@@ -76,6 +77,7 @@ export function requestConfirmation(message: string, option?: GitPreview | Abort
       kind: "confirm",
       checkbox,
       preview,
+      integration,
       message,
       initialValue: "",
       resolve: result => {

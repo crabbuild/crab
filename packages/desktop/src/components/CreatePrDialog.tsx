@@ -19,6 +19,7 @@ import { IssueSuggestions } from "./IssueSuggestions";
 interface Props {
   repoId: string;
   branchName: string;
+  review?: { body: string; publish: () => Promise<void> };
   /** All local branch names for the base branch selector. */
   localBranches: string[];
   onSuccess: (pr: { number: number; url: string }) => void;
@@ -33,13 +34,14 @@ export function CreatePrDialog({
   repoId,
   branchName,
   localBranches,
+  review,
   onSuccess,
   onCancel,
 }: Props) {
   const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
+  const [body, setBody] = useState(review?.body ?? "");
   const [base, setBase] = useState("main");
-  const [draft, setDraft] = useState(false);
+  const [draft, setDraft] = useState(!!review);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,6 +52,7 @@ export function CreatePrDialog({
   useEffect(() => {
     let cancelled = false;
 
+    const initial = review?.body ?? "";
     async function prefill() {
       try {
         // Get latest commit subject for the branch
@@ -82,7 +85,7 @@ export function CreatePrDialog({
         }
 
         if (!cancelled && templateText) {
-          setBody(templateText);
+          setBody(initial ? initial + "\n\n" + templateText : templateText);
         }
 
         // Determine default base branch — prefer "main", then "master",
@@ -106,13 +109,14 @@ export function CreatePrDialog({
 
     prefill();
     return () => { cancelled = true; };
-  }, [repoId, branchName, localBranches]);
+  }, [repoId, branchName, localBranches, review]);
 
   const handleSubmit = useCallback(async () => {
     if (!title.trim()) return;
     setSubmitting(true);
     setError(null);
     try {
+      if (review) await review.publish();
       const result = await rpc.forgeCreatePr(repoId, {
         title: title.trim(),
         body,
@@ -126,7 +130,7 @@ export function CreatePrDialog({
     } finally {
       setSubmitting(false);
     }
-  }, [repoId, title, body, branchName, base, draft, onSuccess]);
+  }, [repoId, title, body, branchName, base, draft, onSuccess, review]);
 
   // Close on Escape
 
@@ -134,9 +138,7 @@ export function CreatePrDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) {
-          onCancel();
-    }
+        if (!open && !submitting) onCancel();
       }}
     >
       <DialogContent
@@ -156,6 +158,7 @@ export function CreatePrDialog({
             size="compact"
             type="button"
             className="rounded p-1 text-muted-foreground hover:bg-background hover:text-foreground"
+            disabled={submitting}
             onClick={onCancel}
             aria-label="Close"
           >
@@ -266,6 +269,7 @@ export function CreatePrDialog({
                 </div>
               </div>
 
+              {review && <p className="text-xs text-muted-foreground">Confirm the push to origin separately. The branch stays published if PR creation fails.</p>}
               {/* Draft toggle */}
               <label className="flex items-center gap-2 text-xs text-foreground">
                 <Checkbox
@@ -311,7 +315,7 @@ export function CreatePrDialog({
                 <Loader2 size={12} className="animate-spin" /> Creating…
               </span>
             ) : (
-              "Create"
+              review ? "Push and create" : "Create"
             )}
           </Button>
         </div>

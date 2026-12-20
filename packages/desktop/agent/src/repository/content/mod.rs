@@ -679,6 +679,29 @@ impl FileSource {
         }
     }
 
+    pub(crate) async fn verify_pointer(&self, kind: &str, hash: &str, size: u64) -> Result<()> {
+        let (actual_kind, actual_hash) = match self.source.as_ref() {
+            Source::Pointer {
+                identity: Identity::Blake3(value),
+                ..
+            } => ("crab", value),
+            Source::Pointer {
+                identity: Identity::Sha256(value),
+                ..
+            } => ("lfs", value),
+            _ => return Err(changed()),
+        };
+        if kind != actual_kind
+            || size != self.size
+            || hash != crab_git::lfs_pointer::hex_encode(actual_hash)
+        {
+            return Err(changed());
+        }
+        // Use the same complete digest as hydration, without publishing bytes
+        // to the worktree or passing file content through renderer IPC.
+        self.write_ranges(&mut tokio::io::sink()).await
+    }
+
     async fn write_ranges(&self, output: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let mut digest = match self.source.as_ref() {
             Source::Pointer { identity, .. } => Some((*identity, identity.hasher())),

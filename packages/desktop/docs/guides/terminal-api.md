@@ -52,11 +52,15 @@ Use these JSON requests with `crab agent api`. Each line is a separate call. Rep
 - `review.handoff` uses the same confirmation as **Ask**. For `committed` use an optional changed path. For `working` choose one tracked text patch up to 64 KiB. Stage new files first. Review summaries distinguish a stale reviewer report from a current one. Integration always requires a separate decision.
 - `retry` takes `target`, a fresh `task` and an optional replacement `model`. Read any pending report first. Desktop verifies the failed run’s worktree, branch, commit and local files before and after approval. Partial or changed snapshots require manual review. The retry starts without prior conversation.
 
+A summary includes the latest reviewer and a list in `review.reports` when reviews exist. `openFindings` counts unresolved findings on changed paths from current reports. A zero count can also mean the reviewer returned prose or the session ended. Treat reports as evidence only.
+
 ## Questions and steering
 
 1. A helper calls `ask` with `text`. Save the returned `id`. One question may be open per helper. A question wakes the parent and leaves the final report pending.
 2. The parent reads `messages` or `wait` with `target` and replies with `reply` using `target`, `questionId` and `text`. The user can also choose **Answer** in **Peek**.
 3. The helper calls `receive` and then `ack` with the answer’s `questionId`. Check `question.acknowledgedAt` for acknowledgement. Retrieval alone sets `receivedAt`. Unanswered or unacknowledged questions at exit flag a messaging failure.
+
+Check `messages.deliveries[].state` for `queued`, `received`, `acknowledged` or `interrupted`. When `messagingFailed` is set, `messageFailure` identifies the failed operation (`ask`, `receive`, `ack`, `send`), mailbox problem (`mailbox`, `full`) or exit condition (`interrupted`, `unanswered`, `unacknowledged`). Inspect receipts and any final answer before requesting a follow-up.
 
 For a running Pi task, `steer` takes `target` and `text`. After confirmation, the [Pi extension](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) submits the instruction to Pi’s native steering queue. Acceptance confirms submission only. If no receipt arrives, inspect output before retrying. Other providers use cooperative messages or a confirmed follow-up after exit.
 

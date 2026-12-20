@@ -22,6 +22,7 @@ export const ALLOWED_METHODS = new Set([
   "activity_file_transfers_recover",
   "read_text",
   "read_bytes",
+  "verify_pointer",
   "read_range",
   "preview_parquet",
   "preview_safetensors",

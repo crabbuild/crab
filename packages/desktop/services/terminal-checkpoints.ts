@@ -1,3 +1,4 @@
+import { deliveryFailure } from "./terminal-delivery";
 import { validSession } from "./terminal-providers";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -51,7 +52,7 @@ async function fingerprint(cwd: string, files: CheckoutSnapshot["files"], workin
 
 // The SDK stat defaults to the committed version. Reuse bounded local
 // reads during review for modified or newly staged pointer files.
-export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs" | "content"; size: number; malformed?: boolean };
+export type WorkingFile = { path: string; kind: "git" | "crab" | "lfs" | "content"; size: number; hash?: string; malformed?: boolean };
 export function pointerMetadata(data: Buffer) {
   if (data.length <= 4096) {
     const lines = data.toString("utf8").split(/\r?\n/);
@@ -66,8 +67,8 @@ export function pointerMetadata(data: Buffer) {
 }
 
 function workingSize(data: Buffer): Omit<WorkingFile, "path"> {
-  const { kind, size, valid } = pointerMetadata(data);
-  return valid === false ? { kind, size, malformed: true } : { kind, size };
+  const { kind, size, valid, hash } = pointerMetadata(data);
+  return valid === false ? { kind, size, malformed: true } : { kind, size, hash };
 }
 
 // Capture HEAD and the two status columns in the same Git invocation.
@@ -106,7 +107,7 @@ export function saveResult(root: string, session: string, result: AgentResult, k
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const { exitCode, snapshot } = result;
-    const data = { session: result.session, exitCode, messagingFailed: result.messagingFailed, snapshot, report: keepReport ? result.report : undefined };
+    const data = { session: result.session, exitCode, messageFailure: result.messageFailure, messagingFailed: result.messagingFailed, snapshot, report: keepReport ? result.report : undefined };
     writeFileSync(file + ".tmp", JSON.stringify(data), { mode: 0o600 });
     renameSync(file + ".tmp", file);
     const entries = readdirSync(dir).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
@@ -121,7 +122,7 @@ export function saveResult(root: string, session: string, result: AgentResult, k
 
 export function readResult(root: string, session: string): AgentResult | null {
   try {
-    const { session: id, snapshot, exitCode, messagingFailed, report } = JSON.parse(readFileSync(checkpoint(root, session), "utf8"));
+    const { session: id, snapshot, exitCode, messagingFailed, messageFailure, report } = JSON.parse(readFileSync(checkpoint(root, session), "utf8"));
     if ((id !== undefined && !validSession(id)) ||
         (exitCode !== undefined && !Number.isInteger(exitCode)) ||
         (report !== undefined && (typeof report !== "string" || report.length > 4096)) ||
@@ -129,7 +130,7 @@ export function readResult(root: string, session: string): AgentResult | null {
           !Array.isArray(snapshot.files) || snapshot.files.length > 256 ||
           !snapshot.files.every((file: CheckoutSnapshot["files"][number]) =>
             typeof file?.path === "string" && typeof file.code === "string")))) throw new Error("Invalid agent checkpoint");
-    return { session: id, snapshot, exitCode, messagingFailed: messagingFailed === true || undefined, report, output: report ?? "", recovered: true };
+    return { session: id, snapshot, exitCode, messageFailure: deliveryFailure(messageFailure), messagingFailed: messagingFailed === true || undefined, report, output: report ?? "", recovered: true };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;

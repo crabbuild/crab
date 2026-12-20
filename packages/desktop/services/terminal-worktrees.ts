@@ -12,6 +12,41 @@ async function git(cwd: string, ...args: string[]) {
   return stdout;
 }
 
+// Model Git's result without touching the parent index. A cherry-pick
+// replays only the delta from the picked commit's own parent.
+export async function previewIntegration(root: string, target: string, source: string, pick: boolean) {
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+  if (!oid.test(target) || !oid.test(source)) throw new Error("Invalid revision");
+  const args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"];
+  if (pick) {
+    const parent = (await git(root, "show", "-s", "--format=%P", source)).trim();
+    if (!oid.test(parent)) throw new Error("Select a commit with one parent for cherry-pick");
+    args.push("--merge-base=" + parent);
+  }
+  const output = await git(root, ...args, target, source).catch(error => {
+    if (error.code !== 1) throw error;
+    const paths = String(error.stdout).split("\0").slice(1).filter(Boolean);
+    throw new Error("Predicted conflicts. Review in Git before integrating. " + paths.slice(0, 8).join(", "));
+  });
+  const tree = output.split("\0")[0].trim();
+  if (!oid.test(tree)) throw new Error("Cannot verify integration tree");
+  const diff = ["-c", "core.bigFileThreshold=1m", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"];
+  const stats = await git(root, ...diff, "--numstat", "-z", target, tree, "--");
+  let added = 0, deleted = 0;
+  const paths = stats.split("\0").filter(Boolean).map(row => {
+    const [plus, minus] = row.split("\t");
+    if (plus !== "-") { added += Number(plus); deleted += Number(minus); }
+    return row.slice(plus.length + minus.length + 2);
+  });
+  if (pick && !paths.length) throw new Error("This commit has no remaining changes to apply");
+  const patch = await git(root, ...diff, target, tree, "--").catch(error => {
+    if (error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+    return null;
+  });
+  return { tree, files: paths.length, added, deleted, patch: patch?.slice(0, 262144),
+    truncated: patch === null || patch.length > 262144, paths: paths.slice(0, 256) };
+}
+
 export interface RemovalTarget { head: string; branch: string; target: string; }
 
 export async function worktreeStates(root: string, terminals: () => Promise<string[]>) {
@@ -84,21 +119,33 @@ async function revisionFiles(root: string, rev: string, paths: string[]) {
       throw new Error("Cannot verify pointer metadata");
     }
     const info = pointerMetadata(stdout.subarray(start, start + size));
-    if (info.kind !== "git") files.set(path, { path, kind: info.kind, size: info.size, malformed: !info.valid });
+    if (info.kind !== "git") files.set(path, { path, kind: info.kind, size: info.size, hash: info.hash, malformed: !info.valid });
     offset = start + size + 1;
   }
   return files;
 }
 
+export interface ReviewPointer {
+  path: string;
+  rev?: string;
+  kind: "lfs" | "crab";
+  hash: string;
+  size: number;
+}
+
 async function storageWarnings(root: string, base: string, head: string, committed: string[], working: WorkingFile[],
   snapshot: NonNullable<Awaited<ReturnType<typeof checkoutSnapshot>>>) {
   const paths = [...new Set([...committed, ...snapshot.files.map(file => file.path)])].slice(0, 64);
+  const pointers: ReviewPointer[] = [];
   const warnings: { path: string; message: string; committed: boolean }[] = [];
   const [before, after] = await Promise.all([base, head].map(rev => revisionFiles(root, rev, paths)));
   function inspect(path: string, old: WorkingFile | undefined, next: WorkingFile | undefined, committed: boolean) {
     const warn = (message: string) => warnings.push({ path, message, committed });
     if (path.split("/").at(-1) === ".gitattributes") warn("Review tracking rules");
     if (!next) return;
+    if (next.hash && (next.kind === "lfs" || next.kind === "crab")) {
+      pointers.push({ path, rev: committed ? head : undefined, kind: next.kind, hash: next.hash, size: next.size });
+    }
     if (next.malformed) warn("Malformed " + (next.kind === "lfs" ? "LFS" : "Crab/Xet") + " pointer");
     else if (next.kind === "git" || next.kind === "content") {
       if (old && old.kind !== "git") warn(committed ? "Pointer replaced by Git content" : "Pointer now has local content · verify hydration");
@@ -114,7 +161,7 @@ async function storageWarnings(root: string, base: string, head: string, committ
       inspect(path, after.get(path), file, false);
     }
   }
-  return warnings;
+  return { warnings, pointers };
 }
 
 export async function reviewCheckout(root: string, base?: string, head?: string) {
@@ -134,9 +181,9 @@ export async function reviewCheckout(root: string, base?: string, head?: string)
       else { added += Number(plus); deleted += Number(minus); }
     }
   }
-  const warnings = base && head ? await storageWarnings(root, base, head, committed, working, snapshot)
-    : [];
-  return { snapshot, working, added, deleted, binary, warnings };
+  const storage = base && head ? await storageWarnings(root, base, head, committed, working, snapshot)
+    : { warnings: [], pointers: [] };
+  return { snapshot, working, added, deleted, binary, ...storage };
 }
 
 function localPath(file: string) {

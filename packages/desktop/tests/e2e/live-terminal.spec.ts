@@ -9,7 +9,7 @@ import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
 test("installed agent CLIs report from separate background worktrees", async () => {
   test.skip(process.env.CRAB_LIVE_AGENTS !== "1" || process.platform === "win32", "Uses signed-in local CLI accounts and provider quota");
-  test.setTimeout(300_000);
+  test.setTimeout(480_000);
   const model = process.env.CRAB_TEST_CODEX_MODEL;
   if (model && !/^[\w.-]+$/.test(model)) throw new Error("Invalid test model");
   const root = mkdtempSync(path.join(tmpdir(), "crab-live-"));
@@ -103,8 +103,8 @@ test("installed agent CLIs report from separate background worktrees", async () 
     for (const job of jobs) {
       const tab = page.locator("[data-tab-id]").filter({ hasText: job.name });
       if (await tab.locator("[data-program-state]").textContent() !== "Done") {
-        const { received, queued, replied } = JSON.parse(await run(cli + "messages " + job.name));
-        console.log(job.name, { received, queued, replied });
+        const { received, queued, replied, messageFailure, question } = JSON.parse(await run(cli + "messages " + job.name));
+        console.log(job.name, { received, queued, replied, messageFailure, acknowledged: !!question?.acknowledgedAt });
       }
       await expect(tab.locator("[data-program-state]"), job.name).toHaveText("Done");
     }
@@ -125,6 +125,7 @@ test("installed agent CLIs report from separate background worktrees", async () 
     const preview = page.getByRole("dialog", { name: /check-codex/ });
     await expect(preview.getByRole("button", { name: "Pin in split" })).toBeVisible();
     await expect(preview).toContainText("Retrieved");
+    await expect(preview).toContainText("Acknowledged");
     await expect(preview).toContainText("Replied");
     await expect(preview.getByRole("button", { name: "Resume with message" })).toBeVisible();
     await page.keyboard.press("Escape");
@@ -149,7 +150,7 @@ test("installed agent CLIs report from separate background worktrees", async () 
       console.log(job.name, "exit", status.exitCode);
       expect.soft(JSON.parse(await run(cli + "messages " + job.name))).toMatchObject({
         queued: 0, received: 1, replied: 1, question: { acknowledgedAt: expect.any(Number) },
-        deliveries: [{ id: expect.any(String), receivedAt: expect.any(Number) }],
+        deliveries: [{ id: expect.any(String), receivedAt: expect.any(Number), state: "acknowledged", acknowledgedAt: expect.any(Number) }],
         lastQueuedAt: expect.any(Number), lastReceivedAt: expect.any(Number), lastRepliedAt: expect.any(Number),
       });
       expect.soft(status).toMatchObject({ exitCode: 0, reported: true });
@@ -165,7 +166,8 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await firstReview.getByText("marker.txt", { exact: true }).first().click();
     await firstReview.getByRole("button", { name: /Ask Claude Code to review file/ }).click();
     const handoff = page.getByRole("dialog", { name: /Review check-codex with claude/ });
-    await handoff.getByRole("textbox").fill("Read marker.txt. Return only its contents in your final answer. Do not send a separate report or edit files.");
+    await expect(handoff.getByRole("textbox")).toHaveValue(/findings/);
+    await handoff.getByRole("textbox").fill('Read marker.txt. Return only JSON {"findings":[{"path":"marker.txt","line":1,"severity":"issue","message":"WORD"}]} replacing WORD with the exact file contents (trim whitespace). Do not send a separate report or edit files.');
     await handoff.getByRole("button", { name: "OK" }).click();
     const confirm = page.getByRole("alertdialog");
     await expect(confirm).toContainText("+" + selectedWord);
@@ -178,7 +180,21 @@ test("installed agent CLIs report from separate background worktrees", async () 
     expect(handed.agent).toBe("claude");
     expect(handed.cwd).not.toBe(jobs[0].cwd);
     expect(existsSync(path.join(handed.cwd, "unrelated"))).toBe(false);
-    expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ text: selectedWord }]);
+    expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ text: expect.stringContaining(selectedWord) }]);
+    expect(JSON.parse(await run(cli + "review check-codex --summary")).openFindings).toBe(1);
+    await run(cli + "review check-codex");
+    await expect(firstReview).toContainText("Review findings · 1 open");
+    await firstReview.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await expect(firstReview).toContainText("Review findings · 0 open");
+    await firstReview.getByRole("button", { name: /dismissed · Reopen/ }).click();
+    await firstReview.getByRole("button", { name: "marker.txt:1" }).click();
+    await expect(firstReview.locator("diffs-container")).toContainText(selectedWord);
+    await expect(firstReview.locator("diffs-container").getByRole("button", { name: "Ask to fix" })).toBeVisible();
+    await firstReview.screenshot({ path: test.info().outputPath("inline-review.png") });
+    await firstReview.getByRole("button", { name: "Resolve", exact: true }).click();
+    await expect(firstReview).toContainText("Review findings · 0 open");
+    await page.keyboard.press("Escape");
+    expect(JSON.parse(await run(cli + "review check-codex --summary")).openFindings).toBe(0);
     const provenance = async () => JSON.parse(await run(cli + "review check-codex --summary")).review;
     expect(await provenance()).toMatchObject({ reviewerId: handed.runId, agent: "claude", status: "Reported", scope: "Working patch", file: "marker.txt" });
     writeFileSync(path.join(jobs[0].cwd, "marker.txt"), "different patch\n");
@@ -231,6 +247,20 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await expect(helper).toHaveCount(0);
     expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ runId: expect.stringMatching(/^@/), text: staged }]);
     expect(readFileSync(path.join(repo, "marker.txt"), "utf8")).toBe("unstaged");
+    await run(cli + "run --bg --name paused claude 'Exercise interrupted delivery. Run crab agent ask parent \"Which check?\" once. Finish immediately with the word paused without waiting for an answer or editing files.'", true);
+    const paused = tabs.filter({ hasText: "paused" });
+    await expect(paused.locator('[data-program-state="messagingFailed"]')).toBeVisible({ timeout: 90000 });
+    expect(JSON.parse(await run(cli + "messages paused"))).toMatchObject({ messagingFailed: true, messageFailure: "unanswered" });
+    await run(cli + "peek paused");
+    const interrupted = page.getByRole("dialog", { name: /paused/ });
+    await expect(interrupted).toContainText("Exited with an open question");
+    await interrupted.screenshot({ path: test.info().outputPath("delivery-recovery.png") });
+    await interrupted.getByRole("button", { name: "Resume with message" }).click();
+    const recover = page.getByRole("dialog", { name: /Follow-up for paused/ });
+    await expect(recover.getByRole("textbox")).toHaveValue(/Do not repeat completed actions/);
+    await page.keyboard.press("Escape");
+    await expect(recover).toBeHidden();
+    expect(JSON.parse(await run(cli + "status paused")).state).toBe("exited");
     await toggle.click();
     await rail.getByRole("button", { name: "Peek at check-claude" }).click();
     await page.getByRole("button", { name: "Pin in split" }).click();
