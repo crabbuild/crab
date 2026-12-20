@@ -949,7 +949,9 @@ exit 1
     await page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Terminal", exact: true }).click();
     const terminal = page.locator("textarea[aria-label='Terminal input']:visible").first();
     async function command(args: string, result: string) {
+      await expect(page.getByRole("dialog")).toHaveCount(0);
       await terminal.focus();
+      await expect(terminal).toBeFocused();
       await page.keyboard.type("crab terminal " + args + " > " + result + " 2>err || cp err " + result);
       await page.keyboard.press("Enter");
     }
@@ -1007,6 +1009,8 @@ exit 1
       expect(Math.min(target!.width, target!.height)).toBeGreaterThanOrEqual(24);
     }
     await page.screenshot({ path: test.info().outputPath("navigator.png") });
+    await peekTask.focus();
+    await expect(peekTask.locator("..")).toHaveCSS("opacity", "1");
     await rail.screenshot({ path: test.info().outputPath("task-actions.png") });
     await peekTask.click();
     await expect(page.getByRole("button", { name: "Pin in split" })).toBeVisible();
@@ -1014,6 +1018,7 @@ exit 1
     await reviewTask.click();
     await expect(page.getByRole("dialog", { name: /audit/ })).toContainText("Checks unverified");
     await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog", { name: /audit/ })).toBeHidden();
     await command("peek audit", "peek");
     expect(await read("peek")).toEqual({ opened: job.runId });
     await expect(page.getByRole("dialog", { name: /audit/ })).toContainText("Pin in split");
@@ -1048,6 +1053,19 @@ exit 1
     await expect(review.locator("diffs-container")).toContainText("Inspect");
     await review.getByText("added", { exact: true }).click();
     await expect(review.locator("diffs-container")).toContainText("new version");
+    const details = review.getByText("Run details", { exact: true });
+    await expect(review.getByText(job.cwd, { exact: true })).toBeHidden();
+    await details.click();
+    await expect(review.getByText(job.cwd, { exact: true })).toBeVisible();
+    await details.click();
+    await review.screenshot({ path: test.info().outputPath("task-diff.png") });
+    await page.setViewportSize({ width: 840, height: 620 });
+    await expect.poll(() => review.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    const revisions = review.locator("code[title]").filter({ hasText: /^[0-9a-f]{8}$/ });
+    await expect(revisions).toHaveCount(2);
+    await expect(revisions.first()).toHaveAttribute("title", git("rev-parse", "HEAD").trim());
+    await review.screenshot({ path: test.info().outputPath("task-diff-narrow.png") });
+    await page.setViewportSize({ width: 1280, height: 820 });
     await review.getByRole("button", { name: "Close", exact: true }).click();
     await command("send audit 'finish now'", "sent");
     expect(await read("sent")).toEqual({ queued: true });

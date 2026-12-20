@@ -169,9 +169,9 @@ Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. 
 
 #### Find tasks
 
-Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Select **Peek** to inspect output, queue a message from the parent or pin the existing terminal in a split. Escape closes the preview. **New** clears on viewing the completed task. Its report stays unread. The branch row shows commits and the number of local changes captured at exit. Select the indicator to review current changes.
+Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Hover over a task or focus it with Tab to show **Peek** and **Review**. Use **Peek** to inspect output, queue a message from the parent or pin the terminal in a split. Escape closes the preview. The message count shows unread reports. Viewing a completed task clears **New** without reading its reports. The branch row shows commits and the number of local changes captured at exit. Select the indicator to review current changes.
 
-In the owning terminal, **Peek** shows when a message was queued or retrieved and when the agent replied. **Undelivered** means the agent exited before retrieving the message. **Interrupted** means delivery could not be verified. Use **Resume with message** to review and confirm a follow-up for a finished isolated conversation. Outgoing text stays in memory and is unavailable after restart.
+In the owning terminal, **Peek** shows when a message was queued or retrieved and when the agent replied. **Undelivered** means the agent exited before retrieving the message. **Interrupted** means delivery could not be verified. Use **Resume** to review and confirm a follow-up for a finished isolated conversation. Outgoing text stays in memory and is unavailable after restart.
 
 | Shortcut on macOS | Action |
 | --- | --- |
@@ -190,7 +190,7 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 
 **Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
 
-**Changes** checks readiness on demand. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
 
 **Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 

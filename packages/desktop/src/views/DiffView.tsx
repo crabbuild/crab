@@ -50,6 +50,12 @@ interface Props {
   onAddComment?: (line: number, body: string) => void;
 }
 
+function revisionLabel(ref: string) {
+  return /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(ref)
+    ? <code title={ref} aria-label={ref}>{ref.slice(0, 8)}</code>
+    : ref;
+}
+
 function DiffHeader({
   action,
   path,
@@ -106,8 +112,8 @@ function DiffHeader({
           </Select>
         ) : base || head ? (
           <>
-            {base ?? (head ? "Empty tree" : "HEAD")} …{" "}
-            {head ?? "(working tree)"}
+            {revisionLabel(base ?? (head ? "Empty tree" : "HEAD"))} …{" "}
+            {revisionLabel(head ?? "(working tree)")}
           </>
         ) : (
           "Working tree vs HEAD"

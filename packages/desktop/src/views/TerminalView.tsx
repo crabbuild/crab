@@ -2677,7 +2677,7 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           <div
             role="group"
             aria-label="Terminal layout"
-            className="flex items-center gap-1"
+            className="flex items-center gap-1 border-l border-border pl-1.5"
           >
             <Button
               variant="ghost"
@@ -2745,14 +2745,16 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
               <ArrowLeft /><span className="truncate">Back to {taskReturn.name}</span>
             </Button>
           )}
-          {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
-            aria-label="Toggle agent navigator" title="Find task (⌘⇧F) · Agent navigator (⌘⇧K) · Next alert (⌘⇧J) · Parent / sibling (⌘⇧↑ / ↓)"
-            onClick={() => setNavigatorOpen(open => !open)}><ListTree /></Button>}
           {(hasHelpers || helpers.history.length > 0 || unreadReports > 0) && (
-            <Button size="xs" variant="ghost" onClick={() => setRunReview(null)}>
-              <Network aria-hidden="true" />Agent runs
-              {unreadReports > 0 && <span className="text-info">{unreadReports} unread</span>}
-            </Button>
+            <div role="group" aria-label="Agent tools" className="flex items-center gap-1 border-x border-border px-1.5">
+              {tasks.length > 0 && <Button size="icon-xs" variant="ghost" aria-pressed={navigatorOpen}
+                className="aria-pressed:bg-accent" aria-label="Toggle agent navigator" title="Agent navigator (⌘⇧K)"
+                onClick={() => setNavigatorOpen(open => !open)}><ListTree /></Button>}
+              <Button size="xs" variant="ghost" title="Find agent runs (⌘⇧F)" onClick={() => setRunReview(null)}>
+                <Network aria-hidden="true" />Agent runs
+                {unreadReports > 0 && <span className="font-semibold tabular-nums text-info">{unreadReports}<span className="sr-only"> unread</span></span>}
+              </Button>
+            </div>
           )}
           <Button
             variant="ghost"

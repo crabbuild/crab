@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, ChevronRight, Eye, FileDiff, GitBranch, History, Network, Terminal } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge,
+  History, ListChecks, MessageSquare, Network, Play, RefreshCw, Search, SendToBack, Terminal, Trash2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import type { LeafTab } from "../lib/terminal-split-tree";
+import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { failurePrompt } from "../lib/terminal-context";
@@ -92,15 +94,18 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
                 <span className="truncate">{run.name}</span>
               </Button>
             ) : <strong className="truncate pl-2">{run.name}</strong>}
-            <span className="shrink-0 text-muted-foreground">{agent}{open && run.state === "exited" && !run.seen && " · New"}</span>
-            {open && run.unread > 0 && <span className="text-info">{run.unread} unread</span>}
+            <span className="shrink-0 text-muted-foreground">{agent}</span>
+            {run.durableId && <span title="Durable"><SendToBack size={14} /><span className="sr-only">Durable</span></span>}
+            {open && (run.unread > 0 ? <span className="flex items-center gap-1 text-info"><MessageSquare size={13} />{run.unread} unread</span>
+              : run.state === "exited" && !run.seen && <span className="text-info">New</span>)}
           </div>
           <div className={cn("flex items-center", (!open || !run.branch) && "pl-2")}>
             <Branch run={run} onVisit={onVisit} />
           </div>
-          <p className="pl-2 text-muted-foreground">{run.durableId ? "Durable" : "App session"}
-            {(run.rebound || !open) && run.parentLabel && (run.rebound ? " · Reassigned from " : " · Parent ") + run.parentLabel}</p>
-          {!open && <p className="mt-1 pl-2 text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>}
+          {(!open || run.rebound) && <p className="mt-1 truncate pl-2 text-muted-foreground">
+            {run.parentLabel && (run.rebound ? "Reassigned from " : "Parent ") + run.parentLabel + " · "}
+            {new Date(run.startedAt).toLocaleString()}
+          </p>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <span title={new Date(run.startedAt).toLocaleString()} className={cn("mr-2 inline-flex items-center gap-1.5",
@@ -125,7 +130,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
             <Button size="xs" variant="outline" disabled={!canContinue}
               aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
           )}
-          <Button size="xs" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)} variant="outline"><FileDiff />Changes</Button>
+          <Button size="xs" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)} variant="ghost"><FileDiff />Changes</Button>
         </div>
       </li>
     );
@@ -134,23 +139,32 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent aria-describedby={undefined} className={selected
-        ? "flex h-[80vh] max-w-[90vw] flex-col gap-3 p-4" : "max-w-2xl gap-3 p-0"}>
-        <DialogTitle className={cn("truncate pr-8 text-sm", !selected && "flex items-center gap-2 border-b border-border px-6 py-4")}>
-          {!selected && <Network size={15} aria-hidden="true" />}
-          {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
+        ? "flex h-[85vh] max-w-[92vw] flex-col gap-3 p-4" : "max-w-2xl grid-cols-1 gap-3 p-0"}>
+        <DialogTitle className={cn("min-w-0 pr-8 text-sm", !selected && "flex items-center gap-2 border-b border-border px-6 py-4")}>
+          {selected ? <span className="flex items-center gap-2">
+            <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => onSelect(null)}><ArrowLeft />All runs</Button>
+            <span className="truncate">{selected.name}</span>
+            <span className="shrink-0 text-xs font-normal text-muted-foreground">{selected.agent === "codex" ? "Codex" : "Claude Code"}</span>
+            <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs font-normal text-muted-foreground" title={selected.cwd}>
+              <GitBranch size={14} className="shrink-0" /><span className="truncate">{selected.branch ?? "Shared checkout"}</span>
+            </span>
+          </span> : <><Network size={15} aria-hidden="true" />Agent runs</>}
         </DialogTitle>
         {selected ? (
-          <RunReview onContinue={onContinue} onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview onContinue={onContinue} onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} />
         ) : (
           <div className="max-h-[70vh] space-y-3 overflow-auto px-4 pb-4">
-            <input autoFocus type="search" aria-label="Search agent runs" placeholder="Search tasks, branches, parents or agents…"
-              className="h-8 w-full rounded-md border border-input bg-background px-3 text-xs" value={query}
-              onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-                if (event.key !== "Enter" || event.nativeEvent.isComposing || !runs.length) return;
-                const first = runs[0];
-                if ("tabId" in first) onFocus(first.tabId);
-                else onSelect(first);
-              }} />
+            <div className="relative">
+              <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+              <Input autoFocus type="search" aria-label="Search agent runs" placeholder="Find a task, branch or agent…"
+                className="h-9 w-full pl-9" value={query}
+                onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+                  if (event.key !== "Enter" || event.nativeEvent.isComposing || !runs.length) return;
+                  const first = runs[0];
+                  if ("tabId" in first) onFocus(first.tabId);
+                  else onSelect(first);
+                }} />
+            </div>
             {!runs.length && query && <p className="text-xs text-muted-foreground">No matching tasks</p>}
             {tabs.map(tab => {
               const children = runs.filter(run => "tabId" in run && run.ownerTabId === tab.id);
@@ -180,8 +194,8 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
               <h3 className="flex items-center gap-2 px-2 text-xs font-medium text-muted-foreground"><History size={14} />History</h3>
               <ul>{history.map(row)}</ul>
             </section>}
-            {history.length < runs.length && <p className="border-t border-border px-2 pt-3 text-xs text-muted-foreground">
-              {onContinue ? "Select a task to see its output or a branch to open its worktree." : "Select a parent terminal to resume a task or integrate changes."}
+            {!onContinue && history.length < runs.length && <p className="border-t border-border px-2 pt-3 text-xs text-muted-foreground">
+              Select a parent terminal to resume or integrate changes.
             </p>}
           </div>
         )}
@@ -190,7 +204,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   );
 }
 
-function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff, onContinue }: { onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onContinue }: { onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; integrate?: Props["onIntegrate"] }) {
   const peers = useRef(runs);
   peers.current = runs;
   const [latest, setLatest] = useState(false);
@@ -245,89 +259,114 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff, onCon
     return () => { live = false; window.removeEventListener("crab:workflow-progress", update); };
   }, [result, repo.repo_id, run.cwd, canCheck]);
 
+  const task = runs.find(item => item.runId === run.runId);
+  const readiness = task?.state === "running" ? programLabels[task.activity ?? "working"] :
+    result && reviewReadiness(result.changes, checks);
   const canResume = !!(integrate && onContinue && run.session && result && run.tip === result.changes.current);
   const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
   return (
     <>
-      <div className="flex items-center gap-3 text-xs">
-        <Button size="compact" onClick={back}>All runs</Button>
-        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={run.cwd}>{run.cwd}</span>
-        {run.taskBase && run.taskBase !== run.base && (
-          <Button size="compact" variant="outline" onClick={() => setLatest(value => !value)}>
-            {latest ? "Show all tasks" : "Show latest task"}
-          </Button>
-        )}
-        {result && result.changes.current !== result.changes.head && <span>Branch changed since exit. Review in Git → Worktrees.</span>}
-        {latest && <span>Latest task · switch to all tasks to merge</span>}
-        {result && !latest && integrate && result.changes.current === result.changes.head && <>
-          {!!result.changes.commits.length && <Button size="compact" onClick={() => integrate("merge")}>Merge commits</Button>}
-          <Button variant="outline" size="compact" disabled={!!result.changes.working.length}
-            onClick={() => integrate("discard")}>Remove worktree</Button>
-        </>}
-        {result && run.branch && run.tip && run.exitCode !== undefined && result.changes.current === run.tip &&
-          (selection || result.changes.committed.length > 0) &&
-          <Button size="compact" variant="outline" disabled={!onHandoff}
-            title={!onHandoff ? "Select the parent terminal first" : selection?.path ?? "Committed changes only"}
-            onClick={() => onHandoff?.(rangeFor(run, latest), selection?.path, selection?.committed)}>
-            Ask {run.agent === "codex" ? "Claude Code" : "Codex"} to review{selection ? " file" : " commits"}
-          </Button>}
-        <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
+      <div className="max-h-[45%] shrink-0 space-y-2 overflow-y-auto text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-1.5 border-y border-border py-1.5">
+          {readiness && <strong className="mr-1 px-1 font-medium text-foreground">{readiness}</strong>}
+          <Button size="icon-xs" variant="ghost" title="Refresh changes" disabled={!result && !error} onClick={() => refresh(n => n + 1)}><RefreshCw /></Button>
+          {run.taskBase && run.taskBase !== run.base && (
+            <Button size="xs" variant="ghost" onClick={() => setLatest(value => !value)}>
+              {latest ? "Show all tasks" : "Show latest task"}
+            </Button>
+          )}
+          <div className="ml-auto flex flex-wrap items-center gap-1.5 text-foreground">
+            {!!workflows.length && onCheck && integrate && <>
+              {workflows.length > 1 && <select aria-label="Check workflow" className="max-w-44 bg-background"
+                value={file || workflows[0]} onChange={event => setFile(event.target.value)}>
+                {workflows.map(path => <option key={path}>{path}</option>)}
+              </select>}
+              <Button size="xs" variant="ghost" disabled={checks?.status === "running"} onClick={() => {
+                setNotice("");
+                void onCheck(file || workflows[0]).catch(err => setNotice(String(err)));
+              }}><Play />Run checks</Button>
+            </>}
+            {result && run.branch && run.tip && run.exitCode !== undefined && result.changes.current === run.tip &&
+              (selection || result.changes.committed.length > 0) &&
+              <Button size="xs" variant="default"
+                aria-label={`Ask ${run.agent === "codex" ? "Claude Code" : "Codex"} to review ${selection ? "file" : "commits"}`} disabled={!onHandoff}
+                title={!onHandoff ? "Select the parent terminal first" : selection?.path ?? "Committed changes only"}
+                onClick={() => onHandoff?.(rangeFor(run, latest), selection?.path, selection?.committed)}>
+                <MessageSquare />Ask {run.agent === "codex" ? "Claude Code" : "Codex"}
+              </Button>}
+            {result && !latest && integrate && result.changes.current === result.changes.head && <>
+              {!!result.changes.commits.length && <Button size="xs" variant="outline" onClick={() => integrate("merge")}><GitMerge />Merge commits</Button>}
+              <Button variant="ghost" size="icon-xs" title="Remove worktree" disabled={!!result.changes.working.length}
+                onClick={() => integrate("discard")}><Trash2 /></Button>
+            </>}
+          </div>
+        </div>
+        {run.messagingFailed && <p className="text-xs text-destructive">Messaging failed. Review the helper output before using its report.</p>}
+        {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
+        {result && result.changes.current !== result.changes.head && <p className="text-warning">Branch changed since exit. Review in Git → Worktrees.</p>}
+        {latest && <p>Latest task · switch to all tasks to merge</p>}
+        {notice && <p role="alert" className="text-warning">{notice}</p>}
+        {result && <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 [overflow-wrap:anywhere]">
+          {readiness !== "Checks " + checks?.status &&
+            <span className="inline-flex items-center gap-1.5"><ListChecks size={14} />Checks {checks?.status ?? "unverified"}</span>}
+          <span className="tabular-nums">{result.changes.summary.files} {result.changes.summary.files === 1 ? "path" : "paths"}
+            {!!result.changes.commits.length && <span title="Committed lines" className="ml-2">
+              <span className="text-success">+{result.changes.summary.added}</span>
+              <span className="ml-1 text-destructive">−{result.changes.summary.deleted}</span>
+            </span>}
+          </span>
+          {result.changes.changedAfterExit && <span className="inline-flex items-center gap-1.5 text-warning">
+            <CircleAlert size={14} />{result.changes.incomplete ? "Partial snapshot" : "Changed since exit"}
+          </span>}
+          {result.changes.overlaps.map(peer => <span key={peer.branch} className="text-warning">
+            Overlaps {peer.name} ({peer.branch}) on {peer.paths.slice(0, 5).join(", ")}</span>)}
+          {review && <span className={cn("flex flex-wrap items-center gap-x-2 break-all", review.status === "Outdated" && "text-warning")}
+            title={review.reviewerId + " · " + new Date(review.startedAt).toLocaleString()}>
+            {review.agent === "codex" ? "Codex" : "Claude Code"} review · {review.status}
+            <span className="text-muted-foreground">{review.scope} {review.file} · {review.head.slice(0, 8)}</span>
+            {review.status === "Outdated" && onHandoff && run.tip === result.changes.current &&
+              <Button variant="link" size="compact" onClick={() => onHandoff(run, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
+          </span>}
+          {checks?.checks.filter(check => check.status === "failed").map(check => <span key={check.id} title={check.head}>
+            {check.path} · {check.failedStage ?? check.stages.join(", ")} · {check.status}
+            {canResume && check.head === run.tip &&
+              <Button variant="link" size="compact" onClick={() => onContinue?.(run, true, false, failurePrompt(repo.repo_id, check))}>
+                Ask {run.agent === "codex" ? "Codex" : "Claude Code"} to fix
+              </Button>}
+          </span>)}
+          <details className="ml-auto open:ml-0 open:w-full">
+            <summary className="cursor-pointer py-1 hover:text-foreground">Run details</summary>
+            <div className="grid gap-1 rounded-md bg-muted px-3 py-2">
+              <code className="select-text">{run.cwd}</code>
+              <span>{run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
+                {run.reported ? " · Agent report received" : ""} · {run.durableId ? "Durable" : "App session"}</span>
+              {checks?.checks.filter(check => check.status !== "failed").map(check =>
+                <span key={check.id} title={check.head}>{check.path} · {check.stages.join(", ")} · {check.status}</span>)}
+              <span>Committed lines +{result.changes.summary.added} −{result.changes.summary.deleted} · {result.changes.summary.binary} binary</span>
+              <span>Git {result.changes.summary.storage.git} · LFS {result.changes.summary.storage.lfs} · Crab/Xet {result.changes.summary.storage.crab}
+                {" · "}{result.changes.summary.storage.pointerBytes.toLocaleString()} logical pointer bytes
+                {!!result.changes.summary.storage.unknown && " · " + result.changes.summary.storage.unknown + " unknown"}</span>
+              <span>{result.changes.staged.length} staged · {result.changes.unstaged.length} unstaged · {result.changes.untracked.length} untracked</span>
+              {result.changes.changedAfterExit && <span className="text-warning">Checkout changed or exit snapshot incomplete
+                {!!result.changes.changedPaths.length && " · Changed " + result.changes.changedPaths.slice(0, 5).join(", ")}
+                {!!result.changes.uncertain.length && " · Unverified " + result.changes.uncertain.slice(0, 5).join(", ")}</span>}
+              {!!run.tasks?.length && <details className="max-h-24 overflow-auto"><summary>{run.tasks.length} task snapshots</summary>
+                {run.tasks.map(task => <p key={task.time}>{new Date(task.time).toLocaleString()} · {task.start.slice(0, 8)}…{task.end.slice(0, 8)} · {task.files.length}{task.truncated ? "+" : ""} local changes</p>)}
+              </details>}
+            </div>
+          </details>
+          {!!result.changes.warnings.length && <details className="w-full">
+            <summary className="cursor-pointer py-1 text-warning">Inspect storage · {result.changes.warnings.length} warnings</summary>
+            {result.changes.warnings.map(({ path, message, committed }) => <div key={path + committed + message} className="flex flex-wrap items-center gap-x-2">
+              <Button variant="link" size="compact" className="max-w-full break-all" onClick={() => select({ path, committed })}>{path}</Button>
+              <span>{message}</span>
+              {canResume && <Button variant="ghost" size="compact" onClick={() => onContinue?.(run, true, false,
+                ("Check tracking for " + JSON.stringify(path) + " at " + run.tip + ". " + message +
+                ". Fix the tracking issue if needed. Preserve local content. Do not publish or hydrate files.").slice(0, 600))}>Ask agent to fix</Button>}
+            </div>)}
+          </details>}
+        </div>}
       </div>
-      {run.messagingFailed && <p className="text-xs text-destructive">Messaging failed. Review the helper output before using its report.</p>}
-      {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
-      {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-        <strong className="text-foreground">{reviewReadiness(result.changes, checks)}</strong>
-        <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
-          {run.reported ? " · Agent report received" : ""} · Checks {checks?.status ?? "unverified"}</span>
-        {review && <span className={cn("break-all", review.status === "Outdated" && "text-warning")}
-          title={review.reviewerId + " · " + new Date(review.startedAt).toLocaleString()}>
-          {review.agent === "codex" ? "Codex" : "Claude Code"} review · {review.status} · {review.scope} {review.file} at {review.head.slice(0, 8)}
-          {review.status === "Outdated" && onHandoff && run.tip === result.changes.current &&
-            <Button variant="link" size="compact" onClick={() => onHandoff(run, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
-        </span>}
-        {checks?.checks.map(check => <span key={check.id} title={check.head}>
-          {check.path} · {check.failedStage ?? check.stages.join(", ")} · {check.status}
-          {check.status === "failed" && canResume && check.head === run.tip &&
-            <Button variant="link" size="compact" onClick={() => onContinue?.(run, true, false, failurePrompt(repo.repo_id, check))}>
-              Ask {run.agent === "codex" ? "Codex" : "Claude Code"} to fix
-            </Button>}
-        </span>)}
-        {!!workflows.length && onCheck && integrate && <>
-          {workflows.length > 1 && <select aria-label="Check workflow" className="max-w-44 bg-background"
-            value={file || workflows[0]} onChange={event => setFile(event.target.value)}>
-            {workflows.map(path => <option key={path}>{path}</option>)}
-          </select>}
-          <Button size="compact" variant="outline" disabled={checks?.status === "running"} onClick={() => {
-            setNotice("");
-            void onCheck(file || workflows[0]).catch(err => setNotice(String(err)));
-          }}>Run checks</Button>
-        </>}
-        {notice && <span role="alert" className="text-warning">{notice}</span>}
-        <span>{result.changes.summary.files} paths · Committed +{result.changes.summary.added} −{result.changes.summary.deleted}
-          {" · "}{result.changes.summary.binary} binary</span>
-        <span>Git {result.changes.summary.storage.git} · LFS {result.changes.summary.storage.lfs} · Crab/Xet {result.changes.summary.storage.crab}
-          {" · "}{result.changes.summary.storage.pointerBytes.toLocaleString()} logical pointer bytes
-          {!!result.changes.summary.storage.unknown && " · " + result.changes.summary.storage.unknown + " unknown"}</span>
-        {!!result.changes.warnings.length && <details className="max-h-32 basis-full overflow-auto">
-          <summary className="cursor-pointer text-warning">Inspect storage · {result.changes.warnings.length} warnings</summary>
-          {result.changes.warnings.map(({ path, message, committed }) => <div key={path + committed + message} className="flex items-center gap-2">
-            <Button variant="link" size="compact" className="min-w-0 break-all" onClick={() => select({ path, committed })}>{path}</Button>
-            <span>{message}</span>
-            {canResume && <Button variant="ghost" size="compact" onClick={() => onContinue?.(run, true, false,
-              ("Check tracking for " + JSON.stringify(path) + " at " + run.tip + ". " + message +
-              ". Fix the tracking issue if needed. Preserve local content. Do not publish or hydrate files.").slice(0, 600))}>Ask agent to fix</Button>}
-          </div>)}
-        </details>}
-        {result.changes.overlaps.map(peer => <span key={peer.branch} className="text-warning">
-          Overlaps {peer.name} ({peer.branch}) on {peer.paths.slice(0, 5).join(", ")}</span>)}
-        <span>{result.changes.staged.length} staged · {result.changes.unstaged.length} unstaged · {result.changes.untracked.length} untracked</span>
-        {result.changes.changedAfterExit && <span className="text-warning">Checkout differs from exit snapshot or snapshot incomplete
-          {!!result.changes.changedPaths.length && " · Changed " + result.changes.changedPaths.slice(0, 5).join(", ")}
-          {!!result.changes.uncertain.length && " · Unverified " + result.changes.uncertain.slice(0, 5).join(", ")}</span>}
-        {!!run.tasks?.length && <details className="max-h-24 overflow-auto"><summary>{run.tasks.length} task snapshots</summary>
-          {run.tasks.map(task => <p key={task.time}>{new Date(task.time).toLocaleString()} · {task.start.slice(0, 8)}…{task.end.slice(0, 8)} · {task.files.length}{task.truncated ? "+" : ""} local changes</p>)}
-        </details>}
-      </div>}
       {!run.branch && <p className="text-xs text-warning">Shared checkout. Changes can include your edits and work by other agents.</p>}
       {error ? <p role="alert" className="break-words text-xs text-destructive">{error}</p> : !result
         ? <p role="status" className="text-xs">Checking worktree…</p>
@@ -359,8 +398,10 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff, onCon
             <div className="min-w-0 flex-1">
               {selection ? <DiffView key={selection.committed ? "committed:" + selection.path : selection.path} repo={target} contextRepoId={repo.repo_id} path={selection.path}
                 base={selection.committed ? result.changes.base : undefined} head={selection.committed ? result.changes.head : undefined} />
-                : <p className="p-4 text-xs text-muted-foreground">{result.changes.working.length || result.changes.committed.length
-                  ? "Select a file to compare versions." : "No changes in this checkout."}</p>}
+                : <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-xs text-muted-foreground">
+                    <FileDiff size={22} strokeWidth={1.5} />
+                    {result.changes.working.length || result.changes.committed.length ? "Select a file to compare versions." : "No changes in this checkout."}
+                  </div>}
             </div>
           </div>}
     </>
