@@ -2371,8 +2371,7 @@ async fn retried_lost_ref_creation_reply_reconciles_as_committed_success() {
     );
 }
 
-#[tokio::test]
-async fn rejected_ref_head_update_is_commit_uncertain() {
+async fn rejecting_ref_head_router() -> StoreLayout<Store> {
     let inner = Arc::new(InMemory::new());
     let seed_store = Store::new(inner.clone());
     let seed_router = StoreLayout::new(seed_store.clone(), "repositories/test".to_owned());
@@ -2397,7 +2396,35 @@ async fn rejected_ref_head_update_is_commit_uncertain() {
             cap: std::time::Duration::ZERO,
         },
     );
-    let router = StoreLayout::new(fault_store, "repositories/test".to_owned());
+    StoreLayout::new(fault_store, "repositories/test".to_owned())
+}
+
+#[tokio::test]
+async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
+    use crab_coordination::{CoordinationError, PublicationHandoff};
+
+    let router = rejecting_ref_head_router().await;
+    let gate = || PublicationHandoff::acquire(router.store().inner(), router.repo_prefix());
+    gate().await.unwrap().abort().await.unwrap();
+    let pin = PinnedGitRoot::open(router.clone()).await.unwrap().unwrap();
+    let change = transaction(pin.root(), None, &"2".repeat(40));
+    let prepared = prepare_publication(&router, pin.root().clone(), &change, capsule(&change))
+        .await
+        .unwrap();
+    assert!(matches!(
+        pin.publish(prepared).await,
+        Err(WriteError::CapsuleCommitUncertain { .. })
+    ));
+    pin.release().await.unwrap();
+    assert!(matches!(
+        gate().await,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+}
+
+#[tokio::test]
+async fn rejected_ref_head_update_is_commit_uncertain() {
+    let router = rejecting_ref_head_router().await;
     let base = open_root(&router).await.unwrap();
     let transaction = transaction(&base, None, &"2".repeat(40));
 

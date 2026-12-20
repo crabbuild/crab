@@ -6,7 +6,8 @@
 Writer  read open control → claim slot → recheck control
                                           ├─ unchanged → upload
                                           └─ changed   → stop
-Sweep   close control → check all slots → wait for live writers
+Direct  create private pin → check control → capture root → CAS ref → delete pin
+Sweep   close control → check all slots and pins → validate gate
 ```
 
 ## Claim a slot
@@ -78,12 +79,41 @@ ordinary release. Lost conditional-write responses retain the selected slot and
 recognize its already-installed claim without creating another holder/history.
 Malformed state is never deduplicated or repaired by normal admission.
 
+## Direct Git publication
+
+A native, single-ref fast-forward with an exact Git-only delta can use
+[`DirectGitPin`](../src/gc_fence/publication_pin.rs). The writer creates
+an empty, unique `git-<UUIDv7>` object under repository publication pins
+before reading control. This requires consistent create, GET, LIST and
+delete. If a sweep closes first, the writer sees the gate. Otherwise the
+sweep sees the pin or a completed publication. A restore uses the same
+gate, so the writer can rely on the ref epoch captured under its pin.
+
+Pin deletion must leave evidence for a paused GC journal. The first direct
+writer after a destructive sweep conditionally records the sweep epoch as
+`direct_epoch` in control. Writers in the same open interval share that
+value. A sealed plan compares it alongside the slot history and incarnation
+before every delete batch. An absent value means zero. A handoff cannot
+delete data and does not advance the sweep epoch.
+
+A pin authorizes starting the ref CAS for five minutes at most. The writer
+checks elapsed time including preparation. An expired preparation needs
+renewable admission or must stop. An uncertain CAS or process exit leaves
+the pin behind. A gate can retire an abandoned direct pin only after both
+backend and local time place its storage timestamp beyond the lease plus
+24 hours of quarantine. Unknown keys and unresolved Cellar decisions block
+admission indefinitely. Normal completion deletes only the caller's pin.
+
+Upgrade every participating reader of GC control before enabling these
+writers. Older strict decoders reject nonzero `direct_epoch` and older
+sweepers cannot reclaim abandoned direct pins.
+
 ## In-place publication handoff
 
 [Live migration](../../crab-cli/docs/storage.md#hand-off-a-live-repository)
 keeps Git at one physical prefix. Paired writers supply the shared prefix
-first and repository second. Plain Git uses `acquire_git_writer`. Both check
-the active shared prefix after claiming a slot. Shared retention protects
+first and repository second. Plain Git uses `acquire_git_writer` or a
+direct pin. Both check the active shared prefix after claiming admission. Shared retention protects
 a copy without granting publication authority.
 
 [`PublicationHandoff`](../src/gc_fence/handoff.rs) checks the repository slots and pending decisions.
