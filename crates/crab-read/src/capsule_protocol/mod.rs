@@ -4313,6 +4313,30 @@ pub async fn open_ref_view_from_root_for_push(
     push_ref_view(router, snapshot, ref_names, loaded).await
 }
 
+/// Selected heads captured independently of the root under writer admission.
+pub struct PushHeads {
+    names: BTreeSet<String>,
+    heads: Vec<Option<SelectedHead>>,
+}
+
+impl PushHeads {
+    /// Read the target in parallel with the pinned root without interpreting it yet.
+    pub async fn capture(router: &StoreLayout<Store>, name: &str) -> Result<Self> {
+        let names = BTreeSet::from([name.to_owned()]);
+        let heads = load_selected_ref_heads(router, &names).await?;
+        Ok(Self { names, heads })
+    }
+
+    /// Reconcile checkpoint and transaction state against the same pinned origin.
+    pub async fn into_view(
+        self,
+        router: &StoreLayout<Store>,
+        root: crab_metadata::capsule_protocol::RootSnapshot,
+    ) -> Result<CapsuleRefView> {
+        push_ref_view(router, root, &self.names, self.heads).await
+    }
+}
+
 /// Use a confirmed single-ref CAS receipt as the base for the next CAS under
 /// the same live pin. This view cannot prove an up-to-date read or no-op.
 pub async fn push_view_from_receipt(

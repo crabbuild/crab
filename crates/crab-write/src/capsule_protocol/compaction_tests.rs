@@ -343,3 +343,63 @@ async fn byte_pressure_retains_selected_sources_and_preserves_the_newest_leaf() 
     expected.sort();
     assert_eq!(actual, expected);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkout_ring_reuses_only_verified_leaves_and_falls_back_to_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let recent = RecentLeaves {
+        directory: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    let router = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/test".to_owned(),
+    );
+    let mut frontier = Vec::new();
+    let mut expected = Vec::new();
+    let mut newest = None;
+    for position in 1..=STREAM_FAN_IN {
+        let transaction = CapsuleTransaction::new(
+            &"0".repeat(64),
+            vec![CapsuleRefEdit::new(
+                "refs/heads/main",
+                None,
+                Some(format!("{position:040x}")),
+                None,
+            )],
+        )
+        .unwrap();
+        let capsule = Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap();
+        expected.push(capsule.bytes().clone());
+        let run = crate::capsule_protocol::capsule_leaf_run(capsule).unwrap();
+        frontier.push(crate::capsule_protocol::run_pointer(&run).unwrap());
+        if position == STREAM_FAN_IN {
+            newest = Some(run);
+            break;
+        }
+        // Only the two evicted inputs have an origin copy in this fixture.
+        if position <= 2 {
+            router
+                .store()
+                .put(&router.capsule_path(run.hash()), run.bytes().clone())
+                .await
+                .unwrap();
+        }
+        recent.save(position, run).await;
+    }
+    let replacement = newest.as_ref().unwrap();
+    recent.save(STREAM_FAN_IN, replacement.clone()).await;
+    assert_eq!(dir.path().read_dir().unwrap().count(), STREAM_FAN_IN - 1);
+    let damaged = recent.slot(2).unwrap();
+    std::fs::write(damaged, vec![0; frontier[1].size() as usize]).unwrap();
+    let folded = compact_ref_frontier(&router, &mut frontier, newest.as_ref(), &recent)
+        .await
+        .unwrap()
+        .unwrap();
+    let actual = folded
+        .capsules()
+        .iter()
+        .map(|item| item.bytes().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}

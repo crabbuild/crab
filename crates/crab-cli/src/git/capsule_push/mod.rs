@@ -197,7 +197,7 @@ async fn push_in_batches(
 )> {
     // An advertisement obtained before the pin cannot prove a stable ref
     // epoch. Helper pushes and compound transactions retain full validation.
-    let pin = if advertised.is_none()
+    let opened = if advertised.is_none()
         && specs.len() == 1
         && !specs[0].src.is_empty()
         && config.protected_push.is_none()
@@ -205,30 +205,45 @@ async fn push_in_batches(
         && config.mirror_plan_id.is_none()
     {
         check_cancelled(cancel)?;
-        PinnedGitRoot::open(crab_storage::StoreLayout::with_global_prefix(
+        let layout = crab_storage::StoreLayout::with_global_prefix(
             store.as_storage().clone(),
             router.repo_prefix().to_owned(),
             router.global_prefix().to_owned(),
-        ))
-        .await?
+        );
+        let read = crab_read::capsule_protocol::PushHeads::capture(&layout, &specs[0].dst);
+        PinnedGitRoot::open_with(layout.clone(), read)
+            .await?
+            .map(|(pin, heads)| (pin, (layout, heads)))
     } else {
         None
     };
-    let attempt = Box::pin(run_inner(
-        config,
-        pin.as_ref(),
-        false,
-        specs,
-        store,
-        router,
-        advertised,
-        known_refs,
-        hidden_ref_patterns,
-        staging,
-        caching_store,
-        metrics,
-        cancel,
-    ))
+    let (mut pin, captured) = opened.unzip();
+    // Ref decoding and reconciliation can fail after admission. Keep both
+    // inside the cleanup boundary, just like upload and publication.
+    let attempt = async {
+        let advertised = match (captured, &pin) {
+            (Some((layout, heads)), Some(pin)) => {
+                Some(heads?.into_view(&layout, pin.root().clone()).await?)
+            }
+            _ => advertised,
+        };
+        Box::pin(run_inner(
+            config,
+            pin.as_mut(),
+            false,
+            specs,
+            store,
+            router,
+            advertised,
+            known_refs,
+            hidden_ref_patterns,
+            staging,
+            caching_store,
+            metrics,
+            cancel,
+        ))
+        .await
+    }
     .await;
     if let Some(pin) = pin
         && let Err(error) = pin.release().await
@@ -400,7 +415,7 @@ pub(crate) async fn stream_update(
 )]
 async fn run_inner(
     config: &PushConfig,
-    pin: Option<&PinnedGitRoot>,
+    mut pin: Option<&mut PinnedGitRoot>,
     streaming: bool,
     specs: &[PushSpec],
     store: &crate::storage::store::Store,
@@ -433,7 +448,7 @@ async fn run_inner(
     let view = if let Some(view) = advertised {
         view
     } else {
-        let root = match pin {
+        let root = match pin.as_deref() {
             Some(pin) => pin.root().clone(),
             None => crab_write::capsule_protocol::open_root(&layout).await?,
         };
@@ -804,9 +819,14 @@ async fn run_inner(
         pointers = prepared.pointers.len(),
         "prepared capsule-protocol Git payload"
     );
+    // A plain CLI invocation discovers the worktree here. Only explicit
+    // callers set config.git_dir. Streams already retain leaves in memory.
+    if !streaming && let Some(active) = pin.as_deref_mut() {
+        active.cache_leaves_in(&git_dir);
+    }
     // Only an exact, Git-only fast-forward can use repository-only admission.
     // Shared uploads still need renewable protection through hint publication.
-    let pin = pin.filter(|pin| {
+    let pin = pin.as_deref().filter(|pin| {
         prepared.pointers.is_empty()
             && prepared.lfs_delta_empty
             && fast_forward_refs.len() == 1

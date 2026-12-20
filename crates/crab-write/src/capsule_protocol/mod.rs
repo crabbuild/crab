@@ -152,6 +152,16 @@ struct DirectReceipt {
 impl PinnedGitRoot {
     /// Capture only after the pin excludes restores, sweeps and publication handoffs.
     pub async fn open(layout: StoreLayout<Store>) -> Result<Option<Self>> {
+        Ok(Self::open_with(layout, std::future::ready(()))
+            .await?
+            .map(|(pin, ())| pin))
+    }
+
+    /// Overlap an independent ref read with the root read, only after admission.
+    pub async fn open_with<T>(
+        layout: StoreLayout<Store>,
+        capture: impl Future<Output = T>,
+    ) -> Result<Option<(Self, T)>> {
         let Some(pin) = crab_coordination::DirectGitPin::acquire(
             layout.store().inner(),
             layout.repo_prefix(),
@@ -161,20 +171,29 @@ impl PinnedGitRoot {
         else {
             return Ok(None);
         };
-        match open_root(&layout).await {
-            Ok(root) => Ok(Some(Self {
-                pin,
-                layout,
-                root,
-                uncertain: false.into(),
-                receipt: Default::default(),
-                recent: Default::default(),
-            })),
+        let (root, captured) = futures_util::future::join(open_root(&layout), capture).await;
+        match root {
+            Ok(root) => Ok(Some((
+                Self {
+                    pin,
+                    layout,
+                    root,
+                    uncertain: false.into(),
+                    receipt: Default::default(),
+                    recent: Default::default(),
+                },
+                captured,
+            ))),
             Err(error) => {
                 pin.release().await?;
                 Err(error)
             }
         }
+    }
+
+    /// Reuse immutable small runs across one-shot pushes from this checkout.
+    pub fn cache_leaves_in(&mut self, git_dir: &std::path::Path) {
+        self.recent.directory = Some(git_dir.to_owned());
     }
 
     /// Snapshot whose repository and ref epoch remain fixed until release.
@@ -292,7 +311,14 @@ impl PinnedGitRoot {
         if self.uncertain.into_inner() {
             return Ok(());
         }
-        Ok(self.pin.release().await?)
+        let released = self.pin.release().await;
+        if let Some(receipt) = self.receipt.into_inner()
+            && let Some(leaf) = receipt.leaf
+        {
+            let index = receipt.head.visible(&Default::default()).frontier().len();
+            self.recent.save(index, leaf).await;
+        }
+        Ok(released?)
     }
 }
 

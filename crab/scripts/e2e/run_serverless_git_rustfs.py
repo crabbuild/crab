@@ -189,6 +189,17 @@ def round_trip(root, env):
                                 capture_output=True, timeout=20)
         assert result.returncode != 0 and error in result.stderr, target
 
+    # The normal command discovers its own worktree. Exercise a Git-only
+    # successor without an explicit Git directory or a persistent stream.
+    env["HOME"] = str(root / "writer-home")
+    (writer / "note").write_text("ordinary push")
+    run("git", "add", "note", cwd=writer)
+    run("git", "commit", "-m", "Add note", cwd=writer)
+    run("crab", "push", "origin", "main", cwd=writer)
+    assert any((writer / ".git").glob("crab-push-leaf-*"))
+    tip = run("git", "rev-parse", "HEAD", cwd=writer).strip()
+    assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
+
 
 def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None):
     (root / "crab").symlink_to(binary)

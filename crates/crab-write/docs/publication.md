@@ -88,8 +88,15 @@ fold, keyed by exact run hash. Other inputs come from storage. This
 reduces retention writes during bursts at the cost of more individual
 runs for readers between folds.
 
-Every older carry must fit that same
-budget, so small appends do not repeatedly copy large historical runs. Larger
+An ordinary CLI push with a worktree Git directory also uses a 16-way
+early fold. The CLI reads the root and selected head concurrently under
+a fresh pin. Only confirmed immutable leaves enter the checkout cache
+after pin retirement. Each of 15 positions holds up to 64 KiB. A cache
+hit must match the current authenticated pointer, including the full
+digest. Eviction, a concurrent writer or damaged bytes can add an origin
+read. No admission or mutable head survives process exit in this cache.
+
+Every older carry must fit the 1 MiB input budget, so small appends do not repeatedly copy large historical runs. Larger
 inputs retain the ordinary 32-way tier boundaries, accounting for the level of
 early compacted segments instead of waiting for 32 of those segments.
 

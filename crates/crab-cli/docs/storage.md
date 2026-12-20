@@ -99,6 +99,18 @@ commit can delay a switch or collection for up to five minutes plus a
 See [direct Git publication](../../crab-coordination/docs/leases.md#direct-git-publication)
 for the recovery rules.
 
+### Ordinary direct pushes
+
+Each `crab push origin main` reads the root and branch together after
+admission. The CLI still checks publication authority and releases the pin
+before exit. No background service is required.
+
+For Git-only fast-forwards, Crab keeps up to 15 small Git capsules in
+`crab-push-leaf-*` files in the worktree Git directory (960 KiB total).
+These files can contain committed content. Remove them to discard the
+cache. During compaction, missing or mismatched entries cause a verified
+read from storage. The cache never supplies remote tips or permissions.
+
 ### Stream consecutive Git updates
 
 For a producer that needs each commit published independently, keep one

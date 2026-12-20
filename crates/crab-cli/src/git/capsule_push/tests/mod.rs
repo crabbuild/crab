@@ -2411,6 +2411,15 @@ fn failed_batch_reports_refs_earlier_batches_published() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_reuses_only_confirmed_cas_and_cannot_overwrite_a_competing_push() {
+    exercise_direct_pushes(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_folds_verified_local_leaves_without_reusing_admission() {
+    exercise_direct_pushes(false).await;
+}
+
+async fn exercise_direct_pushes(stream: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
     git(repo, &["init", "-b", "main"]);
@@ -2437,22 +2446,39 @@ async fn stream_reuses_only_confirmed_cas_and_cannot_overwrite_a_competing_push(
         dst: dst.into(),
         force: false,
     };
-    let initial = spec(commit(repo, "initial"));
-    let (ok, _) = run(
-        &cfg,
-        &[initial],
-        &store,
-        &router,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(ok.all_ok());
+    let one_shot = async |update: &PushSpec| {
+        let (result, _) = run(
+            &cfg,
+            std::slice::from_ref(update),
+            &store,
+            &router,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(result.all_ok());
+    };
+    one_shot(&spec(commit(repo, "initial"))).await;
+    if !stream {
+        for version in 2..=16 {
+            let next = spec(commit(repo, &format!("version {version}")));
+            backend.reset();
+            one_shot(&next).await;
+            let calls = backend.request_count();
+            if version == 16 {
+                // Allow retention and the seed read, but no per-leaf downloads.
+                assert!((9..=18).contains(&calls), "{:?}", backend.requests());
+            } else {
+                assert_eq!(calls, 8, "{:?}", backend.requests());
+            }
+        }
+        return;
+    }
     let mut pin = PinnedGitRoot::open(layout.clone()).await.unwrap().unwrap();
     for version in 2..=16 {
         let next = spec(commit(repo, &format!("version {version}")));
@@ -2479,21 +2505,7 @@ async fn stream_reuses_only_confirmed_cas_and_cannot_overwrite_a_competing_push(
     }
     let previous = git(repo, &["rev-parse", "HEAD"]);
     let winner = spec(commit(repo, "winner"));
-    let (ok, _) = run(
-        &cfg,
-        std::slice::from_ref(&winner),
-        &store,
-        &router,
-        None,
-        &[],
-        None,
-        None,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
-    assert!(ok.all_ok());
+    one_shot(&winner).await;
     git(repo, &["checkout", "--detach", &previous]);
     let loser = spec(commit(repo, "loser"));
     assert!(

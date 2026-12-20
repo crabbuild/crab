@@ -20,21 +20,86 @@ const SMALL_RUN_FAN_IN: usize = 4;
 const STREAM_FAN_IN: usize = 16;
 
 #[derive(Default)]
-pub(super) struct RecentLeaves(Vec<CapsuleRun>);
+pub(super) struct RecentLeaves {
+    runs: Vec<CapsuleRun>,
+    pub(super) directory: Option<std::path::PathBuf>,
+}
+
+const SLOT_BYTES: u64 = 64 * 1024;
 
 impl RecentLeaves {
-    pub(super) fn remember(&mut self, run: Option<CapsuleRun>) {
-        let Some(run) = run else {
-            self.0.clear();
+    // One fixed ring per checkout, independent of ref count. Concurrent
+    // writers can only evict each other's hints, never change authority.
+    fn slot(&self, position: usize) -> Option<std::path::PathBuf> {
+        let slot = position % (STREAM_FAN_IN - 1);
+        Some(
+            self.directory
+                .as_ref()?
+                .join(format!("crab-push-leaf-{slot}")),
+        )
+    }
+
+    pub(super) async fn save(&self, position: usize, leaf: CapsuleRun) {
+        use std::io::Write;
+        let Some(path) = self.slot(position) else {
             return;
         };
-        let retained = self.0.iter().map(|r| r.bytes().len() as u128).sum::<u128>();
+        if leaf.bytes().len() as u64 > SLOT_BYTES {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+            file.write_all(leaf.bytes()).ok()?;
+            file.persist(path).ok()
+        })
+        .await;
+    }
+
+    async fn load(&self, position: usize, pointer: &CapsulePointer) -> Option<CapsuleRun> {
+        use std::io::Read;
+        let path = self.slot(position)?;
+        if pointer.size() > SLOT_BYTES || pointer.level() != 0 {
+            return None;
+        }
+        let pointer = pointer.clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() != pointer.size() {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(SLOT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if blake3::hash(&bytes).to_hex().as_str() != pointer.hash() {
+                return None;
+            }
+            let leaf = CapsuleRun::decode(bytes.into()).ok()?;
+            (super::run_pointer(&leaf).ok()? == pointer).then_some(leaf)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) fn remember(&mut self, run: Option<CapsuleRun>) {
+        let Some(run) = run else {
+            self.runs.clear();
+            return;
+        };
+        let retained = self
+            .runs
+            .iter()
+            .map(|r| r.bytes().len() as u128)
+            .sum::<u128>();
         let bytes = run.bytes().len() as u128;
-        if self.0.len() >= STREAM_FAN_IN - 1 || retained + bytes > SMALL_RUN_INPUT_BYTES {
-            self.0.clear();
+        if self.runs.len() >= STREAM_FAN_IN - 1 || retained + bytes > SMALL_RUN_INPUT_BYTES {
+            self.runs.clear();
         }
         if bytes <= SMALL_RUN_INPUT_BYTES {
-            self.0.push(run);
+            self.runs.push(run);
         }
     }
 }
@@ -180,7 +245,7 @@ pub(super) async fn compact_ref_frontier(
 ) -> Result<Option<CapsuleRun>> {
     // A sustained stream can batch retention over more tiny leaves while
     // their verified bytes are resident. All hard frontier limits still apply.
-    let fan_in = if recent.0.is_empty() {
+    let fan_in = if recent.runs.is_empty() && recent.directory.is_none() {
         SMALL_RUN_FAN_IN
     } else {
         STREAM_FAN_IN
@@ -189,20 +254,29 @@ pub(super) async fn compact_ref_frontier(
         return Ok(None);
     };
     let pointers = frontier[selected.clone()].to_vec();
-    let runs = try_join_all(pointers.iter().map(|pointer| async move {
-        // Byte pressure may select an older prefix. Its final source is not
-        // necessarily the new leaf, so reuse local bytes only by exact identity.
-        if let Some(leaf) = known_leaf
-            .into_iter()
-            .chain(&recent.0)
-            .find(|leaf| pointer.hash() == leaf.hash())
-        {
-            return Ok::<_, WriteError>(leaf.clone());
-        }
-        Ok::<_, WriteError>(
-            crab_metadata::capsule_protocol::load_capsule_run(router, pointer).await?,
-        )
-    }))
+    let first = selected.start + 1;
+    let runs = try_join_all(
+        pointers
+            .iter()
+            .enumerate()
+            .map(|(index, pointer)| async move {
+                // Byte pressure may select an older prefix. Its final source is not
+                // necessarily the new leaf, so reuse local bytes only by exact identity.
+                if let Some(leaf) = known_leaf
+                    .into_iter()
+                    .chain(&recent.runs)
+                    .find(|leaf| pointer.hash() == leaf.hash())
+                {
+                    return Ok::<_, WriteError>(leaf.clone());
+                }
+                if let Some(leaf) = recent.load(first + index, pointer).await {
+                    return Ok(leaf);
+                }
+                Ok::<_, WriteError>(
+                    crab_metadata::capsule_protocol::load_capsule_run(router, pointer).await?,
+                )
+            }),
+    )
     .await?;
     // Only the final run is published. Encode and authenticate it once rather
     // than copying every capsule through each discarded binary merge level.
