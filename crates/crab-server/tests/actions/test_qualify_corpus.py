@@ -60,6 +60,52 @@ jobs:
         self.assertTrue(all("error" in row for row in rows[:4]))
         self.assertEqual(rows[4]["outside_linux_profile"], ["windows-2022"])
 
+    def test_native_artifact_fixture_reports_one_based_steps_without_findings(self):
+        (self.workflows / "test.yml").write_bytes(Path(__file__).with_name("artifacts.yml").read_bytes())
+        row, = scan(self.repo, self.capture())["workflows"]
+        self.assertEqual(row["review"], [])
+        self.assertEqual(row["artifact_steps"], {
+            "build": [
+                {"step": 2, "action": "actions/upload-artifact", "review": []},
+                {"step": 4, "action": "actions/upload-artifact", "review": []},
+            ],
+            "check": [{"step": 1, "action": "actions/download-artifact", "review": []}],
+        })
+
+    def test_artifact_findings_reach_callers_without_copying_inputs(self):
+        (self.workflows / "caller.yml").write_text("""on: push
+jobs: {test: {uses: ./.github/workflows/jobs.yml}}
+""")
+        (self.workflows / "jobs.yml").write_text("""on: workflow_call
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567
+        with:
+          name: private-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/private-build/*.zip
+            private-build/log
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'private-build*', github-token: private-value}
+      - uses: example/upload-artifact@v4
+""")
+        caller, jobs = scan(self.repo, self.capture())["workflows"]
+        self.assertEqual(caller["artifact_steps"], {})
+        upload, download = jobs["artifact_steps"]["build"]
+        self.assertCountEqual(upload["review"], [
+            "artifact revision outside v4 tag", "artifact input expression",
+            "artifact input mentions github.run_id", "artifact input mentions github.run_attempt",
+            "artifact input mentions runner.temp",
+            "multiline artifact path", "artifact path pattern",
+        ])
+        self.assertCountEqual(download["review"], [
+            "additional artifact inputs", "artifact download without a single name",
+        ])
+        self.assertCountEqual(caller["review"], ["reusable workflow", *jobs["review"]])
+        self.assertNotIn("private-", str((caller, jobs)))
+
     def test_nested_calls_use_the_captured_blobs_and_distinguish_step_actions(self):
         (self.workflows / "root.yml").write_text("""on: push
 jobs:

@@ -1143,6 +1143,21 @@ and review findings include all reachable local jobs. Only direct files in
 the captured tree that declare `workflow_call` supply dependencies. Missing
 or rejected files, cycles, external calls and missing triggers get review
 diagnostics relative to each caller.
+
+For artifact actions, look up the job in `artifact_steps`. Each entry
+identifies the one-based step and lists input shapes to review. The report
+omits the input values. Follow `local_workflows` to locate steps in a
+callee. Callers inherit its review findings. An empty review list does
+not guarantee admission or execution.
+
+At Crab commit `f41faaf310118a4e6546a4fd6407cee466dbdcb2`, 17 of 20 files
+passed inventory. The scanner rejected one YAML alias and two oversized
+files. The remaining 13 workflows with artifacts used 38 upload steps and
+15 download steps. All 53 steps used input expressions. Among those steps,
+45 mentioned `github.run_id`, 38 mentioned `github.run_attempt` and 28
+mentioned `runner.temp`. Twenty upload paths used pattern characters and
+14 had multiple lines. These groups overlap.
+
 The scan never evaluates expressions, executes steps or downloads dependencies.
 Production admission must still check call depth, permissions and inputs,
 evaluate actual matrix assignments and verify the signed catalog.
@@ -3216,8 +3231,9 @@ output readers on this profile still need qualification.
 - Exercise native workflow revocation, policy sweeps and ambiguous
   publication across host loss. Preserve the separate candidate proof
   through final Git publication and qualify concurrent required workflows.
-- Extend the browser with typed inputs, reruns, graph navigation, artifacts
-  and submission recovery after losing the browser session.
+- Extend the browser with typed inputs, reruns, graph navigation and
+  submission recovery after losing the browser session. Qualify downloads
+  from the live browser through expiration and access revocation.
 - Update generated UI contracts from their Rust owners and operational/docs
   surfaces. Do not modify unrelated navigation or marketing design.
 - Add settings mutation, policy/definition re-evaluation, expiration/collection

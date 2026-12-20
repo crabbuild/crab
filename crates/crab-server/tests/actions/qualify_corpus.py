@@ -10,6 +10,10 @@ import subprocess
 import yaml
 
 LINUX_LABELS = {"ubuntu-latest", "ubuntu-24.04"}
+ARTIFACT_INPUTS = {
+    "actions/upload-artifact": {"name", "path", "if-no-files-found", "include-hidden-files", "retention-days"},
+    "actions/download-artifact": {"name", "path"},
+}
 
 
 class Source(yaml.BaseLoader):
@@ -29,6 +33,36 @@ class Source(yaml.BaseLoader):
         return super().construct_mapping(node, deep)
 
 
+def artifact_review(action, revision, args):
+    # Report shapes only. Input values may contain private paths or credentials.
+    if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
+        return ["invalid artifact inputs"]
+    review = []
+    if revision != "v4":
+        review.append("artifact revision outside v4 tag")
+    if args.keys() - ARTIFACT_INPUTS[action]:
+        review.append("additional artifact inputs")
+    if action == "actions/download-artifact" and not args.get("name"):
+        review.append("artifact download without a single name")
+    path = args.get("path", "")
+    if action == "actions/upload-artifact" and not path:
+        review.append("missing artifact upload path")
+    expressions = [value for value in args.values() if "${{" in value]
+    if expressions:
+        review.append("artifact input expression")
+        # Limit the report to known context names. Do not echo expression text.
+        for field in ("github.run_id", "github.run_attempt", "runner.temp"):
+            if any(re.search(rf"\b{re.escape(field)}\b", value, re.I) for value in expressions):
+                review.append(f"artifact input mentions {field}")
+    if "\n" in path.strip():
+        review.append("multiline artifact path")
+    if any(c in path for c in "*?[]"):
+        review.append("artifact path pattern")
+    if path.startswith(("/", "~", "!")) or ".." in path.split("/"):
+        review.append("artifact path requires workspace review")
+    return review
+
+
 def inventory(data):
     workflow = yaml.load(data.decode("utf-8"), Loader=Source)
     if not isinstance(workflow, dict) or "on" not in workflow or not workflow.get("jobs"):
@@ -39,7 +73,8 @@ def inventory(data):
     if not isinstance(events, (dict, list)) or not isinstance(workflow["jobs"], dict):
         raise ValueError("invalid on or jobs")
     uses, calls, labels, signals = set(), set(), set(), set()
-    for job in workflow["jobs"].values():
+    artifacts = {}
+    for job_id, job in workflow["jobs"].items():
         if not isinstance(job, dict):
             raise ValueError("invalid job")
         if "uses" in job:
@@ -71,18 +106,28 @@ def inventory(data):
             signals.add("expression in runs-on")
         else:
             labels.add(platform)
-        for step in job.get("steps", []):
+        for index, step in enumerate(job.get("steps", []), 1):
             if not isinstance(step, dict):
                 raise ValueError("invalid step")
             if "uses" in step:
+                if not isinstance(step["uses"], str):
+                    raise ValueError("invalid uses")
                 uses.add(step["uses"])
+                action, _, revision = step["uses"].partition("@")
+                if action in ARTIFACT_INPUTS:
+                    review = artifact_review(action, revision, step.get("with", {}))
+                    artifacts.setdefault(job_id, []).append({
+                        "step": index, "action": action, "review": review,
+                    })
+                    signals.update(review)
             if re.search(r"\b(?:github\.com|githubusercontent\.com|ghcr\.io)\b", step.get("run", ""), re.I):
                 signals.add("GitHub host in run")
-    if not all(isinstance(name, str) for name in uses | calls):
+    if not all(isinstance(name, str) for name in calls):
         raise ValueError("invalid uses")
     return {
         "events": sorted(events),
         "uses": sorted(uses),
+        "artifact_steps": artifacts,
         "calls": sorted(calls),
         "runner_labels": sorted(labels),
         "outside_linux_profile": sorted(labels - LINUX_LABELS),
