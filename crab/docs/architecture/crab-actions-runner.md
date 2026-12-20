@@ -2336,10 +2336,21 @@ The catalog has these fields.
 The media directory contains `catalog.json`, `catalog.sig`, `runner.tar`, `fence.tar`
 and the action and platform-specific Node archives named in the inventory.
 Keep it immutable during verification. The tool verifies the selected
-manifest, configuration, platform and layer digests. It prints the catalog,
-manifest and runtime image identities without importing images or running installers.
-Only the selected manifests are verified. Other tags in the tar have no
-authority. An installer must bind those same immutable bytes and identities.
+manifest, configuration, platform, compressed layer digests and uncompressed
+[DiffIDs](https://github.com/opencontainers/image-spec/blob/v1.1.0/config.md#diffid).
+Use Python 3.14 or later for zstd layers. Each image can expand to at most
+4 GiB. Put `TMPDIR` on a volume with space for the largest expanded runner
+layer and both selected images when installing.
+
+The [image check](../../scripts/release/actions_image.py) compares the installed
+checkout and setup-node trees, Node 20 binary and Node 22 tool cache with the
+verified inputs. It checks regular file contents, modes, npm links and the
+completion marker without extracting files to the host. Build with the
+[offline installer](../../../crates/crab-server/tests/actions/install_inputs.sh)
+and its standard umask. Use a numeric non-root user and no image volumes.
+The selected trees must be installed once. Later replacements and
+[whiteouts](https://github.com/opencontainers/image-spec/blob/v1.1.0/layer.md#whiteouts)
+that hide them fail verification.
 
 On an offline release host, select reviewed manifest digests and an
 expiry in Unix seconds. Set both IDs from the release host's immutable
@@ -2362,6 +2373,26 @@ python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
   --key "$trusted_key" --source "$(git rev-parse HEAD)" --platform linux/arm64
 python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
 ```
+
+Verification alone prints a receipt and leaves Docker untouched. To load
+both images on a drained Linux executor, use the same command with the
+local Docker socket. Check the daemon's `runsc` registration after any
+restart. Use the qualified `--overlay2=root:self,size=134217728` setting.
+
+```sh
+python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+  --key "$trusted_key" --source "$source" --platform linux/arm64 \
+  --install-socket /var/run/docker.sock
+```
+
+Supply `source` from trusted build records. The installer stages only the
+two selected manifest graphs in private files and rechecks their bytes.
+It discards source tags and unrelated images. Both graphs and the
+catalog must pass before the first import. It checks the daemon platform,
+capacity and runtime, loads the fence first and compares each Docker ID
+with its signed value. Keep the host drained if any check fails. An import
+can leave an image installed. Correct the cause and rerun with the same
+media. Require the JSON receipt before signing a deployment policy.
 
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
