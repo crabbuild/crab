@@ -189,7 +189,8 @@ export class InProcessBridge {
     const stream = helper && new AgentOutput(helper.agent, requestedCwd);
     delete termEnv.CRAB_DESKTOP_MAILBOX;
     if (stream && termEnv.CRAB_DESKTOP_TOKEN) {
-      this.mailboxes.set(id, openMailbox(termEnv, () => { stream.result.messagingFailed = true; }));
+      stream.closeMailbox = openMailbox(termEnv, () => { stream.result.messagingFailed = true; });
+      this.mailboxes.set(id, stream.closeMailbox);
     }
     let term: IPty;
     try {
@@ -356,6 +357,8 @@ export class InProcessBridge {
     const close = this.mailboxes.get(id);
     this.mailboxes.delete(id);
     close?.();
+    const stream = this.agentOutputs.get(id);
+    if (stream) stream.closeMailbox = undefined;
   }
 
   /** Kill all active terminals and release resources. */

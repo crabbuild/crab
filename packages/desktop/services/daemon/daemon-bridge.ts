@@ -49,7 +49,7 @@ export interface SpawnPayload {
   shell?: string;
   env?: Record<string, string>;
   startupCommand?: string;
-  agent?: { agent: "codex" | "claude"; keepReport?: boolean; command: string; args: string[] };
+  agent?: { agent: import("../terminal-providers").Provider; keepReport?: boolean; command: string; args: string[] };
 }
 
 export interface DaemonBridgeOptions {

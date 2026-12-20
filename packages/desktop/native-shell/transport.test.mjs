@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
+import { terminalArgs } from "./terminal-api.mjs";
 import { serve } from "./transport.mjs";
 
 const invoke = async (ws, channel, ...args) => {
@@ -153,8 +154,11 @@ test("closing a preview releases owned handles including late replies", async t 
   await started.promise;
   child.close();
   await once(child, "close");
+  // Client close can precede the server's close handler. Resolve the late
+  // open only after the server has released its two existing handles.
+  await t.waitFor(() => assert.equal(closed.length, 2));
   complete({ ok: true, value: { media_id: "media" } });
-  await t.waitFor(() => closed.length === 3);
+  await t.waitFor(() => assert.equal(closed.length, 3));
   assert.deepEqual(closed, [
     ["file_close", { ...repo, file_id: "file" }],
     ["rpc/cancel", { ...repo, op_id: "read" }],
@@ -206,4 +210,73 @@ test("helper messages are bound to the calling terminal and only foreground laun
   assert.deepEqual(args.slice(1), ["helper", ["send", "parent", "ready"]]);
   client.send(JSON.stringify({ id: 1, channel: "native:terminal-reply", args: [args[0], { value: { queued: true } }] }));
   assert.deepEqual(await (await response).json(), { queued: true });
+});
+
+test("public API requires the owning local terminal and shares approval and cancellation routing", async t => {
+  const { connect, origin, server } = await fixture(t);
+  await fetch(server.url);
+  const client = connect();
+  await once(client, "open");
+  const env = server.terminalEnv("parent");
+  const post = (body, headers = {}, signal) => fetch(origin + "/terminal/v1", {
+    method: "POST", body: JSON.stringify(body), signal,
+    headers: { "x-crab-terminal": "parent", authorization: "Bearer " + env.CRAB_DESKTOP_TOKEN, ...headers },
+  });
+  const run = { method: "run", params: { agent: "pi", name: "fix", model: "local/test", task: "Inspect $(echo test)",
+    durable: true, keepReport: true, branch: "work/fix" } };
+  for (const headers of [{ "x-crab-terminal": "other" }, { Origin: origin }, { authorization: "" }]) {
+    assert.equal((await post(run, headers)).status, 404);
+  }
+  assert.equal((await (await post(run)).json()).code, "NOT_SELECTED");
+  await invoke(client, "native:terminal-focus", "parent");
+  for (const req of [[], null, { method: "write" }, { method: "list", params: { extra: true } },
+    { method: "read", params: { target: "job", lines: 501 } }, { method: "show.file", params: {} },
+    { method: "run", params: { ...run.params, shared: true } }, { method: "run", params: { ...run.params, task: "a\nb" } }]) {
+    assert.equal((await (await post(req)).json()).code, "INVALID_REQUEST");
+  }
+  const next = () => once(client, "message").then(([data]) => JSON.parse(data));
+  const discovery = next();
+  const result = post({ method: "schema" });
+  const { args } = await discovery;
+  assert.deepEqual(args.slice(1), ["parent", ["context"]]);
+  await invoke(client, "native:terminal-reply", args[0], { value: "/repo" });
+  const schema = await (await result).json();
+  assert.equal(schema.version, 1);
+  assert.equal(schema.methods.find(m => m.name === "run").confirmation, true);
+  const start = next();
+  const controller = new AbortController();
+  assert.equal(schema.methods.find(m => m.name === "run").resultSchema.properties.runId.type, "string");
+  const request = { ...run, requestId: "launch-1" };
+  const response = post(request, {}, controller.signal);
+  const launch = await start;
+  assert.deepEqual(launch.args.slice(1), ["parent", ["run", "--bg", "--name", "fix", "--durable", "--keep-report",
+    "--worktree", "work/fix", "--model", "local/test", "pi", "Inspect $(echo test)"]]);
+  const duplicate = await post(request);
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.headers.get("x-crab-request-id"), request.requestId);
+  assert.equal((await duplicate.json()).code, "DUPLICATE_REQUEST");
+  const cancellation = next();
+  controller.abort();
+  await assert.rejects(response, { name: "AbortError" });
+  assert.deepEqual(await cancellation, { channel: "crab:term-cancel", args: [launch.args[0]] });
+});
+
+test("public methods preserve argument boundaries for review, storage, messages and workflows", () => {
+  const target = "@run";
+  const path = "model files/sample";
+  const stage = "check output";
+  for (const [method, params, expected] of [
+    ["events", { after: "cursor", once: true }, ["events", "--once", "--after", "cursor"]],
+    ["wait", { target: "--all", timeout: 42 }, ["wait", "--all", "--timeout", "42"]],
+    ["send", { target, text: "two words" }, ["send", target, "two words"]],
+    ["follow-up", { target, text: "check", keep: true }, ["follow-up", target, "check", "--keep"]],
+    ["review", { target, summary: true }, ["review", target, "--summary"]],
+    ["diff", { target, path, range: "latest" }, ["diff", target, path, "--latest"]],
+    ["worktree.open", { target }, ["worktree", "open", target]],
+    ["storage.compare", { path }, ["storage", "compare", path]],
+    ["show.large-files", { path }, ["show", "large-files", "--path", path]],
+    ["show.pr", { number: 4 }, ["show", "pr", "4"]],
+    ["workflow.run", { path, stage, target }, ["workflow", "run", path, "--stage", stage, "--agent", target]],
+    ["checks", { target, failed: true }, ["checks", target, "--failed"]],
+  ]) assert.deepEqual(terminalArgs({ method, params }), expected);
 });

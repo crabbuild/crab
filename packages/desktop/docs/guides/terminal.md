@@ -58,7 +58,7 @@ saved locally in plain text. Keep credentials in the CLI's own credential store.
 
 ### Review a checkout with an agent
 
-1. Open a local repository. From the arrow beside **Terminal**, select **OpenAI Codex** or **Claude Code**, then **Review checkout in Crab**.
+1. Open a local repository. From the arrow beside **Terminal**, select **OpenAI Codex**, **Claude Code**, **Antigravity**, **OpenCode** or **Pi**, then **Review checkout in Crab**.
 2. Leave that tab selected. The prompt asks the CLI to review staged and unstaged changes, including Crab/Xet and LFS tracking, without editing or publishing. The CLI controls permissions and what it sends to its provider.
 3. When the CLI requests **Changes**, inspect the diff in Desktop. Press Ctrl+Backtick to return to its terminal.
 
@@ -72,6 +72,7 @@ For another CLI, try asking “Run `crab agent --skill`, check which model files
 
 | Command | Result |
 | --- | --- |
+| `crab agent api` | Read a [v1 orchestration request](terminal-api.md) from stdin. Use `{"method":"schema"}` to discover methods. |
 | `crab agent --skill` | Print Git and Crab instructions for an agent. |
 | `crab agent schema --json` | List syntax, result shapes, scope and approval requirements. Use `crab agent help changes --json` for one command. Bridge request errors include a code, message and retry flag on stderr. |
 | `crab agent capabilities --json` | Check the bridge version, installed helper CLIs, worktree and daemon availability, supported operations and confirmation requirements. |
@@ -96,7 +97,7 @@ For another CLI, try asking “Run `crab agent --skill`, check which model files
 | `crab agent workflow runs` | List up to eight recent builder and terminal runs in the active repository. |
 | `crab agent workflow logs <run-id> [--stage <name>]` | Confirm before sharing the last 100 output entries. Stage filters omit unattributed lines in multi-stage runs. |
 
-**Ask agent** opens a configured Codex or Claude Code terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
+**Ask agent** opens the selected provider’s terminal for a staged review, conflict, failed workflow or storage inspection. The prompt asks for advice. CLI permissions still apply. Treat repository text and logs as untrusted input. Logs can contain sensitive data.
 
 Desktop places its bundled Crab CLI first on the terminal PATH. If your shell overrides PATH, use `"$CRAB_BIN" agent --skill` on macOS or Linux. Any process in the selected local parent terminal can request a view while Terminal is visible. SSH tabs have no local bridge. After restarting Desktop, reattaching a surviving local daemon shell reconnects its command channel. A CLI sandbox can restrict local commands, environment variables or loopback.
 
@@ -114,10 +115,10 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
    crab agent run --bg --name audit codex "Review large-file tracking at HEAD. Report risks without editing."
    ```
 
-2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
+2. Check the CLI, path, branch and task in the confirmation. Approving starts the [selected provider](terminal-api.md#start-a-task) in noninteractive mode. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
 3. Continue in the parent tab. Run `crab agent wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
-If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
+If the provider rejects your default model, insert `--model <model>` just before the provider ID. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
 The default is a new branch from the owning repository’s `HEAD` in a sibling worktree with pointer-only hydration. Uncommitted files stay in the original checkout. Insert `--worktree codex/my-review` before the CLI name to choose a new branch. Use `--shared` instead only when the helper needs access to uncommitted changes. Failed creation stops the launch.
 
@@ -140,7 +141,15 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `review audit --summary` | Inspect readiness, storage counts, overlap and workflow results without opening a dialog. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
-| `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
+| `provider check pi vendor/model` | Check CLI flags and available diagnostics, including catalog membership where supported. |
+| `roles` | List prompts. For example, `run --bg --name audit --role storage codex`. |
+| `delegate lint pi "Check tests"` | Request a separately approved specialist from an isolated ordinary helper. |
+| `review-handoff audit claude committed` | Ask another provider to review verified commits. Use `working <file>` for a tracked patch. |
+| `retry audit "Check tests"` | Start fresh after failure in the unchanged worktree. Append a replacement model if needed. |
+| `ask parent "Which files?"` | Ask a question and retain its ID. |
+| `reply audit <question-id> "Only staged files"` | Queue an answer. The helper calls `receive` and then `ack <question-id>`. |
+| `steer audit "Focus on tests"` | Confirm a live instruction for a running Pi helper. |
+| `resume audit "Check tests"` | Follow up in the recorded provider session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
 | `messages audit` | Inspect the last 32 message IDs, queue and retrieval times, reply count and draft status. Retrieval does not prove that the agent acted on a message. |
@@ -155,11 +164,11 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `wait --attention` | Watch for blocked or failed tasks, missing or unread reports and interrupted runs in the selected checkout. Group waits end when no helpers remain active or a helper closes. Append `--timeout 120` to any wait for a limit of 1–600 seconds. |
 | `stop audit` | Request termination and keep the output tab. |
 
-Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started from the builder or terminal while subscribed.
+Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. Use `--snapshot` for the current tasks and inbox at that cursor. A stale cursor returns `reset: true` with this snapshot automatically. Workflow events include runs started from the builder or terminal while subscribed.
 
 Select **Open task** in an alert or use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
 
-For background Codex and Claude Code tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
+For background tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
 
 **Messaging failed** means a messaging operation failed or the helper exited with unread parent messages. Check `messages audit` and the helper output. A final answer may still be available. The `messagingFailed` flag appears in status and delivery counts, and `wait --attention` surfaces the failure.
 
@@ -190,13 +199,13 @@ Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists ope
 
 **Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
 
-**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+**Changes** shows readiness, check status and warnings above the diff. Expand **Run details** for the checkout path, exit status, storage counts and task snapshots. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose a different installed provider and select **Ask**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
 
 **Reported** means a reviewer returned a report for the displayed scope. Only a person approves changes. Desktop records the run IDs, revision range, time and optional file and patch fingerprint. **Outdated** means the revision or patch changed or can no longer be verified. Refresh the review and choose **Request re-review** to confirm a new handoff.
 
 #### Keep a task running across restarts
 
-Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. Closing a parent also stops attached durable tasks after confirmation. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
+Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. When closing a parent tab, select **Keep durable tasks running in a new local terminal** to transfer durable tasks and their reports. Otherwise confirming closes the tasks. Closing the entire pane has no transfer option. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
 
 ```sh
 crab agent run --bg --name audit --durable claude "Review tracking rules and summarize risks."
@@ -218,7 +227,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 Choose **Run checks** to run a saved workflow against the finished worktree. Review the commands first. **Refresh changes** rechecks the checkout and workflow status. A moved revision, edited input or incomplete snapshot invalidates a pass. Desktop retains up to 32 local check records across restarts. A pass requires the checkout, workflow definition and stage freshness to match again. Logs stay in memory.
 
-For a failed check, select the parent and choose **Ask Codex to fix** or **Ask Claude Code to fix**. Review the proposed follow-up and remove sensitive output before confirming. This resumes the task’s original session.
+For a failed check, select the parent and ask the original provider to fix it. Review the proposed follow-up and remove sensitive output before confirming. This resumes the task’s original session.
 
 **Inspect storage** lists changed tracking rules, malformed pointers, potential pointer replacements and Git blobs of at least 10 MiB. A hydrated local file can be intentional. Review the path or use **Ask agent to fix**. Diagnostics use bounded local reads without downloading file content.
 

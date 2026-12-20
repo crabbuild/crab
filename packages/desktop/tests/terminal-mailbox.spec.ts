@@ -52,3 +52,22 @@ it.each([false, true])("delivers authenticated requests once and cleans up on ex
   }
   expect(existsSync(dir)).toBe(false);
 });
+
+it("delivers an approved instruction through the Pi steering queue only once", async () => {
+  const env: Record<string, string> = { CRAB_DESKTOP_TOKEN: randomBytes(32).toString("hex") };
+  const close = openMailbox(env, vi.fn());
+  const events = new Map<string, () => void>();
+  const sendUserMessage = vi.fn();
+  try {
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const { default: steering } = await import("../services/pi-steer.mjs");
+    steering({ on: (name: string, listener: () => void) => events.set(name, listener), sendUserMessage });
+    events.get("agent_start")?.();
+    await expect(close.steer("Check tests")).resolves.toEqual({ accepted: true });
+    expect(sendUserMessage.mock.calls).toEqual([["Check tests", { deliverAs: "steer" }]]);
+  } finally {
+    events.get("agent_end")?.();
+    close();
+    vi.unstubAllEnvs();
+  }
+});

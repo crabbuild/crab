@@ -1860,11 +1860,19 @@ startServices(async () => {
   termRouter.register();
 
   const resultRoot = path.join(app.getPath("userData"), "daemon");
-  ipcMain.handle("crab:term-agent-message", (_event, id: string, owner: string, text?: string) => {
+  ipcMain.handle("crab:term-agent-steer", (_event, id: string, owner: string, text: string) => {
+    const stream = inProcessBridge.agentOutputs.get(id);
+    if (stream) return stream.steer(text);
+    if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {
+      throw new Error("Select a running Pi helper");
+    }
+    return daemonSubsystem.daemonClient.request("agentSteer", { sessionId: owner + "@@" + id, text });
+  });
+  ipcMain.handle("crab:term-agent-message", (_event, id: string, owner: string, text?: string, questionId?: string) => {
     if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {
       throw new Error("Durable terminal service unavailable");
     }
-    return daemonSubsystem.daemonClient.request("agentMessage", { sessionId: owner + "@@" + id, text });
+    return daemonSubsystem.daemonClient.request("agentMessage", { sessionId: owner + "@@" + id, text, questionId });
   });
   ipcMain.handle("crab:term-agent-ack", (_event, id: string, owner: string) => forgetResult(resultRoot, owner + "@@" + id));
   ipcMain.handle("crab:term-agent-result", async (_event, id: string, ownerPath: string, attach: boolean) => {

@@ -1,3 +1,4 @@
+import { validSession } from "./terminal-providers";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
@@ -121,7 +122,7 @@ export function saveResult(root: string, session: string, result: AgentResult, k
 export function readResult(root: string, session: string): AgentResult | null {
   try {
     const { session: id, snapshot, exitCode, messagingFailed, report } = JSON.parse(readFileSync(checkpoint(root, session), "utf8"));
-    if ((id !== undefined && (typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id))) ||
+    if ((id !== undefined && !validSession(id)) ||
         (exitCode !== undefined && !Number.isInteger(exitCode)) ||
         (report !== undefined && (typeof report !== "string" || report.length > 4096)) ||
         (snapshot && (typeof snapshot.head !== "string" || typeof snapshot.branch !== "string" ||

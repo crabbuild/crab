@@ -16,6 +16,7 @@ const bundle = await rolldown({
 });
 await bundle.write({ dir: out, format: "cjs", entryFileNames: "[name].cjs", chunkFileNames: "[name]-[hash].cjs" });
 await bundle.close();
+copyFileSync("services/pi-steer.mjs", out + "/pi-steer.mjs");
 copyFileSync("services/jupyter-runtime.py", out + "/jupyter-runtime.py");
 const preload = await rolldown({ input: "services/preload.ts", platform: "browser" });
 await preload.write({ file: out + "/bridge.js", format: "iife" });

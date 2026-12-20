@@ -1,0 +1,31 @@
+// Public IDs are independent of executable names and stored Desktop settings keys.
+export const providers = {
+  codex: { type: "codex", binary: "codex", name: "Codex" },
+  claude: { type: "claude-code", binary: "claude", name: "Claude Code" },
+  antigravity: { type: "antigravity", binary: "agy", name: "Antigravity" },
+  opencode: { type: "opencode", binary: "opencode", name: "OpenCode" },
+  pi: { type: "pi", binary: "pi", name: "Pi" },
+} as const;
+
+export type Provider = keyof typeof providers;
+export const providerIds = Object.keys(providers) as Provider[];
+
+export function isProvider(value: unknown): value is Provider {
+  return typeof value === "string" && Object.hasOwn(providers, value);
+}
+
+export function providerFor(type?: string) {
+  return providerIds.find(id => providers[id].type === type);
+}
+
+export function installedProviders(agents: readonly { available: boolean; binary: string }[]) {
+  return providerIds.filter(id => agents.some(a => a.available && a.binary === providers[id].binary));
+}
+
+// A checkpoint is keyed by daemon session. Its owning run rechecks the
+// provider before using this value as a resume argument.
+export function validSession(value: unknown, provider?: Provider): value is string {
+  if (typeof value !== "string") return false;
+  if (value.startsWith("ses_")) return (!provider || provider === "opencode") && /^ses_[a-zA-Z0-9]{8,64}$/.test(value);
+  return provider !== "opencode" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
+}

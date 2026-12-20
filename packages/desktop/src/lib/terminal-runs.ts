@@ -1,3 +1,4 @@
+import { isProvider, validSession, type Provider } from "../../services/terminal-providers";
 import { requestConfirmation } from "./application-dialogs";
 import { fileDiffCancellable, rpc, type RepoHandle } from "../ipc";
 
@@ -11,7 +12,15 @@ export interface TaskRange {
   truncated: boolean;
 }
 
+export const roles = {
+  reviewer: "Review the committed changes for regressions. Cite paths and lines. Do not edit.",
+  checks: "Run relevant local tests. Report failures and reproduction steps. Do not modify tracked files.",
+  storage: "Inspect Git LFS and Crab/Xet pointers and tracking rules. Report integrity risks. Do not hydrate, upload or edit.",
+};
+
 export interface AgentRun {
+  delegatedBy?: string;
+  role?: string;
   reviewOf?: { runId: string; base: string; head: string; file?: string; patch?: string };
   taskBase?: string;
   tasks?: TaskRange[];
@@ -19,7 +28,7 @@ export interface AgentRun {
   savedDraft?: string;
   runId: string;
   name: string;
-  agent: "codex" | "claude";
+  agent: Provider;
   model?: string;
   session?: string;
   durableId?: string;
@@ -63,12 +72,12 @@ export function readRuns(value: unknown): AgentRun[] {
   for (const item of value.slice(0, runLimit)) {
     if (!item || typeof item !== "object") continue;
     const { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported } = item;
-    if ((session !== undefined && (typeof session !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(session))) ||
+    if (!isProvider(agent) || (session !== undefined && !validSession(session, agent)) ||
         (durableId !== undefined && (typeof durableId !== "string" || !/^term-a-[a-f0-9-]{36}$/.test(durableId))) ||
         (parentId !== undefined && typeof parentId !== "string") ||
         typeof runId !== "string" || !/^@[a-f0-9-]{36}$/.test(runId) ||
         typeof name !== "string" || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent" ||
-        (agent !== "codex" && agent !== "claude") || typeof cwd !== "string" || !cwd ||
+        typeof cwd !== "string" || !cwd ||
         (model !== undefined && (typeof model !== "string" || !modelName.test(model))) ||
         !validBranch(branch) || (tip !== undefined && !isCommit(tip)) || (base !== undefined && !isCommit(base)) ||
         !Number.isSafeInteger(startedAt) || startedAt < 0 || startedAt > 8.64e15 ||
@@ -90,7 +99,10 @@ export function readRuns(value: unknown): AgentRun[] {
       (link.file === undefined || typeof link.file === "string" && !!link.file && link.file.length <= 4096) &&
       (link.patch === undefined || link.file && typeof link.patch === "string" && /^[a-f0-9]{64}$/.test(link.patch))
       ? { runId: link.runId, base: link.base, head: link.head, file: link.file, patch: link.patch } : undefined;
-    runs.push({ reviewOf, originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
+    runs.push({ reviewOf,
+      delegatedBy: typeof item.delegatedBy === "string" && /^@[a-f0-9-]{36}$/.test(item.delegatedBy) ? item.delegatedBy : undefined,
+      role: typeof item.role === "string" && Object.hasOwn(roles, item.role) ? item.role : undefined,
+      originalParentId: typeof item.originalParentId === "string" ? item.originalParentId.slice(0, 128) : undefined,
       seen: item.seen === true || undefined, parentLabel: typeof item.parentLabel === "string" ? item.parentLabel.slice(0, 100) : undefined,
       rebound: item.rebound === true || undefined, messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
@@ -110,6 +122,11 @@ export async function verifyRun(repoId: string, run: AgentRun, trees?: Awaited<R
     throw new Error("The original worktree or branch is unavailable. Check Git → Worktrees.");
   }
   return entry.head;
+}
+
+export function reviewTask(run: AgentRun, file?: string, committed = true) {
+  const change = committed ? "commits " + run.base + ".." + run.tip : "the working patch against HEAD";
+  return "Review " + change + (file ? " for path " + JSON.stringify(file) : "") + ". Report concrete findings without editing.";
 }
 
 // A report belongs to the exact scope handed off, never to later edits or

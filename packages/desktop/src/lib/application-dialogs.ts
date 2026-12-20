@@ -59,7 +59,7 @@ export function requestPrompt(
   });
 }
 
-export function requestConfirmation(message: string, option?: GitPreview | AbortSignal): Promise<boolean> {
+export function requestConfirmation(message: string, option?: GitPreview | AbortSignal, checkbox?: ApplicationDialog["checkbox"]): Promise<boolean> {
   const signal = option instanceof AbortSignal ? option : undefined;
   const preview = option instanceof AbortSignal ? undefined : option;
   return new Promise((resolve) => {
@@ -74,6 +74,7 @@ export function requestConfirmation(message: string, option?: GitPreview | Abort
     const request: ApplicationDialog = {
       id: ++nextId,
       kind: "confirm",
+      checkbox,
       preview,
       message,
       initialValue: "",
