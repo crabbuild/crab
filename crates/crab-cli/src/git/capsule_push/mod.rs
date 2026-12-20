@@ -353,7 +353,7 @@ pub(crate) async fn stream_update(
     if let Some((head, etag)) = pin.take_receipt()
         && head.ref_name() == spec.dst
         // A no-op cannot revalidate a cached tip. Always observe it at origin.
-        && head.visible(&Default::default()).oid() != Some(spec.src.as_str())
+        && head.visible(&BTreeSet::new()).oid() != Some(spec.src.as_str())
     {
         let layout = crab_storage::StoreLayout::with_global_prefix(
             store.as_storage().clone(),

@@ -1,5 +1,9 @@
 //! Sequential Git publication for an explicit direct-storage branch.
-use super::*;
+use super::{
+    CancellationToken, CrabError, Duration, Instant, PushConfig, PushSpec, Result,
+    default_log_path, push_failure_source, record_push_audit_event, resolve_push_target,
+    validate_refspec_name, warn,
+};
 use crab_write::capsule_protocol::PinnedGitRoot;
 use std::io::{BufRead, Read, Write};
 use tokio::sync::mpsc;
@@ -43,7 +47,7 @@ pub(super) async fn run(
         || config
             .replication
             .as_ref()
-            .is_some_and(|r| r.is_active_active())
+            .is_some_and(crate::replication::ReplicationConfig::is_active_active)
     {
         return Err(CrabError::Protocol(
             "push --stdin requires standalone object storage".into(),
@@ -82,9 +86,9 @@ pub(super) async fn run(
         let mut opened = Instant::now();
         loop {
             let item = tokio::select! {
-                _ = cancel.cancelled() => return Err(CrabError::Cancelled),
+                () = cancel.cancelled() => return Err(CrabError::Cancelled),
                 item = rx.recv() => item.ok_or_else(|| CrabError::Protocol("push input reader stopped".into()))??,
-                _ = tokio::time::sleep(Duration::from_secs(1)), if pin.is_some() => {
+                () = tokio::time::sleep(Duration::from_secs(1)), if pin.is_some() => {
                     if let Some(old) = pin.take() { old.release().await?; }
                     continue;
                 }
@@ -100,15 +104,14 @@ pub(super) async fn run(
             {
                 old.release().await?;
             }
-            let active = match &mut pin {
-                Some(active) => active,
-                None => {
-                    opened = Instant::now();
-                    let opened_pin = PinnedGitRoot::open(layout.clone()).await?.ok_or_else(|| {
-                        CrabError::Protocol("direct publication unavailable. Retry with crab push".into())
-                    })?;
-                    pin.insert(opened_pin)
-                }
+            let active = if let Some(active) = &mut pin {
+                active
+            } else {
+                opened = Instant::now();
+                let opened_pin = PinnedGitRoot::open(layout.clone()).await?.ok_or_else(|| {
+                    CrabError::Protocol("direct publication unavailable. Retry with crab push".into())
+                })?;
+                pin.insert(opened_pin)
             };
             let spec = PushSpec { src, dst: branch.to_owned(), force: false };
             let outcome = crate::git::capsule_push::stream_update(
