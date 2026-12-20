@@ -2408,11 +2408,14 @@ async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
     gate().await.unwrap().abort().await.unwrap();
     let pin = PinnedGitRoot::open(router.clone()).await.unwrap().unwrap();
     let change = transaction(pin.root(), None, &"2".repeat(40));
-    let prepared = prepare_publication(&router, pin.root().clone(), &change, capsule(&change))
-        .await
-        .unwrap();
     assert!(matches!(
-        pin.publish(prepared).await,
+        pin.publish(
+            &change,
+            capsule(&change),
+            &Default::default(),
+            &tokio_util::sync::CancellationToken::new()
+        )
+        .await,
         Err(WriteError::CapsuleCommitUncertain { .. })
     ));
     pin.release().await.unwrap();

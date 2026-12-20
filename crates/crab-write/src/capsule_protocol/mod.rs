@@ -177,25 +177,67 @@ impl PinnedGitRoot {
         self.pin.live()
     }
 
-    /// Commit one exact successor. A restore must close admission and drain
-    /// pins before rotating the ref epoch, so no final root GET is necessary.
-    pub async fn publish(&self, prepared: PreparedCapsulePublication) -> Result<()> {
-        let PreparedCapsulePublication {
-            base,
-            transaction,
-            mut refs,
-            ..
-        } = prepared;
-        if refs.len() != 1
-            || transaction.plan_id().is_some()
-            || base.record().digest() != self.root.record().digest()
-        {
+    /// Prepare and publish a single direct update without a coordinator leaf.
+    /// A restore must drain this pin before rotating the ref epoch.
+    pub async fn publish(
+        &self,
+        transaction: &CapsuleTransaction,
+        capsule: Capsule,
+        captured: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        if cancel.is_cancelled() || !self.live() {
+            return Err(WriteError::Cancelled);
+        }
+        if transaction.edits().len() != 1 || transaction.plan_id().is_some() {
             return Err(WriteError::Internal(
-                "publication does not match pinned root".into(),
+                "expected one unplanned ref update".into(),
             ));
         }
-        let head = refs.remove(0);
-        if !self.live() {
+        let (snapshots, run) =
+            prepare_leaf(&self.layout, &self.root, transaction, capsule, captured).await?;
+        let snapshot = snapshots
+            .into_iter()
+            .next()
+            .ok_or_else(|| WriteError::Internal("direct update lost its ref snapshot".into()))?;
+        let (head, compacted) = build_ref_successor(
+            &self.layout,
+            snapshot,
+            &transaction.edits()[0],
+            &transaction.id()?,
+            &run_pointer(&run)?,
+            Some(&run),
+        )
+        .await?;
+        if let Some(compacted) = compacted {
+            // Only coordinator repair needs a separate leaf when compaction
+            // absorbed it. Byte pressure can instead fold an older prefix.
+            let mut runs = vec![compacted];
+            if head
+                .candidate
+                .visible(&Default::default())
+                .frontier()
+                .iter()
+                .any(|pointer| pointer.hash() == run.hash())
+            {
+                runs.push(run);
+            }
+            // Both writes protect the new frontier. Drain them before the CAS
+            // or pin release, including when either operation fails.
+            let (retained, uploaded) = futures_util::future::join(
+                retain_sources(&self.layout, &head, self.root.record().root().generation()),
+                upload_immutable_runs(&self.layout, runs),
+            )
+            .await;
+            retained?;
+            uploaded?;
+        } else {
+            self.layout
+                .store()
+                .put_if_absent_verified(&self.layout.capsule_path(run.hash()), run.bytes().clone())
+                .await?;
+        }
+        if cancel.is_cancelled() || !self.live() {
             return Err(WriteError::Cancelled);
         }
         // A lost CAS response may leave a delayed write in flight. Preserve
@@ -209,7 +251,7 @@ impl PinnedGitRoot {
         }
         result?;
         if !self.live() {
-            verify_ref_epoch(&self.layout, &base).await?;
+            verify_ref_epoch(&self.layout, &self.root).await?;
         }
         Ok(())
     }
@@ -392,16 +434,14 @@ pub async fn prepare_publication(
     .await
 }
 
-/// Prepare publication using ref-head versions already captured by push admission.
-pub async fn prepare_publication_with_ref_head_bases(
+async fn prepare_leaf(
     router: &StoreLayout<Store>,
-    base: RootSnapshot,
+    base: &RootSnapshot,
     transaction: &CapsuleTransaction,
     capsule: Capsule,
     push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
-) -> Result<PreparedCapsulePublication> {
-    validate_capsule_binding(&base, transaction, &capsule)?;
-    let transaction_id = transaction.id()?;
+) -> Result<(Vec<RefHeadSnapshot>, CapsuleRun)> {
+    validate_capsule_binding(base, transaction, &capsule)?;
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(transaction.edits().iter().cloned().map(|edit| {
         let captured = push_ref_head_bases.get(edit.ref_name()).cloned();
@@ -433,6 +473,20 @@ pub async fn prepare_publication_with_ref_head_bases(
     // Leaf authentication scans the full payload. Keep lease renewal and
     // other async work schedulable while encoding a large publication.
     let run = tokio::task::spawn_blocking(move || capsule_leaf_run(capsule)).await??;
+    Ok((snapshots, run))
+}
+
+/// Prepare publication using ref-head versions already captured by push admission.
+pub async fn prepare_publication_with_ref_head_bases(
+    router: &StoreLayout<Store>,
+    base: RootSnapshot,
+    transaction: &CapsuleTransaction,
+    capsule: Capsule,
+    push_ref_head_bases: &std::collections::BTreeMap<String, Option<(Bytes, ETag)>>,
+) -> Result<PreparedCapsulePublication> {
+    let transaction_id = transaction.id()?;
+    let (snapshots, run) =
+        prepare_leaf(router, &base, transaction, capsule, push_ref_head_bases).await?;
     let leaf = &run;
     let pointer = &run_pointer(&run)?;
     let generation = base.record().root().generation();
@@ -1725,52 +1779,31 @@ async fn prepare_ref_successor(
     edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
     transaction_id: &str,
     leaf: &CapsulePointer,
+    known_leaf: Option<&CapsuleRun>,
+    generation: u64,
+) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
+    let (head, compacted) =
+        build_ref_successor(router, snapshot, edit, transaction_id, leaf, known_leaf).await?;
+    if compacted.is_some() {
+        retain_sources(router, &head, generation).await?;
+    }
+    Ok((head, compacted))
+}
+
+async fn build_ref_successor(
+    router: &StoreLayout<Store>,
+    snapshot: RefHeadSnapshot,
+    edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
+    transaction_id: &str,
+    leaf: &CapsulePointer,
     // The immutable leaf owns the full object/member admission map. Sharing it
     // avoids copying repository-sized evidence once for every edited ref. A
     // streamed leaf is already stored, so compaction reads it like any source.
     known_leaf: Option<&CapsuleRun>,
-    generation: u64,
 ) -> Result<(PreparedRefHead, Option<CapsuleRun>)> {
     let mut frontier = snapshot.visible.frontier().to_vec();
     frontier.push(leaf.clone());
     let compacted = compact_ref_frontier(router, &mut frontier, known_leaf).await?;
-    if compacted.is_some() {
-        let remaining = frontier
-            .iter()
-            .map(CapsulePointer::hash)
-            .collect::<std::collections::BTreeSet<_>>();
-        let retired = snapshot
-            .visible
-            .frontier()
-            .iter()
-            .filter(|pointer| !remaining.contains(pointer.hash()))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Captured catalog/visibility readers still address the old immutable
-        // bodies. Publish their lifetime before any replacement ref CAS can hide them.
-        crab_metadata::capsule_protocol::retain_capsule_sources(
-            router,
-            edit.ref_name(),
-            generation,
-            &retired,
-        )
-        .await
-        .map_err(|error| match error {
-            // Retry a mutable head race before ref visibility by refreshing
-            // admission. Conflicting immutable segment bytes must remain terminal.
-            crab_metadata::error::MetadataError::Storage {
-                source: StorageError::StateConflict { path },
-            } if object_store::path::Path::from(path.as_str())
-                .prefix_matches(&router.capsule_source_heads_prefix()) =>
-            {
-                WriteError::RefChanged {
-                    ref_name: edit.ref_name().to_owned(),
-                    path,
-                }
-            }
-            error => error.into(),
-        })?;
-    }
     let state = snapshot.visible.successor(
         edit.new_oid().map(str::to_owned),
         edit.peeled_oid().map(str::to_owned),
@@ -1785,6 +1818,53 @@ async fn prepare_ref_successor(
         },
         compacted,
     ))
+}
+
+async fn retain_sources(
+    router: &StoreLayout<Store>,
+    head: &PreparedRefHead,
+    generation: u64,
+) -> Result<()> {
+    let remaining = head
+        .candidate
+        .visible(&Default::default())
+        .frontier()
+        .iter()
+        .map(CapsulePointer::hash)
+        .collect::<std::collections::BTreeSet<_>>();
+    let retired = head
+        .original
+        .visible
+        .frontier()
+        .iter()
+        .filter(|pointer| !remaining.contains(pointer.hash()))
+        .cloned()
+        .collect::<Vec<_>>();
+    // Captured catalog/visibility readers still address the old immutable
+    // bodies. Publish their lifetime before any replacement ref CAS can hide them.
+    crab_metadata::capsule_protocol::retain_capsule_sources(
+        router,
+        head.candidate.ref_name(),
+        generation,
+        &retired,
+    )
+    .await
+    .map_err(|error| match error {
+        // Retry a mutable head race before ref visibility by refreshing
+        // admission. Conflicting immutable segment bytes must remain terminal.
+        crab_metadata::error::MetadataError::Storage {
+            source: StorageError::StateConflict { path },
+        } if object_store::path::Path::from(path.as_str())
+            .prefix_matches(&router.capsule_source_heads_prefix()) =>
+        {
+            WriteError::RefChanged {
+                ref_name: head.candidate.ref_name().to_owned(),
+                path,
+            }
+        }
+        error => error.into(),
+    })?;
+    Ok(())
 }
 
 async fn upload_immutable_runs(router: &StoreLayout<Store>, runs: Vec<CapsuleRun>) -> Result<()> {

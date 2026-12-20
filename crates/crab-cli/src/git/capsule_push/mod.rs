@@ -1191,30 +1191,34 @@ async fn publish_capsule(
     });
     let Some(replication) = config.active_active_replication.as_ref() else {
         let publish = async {
-            let prepared = crab_write::capsule_protocol::prepare_publication_with_ref_head_bases(
-                layout,
-                base,
-                transaction,
-                capsule,
-                push_ref_head_bases,
-            )
-            .await?;
-            drop(upload);
-            if let Some(progress) = &config.progress {
-                progress.add_git_upload_bytes(capsule_size);
-                progress.finish_git_pack_body();
+            let finish_upload = || {
+                drop(upload);
+                if let Some(progress) = &config.progress {
+                    progress.add_git_upload_bytes(capsule_size);
+                    progress.finish_git_pack_body();
+                }
+            };
+            if let Some(pin) = pin {
+                pin.publish(transaction, capsule, push_ref_head_bases, cancel)
+                    .await?;
+                finish_upload();
+            } else {
+                let prepared =
+                    crab_write::capsule_protocol::prepare_publication_with_ref_head_bases(
+                        layout,
+                        base,
+                        transaction,
+                        capsule,
+                        push_ref_head_bases,
+                    )
+                    .await?;
+                finish_upload();
+                if cancel.is_cancelled() {
+                    return Err(crab_write::WriteError::Cancelled);
+                }
+                crab_write::capsule_protocol::publish_prepared(layout, prepared).await?;
             }
-            // Ref/GC renewal may fail while immutable preparation runs. Check
-            // its scoped token before visibility, then resolve the commit fully.
-            if cancel.is_cancelled() {
-                return Err(crab_write::WriteError::Cancelled);
-            }
-            match pin {
-                Some(pin) => pin.publish(prepared).await,
-                None => crab_write::capsule_protocol::publish_prepared(layout, prepared)
-                    .await
-                    .map(|_| ()),
-            }
+            Ok(())
         }
         .await;
         return match publish {
