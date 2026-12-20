@@ -373,24 +373,23 @@ async fn run_inner(
         router.repo_prefix().to_owned(),
         router.global_prefix().to_owned(),
     );
-    let view = match advertised {
-        Some(view) => view,
-        None => {
-            let root = match pin {
-                Some(pin) => pin.root().clone(),
-                None => crab_write::capsule_protocol::open_root(&layout).await?,
-            };
-            let requested_refs = specs
-                .iter()
-                .map(|spec| spec.dst.clone())
-                .collect::<BTreeSet<_>>();
-            crab_read::capsule_protocol::open_ref_view_from_root_for_push(
-                &layout,
-                root,
-                &requested_refs,
-            )
-            .await?
-        }
+    let view = if let Some(view) = advertised {
+        view
+    } else {
+        let root = match pin {
+            Some(pin) => pin.root().clone(),
+            None => crab_write::capsule_protocol::open_root(&layout).await?,
+        };
+        let requested_refs = specs
+            .iter()
+            .map(|spec| spec.dst.clone())
+            .collect::<BTreeSet<_>>();
+        crab_read::capsule_protocol::open_ref_view_from_root_for_push(
+            &layout,
+            root,
+            &requested_refs,
+        )
+        .await?
     };
     view.root_snapshot()
         .record()
@@ -1166,6 +1165,10 @@ enum CapsulePublishAttempt {
     RefChanged,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the root pin must stay borrowed through ref publication"
+)]
 async fn publish_capsule(
     config: &PushConfig,
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
@@ -1215,7 +1218,7 @@ async fn publish_capsule(
         }
         .await;
         return match publish {
-            Ok(_) => Ok(CapsulePublishAttempt::Committed(None)),
+            Ok(()) => Ok(CapsulePublishAttempt::Committed(None)),
             Err(crab_write::WriteError::RefChanged { .. }) => Ok(CapsulePublishAttempt::RefChanged),
             Err(error) => Err(error.into()),
         };
