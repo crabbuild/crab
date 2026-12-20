@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from hosted_git import hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
@@ -99,6 +99,28 @@ http://{address} {{
             if trace:
                 trace.storage(event, method)
             counts[method] += 1
+            # Classify LISTs by prefix and other requests by path. Retain only
+            # fixed category names, never provider keys or query strings.
+            key = parse_qs(uri.query).get("prefix", [""])[0] if method == "LIST" else unquote(uri.path)
+            for part, category in (
+                ("http-transfer-admission", "transfer"),
+                ("internal/gc-fence", "gc"),
+                ("internal/publication-pins", "pins"),
+                ("internal/branch-rulesets", "policy"),
+                ("internal/lfs-locks", "lfs_lock"),
+                ("internal/publication-plan-", "plan_lock"),
+                ("/locks/", "other_lock"),
+                ("v2/refs/heads", "refs"),
+                ("v2/transactions/", "transactions"),
+                ("v2/plans/", "plans"),
+                ("v2/root", "root"),
+                ("/v2/", "other_v2"),
+                ("cellar", "cellar"),
+                ("", "other"),
+            ):
+                if part in key:
+                    counts[f"path_{category}"] += 1
+                    break
             traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]
             counts["in_bytes"] += event["bytes_read"]
