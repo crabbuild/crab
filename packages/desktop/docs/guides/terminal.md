@@ -157,6 +157,14 @@ Closing a helper tab leaves unread replies in the parent inbox. Use **Agent runs
 
 Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
 
+#### Switch between a task and its worktree
+
+1. Open **Agent runs**. Each parent terminal lists its open tasks. Select a task name to focus its existing tab, including in another pane.
+2. Select the branch under the task or in its breadcrumb. Desktop checks that Git still lists the original branch and path, then opens the checkout as the active repository. Shared tasks use the parent checkout.
+3. Use **Back to** in the worktree terminal to return to the task. Select the parent in the breadcrumb to return to its prompt and inbox.
+
+**Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**.
+
 #### Keep a task running across restarts
 
 Ordinary helpers support two-way messages until you close or hide their parent, unload its workspace or quit Desktop. To keep an isolated task running through a Desktop restart or update, use a fresh local parent tab with the terminal daemon available.
@@ -173,7 +181,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 #### Review and integrate
 
-1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
+1. Open **Agent runs → Changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
 

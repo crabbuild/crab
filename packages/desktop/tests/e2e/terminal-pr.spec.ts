@@ -55,6 +55,7 @@ else
   crab terminal context --pr > ../review-context
 fi
 `, { mode: 0o755 });
+    writeFileSync(path.join(root, ".zshrc"), "unset HISTFILE\n");
     const settings = path.join(root, "settings.json");
     writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: { codex: { binaryPath } } }));
     const app = await desktopApp.launch({ executablePath: packagedExecutable(), args: ["--user-data-dir=" + path.join(root, "profile")],
@@ -110,6 +111,36 @@ fi
       expect(readFileSync(file, "utf8")).toBe("working version\n");
       const unread = button("Agent runs 2 unread");
       await expect(unread).toBeVisible();
+      await unread.click();
+      const group = page.getByRole("region", { name: /^Tasks from / });
+      await expect(group.getByRole("button", { name: /^Switch to task / })).toHaveCount(2);
+      await group.getByRole("button", { name: /^Switch to task staged-/ }).click();
+      const task = page.getByRole("navigation", { name: "Agent task" });
+      const visit = task.getByRole("button", { name: /^Open worktree for staged-/ });
+      const cwd = readFileSync(path.join(root, "isolated-path"), "utf8").trim();
+      const branch = execFileSync("git", ["branch", "--show-current"], { cwd, encoding: "utf8" }).trim();
+      await expect(visit).toHaveText(branch);
+      await visit.click();
+      const back = page.getByRole("button", { name: /^Back to staged-/ });
+      await expect(back).toBeVisible();
+      await expect(page).toHaveTitle("Crab Desktop — repo / " + path.basename(cwd));
+      await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
+      await page.keyboard.type("git rev-parse --show-toplevel > ../visited");
+      await page.keyboard.press("Enter");
+      await expect.poll(() => result("visited")).toBe(cwd + "\n");
+      await back.click();
+      await expect(visit).toBeVisible();
+      await expect(unread).toBeVisible();
+      await unread.click();
+      await group.getByRole("button", { name: /^Open worktree for staged-/ }).click();
+      await expect(back).toBeVisible();
+      await back.click();
+      await expect(visit).toBeVisible();
+      execFileSync("git", ["branch", "-m", "renamed"], { cwd });
+      await visit.click();
+      await expect(page.getByText("Cannot open worktree", { exact: true })).toBeVisible();
+      await button("Back to parent terminal").click();
+      await expect(task).toBeHidden();
       const helper = page.locator("[data-tab-id]").filter({ hasText: "staged-" });
       await helper.hover();
       await helper.getByRole("button", { name: "Close terminal" }).click();

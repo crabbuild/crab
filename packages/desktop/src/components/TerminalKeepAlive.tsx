@@ -49,6 +49,7 @@ export interface TerminalKeepAliveProps {
   activeRepoId: string | null;
   /** Maximum number of repos whose terminals are kept alive simultaneously. */
   maxKeptAlive: number;
+  openWorktree?: (path: string) => Promise<string>;
 }
 
 export interface TerminalKeepAliveHandle {
@@ -76,7 +77,7 @@ export interface TerminalKeepAliveHandle {
  * Repository IDs change on workspace reopen, so they cannot own terminal lifetime.
  */
 export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKeepAliveProps>(
-  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
+  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, openWorktree, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
     // LRU order: index 0 = most recently used, last = least recently used.
     const [lruOrder, setLruOrder] = useState<string[]>([]);
 
@@ -227,13 +228,22 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
       return () => clearInterval(intervalId);
     }, []);
 
+    const [visit, setVisit] = useState<{ source: string; target: string; tab: string; name: string }>();
+    // A direct trip into a checkout must not evict the originating PTY,
+    // even when the normal terminal cache holds only one repository.
+    const origin = visit && repos.some(r => r.repo_id === visit.source) && repos.some(r => r.repo_id === visit.target)
+      ? repoKey(visit.source) : undefined;
+    useEffect(() => {
+      if (visit && (!origin || activeRepoId && activeRepoId !== visit.target)) setVisit(undefined);
+    }, [activeRepoId, visit, origin]);
+
     // Enforce the cap: keep all pinned repos plus the first `effectiveCap`
     // unpinned entries from the LRU list. Pinned repos are never evicted.
     const keptAlive = (() => {
       const pinned: string[] = [];
       const unpinned: string[] = [];
       for (const repoId of lruOrder) {
-        if (pinnedRepos.has(repoId)) {
+        if (repoId === origin || pinnedRepos.has(repoId)) {
           pinned.push(repoId);
         } else {
           unpinned.push(repoId);
@@ -245,14 +255,14 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
 
     // If trimming happened, update state so evicted entries are truly gone.
     // We compare lengths to avoid running on every render.
-    const unpinnedCount = lruOrder.filter((id) => !pinnedRepos.has(id)).length;
+    const unpinnedCount = lruOrder.filter((id) => id !== origin && !pinnedRepos.has(id)).length;
     useEffect(() => {
       if (unpinnedCount > effectiveCap) {
         setLruOrder((prev) => {
           const pinned: string[] = [];
           const unpinned: string[] = [];
           for (const id of prev) {
-            if (pinnedRepos.has(id)) {
+            if (id === origin || pinnedRepos.has(id)) {
               pinned.push(id);
             } else {
               unpinned.push(id);
@@ -262,7 +272,7 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
         });
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [unpinnedCount, effectiveCap, pinnedRepos]);
+    }, [unpinnedCount, effectiveCap, pinnedRepos, origin]);
 
     return (
       <>
@@ -284,6 +294,11 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 repo={repo}
                 persistenceKey={repo.path ?? repo.repo_id}
                 visible={isActive}
+                taskReturn={origin && visit?.target === repo.repo_id ? visit : undefined}
+                onVisitTask={openWorktree && (async (run) => {
+                  const target = await openWorktree(run.cwd);
+                  setVisit({ source: repo.repo_id, target, tab: run.tabId, name: run.name });
+                })}
                 startupRequest={isActive ? startupRequest : null}
                 onStartupRequestHandled={onStartupRequestHandled}
                 sshRequest={isActive ? sshRequest : null}

@@ -979,10 +979,13 @@ function RepoSidebarEntry({
           )}
         >
           {isPinned && <Pin size={10} className="shrink-0 text-primary" />}
-          <span className={clsx("min-w-0 flex-1 truncate font-medium", repo.deferred && "opacity-60")}>
-            {repo.label}
+          <span className={clsx("min-w-0 flex-1 font-medium", repo.deferred && "opacity-60")}>
+            <span className="block truncate" title={repo.url}>{repo.label}</span>
+            {attention && <span title={"Terminal · " + attention.label}
+              className={clsx("block truncate text-[11px] font-normal", attention.urgent ? "text-warning" : "text-muted-foreground")}>
+              {attention.label}
+            </span>}
           </span>
-          {attention && <span title={"Terminal · " + attention.label} className={"max-w-48 truncate " + (attention.urgent ? "text-warning" : "text-muted-foreground")}>{attention.label}</span>}
           {linkedWorktrees.length > 0 && (
             <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 text-[9px] font-medium text-primary">
               {linkedWorktrees.length + 1}
@@ -1015,7 +1018,7 @@ function RepoSidebarEntry({
       </div>
 
       {/* Worktree items */}
-      {!expanded && (
+      {!expanded && !attention && (
         <div className="truncate pl-7 pr-3 pb-0.5 font-mono text-[10px] text-muted-foreground">
           {repo.url}
         </div>

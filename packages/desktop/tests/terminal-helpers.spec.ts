@@ -417,6 +417,11 @@ it("routes recovered reports by run ID even when two parents used the same name"
   await expect(command("one", "wait", "review")).rejects.toThrow("run ID");
   expect(await command("one", "wait", "@types")).toMatchObject({ text: "types" });
   expect(termAgentAck.mock.calls).toEqual([["types", "/repo"]]);
+  expect(helpers.runs()).toMatchObject([
+    { tabId: "types", ownerTabId: "one", unread: 0 },
+    { tabId: "lint", ownerTabId: "one", unread: 1 },
+  ]);
+  expect(await command("one", "status", "@types")).not.toHaveProperty("ownerTabId");
   expect(await command("one", "status", "@lint")).toMatchObject({ unread: 1 });
   helpers.close("lint");
   expect(termAgentAck).toHaveBeenCalledTimes(1);

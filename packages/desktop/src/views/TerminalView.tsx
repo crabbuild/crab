@@ -30,14 +30,15 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import { ControlTooltip } from "@/components/ui/tooltip";
-import { TerminalRuns } from "../components/TerminalRuns";
-import { isCommit, readRuns, type AgentRun } from "../lib/terminal-runs";
+import { TaskBreadcrumb, TerminalRuns, type OpenRun } from "../components/TerminalRuns";
+import { isCommit, readRuns, verifyRun, type AgentRun } from "../lib/terminal-runs";
 import { TerminalHelpers } from "@/lib/terminal-helpers";
 import { requestConfirmation, requestPrompt } from "@/lib/application-dialogs";
 import { FitAddon, SearchAddon, Terminal as GhosttyTerminal } from "@aurigax-ai/ghostty-web";
 import clsx from "clsx";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowDown,
   ArrowDownToLine,
   ArrowUp,
@@ -52,6 +53,8 @@ import {
   LayoutGrid,
   Lock,
   MoreHorizontal,
+  Network,
+  CornerDownRight,
   Palette,
   Plus,
   PanelLeftOpen,
@@ -177,6 +180,8 @@ export interface SshTerminalRequest {
 }
 
 interface Props {
+  onVisitTask?: (run: OpenRun) => Promise<void>;
+  taskReturn?: { tab: string; name: string };
   persistenceKey: string;
   startupRequest?: StartupCommand | null;
   onStartupRequestHandled?: () => void;
@@ -201,6 +206,7 @@ interface Props {
 type ProgramState = keyof typeof programLabels;
 
 interface TermTab {
+  helper?: boolean;
   programState?: ProgramState;
   id: string;
   title: string;
@@ -568,7 +574,7 @@ function savePasteGuardConfig(config: PasteGuardConfig) {
  * - Export output (text / HTML)
  * - Copy all output, rename tabs, search, context menu
  */
-export function TerminalView({ repo, persistenceKey, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
+export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, visible = true, defaultSessionType, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }: Props) {
   const initialLeaf = createLeaf();
   const [splitTree, setSplitTree] = useState<SplitNode>(initialLeaf);
   const [activePaneId, setActivePaneId] = useState(initialLeaf.id);
@@ -585,6 +591,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   } | null>(null);
   const [renamingTab, setRenamingTab] = useState<string | null>(null);
   const [runReview, setRunReview] = useState<AgentRun | null>();
+  const visiting = useRef(false);
   const [runVersion, setRunVersion] = useState(0);
   useEffect(() => { if (!visible) setRunReview(undefined); }, [visible]);
   const hasHelpers = getAllLeaves(splitTree).some(leaf => leaf.tabs.some(tab => tab.helper));
@@ -1445,12 +1452,36 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     window.dispatchEvent(new CustomEvent("crab:terminal-list", { detail: { repoId: repo.repo_id, tabs: [] } }));
   }, [repo.repo_id]);
 
-  function focusOpenTab(tabId: string) {
+  function selectTab(tabId: string) {
     const leaf = findLeafByTab(splitTreeRef.current, tabId);
     if (!leaf) return;
     setActivePaneId(leaf.id);
-    setSplitTree((prev) => updateLeaf(prev, leaf.id, (l) => ({ ...l, activeTab: tabId })));
+    setSplitTree(prev => updateLeaf(prev, leaf.id, l => ({ ...l, activeTab: tabId })));
+    setTabBadges(prev => { const next = new Map(prev); next.delete(tabId); return next; });
+    const mru = tabMruRef.current.get(leaf.id) ?? [];
+    tabMruRef.current.set(leaf.id, [tabId, ...mru.filter(id => id !== tabId)]);
+  }
+
+  function focusOpenTab(tabId: string) {
+    selectTab(tabId);
+    setRunReview(undefined);
     setSessionsManagerOpen(false);
+  }
+
+  async function visitTask(run: OpenRun) {
+    if (!onVisitTask || visiting.current) return;
+    visiting.current = true;
+    try {
+      await verifyRun(repo.repo_id, run);
+      if (!prevVisibleRef.current || !helpers.owns(run.tabId)) return;
+      await onVisitTask(run);
+      setRunReview(undefined);
+    } catch (error) {
+      setRunReview(undefined);
+      publishToast({ kind: "error", title: "Cannot open worktree", body: error instanceof Error ? error.message : String(error) });
+    } finally {
+      visiting.current = false;
+    }
   }
 
   useEffect(() => {
@@ -2307,7 +2338,12 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   const filteredHistory = cmdFilter
     ? cmdHistory.filter((c) => c.toLowerCase().includes(cmdFilter.toLowerCase()))
     : cmdHistory;
-  const openTerminalTabs = getAllLeaves(splitTree).flatMap((leaf) =>
+  const leaves = getAllLeaves(splitTree);
+  const tabs = leaves.flatMap(leaf => leaf.tabs);
+  const runs = hasHelpers || runReview !== undefined ? helpers.runs() : [];
+  const reviewing = runs.find(run => run.runId === runReview?.runId);
+  const canAct = foreground && (!reviewing || !("ownerTabId" in reviewing) || reviewing.ownerTabId === foreground);
+  const openTerminalTabs = leaves.flatMap((leaf) =>
     leaf.tabs.map((tab) => ({ paneId: leaf.id, tab: tab as TermTab })),
   );
   const openTerminalIds = new Set(openTerminalTabs.map(({ tab }) => tab.id));
@@ -2341,15 +2377,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   return (
     <div className="flex h-full w-full min-w-0 flex-col bg-background">
       {visible && runReview !== undefined && (
-        <TerminalRuns repo={repo} runs={helpers.runs()} selected={runReview}
+        <TerminalRuns repo={repo} runs={runs} selected={runReview} tabs={tabs} active={pane?.activeTab}
+          onFocus={focusOpenTab} onVisit={onVisitTask && visitTask}
           reports={reportOwner ? helpers.reports(reportOwner) : []}
           onRead={id => { if (reportOwner) helpers.receive(reportOwner, id); }}
-          onCheck={foreground && runReview ? async path => {
+          onCheck={canAct && runReview ? async path => {
             const pending = handleHelper(foreground, ["workflow", "run", path, "--agent", runReview.runId], new AbortController());
             if (!pending) throw new Error("Parent terminal unavailable");
             await pending;
           } : undefined}
-          onIntegrate={foreground ? async (action, sha) => {
+          onIntegrate={canAct ? async (action, sha) => {
             if (!runReview) return;
             setRunReview(undefined);
             try {
@@ -2507,10 +2544,16 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
           >
             <Search aria-hidden="true" />
           </Button>
+          {taskReturn && (
+            <Button size="xs" variant="outline" className="max-w-56" onClick={() =>
+              window.dispatchEvent(new CustomEvent("crab:term-activate-tab", { detail: taskReturn.tab }))}>
+              <ArrowLeft /><span className="truncate">Back to {taskReturn.name}</span>
+            </Button>
+          )}
           {(hasHelpers || helpers.history.length > 0 || unreadReports > 0) && (
-            <Button size="compact" variant="ghost" onClick={() => setRunReview(null)}>
-              Agent runs
-              {unreadReports > 0 && <span className="text-primary">{unreadReports} unread</span>}
+            <Button size="xs" variant="ghost" onClick={() => setRunReview(null)}>
+              <Network aria-hidden="true" />Agent runs
+              {unreadReports > 0 && <span className="text-info">{unreadReports} unread</span>}
             </Button>
           )}
           <Button
@@ -2814,6 +2857,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
             onResize={(id, sizes) => setSplitTree(tree => updateBranchSizes(tree, id, sizes))}
             root={splitTree}
             renderLeaf={(leaf) => {
+              const task = runs.find((run): run is OpenRun => "tabId" in run && run.tabId === leaf.activeTab);
+              const parent = task && tabs.find(tab => tab.id === task.ownerTabId);
               // Build a map of tab ID → resolvedSessionType for this leaf's tabs.
               const sessionTypes = new Map<string, "daemon" | "in-process">();
               for (const t of leaf.tabs) {
@@ -2840,7 +2885,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
                 onSplitRight={() => splitPane("horizontal", leaf.id)}
                 onSplitDown={() => splitPane("vertical", leaf.id)}
                 onClose={getAllLeaves(splitTree).length > 1 ? () => removePane(leaf.id) : undefined}
-                onSetActiveTab={(tabId) => { setSplitTree((prev) => updateLeaf(prev, leaf.id, (l) => ({ ...l, activeTab: tabId }))); setTabBadges((prev) => { const next = new Map(prev); next.delete(tabId); return next; }); const mru = tabMruRef.current.get(leaf.id) ?? []; tabMruRef.current.set(leaf.id, [tabId, ...mru.filter((id) => id !== tabId)]); }}
+                onSetActiveTab={selectTab}
+                taskBreadcrumb={task && parent && <TaskBreadcrumb run={task} parent={parent}
+                  onVisit={onVisitTask && visitTask} onFocus={focusOpenTab} onSelect={setRunReview} />}
                 onRenameTab={renameTab}
                 renamingTab={renamingTab}
                 setRenamingTab={setRenamingTab}
@@ -3019,6 +3066,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 // --- Sub-components ---
 
 interface TerminalPaneProps {
+  taskBreadcrumb?: React.ReactNode;
   pane: LeafNode; isActive: boolean; theme: "dark" | "light";
   schemeId: string;
   broadcastMode: boolean; allTermIds: string[];
@@ -3070,7 +3118,7 @@ function TerminalPane({
   onSetActiveTab, onRenameTab, renamingTab, setRenamingTab,
   containerRefs, terminalsRef, pendingRestoreSnapshotsRef, shellIntegrationRef, pendingDataRef, bookmarkManagersRef, onContextMenu,
   availableShells, shellMenuOpen, onShellMenuToggle,
-  onAddHistory, repoCwd, writeTerminal, onUpdateTabTitle, onPaste, tabBadges, programStates, updateProgramState, onCommandComplete,
+  onAddHistory, repoCwd, taskBreadcrumb, writeTerminal, onUpdateTabTitle, onPaste, tabBadges, programStates, updateProgramState, onCommandComplete,
   breadcrumbDefault, breadcrumbPerTab, onToggleBreadcrumb, fontConfig, sessionTypes,
   visible, backgroundSessionCount, onOpenSessionManager,
 }: TerminalPaneProps) {
@@ -3709,7 +3757,7 @@ function TerminalPane({
       </div>
 
       {/* Breadcrumb bar — shows tracked cwd above terminal viewport (per-tab toggle) */}
-      {(() => {
+      {taskBreadcrumb ?? (() => {
         const tabId = pane.activeTab;
         const enabled = tabId ? (breadcrumbPerTab.get(tabId) ?? breadcrumbDefault) : breadcrumbDefault;
         return enabled && trackedCwd ? (
@@ -3932,7 +3980,7 @@ function TerminalTabStrip({
         {tabs.map((t) => {
           const sType = sessionTypes.get(t.id) ?? t.resolvedSessionType;
           const isDaemon = sType === "daemon";
-          const ModeIcon = isDaemon ? SendToBack : TerminalIcon;
+          const ModeIcon = t.helper ? CornerDownRight : isDaemon ? SendToBack : TerminalIcon;
           const modeDescription = isDaemon
             ? "Daemon terminal — keeps running after Crab closes"
             : "Normal terminal — ends when its tab or Crab closes";
@@ -3951,14 +3999,6 @@ function TerminalTabStrip({
               <Button size="compact" variant="ghost" className="hidden group-hover:flex focus:flex"
                 title="Open terminal in new window" aria-label={"Open " + t.title + " in new window"}
                 onClick={e => { e.stopPropagation(); onDetach(t); }}><ExternalLink size={12} /></Button>
-              {t.programState && (
-                <span className={clsx("shrink-0 text-[11px] font-medium",
-                  t.programState === "blocked" ? "text-warning" : t.programState === "error" ? "text-destructive" :
-                  t.programState === "done" ? "text-success" : "text-muted-foreground")}
-                  data-program-state={t.programState}>
-                  {programLabels[t.programState]}
-                </span>
-              )}
               {!t.programState && activeTab !== t.id && tabBadges.has(t.id) && (
                 <span
                   className={clsx(
@@ -4019,6 +4059,14 @@ function TerminalTabStrip({
                 >
                   {t.title}
                 </Button>
+              )}
+              {t.programState && (
+                <span className={clsx("shrink-0 text-[11px] font-medium",
+                  t.programState === "blocked" ? "text-warning" : t.programState === "error" ? "text-destructive" :
+                  t.programState === "done" ? "text-success" : t.programState === "working" ? "text-info" : "text-muted-foreground")}
+                  data-program-state={t.programState}>
+                  {programLabels[t.programState]}
+                </span>
               )}
               <Button
                 variant="ghost"

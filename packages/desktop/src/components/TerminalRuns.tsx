@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { ArrowUpRight, ChevronRight, FileDiff, GitBranch, History, Network, Terminal } from "lucide-react";
+import { cn } from "../lib/utils";
+import type { LeafTab } from "../lib/terminal-split-tree";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { checkResults } from "../lib/terminal-checks";
@@ -9,9 +12,16 @@ import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
 import { DiffView } from "../views/DiffView";
 
+type Run = ReturnType<TerminalHelpers["runs"]>[number];
+export type OpenRun = Extract<Run, { tabId: string }>;
+
 interface Props {
+  tabs: LeafTab[];
+  active?: string | null;
+  onFocus: (id: string) => void;
+  onVisit?: (run: OpenRun) => void;
   repo: OpenRepo;
-  runs: ReturnType<TerminalHelpers["runs"]>;
+  runs: Run[];
   selected: AgentRun | null;
   reports: ReturnType<TerminalHelpers["reports"]>;
   onRead: (id: string) => void;
@@ -22,60 +32,138 @@ interface Props {
   onClose: () => void;
 }
 
-export function TerminalRuns({ repo, runs, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+function Branch({ run, onVisit }: { run: Run; onVisit?: Props["onVisit"] }) {
+  if (!run.branch) return <span className="text-xs text-muted-foreground">Shared checkout</span>;
+  const label = <><GitBranch size={13} /><span className="truncate font-mono">{run.branch}</span></>;
+  if (!onVisit || !("tabId" in run)) return <span title={run.cwd} className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">{label}</span>;
+  return (
+    <Button size="xs" variant="ghost" className="min-w-0 max-w-full text-muted-foreground hover:text-foreground"
+      aria-label={`Open worktree for ${run.name}`} title={`Open worktree · ${run.cwd}`} onClick={() => onVisit(run)}>
+      {label}<ArrowUpRight />
+    </Button>
+  );
+}
+
+export function TaskBreadcrumb({ run, parent, onFocus, onVisit, onSelect }: Pick<Props, "onFocus" | "onVisit" | "onSelect"> & {
+  run: OpenRun; parent: LeafTab;
+}) {
+  return (
+    <nav aria-label="Agent task" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 py-0.5 text-xs">
+      <Button variant="ghost" size="xs" className="max-w-[28%] shrink-0" aria-label="Back to parent terminal"
+        title={`Back to ${parent.title}`} onClick={() => onFocus(parent.id)}>
+        <Terminal /><span className="truncate">{parent.presetName || parent.title}</span>
+      </Button>
+      <ChevronRight size={14} className="shrink-0 text-muted-foreground" />
+      <Button size="xs" variant="ghost" className="max-w-[30%] shrink-0" title="Switch agent task" onClick={() => onSelect(null)}>
+        <Network /><span className="truncate">{run.name}</span>
+      </Button>
+      <Branch run={run} onVisit={onVisit} />
+      <Button variant="ghost" size="xs" className="ml-auto shrink-0" onClick={() => onSelect(run)}><FileDiff />Changes</Button>
+    </nav>
+  );
+}
+
+export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, reports, onRead, onCheck, selected, onContinue, onIntegrate, onSelect, onClose }: Props) {
+  const history = runs.filter(run => !("tabId" in run));
+  function row(run: Run) {
+    const open = "tabId" in run;
+    const current = open && run.tabId === active;
+    const canContinue = onContinue && (!open || run.ownerTabId === active);
+    const state = run.state === "running" ? run.activity ?? "working" : run.state === "interrupted" ? "interrupted"
+      : run.exitCode !== 0 ? "error" : run.reported ? "done" : "unreported";
+    const status = state === "interrupted" ? "Interrupted"
+      : state === "error" && run.exitCode !== undefined ? `Exit ${run.exitCode}` : programLabels[state];
+    const agent = run.agent === "codex" ? "Codex" : "Claude Code";
+    return (
+      <li key={run.runId} className={cn("relative flex flex-wrap items-center gap-x-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/60",
+        current && "bg-accent", open && "before:absolute before:-left-4 before:top-0 before:h-[1.375rem] before:w-4 before:rounded-bl-lg before:border-b before:border-l before:border-border after:absolute after:-left-4 after:inset-y-0 after:border-l after:border-border last:after:hidden")}>
+        <div className="min-w-0 flex-1 basis-56">
+          <div className="flex h-7 items-center gap-2">
+            {open ? (
+              <Button size="xs" variant="ghost" aria-label={`Switch to task ${run.name}`} aria-current={current || undefined}
+                title={`Show ${run.name} output`} className="min-w-0 font-semibold" onClick={() => onFocus(run.tabId)}>
+                <span className="truncate">{run.name}</span>
+              </Button>
+            ) : <strong className="truncate pl-2">{run.name}</strong>}
+            <span className="shrink-0 text-muted-foreground">{agent}{run.durableId && " · Durable"}</span>
+            {open && run.unread > 0 && <span className="text-info">{run.unread} unread</span>}
+          </div>
+          <div className={cn("flex items-center", (!open || !run.branch) && "pl-2")}>
+            <Branch run={run} onVisit={onVisit} />
+          </div>
+          {!open && <p className="mt-1 pl-2 text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span title={new Date(run.startedAt).toLocaleString()} className={cn("mr-2 inline-flex items-center gap-1.5",
+            state === "done" ? "text-success" : state === "working" ? "text-info" :
+            state === "blocked" || state === "interrupted" ? "text-warning" :
+            state === "error" ? "text-destructive" : "text-muted-foreground")}>
+            <span className="size-1.5 rounded-full bg-current" />{status}
+          </span>
+          {run.draft && <Button size="xs" variant="ghost" disabled={!canContinue}
+            onClick={() => onContinue?.(run, false, true)}>Clear draft</Button>}
+          {run.state === "running" && run.durableId && (
+            <Button size="xs" variant="outline" disabled={!canContinue} onClick={() => onContinue?.(run, true)}>
+              {run.draft ? "Edit draft" : "Draft follow-up"}
+            </Button>
+          )}
+          {run.branch && run.state !== "running" && run.session && (
+            <Button size="xs" variant="outline" disabled={!canContinue}
+              aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
+          )}
+          {!open && (
+            <Button size="xs" variant="outline" disabled={!canContinue}
+              aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
+          )}
+          <Button size="xs" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)} variant="outline"><FileDiff />Changes</Button>
+        </div>
+      </li>
+    );
+  }
+
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent aria-describedby={undefined} className={selected
-        ? "flex h-[80vh] max-w-[90vw] flex-col gap-3 p-4" : "max-w-xl"}>
-        <DialogTitle className="truncate pr-8 text-sm">
+        ? "flex h-[80vh] max-w-[90vw] flex-col gap-3 p-4" : "max-w-2xl gap-3 p-0"}>
+        <DialogTitle className={cn("truncate pr-8 text-sm", !selected && "flex items-center gap-2 border-b border-border px-6 py-4")}>
+          {!selected && <Network size={15} aria-hidden="true" />}
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
           <RunReview runs={runs} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
-          <div className="max-h-[65vh] space-y-2 overflow-auto">
-            {reports.map((message, index) => <details key={message.runId + ":" + index} className="text-xs">
-              <summary className="cursor-pointer text-primary">Report · {message.from} · {message.runId?.slice(1, 9)}</summary>
-              <p className="my-2 whitespace-pre-wrap break-words select-text">{message.text}</p>
-              {message.runId && reports.find(m => m.runId === message.runId) === message &&
-                <Button size="compact" onClick={() => onRead(message.runId!)}>Mark read</Button>}
-            </details>)}
-            {runs.map(run => (
-              <div key={run.runId} className="flex items-center gap-3 rounded border border-border p-3 text-xs">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong>{run.name}</strong>
-                    <span>{run.agent}{run.durableId ? " · Durable" : ""}</span>
-                    <span className="text-muted-foreground">
-                      {run.state === "running"
-                        ? run.activity && programLabels[run.activity]
-                        : run.state === "interrupted" ? "Interrupted"
-                        : run.exitCode !== 0 ? `Exit ${run.exitCode}` : run.reported ? "Done" : "No report"}
-                    </span>
-                    {"unread" in run && run.unread > 0 && <span className="text-primary">{run.unread} unread</span>}
-                  </div>
-                  <p className="truncate font-mono" title={run.cwd}>{run.branch ?? "Shared checkout"}</p>
-                  <p className="text-muted-foreground">{new Date(run.startedAt).toLocaleString()}</p>
-                </div>
-                {run.draft && <Button size="compact" variant="ghost" disabled={!onContinue}
-                  onClick={() => onContinue?.(run, false, true)}>Clear draft</Button>}
-                {run.state === "running" && run.durableId && (
-                  <Button size="compact" variant="outline" disabled={!onContinue} onClick={() => onContinue?.(run, true)}>
-                    {run.draft ? "Edit draft" : "Draft follow-up"}
+          <div className="max-h-[70vh] space-y-3 overflow-auto px-4 pb-4">
+            {tabs.map(tab => {
+              const children = runs.filter(run => "tabId" in run && run.ownerTabId === tab.id);
+              if (!children.length) return null;
+              const title = tab.presetName || tab.title;
+              return (
+                <section key={tab.id} aria-label={`Tasks from ${title}`}>
+                  <Button size="xs" variant="ghost" aria-current={active === tab.id || undefined} onClick={() => onFocus(tab.id)}
+                    aria-label={`Switch to parent ${title}`} className="max-w-full gap-2 font-semibold">
+                    <Terminal /><span className="truncate">{title}</span>
+                    <span className="text-muted-foreground font-normal">{children.length} {children.length === 1 ? "task" : "tasks"}</span>
+                    {active === tab.id && <span className="text-info font-normal">Current</span>}
                   </Button>
-                )}
-                {run.branch && run.state !== "running" && run.session && (
-                  <Button size="compact" variant="outline" disabled={!onContinue}
-                    aria-label={`Resume ${run.name}`} onClick={() => onContinue?.(run, true)}>{run.draft ? "Review draft" : "Resume"}</Button>
-                )}
-                {!("unread" in run) && (
-                  <Button size="compact" variant="outline" disabled={!onContinue}
-                    aria-label={`Continue ${run.name}`} onClick={() => onContinue?.(run)}>Continue</Button>
-                )}
-                <Button size="compact" aria-label={`Review changes for ${run.name}`} onClick={() => onSelect(run)}>Review changes</Button>
-              </div>
-            ))}
-            <p className="text-xs text-muted-foreground">Resume reopens the CLI conversation. Close the helper tab to continue with a fresh task.</p>
+                  <ul className="pl-8">{children.map(row)}</ul>
+                </section>
+              );
+            })}
+            {reports.length > 0 && <div className="space-y-2 border-t border-border px-2 pt-3">
+              {reports.map((message, index) => <details key={message.runId + ":" + index} className="text-xs">
+                <summary className="cursor-pointer text-primary">Report · {message.from} · {message.runId?.slice(1, 9)}</summary>
+                <p className="my-2 whitespace-pre-wrap break-words select-text">{message.text}</p>
+                {message.runId && reports.find(m => m.runId === message.runId) === message &&
+                  <Button size="compact" onClick={() => onRead(message.runId!)}>Mark read</Button>}
+              </details>)}
+            </div>}
+            {history.length > 0 && <section aria-label="History" className="border-t border-border pt-3">
+              <h3 className="flex items-center gap-2 px-2 text-xs font-medium text-muted-foreground"><History size={14} />History</h3>
+              <ul>{history.map(row)}</ul>
+            </section>}
+            {history.length < runs.length && <p className="border-t border-border px-2 pt-3 text-xs text-muted-foreground">
+              {onContinue ? "Select a task to see its output or a branch to open its worktree." : "Select a parent terminal to resume a task or integrate changes."}
+            </p>}
           </div>
         )}
       </DialogContent>

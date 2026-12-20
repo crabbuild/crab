@@ -149,6 +149,7 @@ export interface SshConnectionState {
 // else (active tab, transient dialogs) stays in component state.
 export interface OpenRepo extends RepoHandle {
   native_error?: string;
+  worktreeParent?: string;
   label: string;
   path?: string;
   openedAt: number;

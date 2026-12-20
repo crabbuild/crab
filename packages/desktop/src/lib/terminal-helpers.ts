@@ -223,7 +223,10 @@ export class TerminalHelpers {
   }
 
   runs() {
-    const live = Array.from(this.children.values(), job => this.describe(job)).reverse();
+    // Tab ownership outlives report acknowledgement and stays out of CLI responses.
+    const live = Array.from(this.children, ([tabId, job]) => ({
+      ...this.describe(job), tabId, ownerTabId: job.parent,
+    })).reverse();
     return [...live, ...this.retained()];
   }
 
