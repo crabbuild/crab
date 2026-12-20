@@ -2411,15 +2411,20 @@ fn failed_batch_reports_refs_earlier_batches_published() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_reuses_only_confirmed_cas_and_cannot_overwrite_a_competing_push() {
-    exercise_direct_pushes(true).await;
+    exercise_direct_pushes(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_shot_folds_verified_local_leaves_without_reusing_admission() {
-    exercise_direct_pushes(false).await;
+    exercise_direct_pushes(false, false).await;
 }
 
-async fn exercise_direct_pushes(stream: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_grant_reuses_admission_but_verifies_capsules_without_a_checksum() {
+    exercise_direct_pushes(false, true).await;
+}
+
+async fn exercise_direct_pushes(stream: bool, grants: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
     git(repo, &["init", "-b", "main"]);
@@ -2437,6 +2442,7 @@ async fn exercise_direct_pushes(stream: bool) {
         .await
         .unwrap();
     let cfg = PushConfig {
+        direct_ref_grants: grants,
         git_dir: Some(repo.join(".git")),
         ..PushConfig::default()
     };
@@ -2473,6 +2479,15 @@ async fn exercise_direct_pushes(stream: bool) {
             if version == 16 {
                 // Allow retention and the seed read, but no per-leaf downloads.
                 assert!((9..=18).contains(&calls), "{:?}", backend.requests());
+            } else if grants {
+                // Seed uses regular admission. The next push registers the
+                // existing branch, then two reads, two writes and proof GET.
+                assert_eq!(
+                    calls,
+                    if version == 2 { 11 } else { 5 },
+                    "{:?}",
+                    backend.requests()
+                );
             } else {
                 assert_eq!(calls, 8, "{:?}", backend.requests());
             }

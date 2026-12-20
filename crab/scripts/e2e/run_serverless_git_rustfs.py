@@ -200,6 +200,27 @@ def round_trip(root, env):
     tip = run("git", "rev-parse", "HEAD", cwd=writer).strip()
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
 
+    # Meter the complete process, including any retries and release. Keep the
+    # endpoint stable across enrollment and the independently launched writer.
+    from run_concurrent_push_smoke import RequestCountingProxy
+    meter = RequestCountingProxy(env["AWS_ENDPOINT_URL"], "models")
+    meter.start()
+    try:
+        upstream = env["AWS_ENDPOINT_URL"]
+        env.update(AWS_ENDPOINT_URL=meter.url, AWS_ENDPOINT_URL_S3=meter.url)
+        run("git", "config", "--local", "crab.directRefGrants", "true", cwd=writer)
+        for change in ("register", "advance"):
+            (writer / "note").write_text(change)
+            run("git", "commit", "-am", change, cwd=writer)
+            before = meter.snapshot()["requests"]
+            run("crab", "push", "origin", "main", cwd=writer)
+        assert meter.snapshot()["requests"] - before == 4, meter.snapshot()
+    finally:
+        env.update(AWS_ENDPOINT_URL=upstream, AWS_ENDPOINT_URL_S3=upstream)
+        meter.close()
+    tip = run("git", "rev-parse", "HEAD", cwd=writer).strip()
+    assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
+
 
 def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None):
     (root / "crab").symlink_to(binary)

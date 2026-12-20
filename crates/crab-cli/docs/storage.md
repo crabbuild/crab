@@ -47,6 +47,27 @@ A normal `git push` also works because Git invokes `git-remote-crab` for a `crab
 
 Preview a large operation with `crab ship . --dry-run -m "Preview"`.
 
+### Reduce requests for repeated branch pushes
+
+Upgrade all clients, servers and maintenance tools that read this repository
+before enabling [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants).
+Older readers can reject the new control and ref records. Use a consistent
+object-store endpoint with conditional writes and full-object SHA-256 support.
+
+```sh
+git config --local crab.directRefGrants true
+crab push origin main
+```
+
+The first eligible fast-forward registers the branch. Later Git-only pushes
+can use two reads and two writes, including a verified capsule upload.
+Registration, compaction, shared files, retries and missing checksum receipts
+can cost more. After a sweep or handoff the writer registers again.
+
+To stop creating grants, unset the setting in each writer. Existing grants
+remain until an upgraded exclusive sweep or handoff revokes them. Keep
+the upgraded tools for other control format changes as well.
+
 ## Why use the CLI
 
 - **Own your storage:** Keep repository data in a bucket governed by your organization

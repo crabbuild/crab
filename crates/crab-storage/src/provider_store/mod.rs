@@ -798,6 +798,21 @@ fn build_s3_object_store(
     let conditional_multipart = builder
         .get_config_value(&AmazonS3ConfigKey::ConditionalPut)
         .is_none_or(|value| value.trim() != "disabled");
+    // Custom endpoints may omit checksum support. Keep ordinary and multipart
+    // traffic on the original client. Only opt-in leaf creates request proof.
+    let checked = endpoint
+        .map(|_| {
+            builder
+                .clone()
+                .with_checksum_algorithm(Checksum::SHA256)
+                .with_http_connector(
+                    crate::transport_read_admission::ReadAdmissionConnector::default(),
+                )
+                .build()
+                .map(Arc::new)
+                .map_err(|source| provider_config_error(StorageProviderKind::S3, bucket, source))
+        })
+        .transpose()?;
     let s3 = builder
         .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
         .with_http_connector(crate::transport_read_admission::ReadAdmissionConnector::default())
@@ -819,6 +834,7 @@ fn build_s3_object_store(
         inner: Arc::new(crate::s3_upload::S3Store::new(
             s3.clone(),
             conditional_multipart,
+            checked,
         )),
         provider: StorageProviderKind::S3,
         multipart_identity: Some(multipart_identity),

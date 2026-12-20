@@ -247,7 +247,8 @@ impl HttpService for ReadAdmissionService {
             request.uri().host(),
         );
         let contexts = contexts();
-        if contexts.is_empty() && observation.is_none() {
+        let checksum = crate::s3_upload::conditional_checksum(&request);
+        if contexts.is_empty() && observation.is_none() && checksum.is_none() {
             return self.0.execute(request).await;
         }
         for context in &contexts {
@@ -262,6 +263,14 @@ impl HttpService for ReadAdmissionService {
                 response = self.0.execute(request) => response?,
             }
         };
+        if response.status().is_success()
+            && let Some(expected) = checksum
+        {
+            crate::s3_upload::confirm_checksum(&expected, response.headers());
+            if contexts.is_empty() && observation.is_none() {
+                return Ok(response);
+            }
+        }
         let (mut parts, body) = response.into_parts();
         if let Some(observation) = &mut observation {
             observation.status(parts.status.as_u16());

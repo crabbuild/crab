@@ -2477,6 +2477,55 @@ async fn rejecting_ref_head_router() -> StoreLayout<Store> {
     StoreLayout::new(fault_store, "repositories/test".to_owned())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_revokes_a_paused_branch_grant_before_exposing_the_new_authority() {
+    use crab_coordination::PublicationHandoff;
+    let name = "refs/heads/main";
+    let router = StoreLayout::new(Store::new(Arc::new(InMemory::new())), "repos/grant".into());
+    let gate = || PublicationHandoff::acquire(router.store().inner(), router.repo_prefix());
+    initialize(&router, &"1".repeat(64), name).await.unwrap();
+    gate().await.unwrap().abort().await.unwrap();
+    let (installer, ()) =
+        PinnedGitRoot::open_with(router.clone(), Some(name), std::future::ready(()))
+            .await
+            .unwrap()
+            .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let old = "2".repeat(40);
+    let first = transaction(installer.root(), None, &old);
+    installer
+        .publish(&first, capsule(&first), &Default::default(), &cancel)
+        .await
+        .unwrap();
+    installer.release().await.unwrap();
+    let (paused, head, etag) = PinnedGitRoot::resume_branch(router.clone(), name)
+        .await
+        .unwrap()
+        .unwrap();
+    let captured =
+        std::collections::BTreeMap::from([(name.to_owned(), Some((head.encode().unwrap(), etag)))]);
+    let next = transaction(paused.root(), Some(&old), &"3".repeat(40));
+    gate()
+        .await
+        .unwrap()
+        .commit(None, "another/global")
+        .await
+        .unwrap();
+    assert!(
+        paused
+            .publish(&next, capsule(&next), &captured, &cancel)
+            .await
+            .is_err()
+    );
+    let current = read_ref_head(&router, paused.root().record().root(), name)
+        .await
+        .unwrap();
+    assert_eq!(current.visible.oid(), Some(old.as_str()));
+    assert!(current.head.direct_grant().is_none());
+    paused.release().await.unwrap();
+    assert!(PinnedGitRoot::open(router).await.is_err());
+}
+
 #[tokio::test]
 async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
     use crab_coordination::{CoordinationError, PublicationHandoff};

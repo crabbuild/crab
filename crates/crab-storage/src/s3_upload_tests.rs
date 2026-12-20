@@ -60,7 +60,7 @@ impl Endpoint {
             .build()
             .unwrap();
         let store = crate::Store::with_retry(
-            Arc::new(S3Store::new(Arc::new(s3), true)),
+            Arc::new(S3Store::new(Arc::new(s3), true, None)),
             crate::RetryPolicy {
                 max_attempts: 2,
                 base: std::time::Duration::from_millis(1),
@@ -512,4 +512,28 @@ async fn ordinary_multipart_retries_uncertain_parts_without_restarting() {
     assert_eq!(state.next, 1);
     assert_eq!(state.conditions, [false]);
     assert_eq!(state.part_lengths.len(), 4);
+}
+
+#[tokio::test]
+async fn direct_checksum_requires_one_matching_full_object_receipt() {
+    use hyper::header::{HeaderMap, HeaderValue};
+    let expected = HeaderValue::from_static("expected");
+    for (sums, kind, valid) in [
+        (vec![], None, false),
+        (vec!["other"], None, false),
+        (vec!["expected", "expected"], None, false),
+        (vec!["expected"], Some("COMPOSITE"), false),
+        (vec!["expected"], Some("FULL_OBJECT"), true),
+        (vec!["expected"], None, true),
+    ] {
+        let mut headers = HeaderMap::new();
+        for sum in sums {
+            headers.append("x-amz-checksum-sha256", HeaderValue::from_static(sum));
+        }
+        if let Some(kind) = kind {
+            headers.insert("x-amz-checksum-type", HeaderValue::from_static(kind));
+        }
+        let (_, accepted) = with_checksum(async { confirm_checksum(&expected, &headers) }).await;
+        assert_eq!(accepted, valid);
+    }
 }

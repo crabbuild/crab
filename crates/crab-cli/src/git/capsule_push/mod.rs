@@ -197,36 +197,55 @@ async fn push_in_batches(
 )> {
     // An advertisement obtained before the pin cannot prove a stable ref
     // epoch. Helper pushes and compound transactions retain full validation.
-    let opened = if advertised.is_none()
-        && specs.len() == 1
-        && !specs[0].src.is_empty()
-        && config.protected_push.is_none()
-        && config.active_active_replication.is_none()
-        && config.mirror_plan_id.is_none()
-    {
-        check_cancelled(cancel)?;
-        let layout = crab_storage::StoreLayout::with_global_prefix(
-            store.as_storage().clone(),
-            router.repo_prefix().to_owned(),
-            router.global_prefix().to_owned(),
-        );
-        let read = crab_read::capsule_protocol::PushHeads::capture(&layout, &specs[0].dst);
-        PinnedGitRoot::open_with(layout.clone(), read)
-            .await?
-            .map(|(pin, heads)| (pin, (layout, heads)))
-    } else {
-        None
-    };
-    let (mut pin, captured) = opened.unzip();
+    let mut pin = None;
     // Ref decoding and reconciliation can fail after admission. Keep both
     // inside the cleanup boundary, just like upload and publication.
-    let attempt = async {
-        let advertised = match (captured, &pin) {
-            (Some((layout, heads)), Some(pin)) => {
-                Some(heads?.into_view(&layout, pin.root().clone()).await?)
+    let attempt = Box::pin(async {
+        let mut advertised = advertised;
+        if advertised.is_none()
+            && specs.len() == 1
+            && !specs[0].src.is_empty()
+            && config.protected_push.is_none()
+            && config.active_active_replication.is_none()
+            && config.mirror_plan_id.is_none()
+        {
+            check_cancelled(cancel)?;
+            let layout = crab_storage::StoreLayout::with_global_prefix(
+                store.as_storage().clone(),
+                router.repo_prefix().to_owned(),
+                router.global_prefix().to_owned(),
+            );
+            let name = &specs[0].dst;
+            let branch = (config.direct_ref_grants
+                && name.starts_with("refs/heads/")
+                && !specs[0].force
+                && layout.store().staging_write_prefix().is_none())
+            .then_some(name.as_str());
+            if branch.is_some()
+                && let Some((active, head, etag)) =
+                    PinnedGitRoot::resume_branch(layout.clone(), name).await?
+            {
+                advertised = Some(
+                    crab_read::capsule_protocol::push_view_from_receipt(
+                        &layout,
+                        active.root().clone(),
+                        head,
+                        etag,
+                    )
+                    .await?,
+                );
+                pin = Some(active);
+            } else {
+                let read = crab_read::capsule_protocol::PushHeads::capture(&layout, name);
+                if let Some((active, heads)) =
+                    PinnedGitRoot::open_with(layout.clone(), branch, read).await?
+                {
+                    let root = active.root().clone();
+                    pin = Some(active);
+                    advertised = Some(heads?.into_view(&layout, root).await?);
+                }
             }
-            _ => advertised,
-        };
+        }
         Box::pin(run_inner(
             config,
             pin.as_mut(),
@@ -243,7 +262,7 @@ async fn push_in_batches(
             cancel,
         ))
         .await
-    }
+    })
     .await;
     if let Some(pin) = pin
         && let Err(error) = pin.release().await

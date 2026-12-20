@@ -424,6 +424,8 @@ impl fmt::Debug for ActiveActiveWriteCoordinator {
 /// Configuration for the push pipeline.
 #[derive(Debug, Clone)]
 pub struct PushConfig {
+    /// Enable revocable branch publication for upgraded direct remotes.
+    pub direct_ref_grants: bool,
     /// Optional caller-owned display; service and background publishers stay silent.
     pub progress: Option<Arc<crate::git::progress::NativePushProgress>>,
     /// Maximum concurrent uploads; Git pack transactions are additionally capped at four.
@@ -602,6 +604,7 @@ impl Default for PushConfig {
             active_active_coordinator: None,
             perf_phase_sink: None,
             git_dir: None,
+            direct_ref_grants: false,
             force_full_graph: false,
             mirror_plan_id: None,
             protected_push: None,
@@ -657,6 +660,7 @@ impl PushConfig {
             active_active_coordinator: None,
             perf_phase_sink: None,
             git_dir: None,
+            direct_ref_grants: false,
             force_full_graph: false,
             mirror_plan_id: None,
             protected_push: None,

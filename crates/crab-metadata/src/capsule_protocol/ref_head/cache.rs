@@ -161,6 +161,7 @@ fn decode(bytes: &[u8]) -> Result<Record> {
             ref_epoch: record.3.clone(),
             committed: committed.clone(),
             prepared: prepared.clone(),
+            direct: None,
         })
         .map_err(as_corruption)?;
     }
@@ -230,7 +231,9 @@ impl RefHeadCache {
             if count == MAX_CACHE_HEADS {
                 break;
             }
-            if !identifies_body(etag, version) {
+            // This compact row has no grant field. Its token must never
+            // identify a reconstructed body with different CAS authority.
+            if head.direct_grant().is_some() || !identifies_body(etag, version) {
                 continue;
             }
             let start = output.bytes.len();
@@ -291,6 +294,7 @@ impl RefHeadCache {
                     ref_epoch: record.3.clone(),
                     committed,
                     prepared,
+                    direct: None,
                 };
                 (
                     layout.capsule_ref_head_path(&capsule_ref_name_key(head.ref_name())),

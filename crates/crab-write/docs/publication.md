@@ -96,6 +96,15 @@ hit must match the current authenticated pointer, including the full
 digest. Eviction, a concurrent writer or damaged bytes can add an origin
 read. No admission or mutable head survives process exit in this cache.
 
+With [branch grants](../../crab-coordination/docs/leases.md#revocable-branch-grants)
+enabled, the head and root come from origin on each invocation. Only
+the exact predecessor token can publish a successor. A compaction
+also takes a transient pin and rechecks the head before recording retention.
+Shared content still requires regular writer admission. A conditional
+single PUT to a custom S3 endpoint can prove the upload with a matching
+full-object SHA-256 receipt. Without proof the writer verifies the bytes
+by reading them back before the ref CAS.
+
 Every older carry must fit the 1 MiB input budget, so small appends do not repeatedly copy large historical runs. Larger
 inputs retain the ordinary 32-way tier boundaries, accounting for the level of
 early compacted segments instead of waiting for 32 of those segments.

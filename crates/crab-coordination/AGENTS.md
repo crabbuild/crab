@@ -29,7 +29,7 @@ Trace one path: `crates/crab-write/src/generation/mod.rs` → `while_renewing` i
 
 ## Invariants
 
-- Git publishers must confirm the active global prefix after claiming the repository slot or direct pin. Direct pins precede root capture. Include direct writer history when comparing sealed sweep plans. Use paired claims for Xet. Retention alone never authorizes publication. A handoff cannot delete objects or advance read history.
+- Git publishers must confirm the active global prefix after claiming the repository slot or direct pin. Direct pins precede root capture. A registered branch can instead publish only by CAS against its exact granted version. Sweep and handoff must revoke every registered head before capture. Include direct writer history when comparing sealed sweep plans. Use paired claims for Xet. Retention alone never authorizes publication. A handoff cannot delete objects or advance read history.
 
 - while_renewing borrows the lease: await it to completion, then explicitly release. Dropping its future does neither cleanup action.
   Source: `crates/crab-coordination/src/lease_operation.rs`.

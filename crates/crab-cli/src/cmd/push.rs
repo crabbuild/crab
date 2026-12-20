@@ -568,6 +568,14 @@ async fn run_push_once(
 
     // Build push config from resolved Config + CLI overrides.
     let mut push_config = PushConfig::from_config(&config);
+    // Enabling the grant changes remotely stored records. Never let a
+    // global setting or an included file opt in unrelated repositories.
+    push_config.direct_ref_grants = explicit_context.is_none()
+        && gix_config::File::from_path_no_includes(
+            repo_root.join(".git/config"),
+            gix_config::Source::Local,
+        )
+        .is_ok_and(|git| matches!(git.boolean("crab.directRefGrants"), Some(Ok(true))));
     let progress_stream = (mode == OutputMode::Jsonl).then(|| {
         Arc::new(Mutex::new(JsonlStream::new(
             "push.event",

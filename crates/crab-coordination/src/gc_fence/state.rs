@@ -52,6 +52,8 @@ pub(super) struct Control {
     // A direct writer invalidates all older sealed plans once per sweep.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub direct_epoch: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub direct_refs: std::collections::BTreeSet<String>,
     pub ready: bool,
     #[serde(deserialize_with = "required_option")]
     pub sweep: Option<Holder>,
@@ -81,6 +83,7 @@ impl Control {
             epoch: 0,
             writer_epoch: 0,
             direct_epoch: 0,
+            direct_refs: Default::default(),
             ready: false,
             sweep: None,
             acquisition: None,
@@ -92,6 +95,14 @@ impl Control {
         validate_identity(path, self.schema_version, &self.incarnation)?;
         if let Some(root) = &self.publication {
             root.validate(path)?;
+        }
+        if self.direct_refs.len() > GC_FENCE_MAX_WRITERS
+            || self
+                .direct_refs
+                .iter()
+                .any(|name| !publication_pin::eligible(name))
+        {
+            return Err(malformed(path, "invalid direct branch registrations"));
         }
         if self.direct_epoch > self.epoch {
             return Err(malformed(path, "direct writer epoch exceeds sweep history"));
