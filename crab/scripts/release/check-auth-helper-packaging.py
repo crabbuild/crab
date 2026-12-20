@@ -163,10 +163,17 @@ def checks() -> list[TextCheck]:
             ),
         ),
         TextCheck(
-            "auth deployment docs cover helper packaging",
+            "auth quick start builds the container and links to deployment instructions",
             root / "README.md",
             contains=(
                 "docker build -f crab/deploy/auth-service/Dockerfile -t crab-auth .",
+                "](deployment.md)",
+            ),
+        ),
+        TextCheck(
+            "auth deployment options cover helper packaging",
+            root / "deployment.md",
+            contains=(
                 "docker build -f crab/deploy/auth-service/cloudrun/Dockerfile",
                 "Terraform builds the Lambda zip locally",
                 "./scripts/build-receive-helper.sh --linux-amd64",

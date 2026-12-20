@@ -63,12 +63,15 @@ def test_receive_helper_build_script_supports_host_and_lambda_targets():
 
 def test_lambda_docs_require_linux_receive_helper_before_packaging():
     readme = _read("README.md")
+    deployment = _read("deployment.md")
     guide = _read("GUIDE.md")
 
     assert "../scripts/build-receive-helper.sh --linux-amd64" in guide
     assert "docker build -f crab/deploy/auth-service/Dockerfile -t crab-auth ." in readme
-    assert "docker build -f crab/deploy/auth-service/cloudrun/Dockerfile" in readme
-    assert "Terraform builds the Lambda zip locally" in readme
+    assert "](deployment.md)" in readme
+    assert "docker build -f crab/deploy/auth-service/cloudrun/Dockerfile" in deployment
+    assert "./scripts/build-receive-helper.sh --linux-amd64" in deployment
+    assert "Terraform builds the Lambda zip locally" in deployment
     assert "Terraform builds the Lambda zip locally" in guide
 
 
@@ -111,7 +114,7 @@ def test_terraform_lambda_package_installs_dependencies_before_zip():
 
 def test_zip_lambda_deployments_require_git_layer():
     sam = _read("sam/template.yaml")
-    readme = _read("README.md")
+    deployment = _read("deployment.md")
     guide = _read("GUIDE.md")
 
     assert "GitLayerArn:" in sam
@@ -121,7 +124,7 @@ def test_zip_lambda_deployments_require_git_layer():
     assert "CRAB_AUTH_VIEW_HELPER: /var/task/bin/crab-auth-view" in sam
     assert "AuthExternalId:" in sam
     assert "CRAB_AUTH_AWS_EXTERNAL_ID: !Ref AuthExternalId" in sam
-    assert "/opt/bin/git" in readme
+    assert "/opt/bin/git" in deployment
     assert "git_layer_arn" in guide
 
 
