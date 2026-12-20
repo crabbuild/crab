@@ -121,6 +121,17 @@ http://{address} {{
                 if part in key:
                     counts[f"path_{category}"] += 1
                     break
+            # Service times overlap. Sum them for attribution, separately
+            # from end-to-end receive latency and provider request counts.
+            micros = round(1_000_000 * event["duration"])
+            counts[f"service_us_{category}"] += micros
+            counts[f"verb_us_{method}"] += micros
+            if key.endswith("/clock"):
+                counts["clock_requests"] += 1
+                counts["clock_us"] += micros
+            if event["status"] == 412:
+                counts["preconditions"] += 1
+                counts["precondition_us"] += micros
             traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]
             counts["in_bytes"] += event["bytes_read"]
