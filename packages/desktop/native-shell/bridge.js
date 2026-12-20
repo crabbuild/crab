@@ -1,5 +1,13 @@
 // Runs synchronously before React. Each launch uses a fresh, isolated
 // WebView origin, so restore the profile before the theme bootstrap runs.
+const pane = document.currentScript.dataset.pane;
+if (pane) {
+  window.crabPane = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(pane), c => c.charCodeAt(0))));
+  // Same-origin webviews may share localStorage. Keep the pane's UI
+  // preferences scoped to this window, even when it closes abruptly.
+  Object.defineProperty(window, "localStorage", { value: sessionStorage });
+}
+document.currentScript.removeAttribute("data-pane");
 const settings = document.currentScript.dataset.settings;
 document.currentScript.removeAttribute("data-settings");
 const saved = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(settings), c => c.charCodeAt(0))));
@@ -29,7 +37,8 @@ socket.onclose = () => {
   const banner = document.createElement("div");
   banner.setAttribute("role", "alert");
   banner.style.cssText = "position:fixed;inset:0 0 auto;z-index:99999;padding:12px;background:#7c2323;color:white";
-  banner.textContent = "Crab services disconnected. Copy unsaved edits before restarting Crab.";
+  banner.textContent = pane ? "Workspace disconnected. Reopen this window from Crab."
+    : "Crab services disconnected. Copy unsaved edits before restarting Crab.";
   document.body?.appendChild(banner);
 };
 
@@ -79,7 +88,7 @@ window.addEventListener("crab:close-request", async event => {
   catch { return window.nsh.postMessage("save-failed"); }
   window.nsh.postMessage(action + (clean ? "close" : "unsaved"));
 });
-window.addEventListener("blur", () => void persist());
+if (!pane) window.addEventListener("blur", () => void persist());
 window.addEventListener("click", event => {
   const link = event.target.closest?.("a[href]");
   if (link && /^https?:/.test(link.protocol) && link.origin !== location.origin) {

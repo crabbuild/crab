@@ -272,8 +272,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     }
   });
 
-  // Mount IPC handlers (VFS mount management via coordinator socket).
-  registerMountIpc();
+  registerMountIpc(crab, localAgent);
 
   // Routing: resolves the correct provider (local or remote) via the
   // ProviderRegistry based on the repo_id in params. For open_local

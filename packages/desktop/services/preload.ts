@@ -11,6 +11,13 @@ ipcRenderer.on("crab:event", (_e: unknown, payload: { method: string; params: un
 });
 
 const api = {
+  async detach(view: { title: string }) {
+    if (!window.nsh) throw new Error("Native windows are unavailable.");
+    const settings = Object.fromEntries(Object.entries(localStorage).filter(([key]) => key === "crab.settings.v1" || key === "crab.termScheme"));
+    const key = await ipcRenderer.invoke("native:detach", view, settings);
+    window.nsh.postMessage("detach:" + JSON.stringify([key, view.title]));
+  },
+  paneReady: () => ipcRenderer.invoke("native:ready"),
   rpc: async (method: string, params: unknown): Promise<unknown> => {
     const reply: RpcReply<unknown> = await ipcRenderer.invoke("crab:rpc", method, params);
     // Promise rejection with a plain value preserves code/data through the
@@ -669,20 +676,8 @@ const api = {
       ipcRenderer.invoke("ssh:remote-source-list-all"),
   },
 
-  // ─── VFS Mounts ────────────────────────────────────────────────────────
-  mount: {
-    list: () => ipcRenderer.invoke("mount:list"),
-    mount: (params: { repo: string; mountpoint: string; ref?: string; readOnly?: boolean }) =>
-      ipcRenderer.invoke("mount:mount", params),
-    unmount: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:unmount", { mountpoint }),
-    status: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:status", { mountpoint }),
-    refresh: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:refresh", { mountpoint }),
-    switch: (mountpoint: string, ref: string) =>
-      ipcRenderer.invoke("mount:switch", { mountpoint, ref }),
-  },
+  mounts: (repoId: string, command: import("./mount-ipc").MountCommand) =>
+    ipcRenderer.invoke("mount:manage", repoId, command),
 
   // ─── LSP ────────────────────────────────────────────────────────────────
   lsp: {

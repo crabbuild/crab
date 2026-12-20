@@ -656,7 +656,10 @@ declare global {
   interface Window {
     nsh?: { postMessage(message: string): void };
     crabPauseHydration?: boolean;
+    crabPane?: import("./lib/detach").Pane;
     crab: {
+      detach: (view: import("./lib/detach").Pane) => Promise<void>;
+      paneReady: () => Promise<string>;
       updater: {
         state: () => Promise<import("../services/updater").UpdateState>;
         check: () => Promise<void>;
@@ -834,6 +837,9 @@ declare global {
       ssh: {
         onStatusChanged: (listener: (event: { profileId: string; status: string; error?: string }) => void) => () => void;
         openTerminal: (profileId: string, cols: number, rows: number, cwd?: string, resumeId?: string, ownerPath?: string) => Promise<{ terminalId: string }>;
+        terminalWrite: (terminalId: string, data: string) => Promise<void>;
+        onTerminalData: (listener: (event: { terminalId: string; data: string }) => void) => () => void;
+        onTerminalClosed: (listener: (event: { terminalId: string }) => void) => () => void;
         detachTerminal: (terminalId: string) => Promise<void>;
         listProfiles: () => Promise<import("../services/ssh-manager").SshProfile[]>;
         saveProfile: (profile: Partial<import("../services/ssh-manager").SshProfile> & { host: string; username: string; password?: string }) => Promise<import("../services/ssh-manager").SshProfile>;
@@ -900,15 +906,8 @@ declare global {
         onDiscovered: (listener: (payload: { profileId: string; rootPath: string; repos: Array<{ absolute_path: string; relative_path: string; name: string }> }) => void) => () => void;
         onStatusUpdate: (listener: (payload: { profileId: string; statuses: Array<{ relative_path: string; branch: string | null; dirty_count: number; ahead: number | null; behind: number | null; error: string | null }>; poll_timestamp: number }) => void) => () => void;
       };
-      // VFS mount operations
-      mount: {
-        list: () => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        mount: (params: { repo: string; mountpoint: string; ref?: string; readOnly?: boolean }) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        unmount: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        status: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        refresh: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        switch: (mountpoint: string, ref: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-      };
+      mounts: (repoId: string, command: import("../services/mount-ipc").MountCommand) =>
+        Promise<import("../services/mount-ipc").MountEntry[]>;
     };
   }
 }

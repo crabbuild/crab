@@ -1826,7 +1826,10 @@ struct ParquetPreviewParams {
 }
 
 async fn preview_parquet(state: &State, p: ParquetPreviewParams) -> Result<Value> {
-    let max_rows = p.max_rows.unwrap_or(preview::DEFAULT_PARQUET_PREVIEW_ROWS);
+    let max_rows = p
+        .max_rows
+        .unwrap_or(preview::DEFAULT_PARQUET_PREVIEW_ROWS)
+        .max(1);
     read_source(state, p.file, |source| async move {
         let reader = preview::PreviewReader::new(source);
         tokio::task::spawn_blocking(move || preview::parquet(reader, max_rows))

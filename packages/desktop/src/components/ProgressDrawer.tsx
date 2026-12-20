@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
+  ExternalLink,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -17,6 +18,7 @@ import {
   Ban,
 } from "lucide-react";
 import { useStore, repositoryKey, type OpenRepo, type JobState } from "../state";
+import { detach } from "../lib/detach";
 import { mainProcess, rpc } from "../ipc";
 import { selectionTransfers } from "../hooks/useFileTransfers";
 import { localPathName } from "../lib/local-path-name";
@@ -132,7 +134,7 @@ export function ProgressDrawer({ open, onClose }: Props) {
         open ? "translate-y-0" : "translate-y-full",
       )}
     >
-      <div className="mx-auto w-full border-t border-border bg-card shadow-2xl">
+      <div className={clsx("mx-auto w-full border-t border-border bg-card shadow-2xl", window.crabPane && "flex h-screen flex-col")}>
         {/* Header */}
         <div className="flex h-9 items-center justify-between border-b border-border px-3 text-xs">
           <div className="flex items-center gap-3">
@@ -166,6 +168,8 @@ export function ProgressDrawer({ open, onClose }: Props) {
             </div>
           </div>
           <div className="flex items-center gap-1.5">
+            {!window.crabPane && <Button size="icon" variant="ghost" title="Open activity in new window"
+              onClick={() => { detach({ kind: "activity", title: "Activity" }); onClose(); }}><ExternalLink size={12} /></Button>}
             {/* Search toggle */}
             <Button size="icon" variant="ghost"
               type="button"
@@ -188,7 +192,7 @@ export function ProgressDrawer({ open, onClose }: Props) {
 
         {state.activityError && <div role="alert" className="flex items-center gap-3 border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           <span className="min-w-0 flex-1 break-words">{state.activityError}</span>
-          <Button variant="outline" type="button" className="text-xs" disabled={reloading} onClick={() => void reloadActivity()}>{reloading ? "Reloading…" : "Reload Activity"}</Button>
+          {window.crabPane ? "Reload Activity in the main window." : <Button variant="outline" type="button" className="text-xs" disabled={reloading} onClick={() => void reloadActivity()}>{reloading ? "Reloading…" : "Reload Activity"}</Button>}
         </div>}
 
         {/* Search bar (conditional) */}
@@ -246,7 +250,7 @@ export function ProgressDrawer({ open, onClose }: Props) {
         )}
 
         {/* Body: Job cards + log output */}
-        <div className="flex h-64">
+        <div className={window.crabPane ? "flex min-h-0 flex-1" : "flex h-64"}>
           {/* Job cards sidebar */}
           {jobEntries.length > 0 && (
             <div className="w-56 shrink-0 overflow-auto border-r border-border bg-background p-2">
@@ -447,11 +451,11 @@ function JobCard({ jobId, job, expanded, onToggle, onFilter }: JobCardProps) {
         </> : <p>{outcome}</p>}
 
       </div>}
-      {job.status === "running" && job.intent && <div className="px-2 pb-2 text-[10px] text-muted-foreground">
+      {!window.crabPane && job.status === "running" && job.intent && <div className="px-2 pb-2 text-[10px] text-muted-foreground">
         {!transfer && <p>Waiting for native admission…</p>}
         <Button variant="outline" type="button" className="text-[10px]" disabled={cancelRequested || job.cancelRequested || !job.nativeSessionId} onClick={() => void cancel()}>{cancelRequested || job.cancelRequested ? "Cancellation requested…" : `Cancel ${activity}`}</Button>
       </div>}
-      {job.intent && job.status !== "running" && job.status !== "done" && <div className="px-2 pb-2">
+      {!window.crabPane && job.intent && job.status !== "running" && job.status !== "done" && <div className="px-2 pb-2">
         <Button variant="outline" type="button" className="text-[10px]" disabled={retrying || !!state.activityError} onClick={() => void retry()}>{retrying ? "Preparing retry…" : "Retry transfer"}</Button>
       </div>}
       {retryMessage && <p role="status" className="break-words px-2 pb-2 text-[10px] text-muted-foreground">{retryMessage}</p>}

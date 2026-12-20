@@ -40,6 +40,47 @@ fn drag_edges(message: &str) -> Option<[u16; 4]> {
     (fields.next().is_none() && edges.is_sorted()).then_some(edges)
 }
 
+fn open_pane(message: &str) {
+    let (Some(page), Ok([key, title])) = (PAGE.get(), serde_json::from_str::<[String; 2]>(message))
+    else {
+        return;
+    };
+    // Only the service can issue a one-use pane on the existing loopback origin.
+    let Some((origin, _)) = page.rsplit_once('/') else {
+        return;
+    };
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let url = format!("{origin}/{key}");
+    nsh_core::element::desktop::open_window(
+        app_window()
+            .id(format!("pane-{key}"))
+            .title(title)
+            .default_size(size(px(920.), px(640.)))
+            .content(move || {
+                let pane = current_window();
+                web_view(url.clone())
+                    .allow_navigation(["127.0.0.1"])
+                    .incognito(true)
+                    .on_message(move |message: &str| {
+                        if message == "close" {
+                            pane.close();
+                        }
+                        if let Some(path) = message.strip_prefix("reveal:") {
+                            let answer = reveal_path(PathBuf::from(path));
+                            spawn(async move {
+                                if let Err(error) = answer.await {
+                                    eprintln!("Cannot reveal item: {error}");
+                                }
+                            });
+                        }
+                    })
+                    .flex_1()
+            }),
+    );
+}
+
 #[component]
 fn Desktop() -> impl IntoElement {
     let web = element_ref();
@@ -127,6 +168,10 @@ fn Desktop() -> impl IntoElement {
                 })
                 .on_load(move |_: &WebNavigation| loaded.set(true))
                 .on_message(move |message: &str| {
+                    if let Some(payload) = message.strip_prefix("detach:") {
+                        open_pane(payload);
+                        return;
+                    }
                     if let Some(bounds) = drag_edges(message) {
                         edges.set(bounds);
                         return;

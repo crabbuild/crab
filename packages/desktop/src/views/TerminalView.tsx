@@ -1,3 +1,5 @@
+import { detach, dragOut } from "../lib/detach";
+import { ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
 import { parseRepoId } from "../../services/ssh-types";
 import { terminalSnapshot } from "../../services/terminal-snapshot";
@@ -3222,6 +3224,11 @@ function TerminalPane({
       {/* Active pane indicator bar */}
       <div className="flex shrink-0 items-center border-b border-border bg-card">
         <TerminalTabStrip
+          onDetach={tab => {
+            const instance = terminalsRef.current.get(tab.id);
+            const snapshot = instance ? terminalSnapshot(instance.vt, 500) : "";
+            detach({ kind: "terminal", title: tab.title, id: tab.id, ssh: !!tab.sshRemote, snapshot });
+          }}
           tabs={pane.tabs as TermTab[]}
           activeTab={pane.activeTab}
           tabBadges={tabBadges}
@@ -3591,6 +3598,7 @@ function TerminalPane({
 }
 
 function TerminalTabStrip({
+  onDetach,
   tabs,
   activeTab,
   tabBadges,
@@ -3602,6 +3610,7 @@ function TerminalTabStrip({
   setRenamingTab,
   onCloseTab,
 }: {
+  onDetach: (tab: TermTab) => void;
   tabs: TermTab[];
   activeTab: string | null;
   tabBadges: Map<string, "success" | "error">;
@@ -3642,6 +3651,7 @@ function TerminalTabStrip({
           return (
             <div
               key={t.id}
+              {...dragOut(() => onDetach(t))}
               data-tab-id={t.id}
               onClick={() => onSetActiveTab(t.id)}
               className={clsx(
@@ -3650,6 +3660,9 @@ function TerminalTabStrip({
               )}
               data-session-type={t.sshRemote ? "ssh" : sType}
             >
+              <Button size="compact" variant="ghost" className="hidden group-hover:flex focus:flex"
+                title="Open terminal in new window" aria-label={"Open " + t.title + " in new window"}
+                onClick={e => { e.stopPropagation(); onDetach(t); }}><ExternalLink size={12} /></Button>
               {activeTab !== t.id && tabBadges.has(t.id) && (
                 <span
                   className={clsx(

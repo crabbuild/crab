@@ -35,6 +35,21 @@ restore the workspace or hide it if summoned from another app. SSH terminals
 require tmux on the remote host. Enable **Keep Crab in the tray** to keep the
 app and sessions running when closing the workspace. Use **Quit Crab** to exit.
 
+## Use a second window
+
+Drag a file, diff or terminal tab outside Crab. You can also right-click a file
+or diff tab and choose **Open in new window**, or use the arrow on a terminal
+tab. The original tab stays open.
+
+- File previews show saved content. Edit and save in the workspace.
+- Local and SSH terminals share the original session and its dimensions.
+  Commands entered in either window run in that session. Closing the second
+  window leaves the session running.
+- Open **Worktree changes** from the local status bar to review files beside
+  another checkout. Choose **Refresh changes** after editing.
+- In **Activity**, use the arrow to monitor transfers. Cancel or retry from
+  the main window.
+
 ## Run CLI agents in parallel
 
 1. Open a local checkout and select **Git → Worktrees → New worktree with agent**.
@@ -86,6 +101,21 @@ When space is tight, raise the budget, unpin files or opt in to freeing space.
 Crab replaces the largest eligible unpinned files with pointers first and
 verifies content before replacement. Modified files are skipped. Unpinning
 alone does not delete local content.
+
+## Open committed files in another app
+
+1. Open a local checkout and select **On-demand mounts** in the status bar.
+2. Choose an empty folder outside a repository. On Windows, enter an unused
+   drive letter such as `Z:`. The bundled helper needs a system NFS client.
+3. Leave **Mount revision** at `HEAD` for the current branch, or enter a
+   branch name. Select **Mount read-only**, then **Reveal**.
+4. Open a file from that location. You should see the committed version
+   even when the working copy has edits. Reads can fetch remote content.
+5. Choose **Refresh** to pick up commits or **Switch ref** to view another
+   branch. Close files in other apps and choose **Unmount** when finished.
+
+The mount stays active after closing Desktop. Reopen **On-demand mounts**
+in the same repository to manage it. The working copy stays unchanged.
 
 ## Crab Server as a Git remote
 
@@ -158,6 +188,24 @@ or HEAD → Index. History compares a commit with its first parent; an initial
 commit compares with an empty tree. Selected comparisons keep their version
 selector through native recovery and refresh their content after the repository
 reopens.
+
+### Compare dataset metadata
+
+In Changes or commit history, select **Compare metadata** on a supported file.
+The table lists changed fields. A dash means the field is absent on that side.
+
+| Format | Compared fields |
+| --- | --- |
+| Parquet | Columns, types, nullability, order, row counts, writer and first row group statistics |
+| SafeTensors | Tensor names, shapes, types, parameter count and model metadata |
+| NumPy NPY and NPZ | Array names, shapes and types, plus NPY storage order |
+| JSON up to 1 MiB | Metadata fields by path |
+
+Metadata equality does not guarantee identical rows or weights. Use the
+[notebook comparison](#compare-notebooks) for cell changes. Comparing metadata
+can fetch remote ranges. Each side has a 128 MiB preview read budget and a
+4 MiB metadata limit. A storage provider can require a full object to verify
+a range. Cancel an active comparison to stop further reads.
 
 ### What if you type while a save is running?
 

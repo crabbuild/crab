@@ -28,6 +28,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { DatasetDiff } from "../components/DatasetDiff";
 import { LargeFileDiffView } from "../components/LargeFileDiffView";
 import { NotebookDiffView } from "../components/NotebookDiffView";
 import { SafePatchDiff } from "../components/SafePatchDiff";
@@ -730,6 +731,9 @@ const AllDiffsPane = forwardRef<
               </span>
             </Button>
 
+            <DatasetDiff repo={repo} path={entry.path} oldPath={entry.old_path}
+              before={parentSha ? { kind: "revision", rev: parentSha } : { kind: "empty" }}
+              after={{ kind: "revision", rev: selectedSha }} />
             {/* Diff content */}
             {state?.loading ? (
               <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">

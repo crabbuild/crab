@@ -29,6 +29,8 @@ pub(crate) struct Params {
     pub before: Version,
     pub after: Version,
     pub op_id: Option<String>,
+    #[serde(default)]
+    pub semantic: bool,
 }
 
 #[derive(Serialize)]
@@ -39,7 +41,7 @@ struct ContentIdentity {
 }
 
 struct Side {
-    source: Option<FileSource>,
+    source: Option<Arc<FileSource>>,
     exists: bool,
     version: Version,
 }
@@ -132,7 +134,7 @@ async fn capture(
             }),
         };
         return Ok(Side {
-            source: Some(source),
+            source: Some(Arc::new(source)),
             exists: true,
             version,
         });
@@ -187,7 +189,7 @@ async fn capture(
             }
             let source = FileSource::capture_metadata(repo, path, None, scope).await?;
             return Ok(Side {
-                source: Some(source),
+                source: Some(Arc::new(source)),
                 exists: true,
                 version,
             });
@@ -201,7 +203,7 @@ async fn capture(
         _ => None,
     };
     Ok(Side {
-        source,
+        source: source.map(Arc::new),
         exists: mode.is_some(),
         version,
     })
@@ -234,6 +236,28 @@ async fn comparison(
         .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"))
     {
         return notebook(p, before, after, scope).await;
+    }
+    if p.semantic {
+        // Header reads can fetch pointer ranges. Only an explicit request
+        // should incur that cost, especially in multi-file commit views.
+        let ext = Path::new(&p.path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "json"
+            && [before, after].iter().any(|side| {
+                side.source
+                    .as_ref()
+                    .is_some_and(|s| s.size > MAX_METADATA_BYTES as u64)
+            })
+        {
+            return Err(AgentError::Other("JSON metadata exceeds 1 MiB".into()));
+        }
+        let before = dataset(before, &ext).await?;
+        let after = dataset(after, &ext).await?;
+        scope.check()?;
+        return Ok(json!({"kind":"dataset", "before":before, "after":after}));
     }
     let old_identity = identity(before).await?;
     let new_identity = identity(after).await?;
@@ -310,7 +334,7 @@ async fn comparison(
         });
     let can_compare = [&before, &after]
         .iter()
-        .all(|side| !side.exists || side.source.as_ref().is_some_and(chunkable));
+        .all(|side| !side.exists || side.source.as_deref().is_some_and(chunkable));
     let metrics = if crab && !same && can_compare {
         let old = sequence(before).await?;
         let new = sequence(after).await?;
@@ -338,6 +362,42 @@ async fn comparison(
                 else { "Ordered matching chunk content, independent of xorb placement. This is not network transfer cost." }
         }),
     )
+}
+
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+
+async fn dataset(side: &Side, extension: &str) -> Result<Value> {
+    use crate::preview;
+    let Some(source) = &side.source else {
+        if side.exists {
+            return Err(AgentError::Other(
+                "Dataset comparison requires regular files".into(),
+            ));
+        }
+        return Ok(Value::Null);
+    };
+    if extension == "json" {
+        let bytes = source.read_complete(MAX_METADATA_BYTES).await?;
+        let metadata: Value = serde_json::from_slice(&bytes)?;
+        return Ok(json!({"kind":"json", "metadata":metadata}));
+    }
+    let reader = preview::PreviewReader::new(Arc::clone(source));
+    let format = extension.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let value = match format.as_str() {
+            "parquet" => preview::parquet(reader, 0)?,
+            "safetensors" => preview::safetensors(reader)?,
+            "npy" => preview::numpy_npy(reader)?,
+            "npz" => preview::numpy_npz(reader)?,
+            _ => return Err(AgentError::Other("Unsupported dataset format".into())),
+        };
+        if serde_json::to_vec(&value)?.len() > 4 * 1024 * 1024 {
+            return Err(AgentError::Other("Dataset metadata exceeds 4 MiB".into()));
+        }
+        Ok(value)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 async fn notebook(p: &Params, before: &Side, after: &Side, scope: &ReadScope) -> Result<Value> {

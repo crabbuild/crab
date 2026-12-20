@@ -16,6 +16,9 @@ start at the [agent request dispatcher](agent/src/main.rs).
 | --- | --- |
 | Browse, compare or run a notebook | [Workspace](docs/workspace.md) |
 | Clone, sync and hydrate | [Crab Server as a Git remote](docs/workspace.md#crab-server-as-a-git-remote) |
+| Detach a tab | [Second windows](docs/workspace.md#use-a-second-window) |
+| Compare dataset changes | [Dataset metadata](docs/workspace.md#compare-dataset-metadata) |
+| Mount a snapshot | [On-demand mounts](docs/workspace.md#open-committed-files-in-another-app) |
 | Launch a CLI agent | [Terminal](docs/workspace.md#terminal) |
 | Find Git sources and licenses | [Bundled Git](docs/native-build.md#bundled-git-and-licenses) |
 | Add storage credentials | [Storage connections](docs/storage-connections.md) |

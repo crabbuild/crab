@@ -42,10 +42,44 @@ async fn diff(repo: &BrowseSession, path: &str, before: Version, after: Version)
             before,
             after,
             op_id: None,
+            semantic: false,
         },
         repo.read_scope(),
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_compares_index_and_working_metadata_without_changing_either() {
+    let (dir, repo) = repository().await;
+    let path = dir.path().join("dataset.json");
+    std::fs::write(&path, r#"{"rows":1}"#).unwrap();
+    commit(dir.path(), "first").await;
+    std::fs::write(&path, r#"{"rows":2}"#).unwrap();
+    super::super::super::git(dir.path(), &["add", "."])
+        .await
+        .unwrap();
+    std::fs::write(&path, r#"{"rows":3}"#).unwrap();
+    let params = Params {
+        repo_id: "test".into(),
+        path: "dataset.json".into(),
+        old_path: None,
+        before: Version::Index,
+        after: Version::Working,
+        op_id: None,
+        semantic: true,
+    };
+    let result = compare(&repo, &params, repo.read_scope()).await.unwrap();
+    assert_eq!(result["before"]["metadata"]["rows"], 2);
+    assert_eq!(result["after"]["metadata"]["rows"], 3);
+    std::fs::write(&path, vec![b' '; 1_048_577]).unwrap();
+    assert!(
+        compare(&repo, &params, repo.read_scope())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("1 MiB")
+    );
 }
 
 fn lfs(bytes: &[u8]) -> String {
@@ -261,6 +295,7 @@ async fn cancellation_drains_git_textconv_descendants() {
         before: revision("HEAD"),
         after: Version::Working,
         op_id: None,
+        semantic: false,
     };
     let work = compare(&repo, &params, scope);
     let cancelled = async {
@@ -449,6 +484,7 @@ async fn notebook_comparisons_read_retained_working_and_index_content() {
             before: Version::Index,
             after: Version::Working,
             op_id: None,
+            semantic: false,
         },
         &before,
         &after,

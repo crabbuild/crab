@@ -2,14 +2,20 @@ import { Button } from "@/components/ui/button";
 import "@xyflow/react/dist/style.css";
 import React, { Component, type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
 import "./index.css";
 import { preloadDiffThemes } from "./lib/diffTheme";
 import "./lib/monaco-env";
 
+const App = React.lazy(() => import("./App"));
+const DetachedPane = React.lazy(async () => {
+  const pane = await import("./components/DetachedPane");
+  if (window.crabPane?.kind === "terminal") await (await import("@aurigax-ai/ghostty-web")).init();
+  return { default: pane.DetachedPane };
+});
+
 // Kick off theme preload so the first diff render gets its CSS
 // from the cache instead of racing a fetch.
-preloadDiffThemes();
+if (!window.crabPane || ["diff", "worktree"].includes(window.crabPane.kind)) preloadDiffThemes();
 
 // Detect the Vite "stale chunk" error: a renderer launched against an
 // older bundle tries to dynamically import a chunk whose filename hash
@@ -35,6 +41,7 @@ function isStaleChunkError(err: unknown): boolean {
 const RELOAD_FLAG = "crab.chunk-reload-attempt";
 
 function reloadOnce(): boolean {
+  if (window.crabPane) return false;
   try {
     const already = sessionStorage.getItem(RELOAD_FLAG);
     if (already) return false;
@@ -93,6 +100,9 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
   }
   render() {
     if (this.state.error) {
+      if (window.crabPane) return <p role="alert" className="p-4 text-sm">
+        Close this window and reopen it from the workspace. {this.state.error.message}
+      </p>;
       const stale = isStaleChunkError(this.state.error);
       return (
         <div style={{ padding: 40, fontFamily: "system-ui", color: "rgb(var(--foreground))", background: "rgb(var(--background))", height: "100vh" }}>
@@ -149,9 +159,11 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <AppErrorBoundary>
-      <App />
-    </AppErrorBoundary>
-  </React.StrictMode>,
+  <AppErrorBoundary>
+    <React.Suspense fallback={null}>
+      {window.crabPane
+        ? <DetachedPane view={window.crabPane} />
+        : <React.StrictMode><App /></React.StrictMode>}
+    </React.Suspense>
+  </AppErrorBoundary>,
 );

@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { repositoryWorktree } from "../lib/repository-worktree";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
 import { PanelGroup, Panel } from "react-resizable-panels";
@@ -33,6 +34,9 @@ import { EditorPane, EditorTab } from "./EditorPane";
 import { DiffView } from "../views/DiffView";
 import { QuickOpen } from "./QuickOpen";
 import { Recovery } from "./Recovery";
+import { ExternalLink } from "lucide-react";
+import { detach } from "../lib/detach";
+import { MountButton } from "./mounts/MountButton";
 import { OfflineFiles } from "./OfflineFiles";
 import { StatusBar } from "./StatusBar";
 import { useHydrationStatus } from "../hooks/useHydrationStatus";
@@ -1037,9 +1041,14 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
 
       <div className={activeView === "terminal" ? "hidden" : undefined}>
         <StatusBar
-          controls={repo.path && !repo.is_remote && !repo.deferred && repo.native_session_id && <>
-            <Recovery repo={repo} />
-            <OfflineFiles repo={repo} hydration={hydration} status={gitStatus} />
+          controls={repositoryWorktree(repo) && repo.native_session_id && <>
+            <button className="p-1 hover:text-foreground" title="Open worktree changes in new window"
+              onClick={() => detach({ kind: "worktree", title: repo.label + " · Changes", repo })}><ExternalLink size={14} /></button>
+            {!repo.is_remote && <>
+              <MountButton repoId={repo.repo_id} />
+              <Recovery repo={repo} />
+              <OfflineFiles repo={repo} hydration={hydration} status={gitStatus} />
+            </>}
           </>}
           storageSnapshot={hydration.storageSnapshot}
           summary={hydration.summary}

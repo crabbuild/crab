@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +25,7 @@ function samplePdf() {
   return pdf + xref + "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n";
 }
 
-test("packaged WebKit renderer uses local Git, media and the terminal", { timeout: 90_000 }, async t => {
+async function launch(t) {
   const platform = { darwin: "mac", win32: "win", linux: "linux" }[process.platform];
   const extension = platform === "win" ? ".exe" : "";
   const output = path.resolve("release/native-shell", platform + "-" + process.arch);
@@ -79,7 +79,10 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
     { env, cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
   writeFileSync(path.join(repo, "example.txt"), "Hello Crab");
-  writeFileSync(path.join(repo, "audio.wav"), "RIFF1234WAVE");
+  // One second of silent PCM, mono 8-bit at 8 kHz.
+  const wav = Buffer.alloc(8044, 128);
+  Buffer.from("52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000", "hex").copy(wav);
+  writeFileSync(path.join(repo, "audio.wav"), wav);
   writeFileSync(path.join(repo, "sample.pdf"), samplePdf());
   git("add", ".");
   git("-c", "user.name=Crab", "-c", "user.email=crab@example.invalid", "commit", "-qm", "Initial");
@@ -104,7 +107,8 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   }
   assert.ok(url.startsWith("http://127.0.0.1:"));
   browser = await webkit.launch();
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   page.on("pageerror", error => console.error(error.message));
   await page.addInitScript(() => {
     window.crabPauseHydration = false;
@@ -118,6 +122,21 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   await page.getByRole("button", { name: "Skip", exact: true }).click();
   await page.getByRole("button", { name: "No thanks", exact: true }).click();
   await page.getByRole("button", { name: "Open Repository", exact: true }).first().waitFor();
+  async function detached() {
+    const message = await page.evaluate(() => window.shellMessages.findLast(item => item.startsWith("detach:")));
+    assert.ok(message);
+    const [key] = JSON.parse(message.slice(7));
+    const child = await context.newPage();
+    child.on("pageerror", error => console.error(error.message));
+    await child.goto(new URL("/" + key, url.trim()).href);
+    return child;
+  }
+  return { page, root, repo, git, identity, profile, resources, extension, remote, incoming, env, detached };
+}
+
+test("packaged WebKit renderer uses local Git, media and the terminal", { timeout: 90_000 }, async t => {
+  const { page, root, repo, git, identity, profile, resources, extension, remote, incoming, env } = await launch(t);
+  const platform = process.platform === "win32" ? "win" : process.platform;
   assert.equal(await page.evaluate(() => localStorage.getItem("crab.termScrollbar")), "native");
   assert.deepEqual(await page.evaluate(async () => (await window.crab.ssh.listProfiles()).map(p => p.id)), ["work"]);
   writeFileSync(path.join(profile, "activate"), "");
@@ -397,4 +416,135 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   await expect.poll(async () => local("worktree", "list").includes("-preview-") || await page.getByRole("dialog").innerText(), { timeout: 10000 }).toBe(true);
   await expect(page.getByRole("banner")).toContainText("offline-preview-");
   assert.equal(readFileSync(tracked, "utf8"), "checkpointed");
+});
+
+async function openTestRepo(page, repo) {
+  await page.evaluate(async path => {
+    const handle = await window.crab.rpc("open_local", { repo_id: "smoke", path });
+    window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path } }));
+  }, repo);
+  await expect(page.getByRole("banner")).toContainText("repo");
+}
+
+test("detached file and terminal windows share the live workspace", { timeout: 90_000 }, async t => {
+  const { page, repo, detached } = await launch(t);
+  await openTestRepo(page, repo);
+  await page.locator('[role="treeitem"][data-item-path="example.txt"]').first().click();
+  await page.getByRole("button", { name: "example.txt", exact: true }).first().click({ button: "right" });
+  await page.getByText("Open in new window", { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.shellMessages.some(m => m.startsWith("detach:")))).toBe(true);
+  const file = await detached();
+  await expect(file.getByText("Hello Crab", { exact: false }).first()).toBeVisible({ timeout: 12000 });
+  await page.locator('[role="treeitem"][data-item-path="audio.wav"]').first().click();
+  await page.getByRole("button", { name: "audio.wav", exact: true }).first().click({ button: "right" });
+  await page.getByText("Open in new window", { exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.shellMessages.filter(m => m.startsWith("detach:")).length)).toBe(2);
+  const audio = await detached();
+  const source = await audio.locator("audio").getAttribute("src", { timeout: 12000 });
+  assert.ok(source?.startsWith("/media/"));
+  await audio.close();
+  await expect.poll(() => page.evaluate(async url => (await fetch(url)).status, source)).toBe(410);
+  await page.getByRole("banner").getByRole("button", { name: "Terminal", exact: true }).click();
+  const screen = page.getByLabel("Terminal page", { exact: true }).locator("canvas").first();
+  await expect(screen).toBeVisible({ timeout: 15000 });
+  await page.locator("[data-tab-id]").first().hover();
+  await page.locator("[data-tab-id]").first().getByRole("button", { name: /in new window/ }).click({ timeout: 5000 });
+  await expect.poll(() => page.evaluate(() => window.shellMessages.filter(m => m.startsWith("detach:")).length)).toBe(3);
+  const terminal = await detached();
+  await terminal.locator("canvas").first().click({ timeout: 15000 });
+  await terminal.keyboard.type("echo mirror > mirror.txt");
+  await terminal.keyboard.press("Enter");
+  await expect.poll(() => existsSync(path.join(repo, "mirror.txt"))).toBe(true);
+  await terminal.close();
+  await file.evaluate(() => localStorage.setItem("pane-ephemeral", "true"));
+  await file.close();
+  await screen.click();
+  await page.keyboard.type("echo parent > parent.txt");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => existsSync(path.join(repo, "parent.txt"))).toBe(true);
+  await page.getByRole("banner").getByRole("button", { name: "Activity", exact: true }).click();
+  await page.getByRole("button", { name: "Open activity in new window" }).click({ timeout: 5000 });
+  await expect.poll(() => page.evaluate(() => window.shellMessages.filter(m => m.startsWith("detach:")).length)).toBe(4);
+  const activity = await detached();
+  await expect(activity.locator("#activity-drawer")).toBeVisible();
+  await expect(activity.getByRole("alert")).toHaveCount(0);
+  await activity.close();
+  assert.equal(await page.evaluate(() => localStorage.getItem("pane-ephemeral")), null);
+});
+
+test("read-only mount exposes committed content outside the worktree", { timeout: 90_000 }, async t => {
+  const { page, root, repo, git, resources, extension, env } = await launch(t);
+  const binary = path.join(resources, "agent", "crab" + extension);
+  const point = process.platform === "win32"
+    ? Array.from("ZYXWVUTSRQPONMLKJIHGFED", letter => letter + ":\\").find(drive => !existsSync(drive))
+    : path.join(root, "mount");
+  if (process.platform !== "win32") mkdirSync(point);
+  git("branch", "alternate");
+  await openTestRepo(page, repo);
+  writeFileSync(path.join(repo, "example.txt"), "uncommitted");
+  await page.getByRole("button", { name: "On-demand mounts" }).click();
+  await page.getByLabel("Mount folder").fill(repo);
+  const mount = page.getByRole("button", { name: "Mount read-only" });
+  await mount.click();
+  await expect(page.getByRole("alert").filter({ hasText: "outside this repository" })).toBeVisible();
+  const check = spawnSync(binary, ["mount", "doctor", "--json"], { env, encoding: "utf8" });
+  if (!point || check.status !== 0 || !JSON.parse(check.stdout).summary.ready) {
+    t.diagnostic("No usable system mount client. Checked rejection of a nested mount.");
+    return;
+  }
+  await page.getByLabel("Mount folder").fill(point);
+  try {
+    await mount.click();
+    const unmount = page.getByRole("button", { name: "Unmount", exact: true });
+    await expect.poll(async () => await unmount.isVisible() || await page.getByRole("dialog").innerText(), { timeout: 30000 }).toBe(true);
+    assert.equal(readFileSync(path.join(point, "example.txt"), "utf8"), "Hello Crab");
+    await page.getByRole("dialog").getByRole("button", { name: "Refresh", exact: true }).click();
+    await page.getByRole("button", { name: "Switch ref" }).click({ timeout: 15000 });
+    const ref = page.getByRole("dialog", { name: "Switch mount to branch or ref" }).getByRole("textbox");
+    await ref.fill("alternate", { timeout: 5000 });
+    await ref.press("Enter");
+    await expect(page.getByRole("dialog")).toContainText("alternate", { timeout: 15000 });
+    await unmount.click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Confirm" }).click();
+    await expect(unmount).toBeHidden({ timeout: 15000 });
+    assert.equal(existsSync(path.join(point, "example.txt")), false);
+  } finally {
+    if (existsSync(path.join(point, "example.txt"))) execFileSync(binary, ["unmount", "-m", point], { env });
+  }
+});
+
+test("dataset comparison shows structured metadata in a detached worktree", { timeout: 90_000 }, async t => {
+  const { page, repo, git, identity, detached } = await launch(t);
+  const dataset = path.join(repo, "dataset.json");
+  writeFileSync(dataset, JSON.stringify({ summary: { rows: 100 } }));
+  function tensor(count) {
+    const header = Buffer.from(JSON.stringify({ weights: { dtype: "U8", shape: [count], data_offsets: [0, count] } }));
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(BigInt(header.length));
+    writeFileSync(path.join(repo, "model.safetensors"), Buffer.concat([length, header, Buffer.alloc(count)]));
+  }
+  const parquet = path.join(repo, "table.parquet");
+  const fixture = name => readFileSync(new URL("../tests/fixtures/metadata-" + name + ".parquet", import.meta.url));
+  writeFileSync(parquet, fixture("before"));
+  tensor(8);
+  git("add", "dataset.json", "model.safetensors", "table.parquet");
+  git(...identity, "commit", "-qm", "Metadata");
+  writeFileSync(dataset, JSON.stringify({ summary: { rows: 250 } }));
+  writeFileSync(parquet, fixture("after"));
+  tensor(16);
+  await openTestRepo(page, repo);
+  await page.getByRole("button", { name: "Open worktree changes in new window" }).click({ timeout: 8000 });
+  await expect.poll(() => page.evaluate(() => window.shellMessages.some(m => m.startsWith("detach:")))).toBe(true);
+  const changes = await detached();
+  await changes.getByRole("button", { name: "Compare metadata" }).click({ timeout: 15000 });
+  await expect(changes.getByRole("row").filter({ hasText: "Metadata/summary/rows" })).toHaveText("Metadata/summary/rows100250");
+  await changes.getByRole("button", { name: /model.safetensors/ }).click({ timeout: 5000 });
+  await changes.getByRole("button", { name: "Compare metadata" }).click({ timeout: 5000 });
+  await expect(changes.getByRole("row").filter({ hasText: "Tensor · weights" })).toHaveText(/U8 \[8\]U8 \[16\]/i);
+  await changes.getByRole("button", { name: /table.parquet/ }).click({ timeout: 5000 });
+  await changes.getByRole("button", { name: "Compare metadata" }).click({ timeout: 5000 });
+  await expect(changes.getByRole("row").filter({ hasText: "Column · second" })).toContainText("—2 · ");
+  assert.deepEqual(readFileSync(parquet), fixture("after"));
+  assert.equal(git("show", ":dataset.json"), JSON.stringify({ summary: { rows: 100 } }));
+  await changes.close();
 });
