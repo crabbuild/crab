@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.2.4`](https://crates.io/crates/cellar-main/0.2.4)
+published [`cellar-main = 0.2.6`](https://crates.io/crates/cellar-main/0.2.6)
 SDK, imported as `cellar`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -37,14 +37,14 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- Cellar 0.2.4 serializes reload capture with checkpoint work. Reload therefore
+- Cellar 0.2.6 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
-- In 0.2.4 a detached effect uses one cancellation-aware join. Node renewal
+- A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.2.4 is not qualified.
+  qualified. Rollback against state written by 0.2.6 is not qualified.
 
 The [peer forwarder](src/peer/mod.rs) retires idle connections to the
 loopback Cellar HTTP server after a 10-second pool timeout. Even allowing
@@ -155,10 +155,10 @@ configuration.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.2.4 requires path-style S3 for explicit endpoints and
+- Cellar 0.2.6 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.2.4's supported credential
+- Azure authentication is limited to Cellar 0.2.6's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -2440,7 +2440,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.2.4 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.2.6 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

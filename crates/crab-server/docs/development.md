@@ -166,7 +166,7 @@ returns the native runtime version, repository UUID, application revision, and
 lifecycle. `cells capacity --json --live` inspects that server's startup envelope;
 without `--live`, it calculates an envelope for the current process.
 
-Release bootstrap, pinned-backup, and node-session commands are unavailable. Cellar 0.2.4
+Release bootstrap, pinned-backup, and node-session commands are unavailable. Cellar 0.2.6
 does not supply equivalent APIs. Keep the old deployment and complete storage
 root until an explicit data migration has been verified. A new storage prefix
 is a separate deployment, not an import of collaboration data.
