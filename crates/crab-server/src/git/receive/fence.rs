@@ -176,7 +176,11 @@ impl Fence {
             }
             _ => return Err(crab_write::WriteError::Cancelled),
         };
-        if let Err(error) = writers.pin_publication(pin).await {
+        // A batch verifies the union of its live GC claims after the last
+        // pin write. Other publishers have no coordinator waiting for them.
+        if group.is_none()
+            && let Err(error) = writers.pin_publication(pin).await
+        {
             retire_fenced_pin(repo, pin).await;
             return Err(authority(error));
         }
@@ -201,6 +205,7 @@ impl Fence {
                             decision,
                         },
                         *prepared,
+                        writers.clone(),
                     )
                     .await?
             }

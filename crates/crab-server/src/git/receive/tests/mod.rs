@@ -1402,6 +1402,16 @@ async fn exercise_group(recover: bool) {
             .await
             .unwrap();
     } else {
+        let leases = crab_remote::publication::acquire_leases(
+            &repo.store,
+            &repo.layout,
+            ["refs/heads/topic-1".to_owned()],
+            crab_remote::publication::LeaseOptions::renewing(super::publish::TTL),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let writers = &leases.gc_writers();
         let submit = |candidate: Option<(
             cell::Member,
             crab_write::capsule_protocol::PreparedCapsulePublication,
@@ -1416,7 +1426,7 @@ async fn exercise_group(recover: bool) {
                     if lose_lease {
                         scope.cancel();
                     }
-                    Ok(ticket.unwrap().submit(candidate, prepared).await?)
+                    Ok(ticket.submit(candidate, prepared, writers.clone()).await?)
                 },
             )
         };
@@ -1445,6 +1455,7 @@ async fn exercise_group(recover: bool) {
         assert!(first.unwrap() && second.unwrap() && third.unwrap());
         assert!(matches!(denied, Err(super::ReceiveError::Locked)));
         assert!(!cancelled.unwrap());
+        leases.release().await;
     }
     assert!(pending().await.is_empty());
     super::fence::recover(&server, &repo, &cancel)

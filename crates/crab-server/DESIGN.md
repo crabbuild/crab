@@ -766,8 +766,12 @@ ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
 unresolved records again. An empty projection costs extra reads. It cannot
 change the visibility of a push. [Admission](../crab-remote/src/publication.rs)
 keeps the paired heartbeats until the last publisher drains. A lost claim
-cancels all borrowers. Each pin checks the slot, incarnation and backend
-expiry after creation so GC cannot pass between admission and the decision.
+cancels all borrowers. Each attempt retains separate durable pins.
+
+The last borrower may use conditional release without a clock probe only
+if **every** borrower confirmed a durable commit. A Git rejection can
+travel in an HTTP 200 response. Missing proof, an error or cancellation
+keeps ordinary release and the expired-writer quarantine.
 
 ### Group independent Git pushes
 
@@ -778,9 +782,12 @@ the LFS and ruleset leases. There is no timer. Imports, organization billing,
 branch creation or deletion, tags, HEAD changes, API writes and multi-ref
 requests keep their individual publication turns.
 
-1. Each writer retains its plan and ref leases and GC protection. The group reads the LFS
-   locks once. Each writer checks its own subject and paths, revalidates
-   authorization and rulesets, reserves its own events and pins its capsule.
+1. Writers retain their plan and ref leases and GC protection. They read
+   LFS locks once and individually check authorization, paths and rulesets
+   and reserve events. The queue [pins each attempt](../crab-coordination/src/gc_fence/publication_pin.rs)
+   in discovery order, global before repository. It drains the writes,
+   verifies each distinct slot and incarnation and checks the earliest
+   expiry against a fresh backend clock sample before dispatch.
 2. The [Repository Cell](src/cells/repository/git_publication.rs) checks the
    owner epoch, placement agreement and distinct refs, attempts and transactions.
    One durable decision records the prepared descriptors. A writer that fails
@@ -794,7 +801,9 @@ requests keep their individual publication turns.
    Each intent plus that marker proves the individual push. Receipt resolution
    can persist a terminal copy later. The Cell records materialization for
    the whole group before any pin retires. Only then can cleanup remove the
-   pending decision. A group reduced to one survivor uses ordinary publication.
+   pending decision. A single writer or sole survivor uses the same path
+   with its original activation and version-one record. Single-decision
+   recovery can verify the exact marker without an eager terminal copy.
 5. [Recovery](src/git/receive/fence.rs) takes plan locks in order, then ref and
    GC leases, and rechecks the exact pending decision. It verifies an existing
    commit or aborts abandoned preparations and retries the entire group.

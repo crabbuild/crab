@@ -736,7 +736,7 @@ async fn run_request(
                 run(cancel).await
             }
         };
-        let result = match admitted_epoch {
+        match admitted_epoch {
             Some(epoch) => {
                 Box::pin(entry.git_admission.run(
                     &entry.layout,
@@ -749,27 +749,17 @@ async fn run_request(
                 .await
             }
             None => {
-                let cancel = cancel.child_token();
-                let leases = crab_remote::publication::acquire_leases(
+                crab_remote::publication::with_leases(
                     &entry.store,
                     &entry.layout,
                     names,
-                    LeaseOptions::renewing(lease_ttl),
+                    lease_ttl,
                     &cancel,
+                    operation,
                 )
-                .await?;
-                let result = operation(leases.gc_writers(), cancel.clone()).await;
-                if matches!(result, Ok(AttemptReport::Rooted(_))) && !cancel.is_cancelled() {
-                    leases.release_after_commit().await;
-                } else {
-                    leases.release().await;
-                }
-                result
+                .await
             }
-        };
-        result.map(|report| match report {
-            AttemptReport::Rooted(bytes) | AttemptReport::Ordinary(bytes) => bytes,
-        })
+        }
     };
     let publish = |cancel: CancellationToken| async move {
         // Base-to-fork updates and fork-to-base merges share upstream-first
@@ -1002,11 +992,6 @@ impl RefMutation<'_> {
     }
 }
 
-enum AttemptReport {
-    Rooted(Vec<u8>),
-    Ordinary(Vec<u8>),
-}
-
 async fn publish_attempt(
     server: &Server,
     principal: &Principal,
@@ -1016,7 +1001,7 @@ async fn publish_attempt(
     attempt: PublishAttempt,
     writers: &GcWriters,
     cancel: &CancellationToken,
-) -> Result<AttemptReport> {
+) -> Result<Vec<u8>> {
     check_cancelled(cancel)?;
     let current = crate::app::membership(server, principal, entry).await?;
     if !current.principal.can_write(entry.id) {
@@ -1026,7 +1011,7 @@ async fn publish_attempt(
         && committed_pull_branch(server, entry, &request.updates, edit).await?
     {
         // A later deletion or restoration does not reopen this action.
-        return Ok(AttemptReport::Ordinary(vec![]));
+        return Ok(vec![]);
     }
     let defer_readiness = input.defer_readiness;
     let (mut view, mut repository) = entry
@@ -1353,7 +1338,7 @@ async fn publish_attempt(
                 }) => {
                     let message = source.to_string();
                     receive_wire::report(&mut bytes, &request.updates, unpack, Some(&message))?;
-                    return Ok(AttemptReport::Ordinary(bytes));
+                    return Ok(bytes);
                 }
                 ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Ref {
                     reason,
@@ -1368,7 +1353,7 @@ async fn publish_attempt(
                 _ => "incoming refs or graph rejected",
             };
             receive_wire::report(&mut bytes, &request.updates, unpack, Some(reason))?;
-            return Ok(AttemptReport::Ordinary(bytes));
+            return Ok(bytes);
         }
         Err(error) => return Err(error),
     };
@@ -1453,7 +1438,7 @@ async fn publish_attempt(
                     Box::pin(async move {
                         check_locks(principal, &changed_path_hashes, &locks)?;
                         if let Some(fence) = &mut mutation.fence {
-                            fence.ticket = ticket;
+                            fence.ticket = Some(ticket);
                         }
                         commit_authorized(
                             server, principal, entry, artifacts, mutation, plan, &scoped,
@@ -1504,7 +1489,7 @@ async fn publish_attempt(
                 None,
                 Some("path is locked by another user"),
             )?;
-            return Ok(AttemptReport::Ordinary(bytes));
+            return Ok(bytes);
         }
         Err(error) => return Err(error),
     };
@@ -1527,10 +1512,9 @@ async fn publish_attempt(
     // Imports, cross-repository copies and initial HEAD retargets can
     // involve writes outside this capsule's visibility proof.
     if input.wire && !defer_readiness && principal.import_grant().is_none() && has_branch {
-        Ok(AttemptReport::Rooted(bytes))
-    } else {
-        Ok(AttemptReport::Ordinary(bytes))
+        writers.mark_committed();
     }
+    Ok(bytes)
 }
 
 async fn recover_native_plan(

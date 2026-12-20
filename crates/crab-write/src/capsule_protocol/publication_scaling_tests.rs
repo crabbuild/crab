@@ -466,3 +466,46 @@ async fn conflicting_group_head_aborts_every_member_and_repair_rebinds_the_plans
     }
     assert_eq!(activations.len(), 1);
 }
+
+#[tokio::test]
+async fn single_branch_decision_preserves_replay_without_an_eager_terminal_receipt() {
+    let observer = Arc::new(ConcurrentWrites::default());
+    let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/one".to_owned());
+    let moves = branch_moves(&router, 1).await;
+    let descriptor = moves[0].coordinated_publication().unwrap();
+    let plan = format!("{:064x}", 1);
+    observer.total.store(0, Ordering::Relaxed);
+    publish_authorized_group(&router, moves).await.unwrap();
+    assert_eq!(observer.total.load(Ordering::Relaxed), 5);
+    assert!(matches!(
+        router
+            .store()
+            .head(&router.capsule_plan_receipt_path(&plan))
+            .await,
+        Err(StorageError::NotFound { .. })
+    ));
+    let receipt =
+        crab_metadata::capsule_protocol::read_capsule_plan_receipt(router.store(), &router, &plan)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(receipt.committed_activation_id(), descriptor.activation_id);
+    let repaired = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+        router.store(),
+        &router,
+        &plan,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        repaired.transaction().id().unwrap(),
+        descriptor.transaction_id
+    );
+    router
+        .store()
+        .head(&router.capsule_plan_receipt_path(&plan))
+        .await
+        .unwrap();
+}

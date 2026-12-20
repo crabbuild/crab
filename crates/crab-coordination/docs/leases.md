@@ -79,6 +79,19 @@ ordinary release. Lost conditional-write responses retain the selected slot and
 recognize its already-installed claim without creating another holder/history.
 Malformed state is never deduplicated or repaired by normal admission.
 
+### Pin a publication decision
+
+[Publication pins](../src/gc_fence/publication_pin.rs) survive the writer
+lease. Retain every original claim while writing a global discovery pin
+and then a repository pin for each attempt. Drain every pin write before
+handling a failure. Otherwise a late write could recreate a retired pin.
+
+After the writes, verify every distinct writer slot and its control record.
+One post-check clock sample covers the earliest expiry on the same backend.
+Four attempts sharing one pair of claims require eight pin PUTs, four GETs
+and one PUT/HEAD clock probe. Separate claims still need separate checks.
+See the [request and expiry test](../src/gc_fence/renewal_tests.rs).
+
 ## Direct Git publication
 
 A native, single-ref fast-forward with an exact Git-only delta can use

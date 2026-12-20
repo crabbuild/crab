@@ -52,6 +52,7 @@ async fn intents(
 ///
 /// Callers must await resolution even after cancellation. Each plan intent and
 /// the shared immutable marker together prove the corresponding commit.
+/// A singleton retains its original descriptor and version-one record.
 pub async fn publish_authorized_group(
     router: &StoreLayout<Store>,
     publications: Vec<PreparedCapsulePublication>,
@@ -60,7 +61,10 @@ pub async fn publish_authorized_group(
         .iter()
         .map(PreparedCapsulePublication::coordinated_publication)
         .collect::<Result<Vec<_>>>()?;
-    let activation = group_activation_id(&descriptors)?;
+    let activation = match descriptors.as_slice() {
+        [only] => only.activation_id.clone(),
+        _ => group_activation_id(&descriptors)?,
+    };
     let base = publications
         .first()
         .ok_or_else(|| invalid("empty group"))?
@@ -70,6 +74,7 @@ pub async fn publish_authorized_group(
     let mut transactions = Vec::new();
     let mut refs = Vec::new();
     for publication in publications {
+        publication.group_branch()?;
         let other = publication.base.record().root();
         if root.repository_id() != other.repository_id()
             || root.ref_epoch() != other.ref_epoch()
@@ -80,7 +85,12 @@ pub async fn publish_authorized_group(
         transactions.push(publication.transaction);
         refs.extend(publication.refs);
     }
-    let preparing = CapsuleTransactionRecord::preparing_group(activation, &transactions)?;
+    // Singleton repair looks up the descriptor's activation directly. Its
+    // immutable intent and marker prove success without another receipt PUT.
+    let preparing = match transactions.as_slice() {
+        [only] => CapsuleTransactionRecord::preparing(activation, only.id()?)?,
+        _ => CapsuleTransactionRecord::preparing_group(activation, &transactions)?,
+    };
     intents(router, &transactions, preparing.activation_id()).await?;
     commit_record(router, preparing, refs, None, None).await?;
     verify_ref_epoch(router, &base).await

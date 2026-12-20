@@ -122,29 +122,62 @@ impl GcFenceLease {
     /// The caller must retire both pins on failure before abandoning the attempt.
     /// This checks live ownership after both PUTs without extending either lease.
     pub async fn pin_publication_pair(&self, repo: &Self, pin: PublicationPin) -> Result<()> {
-        if !Arc::ptr_eq(&self.inner.store, &repo.inner.store) || self.holder() == repo.holder() {
-            return Err(malformed(&self.inner.path, "expected paired GC writers"));
-        }
-        // Recovery discovers repository pins through the global copy. Heartbeats
-        // must remain free to run during both potentially slow writes.
-        self.create_pin(pin).await?;
-        repo.create_pin(pin).await?;
+        Self::pin_publications(&[([self, repo], pin)]).await
+    }
 
-        // Serialize with release and heartbeats in a stable order even if two
-        // callers borrow the same pair in reverse order.
-        let mut writers = [&self.inner, &repo.inner];
-        writers.sort_unstable_by(|a, b| a.holder.cmp(&b.holder));
-        let _first = writers[0].operation.lock().await;
-        let _second = writers[1].operation.lock().await;
-        let (global_expiry, repo_expiry) =
-            tokio::try_join!(self.writer_expiry(), repo.writer_expiry())?;
-        // A sweep may have entered during a PUT. One provider clock sample
-        // after both ledger reads must prove even the earlier expiry is live.
-        if global_expiry <= repo_expiry {
-            self.inner.validate_expiry(global_expiry).await
-        } else {
-            repo.inner.validate_expiry(repo_expiry).await
+    /// Pin a bounded decision under its original global and repository leases.
+    ///
+    /// Keep all writers through dispatch. Drain this call before retiring any
+    /// partial pins so a late PUT cannot recreate a retired pin.
+    pub async fn pin_publications(attempts: &[([&Self; 2], PublicationPin)]) -> Result<()> {
+        let Some(([first, _], _)) = attempts.first() else {
+            return Err(malformed("publication-pins", "empty publication decision"));
+        };
+        let mut writers = Vec::new();
+        for &([global, repo], _) in attempts {
+            if global.holder() == repo.holder() {
+                return Err(malformed(&global.inner.path, "expected paired GC writers"));
+            }
+            for writer in [global, repo] {
+                if !Arc::ptr_eq(&first.inner.store, &writer.inner.store)
+                    || !matches!(writer.inner.claim, Claim::Writer { .. })
+                {
+                    return Err(malformed(
+                        &writer.inner.path,
+                        "expected writers on one backend",
+                    ));
+                }
+                writers.push(writer);
+            }
         }
+        // Recovery discovers each repository pin through its global copy.
+        // Keep heartbeats running during the writes and drain even on error.
+        let writes = attempts.iter().map(|&([global, repo], pin)| async move {
+            global.create_pin(pin).await?;
+            repo.create_pin(pin).await
+        });
+        for result in futures_util::future::join_all(writes).await {
+            result?;
+        }
+
+        // Serialize with release and heartbeats in the same order for every
+        // group, even if attempts share claims or arrive in reverse order.
+        writers.sort_unstable_by_key(|writer| writer.holder());
+        writers.dedup_by(|a, b| Arc::ptr_eq(&a.inner, &b.inner));
+        let mut guards = Vec::with_capacity(writers.len());
+        for writer in &writers {
+            guards.push(writer.inner.operation.lock().await);
+        }
+        // A sweep may have entered during the PUTs. Prove the earliest
+        // expiry is still live after reading every distinct writer slot.
+        let checks = writers.iter().map(|writer| writer.writer_expiry());
+        let expiries = futures_util::future::try_join_all(checks).await?;
+        let (writer, expiry) = writers
+            .iter()
+            .zip(expiries)
+            .min_by_key(|(_, expiry)| *expiry)
+            .ok_or_else(|| first.inner.lost())?;
+        writer.inner.validate_expiry(expiry).await
     }
 
     async fn writer_expiry(&self) -> Result<i64> {

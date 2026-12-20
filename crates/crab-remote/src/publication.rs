@@ -3,7 +3,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -91,7 +94,11 @@ pub struct PublicationLeases {
 /// It shares the scope's global and repository claims. Only the scope renews
 /// and releases them, so a decision pinned through it cannot outlive the
 /// admission that protects it.
-pub struct GcWriters(Vec<GcFenceLease>);
+#[derive(Clone)]
+pub struct GcWriters {
+    leases: Vec<GcFenceLease>,
+    rooted: Arc<AtomicBool>,
+}
 
 impl GcWriters {
     /// Persist recovery protection in both GC domains before committing a decision.
@@ -99,15 +106,32 @@ impl GcWriters {
         &self,
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        let [global, repo] = self.0.as_slice() else {
-            return Err(CoordinationError::Configuration {
-                key: pin.attempt.to_string(),
-                origin: "publication recovery requires GC writer admission".into(),
-            }
-            .into());
-        };
-        global.pin_publication_pair(repo, pin).await?;
+        Self::pin_group(&[(self, pin)]).await
+    }
+
+    /// Verify all attempts after their pins are durable, including shared claims.
+    pub async fn pin_group(
+        attempts: &[(&Self, crab_coordination::PublicationPin)],
+    ) -> Result<(), Error> {
+        let mut pins = Vec::with_capacity(attempts.len());
+        for (writers, pin) in attempts {
+            let [global, repo] = writers.leases.as_slice() else {
+                return Err(CoordinationError::Configuration {
+                    key: pin.attempt.to_string(),
+                    origin: "publication recovery requires GC writer admission".into(),
+                }
+                .into());
+            };
+            pins.push(([global, repo], *pin));
+        }
+        GcFenceLease::pin_publications(&pins).await?;
         Ok(())
+    }
+
+    /// Certify that every upload by this borrower is now durably rooted.
+    /// Only call after successful publication, never on an uncertain outcome.
+    pub fn mark_committed(&self) {
+        self.rooted.store(true, Ordering::Release);
     }
 }
 
@@ -115,7 +139,10 @@ impl PublicationLeases {
     /// Return the GC writer admission held by this owner.
     #[must_use]
     pub fn gc_writers(&self) -> GcWriters {
-        GcWriters(self.fences.iter().map(|(lease, _)| lease.clone()).collect())
+        GcWriters {
+            leases: self.fences.iter().map(|(lease, _)| lease.clone()).collect(),
+            rooted: Arc::default(),
+        }
     }
 
     /// Return the number of owned ref or batch leases.
@@ -649,6 +676,7 @@ struct Window {
 }
 
 struct Admission {
+    incomplete: AtomicBool,
     leases: PublicationLeases,
     lost: CancellationToken,
 }
@@ -686,7 +714,11 @@ impl OwnerAdmission {
         }
         .with_gc_fences(layout.store(), layout, options, &lost)
         .await?;
-        let active = Arc::new(Admission { leases, lost });
+        let active = Arc::new(Admission {
+            leases,
+            lost,
+            incomplete: AtomicBool::new(false),
+        });
         *window = Some(Window {
             layout: layout.clone(),
             epoch,
@@ -722,10 +754,12 @@ impl OwnerAdmission {
                 return Err(error.into());
             }
         };
+        let writers = active.leases.gc_writers();
+        let rooted = Arc::clone(&writers.rooted);
         let result = if scope.is_cancelled() || active.lost.is_cancelled() {
             Err(Error::Cancelled.into())
         } else {
-            let work = operation(active.leases.gc_writers(), scope.clone());
+            let work = operation(writers, scope.clone());
             tokio::pin!(work);
             tokio::select! {
                 biased;
@@ -736,11 +770,20 @@ impl OwnerAdmission {
                 result = &mut work => result,
             }
         };
+        // HTTP success can also report Git rejection. Only an explicit commit
+        // from every borrower permits clock-free CAS release of the shared slots.
+        if !rooted.load(Ordering::Acquire) || result.is_err() || scope.is_cancelled() {
+            active.incomplete.store(true, Ordering::Release);
+        }
         // Every strong owner calls into_inner. Exactly the last one drains
         // both heartbeats and releases the slots, including on errors.
         let release = async move {
             if let Some(active) = Arc::into_inner(active) {
-                active.leases.release().await;
+                if active.incomplete.load(Ordering::Acquire) || active.lost.is_cancelled() {
+                    active.leases.release().await;
+                } else {
+                    active.leases.release_after_commit().await;
+                }
             }
         };
         tokio::join!(release, refs.release());
@@ -773,10 +816,16 @@ where
     let leases = acquire_leases(store, layout, names, LeaseOptions::renewing(ttl), &cancel)
         .await
         .map_err(E::from)?;
-    let result = operation(leases.gc_writers(), cancel.clone()).await;
+    let writers = leases.gc_writers();
+    let rooted = Arc::clone(&writers.rooted);
+    let result = operation(writers, cancel.clone()).await;
     // The operation may have crossed its visibility boundary. Drain every
     // acquired resource without converting that recorded outcome to rejection.
-    leases.release().await;
+    if result.is_ok() && rooted.load(Ordering::Acquire) && !cancel.is_cancelled() {
+        leases.release_after_commit().await;
+    } else {
+        leases.release().await;
+    }
     result
 }
 

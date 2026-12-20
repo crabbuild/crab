@@ -322,7 +322,7 @@ async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
             TTL,
             &cancel,
             |writers, scope| async move {
-                let holder = writers.0[0].holder().to_owned();
+                let holder = writers.leases[0].holder().to_owned();
                 barrier.wait().await;
                 assert!(!scope.is_cancelled());
                 Ok::<_, Error>(holder)
@@ -340,7 +340,7 @@ async fn only_overlapping_writers_on_one_owner_share_gc_claims() {
             TTL,
             &cancel,
             |writers, _| async move {
-                assert_ne!(holder, writers.0[0].holder());
+                assert_ne!(holder, writers.leases[0].holder());
                 Ok::<_, Error>(())
             },
         )
@@ -372,7 +372,7 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
             |first, scope| async move {
                 let cancelled = CancellationToken::new();
                 let cancelled = &cancelled;
-                let first_holder = first.0[0].holder();
+                let first_holder = first.leases[0].holder();
                 owner
                     .run(
                         layout,
@@ -381,7 +381,7 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
                         TTL,
                         cancelled,
                         |second, child| async move {
-                            assert_eq!(first_holder, second.0[0].holder());
+                            assert_eq!(first_holder, second.leases[0].holder());
                             cancelled.cancel();
                             assert!(child.is_cancelled());
                             Ok::<_, Error>(())
@@ -397,7 +397,7 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
                         TTL,
                         cancel,
                         |third, _| async move {
-                            assert_ne!(first.0[0].holder(), third.0[0].holder());
+                            assert_ne!(first.leases[0].holder(), third.leases[0].holder());
                             Ok::<_, Error>(())
                         },
                     )
@@ -406,4 +406,52 @@ async fn admission_isolates_epoch_changes_and_borrower_cancellation() {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_cleanup_requires_every_borrower_to_confirm_commit() {
+    let requests = Arc::new(Requests::default());
+    let (_, layout) = fixture(&requests);
+    let owner = OwnerAdmission::default();
+    let cancel = CancellationToken::new();
+    let run = async |all_committed: bool| {
+        let first = &requests;
+        owner
+            .run(
+                &layout,
+                1,
+                ["refs/heads/a".to_owned()],
+                TTL,
+                &cancel,
+                |outer, _| {
+                    let inner = owner.run(
+                        &layout,
+                        1,
+                        ["refs/heads/b".to_owned()],
+                        TTL,
+                        &cancel,
+                        move |inner, _| async move {
+                            if all_committed {
+                                inner.mark_committed();
+                            }
+                            // The protocol can carry a rejection inside a successful HTTP response.
+                            Ok::<_, Error>(())
+                        },
+                    );
+                    async move {
+                        inner.await?;
+                        outer.mark_committed();
+                        first.started.store(0, Ordering::Relaxed);
+                        Ok::<_, Error>(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        requests.started.load(Ordering::Relaxed)
+    };
+    let conservative = run(false).await;
+    let rooted = run(true).await;
+    // Each domain avoids two control/ledger reads and a PUT/HEAD clock probe.
+    assert_eq!(conservative, rooted + 8);
 }

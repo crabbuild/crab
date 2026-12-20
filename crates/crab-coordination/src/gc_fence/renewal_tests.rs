@@ -862,3 +862,45 @@ async fn abandoned_direct_pin_needs_full_quarantine_on_both_clocks() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_publication_pins_recheck_each_slot_once_and_reject_expiry() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let leases = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+        .await
+        .unwrap();
+    let repository = uuid::Uuid::now_v7();
+    let pins = (0..4)
+        .map(|_| {
+            (
+                [&leases[0], &leases[1]],
+                PublicationPin {
+                    repository,
+                    epoch: 1,
+                    attempt: uuid::Uuid::now_v7(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    backend.requests.lock().unwrap().clear();
+    GcFenceLease::pin_publications(&pins).await.unwrap();
+    let requests = backend.requests.lock().unwrap().clone();
+    let count = |verb| requests.iter().filter(|request| **request == verb).count();
+    // Eight pins, two control and ledger reads per domain, one shared clock.
+    assert_eq!([count("PUT"), count("GET"), count("HEAD")], [9, 4, 1]);
+    backend
+        .clock_advance_secs
+        .store(TTL.as_secs() + 1, Ordering::SeqCst);
+    assert!(matches!(
+        GcFenceLease::pin_publications(&pins).await,
+        Err(CoordinationError::GcFenceLost { .. })
+    ));
+    backend.clock_advance_secs.store(0, Ordering::SeqCst);
+    for lease in &leases {
+        lease.release().await.unwrap();
+        for (_, pin) in &pins {
+            pin.retire(&store, lease.domain()).await.unwrap();
+        }
+    }
+}

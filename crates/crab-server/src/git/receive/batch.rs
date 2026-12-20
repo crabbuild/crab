@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use crab_coordination::LFS_LOCKS_RESOURCE;
+use crab_coordination::{LFS_LOCKS_RESOURCE, PublicationPin};
 use crab_lfs::LockRecord;
+use crab_remote::publication::GcWriters;
 use crab_write::capsule_protocol::{self, PreparedCapsulePublication};
 use futures_util::future::join_all;
 use tokio::sync::{Mutex, oneshot};
@@ -28,6 +29,7 @@ struct Grant {
 }
 
 struct Proposal {
+    writers: GcWriters,
     member: Member,
     prepared: PreparedCapsulePublication,
     reply: oneshot::Sender<bool>,
@@ -44,12 +46,14 @@ impl Ticket {
         &self,
         member: Member,
         prepared: PreparedCapsulePublication,
+        writers: GcWriters,
     ) -> crab_write::Result<bool> {
         let unavailable = || super::fence::authority(crate::cells::Error::Unavailable);
         let (reply, result) = oneshot::channel();
         let sender = self.send.lock().await.take().ok_or_else(unavailable)?;
         sender
             .send(Proposal {
+                writers,
                 member,
                 prepared,
                 reply,
@@ -69,12 +73,42 @@ async fn decide(
 ) -> Result<()> {
     // A member that fails its own policy or dependency checks drops its ticket
     // without submitting. Never include a rejected member in the decision.
+    let proposals = join_all(submissions)
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if proposals.is_empty() {
+        return Ok(());
+    }
+    let client = server.cells().ok_or(ReceiveError::Cancelled)?;
+    let identity = crate::app::mutation_identity()?;
+    let pins = proposals
+        .iter()
+        .map(|p| {
+            (
+                &p.writers,
+                PublicationPin {
+                    repository: repo.id,
+                    epoch: p.member.decision.epoch,
+                    attempt: p.member.decision.attempt,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = GcWriters::pin_group(&pins).await {
+        // No Cell command has started. Explicit rejection lets every member
+        // retire any partial pins, including the global discovery copy.
+        for proposal in proposals {
+            let _ = proposal.reply.send(false);
+        }
+        return Err(error.into());
+    }
     let mut members = Vec::new();
     let mut publications = Vec::new();
     let mut replies = Vec::new();
-    for proposal in join_all(submissions).await.into_iter().flatten() {
-        // A prepared writer can lose its ref or GC lease while another writer
-        // is still authorizing. Reject it before dispatch so its pins retire.
+    for proposal in proposals {
+        // Recheck cancellation after all pin I/O, before durable dispatch.
         if proposal.cancel.is_cancelled() {
             let _ = proposal.reply.send(false);
             continue;
@@ -88,8 +122,6 @@ async fn decide(
         .map(|m| m.decision.clone())
         .collect::<Vec<_>>();
     let count = members.len();
-    let client = server.cells().ok_or(ReceiveError::Cancelled)?;
-    let identity = crate::app::mutation_identity()?;
     let accepted = match count {
         0 => return Ok(()),
         1 => {
@@ -105,25 +137,17 @@ async fn decide(
     }
     .map_err(super::fence::authority)?
     .output;
-    tracing::info!(repository = %repo.id, count, accepted, "Git publication group decision");
+    if count > 1 {
+        tracing::info!(repository = %repo.id, count, accepted, "Git publication group decision");
+    }
     if accepted {
         // A positive reply releases the member's leases. Keep every sender
         // until the object store, including the shared marker, has committed.
-        if count == 1 {
-            let publication = capsule_protocol::coordinate_prepared_publication(
-                &repo.layout,
-                publications.remove(0),
-            )
-            .await?;
-            capsule_protocol::materialize_coordinated_publication(&repo.layout, publication)
-                .await?;
-        } else {
-            Box::pin(capsule_protocol::publish_authorized_group(
-                &repo.layout,
-                publications,
-            ))
-            .await?;
-        }
+        Box::pin(capsule_protocol::publish_authorized_group(
+            &repo.layout,
+            publications,
+        ))
+        .await?;
         if let Err(error) = super::fence::finish_group(server, repo, &decisions).await {
             tracing::warn!(repository = %repo.id, %error, "Git group acknowledgement will be recovered");
         }
@@ -143,20 +167,18 @@ impl Queue {
         work: F,
     ) -> Result<T>
     where
-        F: FnOnce(Option<Ticket>, Arc<Vec<LockRecord>>, CancellationToken) -> Fut,
+        F: FnOnce(Ticket, Arc<Vec<LockRecord>>, CancellationToken) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let member = |sender: Option<oneshot::Sender<Proposal>>,
-                      locks,
-                      scope: CancellationToken| async move {
+        let member = |sender: oneshot::Sender<Proposal>, locks, scope: CancellationToken| async move {
             let linked = scope.child_token();
             if cancel.is_cancelled() {
                 return Err(ReceiveError::Cancelled);
             }
-            let ticket = sender.map(|send| Ticket {
-                send: Mutex::new(Some(send)),
+            let ticket = Ticket {
+                send: Mutex::new(Some(sender)),
                 cancel: linked.clone(),
-            });
+            };
             let commit = work(ticket, locks, linked.clone());
             tokio::pin!(commit);
             tokio::select! {
@@ -180,7 +202,7 @@ impl Queue {
             biased;
             grant = &mut receiver => {
                 let Grant { ticket, locks, scope, drained } = grant.map_err(|_| ReceiveError::Cancelled)?;
-                let result = member(Some(ticket), locks, scope).await;
+                let result = member(ticket, locks, scope).await;
                 drop(drained);
                 return result;
             }
@@ -218,17 +240,9 @@ impl Queue {
                                 drains.push(drain);
                             }
                         }
-                        let ticket = if proposals.is_empty() {
-                            None
-                        } else {
-                            let (send, proposal) = oneshot::channel();
-                            proposals.push(proposal);
-                            Some(send)
-                        };
+                        let (ticket, proposal) = oneshot::channel();
+                        proposals.push(proposal);
                         let leader = member(ticket, locks, scope);
-                        if proposals.is_empty() {
-                            return leader.await;
-                        }
                         let coordinator = async {
                             if let Err(error) = decide(server, repo, proposals).await {
                                 tracing::warn!(repository = %repo.id, %error, "Git group publication unavailable");
