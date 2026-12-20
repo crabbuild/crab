@@ -319,6 +319,8 @@ pub(super) async fn dispatch(
     };
     pin.ensure_valid().map_err(crate::Error::from)?;
     let intent = queue::Intent {
+        #[cfg(test)]
+        short_queue: false,
         binding,
         generation: git.generation(),
         head: (head.name.clone(), head.target.to_string()),

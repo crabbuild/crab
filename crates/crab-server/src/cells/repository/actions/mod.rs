@@ -469,6 +469,8 @@ impl Read for History {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Intent {
+    #[cfg(test)]
+    pub short_queue: bool,
     pub binding: Binding,
     pub generation: u64,
     pub head: (String, String),
@@ -569,6 +571,10 @@ impl Mutation for Admit {
         {
             return Ok(MutationResult::Rejected(Decision::Conflict));
         }
+        let trigger = Trigger::Manual {
+            #[cfg(test)]
+            short_queue: intent.short_queue,
+        };
         let Intent {
             reference,
             path,
@@ -581,14 +587,17 @@ impl Mutation for Admit {
             commit,
             transaction,
         }
-        .enqueue(ctx, workflow, reference, path, plan, Trigger::Manual)
+        .enqueue(ctx, workflow, reference, path, plan, trigger)
     }
 }
 
 enum Trigger {
     Push(push::Origin),
     Pull(pull::Origin),
-    Manual,
+    Manual {
+        #[cfg(test)]
+        short_queue: bool,
+    },
 }
 
 impl Admit {
@@ -608,10 +617,14 @@ impl Admit {
         } = self;
         let now = ctx.now_ms();
         let id = Uuid::now_v7();
-        let (push, pull) = match trigger {
-            Trigger::Manual => (None, None),
-            Trigger::Push(push) => (Some(push), None),
-            Trigger::Pull(pull) => (None, Some(pull)),
+        let (push, pull, queue_ms) = match trigger {
+            // Only the restart test waits for queue expiry. Shortening other
+            // runs can retire them during slow Git operations in HTTP tests.
+            #[cfg(test)]
+            Trigger::Manual { short_queue: true } => (None, None, 45_000),
+            Trigger::Manual { .. } => (None, None, QUEUE_MS),
+            Trigger::Push(push) => (Some(push), None, QUEUE_MS),
+            Trigger::Pull(pull) => (None, Some(pull), QUEUE_MS),
         };
         let mut run = Run {
             enrollment: None,
@@ -632,7 +645,7 @@ impl Admit {
             plan_digest: plan.digest()?,
             queued_ms: now,
             source_expires_ms: now + SOURCE_RETENTION_MS,
-            queue_deadline_ms: now + QUEUE_MS,
+            queue_deadline_ms: now + queue_ms,
             deadline_ms: now + 21_600_000,
         };
         if let Some(host) = ctx.executor
@@ -644,12 +657,6 @@ impl Admit {
         }
         if run.automatic() && run.enrollment.is_none() {
             return Ok(MutationResult::Rejected(Decision::Conflict));
-        }
-        // Only idle admission fixtures accelerate queue expiry. Enrolled
-        // tests exercise the real lease and must span multiple renewals.
-        #[cfg(test)]
-        if run.enrollment.is_none() {
-            run.queue_deadline_ms = now + 45_000;
         }
         let mut check = None;
         if run.automatic() {

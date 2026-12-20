@@ -2395,8 +2395,13 @@ The admission fixtures below use the default configuration with execution disabl
   dispatch was creating its read claim caused a 409 and left the earlier
   run queued. Shutdown left no active dispatch claims. A stale new
   submission, changed duplicate and invalid choice were refused.
-  Both replay and cancellation
-  returned 403 after a write downgrade.
+  Both replay and cancellation returned 403 after a write downgrade.
+- The HTTP fixture uses the one-hour queue deadline. A 50-second delay
+  before staging its third Git update reproduced early source cleanup
+  when all idle tests shared a 45-second deadline. With that deadline
+  confined to the restart test, the delayed Linux ARM64 run passed in
+  64.02 seconds. Cleanup refused the queued run with HTTP 409 and
+  removed the completed run's roots. Production deadlines are unchanged.
 - The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
   rejected confirmation for a different commit without consuming the
   reservation. It dropped both replies after the matching confirmation,

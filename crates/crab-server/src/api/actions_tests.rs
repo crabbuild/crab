@@ -318,6 +318,11 @@ jobs:
     let first = dispatch(body.clone()).await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
     let accepted: Value = first.json().await.unwrap();
+    let run = &accepted["run"];
+    assert_eq!(
+        run["queue_deadline_ms"].as_i64().unwrap() - run["queued_ms"].as_i64().unwrap(),
+        3_600_000
+    );
     assert_eq!(reviewed["repository"], accepted["run"]["key"]["repository"]);
     assert_eq!(reviewed["owner_epoch"], accepted["run"]["owner_epoch"]);
     assert_eq!(reviewed["plan_digest"], accepted["run"]["plan_digest"]);
