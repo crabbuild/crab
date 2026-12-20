@@ -368,6 +368,71 @@ async fn small_no_have_fetch_is_generated_without_the_shared_pack_cache() {
 }
 
 #[tokio::test]
+async fn wait_for_done_acknowledges_only_visible_history_and_waits_for_a_terminal_fetch() {
+    let (layout, seed, tip) = fixture(false, true).await;
+    let hidden = publish_commit(&layout, "refs/heads/hidden", None, false, "private").await;
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let mut request = Vec::new();
+    for args in [
+        vec!["wait-for-done".into(), format!("have {hidden}")],
+        vec!["wait-for-done".into(), format!("have {seed}")],
+        vec![
+            format!("want {tip}"),
+            "wait-for-done".into(),
+            format!("have {seed}"),
+        ],
+        vec![format!("want {tip}"), "done".into()],
+    ] {
+        request.extend(packet(b"command=fetch\n"));
+        request.extend_from_slice(b"0001");
+        for arg in args {
+            request.extend(packet(format!("{arg}\n").as_bytes()));
+        }
+        request.extend_from_slice(b"0000");
+    }
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let mut output = Vec::new();
+    let cancel = CancellationToken::new();
+    let result = serve(
+        &mut BufReader::new(Cursor::new(request)),
+        &mut output,
+        layout.store(),
+        layout.repo_prefix(),
+        &["refs/heads/hidden".into()],
+        &FetchAdmissionPolicy::default(),
+        false,
+        root,
+        &runtime,
+        &cancel,
+    )
+    .await;
+    runtime.shutdown().await;
+    result.unwrap();
+    let mut response = BufReader::new(Cursor::new(&output[1..]));
+    while read_packet(&mut response, &cancel).await.unwrap() != Packet::Flush {}
+    for line in [
+        "NAK\n".into(),
+        format!("ACK {seed}\n"),
+        format!("ACK {seed}\n"),
+    ] {
+        for expected in [
+            Packet::Data(b"acknowledgments\n".to_vec()),
+            Packet::Data(line.into_bytes()),
+            Packet::Flush,
+            Packet::ResponseEnd,
+        ] {
+            assert_eq!(read_packet(&mut response, &cancel).await.unwrap(), expected);
+        }
+    }
+    assert_eq!(
+        read_packet(&mut response, &cancel).await.unwrap(),
+        Packet::Data(b"packfile\n".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn unknown_have_does_not_finish_negotiation_or_send_a_pack() {
     let (layout, _, tip) = fixture(false, true).await;
     let root = crab_write::capsule_protocol::open_root(&layout)

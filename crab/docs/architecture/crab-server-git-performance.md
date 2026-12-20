@@ -284,6 +284,13 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 
 ### Concurrent Git measurements
 
+The [end-to-end transfer benchmark](../benchmarks/hosted-transfers.md)
+measures complete Git and Crab commands, including branch pushes,
+concurrent clones and small edits to large files. The [push comparison](../benchmarks/hosted-push.md)
+isolates paired pin validation and compares stale branch uploads with
+Git negotiation enabled. The [one-byte push comparison](../benchmarks/hosted-tiny-push.md)
+measures cleanup after storage commitment with negotiation off.
+
 Compared the debug build at `76bfcd18c4f` with this change using
 [the hosted benchmark](../../scripts/e2e/benchmark_hosted_git.py) on a shared
 Mac with local RustFS. Each pair used the same private repository, account

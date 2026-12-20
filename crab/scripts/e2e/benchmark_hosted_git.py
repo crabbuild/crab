@@ -29,7 +29,8 @@ def percentiles(values):
 
 
 class Traffic:
-    def __init__(self):
+    def __init__(self, trace=None):
+        self.trace = trace
         self.counts = Counter()
         self.requests = []
         self.storage_ms = []
@@ -43,6 +44,8 @@ class Traffic:
                 event = json.loads(line)
                 if "request" not in event:
                     continue
+                if self.trace:
+                    self.trace.http(event)
                 timings = {"proxy": 1000 * event["duration"]}
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):
                     for key, ms in re.findall(r"(\w+);dur=([\d.]+)", value):
@@ -54,9 +57,9 @@ class Traffic:
 
 
 @contextmanager
-def counted_storage(root, env):
+def counted_storage(root, env, trace=None):
     """Count all completed S3 requests, including retries and concurrent maintenance."""
-    traffic = Traffic()
+    traffic = Traffic(trace)
     counts = traffic.counts
     address = f"127.0.0.1:{port()}"
     config = root / "s3.caddy"
@@ -87,6 +90,8 @@ http://{address} {{
             elif method == "GET" and "Range" in request["headers"]:
                 method = "RANGE"
             # Never retain request headers, object names or signed query strings.
+            if trace:
+                trace.storage(event, method)
             counts[method] += 1
             traffic.storage_ms.append(1000 * event["duration"])
             counts["out_bytes"] += event["size"]

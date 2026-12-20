@@ -98,17 +98,14 @@ impl GcWriters {
         &self,
         pin: crab_coordination::PublicationPin,
     ) -> Result<(), Error> {
-        if self.0.is_empty() {
+        let [global, repo] = self.0.as_slice() else {
             return Err(CoordinationError::Configuration {
                 key: pin.attempt.to_string(),
                 origin: "publication recovery requires GC writer admission".into(),
             }
             .into());
-        }
-        // Global first: recovery discovers repository pins through that copy.
-        for lease in &self.0 {
-            lease.pin_publication(pin).await?;
-        }
+        };
+        global.pin_publication_pair(repo, pin).await?;
         Ok(())
     }
 }

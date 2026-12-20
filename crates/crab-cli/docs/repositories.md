@@ -157,6 +157,13 @@ crab push origin main
 crab push crab main
 ```
 
+For an older branch on a busy Crab Server remote, Git can negotiate
+common history before sending a pack. From the checkout, run
+`git config --local push.negotiate true` to enable this for Git and hosted
+`crab push` across the checkout's remotes. It adds a round trip. Use
+`git -c push.negotiate=true push origin HEAD` for a single push instead.
+Direct `crab://` publication uses the native storage pipeline.
+
 To publish the current committed branch of an existing Git worktree, run
 this from its root. Omit `--push` to attach the remote without uploading.
 The default remote name is `origin`. An existing name stops creation.

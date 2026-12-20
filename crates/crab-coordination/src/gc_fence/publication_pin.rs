@@ -113,6 +113,67 @@ impl PublicationPin {
 impl GcFenceLease {
     /// Keep unpublished dependencies reachable for recovery after writer expiry.
     pub async fn pin_publication(&self, pin: PublicationPin) -> Result<()> {
+        self.create_pin(pin).await?;
+        self.renew().await
+    }
+
+    /// Pin global then repository content under two heartbeat-maintained writer leases.
+    ///
+    /// The caller must retire both pins on failure before abandoning the attempt.
+    /// This checks live ownership after both PUTs without extending either lease.
+    pub async fn pin_publication_pair(&self, repo: &Self, pin: PublicationPin) -> Result<()> {
+        if !Arc::ptr_eq(&self.inner.store, &repo.inner.store) || self.holder() == repo.holder() {
+            return Err(malformed(&self.inner.path, "expected paired GC writers"));
+        }
+        // Recovery discovers repository pins through the global copy. Heartbeats
+        // must remain free to run during both potentially slow writes.
+        self.create_pin(pin).await?;
+        repo.create_pin(pin).await?;
+
+        // Serialize with release and heartbeats in a stable order even if two
+        // callers borrow the same pair in reverse order.
+        let mut writers = [&self.inner, &repo.inner];
+        writers.sort_unstable_by(|a, b| a.holder.cmp(&b.holder));
+        let _first = writers[0].operation.lock().await;
+        let _second = writers[1].operation.lock().await;
+        let (global_expiry, repo_expiry) =
+            tokio::try_join!(self.writer_expiry(), repo.writer_expiry())?;
+        // A sweep may have entered during a PUT. One provider clock sample
+        // after both ledger reads must prove even the earlier expiry is live.
+        if global_expiry <= repo_expiry {
+            self.inner.validate_expiry(global_expiry).await
+        } else {
+            repo.inner.validate_expiry(repo_expiry).await
+        }
+    }
+
+    async fn writer_expiry(&self) -> Result<i64> {
+        let inner = &self.inner;
+        let Claim::Writer {
+            path,
+            offset,
+            admitted,
+            ..
+        } = &inner.claim
+        else {
+            return Err(inner.lost());
+        };
+        let (control, _) = inner.control().await?;
+        if inner.released.load(Ordering::Acquire)
+            || control.schema_version != admitted.schema_version
+        {
+            return Err(inner.lost());
+        }
+        let (ledger, _) = load_ledger(&inner.store, path, &control).await?;
+        let slot = &ledger.slots[*offset];
+        slot.writer
+            .as_ref()
+            .filter(|writer| slot.epoch == admitted.epoch && writer.holder == inner.holder)
+            .map(|writer| writer.expires_at_backend)
+            .ok_or_else(|| inner.lost())
+    }
+
+    async fn create_pin(&self, pin: PublicationPin) -> Result<()> {
         if !matches!(self.inner.claim, Claim::Writer { .. }) {
             return Err(malformed(
                 &self.inner.path,
@@ -125,9 +186,7 @@ impl GcFenceLease {
             Err(source) if conditional_conflict(&source) => {}
             Err(source) => return Err(store_error(path.as_ref(), source)),
         }
-        // A sweep may already have entered if the writer expired during the
-        // PUT. Only a confirmed live writer can proceed from pin to decision.
-        self.renew().await
+        Ok(())
     }
 }
 

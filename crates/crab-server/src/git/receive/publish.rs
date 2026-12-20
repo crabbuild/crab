@@ -682,56 +682,66 @@ async fn run_request(
     let request = &request;
     let lease_ttl = input.publication.lease_ttl();
     let publish_destination = |cancel: CancellationToken| async move {
-        crab_remote::publication::with_leases(
+        let cancel = cancel.child_token();
+        let leases = crab_remote::publication::acquire_leases(
             &entry.store,
             &entry.layout,
             names,
-            lease_ttl,
+            LeaseOptions::renewing(lease_ttl),
             &cancel,
-            move |writers, cancel| async move {
-                let run = |cancel| async move {
-                    let mut fork_leases = Vec::new();
-                    let result = async {
-                        let stacks = attempt.stacks().collect::<Vec<_>>();
-                        if !stacks.is_empty() {
-                            crate::api::stacked_pulls::lease_forks(
-                                &stacks,
-                                LeaseOptions::renewing(TTL),
-                                &cancel,
-                                &mut fork_leases,
-                            )
-                            .await?;
-                        }
-                        // The prepared capsule future is large on debug Tokio workers.
-                        Box::pin(publish_attempt(
-                            server, principal, entry, request, input, attempt, &writers, &cancel,
-                        ))
-                        .await
-                    }
-                    .await;
-                    while let Some(lease) = fork_leases.pop() {
-                        lease.release().await;
-                    }
-                    result
-                };
-                if let Some((fork, branch)) = fork {
-                    // Fork sync also locks upstream before fork. Hold both
-                    // leases through publication so neither tip can move.
-                    crab_remote::publication::with_leases(
-                        &fork.store,
-                        &fork.layout,
-                        [branch],
-                        TTL,
-                        &cancel,
-                        |_, scoped| run(scoped),
-                    )
-                    .await
-                } else {
-                    run(cancel).await
-                }
-            },
         )
-        .await
+        .await?;
+        let writers = leases.gc_writers();
+        let run = |cancel| async move {
+            let mut fork_leases = Vec::new();
+            let result = async {
+                let stacks = attempt.stacks().collect::<Vec<_>>();
+                if !stacks.is_empty() {
+                    crate::api::stacked_pulls::lease_forks(
+                        &stacks,
+                        LeaseOptions::renewing(TTL),
+                        &cancel,
+                        &mut fork_leases,
+                    )
+                    .await?;
+                }
+                // The prepared capsule future is large on debug Tokio workers.
+                Box::pin(publish_attempt(
+                    server, principal, entry, request, input, attempt, &writers, &cancel,
+                ))
+                .await
+            }
+            .await;
+            while let Some(lease) = fork_leases.pop() {
+                lease.release().await;
+            }
+            result
+        };
+        let result = if let Some((fork, branch)) = fork {
+            // Fork sync also locks upstream before fork. Hold both
+            // leases through publication so neither tip can move.
+            crab_remote::publication::with_leases(
+                &fork.store,
+                &fork.layout,
+                [branch],
+                TTL,
+                &cancel,
+                |_, scoped| run(scoped),
+            )
+            .await
+        } else {
+            run(cancel.clone()).await
+        };
+        // A successful wire response can also report rejection. Only a proven
+        // capsule commit may skip the expired-writer quarantine checks.
+        if matches!(result, Ok(AttemptReport::Rooted(_))) && !cancel.is_cancelled() {
+            leases.release_after_commit().await;
+        } else {
+            leases.release().await;
+        }
+        result.map(|report| match report {
+            AttemptReport::Rooted(bytes) | AttemptReport::Ordinary(bytes) => bytes,
+        })
     };
     let publish = |cancel: CancellationToken| async move {
         // Base-to-fork updates and fork-to-base merges share upstream-first
@@ -964,6 +974,11 @@ impl RefMutation<'_> {
     }
 }
 
+enum AttemptReport {
+    Rooted(Vec<u8>),
+    Ordinary(Vec<u8>),
+}
+
 async fn publish_attempt(
     server: &Server,
     principal: &Principal,
@@ -973,7 +988,7 @@ async fn publish_attempt(
     attempt: PublishAttempt,
     writers: &GcWriters,
     cancel: &CancellationToken,
-) -> Result<Vec<u8>> {
+) -> Result<AttemptReport> {
     check_cancelled(cancel)?;
     let current = crate::app::membership(server, principal, entry).await?;
     if !current.principal.can_write(entry.id) {
@@ -983,7 +998,7 @@ async fn publish_attempt(
         && committed_pull_branch(server, entry, &request.updates, edit).await?
     {
         // A later deletion or restoration does not reopen this action.
-        return Ok(vec![]);
+        return Ok(AttemptReport::Ordinary(vec![]));
     }
     let defer_readiness = input.defer_readiness;
     let (mut view, mut repository) = entry
@@ -1305,7 +1320,7 @@ async fn publish_attempt(
                 }) => {
                     let message = source.to_string();
                     receive_wire::report(&mut bytes, &request.updates, unpack, Some(&message))?;
-                    return Ok(bytes);
+                    return Ok(AttemptReport::Ordinary(bytes));
                 }
                 ReceiveError::Graph(crab_git::receive_plan::ReceivePlanError::Ref {
                     reason,
@@ -1320,7 +1335,7 @@ async fn publish_attempt(
                 _ => "incoming refs or graph rejected",
             };
             receive_wire::report(&mut bytes, &request.updates, unpack, Some(reason))?;
-            return Ok(bytes);
+            return Ok(AttemptReport::Ordinary(bytes));
         }
         Err(error) => return Err(error),
     };
@@ -1447,7 +1462,7 @@ async fn publish_attempt(
                 None,
                 Some("path is locked by another user"),
             )?;
-            return Ok(bytes);
+            return Ok(AttemptReport::Ordinary(bytes));
         }
         Err(error) => return Err(error),
     };
@@ -1466,7 +1481,14 @@ async fn publish_attempt(
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(*source));
     }
-    report_committed(server, entry, request, defer_readiness).await
+    let bytes = report_committed(server, entry, request, defer_readiness).await?;
+    // Imports, cross-repository copies and initial HEAD retargets can
+    // involve writes outside this capsule's visibility proof.
+    if input.wire && !defer_readiness && principal.import_grant().is_none() && has_branch {
+        Ok(AttemptReport::Rooted(bytes))
+    } else {
+        Ok(AttemptReport::Ordinary(bytes))
+    }
 }
 
 async fn recover_native_plan(

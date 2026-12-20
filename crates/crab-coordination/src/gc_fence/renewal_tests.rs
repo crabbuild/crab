@@ -126,6 +126,121 @@ impl ObjectStore for PausedUpdateStore {
 const TTL: Duration = Duration::from_secs(30);
 
 #[tokio::test]
+async fn paired_pins_check_both_holders_with_one_clock_and_no_ledger_writes() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    let [global, repo] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+        .await
+        .unwrap();
+    let pin = PublicationPin {
+        repository: uuid::Uuid::now_v7(),
+        epoch: 1,
+        attempt: uuid::Uuid::now_v7(),
+    };
+    // Compare with the two independent renewing calls on the same backend.
+    let separate = PublicationPin {
+        attempt: uuid::Uuid::now_v7(),
+        ..pin
+    };
+    backend.requests.lock().unwrap().clear();
+    global.pin_publication(separate).await.unwrap();
+    repo.pin_publication(separate).await.unwrap();
+    let independent = backend.requests.lock().unwrap().len();
+    for _ in 0..2 {
+        backend.requests.lock().unwrap().clear();
+        global.pin_publication_pair(&repo, pin).await.unwrap();
+        let requests = backend.requests.lock().unwrap();
+        assert!(requests.len() * 2 < independent);
+        assert_eq!(
+            *requests,
+            ["PUT", "PUT", "GET", "GET", "GET", "GET", "PUT", "HEAD"]
+        );
+    }
+    for lease in [global, repo] {
+        separate.retire(&store, lease.domain()).await.unwrap();
+        lease.release().await.unwrap();
+        assert!(
+            GcFenceLease::acquire_sweep(&store, lease.domain(), TTL)
+                .await
+                .is_err()
+        );
+        pin.retire(&store, lease.domain()).await.unwrap();
+        GcFenceLease::acquire_sweep(&store, lease.domain(), TTL)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn paired_pin_retirement_preserves_conditional_release_without_clock_probes() {
+    let backend = Arc::new(PausedUpdateStore::default());
+    let store: Arc<dyn ObjectStore> = backend.clone();
+    for (committed, expected) in [(false, [6, 2, 4]), (true, [2, 0, 2])] {
+        let [global, repo] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+            .await
+            .unwrap();
+        let pin = PublicationPin {
+            repository: uuid::Uuid::now_v7(),
+            epoch: 1,
+            attempt: uuid::Uuid::now_v7(),
+        };
+        global.pin_publication_pair(&repo, pin).await.unwrap();
+        for lease in [&global, &repo] {
+            pin.retire(&store, lease.domain()).await.unwrap();
+        }
+        backend.requests.lock().unwrap().clear();
+        for lease in [global, repo] {
+            if committed {
+                lease.release_committed_writer().await.unwrap();
+            } else {
+                lease.release().await.unwrap();
+            }
+        }
+        let requests = backend.requests.lock().unwrap();
+        let count = |verb| requests.iter().filter(|request| **request == verb).count();
+        assert_eq!([count("GET"), count("HEAD"), count("PUT")], expected);
+    }
+}
+
+#[tokio::test]
+async fn paired_pins_reject_either_stale_claim_and_delayed_clock() {
+    for loss in ["global", "repo", "clock", "released"] {
+        let backend = Arc::new(PausedUpdateStore::default());
+        let store: Arc<dyn ObjectStore> = backend.clone();
+        let [global, repo] = GcFenceLease::acquire_writers(&store, ["global", "repo"], TTL)
+            .await
+            .unwrap();
+        match loss {
+            "clock" => backend
+                .clock_advance_secs
+                .store(TTL.as_secs() + 1, Ordering::SeqCst),
+            "released" => repo.release().await.unwrap(),
+            "repo" => tests::expire(&store, &repo, 1).await,
+            _ => tests::expire(&store, &global, 1).await,
+        }
+        let pin = PublicationPin {
+            repository: uuid::Uuid::now_v7(),
+            epoch: 1,
+            attempt: uuid::Uuid::now_v7(),
+        };
+        assert!(
+            matches!(
+                global.pin_publication_pair(&repo, pin).await,
+                Err(CoordinationError::GcFenceLost { .. })
+            ),
+            "{loss}"
+        );
+        for lease in [global, repo] {
+            pin.retire(&store, lease.domain()).await.unwrap();
+            lease.release_committed_writer().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn paired_admission_shares_clock_samples_and_rooted_release_skips_reads() {
     let backend = Arc::new(PausedUpdateStore::default());
     let store: Arc<dyn ObjectStore> = backend.clone();

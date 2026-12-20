@@ -1,5 +1,6 @@
 //! Shared protocol-v2 framing for the remote helper and HTTP transport.
 use crate::{UploadPackFilter, combine_upload_pack_filters, parse_upload_pack_filter};
+use crab_metadata::git_visibility::GitVisibilityIndex;
 use gix_hash::ObjectId;
 use gix_packetline::{PacketLineRef, decode::PacketLineOrWantedSize};
 use std::collections::HashSet;
@@ -71,9 +72,28 @@ pub struct FetchRequest {
     pub include_tags: bool,
     pub no_progress: bool,
     pub done: bool,
+    /// Suppress ready and pack delivery until an explicit done.
+    pub wait_for_done: bool,
     pub thin_pack: bool,
     pub ofs_delta: bool,
     pub filter: UploadPackFilter,
+}
+
+impl FetchRequest {
+    /// Select common haves only from the caller's authorized snapshot.
+    pub fn visible_haves(&self, visibility: &GitVisibilityIndex, refs: &[String]) -> Vec<ObjectId> {
+        let mut seen = HashSet::new();
+        self.haves
+            .iter()
+            .copied()
+            .filter(|have| {
+                seen.insert(*have)
+                    && have.as_bytes().try_into().ok().is_some_and(|oid| {
+                        visibility.contains_for_refs(refs.iter().map(String::as_str), &oid)
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Read one bounded protocol-v2 command without consuming the next request.
@@ -313,13 +333,21 @@ pub fn parse_fetch(args: &[String]) -> Result<FetchRequest> {
                         .collect(),
                 );
             }
-            "want-ref" | "packfile-uris" | "wait-for-done" | "server-option" => {
+            "wait-for-done" => {
+                if value.is_some() || !seen_single.insert(key.to_owned()) {
+                    return Err(protocol("invalid or duplicate wait-for-done argument"));
+                }
+                request.wait_for_done = true;
+            }
+            "want-ref" | "packfile-uris" | "server-option" => {
                 return Err(protocol(format!("unsupported fetch argument: {key}")));
             }
             _ => return Err(protocol(format!("unsupported fetch argument: {arg}"))),
         }
     }
-    if request.wants.is_empty() {
+    // Git push negotiation sends only haves, possibly none on the last
+    // round. A terminal request must still specify what to pack.
+    if request.wants.is_empty() && (!request.wait_for_done || request.done) {
         return Err(protocol("fetch request contains no wants"));
     }
     if request.deepen_relative && request.deepen.is_none() {
@@ -415,6 +443,28 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
     }
     write_all_cancellable(writer, data, cancellation).await?;
     Ok(())
+}
+
+/// Finish a negotiation round without promising a pack or emitting a transport envelope.
+pub async fn write_acknowledgments<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    common: &[ObjectId],
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    write_packet(writer, b"acknowledgments\n", None, cancellation).await?;
+    if common.is_empty() {
+        write_packet(writer, b"NAK\n", None, cancellation).await?;
+    }
+    for oid in common {
+        write_packet(
+            writer,
+            format!("ACK {oid}\n").as_bytes(),
+            None,
+            cancellation,
+        )
+        .await?;
+    }
+    write_flush(writer, cancellation).await
 }
 
 /// Write and flush the end-of-section marker.
