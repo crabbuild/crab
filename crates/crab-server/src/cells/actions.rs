@@ -17,9 +17,10 @@ pub(super) const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
 const OBSERVED: &str = "actions/v1/observed";
+const DISPATCH_CURSOR: &str = "actions/v1/dispatch_cursor";
 const RETIRING: &str = "actions/v1/retiring";
 const PERMITS: &str = "actions/v1/permits";
-pub(super) const JOB_LIMIT: usize = 2;
+pub(crate) const JOB_LIMIT: usize = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -568,17 +569,30 @@ pub(super) fn due(ctx: &Transaction<'_>) -> Result<Option<Work>> {
         }
         Some(result) => result.status,
         None if ctx.now_ms() < run.queue_deadline_ms => {
-            if let Some(jobs) = ctx.document(RETIRING)? {
-                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 30_000)))?;
-                return Ok(Some(Work::Retire(run, jobs)));
-            }
-            if run.enrollment.is_some()
-                && let Some(job) = permits(ctx)?.first().copied()
-            {
-                // Keep one outstanding execution at a time per parent. The
-                // durable wake also covers a lost start, submit or result reply.
+            let retiring: Option<BTreeSet<usize>> = ctx.document(RETIRING)?;
+            let held = if run.enrollment.is_some() {
+                permits(ctx)?
+            } else {
+                BTreeSet::new()
+            };
+            // Persist the turn before the RPC. A lost reply or a stalled
+            // retirement must not starve a sibling's lease renewal.
+            let count = held.len() + usize::from(retiring.is_some());
+            let turn = if count > 1 {
+                let index = ctx.document::<usize>(DISPATCH_CURSOR)?.unwrap_or(0) % count;
+                ctx.put_document(DISPATCH_CURSOR, &((index + 1) % count))?;
+                index
+            } else {
+                0
+            };
+            if let Some(&job) = held.iter().nth(turn) {
                 ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + 3000)))?;
                 return Ok(Some(Work::Dispatch(run, job)));
+            }
+            if let Some(jobs) = retiring {
+                let retry = if held.is_empty() { 30_000 } else { 3000 };
+                ctx.set_alarm(Some(run.queue_deadline_ms.min(ctx.now_ms() + retry)))?;
+                return Ok(Some(Work::Retire(run, jobs)));
             }
             ctx.set_alarm(Some(run.queue_deadline_ms))?;
             return Ok(None);

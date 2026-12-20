@@ -325,7 +325,7 @@ pub(crate) async fn start_with_buckets(
                 &mut services,
                 &mut graph,
                 application,
-                config.cells.hosts_actions(),
+                config.cells.local_action_slots() != 0,
             )
             .await?;
     }
@@ -469,7 +469,7 @@ async fn start_test_node(
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let budget = crate::server::capacity::CellCapacityReport::from_resources(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
-        config.cells.hosts_actions(),
+        config.cells.local_action_slots(),
     )
     .unwrap()
     .admission;

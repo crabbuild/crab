@@ -312,10 +312,11 @@ pub struct CellsConfig {
 }
 
 impl CellsConfig {
-    pub(crate) fn hosts_actions(&self) -> bool {
+    pub(crate) fn local_action_slots(&self) -> u8 {
         self.actions_executor
             .as_ref()
-            .is_some_and(|executor| executor.placement == ActionsPlacement::Local)
+            .filter(|executor| executor.placement == ActionsPlacement::Local)
+            .map_or(0, |executor| executor.slots)
     }
 }
 
@@ -334,6 +335,8 @@ pub enum ActionsPlacement {
 pub struct ActionsExecutorConfig {
     #[serde(default)]
     pub placement: ActionsPlacement,
+    #[serde(default = "default_actions_slots")]
+    pub slots: u8,
     pub release_key: String,
     pub server_source: String,
     pub catalog: PathBuf,
@@ -342,6 +345,16 @@ pub struct ActionsExecutorConfig {
     pub policy: PathBuf,
     pub signature: PathBuf,
     pub signing_key: PathBuf,
+}
+
+pub(crate) fn default_actions_slots() -> u8 {
+    1
+}
+
+impl ActionsExecutorConfig {
+    pub(crate) fn valid_slots(&self) -> bool {
+        (1..=crate::cells::actions::JOB_LIMIT).contains(&usize::from(self.slots))
+    }
 }
 
 /// Proof required before the Cell runtime acknowledges a mutation.
@@ -826,6 +839,9 @@ fn validate_cells(
     // Enrollment independently matches the signed catalog to this pin. A
     // controller without Docker must run the same revision as its runners.
     if let Some(executor) = &cells.actions_executor {
+        if !executor.valid_slots() {
+            return Err(Error::Config("cells.actions_executor.slots must be 1 or 2"));
+        }
         // service_metadata emits lowercase hex (40 or 64 digits) or "unknown".
         if build_source.len() != 40 {
             return Err(Error::Config(

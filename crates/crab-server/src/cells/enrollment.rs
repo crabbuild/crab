@@ -9,12 +9,23 @@ use std::sync::Arc;
 
 // The scheduler and the local Cellar resource profile share this bound.
 // Retained output keeps a slot occupied through confirmed retirement.
-pub(super) const EXECUTOR_SLOTS: usize = 1;
-pub(crate) const EXECUTOR_MEMORY_BYTES: u64 = EXECUTOR_SLOTS as u64 * (4 << 30);
+pub(crate) fn executor_memory_bytes(slots: u8) -> u64 {
+    u64::from(slots) * (4 << 30)
+}
+
+pub(crate) fn has_executor_memory(memory: u64, slots: u8) -> bool {
+    // Cellar accounts for the entire reservation. Keep at least 1 GiB
+    // for the server below the high watermark on both host and cgroup.
+    cellar::sdk::PressureConfig::from_limits(Some(memory), None)
+        .high_bytes
+        .is_some_and(|high| high >= executor_memory_bytes(slots) + (1 << 30))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    #[serde(default = "crate::config::default_actions_slots")]
+    slots: u8,
     profile: String,
     catalog_sha256: String,
     #[serde(default)]
@@ -192,6 +203,11 @@ impl Enrollment {
             .map_err(Error::sdk)?;
         let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
         let approval: Approval = serde_json::from_slice(&document)?;
+        if !config.valid_slots() || approval.slots != config.slots {
+            return Err(Error::Invalid(
+                "Actions slot count must match signed approval and be 1 or 2",
+            ));
+        }
         let catalog: Catalog = serde_json::from_slice(&release)?;
         let expiry = catalog.expires.checked_mul(1000).ok_or(Error::Expired)?;
         if issuer == signer
@@ -283,6 +299,10 @@ impl Enrollment {
             .is_some_and(|digest| run.enrollment.as_deref() == Some(digest))
     }
 
+    pub fn slots(&self) -> u8 {
+        self.approval.slots
+    }
+
     pub fn executor(&self) -> &str {
         &self.approval.executor
     }
@@ -321,8 +341,8 @@ impl Enrollment {
                 self.approval.fence_image.clone(),
                 super::sandbox::Resources {
                     instance: "compute-2",
-                    slots: EXECUTOR_SLOTS as u64,
-                    memory_bytes: EXECUTOR_MEMORY_BYTES,
+                    slots: u64::from(self.slots()),
+                    memory_bytes: executor_memory_bytes(self.slots()),
                 },
             )
             .map_err(Error::sdk)?,
@@ -333,6 +353,7 @@ impl Enrollment {
             &self.approval.image,
             &self.approval.fence_image,
             architecture()?,
+            self.slots(),
         )
         .await?;
         Ok(super::sandbox::application(application, executor))

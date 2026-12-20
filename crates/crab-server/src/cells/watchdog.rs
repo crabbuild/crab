@@ -138,12 +138,26 @@ pub(super) struct Watchdog {
     image: String,
     fence: String,
     platform: &'static str,
+    slots: u8,
     timers: Mutex<BTreeMap<String, Timer>>,
 }
 
-fn check_host(info: &Value) -> Result<()> {
-    if info["NCPU"].as_u64().is_none_or(|count| count < 2) {
-        return Err(Error::Invalid("Actions compute-2 requires two Docker CPUs"));
+fn check_host(info: &Value, slots: u8) -> Result<()> {
+    if info["NCPU"]
+        .as_u64()
+        .is_none_or(|count| count < 2 * u64::from(slots))
+    {
+        return Err(Error::Invalid(
+            "Actions compute-2 requires two Docker CPUs per slot",
+        ));
+    }
+    if info["MemTotal"]
+        .as_u64()
+        .is_none_or(|bytes| !super::enrollment::has_executor_memory(bytes, slots))
+    {
+        return Err(Error::Invalid(
+            "Insufficient Docker memory for Actions slots",
+        ));
     }
     let args = info["Runtimes"]["runsc"]["runtimeArgs"].as_array();
     // The runtime registration can disappear on a daemon restart. Check
@@ -169,6 +183,7 @@ impl Watchdog {
         image: &str,
         fence: &str,
         platform: &'static str,
+        slots: u8,
     ) -> Result<Arc<Self>> {
         let inner =
             cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
@@ -179,6 +194,7 @@ impl Watchdog {
             image: image.to_owned(),
             fence: fence.to_owned(),
             platform,
+            slots,
             timers: Default::default(),
         });
         host.check_capacity().await?;
@@ -195,7 +211,7 @@ impl Watchdog {
             inspect(image(&self.image)),
             inspect(image(&self.fence)),
         )?;
-        check_host(&host)?;
+        check_host(&host, self.slots)?;
         for (info, id) in [(runner, &self.image), (fence, &self.fence)] {
             if info["Id"] != *id || info["Os"] != "linux" || info["Architecture"] != self.platform {
                 return Err(Error::Invalid(

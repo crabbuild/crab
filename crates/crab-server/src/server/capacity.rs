@@ -13,6 +13,7 @@ const DATASET_PROJECTION_MEMORY_BYTES: u64 = 512 * MIB;
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub(crate) struct CellRuntimeBudget {
     pub(crate) max_active_cells: usize,
+    actions_slots: u8,
     memory_limit_bytes: u64,
     local_disk_bytes: u64,
     pub(super) disk_reserve_bytes: u64,
@@ -61,6 +62,7 @@ impl CellRuntimeBudget {
         }
         Ok(Self {
             max_active_cells,
+            actions_slots: 0,
             memory_limit_bytes: resources.memory_bytes,
             local_disk_bytes,
             disk_reserve_bytes,
@@ -147,33 +149,31 @@ impl CellCapacityReport {
     pub(crate) fn measure(cells: &crate::CellsConfig) -> Result<Self> {
         let resources =
             crate::resources::local_resources(&cells.data_dir, cells.local_disk_limit_bytes)?;
-        Self::from_resources(resources, cells.hosts_actions())
+        Self::from_resources(resources, cells.local_action_slots())
     }
 
     pub(crate) fn from_resources(
         resources: crate::resources::LocalResources,
-        actions: bool,
+        actions_slots: u8,
     ) -> Result<Self> {
         let mut server = resources;
-        if actions {
-            let reserved = crate::cells::EXECUTOR_MEMORY_BYTES;
-            let pressure =
-                cellar::sdk::PressureConfig::from_limits(Some(resources.memory_bytes), None);
-            // Cellar charges the full container reservation while the job
-            // runs. Keep the server's 1 GiB minimum below its high watermark.
-            if pressure.high_bytes.is_none_or(|high| high < reserved + GIB) {
+        if actions_slots != 0 {
+            if !crate::cells::has_executor_memory(resources.memory_bytes, actions_slots) {
                 return Err(crate::Error::Config(
-                    "Actions requires 4 GiB for compute-2 plus 1 GiB below the Cellar memory watermark",
+                    "Actions requires 4 GiB per compute-2 slot plus 1 GiB below the Cellar memory watermark",
                 ));
             }
-            server.memory_bytes -= reserved;
+            server.memory_bytes -= crate::cells::executor_memory_bytes(actions_slots);
         }
         let mut admission = CellRuntimeBudget::from_resources(server)?;
+        admission.actions_slots = actions_slots;
         // A catalog read touches rows 0..=ROW_SHARDS. Leave room for the
-        // three indexes, Directory, package catalog, Repository, run and
-        // sandbox. Evicting the sandbox during polling stops its container.
+        // three indexes, Directory, package catalog, Repository and a run and
+        // sandbox per slot. Evicting the sandbox during polling stops its container.
         let rows = usize::from(crate::cells::catalog::transaction::ROW_SHARDS) + 1;
-        if actions && admission.max_active_cells < rows + 3 + 5 {
+        if actions_slots != 0
+            && admission.max_active_cells < rows + 6 + 2 * usize::from(actions_slots)
+        {
             return Err(crate::Error::Config(
                 "Actions requires more resident Cells for catalog reads and execution. Check memory and open file limits",
             ));
@@ -200,7 +200,7 @@ pub(crate) fn for_test() -> CellCapacityReport {
         available_file_descriptors: 10_000,
         job_credits: 4,
     };
-    CellCapacityReport::from_resources(resources, false).unwrap()
+    CellCapacityReport::from_resources(resources, 0).unwrap()
 }
 
 #[cfg(test)]

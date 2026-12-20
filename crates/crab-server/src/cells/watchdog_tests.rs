@@ -3,17 +3,28 @@ use super::*;
 #[test]
 fn enrollment_requires_compute_capacity_and_the_qualified_runsc_overlay() {
     let overlay = "--overlay2=root:self,size=134217728";
-    let info =
-        |cpus: u64, args: Value| json!({"NCPU": cpus,"Runtimes":{"runsc":{"runtimeArgs":args}}});
-    assert!(check_host(&info(2, json!([overlay]))).is_ok());
-    assert!(check_host(&info(1, json!([overlay]))).is_err());
-    assert!(check_host(&json!({"NCPU": 2,"Runtimes":{}})).is_err());
+    let info = |cpus: u64, args: Value| json!({"NCPU": cpus,"MemTotal": 12_u64 << 30,"Runtimes":{"runsc":{"runtimeArgs":args}}});
+    assert!(check_host(&info(2, json!([overlay])), 1).is_ok());
+    assert!(check_host(&info(1, json!([overlay])), 1).is_err());
+    assert!(
+        check_host(
+            &json!({"NCPU": 2,"MemTotal": 12_u64 << 30,"Runtimes":{}}),
+            1
+        )
+        .is_err()
+    );
+    assert!(check_host(&info(3, json!([overlay])), 2).is_err());
+    let mut host = info(4, json!([overlay]));
+    assert!(check_host(&host, 2).is_ok());
+    host["MemTotal"] = json!(8_u64 << 30);
+    assert!(check_host(&host, 2).is_err());
+    assert!(check_host(&host, 1).is_ok());
     for args in [
         json!([]),
         json!(["--overlay2=root:self"]),
         json!([overlay, "--overlay=false"]),
     ] {
-        assert!(check_host(&info(2, args)).is_err());
+        assert!(check_host(&info(2, args), 1).is_err());
     }
 }
 
@@ -55,9 +66,16 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     } else {
         "amd64"
     };
-    let guard = Watchdog::install("a".repeat(64), key.verifying_key(), &runner, &fence, arch)
-        .await
-        .unwrap();
+    let guard = Watchdog::install(
+        "a".repeat(64),
+        key.verifying_key(),
+        &runner,
+        &fence,
+        arch,
+        1,
+    )
+    .await
+    .unwrap();
     // A stop can be retried after a lost reply. Never restart that same
     // container for another lease, even after observing its exit.
     let start = || {

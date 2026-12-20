@@ -206,7 +206,7 @@ impl Server {
     pub(crate) fn query_memory(&mut self, bytes: u64) {
         self.cell_capacity.resources.memory_bytes = bytes;
         self.cell_capacity =
-            CellCapacityReport::from_resources(self.cell_capacity.resources, false).unwrap();
+            CellCapacityReport::from_resources(self.cell_capacity.resources, 0).unwrap();
         self.iceberg =
             crate::iceberg::State::new(self.local_staging.test_cache_root(), &self.cell_capacity);
     }
@@ -483,7 +483,7 @@ pub async fn serve(config: Config) -> Result<()> {
 
 /// Host enrolled Actions sandboxes on a private Cellar peer.
 pub async fn runner(config: Config) -> Result<()> {
-    if !config.cells.hosts_actions() {
+    if config.cells.local_action_slots() == 0 {
         return Err(crate::Error::Config(
             "runner requires a local cells.actions_executor enrollment",
         ));

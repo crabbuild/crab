@@ -95,12 +95,9 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
     let now = unix_now_ms()?;
     storage
         .transaction_sync(|s| {
-            Ok(queue::acknowledged(
-                &mut Transaction::alarm(s, now),
-                demand,
-                retry,
-                delivered,
-            )?)
+            let mut ctx = Transaction::alarm(s, now);
+            ctx.executor = host.and_then(|h| h.executor.as_deref());
+            Ok(queue::acknowledged(&mut ctx, demand, retry, delivered)?)
         })
         .map_err(Error::sdk)
 }

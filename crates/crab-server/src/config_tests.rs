@@ -23,20 +23,35 @@ const ENROLLMENT: &str = r#"
 #[test]
 fn only_local_enrollment_reserves_sandbox_capacity() {
     let mut config = local_config("s3://bucket/repositories");
-    assert!(!config.cells.hosts_actions());
+    assert_eq!(config.cells.local_action_slots(), 0);
     for (placement, local) in [
-        ("", true),
-        ("placement = 'local'", true),
-        ("placement = 'remote'", false),
+        ("", 1),
+        ("placement = 'local'\nslots = 2", 2),
+        ("placement = 'remote'\nslots = 2", 0),
     ] {
         config.cells.actions_executor =
             Some(toml::from_str(&format!("{ENROLLMENT}{placement}")).unwrap());
-        assert_eq!(config.cells.hosts_actions(), local, "{placement}");
+        assert_eq!(config.cells.local_action_slots(), local, "{placement}");
     }
     assert!(
         toml::from_str::<ActionsExecutorConfig>(&format!("{ENROLLMENT}placement = 'auto'"))
             .is_err()
     );
+}
+
+#[test]
+fn actions_slots_stay_within_repository_capacity() {
+    let mut config = local_config("s3://bucket/repositories");
+    for slots in [0, 1, 2, 3] {
+        config.cells.actions_executor = Some(ActionsExecutorConfig {
+            slots,
+            ..toml::from_str(ENROLLMENT).unwrap()
+        });
+        assert_eq!(
+            validate_cells(&config.cells, config.management_listen, &"a".repeat(40)).is_ok(),
+            matches!(slots, 1 | 2)
+        );
+    }
 }
 
 #[test]

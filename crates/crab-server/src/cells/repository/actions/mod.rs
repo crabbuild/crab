@@ -929,7 +929,13 @@ impl State {
             // Planning-only grants consume queue capacity but never open a
             // sandbox. Charge enrolled grants until both owners release them.
             if candidate.run.enrollment.is_some() {
-                if self.enrolled >= crate::cells::enrollment::EXECUTOR_SLOTS {
+                // Extra capacity belongs only to the currently signed plan.
+                // A stale enrollment cannot expand the queue during rotation.
+                let slots = ctx
+                    .executor
+                    .filter(|executor| executor.authorizes(&candidate.run, ctx.now_ms()))
+                    .map_or(1, |executor| usize::from(executor.slots()));
+                if self.enrolled >= slots {
                     self.waiters.push_front(next);
                     break;
                 }

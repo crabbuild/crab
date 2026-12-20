@@ -1205,6 +1205,9 @@ jobs:
     wrong.release_key = public(&issuer);
     assert!(enrollment::Enrollment::load(&wrong).await.is_err());
     let mut wrong = options.clone();
+    wrong.slots = 2;
+    assert!(enrollment::Enrollment::load(&wrong).await.is_err());
+    let mut wrong = options.clone();
     wrong.server_source = "0".repeat(40);
     assert!(enrollment::Enrollment::load(&wrong).await.is_err());
     let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
@@ -1275,6 +1278,17 @@ jobs:
         std::fs::write(&options.signature, issuer.sign(&bytes).to_bytes()).unwrap();
         enrollment::Enrollment::load(&options).await
     };
+    for slots in [0, 2, 3] {
+        policy["slots"] = serde_json::json!(slots);
+        assert!(load(&policy).await.is_err());
+        let mut configured = options.clone();
+        configured.slots = slots;
+        assert_eq!(
+            enrollment::Enrollment::load(&configured).await.is_ok(),
+            slots == 2
+        );
+    }
+    policy.as_object_mut().unwrap().remove("slots");
     policy["trusted_branch"] =
         serde_json::json!({"reference":row.run.reference,"path":row.run.path});
     assert!(load(&policy).await.is_err());
