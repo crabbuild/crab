@@ -713,6 +713,8 @@ terminal receipt. It cannot displace an existing concurrency group owner.
 
 The run detail lists expanded job IDs in `reserved_jobs` when job rows
 are available. Up to two queued jobs share the repository's capacity.
+Enrolled jobs run one at a time by default. Two can overlap with
+[two signed executor slots](../CELLAR.md#concurrent-jobs).
 When a slot returns, waiting attempts take turns, one job at a time.
 Reservations survive a restart. `permits_pending` is true while a queued
 run has reservations that its ActionRun has yet to record. A confirmed

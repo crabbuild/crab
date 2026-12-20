@@ -73,42 +73,43 @@ def wait_storage(endpoint, online):
     raise TimeoutError("loopback storage tunnel")
 
 
-def running_job():
+def running_jobs(count):
     # Wait for a persistent exec, not just the container's idle entrypoint
     # or a short-lived lease writer. Never request command arguments.
     deadline = time.monotonic() + 60
-    previous = set()
+    previous = {}
     while time.monotonic() < deadline:
         children = subprocess.check_output([
             *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
         ], text=True, timeout=5).splitlines()
-        if children:
-            child, = children
+        assert len(children) <= count
+        current = {}
+        for child in children:
             ids = json.loads(subprocess.check_output([
                 *DOCKER, "inspect", "--format", "{{json .ExecIDs}}", child,
             ], timeout=5))
-            active = set(ids or [])
-            if active & previous:
-                return child
-            previous = active
+            current[child] = set(ids or [])
+        if len(current) == count and all(ids & previous.get(child, set()) for child, ids in current.items()):
+            return children
+        previous = current
         time.sleep(1)
     raise TimeoutError("running sandbox command")
 
 
-def wait_stopped(child):
-    # Wait for the original child to stop before a replacement
-    # process can reconcile the durable reservation.
+def wait_stopped(children):
+    # All original children must stop within one shared deadline,
+    # before a replacement process can reconcile their reservations.
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         running = subprocess.check_output([
-            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "id=" + child,
+            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
         ], text=True, timeout=5)
-        if not running.strip():
+        if set(children).isdisjoint(running.splitlines()):
             break
         time.sleep(0.25)
     else:
         raise TimeoutError("sandbox still running after server exit")
-    print("Sandbox stopped before restart", flush=True)
+    print("Stopped before restart", len(children), "sandboxes", flush=True)
 
 
 def boot_id():
@@ -345,7 +346,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             execute("git", "init", "--initial-branch=main", "--object-format=sha1", "src")
             workflow = root / "src/.github/workflows/check.yml"
             workflow.parent.mkdir(parents=True)
-            workflow.write_bytes((HERE / "artifact-context.yml").read_bytes())
+            fixture = "parallel.yml" if args.parallel else "artifact-context.yml"
+            workflow.write_bytes((HERE / fixture).read_bytes())
             git = ["git", "-C", "src"]
             execute(*git, "add", ".")
             execute(*git, "-c", "user.name=operator", "-c", "user.email=operator@example.invalid",
@@ -359,6 +361,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
         approval.update({k: receipt[k] for k in ("image", "fence_image", "catalog_sha256")})
         approval.update(profile="crab-steps-v6", executor=executor, log_lines=["build ready"],
                         expires_ms=int(time.time() + 900) * 1000)
+        if args.parallel:
+            approval["slots"] = 2
         (root / "policy.json").write_text(json.dumps(approval))
         execute("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "authority.pem",
                 "-in", "policy.json", "-out", "policy.sig")
@@ -373,6 +377,8 @@ server_source = "{args.source}"
 catalog = {json.dumps(str(media / 'catalog.json'))}
 catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
+            if args.parallel:
+                file.write("slots = 2\n")
     if args.split:
         # Keep the public address occupied by the controller. The runner
         # needs only its own peer address and local data directory.
@@ -383,6 +389,10 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         with config.open("a") as file:
             file.write('placement = "remote"\n')
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
+    assert report["admission"]["actions_slots"] == (0 if args.split else 2 if args.parallel else 1)
+    expected_jobs = {"build[0]", "check[0]"}
+    if args.parallel:
+        expected_jobs.add("verify[0]")
     print("Resident Cell limit", report["admission"]["max_active_cells"], flush=True)
 
     def dispatch():
@@ -390,6 +400,12 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         accepted = request(WORKFLOW + "/dispatch", repo, body)
         assert accepted["execution_enabled"]
         return body, accepted, ACTIONS + "/runs/" + accepted["run"]["key"]["run"]
+
+    def active_jobs(detail):
+        expected = {"build[0]", "check[0]"} if args.parallel else {"build[0]"}
+        children = running_jobs(len(expected))
+        assert set(request(detail)["executor_jobs"]) == expected
+        return children
 
     def terminal(detail, timeout):
         deadline = time.monotonic() + timeout
@@ -402,7 +418,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     def logs(detail, jobs):
         pages = {}
-        assert {job["id"] for job in jobs} == {"build[0]", "check[0]"}
+        assert {job["id"] for job in jobs} == expected_jobs
         deadline = time.monotonic() + 30
         for job in jobs:
             name = urllib.parse.quote(job["id"], safe="")
@@ -432,13 +448,13 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         return pages
 
     since = state["since"] if resuming else int(time.time())
+    lost_children = []
     interrupted = args.worker_loss or args.storage_partition
     if interrupted or args.host_loss:
         with serve(crash=args.worker_loss, partition=args.storage_partition) as current:
             assert current == repo
             lost_body, lost, previous = dispatch()
-            child = running_job()
-            assert request(previous)["executor_jobs"] == ["build[0]"]
+            lost_children = active_jobs(previous)
             if args.storage_partition:
                 offset = os.fstat(log.fileno()).st_size
                 wait_storage(endpoint, False)
@@ -454,6 +470,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             if args.host_loss:
                 # Docker's event journal does not survive a VM power cut.
                 # Save the live witness and replay inputs before signalling.
+                child, = lost_children
                 assert starts_since(since) == [child]
                 active, retained = inventory()
                 assert active == {child}
@@ -470,7 +487,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 events.seek(offset)
                 assert any(b"node_lease_watchdog_fence" in line for line in events)
             print("Node fenced after", round(time.monotonic() - cut, 1), "seconds", flush=True)
-        wait_stopped(child)
+        wait_stopped(lost_children)
         if args.storage_partition:
             # Keep the tunnel down beyond the full execution lease even
             # when the node watchdog fences the writer much earlier.
@@ -492,6 +509,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             wait_runtime(False)
         start = time.monotonic()
         body, accepted, detail = dispatch()
+        if args.parallel:
+            active_jobs(detail)
+            print("Two sandbox commands running concurrently", flush=True)
         if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage or args.split:
@@ -508,14 +528,13 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             print("Controller held the original claim without an engine", flush=True)
             start_runner(peers, crash=args.split == "restart")
             if args.split in ("cancel", "restart"):
-                child = running_job()
-                assert request(detail)["executor_jobs"] == ["build[0]"]
+                lost_children = active_jobs(detail)
                 if args.split == "cancel":
                     assert request(detail + "/cancel", repo, {}) == 202
                 else:
                     # Only the runner dies. The API and its claim survive.
                     peers.close()
-                    wait_stopped(child)
+                    wait_stopped(lost_children)
                     time.sleep(12)  # Let the lost node's ten-second serving lease expire.
                     start_runner(peers)
                 stopped = terminal(detail, 120)
@@ -541,7 +560,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert detail != previous
         view = terminal(detail, 360)
         assert view["status"] == "success", view["status"]
-        assert [job["state"] for job in view["jobs"]] == ["success", "success"]
+        assert [job["state"] for job in view["jobs"]] == ["success"] * len(expected_jobs)
         artifact, = view["artifacts"]
         path = detail + "/artifacts/" + str(artifact["id"])
         payload = request(path, binary=True)
@@ -575,11 +594,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
     starts = starts_since(since)
     if resuming:
         assert state["child"] not in starts
-    lost_start = interrupted or args.split in ("cancel", "restart")
-    assert len(starts) == len(set(starts)) == 2 + int(lost_start), starts
-    if lost_start:
-        assert starts[0] == child
-    print("Verified two jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
+    assert len(starts) == len(set(starts)) == len(expected_jobs) + len(lost_children), starts
+    assert set(starts[:len(lost_children)]) == set(lost_children)
+    print("Verified", len(expected_jobs), "jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
 
 
 def main():
@@ -594,6 +611,8 @@ def main():
                        help="coordinate a live runsc registration outage on a disposable host")
     fault.add_argument("--split", choices=("late", "cancel", "restart"),
                        help="serve without the Docker socket and run a private runner (requires mount namespaces)")
+    parser.add_argument("--parallel", action="store_true",
+                        help="prove two signed slots overlap through lease renewal and a downstream job")
     fault.add_argument("--cold-replay", action="store_true",
                        help="restart a completed workflow with an empty local Cellar directory")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
@@ -604,6 +623,8 @@ def main():
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
     args = parser.parse_args()
+    if args.parallel and any((args.runtime_outage, args.split, args.host_loss, args.resume_host, args.replace_host)):
+        parser.error("--parallel supports combined execution, worker loss, storage partition and cold replay")
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")
     os.umask(0o077)

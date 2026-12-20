@@ -105,8 +105,8 @@ Re-evaluation reads the saved plan and job rows without reopening Git.
 The reply identifies the attempt and the queued job indexes. Only the
 current delivery can reconcile those indexes with Repository reservations.
 The ledger allows two planning permits and rotates waiting attempts after
-each grant. Enrolled jobs also respect the single installed `compute-2`
-slot. If it is occupied, the next job keeps its place until retirement
+each grant. Enrolled jobs also respect the signed `compute-2` slot
+limit. When all slots are occupied, the next job waits until retirement
 releases capacity. Building ahead in the merge queue does not add sandbox
 slots. A reservation arms the same
 Repository alarm for delivery of the attempt's complete permit set.
@@ -201,7 +201,7 @@ Keep the engine socket off the remote API host and out of every job.
 | Command | `cells.actions_executor.placement` | Listeners and execution |
 | --- | --- | --- |
 | `serve` | `"remote"` | Public application and private management. Routes through Cellar without local sandbox capacity. |
-| `runner` | `"local"` | Private management and peer traffic only. Provides one sandbox slot. |
+| `runner` | `"local"` | Private management and peer traffic only. Provides one or two sandbox slots. |
 | `serve` | `"local"` | Combined server and executor. Requires a qualified engine. |
 
 1. Complete [enrollment](#actions-executor-enrollment) on both peers.
@@ -273,6 +273,7 @@ or removing the profile. Never give a job the Docker socket or host keys.
    | Field | Required value |
    | --- | --- |
    | `profile` | `crab-steps-v6` |
+   | `slots` | Optional integer, 1 or 2. Defaults to 1. Match [the configured capacity](#concurrent-jobs) on every peer. |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Defaults to empty. |
    | `repository`, `owner_epoch` | Repository UUID and integer ownership epoch |
@@ -355,20 +356,32 @@ or removing the profile. Never give a job the Docker socket or host keys.
    require a new signature for each new commit. Replaying a submission
    keeps the original captured commit and approval decision.
 
-The ActionRun alarm drives one granted job at a time. Each launch
+The ActionRun alarm rotates among granted jobs and pending retirements.
+It saves the next turn before contacting the executor. Each launch
 rechecks the Repository grant, owner, signed policy and lease after open.
 The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal
 during staging. Earlier approvals cannot enable these changes.
-On each local executor provision one `compute-2` sandbox (2 vCPUs, 4 GiB)
-plus the host, daemon and server. Run `cells capacity --json` with the
-executor configured. The 4 GiB reservation must leave at least 1 GiB
-below Cellar's 80% watermark. Check for 6,400 MiB of effective memory
-after cgroup and VM limits and at least 25 resident Cell slots after
-descriptor limits. The catalog, repository and sandbox compete for
-these slots during a run. Provision additional space for load.
-Startup and each sandbox start check Docker's CPU count, the registered
+
+#### Concurrent jobs
+
+One slot is the default. To allow two independent jobs to overlap,
+drain the deployment, include `"slots":2` in the approval before signing
+and set `slots = 2` in `[cells.actions_executor]` on every peer.
+Enrollment rejects a mismatch. Each slot reserves one `compute-2` sandbox.
+
+| Slots | Docker CPUs | Reserved memory | Minimum effective memory | Minimum resident Cells |
+| --- | --- | --- | --- | --- |
+| 1 | 2 | 4 GiB | 6,400 MiB | 25 |
+| 2 | 4 | 8 GiB | 11,520 MiB | 27 |
+
+Run `cells capacity --json` and check `admission.actions_slots` and
+`admission.max_active_cells` after descriptor limits. Remote API peers
+reserve zero local slots. The Docker host and local server must each
+leave 1 GiB below Cellar's 80% memory watermark after reservations.
+Provision extra headroom for the host, daemon and load.
+Startup and each sandbox start check Docker's CPU count, memory, the registered
 `runsc` overlay and both signed image IDs and platforms. These three
 local Docker reads run concurrently with a three-second timeout each.
 If a host loses capacity after enrollment, restore its registration or
@@ -377,9 +390,11 @@ It cannot block cancellation or destruction. A failure after provider
 submission still requires reconciliation. The executor never retries
 an ambiguous create.
 Cellar reserves one output spool per host slot. Unread output can
-therefore block another command even after container exit. The enrolled
-engine has one slot. The standalone `basic` pressure probe has its own
-smaller limits. This profile still needs disk and PID qualification.
+therefore block another command even after container exit.
+The standalone `basic` pressure probe has its own smaller limits.
+This profile still needs disk and PID qualification.
+
+#### Step execution
 
 The parent evaluates each step with the latest
 observations and rechecks the grant before releasing the next instruction.

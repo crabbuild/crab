@@ -2057,8 +2057,9 @@ command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
 Crab now uses the published 0.2.4 SDK and adapter. The enrolled
-`crab-steps-v6` profile selects one `compute-2` instance with 4 GiB
-of capacity. The SDK charges a retained spool against that one slot
+`crab-steps-v6` profile defaults to one `compute-2` instance with 4 GiB
+of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+requires another 4 GiB. The SDK charges a retained spool against its slot
 through the last reader. Its encrypted payload is limited to 8 MiB
 and 4,096 frames. Reissue approvals and drain peers before changing
 the runtime. Repeat the pressure and partition trials on this release,
@@ -2657,6 +2658,63 @@ bridges. Check two pages of 256 redactions followed by the approved
 `build ready` line. Only the
 trusted local operator path is exercised. Dispose of the VM and bucket
 after inspection. Failed runs retain private keys and logs under `TMPDIR`.
+
+For a two-slot host, repeat with `--parallel` on a fresh deployment.
+The [three-job workflow](../../../crates/crab-server/tests/actions/parallel.yml)
+starts two independent 80-second shell commands. The test observes
+two live Docker execs and both HTTP claims. A dependent job checks
+that the commands overlapped for more than the 60-second lease and
+verifies the downloaded artifact. Expect three distinct sandbox starts
+and eight log pages, with no extra starts on replay.
+Combine `--parallel --worker-loss` to kill the server while both commands
+are active. Both children must stop within the same ten-second window
+before restart. Replay must return the original cancelled attempt.
+The fresh run must exercise both slots again, for five distinct starts
+across the two attempts.
+
+On Linux ARM64, debug build `7107e181317` used Cellar 0.2.4, offline
+test-signed images, gVisor, a four-CPU VM with 14 GiB RAM and a 12 GiB
+server cgroup. The default workflow admitted 96 resident Cells and
+the two-slot workflow admitted 48. Both live sandboxes had two CPUs,
+4 GiB, zero swap and 1,024 PIDs each. Each successful run restored
+eight redacted pages (3,236 bytes) and the same 300,206-byte ZIP.
+
+A loopback counter measured RustFS traffic from repository creation
+through restart and replay, including retries and background operations.
+GET includes ranges. Batch deletes count requests. Bytes count HTTP
+payloads in each direction. The parallel fixture adds a third job and
+two long commands, so these totals cover different workloads.
+
+| Fixture | Seconds | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 116.0 | 1,417 (42) | 22 | 235 | 781 | 91 | 6 | 1,597,416 | 2,100,345 |
+| Parallel | 210.2 | 1,938 (43) | 28 | 293 | 1,115 | 153 | 9 | 1,985,951 | 2,298,015 |
+| Parallel with worker loss | 271.6 | 2,930 (72) | 39 | 436 | 1,571 | 240 | 11 | 2,648,723 | 3,234,856 |
+| Parallel with storage loss, failed | Incomplete | 1,891 (56) | 40 | 368 | 1,077 | 124 | 8 | 1,637,402 | 1,631,075 |
+| Parallel with storage loss, repeat | 345.3 | 2,720 (72) | 42 | 445 | 1,515 | 221 | 11 | 2,670,076 | 3,290,612 |
+| Default with late runner | 191.5 | 2,365 (52) | 28 | 302 | 931 | 98 | 6 | 1,790,517 | 2,553,041 |
+
+The late-runner trial used separate processes on the same VM. The API
+reported zero local sandbox slots and held the claim without starting
+a container until the runner joined. Both jobs completed. This trial
+did not restart the runner during execution.
+
+The worker-loss trial stopped both original sandboxes before restart,
+released their claims and observed exactly five starts. With
+`--parallel --storage-partition`, the first trial fenced the node in
+10.3 seconds and stopped both children. After 65.8 seconds offline,
+the cancelled attempt replayed and both replacement commands started.
+The next run's detail endpoint later returned HTTP 503
+(`Cell(Unavailable)`) following a successful read that took 5.42 seconds.
+The server log did not identify which Cell read failed.
+
+The repeat passed with the same binary and assertions. The node fenced
+in 8.9 seconds. After 65.6 seconds offline the next submission completed
+and replayed. The storage counter recorded one HTTP 502. Requests that
+could not reach the counter during disconnection are excluded. Across
+68 five-second samples the VM's ten-second I/O pressure average peaked
+at 26.26%. The first trial lacked corresponding samples. Keep the
+post-recovery availability gate open.
 
 With Cellar 0.2.4, the 6 GiB VM admitted 20 resident Cells. In a full
 process trial with RustFS the server activated 24 distinct Cells. The

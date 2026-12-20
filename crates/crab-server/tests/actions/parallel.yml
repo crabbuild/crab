@@ -1,0 +1,49 @@
+on: workflow_dispatch
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      start: ${{ steps.produce.outputs.start }}
+      finish: ${{ steps.produce.outputs.finish }}
+    steps:
+      - id: produce
+        run: |
+          echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+          sleep 80
+          echo "finish=$(date +%s)" >> "$GITHUB_OUTPUT"
+          for i in {1..512}; do echo private; done
+          echo 'build ready'
+          mkdir -p dist/sub
+          printf artifact > dist/sub/note
+          head -c 300000 /dev/zero > dist/data
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: dist
+          if-no-files-found: error
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      start: ${{ steps.observe.outputs.start }}
+      finish: ${{ steps.observe.outputs.finish }}
+    steps:
+      - id: observe
+        run: |
+          echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+          sleep 80
+          echo "finish=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - run: test ! -e dist
+  verify:
+    needs: [build, check]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle
+          path: restored
+      - run: |
+          test "$((${{ needs.build.outputs.finish }} - ${{ needs.check.outputs.start }}))" -gt 60
+          test "$((${{ needs.check.outputs.finish }} - ${{ needs.build.outputs.start }}))" -gt 60
+          test "$(cat restored/sub/note)" = artifact
+          head -c 300000 /dev/zero | cmp - restored/data
