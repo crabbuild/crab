@@ -1,3 +1,7 @@
+import { detach, dragOut } from "../lib/detach";
+import { ExternalLink } from "lucide-react";
+import { rpc } from "../ipc";
+import { parseRepoId } from "../../services/ssh-types";
 import { terminalSnapshot } from "../../services/terminal-snapshot";
 import { tabVariants } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -210,6 +214,7 @@ interface TermTab {
 
 interface TermInstance {
   vt: GhosttyTerminal;
+  setScrollbar: (mode: ScrollbarMode) => void;
   fit: FitAddon;
   search: SearchAddon;
 }
@@ -427,9 +432,53 @@ function saveWorkspaceState(persistenceKey: string, state: TerminalWorkspaceStat
 }
 
 /** Scrollbar display mode for terminal viewports. */
-type ScrollbarMode = "overlay" | "hidden";
+type ScrollbarMode = "native" | "overlay" | "hidden";
+
+// FitAddon reserves a 15px strip even without Ghostty's overlay. Only the
+// scrollbar scrolls in the DOM. Ghostty owns the history and cursor position.
+function attachScrollbar(vt: GhosttyTerminal, wrapper: HTMLElement) {
+  const bar = document.createElement("div");
+  bar.setAttribute("aria-label", "Terminal scrollback");
+  bar.style.cssText = "position:absolute;inset:0 0 0 auto;width:15px;overflow-y:scroll;overflow-anchor:none";
+  const track = document.createElement("div");
+  bar.append(track);
+  wrapper.append(bar);
+  let top = -1;
+  let length = -1;
+  let rows = -1;
+  const sync = () => {
+    if (bar.hidden || !bar.clientHeight) return;
+    const buffer = vt.buffer.active;
+    if (length !== buffer.baseY || rows !== vt.rows) {
+      length = buffer.baseY;
+      rows = vt.rows;
+      track.style.height = (100 * (length + rows) / rows) + "%";
+      top = -1;
+    }
+    if (top !== buffer.viewportY) {
+      top = buffer.viewportY;
+      bar.scrollTop = length ? top / length * (bar.scrollHeight - bar.clientHeight) : 0;
+    }
+  };
+  bar.onscroll = () => {
+    const range = bar.scrollHeight - bar.clientHeight;
+    if (bar.hidden || range <= 0) return;
+    const line = Math.round(length * bar.scrollTop / range);
+    if (line !== top) vt.scrollToLine(line);
+  };
+  vt.onScroll(sync);
+  vt.onRender(sync);
+  vt.onResize(sync);
+  return (mode: ScrollbarMode) => {
+    vt.options.scrollbar = mode === "overlay";
+    bar.hidden = mode !== "native";
+    top = -1;
+    sync();
+  };
+}
 
 const SCROLLBAR_MODES: { id: ScrollbarMode; label: string; description: string }[] = [
+  { id: "native", label: "Native", description: "Use the system scrollbar" },
   { id: "overlay", label: "Overlay", description: "Thin semi-transparent scrollbar" },
   { id: "hidden", label: "Hidden", description: "No visible scrollbar" },
 ];
@@ -438,7 +487,7 @@ const SCROLLBAR_MODES: { id: ScrollbarMode; label: string; description: string }
 function loadScrollbarMode(): ScrollbarMode {
   try {
     const raw = localStorage.getItem(LS_SCROLLBAR_MODE_KEY);
-    if (raw === "overlay" || raw === "hidden") return raw;
+    if (raw === "native" || raw === "overlay" || raw === "hidden") return raw;
   } catch {
     // Fall through to default
   }
@@ -661,9 +710,7 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   }, [visible]);
 
   useEffect(() => {
-    for (const { vt } of terminalsRef.current.values()) {
-      vt.options.scrollbar = scrollbarMode !== "hidden";
-    }
+    for (const term of terminalsRef.current.values()) term.setScrollbar(scrollbarMode);
   }, [scrollbarMode]);
 
   // Load available shells on mount.
@@ -930,7 +977,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     if (activeLeaf && activeLeaf.tabs.length === 0 && pendingSpawnPaneIdsRef.current.has(activeLeaf.id) && !spawningRef.current) {
       pendingSpawnPaneIdsRef.current.delete(activeLeaf.id);
       spawningRef.current = true;
-      void spawnTab(activeLeaf.id).finally(() => {
+      const remote = parseRepoId(repo.repo_id);
+      const start = remote ? spawnSshTab(remote.profileId, repo.label, remote.remotePath) : spawnTab(activeLeaf.id);
+      void start.finally(() => {
         spawningRef.current = false;
       });
     }
@@ -940,18 +989,18 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
   // A top-bar launch owns the initial tab. Wait for layout recovery so a late
   // restore cannot discard the requested session or open a second shell.
   useEffect(() => {
-    if (!startupRequest || !visible || !initialRestoreComplete) return;
+    if (!startupRequest || !visible || !initialRestoreComplete || (startupRequest.preferDaemon && ptyModeLoading)) return;
     const leaf = findLeaf(splitTreeRef.current, activePaneId) ?? getAllLeaves(splitTreeRef.current)[0];
     if (!leaf) return;
     spawningRef.current = true;
     void spawnTab(leaf.id, undefined, {
       name: startupRequest.name, shell: "", cwd: startupRequest.cwd ?? repo.path,
       env: startupRequest.env, startupCommand: startupRequest.command,
-    }).finally(() => { spawningRef.current = false; });
+    }, startupRequest.preferDaemon && !daemonUnavailable ? "daemon" : undefined).finally(() => { spawningRef.current = false; });
     onStartupRequestHandled?.();
     // Only a new request or completed restore should trigger a launch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [startupRequest, visible, initialRestoreComplete]);
+  }, [startupRequest, visible, initialRestoreComplete, ptyModeLoading]);
 
   // App queues this request until the active global terminal has mounted.
   // Hidden repository terminals must never consume another terminal's request.
@@ -1018,6 +1067,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       ...(profile?.env || {}),
     };
     try {
+      if (profile?.startupCommand && !repo.is_remote && repo.path && repo.native_session_id) {
+        await rpc.checkpoint(repo.repo_id, true);
+      }
       const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
       pendingSpawnPaneIdsRef.current.delete(paneId);
@@ -1153,6 +1205,19 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     }
   }
 
+  useEffect(() => {
+    const tabs = getAllLeaves(splitTree).flatMap(leaf => leaf.tabs.map(tab => {
+      const badge = tabBadges.get(tab.id);
+      const detail = badge ? repo.label + (badge === "success" ? " · Done" : " · Failed") : repo.label;
+      return ["tab:" + tab.id, tab.presetName || tab.title, detail];
+    }));
+    window.dispatchEvent(new CustomEvent("crab:terminal-list", { detail: { repoId: repo.repo_id, tabs } }));
+  }, [splitTree, tabBadges, repo.repo_id, repo.label]);
+
+  useEffect(() => () => {
+    window.dispatchEvent(new CustomEvent("crab:terminal-list", { detail: { repoId: repo.repo_id, tabs: [] } }));
+  }, [repo.repo_id]);
+
   function focusOpenTab(tabId: string) {
     const leaf = findLeafByTab(splitTreeRef.current, tabId);
     if (!leaf) return;
@@ -1160,6 +1225,17 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
     setSplitTree((prev) => updateLeaf(prev, leaf.id, (l) => ({ ...l, activeTab: tabId })));
     setSessionsManagerOpen(false);
   }
+
+  useEffect(() => {
+    const onPress = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      if (!findLeafByTab(splitTreeRef.current, id)) return;
+      focusOpenTab(id);
+      window.dispatchEvent(new CustomEvent("crab:show-terminal-repo", { detail: repo.repo_id }));
+    };
+    window.addEventListener("crab:term-activate-tab", onPress);
+    return () => window.removeEventListener("crab:term-activate-tab", onPress);
+  }, [repo.repo_id]);
 
   function togglePinnedDaemonSession(sessionId: string) {
     setPinnedDaemonSessionIds((prev) => {
@@ -1730,15 +1806,8 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
 
     // Dispatch native notification if conditions are met.
     if (shouldNotify(completion, notificationConfig)) {
-      const { title, body, icon } = formatNotification(completion);
-      // Find the tab index for the notification click handler.
-      let tabIndex = 0;
-      const allLeaves = getAllLeaves(splitTree);
-      for (const leaf of allLeaves) {
-        const idx = leaf.tabs.findIndex((t) => t.id === tabId);
-        if (idx >= 0) { tabIndex = idx; break; }
-      }
-      void (window.crab as any).termNotify({ title, body, icon, terminalId: tabId, tabIndex });
+      const { title, body } = formatNotification(completion);
+      window.crab.termNotify({ title, body, terminalId: tabId });
     }
 
     // Play completion sound if enabled.
@@ -2820,7 +2889,7 @@ function TerminalPane({
         lineHeight: fontConfig.lineHeight,
         minimumContrastRatio: 4.5,
         smoothScrollDuration: 125,
-        scrollbar: scrollbarMode !== "hidden",
+        scrollbar: scrollbarMode === "overlay",
         scrollback: Math.min(scrollbackConfig.maxLines, budgetRows),
         linkHandler: { activate: (_event, uri) => { void ptyIpc.openUrl(uri); } },
         theme: resolveTheme(schemeId, theme),
@@ -2969,7 +3038,9 @@ function TerminalPane({
         onSetShowScrollBtn(!atBottom);
       });
 
-      terminalsRef.current.set(id, { vt, fit, search });
+      const setScrollbar = attachScrollbar(vt, wrapper);
+      setScrollbar(scrollbarMode);
+      terminalsRef.current.set(id, { vt, fit, search, setScrollbar });
 
       // Attach shell integration (OSC 7 cwd tracking).
       const si = attachShellIntegration(vt);
@@ -3063,85 +3134,50 @@ function TerminalPane({
     }
   }, [schemeId, theme]);
 
-  // Poll shell integration state for cwd changes and update tab titles.
-  // The shell integration state is a plain object (no observable), so we
-  // poll at a reasonable interval to detect OSC 7 updates.
-  const lastCwdRef = useRef<Map<string, string | null>>(new Map());
-  const lastDurationRef = useRef<Map<string, number | null>>(new Map());
-  const durationTimerRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const durationTimerRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   useEffect(() => {
-    // Poll at 2s instead of 500ms — cwd changes are infrequent and
-    // the 4x reduction significantly cuts idle CPU. Skip entirely
-    // when the pane is not visible.
-    const interval = setInterval(() => {
-      if (!visible) return;
-      for (const tab of pane.tabs) {
-        const si = shellIntegrationRef.current.get(tab.id);
-        if (!si) continue;
+    const timers = durationTimerRef.current;
+    return () => { for (const timer of timers.values()) clearTimeout(timer); };
+  }, []);
 
-        // Check for command completion — show duration briefly in tab title.
-        const prevDuration = lastDurationRef.current.get(tab.id) ?? null;
-        const currentDuration = si.state.lastCommandDuration;
-        if (currentDuration !== null && currentDuration !== prevDuration) {
-          lastDurationRef.current.set(tab.id, currentDuration);
-          const exitCode = si.state.lastCommandExitCode ?? 0;
-          const icon = exitCode === 0 ? "✓" : "✗";
-          const durationStr = formatDuration(currentDuration);
-          onUpdateTabTitle(tab.id, `${icon} ${durationStr}`);
-
-          // Notify parent about command completion for badges/notifications.
-          const isFocused = pane.activeTab === tab.id;
-          onCommandComplete(tab.id, {
-            command: si.state.runningCommand ?? "Command",
-            exitCode,
-            durationMs: currentDuration,
-            terminalId: tab.id,
-            tabFocused: isFocused,
+  // Subscribe after shell integration has updated its state. Each completion
+  // matters, even for a hidden pane or two commands with the same duration.
+  useEffect(() => {
+    const timers = durationTimerRef.current;
+    const subscriptions = pane.tabs.flatMap(({ id, presetName }) => {
+      const vt = terminalsRef.current.get(id)?.vt;
+      const state = shellIntegrationRef.current.get(id)?.state;
+      if (!vt || !state) return [];
+      const showCwd = () => {
+        if (state.cwd && !timers.has(id) && (!presetName || state.lastCommandDuration !== null)) {
+          onUpdateTabTitle(id, state.cwd.split("/").filter(Boolean).pop() ?? state.cwd);
+        }
+      };
+      return [
+        vt.onPwdChange(() => {
+          if (pane.activeTab === id) setTrackedCwd(state.cwd);
+          showCwd();
+        }),
+        vt.onSemanticPrompt(({ kind }) => {
+          if (kind !== "command-end" || state.lastCommandDuration === null) return;
+          const durationMs = state.lastCommandDuration;
+          const exitCode = state.lastCommandExitCode ?? 0;
+          onUpdateTabTitle(id, (exitCode === 0 ? "✓ " : "✗ ") + formatDuration(durationMs));
+          onCommandComplete(id, {
+            command: state.runningCommand ?? "Command",
+            exitCode, durationMs, terminalId: id,
+            tabFocused: visible && isActive && document.hasFocus() && pane.activeTab === id,
           });
-
-          // Clear any existing revert timer for this tab.
-          const existingTimer = durationTimerRef.current.get(tab.id);
-          if (existingTimer) clearTimeout(existingTimer);
-
-          // Revert to cwd basename after 4 seconds.
-          const timer = setTimeout(() => {
-            const currentSi = shellIntegrationRef.current.get(tab.id);
-            const cwd = currentSi?.state.cwd;
-            if (cwd) {
-              const basename = cwd.split("/").filter(Boolean).pop() ?? cwd;
-              onUpdateTabTitle(tab.id, basename);
-            }
-            durationTimerRef.current.delete(tab.id);
-          }, 4000);
-          durationTimerRef.current.set(tab.id, timer);
-        }
-
-        // Update tab title to show the directory basename (only if no duration is being shown).
-        const currentCwd = si.state.cwd;
-        const lastCwd = lastCwdRef.current.get(tab.id) ?? null;
-        if (currentCwd && currentCwd !== lastCwd) {
-          lastCwdRef.current.set(tab.id, currentCwd);
-          // Only update if we're not currently showing a duration indicator.
-          if (!durationTimerRef.current.has(tab.id) && (!tab.presetName || currentDuration !== null)) {
-            const basename = currentCwd.split("/").filter(Boolean).pop() ?? currentCwd;
-            onUpdateTabTitle(tab.id, basename);
-          }
-        }
-
-        // Update breadcrumb bar cwd for the active tab.
-        if (tab.id === pane.activeTab && currentCwd) {
-          setTrackedCwd(currentCwd);
-        }
-      }
-    }, 2000);
-    return () => {
-      clearInterval(interval);
-      // Clean up any pending duration revert timers.
-      for (const timer of durationTimerRef.current.values()) {
-        clearTimeout(timer);
-      }
-    };
-  }, [pane.tabs, pane.activeTab, visible, shellIntegrationRef, onUpdateTabTitle, onCommandComplete]);
+          clearTimeout(timers.get(id));
+          timers.set(id, setTimeout(() => {
+            timers.delete(id);
+            if (shellIntegrationRef.current.get(id)?.state === state) showCwd();
+          }, 4000));
+        }),
+      ];
+    });
+    return () => { for (const subscription of subscriptions) subscription.dispose(); };
+  }, [pane, visible, isActive, terminalsRef, shellIntegrationRef, onUpdateTabTitle, onCommandComplete]);
 
   // Sync trackedCwd when the active tab changes.
   useEffect(() => {
@@ -3188,6 +3224,11 @@ function TerminalPane({
       {/* Active pane indicator bar */}
       <div className="flex shrink-0 items-center border-b border-border bg-card">
         <TerminalTabStrip
+          onDetach={tab => {
+            const instance = terminalsRef.current.get(tab.id);
+            const snapshot = instance ? terminalSnapshot(instance.vt, 500) : "";
+            detach({ kind: "terminal", title: tab.title, id: tab.id, ssh: !!tab.sshRemote, snapshot });
+          }}
           tabs={pane.tabs as TermTab[]}
           activeTab={pane.activeTab}
           tabBadges={tabBadges}
@@ -3557,6 +3598,7 @@ function TerminalPane({
 }
 
 function TerminalTabStrip({
+  onDetach,
   tabs,
   activeTab,
   tabBadges,
@@ -3568,6 +3610,7 @@ function TerminalTabStrip({
   setRenamingTab,
   onCloseTab,
 }: {
+  onDetach: (tab: TermTab) => void;
   tabs: TermTab[];
   activeTab: string | null;
   tabBadges: Map<string, "success" | "error">;
@@ -3608,6 +3651,7 @@ function TerminalTabStrip({
           return (
             <div
               key={t.id}
+              {...dragOut(() => onDetach(t))}
               data-tab-id={t.id}
               onClick={() => onSetActiveTab(t.id)}
               className={clsx(
@@ -3616,6 +3660,9 @@ function TerminalTabStrip({
               )}
               data-session-type={t.sshRemote ? "ssh" : sType}
             >
+              <Button size="compact" variant="ghost" className="hidden group-hover:flex focus:flex"
+                title="Open terminal in new window" aria-label={"Open " + t.title + " in new window"}
+                onClick={e => { e.stopPropagation(); onDetach(t); }}><ExternalLink size={12} /></Button>
               {activeTab !== t.id && tabBadges.has(t.id) && (
                 <span
                   className={clsx(

@@ -291,12 +291,11 @@ export function attachShellIntegration(terminal: Terminal): {
         state.commandStartedAt = Date.now();
         break;
       case "command-executed":
-        // Command text has been entered, now executing.
+        // Some shells mark input start before the user types. Count only execution.
+        state.commandStartedAt = Date.now();
         break;
       case "command-finished":
-        if (state.commandStartedAt !== null) {
-          state.lastCommandDuration = Date.now() - state.commandStartedAt;
-        }
+        state.lastCommandDuration = state.commandStartedAt === null ? null : Date.now() - state.commandStartedAt;
         state.lastCommandExitCode = parsed.exitCode ?? null;
         state.runningCommand = null;
         state.commandStartedAt = null;

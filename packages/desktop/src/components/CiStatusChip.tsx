@@ -80,7 +80,7 @@ export function CiStatusChip({ checks, clickable = true, size = "sm" }: CiStatus
     );
     const target = failingWithUrl ?? checks.find((c) => c.url);
     if (target?.url) {
-      window.open(target.url, "_blank", "noopener,noreferrer");
+      void window.crab.openUrl(target.url);
     }
   };
 
@@ -139,7 +139,7 @@ export function CiChecksList({ checks }: CiChecksListProps) {
           )}
           onClick={() => {
             if (check.url) {
-              window.open(check.url, "_blank", "noopener,noreferrer");
+              void window.crab.openUrl(check.url);
             }
           }}
           role={check.url ? "button" : undefined}

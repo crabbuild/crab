@@ -354,7 +354,8 @@ impl Billing {
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await?;
-        let candidate: Option<(Uuid, i64, i64, i64, i64, i64, String, String)> = query_as(
+        type PeriodApproval = (Uuid, i64, i64, i64, i64, i64, String, String);
+        let candidate: Option<PeriodApproval> = query_as(
             "SELECT r.organization, r.period_start, r.period_end, r.active_start, r.active_end,
                     floor(EXTRACT(epoch FROM r.approved_at)*1000)::bigint, r.audit_digest, r.manifest::text
              FROM crab_billing_storage_coverage r JOIN crab_billing_accounts a USING (organization)
@@ -507,7 +508,8 @@ async fn project_scope(
     proof: &mut blake3::Hasher,
 ) -> Result<(), Error> {
     let retired = scope.retirement.as_ref().map(|r| r.event);
-    let baselines: Option<(String, i64, String, i64, Option<String>, Option<i64>)> = query_as(
+    type ScopeBaselines = (String, i64, String, i64, Option<String>, Option<i64>);
+    let baselines: Option<ScopeBaselines> = query_as(
         "SELECT p.provider_namespace,p.source_sequence,p.root_digest,a.head_sequence,a.head_digest,
                 floor(EXTRACT(epoch FROM inception.verified_at)*1000)::bigint
          FROM crab_billing_payload_baselines p CROSS JOIN crab_billing_asset_baselines a
@@ -699,7 +701,8 @@ async fn payload_clocks(
     anchor: &str,
     finish: i64,
 ) -> Result<BTreeMap<i64, i64>, Error> {
-    let events: Vec<(i64, String, Option<i64>, Option<String>, Option<String>)> = query_as(
+    type PayloadClock = (i64, String, Option<i64>, Option<String>, Option<String>);
+    let events: Vec<PayloadClock> = query_as(
         "SELECT step,evidence_digest,observed_at_ms,provider_etag,provider_version
          FROM crab_billing_applied_payload_clocks
          WHERE baseline=$1 AND step > $2 AND step <= $3 ORDER BY step",
@@ -819,7 +822,7 @@ async fn project_intervals(
     };
     let mut cursor = (None::<String>, 0i64);
     loop {
-        let page: Vec<(
+        type StorageInterval = (
             String,
             String,
             i64,
@@ -827,7 +830,8 @@ async fn project_intervals(
             i64,
             Option<String>,
             Option<String>,
-        )> = query_as(sql)
+        );
+        let page: Vec<StorageInterval> = query_as(sql)
             .bind(baseline)
             .bind(through)
             .bind(&cursor.0)

@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 
+import { migrateDesktop } from "../native-shell/migrate.mjs";
 import { registerUpdater } from "./updater";
 import { Agent } from "./agent";
 import { JupyterKernel, checkJupyterRuntime, installJupyter, listKernelSpecs, stopJupyterRuntimeCommands } from "./jupyter-kernel";
@@ -271,8 +272,7 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
     }
   });
 
-  // Mount IPC handlers (VFS mount management via coordinator socket).
-  registerMountIpc();
+  registerMountIpc(crab, localAgent);
 
   // Routing: resolves the correct provider (local or remote) via the
   // ProviderRegistry based on the repo_id in params. For open_local
@@ -528,11 +528,6 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
   });
 
   // ---- File operations ----
-
-  // Reveal a file or folder in the system file manager (Finder/Explorer).
-  ipcMain.handle("crab:fs-reveal", async (_evt, fullPath: string) => {
-    shell.showItemInFolder(fullPath);
-  });
 
   // Create a new file (empty) or folder.
   // Accepts an optional repoId first parameter for provider-based routing.
@@ -1475,6 +1470,12 @@ function registerIpc(storageConnections: StorageConnections, localAgent: () => P
 console.log = console.info = console.debug = console.error;
 startServices(async () => {
   const sshDataDirectory = app.getPath("userData");
+  try {
+    await migrateDesktop(sshDataDirectory);
+  } catch (error) {
+    console.error("Could not import desktop preferences", error);
+    dialog.showErrorBox("Import incomplete", "Close the previous version of Crab and restart to retry. Existing settings were kept.");
+  }
   const sshProfileManager = new SshProfileManager(path.join(sshDataDirectory, "ssh-profiles.json"));
   const sshDatabase = new SshDatabase(path.join(sshDataDirectory, "ssh-enhanced.db"));
   const db = sshDatabase.getDb();
@@ -1527,14 +1528,7 @@ startServices(async () => {
   registerFileWatcher(() => mainWindow);
 
   _sshSessionManager = sshSessionManager;
-  // Detect sleep without a second platform-specific event source.
-  let lastTick = Date.now();
-  const wakeMonitor = setInterval(() => {
-    const now = Date.now();
-    if (now - lastTick > 60_000) void sshSessionManager.checkAllConnectionsHealth();
-    lastTick = now;
-  }, 30_000).unref();
-  app.once("will-quit", () => clearInterval(wakeMonitor));
+  ipcMain.handle("crab:wake", () => sshSessionManager.checkAllConnectionsHealth());
   const sshTerminalManager = new RemoteTerminalManager(sshSessionManager, id => sshProfileManager.get(id));
   const sshPortForwardManager = new PortForwardManager(sshSessionManager);
 

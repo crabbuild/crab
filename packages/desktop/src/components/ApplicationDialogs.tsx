@@ -1,3 +1,4 @@
+import { formatBytes } from "@/lib/format";
 import { controlFocusOwner } from "@/lib/utils";
 import {
   AlertDialog,
@@ -41,6 +42,7 @@ export function ApplicationDialogs() {
   }, [request]);
   useEffect(() => () => applicationDialogs.cancel(), []);
   if (!request) return null;
+  const preview = request.preview;
   if (request.kind === "confirm")
     return (
       <AlertDialog
@@ -57,6 +59,25 @@ export function ApplicationDialogs() {
           <AlertDialogTitle className="text-sm">
             {request.message}
           </AlertDialogTitle>
+          {preview && (
+            <div className="max-h-[60vh] space-y-3 overflow-y-auto break-words text-sm">
+              <p className="text-muted-foreground">{preview.base.slice(0, 10) || "New"} → {preview.tip.slice(0, 10)} · Local refs only</p>
+              <dl className="grid grid-cols-2 gap-1 rounded-md bg-muted p-3 text-xs tabular-nums">
+                <dt>Git data, uncompressed</dt><dd>{formatBytes(preview.bytes)} · {preview.objects} objects</dd>
+                <dt>Large blobs and pointers</dt><dd>{preview.large}</dd>
+                <dt>Pointer content</dt><dd>{formatBytes(preview.hydration)}</dd>
+                <dt>Available locally</dt><dd>{formatBytes(preview.available)}</dd>
+              </dl>
+              <p className="text-xs text-muted-foreground">Estimated before compression, cache reuse and content deduplication.</p>
+              {preview.warnings.map(w => <p className="text-warning" key={w}>{w}</p>)}
+              <details open><summary>Commits {preview.commits.length > 20 ? "(first 20)" : "(" + preview.commits.length + ")"}</summary>
+                {preview.commits.slice(0, 20).map(c => <div key={c} className="py-0.5 font-mono text-xs">{c}</div>)}
+              </details>
+              <details open={preview.paths.length <= 6}><summary>Changed files ({preview.paths.length})</summary>
+                {preview.paths.map(path => <div key={path} className="py-0.5 font-mono text-xs">{path}</div>)}
+              </details>
+            </div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel
               onClick={() => applicationDialogs.complete(request, false)}

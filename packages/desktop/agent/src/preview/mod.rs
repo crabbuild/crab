@@ -54,7 +54,7 @@ pub fn parquet(
 
     // Upper bound: refuse anything silly so a "max_rows: 1_000_000"
     // request can't blow the agent's heap.
-    let max_rows = max_rows.clamp(1, 5000);
+    let max_rows = max_rows.min(5000);
 
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| parse_error("parquet", e))?;
@@ -102,6 +102,15 @@ pub fn parquet(
                 "uncompressed_size": col.uncompressed_size(),
             }));
         }
+    }
+
+    // Dataset diffs need only the footer. Do not decode row data or
+    // open column chunks for a metadata-only request.
+    if max_rows == 0 {
+        return Ok(json!({
+            "kind": "parquet", "num_rows": num_rows, "num_row_groups": num_row_groups,
+            "columns": columns, "created_by": created_by, "row_group_stats": stats,
+        }));
     }
 
     // Read first row group, capped to N rows. Consumes the builder.

@@ -456,10 +456,12 @@ async fn manual_result_accounts_are_reusable_but_public_results_need_no_account(
         }
     }
     let entries = entries(&h.server, org).await.unwrap();
-    for group in entries.chunks_exact(3) {
-        assert!(group[0].authorization.is_none());
-        assert!(group[1].authorization.is_some());
-        assert_eq!(group[1].authorization, group[2].authorization);
+    let (groups, remainder) = entries.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    for [public, private, reused] in groups {
+        assert!(public.authorization.is_none());
+        assert!(private.authorization.is_some());
+        assert_eq!(private.authorization, reused.authorization);
     }
     h.close().await;
 }

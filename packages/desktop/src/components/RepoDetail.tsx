@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { ResizableHandle } from "@/components/ui/resizable";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { repositoryWorktree } from "../lib/repository-worktree";
 import { OpenRepo, repositoryKey } from "../state";
 import { CommitRow, DirEntry, HydratedWorktreeEntry, WorktreeStatus, rpc } from "../ipc";
 import { PanelGroup, Panel } from "react-resizable-panels";
@@ -32,6 +33,11 @@ import { MergeEditor } from "./MergeEditor";
 import { EditorPane, EditorTab } from "./EditorPane";
 import { DiffView } from "../views/DiffView";
 import { QuickOpen } from "./QuickOpen";
+import { Recovery } from "./Recovery";
+import { ExternalLink } from "lucide-react";
+import { detach } from "../lib/detach";
+import { MountButton } from "./mounts/MountButton";
+import { OfflineFiles } from "./OfflineFiles";
 import { StatusBar } from "./StatusBar";
 import { useHydrationStatus } from "../hooks/useHydrationStatus";
 import { useFileWatcherRoot, useFileWatcher, getWatchPath } from "../hooks/useFileWatcher";
@@ -41,7 +47,19 @@ import { useSessionSubView } from "../hooks/useSessionSubView";
 
 import { NavEntry } from "../hooks/useNavHistory";
 
+export interface RepoStatus {
+  repoId: string;
+  currentBranch: string;
+  ahead: number;
+  behind: number;
+  upstream: string | null;
+  dirtyCount: number;
+  hasStagedChanges: boolean;
+}
+
 interface RepoDetailProps {
+  obscured?: boolean;
+  onStatus?: (status: RepoStatus) => void;
   repo: OpenRepo;
   restoreEntry?: NavEntry;
   onNavigate?: (entry: NavEntry) => void;
@@ -56,7 +74,7 @@ interface RepoDetailProps {
  * render editor tabs (path+rev) and diff tabs (path+base/head) side
  * by side. That mirrors VS Code's mixed "editor group" behaviour.
  */
-export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) {
+export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured }: RepoDetailProps) {
   const sessionManager = useSession();
   const sessionKey = repositoryKey(repo);
   const [reopening, setReopening] = useState(false);
@@ -300,6 +318,20 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     upstream: string | null;
   } | null>(null);
 
+  const branches = useRef<string[]>([]);
+  useEffect(() => {
+    const codes = Object.values(gitStatus);
+    onStatus?.({
+      repoId: repo.repo_id,
+      currentBranch: branchInfo?.currentBranch ?? "",
+      ahead: branchInfo?.ahead ?? 0,
+      behind: branchInfo?.behind ?? 0,
+      upstream: branchInfo?.upstream ?? null,
+      dirtyCount: codes.length,
+      hasStagedChanges: codes.some(code => /^[MADRC]/.test(code)),
+    });
+  }, [repo.repo_id, branchInfo, gitStatus, onStatus]);
+
   const refreshBranchInfo = useCallback(async () => {
     if (repo.deferred || !repo.path) return;
     try {
@@ -307,8 +339,9 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
       // full ref list which can hold thousands of remote-tracking
       // entries on heavily mirrored repos.
       const refs = await rpc.listRefs(repo.repo_id, { kinds: ["branch"] });
+      branches.current = refs.refs.map(ref => ref.name.replace(/^refs\/heads\//, ""));
       const headRef = refs.refs.find((r) => r.kind === "head" || r.is_head);
-      if (!headRef) return;
+      if (!headRef) { setBranchInfo(null); return; }
       const branch = headRef.name.replace(/^refs\/heads\//, "");
       try {
         const info = await rpc.gitBranchInfo(repo.repo_id, branch);
@@ -327,7 +360,8 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
         });
       }
     } catch {
-      // Non-fatal — toolbar just won't render
+      branches.current = [];
+      setBranchInfo(null);
     }
   }, [repo.repo_id, repo.path, repo.deferred]);
 
@@ -453,6 +487,60 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     },
     [rev],
   );
+
+  // Search the loaded tree and branch list. Read a bounded local log only
+  // while Mini is open, without fetching remote history or file contents.
+  const [miniQuery, setMiniQuery] = useState<string | null>(null);
+  const [recent, setRecent] = useState<CommitRow[]>([]);
+  const miniOpen = miniQuery !== null;
+  useEffect(() => {
+    if (!miniOpen || repo.deferred || repo.is_remote || !repo.path) return;
+    let cancelled = false;
+    void rpc.gitLog(repo.repo_id, { max: 40, include_stats: false })
+      .then(({ commits }) => { if (!cancelled) setRecent(commits); })
+      .catch(() => { /* Unborn branches have no history. */ });
+    return () => { cancelled = true; };
+  }, [miniOpen, repo.repo_id, repo.path, repo.deferred, repo.is_remote]);
+
+  useEffect(() => {
+    const receive = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      if (id === "files") { setActiveView("explorer"); setQuickOpen(true); }
+      if (id === "mini-open") setMiniQuery("");
+      if (id === "mini-close") { setMiniQuery(null); setRecent([]); }
+      if (id.startsWith("search:")) setMiniQuery(id.slice(7));
+      if (id.startsWith("file:")) {
+        const entry = entryByPath.get(id.slice(5));
+        if (entry) { setActiveView("explorer"); openFile(entry.path, entry); }
+      }
+      if (id.startsWith("branch:")) { setSelectedBranch(id.slice(7)); setActiveView("branches"); }
+      if (id.startsWith("commit:")) { setSelectedCommit(id.slice(7)); setActiveView("timeline"); }
+    };
+    window.addEventListener("crab:launcher", receive);
+    return () => window.removeEventListener("crab:launcher", receive);
+  }, [entryByPath, openFile, setActiveView]);
+
+  useEffect(() => {
+    const query = miniQuery?.trim().toLowerCase();
+    if (!query || query.length < 2) return;
+    const timer = window.setTimeout(() => {
+      const items: string[][] = [];
+      for (const entry of entryByPath.values()) {
+        if (entry.kind !== "dir" && entry.kind !== "submodule" && entry.path.toLowerCase().includes(query)) {
+          items.push(["file:" + entry.path, entry.path, "File"]);
+          if (items.length === 8) break;
+        }
+      }
+      for (const name of branches.current.filter(b => b.toLowerCase().includes(query)).slice(0, 6)) {
+        items.push(["branch:" + name, name, "Branch"]);
+      }
+      for (const c of recent.filter(c => (c.sha + " " + c.subject).toLowerCase().includes(query)).slice(0, 6)) {
+        items.push(["commit:" + c.sha, c.subject, c.sha.slice(0, 8)]);
+      }
+      window.nsh?.postMessage("results:" + JSON.stringify([miniQuery, items]));
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [miniQuery, recent, entryByPath]);
 
   // Pinned-at-rev variant used by the commit detail view. The
   // tab's rev is fixed to the supplied sha so future rev changes in
@@ -746,7 +834,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
     !splitTab;
 
   return (
-    <div className="flex h-full min-w-0 flex-col">
+    <div className={"flex h-full min-w-0 flex-col" + (obscured ? " invisible isolate" : "")}>
       {repo.native_session_id === null && <div role={reopenError || repo.native_error ? "alert" : "status"} className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3 py-2 text-xs">
         <span className="min-w-0 break-words text-muted-foreground">{reopenError ?? repo.native_error ?? "Restoring repository services…"}</span>
         {(reopenError || repo.native_error) && <Button variant="outline" type="button" className="shrink-0 text-xs" disabled={reopening} onClick={() => void reopenRepository()}>{reopening ? "Reopening…" : "Retry reopening repository"}</Button>}
@@ -953,6 +1041,15 @@ export function RepoDetail({ repo, restoreEntry, onNavigate }: RepoDetailProps) 
 
       <div className={activeView === "terminal" ? "hidden" : undefined}>
         <StatusBar
+          controls={repositoryWorktree(repo) && repo.native_session_id && <>
+            <button className="p-1 hover:text-foreground" title="Open worktree changes in new window"
+              onClick={() => detach({ kind: "worktree", title: repo.label + " · Changes", repo })}><ExternalLink size={14} /></button>
+            {!repo.is_remote && <>
+              <MountButton repoId={repo.repo_id} />
+              <Recovery repo={repo} />
+              <OfflineFiles repo={repo} hydration={hydration} status={gitStatus} />
+            </>}
+          </>}
           storageSnapshot={hydration.storageSnapshot}
           summary={hydration.summary}
           loading={hydration.loading}

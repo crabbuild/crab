@@ -217,7 +217,8 @@ impl Billing {
             }
             let generation =
                 i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
-            let baseline: Option<(Uuid, i64, i64, String, Uuid, i64, Option<String>)> = query_as(
+            type ActivationBaseline = (Uuid, i64, i64, String, Uuid, i64, Option<String>);
+            let baseline: Option<ActivationBaseline> = query_as(
                 "SELECT p.id,p.projected_sequence,p.projected_step,p.projected_root_digest,a.id,asset.sequence,asset.digest
                    FROM crab_billing_payload_baselines p JOIN crab_billing_asset_baselines a
                    USING (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix)

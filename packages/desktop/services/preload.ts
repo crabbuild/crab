@@ -11,6 +11,13 @@ ipcRenderer.on("crab:event", (_e: unknown, payload: { method: string; params: un
 });
 
 const api = {
+  async detach(view: { title: string }) {
+    if (!window.nsh) throw new Error("Native windows are unavailable.");
+    const settings = Object.fromEntries(Object.entries(localStorage).filter(([key]) => key === "crab.settings.v1" || key === "crab.termScheme"));
+    const key = await ipcRenderer.invoke("native:detach", view, settings);
+    window.nsh.postMessage("detach:" + JSON.stringify([key, view.title]));
+  },
+  paneReady: () => ipcRenderer.invoke("native:ready"),
   rpc: async (method: string, params: unknown): Promise<unknown> => {
     const reply: RpcReply<unknown> = await ipcRenderer.invoke("crab:rpc", method, params);
     // Promise rejection with a plain value preserves code/data through the
@@ -45,7 +52,7 @@ const api = {
   getNoTelemetryFlag: () => ipcRenderer.invoke("crab:no-telemetry-flag") as Promise<boolean>,
   openLogsFolder: () => ipcRenderer.invoke("crab:open-logs-folder"),
   // File system operations
-  fsReveal: (fullPath: string) => ipcRenderer.invoke("crab:fs-reveal", fullPath),
+  fsReveal: async (fullPath: string) => window.nsh?.postMessage("reveal:" + fullPath),
   // Overloaded: fsCreate(fullPath, kind) or fsCreate(repoId, fullPath, kind)
   fsCreate: (...args: [string, "file" | "directory"] | [string, string, "file" | "directory"]) => {
     if (args.length === 3) {
@@ -145,7 +152,8 @@ const api = {
     ipcRenderer.invoke("crab:term-save-state", state) as Promise<{ success: boolean; error?: string }>,
   termRestoreState: (persistenceKey: string) =>
     ipcRenderer.invoke("crab:term-restore-state", persistenceKey) as Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>,
-  termNotify: (req: { title: string; body: string }) => { if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(req.title, { body: req.body }); return Promise.resolve(); },
+  termNotify: (req: { terminalId: string; title: string; body: string }) =>
+    window.nsh?.postMessage("notify:" + JSON.stringify([req.terminalId, req.title, req.body])),
   termLogPath: (sessionId: string) =>
     ipcRenderer.invoke("crab:term-log-path", sessionId) as Promise<{ path: string; exists: boolean; sizeBytes: number }>,
   termLogRead: (sessionId: string) =>
@@ -225,11 +233,6 @@ const api = {
     const handler = (_e: unknown, payload: { sessionId: string; error: string }) => listener(payload);
     ipcRenderer.on("crab:term-log-error", handler);
     return () => { ipcRenderer.removeListener("crab:term-log-error", handler); };
-  },
-  onTermActivateTab: (listener: (evt: { terminalId: string; tabIndex: number }) => void) => {
-    const handler = (_e: unknown, payload: { terminalId: string; tabIndex: number }) => listener(payload);
-    ipcRenderer.on("crab:term-activate-tab", handler);
-    return () => { ipcRenderer.removeListener("crab:term-activate-tab", handler); };
   },
   onTermData: (listener: (evt: { id: string; data: string }) => void) => {
     const handler = (_e: unknown, payload: { id: string; data: string }) => listener(payload);
@@ -673,20 +676,8 @@ const api = {
       ipcRenderer.invoke("ssh:remote-source-list-all"),
   },
 
-  // ─── VFS Mounts ────────────────────────────────────────────────────────
-  mount: {
-    list: () => ipcRenderer.invoke("mount:list"),
-    mount: (params: { repo: string; mountpoint: string; ref?: string; readOnly?: boolean }) =>
-      ipcRenderer.invoke("mount:mount", params),
-    unmount: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:unmount", { mountpoint }),
-    status: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:status", { mountpoint }),
-    refresh: (mountpoint: string) =>
-      ipcRenderer.invoke("mount:refresh", { mountpoint }),
-    switch: (mountpoint: string, ref: string) =>
-      ipcRenderer.invoke("mount:switch", { mountpoint, ref }),
-  },
+  mounts: (repoId: string, command: import("./mount-ipc").MountCommand) =>
+    ipcRenderer.invoke("mount:manage", repoId, command),
 
   // ─── LSP ────────────────────────────────────────────────────────────────
   lsp: {

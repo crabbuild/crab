@@ -404,13 +404,7 @@ function ServerConfigEditor({
           variant="ghost"
           size="compact"
           type="button"
-          onClick={() => {
-            if (typeof window.crab?.fsOpenExternal === "function") {
-              window.crab.fsOpenExternal(guide.url);
-            } else {
-              window.open(guide.url, "_blank");
-            }
-          }}
+          onClick={() => void window.crab.openUrl(guide.url)}
           className="flex items-center gap-1 text-[11px] text-primary hover:underline"
         >
           <ExternalLink size={10} />

@@ -27,6 +27,7 @@ import { DirEntry, mainProcess, rpc } from "../ipc";
 import { base64ToBytes, decodeText, hexDump } from "../lib/binary";
 import { fileBuffers } from "../lib/file-buffer-store";
 import { formatBytes } from "../lib/format";
+import { detach, dragOut } from "../lib/detach";
 import { PreviewKind, previewKindFor } from "../lib/preview-kind";
 import { useSetting } from "../settings";
 import { OpenRepo, repositoryKey } from "../state";
@@ -134,6 +135,7 @@ export function EditorPane({
         {tabs.map((t, idx) => (
           <TabPill
             key={t.key}
+            popOut={() => detach({ kind: "file", title: t.path, tab: t, repo })}
             active={t.key === activeKey}
             dirty={dirtyKeys.has(t.key)}
             pinned={pinnedKeys?.has(t.key) ?? false}
@@ -151,12 +153,13 @@ export function EditorPane({
             totalTabs={totalTabs}
             isLastTab={idx === allKeys.length - 1}
             filePath={t.path}
-            repoPath={repo.path ?? null}
+            repoPath={repo.is_remote ? null : repo.path ?? null}
           />
         ))}
         {diffTabs.map((t, idx) => (
           <TabPill
             key={t.key}
+            popOut={() => detach({ kind: "diff", title: t.path + " · Diff", path: t.path, repo })}
             active={t.key === activeKey}
             dirty={false}
             pinned={pinnedKeys?.has(t.key) ?? false}
@@ -174,7 +177,7 @@ export function EditorPane({
             totalTabs={totalTabs}
             isLastTab={tabs.length + idx === allKeys.length - 1}
             filePath={t.path}
-            repoPath={repo.path ?? null}
+            repoPath={repo.is_remote ? null : repo.path ?? null}
           />
         ))}
       </div>
@@ -193,6 +196,7 @@ export function EditorPane({
 }
 
 function TabPill({
+  popOut,
   active,
   dirty,
   pinned,
@@ -212,6 +216,7 @@ function TabPill({
   filePath,
   repoPath,
 }: {
+  popOut: () => void;
   active: boolean;
   dirty: boolean;
   pinned: boolean;
@@ -257,6 +262,7 @@ function TabPill({
           "group h-9 gap-2",
           pinned && "italic",
         )}
+        {...dragOut(popOut)}
         onContextMenu={handleContextMenu}
         onMouseDown={handleMiddleClick}
       >
@@ -302,6 +308,7 @@ function TabPill({
       {/* Context menu */}
       {contextMenu && (
         <TabPillContextMenu
+          popOut={() => { setContextMenu(null); popOut(); }}
           x={contextMenu.x}
           y={contextMenu.y}
           pinned={pinned}
@@ -329,6 +336,7 @@ function TabPill({
 // ---------------------------------------------------------------------------
 
 function TabPillContextMenu({
+  popOut,
   x,
   y,
   pinned,
@@ -346,6 +354,7 @@ function TabPillContextMenu({
   onSplitDown,
   onDismiss,
 }: {
+  popOut: () => void;
   x: number;
   y: number;
   pinned: boolean;
@@ -377,9 +386,9 @@ function TabPillContextMenu({
     onDismiss();
   }, [filePath, onDismiss]);
 
-  const handleRevealInFinder = useCallback(() => {
+  const handleReveal = useCallback(() => {
     if (repoPath) {
-      void mainProcess.fsOpenExternal(absolutePath);
+      void mainProcess.fsReveal(absolutePath);
     }
     onDismiss();
   }, [repoPath, absolutePath, onDismiss]);
@@ -415,7 +424,7 @@ function TabPillContextMenu({
 
       {/* --- Close group --- */}
       {repoPath && (
-        <ContextMenuItemPane label="Reveal in Finder" shortcut="⌥⌘R" onClick={handleRevealInFinder} />
+        <ContextMenuItemPane label="Reveal in File Manager" onClick={handleReveal} />
       )}
 
       {/* --- Close group --- */}
@@ -437,7 +446,7 @@ function TabPillContextMenu({
         <div className="my-1 border-t border-border" role="separator" />
       )}
 
-      {/* --- Separator --- */}
+      <ContextMenuItemPane label="Open in new window" onClick={popOut} />
       {onSplit && (
         <ContextMenuItemPane label="Split Right" shortcut="⌘\\" onClick={onSplit} />
       )}
@@ -480,7 +489,7 @@ function ContextMenuItemPane({
   );
 }
 
-function Router(props: { repo: OpenRepo; tab: EditorTab }) {
+export function Router(props: { repo: OpenRepo; tab: EditorTab }) {
   const [details, setDetails] = useState(false);
   const { repo, tab } = props;
   const pointer = tab.entry.kind === "pointer" || tab.entry.kind === "lfs";
@@ -520,6 +529,7 @@ function PreviewBody({ repo, tab }: { repo: OpenRepo; tab: EditorTab }) {
   const canEdit = capabilities.canEdit && tab.rev === null;
 
   if (kind === "pointer") return <FileInspector repo={repo} path={tab.path} rev={tab.rev} />;
+  if (kind === "card-editor" && window.crabPane) return <TextBody repo={repo} tab={tab} />;
   if (kind === "card-editor") return <CardEditorView repo={repo} path={tab.path} />;
   if (kind === "text" || kind === "binary" || kind === "html") return <TextBody repo={repo} tab={tab} />;
   if (kind === "video" || kind === "audio") return <MediaView {...common} kind={kind} />;

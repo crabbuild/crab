@@ -8,7 +8,7 @@ import {
   proposedBranch,
   useCommitTarget,
 } from "./commit";
-import { CodeEditor } from "./code-editor";
+import { CodeEditor, focusFileEditor } from "./code-editor";
 import { DialogTrigger } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Link } from "@/components/navigation/link";
@@ -239,7 +239,7 @@ export function CreateFile({
               placeholder="Name your file…"
               value={name}
               required
-              autoFocus
+              ref={focusFileEditor}
               onChange={(event) => setName(event.target.value)}
             />
             <span className="inline-file-branch">

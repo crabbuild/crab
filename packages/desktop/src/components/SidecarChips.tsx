@@ -82,7 +82,7 @@ function SidecarChip({ state, onRefresh }: { state: SidecarState; onRefresh: () 
 
   const handleOpen = () => {
     if (state.url) {
-      window.open(state.url, "_blank", "noopener,noreferrer");
+      void window.crab.openUrl(state.url);
     }
   };
 
@@ -232,7 +232,7 @@ function SidecarCard({
 
   const handleOpen = () => {
     if (state?.url) {
-      window.open(state.url, "_blank", "noopener,noreferrer");
+      void window.crab.openUrl(state.url);
     }
   };
 

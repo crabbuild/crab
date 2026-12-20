@@ -153,6 +153,28 @@ async function fixture(page: Page, kind: "copy" | "update") {
   }
   return { state, start };
 }
+
+test("closing Sync fork keeps a newly opened recovery panel active", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { start } = await fixture(page, "update");
+  await start();
+  await page.clock.pauseAt(
+    await page.evaluate(() => new Date(Date.now() + 100).toISOString()),
+  );
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Sync fork" })).toHaveCount(0);
+  const recovery = await openRecovery(page, "Saved fork submission");
+  const retry = recovery.getByRole("button", {
+    name: "Retry saved fork submission",
+  });
+  await retry.focus();
+  await expect(retry).toBeFocused();
+  await page.clock.runFor(1);
+  await expect(retry).toBeFocused();
+});
+
 for (const kind of ["copy", "update"] as const) {
   test(`lost ${kind} reply recovers exact source and bytes after reload and changed refs`, async ({
     page,

@@ -353,12 +353,11 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
     }
     {
         use tower::ServiceExt as _;
-        let _busy = h
-            .server
-            .transfer_admission
-            .local
-            .acquire_many(4)
-            .await
+        // Discovery gates the body read. Transfer permits only apply once a
+        // complete command has been decoded as a fetch.
+        let discovery = &h.server.git_discovery;
+        let _busy = discovery
+            .try_acquire_many(discovery.available_permits() as u32)
             .unwrap();
         let authorization = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,
@@ -381,7 +380,7 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
             ))
             .unwrap();
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            crate::transfer_admission::INTERACTIVE_WAIT + Duration::from_secs(1),
             router(Arc::clone(&h.server)).oneshot(request),
         )
         .await

@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
-import platform
 import shutil
 import socket
 import subprocess
@@ -25,13 +24,15 @@ def main() -> None:
     git, aws, node = (shutil.which(name) for name in ("git", "aws", "node"))
     if not all((git, aws, node)):
         raise RuntimeError("Git, AWS CLI, and Node 22 are required")
-    if os.name == "nt":
-        default_executable = DESKTOP / "release/native-shell/win-x64/Crab.exe"
-    elif sys.platform == "linux":
-        default_executable = DESKTOP / "release/native-shell/linux-x64/Crab"
+    if override := os.environ.get("CRAB_PACKAGED_APP"):
+        executable = Path(override)
     else:
-        default_executable = DESKTOP / "release/native-shell" / ("mac-arm64" if platform.machine() == "arm64" else "mac-x64") / "Crab.app/Contents/MacOS/Crab"
-    executable = Path(os.environ.get("CRAB_PACKAGED_APP", str(default_executable)))
+        # Match native-shell/package.mjs even when Node runs under translation.
+        arch = subprocess.check_output([node, "-p", "process.arch"], text=True).strip()
+        platform = {"darwin": "mac", "linux": "linux", "win32": "win"}[sys.platform]
+        bundle = DESKTOP / "release/native-shell" / f"{platform}-{arch}"
+        binary = {"mac": "Crab.app/Contents/MacOS/Crab", "linux": "Crab", "win": "Crab.exe"}[platform]
+        executable = bundle / binary
     resources = executable.parents[1] / "Resources" if sys.platform == "darwin" else executable.parent / "resources"
     crab = resources / "agent" / ("crab.exe" if os.name == "nt" else "crab")
     parent, prefix, _ = fixture.rustfs_work_location(target / "desktop-proof")

@@ -167,7 +167,9 @@ export function RepositoryTree({
   });
   const searchResults =
     searchState.query === normalizedQuery ? searchState.items : [];
-  useLayoutEffect(() => {
+  // TreePortal attaches the retained tree in its parent layout effect.
+  // Focusing a detached input when the shortcut reopens the tree is a no-op.
+  useEffect(() => {
     if (focusRequest > 0) searchInput.current?.focus();
   }, [focusRequest]);
   useEffect(() => {

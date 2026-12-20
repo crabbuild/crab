@@ -866,7 +866,7 @@ function ChecksTab({ checks }: { checks: import("../ipc").CiCheck[] }) {
                 variant="ghost"
                 size="compact"
                 type="button"
-                onClick={() => window.open(check.url!, "_blank", "noopener")}
+                onClick={() => void window.crab.openUrl(check.url!)}
                 className="text-[10px] text-primary hover:underline"
               >
                 Details

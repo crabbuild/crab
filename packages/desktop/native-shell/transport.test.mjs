@@ -7,13 +7,19 @@ import test from "node:test";
 import WebSocket from "ws";
 import { serve } from "./transport.mjs";
 
-async function fixture(t) {
+const invoke = async (ws, channel, ...args) => {
+  ws.send(JSON.stringify({ id: 1, channel, args }));
+  return JSON.parse((await once(ws, "message"))[0].toString());
+};
+
+async function fixture(t, rpc) {
   const directory = mkdtempSync(path.join(tmpdir(), "desktop-transport-"));
   writeFileSync(path.join(directory, "index.html"), "<head><script>init()</script></head>");
   const server = await serve({
     directory,
     profile: directory,
     invoke(channel, args) {
+      if (channel === "crab:rpc" && rpc) return rpc(...args);
       if (channel === "echo") return args.map(v => typeof v);
       throw new Error("unregistered");
     },
@@ -87,4 +93,69 @@ test("reload rotates the launch URL and revokes the prior bridge", async t => {
   await assert.rejects(once(connect(), "open"));
   await once(connect(origin, next), "open");
   assert.equal((await fetch(origin + "/" + next)).status, 404);
+});
+
+test("closing a detached terminal leaves its owner live and preserves the main profile", async t => {
+  const { server, origin, connect, directory } = await fixture(t);
+  await fetch(server.url);
+  const main = connect();
+  await once(main, "open");
+  await invoke(main, "native:settings", { theme: "light" });
+  const { value: key } = await invoke(main, "native:detach", { kind: "terminal", id: "test" }, {});
+  const url = origin + "/" + key;
+  const html = await (await fetch(url)).text();
+  assert.match(html, /data-pane="[A-Za-z0-9+/=]+"/);
+  assert.equal(html.includes(server.url), false);
+  assert.equal((await fetch(url)).status, 404);
+  server.send("crab:term-data", { id: "other", data: "other" });
+  server.send("crab:term-data", { id: "test", data: "before" });
+  const child = connect(origin, key);
+  await once(child, "open");
+  await assert.rejects(once(connect(origin, key), "open"));
+  assert.equal((await invoke(child, "native:ready")).value, "before");
+  assert.match((await invoke(child, "native:settings", { theme: "dark" })).error, /workspace/);
+  assert.match((await invoke(child, "crab:term-write", "other", "text")).error, /workspace/);
+  const live = once(child, "message");
+  server.send("crab:term-data", { id: "test", data: "after" });
+  assert.equal(JSON.parse((await live)[0].toString()).args[0].data, "after");
+  child.close();
+  await once(child, "close");
+  assert.deepEqual((await invoke(main, "echo", 42)).value, ["number"]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(directory, "renderer.json"), "utf8")), { theme: "light" });
+});
+
+test("closing a preview releases owned handles including late replies", async t => {
+  const closed = [];
+  let complete;
+  const started = Promise.withResolvers();
+  const { server, origin, connect } = await fixture(t, (method, params) => {
+    if (method === "file_open") return { ok: true, value: { file_id: "file" } };
+    if (method === "media_open") {
+      started.resolve();
+      return new Promise(resolve => { complete = resolve; });
+    }
+    closed.push([method, params]);
+    return { ok: true };
+  });
+  await fetch(server.url);
+  const main = connect();
+  await once(main, "open");
+  const repo = { repo_id: "repo", native_session_id: "session" };
+  const { value: key } = await invoke(main, "native:detach", { kind: "file", repo }, {});
+  await fetch(origin + "/" + key);
+  const child = connect(origin, key);
+  await once(child, "open");
+  assert.match((await invoke(child, "crab:rpc", "file_close", { ...repo, file_id: "other" })).error, /workspace/);
+  await invoke(child, "crab:rpc", "file_open", repo);
+  child.send(JSON.stringify({ id: 2, channel: "crab:rpc", args: ["media_open", { ...repo, op_id: "read" }] }));
+  await started.promise;
+  child.close();
+  await once(child, "close");
+  complete({ ok: true, value: { media_id: "media" } });
+  await t.waitFor(() => closed.length === 3);
+  assert.deepEqual(closed, [
+    ["file_close", { ...repo, file_id: "file" }],
+    ["rpc/cancel", { ...repo, op_id: "read" }],
+    ["media_close", { media_id: "media" }],
+  ]);
 });

@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ContextMenu,type MenuItemDef } from "../components/ContextMenu";
 import { ViewToolbar,type ToolbarAction } from "../components/ViewToolbar";
 import { WorktreeRemoveConfirmDialog } from "../components/WorktreeRemoveConfirmDialog";
+import { launchAction } from "../hooks/useDesktopLauncher";
 import { getWatchPath, useFileWatcher } from "../hooks/useFileWatcher";
 import { useRepoCapabilities } from "../hooks/useRepoCapabilities";
 import { useSessionScroll } from "../hooks/useSessionScroll";
@@ -750,6 +751,13 @@ function WorktreeViewInner({
               <Plus size={12} /> Add Worktree
             </Button>
           </div>
+        )}
+
+        {!dialogMode && !repo.is_remote && capabilities.canWorktree && (
+          <Button variant="outline" size="compact" className="mt-1 w-full text-xs"
+            disabled={busy} onClick={() => launchAction("worktree")}>
+            <Terminal size={13} /> New worktree with agent
+          </Button>
         )}
 
         {/* Context menu — uses the reusable ContextMenu component */}

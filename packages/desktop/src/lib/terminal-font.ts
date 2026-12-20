@@ -205,12 +205,32 @@ export function saveFontConfig(config: FontConfig): void {
   localStorage.setItem(LS_FONT_KEY, JSON.stringify(config));
 }
 
+const spacedTerminals = new WeakSet<Terminal>();
+
 export function applyFontConfig(terminal: Terminal, config: FontConfig): void {
   terminal.options.fontFamily = buildFontFamily(config.fontFamily);
   terminal.options.fontSize = config.fontSize;
   terminal.options.lineHeight = config.lineHeight;
   terminal.options.fontWeight = config.fontWeight;
   terminal.options.fontWeightBold = config.fontWeightBold;
+
+  const renderer = terminal.renderer;
+  if (renderer && (config.letterSpacing || spacedTerminals.has(terminal))) {
+    // Ghostty 0.3.9 exposes the renderer but no spacing option. Update the
+    // same cell metrics used by FitAddon, selection and both drawing backends.
+    renderer.remeasureFont();
+    const metrics = renderer["metrics"];
+    const dpr = window.devicePixelRatio || 1;
+    metrics.width = Math.max(1, Math.round((metrics.width + config.letterSpacing) * dpr) / dpr);
+    if (config.letterSpacing) {
+      spacedTerminals.add(terminal);
+      renderer["fontChanged"]();
+    } else {
+      spacedTerminals.delete(terminal);
+    }
+    renderer.resize(terminal.cols, terminal.rows);
+    renderer.onNeedsFrame?.();
+  }
 
   // CSS font-feature-settings for ligature control.
   const el = terminal.element;

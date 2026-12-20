@@ -1,5 +1,9 @@
 import * as React from "react";
-import { OverlayVisibility, useOverlayState } from "./use-overlay-state";
+import {
+  OverlayVisibility,
+  preserveOutsideFocus,
+  useOverlayState,
+} from "./use-overlay-state";
 import { OverlayContainer } from "./overlay-container";
 import { cn } from "@/lib/utils";
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
@@ -68,18 +72,7 @@ function DropdownMenuContent({
         {...props}
         onCloseAutoFocus={(event) => {
           onCloseAutoFocus?.(event);
-          const scope = event.target;
-          if (!(scope instanceof HTMLElement)) return;
-          const active = scope.ownerDocument.activeElement;
-          // Radix restores focus on a deferred unmount turn. A newer deliberate
-          // focus outside the menu must keep subsequent typing in that field.
-          if (
-            active &&
-            active !== scope.ownerDocument.body &&
-            active.isConnected &&
-            !scope.contains(active)
-          )
-            event.preventDefault();
+          preserveOutsideFocus(event);
         }}
       />
     </DropdownMenuPortal>

@@ -14,6 +14,7 @@ import {
   type CommentsByLine,
   type DiffComment,
 } from "../components/CommentGutter";
+import { DatasetDiff } from "../components/DatasetDiff";
 import { LargeFileDiffView } from "../components/LargeFileDiffView";
 import { NotebookDiffView } from "../components/NotebookDiffView";
 import { PatchMinimap } from "../components/PatchMinimap";
@@ -128,6 +129,10 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
     setRefreshKey((k) => k + 1);
   }, []);
 
+  const before: DiffVersion = base ? { kind: "revision", rev: base }
+        : head ? { kind: "empty" } : comparison === "unstaged" ? { kind: "index" } : { kind: "revision", rev: "HEAD" };
+  const after: DiffVersion = head ? { kind: "revision", rev: head } : comparison === "staged" ? { kind: "index" } : { kind: "working" };
+
   useEffect(() => {
     let cancelFn: (() => void) | null = null;
     let cancelled = false;
@@ -139,9 +144,6 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
     cancelRef.current = () => { cancelled = true; cancelFn?.(); setStopped(true); };
 
     const attempt = async () => {
-      const before: DiffVersion = base ? { kind: "revision", rev: base }
-        : head ? { kind: "empty" } : comparison === "unstaged" ? { kind: "index" } : { kind: "revision", rev: "HEAD" };
-      const after: DiffVersion = head ? { kind: "revision", rev: head } : comparison === "staged" ? { kind: "index" } : { kind: "working" };
       const { promise, cancel } = fileDiffCancellable(repo.repo_id, path, { native_session_id, before, after });
       cancelFn = cancel;
       try {
@@ -182,6 +184,7 @@ export function DiffView({ repo, path, base, head, commentsByLine, onAddComment 
       />
       <div className="flex min-h-0 flex-1">
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
+          <DatasetDiff key={refreshKey} repo={repo} path={path} before={before} after={after} />
           {err && (
             <div role="alert" className="m-4 rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
               {err}

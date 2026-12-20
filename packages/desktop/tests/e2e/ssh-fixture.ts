@@ -4,12 +4,15 @@ import { once } from "node:events";
 import { mkdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { IPty } from "node-pty";
+import { terminalPty } from "../fixtures/ssh-terminal-server";
 import { Server, utils, type Connection } from "ssh2";
 
 export async function sshFixture(base: string, environment: NodeJS.ProcessEnv) {
   const homePath = path.join(base, "remote 'home'"); mkdirSync(homePath);
   const home = realpathSync(homePath);
-  const env = { ...environment, HOME: home };
+  const env = { ...environment, HOME: home, SHELL: "/bin/sh", TMUX_TMPDIR: base, TERM: "xterm-256color" };
+  const ptys = new Set<IPty>();
   const keys = () => generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "pkcs1", format: "pem" } });
   const host = keys(), auth = keys();
   const hostKey = utils.parseKey(host.privateKey), authKey = utils.parseKey(auth.privateKey);
@@ -38,9 +41,12 @@ export async function sshFixture(base: string, environment: NodeJS.ProcessEnv) {
     });
     connection.on("ready", () => connection.on("session", accept => {
       const session = accept();
+      const attach = terminalPty(session, home, env, ptys);
       session.on("exec", (accept, reject, request) => {
-        if (request.command !== "uname -s && uname -m" && request.command !== "echo ok" && !request.command.includes(path.dirname(home))) { reject(); return; }
+        const terminal = /^tmux -L crab-desktop -f \/dev\/null attach-session -d -t '=crab-[0-9a-f-]{36}'$/.test(request.command);
+        if (!terminal && request.command !== "uname -s && uname -m" && request.command !== "echo ok" && !request.command.includes(path.dirname(home))) { reject(); return; }
         const stream = accept();
+        if (attach(stream, request.command)) return;
         const child = spawn("/bin/sh", ["-c", request.command], { cwd: home, env, stdio: "pipe" });
         commands.add(child);
         child.on("error", error => failures.push(error));
@@ -152,6 +158,7 @@ export async function sshFixture(base: string, environment: NodeJS.ProcessEnv) {
     dropConnections() { connections.forEach(connection => connection.end()); },
     async close() {
       connections.forEach(connection => connection.end());
+      for (const pty of ptys) pty.kill();
       await Promise.all([...commands].map(child => { const exited = once(child, "close"); child.stdin.end(); return exited; }));
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       if (failures.length) throw new AggregateError(failures, "SSH fixture failures");

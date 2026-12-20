@@ -8,6 +8,21 @@ import {
 
 export const OverlayVisibility = createContext(true);
 
+export function preserveOutsideFocus(event: Event) {
+  const scope = event.target;
+  if (!(scope instanceof HTMLElement)) return;
+  // Radix defers focus restoration until after unmount. Keep focus if the
+  // user has already moved to another control while the overlay closed.
+  const active = scope.ownerDocument.activeElement;
+  if (
+    active &&
+    active !== scope.ownerDocument.body &&
+    active.isConnected &&
+    !scope.contains(active)
+  )
+    event.preventDefault();
+}
+
 type Options = {
   open?: boolean;
   defaultOpen?: boolean;

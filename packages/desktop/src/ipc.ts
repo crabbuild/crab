@@ -4,6 +4,7 @@ import type { DeployProgress } from "../services/ssh-deployer";
 import type { KnownHost } from "../services/ssh-known-hosts";
 import { parseRepoId } from "../services/ssh-types";
 import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../services/storage-connection-types";
+import type { GitPreview, Checkpoint } from "../services/git-workspace";
 import { requestConfirmation, requestPrompt } from "./lib/application-dialogs";
 export type { ProgressTransfer } from "../services/file-transfers";
 // Typed wrapper around the `window.crab` bridge exposed by
@@ -654,7 +655,11 @@ export interface LspInstallProgress {
 declare global {
   interface Window {
     nsh?: { postMessage(message: string): void };
+    crabPauseHydration?: boolean;
+    crabPane?: import("./lib/detach").Pane;
     crab: {
+      detach: (view: import("./lib/detach").Pane) => Promise<void>;
+      paneReady: () => Promise<string>;
       updater: {
         state: () => Promise<import("../services/updater").UpdateState>;
         check: () => Promise<void>;
@@ -730,7 +735,7 @@ declare global {
       termPoolHint: (cwd: string) => Promise<void>;
       termSaveState: (state: { persistenceKey: string; layout: unknown; scrollbackData: Record<string, string> }) => Promise<{ success: boolean; error?: string }>;
       termRestoreState: (persistenceKey: string) => Promise<{ layout: unknown | null; scrollbackData: Record<string, string> }>;
-      termNotify: (req: { title: string; body: string; icon: "success" | "error"; terminalId: string; tabIndex: number }) => Promise<void>;
+      termNotify: (req: { title: string; body: string; terminalId: string }) => void;
       termLogPath: (sessionId: string) => Promise<{ path: string; exists: boolean; sizeBytes: number }>;
       termLogRead: (sessionId: string) => Promise<{ content: string | null; error: string | null }>;
       termLogList: () => Promise<Array<{ sessionId: string; path: string; sizeBytes: number; mtimeMs: number }>>;
@@ -786,7 +791,6 @@ declare global {
       // Subscribe to live PTY mode updates pushed from the main process.
       onPtyMode: (listener: (mode: { daemonReady: boolean; breakerOpen: boolean; configuredMode: "auto" | "daemon" | "in-process" }) => void) => () => void;
       onTermLogError: (listener: (evt: { sessionId: string; error: string }) => void) => () => void;
-      onTermActivateTab: (listener: (evt: { terminalId: string; tabIndex: number }) => void) => () => void;
       onTermData: (listener: (evt: { id: string; data: string }) => void) => () => void;
       onTermExit: (listener: (evt: { id: string; exitCode: number }) => void) => () => void;
       onTermSaveRequest: (listener: () => Promise<void>) => () => void;
@@ -833,6 +837,9 @@ declare global {
       ssh: {
         onStatusChanged: (listener: (event: { profileId: string; status: string; error?: string }) => void) => () => void;
         openTerminal: (profileId: string, cols: number, rows: number, cwd?: string, resumeId?: string, ownerPath?: string) => Promise<{ terminalId: string }>;
+        terminalWrite: (terminalId: string, data: string) => Promise<void>;
+        onTerminalData: (listener: (event: { terminalId: string; data: string }) => void) => () => void;
+        onTerminalClosed: (listener: (event: { terminalId: string }) => void) => () => void;
         detachTerminal: (terminalId: string) => Promise<void>;
         listProfiles: () => Promise<import("../services/ssh-manager").SshProfile[]>;
         saveProfile: (profile: Partial<import("../services/ssh-manager").SshProfile> & { host: string; username: string; password?: string }) => Promise<import("../services/ssh-manager").SshProfile>;
@@ -899,15 +906,8 @@ declare global {
         onDiscovered: (listener: (payload: { profileId: string; rootPath: string; repos: Array<{ absolute_path: string; relative_path: string; name: string }> }) => void) => () => void;
         onStatusUpdate: (listener: (payload: { profileId: string; statuses: Array<{ relative_path: string; branch: string | null; dirty_count: number; ahead: number | null; behind: number | null; error: string | null }>; poll_timestamp: number }) => void) => () => void;
       };
-      // VFS mount operations
-      mount: {
-        list: () => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        mount: (params: { repo: string; mountpoint: string; ref?: string; readOnly?: boolean }) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        unmount: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        status: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        refresh: (mountpoint: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-        switch: (mountpoint: string, ref: string) => Promise<{ ok: boolean; error?: string; errorCode?: string; data?: unknown }>;
-      };
+      mounts: (repoId: string, command: import("../services/mount-ipc").MountCommand) =>
+        Promise<import("../services/mount-ipc").MountEntry[]>;
     };
   }
 }
@@ -1105,7 +1105,30 @@ export function nextJobId(op: string): string {
   return `${op}-${crypto.randomUUID()}`;
 }
 
+async function reviewGit<T>(method: "git_checkout" | "git_push_branch" | "git_push_remote" | "crab_push_structured", repo_id: string,
+  target: string, options: { job_id?: string; remote?: string; detach?: boolean; force?: boolean; force_with_lease?: boolean; set_upstream?: boolean }) {
+  const checkout = method === "git_checkout";
+  const publish = method === "crab_push_structured";
+  const args = checkout ? { ref_name: target } : publish ? {} : { branch: target };
+  const payload = { repo_id, ...args, ...options };
+  // Local refs belong to the machine running Git. Never inspect a same-named
+  // local path for an SSH checkout.
+  if (parseRepoId(repo_id)) return call<T>(method, payload);
+  const kind = checkout ? "checkout" : publish ? "publish" : "push";
+  const preview = await call<GitPreview & { session: string }>("workspace_preview", { repo_id, target, kind, remote: options.remote });
+  const action = checkout ? "Check out" : options.force || options.force_with_lease ? "Force push to" : "Push to";
+  if (!await requestConfirmation(action + " " + preview.target + "?", preview)) {
+    throw Object.assign(new Error("Operation cancelled"), { code: OP_CANCELLED_RPC_CODE });
+  }
+  return call<T>(method, { ...payload, native_session_id: preview.session, preview: { tip: preview.tip, base: preview.base, target: preview.target } });
+}
+
 export const rpc = {
+  checkpoint: (repo_id: string, agent = false) => call<void>("workspace_checkpoint", { repo_id, agent }),
+  recovery: (repo_id: string) => call<Checkpoint[]>("workspace_recovery", { repo_id }),
+  compareRecovery: (repo_id: string, ref: string, other?: string) =>
+    call<Array<{ status: string; path: string }>>("workspace_compare", { repo_id, ref, other }),
+  restoreRecovery: (repo_id: string, ref: string, path: string) => call<void>("workspace_restore", { repo_id, ref, path }),
   fileTransferHistory: () => call<FileTransferActivity>("activity_file_transfers", {}),
   fileTransferSources: (jobId: string, start: number, limit: number) => call<FileTransferSource[]>("activity_file_sources", { job_id: jobId, start, limit }),
   recoverFileTransferHistory: () => call<FileTransferActivity>("activity_file_transfers_recover", {}),
@@ -1463,7 +1486,7 @@ export const rpc = {
   // ---- Git write actions ----
 
   gitCheckout: (repo_id: string, target: string, opts: { detach?: boolean } = {}) =>
-    call<{ ref_name: string; detached: boolean }>("git_checkout", { repo_id, ref_name: target, ...opts }),
+    reviewGit<{ ref_name: string; detached: boolean }>("git_checkout", repo_id, target, opts),
 
   gitBranchCreate: (repo_id: string, name: string, opts: { start_point?: string; track?: boolean } = {}) =>
     call<{ status: number; stdout: string; stderr: string }>("git_branch_create", { repo_id, name, ...opts }),
@@ -1511,7 +1534,7 @@ export const rpc = {
     call<{ status: number; stdout: string; stderr: string }>("git_pull_branch", { repo_id, branch, ...opts }),
 
   gitPushBranch: (repo_id: string, branch: string, opts: { remote?: string; set_upstream?: boolean } = {}) =>
-    call<{ status: number; stdout: string; stderr: string }>("git_push_branch", { repo_id, branch, ...opts }),
+    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_branch", repo_id, branch, opts),
 
   gitFetchAll: (repo_id: string) =>
     call<{ status: number; stdout: string; stderr: string }>("git_fetch_all", { repo_id }),
@@ -1524,7 +1547,7 @@ export const rpc = {
     branch: string,
     opts: { force?: boolean; force_with_lease?: boolean; set_upstream?: boolean } = {},
   ) =>
-    call<{ status: number; stdout: string; stderr: string }>("git_push_remote", { repo_id, branch, ...opts }),
+    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_remote", repo_id, branch, opts),
 
   gitCommit: (
     repo_id: string,
@@ -1787,9 +1810,8 @@ export const rpc = {
     repo_id: string,
     opts: { remote?: string; force?: boolean; job_id?: string } = {},
   ) =>
-    call<{ status: number; job_id: string; summary: PushFlowSummary | null }>(
-      "crab_push_structured",
-      { repo_id, job_id: crypto.randomUUID(), ...opts },
+    reviewGit<{ status: number; job_id: string; summary: PushFlowSummary | null }>(
+      "crab_push_structured", repo_id, "HEAD", { job_id: crypto.randomUUID(), ...opts },
     ),
 
   stagingStats: (repo_id: string) =>

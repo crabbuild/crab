@@ -513,14 +513,13 @@ async fn scrub_cycle(
                             && server.repositories.by_id(repository.id).is_some_and(|current| {
                                 Arc::ptr_eq(&current, &repository)
                             })
-                        {
-                            if let Err(error) = billing.observe_native_storage(
+                            && let Err(error) = billing.observe_native_storage(
                                 &target,
                                 repository.identity.placement_generation(),
                                 &sample,
-                            ).await {
-                                tracing::warn!(repository_id = %repository.id, %error, "Native storage observation deferred");
-                            }
+                            ).await
+                        {
+                            tracing::warn!(repository_id = %repository.id, %error, "Native storage observation deferred");
                         }
                     }
                     Err(Error::Cancelled | Error::Superseded) => {}

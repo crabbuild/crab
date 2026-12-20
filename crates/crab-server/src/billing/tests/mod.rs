@@ -333,7 +333,7 @@ async fn exercise_retired_payloads(
     .await
     .unwrap();
     let capture_head =
-        layout.capsule_source_head_path(&blake3::hash(b"refs/heads/main").to_hex().to_string());
+        layout.capsule_source_head_path(blake3::hash(b"refs/heads/main").to_hex().as_ref());
     let checkpoint = async |label: &'static str| {
         let view = open_view(layout, limits).await.unwrap();
         let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(

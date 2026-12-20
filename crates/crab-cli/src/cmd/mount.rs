@@ -314,19 +314,15 @@ fn tempdir_outside_repo_ancestors() -> tempfile::TempDir {
 
 /// Check whether `path` is inside a git or crab working tree.
 ///
-/// Walks up parent directories from `path` looking for `.git/` or `.crab/`.
-/// Returns `true` if either marker directory is found, indicating the
-/// mountpoint would be nested inside an existing repository.
+/// The user's global `.crab` stores profiles and daemon state. It protects
+/// its own subtree without making every folder under HOME a repository.
 pub fn is_inside_git_repo(path: &Path) -> bool {
-    let mut current = path.to_path_buf();
-    loop {
-        if current.join(".git").exists() || current.join(".crab").exists() {
-            return true;
-        }
-        if !current.pop() {
-            return false;
-        }
-    }
+    let home = std::env::home_dir().and_then(|dir| dir.canonicalize().ok());
+    path.ancestors().any(|dir| {
+        dir.join(".git").exists()
+            || (dir.join(".crab").exists()
+                && (Some(dir) != home.as_deref() || path.starts_with(dir.join(".crab"))))
+    })
 }
 
 // ---------------------------------------------------------------------------

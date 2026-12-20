@@ -53,7 +53,10 @@ async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
         )
     };
     assert!(matches!(
-        send(Action::Submit(plan.clone())).await.unwrap().output,
+        send(Action::Submit(Box::new(plan.clone())))
+            .await
+            .unwrap()
+            .output,
         Outcome::Accepted
     ));
     let lease = Uuid::now_v7();

@@ -12,6 +12,7 @@ import { StatusBarToolbar } from "./StatusBarToolbar";
 import { TaskListPopover } from "./TaskListPopover";
 
 interface Props {
+  controls?: React.ReactNode;
   storageSnapshot: boolean;
   summary: HydrationSummary | null;
   loading: boolean;
@@ -47,7 +48,7 @@ interface Props {
  * wants a subset hydrated — that's addressed by the per-subtree
  * Hydrate action and the dataset preset we ship in Pass B.
  */
-export function StatusBar({ storageSnapshot, summary, loading, error, onRefresh, onOpenStorageConfig, onNavigateFile, onNavigateCommit, syncToolbar, onCommandExecuted }: Props) {
+export function StatusBar({ controls, storageSnapshot, summary, loading, error, onRefresh, onOpenStorageConfig, onNavigateFile, onNavigateCommit, syncToolbar, onCommandExecuted }: Props) {
   return (
     <div className="flex h-7 shrink-0 items-center justify-between border-t border-border bg-card px-3 text-[11px] text-muted-foreground">
       <div className="flex items-center gap-4">
@@ -76,6 +77,7 @@ export function StatusBar({ storageSnapshot, summary, loading, error, onRefresh,
         )}
       </div>
       <div className="flex items-center gap-3">
+        {controls}
         {syncToolbar && (
           <StatusBarToolbar
             repoId={syncToolbar.repoId}

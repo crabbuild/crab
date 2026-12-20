@@ -31,6 +31,7 @@ import type { DetectedAgent } from "../../services/terminal-agent-command";
 import { publishToast } from "../lib/toasts";
 import {
   createPresetManager,
+  preparePreset,
   availableAgentPresets,
   type StartupCommand,
   type SubOption,
@@ -122,11 +123,7 @@ export function TerminalPresetMenu({
   async function launch(command: StartupCommand, value?: string) {
     setOpen(false);
     try {
-      if (!command.agentType) { onSelect(command); return; }
-      const args = command.command.trim().split(/\s+/).slice(1);
-      if (value !== undefined) args.push(value);
-      const prepared = await window.crab.termAgentCommand(command.agentType, args);
-      onSelect({ ...command, command: prepared.command, env: { ...command.env, ...prepared.env } });
+      onSelect(await preparePreset(command, value));
     } catch (error) {
       publishToast({ kind: "error", title: "Cannot launch agent CLI", body: error instanceof Error ? error.message : String(error) });
     }

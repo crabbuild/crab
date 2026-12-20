@@ -62,3 +62,17 @@ fn root_is_inside() {
 
     assert!(is_inside_git_repo(tmp.path()));
 }
+
+#[cfg(unix)]
+#[test]
+fn global_profile_protects_its_own_subtree_only() {
+    let tmp = tempdir_outside_repo_ancestors();
+    let home = tmp.path().canonicalize().unwrap();
+    let _guard = set_test_home(&home);
+    let profile = home.join(".crab/desktop");
+    std::fs::create_dir_all(&profile).unwrap();
+    assert!(is_inside_git_repo(&profile));
+    assert!(!is_inside_git_repo(&home.join("Documents/view")));
+    std::fs::create_dir(home.join(".git")).unwrap();
+    assert!(is_inside_git_repo(&home.join("Documents/view")));
+}

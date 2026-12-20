@@ -20,6 +20,103 @@ Diagnostics** at the bottom of the rail for Health & Diagnostics.
 Branches and Worktrees keep separate sidebars and selections. Forge discovery
 probes Git network remotes only. Local, file and object-store URLs skip it.
 
+## Crab Mini and Quick Terminal
+
+Open **Crab Mini** from the title bar or tray. Type two or more characters
+to search loaded file paths, local branches and the latest 40 local commits.
+Use ↑/↓ and Enter to open a result. Pull, push and large hydration jobs ask for confirmation.
+
+Under **Settings → General**, enable global shortcuts to use **Cmd/Ctrl+Shift+Space**
+for Mini and **Ctrl+Alt+J** for Quick Terminal. The title bar remains available
+if the desktop environment reserves a shortcut or lacks a tray.
+
+Quick Terminal uses the current window and sessions. Toggle it again to
+restore the workspace or hide it if summoned from another app. SSH terminals
+require tmux on the remote host. Enable **Keep Crab in the tray** to keep the
+app and sessions running when closing the workspace. Use **Quit Crab** to exit.
+
+## Use a second window
+
+Drag a file, diff or terminal tab outside Crab. You can also right-click a file
+or diff tab and choose **Open in new window**, or use the arrow on a terminal
+tab. The original tab stays open.
+
+- File previews show saved content. Edit and save in the workspace.
+- Local and SSH terminals share the original session and its dimensions.
+  Commands entered in either window run in that session. Closing the second
+  window leaves the session running.
+- Open **Worktree changes** from the local status bar to review files beside
+  another checkout. Choose **Refresh changes** after editing.
+- In **Activity**, use the arrow to monitor transfers. Cancel or retry from
+  the main window.
+
+## Run CLI agents in parallel
+
+1. Open a local checkout and select **Git → Worktrees → New worktree with agent**.
+2. Name a new branch and select an installed CLI, a preset or a shell.
+3. Check the sibling path and choose **Create and launch**. Repeat from the
+   original checkout for another task. Large files stay as pointers.
+4. Switch sessions in Mini or the tray. Review edits in **Git → Changes**.
+   Stop the CLI and save any work before removing a checkout from **Worktrees**.
+
+Worktrees separate files and indexes but share Git history and user permissions.
+
+## Preview a push or checkout
+
+In a local repository, choose **Push** or **Checkout**. Review commits,
+changed paths, large objects, estimated Git bytes and pointer content before
+confirming. Checkout also checks for conflicts with local edits and compares
+the estimate with free disk space. Cancel leaves the checkout and remote alone.
+
+Estimates use local tracking refs. Fetch first for a current comparison.
+Missing objects, compression, cached content and deduplication can change the
+transfer size. The preview shows up to 20 commits and 100 paths and inspects
+up to 50,000 objects and 2,048 small blobs for pointers. If a reviewed ref moves, review again.
+
+## Recover tracked changes
+
+1. Open **Recovery** in the local status bar. Choose a checkpoint or select
+   **Save checkpoint** after the first commit.
+2. Compare it with the working tree or another checkpoint. **Preview in new
+   worktree** opens a detached sibling checkout with large files as pointers.
+3. **Restore file** replaces one working copy and leaves the index intact.
+   **Recover as branch** creates a branch at the saved commit.
+
+Crab retains the latest 30 checkpoints per worktree in local Git refs under
+`refs/worktree/crab-recovery/`. Desktop saves tracked changes before checkout,
+pull, merge, rebase, discard, restore and CLI preset launches. Deleting a
+branch saves its tip. Untracked files, unsaved editor buffers and commands
+typed directly into a shell are outside automatic recovery. A mirror push
+can include private refs. Review them before mirroring.
+
+## Keep files offline
+
+Open **Offline files** in the local status bar, pin files or folders and
+select **Save offline settings**. Check **Activity** for transfers. Pins apply
+to the active worktree and resume after wake or reconnection. Downloads pause
+on offline connections and when the OS reports a metered or constrained route.
+
+The budget covers hydrated content in this worktree. Zero means unlimited.
+When space is tight, raise the budget, unpin files or opt in to freeing space.
+Crab replaces the largest eligible unpinned files with pointers first and
+verifies content before replacement. Modified files are skipped. Unpinning
+alone does not delete local content.
+
+## Open committed files in another app
+
+1. Open a local checkout and select **On-demand mounts** in the status bar.
+2. Choose an empty folder outside a repository. On Windows, enter an unused
+   drive letter such as `Z:`. The bundled helper needs a system NFS client.
+3. Leave **Mount revision** at `HEAD` for the current branch, or enter a
+   branch name. Select **Mount read-only**, then **Reveal**.
+4. Open a file from that location. You should see the committed version
+   even when the working copy has edits. Reads can fetch remote content.
+5. Choose **Refresh** to pick up commits or **Switch ref** to view another
+   branch. Close files in other apps and choose **Unmount** when finished.
+
+The mount stays active after closing Desktop. Reopen **On-demand mounts**
+in the same repository to manage it. The working copy stays unchanged.
+
 ## Crab Server as a Git remote
 
 Desktop works in a local checkout. Open an existing folder or choose **Clone
@@ -91,6 +188,24 @@ or HEAD → Index. History compares a commit with its first parent; an initial
 commit compares with an empty tree. Selected comparisons keep their version
 selector through native recovery and refresh their content after the repository
 reopens.
+
+### Compare dataset metadata
+
+In Changes or commit history, select **Compare metadata** on a supported file.
+The table lists changed fields. A dash means the field is absent on that side.
+
+| Format | Compared fields |
+| --- | --- |
+| Parquet | Columns, types, nullability, order, row counts, writer and first row group statistics |
+| SafeTensors | Tensor names, shapes, types, parameter count and model metadata |
+| NumPy NPY and NPZ | Array names, shapes and types, plus NPY storage order |
+| JSON up to 1 MiB | Metadata fields by path |
+
+Metadata equality does not guarantee identical rows or weights. Use the
+[notebook comparison](#compare-notebooks) for cell changes. Comparing metadata
+can fetch remote ranges. Each side has a 128 MiB preview read budget and a
+4 MiB metadata limit. A storage provider can require a full object to verify
+a range. Cancel an active comparison to stop further reads.
 
 ### What if you type while a save is running?
 

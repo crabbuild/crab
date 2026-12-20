@@ -1,7 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod launcher;
+
 use std::env;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -10,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::desktop::{current_window, on_reopen};
 use nsh_core::element::desktop::{on_quit_request, quit, title_bar, window as app_window};
+use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -36,6 +40,47 @@ fn drag_edges(message: &str) -> Option<[u16; 4]> {
     (fields.next().is_none() && edges.is_sorted()).then_some(edges)
 }
 
+fn open_pane(message: &str) {
+    let (Some(page), Ok([key, title])) = (PAGE.get(), serde_json::from_str::<[String; 2]>(message))
+    else {
+        return;
+    };
+    // Only the service can issue a one-use pane on the existing loopback origin.
+    let Some((origin, _)) = page.rsplit_once('/') else {
+        return;
+    };
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let url = format!("{origin}/{key}");
+    nsh_core::element::desktop::open_window(
+        app_window()
+            .id(format!("pane-{key}"))
+            .title(title)
+            .default_size(size(px(920.), px(640.)))
+            .content(move || {
+                let pane = current_window();
+                web_view(url.clone())
+                    .allow_navigation(["127.0.0.1"])
+                    .incognito(true)
+                    .on_message(move |message: &str| {
+                        if message == "close" {
+                            pane.close();
+                        }
+                        if let Some(path) = message.strip_prefix("reveal:") {
+                            let answer = reveal_path(PathBuf::from(path));
+                            spawn(async move {
+                                if let Err(error) = answer.await {
+                                    eprintln!("Cannot reveal item: {error}");
+                                }
+                            });
+                        }
+                    })
+                    .flex_1()
+            }),
+    );
+}
+
 #[component]
 fn Desktop() -> impl IntoElement {
     let web = element_ref();
@@ -55,8 +100,41 @@ fn Desktop() -> impl IntoElement {
     app_window()
         .id("main")
         .attributes(attributes)
-        .on_close_press(move |_| request())
         .content(move || {
+            let window = current_window();
+            let launcher = launcher::Launcher::install(web, request);
+            let reopen = window.clone();
+            on_reopen(move || reopen.focus());
+            let target = window.clone();
+            spawn(async move {
+                loop {
+                    let id = next_notification_press().await;
+                    target.focus();
+                    // A system notification id is data, never executable script.
+                    let encoded = serde_json::Value::String(id);
+                    web.inject_java_script(format!(
+                        "window.dispatchEvent(new CustomEvent('crab:term-activate-tab',{{detail:{encoded}}}))"
+                    ));
+                }
+            });
+            let wake = std::cell::Cell::new(wake_count());
+            effect(move || {
+                let count = wake_count();
+                if wake.replace(count) != count {
+                    web.inject_java_script("window.dispatchEvent(new Event('crab:wake'))");
+                }
+            });
+            // Subscribe through Native Shell once the page can receive the initial route.
+            let loaded = signal(false);
+            effect(move || {
+                if loaded.get() {
+                    let route = network();
+                    let pause = !route.online() || route.expensive || route.constrained;
+                    web.inject_java_script(format!(
+                        "window.crabPauseHydration={pause};window.dispatchEvent(new Event('crab:network'))"
+                    ));
+                }
+            });
             let edges = signal([0u16; 4]);
             let drag = move |i: usize| {
                 view()
@@ -70,7 +148,6 @@ fn Desktop() -> impl IntoElement {
                     .h(px(TITLE_HEIGHT))
                     .window_drag(true)
             };
-            let loaded = signal(false);
             effect(move || {
                 if loaded.get() {
                     let area = title_bar();
@@ -91,8 +168,40 @@ fn Desktop() -> impl IntoElement {
                 })
                 .on_load(move |_: &WebNavigation| loaded.set(true))
                 .on_message(move |message: &str| {
+                    if let Some(payload) = message.strip_prefix("detach:") {
+                        open_pane(payload);
+                        return;
+                    }
                     if let Some(bounds) = drag_edges(message) {
                         edges.set(bounds);
+                        return;
+                    }
+                    if launcher.message(message) { return; }
+                    if message == "focus" {
+                        window.focus();
+                        return;
+                    }
+                    if let Some(path) = message.strip_prefix("reveal:") {
+                        let answer = reveal_path(PathBuf::from(path));
+                        spawn(async move {
+                            if let Err(error) = answer.await {
+                                eprintln!("Cannot reveal item: {error}");
+                                web.inject_java_script("window.dispatchEvent(new Event('crab:reveal-failed'))");
+                            }
+                        });
+                        return;
+                    }
+                    if let Some(payload) = message.strip_prefix("notify:") {
+                        if let Ok([id, title, body]) = serde_json::from_str::<[String; 3]>(payload) {
+                            spawn(async move {
+                                if request_notification_permission().await == NotificationPermission::Granted {
+                                    let notification = Notification::new(id, title, body).silent(true);
+                                    if !show_notification(notification).await {
+                                        eprintln!("Could not deliver terminal notification");
+                                    }
+                                }
+                            });
+                        }
                         return;
                     }
                     let install = message.starts_with("install:");
@@ -225,8 +334,20 @@ fn launch() -> io::Result<ExitCode> {
         .truncate(false)
         .write(true)
         .open(profile.join("instance.lock"))?;
-    lock.try_lock()
-        .map_err(|_| io::Error::other("This Crab profile is already open"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::Error(error)) => return Err(error),
+        Err(TryLockError::WouldBlock) => {
+            // Only the owner starts services. A persistent request also covers
+            // a second launch before the first WebView has connected.
+            match File::create_new(profile.join("activate")) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
 
     let mut service = Command::new(root.join(format!("node{}", env::consts::EXE_SUFFIX)))
         .arg(root.join("dist-services/main.cjs"))

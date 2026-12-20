@@ -38,15 +38,18 @@ class NativeRustfsTests(unittest.TestCase):
         self.assertEqual({args[args.index("--fixture-digest") + 1] for args in commands}, {digest.hexdigest()})
 
     def test_desktop_storage_smoke_uses_the_platform_bundle_and_owned_fixture(self):
-        for platform, system, bundle, cli in (
-            ("linux", "posix", "linux-unpacked/crab", "linux-unpacked/resources/agent/crab"),
-            ("darwin", "posix", "mac-arm64/Crab.app/Contents/MacOS/Crab", "mac-arm64/Crab.app/Contents/Resources/agent/crab"),
-            ("win32", "nt", "win-unpacked/Crab.exe", "win-unpacked/resources/agent/crab.exe"),
+        for platform, system, arch, bundle, binary, cli in (
+            ("linux", "posix", "x64", "linux-x64", "Crab", "resources/agent/crab"),
+            ("linux", "posix", "arm64", "linux-arm64", "Crab", "resources/agent/crab"),
+            ("darwin", "posix", "arm64", "mac-arm64/Crab.app/Contents", "MacOS/Crab", "Resources/agent/crab"),
+            ("darwin", "posix", "x64", "mac-x64/Crab.app/Contents", "MacOS/Crab", "Resources/agent/crab"),
+            ("win32", "nt", "x64", "win-x64", "Crab.exe", "resources/agent/crab.exe"),
         ):
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(platform=platform, arch=arch), tempfile.TemporaryDirectory() as directory:
                 target = Path(directory).resolve()
-                executable = DESKTOP.DESKTOP / "release" / bundle
-                crab = DESKTOP.DESKTOP / "release" / cli
+                output = DESKTOP.DESKTOP / "release/native-shell" / bundle
+                executable = output / binary
+                crab = output / cli
                 environment = {"AWS_ACCESS_KEY_ID": "fixture-access", "AWS_SECRET_ACCESS_KEY": "fixture-secret"}
                 fixture = SimpleNamespace(
                     install_rustfs=Mock(return_value=(target / "rustfs", "asset", "digest")),
@@ -69,9 +72,11 @@ class NativeRustfsTests(unittest.TestCase):
                         patch.object(DESKTOP.importlib.util, "spec_from_file_location", return_value=loader), \
                         patch.object(DESKTOP.importlib.util, "module_from_spec", side_effect=[fixture, identity]), \
                         patch.object(DESKTOP.shutil, "which", side_effect=lambda name: name), \
+                        patch.object(DESKTOP.subprocess, "check_output", return_value=arch + "\n") as node, \
                         patch.object(DESKTOP.subprocess, "Popen", return_value=server), \
                         patch.object(DESKTOP.subprocess, "run", return_value=result) as run:
                     DESKTOP.main()
+                node.assert_called_once_with(["node", "-p", "process.arch"], text=True)
                 self.assertEqual(fixture.fixture_environment.call_args.args[5], crab)
                 smoke = run.call_args
                 self.assertEqual(smoke.args[0], ["node", "scripts/smoke.mjs"])

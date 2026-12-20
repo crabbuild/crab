@@ -477,6 +477,7 @@ async fn distributed_reduction_only_accepts_independent_additive_rows() {
 async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
     use std::sync::atomic::{AtomicU8, Ordering};
     let parts = 3;
+    let names = ["t".to_owned(), "u".to_owned()];
     let rows = [
         [Some(-2), None, Some(1)],
         [Some(1), Some(1), None],
@@ -505,7 +506,6 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
             vec![(Some(-2), 4), (Some(1), 9), (Some(4), 1), (Some(5), 1)],
         ),
     ] {
-        let names = vec!["t".to_owned(), "u".to_owned()];
         let aliases = &names[..n];
         let make = async |i: usize| {
             let mut schemas = Vec::new();

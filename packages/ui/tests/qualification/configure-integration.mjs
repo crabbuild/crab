@@ -3,6 +3,7 @@ import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
+import { chooseSelectOption } from "../browser/select.ts";
 
 const [origin, endpoint, connectorTokenFile, ciTokenFile] =
   process.argv.slice(2);
@@ -80,7 +81,10 @@ try {
   for (const [provider, name, fields] of providers) {
     await page.getByRole("button", { name: "Add integration" }).click();
     const form = page.getByRole("form", { name: "Add integration" });
-    await form.getByLabel("Provider", { exact: true }).selectOption(provider);
+    await chooseSelectOption(
+      form.getByLabel("Provider", { exact: true }),
+      provider,
+    );
     await form.getByLabel("Check name").fill(name);
     for (const [label, value] of Object.entries(fields)) {
       await form.getByLabel(label, { exact: true }).fill(value);

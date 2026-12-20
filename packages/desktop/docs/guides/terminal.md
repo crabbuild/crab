@@ -151,10 +151,10 @@ Protects against dangerous paste operations:
 
 ### Notifications
 
-Desktop notifications for long-running commands:
-- Notifies when a command completes after the terminal loses focus
-- Configurable minimum duration threshold
-- Shows command name and exit code in notification
+With shell integration enabled, Crab can notify you when a background
+command finishes. The default threshold is 15 seconds. Allow notifications
+when the operating system prompts you. Click the notification to return
+to the open terminal tab and its repository.
 
 ### Bookmarks
 

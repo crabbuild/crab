@@ -16,6 +16,9 @@ start at the [agent request dispatcher](agent/src/main.rs).
 | --- | --- |
 | Browse, compare or run a notebook | [Workspace](docs/workspace.md) |
 | Clone, sync and hydrate | [Crab Server as a Git remote](docs/workspace.md#crab-server-as-a-git-remote) |
+| Detach a tab | [Second windows](docs/workspace.md#use-a-second-window) |
+| Compare dataset changes | [Dataset metadata](docs/workspace.md#compare-dataset-metadata) |
+| Mount a snapshot | [On-demand mounts](docs/workspace.md#open-committed-files-in-another-app) |
 | Launch a CLI agent | [Terminal](docs/workspace.md#terminal) |
 | Find Git sources and licenses | [Bundled Git](docs/native-build.md#bundled-git-and-licenses) |
 | Add storage credentials | [Storage connections](docs/storage-connections.md) |
@@ -30,7 +33,7 @@ CLI includes NFS, provider and workflow features. It runs without a FUSE driver.
 
 | Requirement | Version or tools |
 | --- | --- |
-| Build | Node 22.12+ within 22.x, npm, Rust 1.97+, Git and a native C/C++ toolchain |
+| Build | Node 22.13+ within 22.x, npm, Rust 1.97+, Git and a native C/C++ toolchain |
 | Runtime | Native Shell, the system WebView and bundled Node 22. |
 | macOS | WKWebView with Safari 16.4 or newer. |
 | Windows CI | Visual Studio 2022 with the C++ desktop workload and MSYS2 UCRT64 |
@@ -90,12 +93,12 @@ Each launch creates a single-use local page and a WebSocket bound to
 loopback. The service checks the launch token and page origin before
 accepting a client. Files selected in a repository never become web roots.
 Settings and SSH data live in a separate `~/.crab/desktop/native` profile.
-Open repositories with the directory picker. Links open in the default
-browser. Settings from previous builds are not imported. Release builds look for
+On first launch, Crab [imports preferences and SSH profiles](docs/native-build.md#desktop-profile).
+Links open in the default browser. PDFs open in the file preview.
+Release builds look for
 [signed desktop updates](docs/native-build.md#desktop-updates) automatically.
 Use **Settings → General → Check for updates** to check manually. Local builds
-stay offline for updates. Embedded browser tabs and desktop notifications are
-unavailable.
+stay offline for updates.
 
 The smoke test drives the packaged service and renderer in Playwright WebKit.
 Also launch the app itself, open a repository, preview a file, stage a change,

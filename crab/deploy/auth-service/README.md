@@ -43,10 +43,18 @@ curl http://localhost:8080/health
 curl http://localhost:8080/ready
 ```
 
-`/ready` validates required auth environment, policy loading, provider
-configuration, JWKS signing-key availability, and the packaged
-`crab-auth-receive doctor` / `crab-auth-view doctor` commands. A `503` means
-the runtime should not receive enterprise traffic.
+`/ready` checks the auth settings, policy, provider configuration and JWKS
+signing keys. It runs `crab-auth-receive doctor` and `crab-auth-view doctor`.
+A healthy response includes these fields along with the key count and Git
+versions.
+
+```json
+{"status":"ok","auth_config":"ok","policy":"ok","provider_config":"ok",
+ "jwks":"ok","receive_helper":"ok","view_helper":"ok"}
+```
+
+If `/ready` returns `503`, keep traffic off the instance and check the
+component named in the response.
 
 ## CDN viewer grants
 

@@ -69,6 +69,9 @@ export interface Settings {
 
   // Logs / diagnostics
   maxLogLines: 1000 | 2000 | 5000 | 10000;
+  keepInTray: boolean;
+  globalShortcuts: boolean;
+  openDevtoolsOnLaunch: boolean;
   agentLogLevel: "off" | "info" | "debug" | "trace";
 
   // Notifications
@@ -148,6 +151,9 @@ export const DEFAULT_SETTINGS: Settings = {
   heapCapMb: 1024,
 
   maxLogLines: 2000,
+  keepInTray: false,
+  globalShortcuts: false,
+  openDevtoolsOnLaunch: false,
   agentLogLevel: "info",
 
   notifications: {
@@ -292,6 +298,20 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     }
     return undefined;
   }, [settings.theme]);
+
+  // The inspector is opt-in and belongs to the local user, never a workspace.
+  useEffect(() => {
+    if (!userSettings.openDevtoolsOnLaunch) return;
+    let closed = false;
+    let dispose: (() => void) | undefined;
+    void import("eruda").then(({ default: tools }) => {
+      if (closed) return;
+      tools.init({ tool: ["console", "elements", "network", "info"] });
+      tools.show();
+      dispose = () => tools.destroy();
+    });
+    return () => { closed = true; dispose?.(); };
+  }, [userSettings.openDevtoolsOnLaunch]);
 
   // Mirror the subset of settings main-process code needs. Today:
   //   - agentLogLevel → env var on the sidecar (next launch)

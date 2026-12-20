@@ -242,6 +242,24 @@ location; existing Unix addresses that fit the OS limit remain unchanged.
   supports read-only inspection before Crab storage setup; tracking and storage
   operations retain their setup requirement.
 
+## Desktop profile
+
+Crab keeps settings in `~/.crab/desktop/native`. Opening the same profile
+again focuses its window. A custom `--user-data-dir` stays isolated.
+
+On first launch, Crab reads a private copy of the previous Electron profile's
+local storage and imports app settings, repository sidebar visibility and
+terminal preferences. It adds missing SSH profiles from
+`~/.crab/desktop/ssh-profiles.json` (the location in `v2.0.0-alpha.1`).
+Existing native values and matching SSH profile IDs win. The original files
+stay untouched. Host trust, encrypted credentials and browser data stay
+separate. Verify each SSH host fingerprint again before connecting.
+
+**Open DevTools on launch** opens a local inspector with console, elements
+and network panels. The WebView's content security policy still applies.
+To verify PDF preview, open a PDF in Files and change pages. Web links open
+in the system browser. Crab has no embedded browsing tabs.
+
 ## SSH sessions
 
 - Native capability discovery returns `protocol: 1`, the runtime version, and
@@ -258,9 +276,8 @@ location; existing Unix addresses that fit the OS limit remain unchanged.
   repository. Cancellation waits for the terminal result; unopened SSH identities
   cannot fall through to local file operations. Editing controls are disabled
   when the remote native agent is unavailable.
-- Explicit `--user-data-dir` profiles isolate SSH profiles, the SSH database and
-  host trust. The default SSH profile/database location remains `.crab/desktop/`
-  under the user's home directory, as shipped in `v2.0.0-alpha.1`.
+- When Native Shell reports a wake event, Crab checks active SSH connections.
+  Profile data, the SSH database and host trust use the [desktop profile](#desktop-profile).
 - Closing a remote session drains its SDK client. Agent shutdown cancels and joins outstanding requests
   before closing its SDK clients and SlateDB index.
 

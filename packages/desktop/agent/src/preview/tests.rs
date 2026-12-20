@@ -129,6 +129,13 @@ async fn parquet_preview_reads_schema_and_requested_sample_through_captured_sour
         .await
         .unwrap();
     let reader = PreviewReader::new(Arc::new(source));
+    let metadata = reader.clone();
+    let footer = tokio::task::spawn_blocking(move || parquet(metadata, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(footer["columns"][0]["name"], "n");
+    assert!(footer.get("preview_rows").is_none());
     let preview = tokio::task::spawn_blocking(move || parquet(reader, 2))
         .await
         .unwrap()

@@ -72,7 +72,7 @@ pub(crate) struct View {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
-    Submit(Plan),
+    Submit(Box<Plan>),
     Claim {
         lease: Uuid,
     },
@@ -100,7 +100,7 @@ pub(crate) enum Outcome {
     Busy,
     Conflict,
     Stale,
-    Claimed(Task),
+    Claimed(Box<Task>),
 }
 
 fn prefix(scope: Scope) -> String {
@@ -173,11 +173,11 @@ impl Job {
                     now.checked_add(LEASE_MS)
                         .ok_or(Error::Invalid("Invalid SQL lease"))?,
                 ));
-                return Ok(Outcome::Claimed(Task {
+                return Ok(Outcome::Claimed(Box::new(Task {
                     plan: self.plan.clone(),
                     lane: index,
                     start: lane.start,
-                }));
+                })));
             }
             Action::Cancel(actor) if self.owned(&actor) => {
                 self.error = Some("cancelled".into());
@@ -285,6 +285,7 @@ impl Mutation for Change {
         let key = prefix(scope);
         let current = cx.document::<Job>(&key)?;
         let (job, outcome) = if let Action::Submit(plan) = action {
+            let plan = *plan;
             if plan.target.scope != scope
                 || plan.sql.len() > 2048
                 || !(1..=32).contains(&plan.reductions.len())

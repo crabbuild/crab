@@ -620,7 +620,10 @@ function reducer(state: AppState, action: Action): AppState {
 }
 
 function initialState(): AppState {
-  const repos = loadPersistedRepos();
+  // Media and file previews resolve their session from the store. A pane
+  // owns no active workspace or editable settings for that session.
+  const pane = window.crabPane;
+  const repos = pane && "repo" in pane ? [pane.repo] : loadPersistedRepos();
   const repoOrder = loadRepoOrder();
   for (const repo of repos) if (!repoOrder.includes(repositoryKey(repo))) repoOrder.push(repositoryKey(repo));
   return {
@@ -665,6 +668,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [state.repos]);
 
   useEffect(() => {
+    if (window.crabPane && window.crabPane.kind !== "activity") return;
     // Batch progress lines to avoid re-rendering the entire tree on every
     // single line. Lines are buffered and flushed at most every 100ms.
     let lineBuf: ProgressLine[] = [];

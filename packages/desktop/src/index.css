@@ -260,23 +260,3 @@
   border-radius: 3px;
   background: var(--background, rgba(0, 0, 0, 0.05));
 }
-
-/* Browser loading progress bar — Chrome-style thin blue line */
-@keyframes browser-loading-indeterminate {
-  0% { transform: scaleX(0); transform-origin: left; }
-  50% { transform: scaleX(0.6); transform-origin: left; }
-  100% { transform: scaleX(1); transform-origin: right; }
-}
-
-.animate-browser-loading {
-  animation: browser-loading-indeterminate 2s ease-in-out infinite;
-  will-change: transform;
-}
-
-/* Reduced motion: disable all animations for users who prefer it */
-@media (prefers-reduced-motion: reduce) {
-  .animate-browser-loading {
-    animation: none;
-    opacity: 0.3;
-  }
-}

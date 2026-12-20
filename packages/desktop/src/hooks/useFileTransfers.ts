@@ -49,7 +49,7 @@ export function selectionTransfers(repo: OpenRepo | null, runFileTransfer: Retur
     if (!selected.length) return 0;
     const release = fileBuffers.protect(selected.map(path => fileBufferKey(repo, path)));
     try {
-      if (!await mainProcess.dialogConfirm(`${retryContext ? `${retryContext}\n\n` : ""}Restore ${selected.length} ${selected.length === 1 ? "file" : "files"} from the index? This permanently discards their unstaged changes. Staged changes and untracked files are preserved. This cannot be undone.`)) return null;
+      if (!await mainProcess.dialogConfirm(`${retryContext ? `${retryContext}\n\n` : ""}Restore ${selected.length} ${selected.length === 1 ? "file" : "files"} from the index? Staged changes and untracked files are preserved. ${repo.is_remote ? "Remote changes cannot be undone." : "Crab saves a local checkpoint first."}`)) return null;
       await runFileTransfer(repoId, { verb: "restore", paths: selected }, session);
       return selected.length;
     } finally { release(); }

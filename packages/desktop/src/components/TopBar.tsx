@@ -7,13 +7,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import clsx from "clsx";
-import { Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Terminal } from "lucide-react";
+import { launchAction } from "../hooks/useDesktopLauncher";
+import { Command, Maximize2, Minimize2, Activity, ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Cloud, FolderGit2, FolderTree, PanelLeftOpen, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { type StartupCommand } from "../lib/terminal-presets";
 import { OpenRepo, WorkspaceRepoEntry, useStore } from "../state";
 import { TerminalPresetMenu } from "./PresetDropdown";
 
 interface Props {
+  quick?: boolean;
   /** Whether the outer Repositories sidebar is visible. */
   repoSidebarOpen: boolean;
   /** Called when the user clicks the title-bar "expand repositories" button. */
@@ -45,6 +47,7 @@ interface Props {
 }
 
 export function TopBar({
+  quick,
   repoSidebarOpen,
   onExpandRepoSidebar,
   activeRepo,
@@ -118,7 +121,9 @@ export function TopBar({
       <div
         className="flex items-center gap-1 justify-self-start pl-[var(--caption-left,0px)]"
       >
-        {!repoSidebarOpen && (
+        {window.nsh && <Button variant="ghost" size="icon-xs" aria-label="Crab Mini" title="Crab Mini"
+          onClick={() => window.nsh?.postMessage("mini")}><Command size={14} /></Button>}
+        {!quick && !repoSidebarOpen && (
           <Button
             variant="ghost"
             size="compact"
@@ -330,10 +335,16 @@ export function TopBar({
             </span>
           )}
         </Button>
+        {window.nsh && activeRepo?.path && <Button variant="ghost" size="icon-xs"
+          aria-label={quick ? "Restore workspace" : "Quick Terminal"}
+          title={quick ? "Restore workspace" : "Quick Terminal"}
+          onClick={() => launchAction(quick ? "show" : "quick")}>
+          {quick ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
+        </Button>}
         <TerminalSplitButton
           terminalActive={terminalActive}
           onOpenTerminal={onOpenTerminal}
-          onSpawnAgentTerminal={activeRepo?.path ? onSpawnAgentTerminal : undefined}
+          onSpawnAgentTerminal={activeRepo?.path && !activeRepo.is_remote ? onSpawnAgentTerminal : undefined}
         />
       </div>
     </header>

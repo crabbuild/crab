@@ -55,6 +55,18 @@ const theme = EditorView.theme({
   ".cm-placeholder": { color: "var(--muted-foreground)" },
 });
 
+export function focusFileEditor(editor: { focus(): void } | null) {
+  // The header can already be handling recovery when branch data arrives.
+  // Disabling Retry briefly returns focus to the body while its panel is open.
+  const active = document.activeElement;
+  if (
+    editor &&
+    (active === document.body || active === document.getElementById("main")) &&
+    !document.querySelector('[data-slot="popover-content"][data-state="open"]')
+  )
+    editor.focus();
+}
+
 export function CodeEditor({
   label,
   content,
@@ -118,7 +130,7 @@ export function CodeEditor({
       ],
     });
     editor.current = view;
-    if (autoFocus) view.focus();
+    if (autoFocus) focusFileEditor(view);
     return () => {
       editor.current = undefined;
       retained.current = view.state;

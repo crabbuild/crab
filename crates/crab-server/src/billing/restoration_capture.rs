@@ -195,7 +195,7 @@ impl Billing {
         );
         let generation =
             i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
-        let pending: Option<(
+        type PendingRestoration = (
             Uuid,
             Uuid,
             i64,
@@ -206,7 +206,8 @@ impl Billing {
             Option<String>,
             i64,
             Option<String>,
-        )> = query_as(
+        );
+        let pending: Option<PendingRestoration> = query_as(
             "SELECT p.id,a.id,p.ownership_epoch,c.deletion_event,p.source_sequence,p.root_record,
                         c.root_etag,c.root_version,a.head_sequence,a.head_digest
                  FROM crab_billing_restoration_captures c
@@ -346,7 +347,8 @@ pub(super) async fn verify_custody(
 ) -> Result<(), Error> {
     let mut after = (String::new(), 0_i32);
     loop {
-        let page: Vec<(String, i32, i64, Option<String>, Option<String>, i64)> = query_as(
+        type CustodyObject = (String, i32, i64, Option<String>, Option<String>, i64);
+        let page: Vec<CustodyObject> = query_as(
             "SELECT object_key,1 AS source,encoded_bytes,provider_etag,provider_version,provider_last_modified_ms
              FROM crab_billing_payload_objects
              WHERE baseline=$1 AND capture_sequence=$3 AND (object_key,1)>($4,$5)

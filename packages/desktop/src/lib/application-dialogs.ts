@@ -1,9 +1,12 @@
+import type { GitPreview } from "../../services/git-workspace";
+
 type DialogResult = string | boolean | null;
 export interface ApplicationDialog {
   id: number;
   kind: "prompt" | "confirm";
   message: string;
   initialValue: string;
+  preview?: GitPreview;
   resolve: (result: DialogResult) => void;
 }
 
@@ -53,11 +56,12 @@ export function requestPrompt(
   });
 }
 
-export function requestConfirmation(message: string): Promise<boolean> {
+export function requestConfirmation(message: string, preview?: GitPreview): Promise<boolean> {
   return new Promise((resolve) => {
     queue.push({
       id: ++nextId,
       kind: "confirm",
+      preview,
       message,
       initialValue: "",
       resolve: (result) => resolve(result === true),
