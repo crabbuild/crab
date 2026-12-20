@@ -2548,10 +2548,90 @@ Only the install client ran in an empty network namespace. Release signing,
 AMD64, whole-host DNS and connection evidence, and reruns across an action
 revision change remain open.
 
+#### Measure offline installation and execution
+
+Use only a disposable Linux VM with console access. The
+[test firewall](../../../crates/crab-server/tests/actions/offline.nft)
+blocks outbound traffic, including DNS and clock sync, and drops all
+forwarded traffic. It permits loopback except DNS and replies to inbound
+SSH on port 22. Applying it on a shared host can disconnect users and
+interrupt services.
+
+1. Provision Docker, gVisor, Python, OpenSSL, Git and `nft`. Use a guest
+   with a dedicated `systemd-timesync` user and an accurate clock. Stage
+   the trusted binary, installer, verification keys, archive and test
+   files. Use loopback for RustFS or an inbound SSH reverse tunnel.
+2. Run from the directory containing `offline.nft` before installing
+   images. Verify that the full table is present and keep the counters.
+
+   ```sh
+   sudo nft -c -f offline.nft
+   sudo nft -f offline.nft
+   sudo nft list table inet crab_actions_trial
+   ```
+
+3. Run the [standalone install](#standalone-offline-installation) and
+   [process test](#signed-media-through-process-restart). After each,
+   read the table again. Require unchanged rules and zero increases in
+   `dns`, `other_output` and `forwarded`. Report the SSH reply, clock
+   service, IPv4 membership and IPv6 control counters separately. The
+   firewall still drops membership reports and clock traffic. Dispose
+   of the VM.
+
+These counters measure packets at the guest's output and forwarding
+hooks. They cannot detect calls rejected within an isolated namespace
+or identify names served from a local cache. Keep separate application
+and resolver evidence for the release gate.
+
+On 2026-12-20 the ARM64 debug build for `43817a2a819` used Cellar
+0.2.4. The binary's SHA-256 was
+`82ab4794347ab7302ea696c2503feed43a7973e99d6284bb078514db41d76607`.
+The server with local or remote placement and the private runner all
+rejected a stale configured commit, even with the stale value supplied
+in the process environment. The matching build and catalog used
+disposable keys.
+
+The initial network trial failed its traffic check despite successful
+job and log replay. Five blocked packets totaled 477 bytes. A repeat
+with protocol counters observed four 40-byte IGMPv3 membership reports
+to `224.0.0.22` when the Docker bridges appeared. The final fixture
+counts those drops separately.
+
+A fresh VM started with no images, containers or volumes. The table
+below shows packet increments between rule checks. The guest used
+loopback and an inbound SSH tunnel to a separate RustFS instance.
+The firewall rules stayed unchanged. Each unexpected count includes
+DNS outside the clock service, other outbound packets and forwarding.
+
+| Interval | SSH replies | Clock DNS | IPv4 membership | IPv6 control | Unexpected |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Install both images | 37 | 60 | 0 | 2 | 0 |
+| Stage fixture and check revisions | 66 | 0 | 0 | 0 | 0 |
+| Cold replay | 3,879 | 120 | 4 | 25 | 0 |
+| Late private runner | 4,416 | 100 | 4 | 24 | 0 |
+
+Cold replay took 135.6 seconds. Late enrollment with two processes
+on the same host took 120.4 seconds. Each trial launched two job
+sandboxes, restored the 300,206-byte ZIP and replayed eight sealed log
+pages. Direct inspection of each bucket found eight log objects totaling
+3,236 bytes with only redactions and approved line indexes.
+
+After both trials, requesting a DHCP renewal on the idle guest caused
+exactly one 317-byte drop. A separate UDP port counter confirmed the
+lease request. That reproduces the remaining packet size from the first
+trial at the guest's 30-minute renewal deadline. Its original sender
+was not recorded. Keep unexpected drops visible on long-running hosts.
+
 #### Signed media through process restart
 
 Use a disposable Linux VM with the images installed above, an otherwise
 empty Docker daemon, Git, Python, OpenSSL 3 and the Linux server binary.
+Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+to embed the source revision during the build. On a fresh trial the
+probe checks `cells runtime` against the verified catalog before creating
+the repository. Both placements require the configured source to match
+the binary. Enrollment also checks the signed catalog against that pin.
+
 Use a fresh bucket in a disposable RustFS instance. Supply local test
 credentials through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 Set `AWS_ENDPOINT_URL_S3` to `http://127.0.0.1:PORT` and `TMPDIR` to a

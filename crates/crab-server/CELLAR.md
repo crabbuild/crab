@@ -225,6 +225,22 @@ Keep the engine socket off the remote API host and out of every job.
 
 Omit `cells.actions_executor` to disable execution. The first profile is
 for operator-reviewed, non-secret jobs on dedicated Linux hosts.
+
+Build every participating server and runner from the same trusted
+revision. After [building the UI](README.md#from-source), run from a
+clean release checkout. Use a base configuration without enrollment to
+inspect the binary before adding the executor settings.
+
+```sh
+GIT_SHA="$(git rev-parse HEAD)" cargo build -p crab-server --release --locked
+./target/release/crab-server --config /path/to/server.toml cells runtime
+```
+
+Compare `build.source_revision` with the full commit in the trusted
+release record. Docker builds must supply the same `GIT_SHA` build
+argument. The embedded revision is a build input. Verify binary or
+image provenance independently before installation.
+
 A peer providing capacity needs a local Docker socket, runsc with the
 qualified 128 MiB root overlay, a pinned unprivileged runner image and
 the Cellar fence image.
@@ -326,8 +342,10 @@ or removing the profile. Never give a job the Docker socket or host keys.
    deployed build's 40-digit lowercase Git commit from trusted build records.
    Keep the release and issuer private keys offline. Startup checks both
    signatures, three distinct keys and the approval and catalog bindings.
-   Local executors also check Docker image IDs, OS and architecture.
-   Verify that the installed binary matches the configured source.
+   Both placements reject an unknown or mismatched build revision
+   before opening storage. Local executors also check Docker image IDs,
+   OS and architecture. If the revisions differ, drain the deployment
+   and install the matching binary, catalog and policy together.
    Expired approvals cannot admit new work.
 4. Push a new commit to the approved branch or, for manual execution,
    submit with a new submission ID. Check `run.enrollment` for the SHA-256
