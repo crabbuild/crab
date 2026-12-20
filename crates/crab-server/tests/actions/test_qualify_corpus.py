@@ -40,6 +40,22 @@ class Corpus(unittest.TestCase):
         self.assertEqual(test["oid"], self.git("rev-parse", commit + ":.github/workflows/test.yaml"))
         self.assertEqual(test["events"], ["pull_request", "push"])
         self.assertEqual(test["uses"], ["actions/checkout@v4", "actions/setup-node@v4"])
+        self.assertEqual(test["catalog_gaps"], {})
+
+    def test_action_catalog_uses_scanner_pins_and_never_substitutes_a_tag(self):
+        pinned = Path(__file__).with_name("node-pinned.yml").read_text()
+        (self.workflows / "test.yml").write_text(pinned + """      - uses: actions/checkout@v6
+      - uses: actions/upload-artifact@0123456789abcdef0123456789abcdef01234567
+      - uses: actions/download-artifact@v4
+      - uses: example/setup-node@v4
+""")
+        (self.repo / "inputs.sha256").write_text("untrusted")
+        row, = scan(self.repo, self.capture())["workflows"]
+        self.assertEqual(row["catalog_gaps"], {
+            "actions/checkout@v6": "action revision absent from catalog",
+            "actions/upload-artifact@0123456789abcdef0123456789abcdef01234567": "action revision absent from catalog",
+            "example/setup-node@v4": "action absent from catalog",
+        })
 
     def test_keeps_rejected_inputs_and_mixed_platforms_in_report(self):
         for name, source in {
@@ -136,6 +152,7 @@ jobs:
             for path in [".github/workflows/middle.yml", ".github/workflows/leaf.yml"]
         })
         self.assertEqual(row["nested_uses"], ["./local-action", "actions/checkout@v4"])
+        self.assertEqual(row["catalog_gaps"], {"./local-action": "action absent from catalog"})
         self.assertEqual(row["runner_labels"], ["ubuntu-latest", "windows-2022"])
         self.assertEqual(row["outside_linux_profile"], ["windows-2022"])
         self.assertEqual(row["review"], ["GitHub host in run", "reusable workflow"])

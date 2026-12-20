@@ -1145,9 +1145,24 @@ the captured tree that declare `workflow_call` supply dependencies. Missing
 or rejected files, cycles, external calls and missing triggers get review
 diagnostics relative to each caller.
 
+Read `catalog_gaps` to distinguish missing actions from missing revisions.
+Each workflow includes direct steps and reachable local calls. The scanner
+uses its own [pinned archives](../../../crates/crab-server/tests/actions/inputs.sha256)
+and the native v4 artifact tags. It never substitutes a tag for an exact
+commit. An empty map covers references only. Check the inputs, runner
+profile and signed release separately.
+
+At Crab `8dbe13b7251`, 14 of 17 scanned workflows needed at least one
+missing reference. Three more files failed inventory. Of the 15 distinct
+missing references, 12 named actions outside the catalog and three used
+unavailable revisions. The most common gaps were `dtolnay/rust-toolchain`
+in 11 workflows and `Swatinem/rust-cache` in ten. All six external
+workflows at the revisions below had catalog gaps.
+
 For artifact actions, look up the job in `artifact_steps`. Each entry
 identifies the one-based step and lists input shapes to review. The report
-omits the input values. Follow `local_workflows` to locate steps in a
+omits the input values. An expression flag includes supported contexts
+such as `github.run_id`. Follow `local_workflows` to locate steps in a
 callee. Callers inherit its review findings. An empty review list does
 not guarantee admission or execution.
 

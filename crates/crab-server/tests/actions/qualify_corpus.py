@@ -33,6 +33,21 @@ class Source(yaml.BaseLoader):
         return super().construct_mapping(node, deep)
 
 
+def catalog_revisions():
+    # Use this scanner's qualification media, never a scanned repository's
+    # manifest. Native implementations cover tags only, never upstream SHAs.
+    catalog = {name: {"v4"} for name in ARTIFACT_INPUTS}
+    lines = Path(__file__).with_name("inputs.sha256").read_text().splitlines()
+    for name in ("checkout", "setup-node"):
+        pins = [line for line in lines if line.partition("  ")[2].startswith(name + "-")]
+        if len(pins) != 1 or not (pin := re.fullmatch(
+            rf"[0-9a-f]{{64}}  {name}-([0-9a-f]{{40}})\.tar\.gz", pins[0]
+        )):
+            raise ValueError(f"expected one pinned {name} archive")
+        catalog["actions/" + name] = {"v4", pin[1]}
+    return catalog
+
+
 def artifact_review(action, revision, args):
     # Report shapes only. Input values may contain private paths or credentials.
     if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
@@ -218,9 +233,20 @@ def scan(repo, commit):
     # Only inherit direct findings. A cycle is reported relative to its
     # caller, so following a previously expanded row would depend on file order.
     by_path = {row["path"]: row.copy() for row in files}
+    catalog = catalog_revisions()
     for row in files:
+        if "error" in row:
+            continue
         if row.get("calls"):
             dependencies(row, by_path)
+        gaps = {}
+        for ref in sorted(set(row["uses"]).union(row.get("nested_uses", []))):
+            action, _, revision = ref.partition("@")
+            if action not in catalog:
+                gaps[ref] = "action absent from catalog"
+            elif revision not in catalog[action]:
+                gaps[ref] = "action revision absent from catalog"
+        row["catalog_gaps"] = gaps
     return {"commit": commit, "workflows": files}
 
 
