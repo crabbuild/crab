@@ -133,7 +133,12 @@ late submit. Even a lost cancel reply proceeds to destroy. Only a matching
 Deleted checkpoint releases capacity. A missing record, changed generation,
 unbound open or unconfirmed destroy retains the charge and the alarm retry.
 The parent records entry into the open operation before calling Cellar.
-After a lost reply it can bind the named first generation during cleanup.
+An assignment binds only the first generation under `SANDBOXES`. After
+a lost start reply, a live lease lets the alarm inspect the original
+reservation. Recovery requires Cellar to report a ready child and a
+running provider. The alarm records that allocation and checks authority
+again before submission. It never starts a replacement to resolve a
+reservation. Cleanup can bind the same generation after revocation.
 An uncertain open without a catalog checkpoint stays charged.
 
 Opening a claim starts a 60-second lease capped by the job timeout and

@@ -254,6 +254,9 @@ pub(super) async fn drive(
         }
         Some(claim) => claim,
     };
+    if lease.until <= unix_now_ms()? {
+        return Ok(());
+    }
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
@@ -290,12 +293,19 @@ pub(super) async fn drive(
             storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
             return Ok(());
         }
+        Evidence::Catalog(child) if child.state == SandboxAllocationState::Reserved => {
+            if let Some(ready) = executor::reconcile_open(context, child)
+                .await
+                .map_err(Error::sdk)?
+            {
+                record(Evidence::Catalog(ready)).await?;
+                storage.set_alarm(unix_now_ms()?).map_err(Error::sdk)?;
+            }
+            return Ok(());
+        }
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Ready => child,
         _ => return Ok(()),
     };
-    if lease.until <= unix_now_ms()? {
-        return Ok(());
-    }
     let permit = ExecutorPermit {
         assignment: assignment.clone(),
         evidence: Evidence::Catalog(child.clone()),

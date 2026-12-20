@@ -209,9 +209,12 @@ impl Mutation for ExecutorPermit {
                     && (row.stop.is_some()
                         || !row.permitted.contains(&job)
                         || !row.leases.contains_key(&job)) => {}
+            // An assignment name is unique to one attempt. A later
+            // generation would bind a replacement after an ambiguous open.
             (Some(Evidence::Open), Evidence::Catalog(child))
                 if child.name == name
-                    && child.generation > 0
+                    && child.generation == 1
+                    && child.binding == crate::cells::sandbox::BINDING
                     && child.revision > 0
                     && hex(&child.parent_incarnation, 32)
                     && hex(&child.parameters_digest, 64)
@@ -220,7 +223,6 @@ impl Mutation for ExecutorPermit {
                         .strip_prefix("sandbox-")
                         .is_some_and(|digest| hex(digest, 64))
                     && child.execution_scope.contains(':')
-                    && !child.binding.is_empty()
                     && child.state != SandboxAllocationState::Deleted => {}
             (Some(Evidence::Catalog(original)), Evidence::Catalog(child)) => {
                 // An open can persist its reservation before the provider

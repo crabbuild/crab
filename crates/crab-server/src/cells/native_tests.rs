@@ -628,6 +628,22 @@ jobs:
         execution_scope: format!("Sandbox:sandbox-{}", "f".repeat(64)),
         state: SandboxAllocationState::Ready,
     };
+    for (generation, binding) in [(2, "SANDBOXES"), (1, "OTHER")] {
+        let replacement = SandboxAllocation {
+            generation,
+            binding: binding.into(),
+            ..allocation.clone()
+        };
+        assert!(matches!(
+            update(
+                &node.client,
+                assignment.clone(),
+                Evidence::Catalog(replacement)
+            )
+            .await,
+            Err(Error::RequestConflict)
+        ));
+    }
     update(
         &node.client,
         assignment.clone(),

@@ -103,6 +103,43 @@ pub(super) fn open(context: &Context, name: &str) -> HandlerFuture<SandboxAlloca
     })
 }
 
+// A lost start reply leaves the parent Reserved. Inspecting the exact
+// child lets Cellar reconcile Starting without issuing another create.
+pub(super) fn reconcile_open(
+    context: &Context,
+    reserved: SandboxAllocation,
+) -> HandlerFuture<Option<SandboxAllocation>> {
+    let context = context.clone();
+    Box::pin(async move {
+        let catalog = SandboxCatalog::open(&context)?;
+        let Some(current) = catalog.get(&context, &reserved.name)? else {
+            return Ok(None);
+        };
+        if reserved.state != SandboxAllocationState::Reserved
+            || reserved.generation != 1
+            || reserved.binding != super::sandbox::BINDING
+            || !same_child(reserved, &current)
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            current.state,
+            SandboxAllocationState::Reserved | SandboxAllocationState::Ready
+        ) {
+            return Ok(None);
+        }
+        // Even a checkpointed Ready can outlive the provider on owner loss.
+        let observed = catalog.inspect_child(&context, &current).await?;
+        if observed["state"] != "ready" || observed["provider"]["state"] != "running" {
+            return Ok(None);
+        }
+        if current.state == SandboxAllocationState::Ready {
+            return Ok(Some(current));
+        }
+        catalog.confirm_ready(&context, &current).await.map(Some)
+    })
+}
+
 pub(super) fn submitted(
     context: &Context,
     child: &SandboxAllocation,
