@@ -2004,10 +2004,10 @@ resource limits.
 #### Remaining Cellar gates
 
 Burst PID pressure, sustained fleet handoff, unresolved daemon creates,
-permanent runner loss, partitions across hosts, production-profile
+automatic runner failover, partitions across hosts, production-profile
 pressure, broader traffic checks and credential tracing remain open.
 See [power loss and storage isolation](#power-loss-and-storage-isolation)
-for the single-host trials.
+and [replacement after disk loss](#replacement-after-disk-loss).
 
 The earlier 0.2.2 qualification identified two release constraints.
 
@@ -2295,7 +2295,7 @@ before the alarm runs. The source cleanup worker never removes logs.
 No new direct Git or object-store calls are needed. Cell replication and
 checkpoints still carry the bounded records. Idle jobs have no log poller.
 
-Remaining gates include permanent host loss, cross-host partitions, arbitrary
+Remaining gates include automatic failover, cross-host partitions, arbitrary
 actions and checkout paths, object-backed logs at the full output
 budget and end-to-end failover. The operator still needs certified
 release media, independent production keys, provenance and upgrade
@@ -2548,10 +2548,10 @@ synchronized and the original Docker and server data disks attached.
    Leave the exited sandbox and networks untouched. Before the 15-minute
    test approval expires, repeat the command with `--resume-host TRIAL`
    in place of `--host-loss`. Use the printed directory name.
-4. Expect a different Linux boot ID, the same binary, catalog receipt,
-   configuration and Cellar bridges, and no running containers. Docker
-   may recreate its default bridge. The probe checks the start history
-   separately on each boot.
+4. Expect a different Linux boot ID and no running containers. The
+   binary, catalog receipt, configuration, Docker daemon ID and Cellar
+   bridges must be unchanged. Docker may recreate its default bridge.
+   The probe checks the start history separately on each boot.
 
 For **storage isolation**, leave the VM and daemon running.
 
@@ -2582,9 +2582,56 @@ recovery, two new jobs and replay of the 300,206-byte ZIP.
 The first reboot attempt stopped at the inventory check because Docker
 changed the default bridge ID. The probe now identifies that bridge by
 name and requires unchanged IDs for all other networks. The storage
-trial exercises a refused connection. Delayed writes, asymmetric
-partitions, permanent runner loss and takeover on another machine remain
-open. The extra storage and Docker probes run only during qualification.
+trial exercises a refused connection. Delayed writes and asymmetric
+partitions remain open. The extra storage and Docker probes run only
+during qualification.
+
+A later reboot with the daemon identity check exceeded the controller's
+180-second boot deadline during a guest package refresh. RustFS restarted
+with the original bucket data and fresh test credentials. The interrupted
+trial passed 61 seconds after reconnection. This excludes boot time.
+
+#### Replacement after disk loss
+
+**Fence the original host before starting the replacement.** Loss of
+SSH connectivity cannot prove a sandbox stopped. Two machines using
+the same logical node identity could run work concurrently.
+
+1. Prepare two disposable VMs with separate disks and Docker daemons.
+   Install the same signed media and binary on both. Use identical
+   absolute paths and a different private volume at each `TMPDIR`.
+   Keep RustFS outside both VMs.
+2. Start the [power loss trial](#power-loss-and-storage-isolation).
+   On `Power off disposable host TRIAL`, transfer only the files below
+   over a private channel to a new mode-0700 directory named `TRIAL`
+   under the second VM's `TMPDIR`. Automate the transfer to stay within
+   the 15-second power cut window.
+3. Cut power to the first VM and destroy its disposable disks. Verify
+   disposal externally and wait at least 65 seconds from the power cut.
+4. Restore the same storage tunnel on the second VM. Run the original
+   command with `--replace-host TRIAL` in place of `--host-loss`. Keep
+   the advertised peer address unchanged. The probe requires a new boot
+   and daemon, disjoint network IDs, no containers or volumes and a
+   previously absent Cellar directory.
+5. Expect the original cancelled run without an artifact or a claim.
+   A fresh submission must complete both jobs and replay the ZIP after
+   restart. Dispose of both private trial directories and the bucket.
+
+| Private trial files | Purpose |
+| --- | --- |
+| `server.toml`, `peer.crt`, `peer.key`, `ca.crt` | Peer identity and storage configuration |
+| `policy.json`, `policy.sig`, `executor.der` | Signed approval and test executor key |
+| `interrupted.json` | Pre-cut inventory, receipt and original replay request |
+
+On 2026-12-20 two Linux ARM64 VMs on one Mac ran the same
+`96b45d810a4` debug binary with Cellar 0.2.4, gVisor and the 6,400 MiB
+server cgroup. The source VM and disks were gone at 38.3 seconds.
+The replacement started at 102.1 seconds and released the claim at
+115.2 seconds. Docker recorded exactly two new starts. The probe
+verified the 300,206-byte ZIP after restart at 161.6 seconds. One dispatch reported a Cell
+operation failure during recovery. This trial used external fencing
+and the same logical peer and executor. Automatic failover, adoption
+by a different peer and physical failure domains remain open.
 
 #### Restore a completed run from object storage
 
@@ -2598,8 +2645,8 @@ and every sealed log page. No sandbox may start during replay.
 
 On the same ARM64 setup the trial passed in 69 seconds. It read six
 log pages before shutdown and six after restart. The ZIP was 300,206
-bytes. This covers completed work. It leaves recovery of an active
-reservation after loss of the runner disk open.
+bytes. See [replacement after disk loss](#replacement-after-disk-loss)
+for the separate trial with a running job.
 
 An earlier single-image qualification key verified the cached ARM64 base manifest
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`

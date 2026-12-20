@@ -99,6 +99,14 @@ def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
+def daemon_id():
+    identity = subprocess.check_output([
+        *DOCKER, "info", "--format", "{{.ID}}",
+    ], text=True, timeout=5).strip()
+    assert identity
+    return identity
+
+
 def default_bridge():
     return subprocess.check_output([
         *DOCKER, "network", "inspect", "--format", "{{.Id}}", "bridge",
@@ -140,7 +148,8 @@ def qualify(args, root, log):
         "--source", args.source, "--platform", target,
     ]))
     containers, networks = inventory()
-    if args.host_loss or args.resume_host:
+    resuming = args.resume_host or args.replace_host
+    if args.host_loss or resuming:
         with binary.open("rb") as stream:
             binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if containers and not args.resume_host:
@@ -163,22 +172,32 @@ def qualify(args, root, log):
                    AWS_EC2_METADATA_DISABLED="true", AWS_ACCESS_KEY_ID=os.environ["AWS_ACCESS_KEY_ID"],
                    AWS_SECRET_ACCESS_KEY=os.environ["AWS_SECRET_ACCESS_KEY"])
     config = root / "server.toml"
-    if args.resume_host:
+    if resuming:
         state = json.loads((root / "interrupted.json").read_bytes())
         if state["boot"] == boot_id():
             raise RuntimeError("host has not rebooted")
         assert state["bucket"] == args.bucket and state["receipt"] == receipt
         assert state["config"] == hashlib.sha256(config.read_bytes()).hexdigest()
         assert state["binary"] == binary_digest
-        assert not containers - {state["child"]}
-        assert not subprocess.check_output([*DOCKER, "ps", "-q"], timeout=5)
-        # Docker recreates its built-in bridge at boot. Both Cellar
-        # networks and all other networks must retain their original IDs.
-        bridge = default_bridge()
-        assert bridge in networks and state["bridge"] in state["networks"]
-        assert networks - {bridge} == set(state["retained"]) - {state["bridge"]}
-        resumed = networks
-        networks = (set(state["networks"]) - {state["bridge"]}) | {bridge}
+        if args.replace_host:
+            # A new machine can assume this peer address only after external
+            # fencing. Require independently provisioned Docker and Cellar state.
+            assert daemon_id() != state["daemon"]
+            assert networks.isdisjoint(state["retained"])
+            assert not subprocess.check_output([*DOCKER, "volume", "ls", "-q"], timeout=5)
+            assert str(root) == state["root"]
+            (root / "cells").mkdir()
+        else:
+            assert daemon_id() == state["daemon"]
+            assert not containers - {state["child"]}
+            assert not subprocess.check_output([*DOCKER, "ps", "-q"], timeout=5)
+            # Docker recreates its built-in bridge at boot. Both Cellar
+            # networks and all other networks must retain their original IDs.
+            bridge = default_bridge()
+            assert bridge in networks and state["bridge"] in state["networks"]
+            assert networks - {bridge} == set(state["retained"]) - {state["bridge"]}
+            resumed = networks
+            networks = (set(state["networks"]) - {state["bridge"]}) | {bridge}
         public = int(state["port"])
     else:
         public, private = ports()
@@ -233,7 +252,7 @@ def qualify(args, root, log):
         if code != expected:
             raise RuntimeError(f"expected server exit {expected}, got {code}")
 
-    if args.resume_host:
+    if resuming:
         repo = state["repo"]
         lost_body, lost, previous = state["submission"]
         commit = lost_body["expected_commit"]
@@ -333,7 +352,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 raise AssertionError("missing final job log page")
         return pages
 
-    since = state["since"] if args.resume_host else int(time.time())
+    since = state["since"] if resuming else int(time.time())
     interrupted = args.worker_loss or args.storage_partition
     if interrupted or args.host_loss:
         with serve(crash=args.worker_loss, partition=args.storage_partition) as current:
@@ -361,7 +380,8 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 assert active == {child}
                 assert networks < retained and len(retained - networks) == 2
                 await_power_cut(root, dict(
-                    boot=boot_id(), bridge=default_bridge(), repo=repo, child=child, port=public, since=since,
+                    boot=boot_id(), daemon=daemon_id(), bridge=default_bridge(), root=str(root),
+                    repo=repo, child=child, port=public, since=since,
                     submission=[lost_body, lost, previous], networks=sorted(networks), retained=sorted(retained),
                     bucket=args.bucket, receipt=receipt, binary=binary_digest,
                     config=hashlib.sha256(config.read_bytes()).hexdigest(),
@@ -395,7 +415,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     with serve() as current:
         assert current == repo
-        if interrupted or args.resume_host:
+        if interrupted or resuming:
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
             stopped = terminal(previous, 120)
             assert stopped["status"] == "cancelled" and not stopped["artifacts"]
@@ -405,7 +425,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             wait_runtime(False)
         start = time.monotonic()
         body, accepted, detail = dispatch()
-        if interrupted or args.resume_host:
+        if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage:
             while request(detail).get("executor_jobs") != ["build[0]"]:
@@ -468,7 +488,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             print("Restored completed jobs and", len(pages), "log pages into empty Cellar storage", flush=True)
     assert inventory() == (set(), retained)
     starts = starts_since(since)
-    if args.resume_host:
+    if resuming:
         assert state["child"] not in starts
     if interrupted:
         assert starts[0] == child
@@ -492,16 +512,19 @@ def main():
                        help="coordinate withdrawal of a dedicated loopback storage tunnel")
     fault.add_argument("--host-loss", action="store_true", help="wait for an external power cut during a job")
     fault.add_argument("--resume-host", metavar="TRIAL", help="resume the printed trial after reboot")
+    fault.add_argument("--replace-host", metavar="TRIAL",
+                       help="resume on a clean replacement after externally fencing the lost host")
     args = parser.parse_args()
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")
     os.umask(0o077)
     # Keep failed host state private for diagnosis and recovery.
     scratch = Path(os.environ["TMPDIR"]).resolve()
-    if args.resume_host:
-        if not re.fullmatch(r"tmp[a-z0-9_]+", args.resume_host):
+    trial = args.resume_host if args.resume_host is not None else args.replace_host
+    if trial is not None:
+        if not re.fullmatch(r"tmp[a-z0-9_]+", trial):
             parser.error("expected the trial name printed by --host-loss")
-        root = scratch / args.resume_host
+        root = scratch / trial
         if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
             parser.error("expected a private trial directory")
     else:
@@ -512,7 +535,7 @@ def main():
     except BaseException:
         print("Private test state retained at", root, file=sys.stderr)
         raise
-    if not args.resume_host:
+    if trial is None:
         shutil.rmtree(root)
 
 

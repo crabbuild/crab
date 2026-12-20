@@ -425,8 +425,9 @@ The [process recovery trials](../../crab/docs/architecture/crab-actions-runner.m
 cover a reboot with intact disks and loss of the storage connection
 on one host. A [separate trial](../../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
 restores completed jobs, log pages and artifact downloads into an empty
-Cellar directory. Losing a runner disk during execution and takeover by
-another host still require qualification.
+Cellar directory. [Replacement after disk loss](../../crab/docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
+requires external fencing and the same logical peer address. Automatic
+takeover by another peer remains unqualified.
 
 [Job logs](docs/checks.md#execution-logs) stream one page when either
 pipe reaches 256 complete lines. The final page includes both remaining
