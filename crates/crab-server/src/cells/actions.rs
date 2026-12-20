@@ -452,6 +452,7 @@ pub(super) fn write(
 pub(crate) struct Inspect;
 
 impl Read for Inspect {
+    const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
     const ID: u32 = 1;
     type Input = Run;

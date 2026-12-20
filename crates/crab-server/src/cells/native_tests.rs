@@ -362,7 +362,12 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
         panic!("missing submission")
     };
     stop(node.node).await;
-    let restored = runtime::test_node(local.path(), address).await;
+    let restored = runtime::test_node_with_application(
+        local.path(),
+        address,
+        lose_responses(remaining.clone()),
+    )
+    .await;
     let Decision::Accepted(replayed) = restored
         .client
         .command::<Admit>(repository, identity(), proof())
@@ -403,6 +408,19 @@ async fn action_submission_recovers_the_same_queued_attempt_after_lost_replies_a
     })
     .await
     .unwrap();
+    // Lose each run-detail reply after the real owner has produced it.
+    // Neither read can start a second attempt or change its permit set.
+    remaining.store(1, Ordering::SeqCst);
+    let row = restored
+        .client
+        .query::<Lookup>(repository, None, run.key.run)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(row.run, run);
+    assert_eq!(row.permitted, [0].into());
+    remaining.store(1, Ordering::SeqCst);
     let view = restored
         .client
         .query::<Inspect>(Address::ActionRun(run.key), None, run.clone())

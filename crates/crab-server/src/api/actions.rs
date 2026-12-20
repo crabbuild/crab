@@ -698,11 +698,22 @@ pub(super) async fn run(
     Extension(principal): Extension<Principal>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<Value>> {
-    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let path = (owner, name);
+    let repo = app::repository(&server, &principal, &path)?;
+    // The Repository and ActionRun snapshots can straddle a handoff.
+    // Recheck the authorized path after each read before exposing its data.
+    let check_owner = || {
+        let current = app::repository(&server, &principal, &path)?;
+        if current.id != repo.id || current.ownership_epoch != repo.ownership_epoch {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    };
     let cell = app::repository_cell(&server, &repo)?;
     let entry = app::query_output(cell.client.query::<queue::Lookup>(repo.id, None, id).await)?
         .filter(|e| e.run.key.repository == repo.id && e.run.owner_epoch == repo.ownership_epoch)
         .ok_or(Error::NotFound)?;
+    check_owner()?;
     if entry.phase() == "check_limit" {
         return Ok(Json(json!({
             "run":entry.run, "status":entry.phase(), "source":entry.source, "execution_enabled":false
@@ -721,6 +732,7 @@ pub(super) async fn run(
     }
     let target = Address::ActionRun(entry.run.key);
     let view = app::query_output(cell.client.query::<Inspect>(target, None, entry.run).await)?;
+    check_owner()?;
     let reserved_jobs: Vec<_> = view
         .jobs
         .iter()

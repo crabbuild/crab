@@ -289,6 +289,9 @@ pub(crate) trait Mutation {
 }
 
 pub(crate) trait Read {
+    // Only cheap, side-effect-free snapshots can opt into a second
+    // ingress call. Other reads retain Cellar's native routing policy.
+    const RETRY_UNAVAILABLE: bool = false;
     const CLASS: &'static str;
     const ID: u32;
     type Input: DeserializeOwned + Serialize;

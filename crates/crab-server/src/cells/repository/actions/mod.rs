@@ -408,6 +408,7 @@ fn wake(id: Uuid, at: i64) -> String {
 pub(crate) struct Lookup;
 
 impl Read for Lookup {
+    const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6102;
     type Input = Uuid;
