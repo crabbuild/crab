@@ -6,7 +6,7 @@ import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { checkResults } from "../lib/terminal-checks";
 import { rpc } from "../ipc";
-import { rangeFor, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
+import { rangeFor, runOutcome, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
 import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
@@ -70,7 +70,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
     const current = open && run.tabId === active;
     const canContinue = onContinue && (!open || run.ownerTabId === active);
     const state = run.state === "running" ? run.activity ?? "working" : run.state === "interrupted" ? "interrupted"
-      : run.exitCode !== 0 ? "error" : run.reported ? "done" : "unreported";
+      : runOutcome(run);
     const status = state === "interrupted" ? "Interrupted"
       : state === "error" && run.exitCode !== undefined ? `Exit ${run.exitCode}` : programLabels[state];
     const agent = run.agent === "codex" ? "Codex" : "Claude Code";
@@ -97,7 +97,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, runs, repor
           <span title={new Date(run.startedAt).toLocaleString()} className={cn("mr-2 inline-flex items-center gap-1.5",
             state === "done" ? "text-success" : state === "working" ? "text-info" :
             state === "blocked" || state === "interrupted" ? "text-warning" :
-            state === "error" ? "text-destructive" : "text-muted-foreground")}>
+            state === "error" || state === "messagingFailed" ? "text-destructive" : "text-muted-foreground")}>
             <span className="size-1.5 rounded-full bg-current" />{status}
           </span>
           {run.draft && <Button size="xs" variant="ghost" disabled={!canContinue}
@@ -238,6 +238,7 @@ function RunReview({ repo, run, runs, back, integrate, onCheck }: { onCheck?: Pr
         </>}
         <Button size="compact" disabled={!result && !error} onClick={() => refresh(n => n + 1)}>Refresh changes</Button>
       </div>
+      {run.messagingFailed && <p className="text-xs text-destructive">Messaging failed. Review the helper output before using its report.</p>}
       {run.branch && run.exitCode !== undefined && !run.tip && <p className="text-xs text-warning">Final commit unverified. Review in Git → Worktrees.</p>}
       {result && <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
         <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}

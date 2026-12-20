@@ -104,7 +104,7 @@ export function saveResult(root: string, session: string, result: AgentResult, k
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const { exitCode, snapshot } = result;
-    const data = { session: result.session, exitCode, snapshot, report: keepReport ? result.report : undefined };
+    const data = { session: result.session, exitCode, messagingFailed: result.messagingFailed, snapshot, report: keepReport ? result.report : undefined };
     writeFileSync(file + ".tmp", JSON.stringify(data), { mode: 0o600 });
     renameSync(file + ".tmp", file);
     const entries = readdirSync(dir).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
@@ -119,7 +119,7 @@ export function saveResult(root: string, session: string, result: AgentResult, k
 
 export function readResult(root: string, session: string): AgentResult | null {
   try {
-    const { session: id, snapshot, exitCode, report } = JSON.parse(readFileSync(checkpoint(root, session), "utf8"));
+    const { session: id, snapshot, exitCode, messagingFailed, report } = JSON.parse(readFileSync(checkpoint(root, session), "utf8"));
     if ((id !== undefined && (typeof id !== "string" || !/^[a-f0-9-]{36}$/i.test(id))) ||
         (exitCode !== undefined && !Number.isInteger(exitCode)) ||
         (report !== undefined && (typeof report !== "string" || report.length > 4096)) ||
@@ -127,7 +127,7 @@ export function readResult(root: string, session: string): AgentResult | null {
           !Array.isArray(snapshot.files) || snapshot.files.length > 256 ||
           !snapshot.files.every((file: CheckoutSnapshot["files"][number]) =>
             typeof file?.path === "string" && typeof file.code === "string")))) throw new Error("Invalid agent checkpoint");
-    return { session: id, snapshot, exitCode, report, output: report ?? "", recovered: true };
+    return { session: id, snapshot, exitCode, messagingFailed: messagingFailed === true || undefined, report, output: report ?? "", recovered: true };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;

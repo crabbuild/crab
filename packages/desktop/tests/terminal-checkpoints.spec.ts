@@ -39,6 +39,11 @@ it("recovers the provider session after interruption without persisting transcri
   expect(JSON.parse(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8"))).toEqual({ session, exitCode: 0 });
 });
 
+it("retains a messaging failure independently of the saved answer", () => {
+  saveResult(root, "owner", { exitCode: 0, messagingFailed: true, report: "fallback", output: "" }, true);
+  expect(readResult(root, "owner")).toMatchObject({ exitCode: 0, messagingFailed: true, report: "fallback" });
+});
+
 it("evicts old checkpoints, scopes retained reports to their owner and clears them on acknowledgement", () => {
   for (let i = 0; i < 33; ++i) saveResult(root, "owner" + i, { exitCode: 0, output: "", report: "done" }, true);
   expect(readdirSync(path.join(root, "agent-results"))).toHaveLength(32);

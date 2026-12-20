@@ -900,6 +900,12 @@ test "$#" = 3
 test "$1" = exec
 test "$2" = "--json"
 case "$3" in
+  *"Rejected message"*)
+    if crab terminal send parent ""; then exit 1; fi
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"fallback answer"}}'
+    echo '{"type":"turn.completed"}'
+    exit 0
+    ;;
   *"Follow up"*)
     test -f inbox.json
     crab terminal send parent continued
@@ -1032,6 +1038,15 @@ exit 1
     await command("wait quiet", "quiet-status");
     expect(await read("quiet-status")).toMatchObject({ exitCode: 0, reported: false });
     await expect(page.locator('[data-program-state="unreported"]')).toHaveText("No report");
+
+    await command("run --bg --name rejected --shared codex 'Rejected message'", "rejected");
+    await dialog.getByRole("button", { name: "Confirm" }).click();
+    await read("rejected");
+    await expect(page.locator('[data-program-state="messagingFailed"]')).toHaveText("Messaging failed");
+    await command("status rejected", "rejected-status");
+    expect(await read("rejected-status")).toMatchObject({ exitCode: 0, reported: true, messagingFailed: true });
+    await command("receive", "fallback");
+    expect(await read("fallback")).toEqual([{ from: "rejected", text: "fallback answer" }]);
 
     rmSync(path.join(repo, "pid"));
     await command("run --bg --name busy --shared claude 'Monitor files'", "busy");

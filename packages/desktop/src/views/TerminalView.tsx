@@ -1010,8 +1010,8 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
           return leaf ? updateLeaf(tree, leaf.id, pane => ({ ...pane, tabs: [...pane.tabs, tab] })) : tree;
         });
         if (result.exitCode !== undefined) {
-          const reported = helpers.exit(id, result.exitCode, result);
-          showProgramState(id, result.exitCode !== 0 ? "error" : reported ? "done" : "unreported", result.exitCode ? "Exit " + result.exitCode : undefined);
+          const outcome = helpers.exit(id, result.exitCode, result);
+          showProgramState(id, outcome, result.exitCode ? "Exit " + result.exitCode : undefined);
         }
       }).catch(error => publishToast({ kind: "error", title: "Cannot reconnect to " + run.name, body: String(error) }));
     }
@@ -2233,9 +2233,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
         publishToast({ kind: "error", title: "Cannot collect CLI report", body: String(error) });
         return null;
       }) : undefined;
-      const reported = helpers.exit(id, exitCode, result);
-      if (reported !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
-        showProgramState(id, exitCode !== 0 ? "error" : reported ? "done" : "unreported", exitCode ? "Exit " + exitCode : undefined);
+      const outcome = helpers.exit(id, exitCode, result);
+      if (outcome !== undefined || findLeafByTab(splitTreeRef.current, id)?.tabs.some(tab => tab.id === id && tab.helper)) {
+        showProgramState(id, outcome ?? (exitCode ? "error" : "unreported"), exitCode ? "Exit " + exitCode : undefined);
         if (!t) pendingDataRef.current.set(id, [...(pendingDataRef.current.get(id) ?? []), message]);
       }
     });
@@ -4062,7 +4062,7 @@ function TerminalTabStrip({
               )}
               {t.programState && (
                 <span className={clsx("shrink-0 text-[11px] font-medium",
-                  t.programState === "blocked" ? "text-warning" : t.programState === "error" ? "text-destructive" :
+                  t.programState === "blocked" ? "text-warning" : t.programState === "error" || t.programState === "messagingFailed" ? "text-destructive" :
                   t.programState === "done" ? "text-success" : t.programState === "working" ? "text-info" : "text-muted-foreground")}
                   data-program-state={t.programState}>
                   {programLabels[t.programState]}

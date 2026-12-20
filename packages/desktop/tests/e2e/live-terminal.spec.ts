@@ -33,7 +33,7 @@ test("installed agent CLIs report from separate background worktrees", async () 
     env: { HOME: homedir() },
   });
   writeFileSync(settings, JSON.stringify({ orchestratorAgentConfigs: {
-    codex: config("codex"), "claude-code": config("claude"),
+    codex: { ...config("codex"), extraArgs: ["--sandbox", "workspace-write"] }, "claude-code": config("claude"),
   }}));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_") || k === "CODEX_HOME"));
   const app = await desktopApp.launch({
@@ -68,7 +68,7 @@ test("installed agent CLIs report from separate background worktrees", async () 
       const word = randomUUID().slice(0, 8);
       const selected = client === "codex" && model ? "--model " + model + " " : "";
       const job = JSON.parse(await run(cli + "run --bg --name " + name + " " + selected + client +
-        " 'This is a messaging test. Read marker.txt here and the word from parent via crab terminal receive (retry if empty). Your final report must be exactly MARKER-WORD, replacing both placeholders. Do not edit anything. If a command fails, state the error and finish.'", true));
+        " 'This is a messaging test. Read marker.txt here and the word from parent via crab terminal receive (retry if empty). Use crab terminal send parent to send exactly MARKER-WORD, replacing both placeholders. On success, return only sent in your final answer. Do not edit anything. If a command fails, state the error and finish.'", true));
       expect(git(job.cwd, "branch", "--show-current")).toEqual(job.branch);
       expect(readFileSync(path.join(job.cwd, "marker.txt"), "utf8")).toBe(committed);
       expect(JSON.parse(await run(cli + "send " + name + " " + word))).toEqual({ queued: true });
@@ -81,10 +81,14 @@ test("installed agent CLIs report from separate background worktrees", async () 
     console.log("Two worktrees launched", states.map(job => job.state));
     await page.keyboard.press("Control+Backquote");
     await expect(terminal).toBeHidden();
-    const finished = page.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="unreported"]');
+    const finished = page.locator('[data-program-state="done"],[data-program-state="error"],[data-program-state="unreported"],[data-program-state="messagingFailed"]');
     await expect(finished).toHaveCount(2, { timeout: 180_000 });
     await page.keyboard.press("Control+Backquote");
     await expect(terminal).toBeVisible();
+    for (const job of jobs) {
+      const tab = page.locator("[data-tab-id]").filter({ hasText: job.name });
+      await expect(tab.locator("[data-program-state]"), job.name).toHaveText("Done");
+    }
     expect(JSON.parse(await run(cli + "wait --attention --timeout 5")).reason).toBe("report");
     expect(JSON.parse(await run(cli + "wait --all --timeout 5")).reason).toBe("all");
     const reports: Array<{ from: string; text: string }> = JSON.parse(await run(cli + "receive"));

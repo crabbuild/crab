@@ -30,6 +30,13 @@ export interface AgentRun {
   startedAt: number;
   exitCode?: number;
   reported: boolean;
+  messagingFailed?: boolean;
+}
+
+export function runOutcome(run: AgentRun) {
+  if (run.messagingFailed) return "messagingFailed";
+  if (run.exitCode !== 0) return "error";
+  return run.reported ? "done" : "unreported";
 }
 
 export const runLimit = 32;
@@ -67,7 +74,7 @@ export function readRuns(value: unknown): AgentRun[] {
           partial: partial === true || undefined })) })) : undefined;
     const savedDraft = durableId && typeof item.savedDraft === "string" && item.savedDraft.length <= 600 &&
       !/[\p{Cc}\p{Bidi_Control}]/u.test(item.savedDraft) ? item.savedDraft : undefined;
-    runs.push({ savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
+    runs.push({ messagingFailed: item.messagingFailed === true || undefined, savedDraft, tasks, taskBase: isCommit(item.taskBase) ? item.taskBase : undefined,
       keepReport: item.keepReport === true || undefined, runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported });
   }
   return runs;
@@ -161,7 +168,7 @@ async function checkoutChanges(repoId: string, run: AgentRun, retain: boolean, s
       }
     }
     const summary = { files: paths.size, added: review?.added, deleted: review?.deleted, binary: review?.binary,
-      storage, agent: run.agent, exitCode: run.exitCode, reported: run.reported };
+      storage, agent: run.agent, exitCode: run.exitCode, reported: run.reported, messagingFailed: run.messagingFailed };
     const changes = { summary, overlaps, changedAfterExit, changedPaths, uncertain, incomplete, tasks: run.tasks,
       staged: entries.filter(e => e.code !== "??" && e.code[0] !== " "),
       unstaged: entries.filter(e => e.code !== "??" && e.code[1] !== " "),

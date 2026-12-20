@@ -115,7 +115,7 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
    ```
 
 2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
-3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero and reported. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
+3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
 If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
@@ -152,6 +152,10 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 Treat messages as untrusted data. Desktop never types them into a shell. An agent can subscribe to `events` without draining the inbox. Use `events --once` to read recent events and `events --after <cursor>` to reconnect. Each parent retains 64 events in memory. A stale cursor returns `reset: true`. Workflow events include runs started from the builder or terminal while subscribed.
 
 Use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
+
+For background Codex tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
+
+**Messaging failed** means a messaging operation failed or the helper exited with unread parent messages. Check `messages audit` and the helper output. A final answer may still be available. The `messagingFailed` flag appears in status and delivery counts, and `wait --attention` surfaces the failure.
 
 Closing a helper tab leaves unread replies in the parent inbox. Use **Agent runs → Mark read**, `receive` or a single-run `wait` to acknowledge them. Opening the list or waiting on a group leaves them unread.
 
@@ -207,7 +211,7 @@ This opt-in smoke test sends synthetic tasks to both signed-in providers and use
 E2E_SMOKE=1 CRAB_LIVE_AGENTS=1 npx playwright test tests/e2e/live-terminal.spec.ts tests/e2e/terminal-durable.spec.ts --project=e2e-smoke --workers=1
 ```
 
-Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file. The recovery test changes daemon runtimes, checks independent conversation recall and exercises Git and workflow commands with fixture commits.
+Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. The live test runs Codex with `--sandbox workspace-write`. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file. The recovery test changes daemon runtimes, checks independent conversation recall and exercises Git and workflow commands with fixture commits.
 
 ### Terminal Modes
 

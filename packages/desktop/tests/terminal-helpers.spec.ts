@@ -452,3 +452,26 @@ it("requires explicit consent before keeping a draft and excludes its contents f
   await command("one", "follow-up", "worker", "--clear");
   expect(helpers.history[0].savedDraft).toBeUndefined();
 });
+
+it.each(["unread", "tool failure"])("flags %s despite a successful final answer", async reason => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  if (reason === "unread") await command("one", "send", "worker", "check this");
+  const outcome = helpers.exit("child", 0, { output: "", report: "fallback", messagingFailed: reason === "tool failure" });
+  expect(outcome).toBe("messagingFailed");
+  await expect(command("one", "wait", "--attention")).resolves.toMatchObject({
+    reason: "attention", jobs: [{ messagingFailed: true, reported: true, exitCode: 0 }],
+  });
+  await expect(command("one", "messages", "worker")).resolves.toMatchObject({ messagingFailed: true, received: 0 });
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "fallback" }]);
+  expect(readRuns(helpers.runs())[0]).toMatchObject({ messagingFailed: true });
+});
+
+it("keeps a rejected reply visible when the agent sends a later report", async () => {
+  const { helpers, launch, command } = setup();
+  await launch();
+  await expect(command("child", "send", "parent", "")).rejects.toThrow("message");
+  await command("child", "send", "parent", "fallback");
+  expect(helpers.exit("child", 0)).toBe("messagingFailed");
+  await expect(command("one", "receive")).resolves.toEqual([{ from: "worker", text: "fallback" }]);
+});

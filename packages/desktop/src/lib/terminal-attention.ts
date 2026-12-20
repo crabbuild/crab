@@ -12,14 +12,14 @@ export function setAttention(repoId: string, states?: Map<string, State>, unread
   function add(tab: string, label: string, urgent: boolean, detail?: string) {
     if (!next.has(tab)) next.set(tab, { repoId, label: label + (detail ? " · " + detail : ""), tab, urgent });
   }
-  for (const state of ["blocked", "error", "unreported", "unread", "interrupted", "working", "quiet", "idle"] as const) {
+  for (const state of ["blocked", "error", "messagingFailed", "unreported", "unread", "interrupted", "working", "quiet", "idle"] as const) {
     if (state === "unread") {
       for (const tab of unread) add(tab, "Unread report", true, describe?.(tab, true));
     } else if (state === "interrupted") {
       for (const run of interrupted) add(run.tab, "Interrupted", true, run.name);
     } else {
       for (const [tab, value] of states ?? []) if (value === state) {
-        add(tab, programLabels[state], state === "blocked" || state === "error" || state === "unreported", describe?.(tab, false));
+        add(tab, programLabels[state], state === "blocked" || state === "error" || state === "messagingFailed" || state === "unreported", describe?.(tab, false));
       }
     }
   }

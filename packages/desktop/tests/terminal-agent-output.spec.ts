@@ -42,3 +42,31 @@ it("bounds output and discards overlong envelopes without parsing their suffix",
   stream.finish(0);
   expect([stream.result.output.length, stream.result.report]).toEqual([65536, undefined]);
 });
+
+it.each([
+  ["/bin/zsh -lc 'crab terminal receive'", 1, true],
+  ["crab terminal send parent reply", 1, true],
+  ["crab terminal receive", 0, undefined],
+  ["echo crab terminal receive", 1, undefined],
+  ["crab terminal status worker", 1, undefined],
+])("tracks only failed Codex messaging commands (%s, exit %d)", (command, exit_code, failed) => {
+  const stream = new AgentOutput("codex");
+  stream.feed(JSON.stringify({ type: "item.completed", item: { type: "command_execution", command, exit_code } }) + "\n");
+  stream.feed('{"type":"item.completed","item":{"type":"agent_message","text":"crab terminal receive failed"}}\n{"type":"turn.completed"}');
+  stream.finish(0);
+  expect(stream.result.messagingFailed).toBe(failed);
+});
+
+it("matches Claude Code messaging failures to their Bash tool IDs", () => {
+  const stream = new AgentOutput("claude");
+  stream.feed('{"type":"assistant","message":{"content":[{"type":"tool_use","id":"m","name":"Bash","input":{"command":"crab terminal send parent reply"}}]}}\n');
+  const failed = (id: string) => stream.feed(JSON.stringify({ type: "user", message: {
+    content: [{ type: "tool_result", tool_use_id: id, is_error: true }],
+  } }) + "\n");
+  failed("other");
+  expect(stream.result.messagingFailed).toBeUndefined();
+  failed("m");
+  stream.feed('{"type":"result","result":"fallback"}\n');
+  stream.finish(0);
+  expect(stream.result).toMatchObject({ messagingFailed: true, exitCode: 0, report: "fallback" });
+});

@@ -5,7 +5,7 @@ import { requestConfirmation } from "./application-dialogs";
 import type { LeafTab } from "./terminal-split-tree";
 import { TerminalEvents, type WorkflowEvent } from "./terminal-events";
 import type { AgentResult } from "../../services/terminal-agent-output";
-import { integrateRun, isCommit, modelName, rangeFor, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
+import { integrateRun, isCommit, modelName, rangeFor, runOutcome, runChanges, runCommits, runDiff, runLimit, validBranch, verifyRun, type AgentRun } from "./terminal-runs";
 import type { ProgramState } from "./terminal-program-status";
 
 interface Activity {
@@ -42,8 +42,8 @@ interface Owner {
   isolated?: { head: string; patch?: { selection: import("../../services/terminal-worktrees").PatchSelection; text: string } };
 }
 
-function record({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode }: AgentRun): AgentRun {
-  return { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, exitCode };
+function record({ runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode }: AgentRun): AgentRun {
+  return { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, tasks, taskBase, keepReport, startedAt, reported, messagingFailed, exitCode };
 }
 
 // One instance per mounted checkout. Addresses are relative to the caller,
@@ -86,7 +86,10 @@ export class TerminalHelpers {
 
   private report(job: Helper, text: string) {
     const queue = this.inbox.get(job.parent) ?? [];
-    if (queue.length >= 32) throw new Error("Recipient inbox full");
+    if (queue.length >= 32) {
+      job.messagingFailed = true;
+      throw new Error("Recipient inbox full");
+    }
     queue.push({ from: job.name, text, runId: job.runId, durableId: job.durableId, ownerPath: job.ownerPath });
     job.lastRepliedAt = Date.now();
     this.inbox.set(job.parent, queue);
@@ -285,7 +288,7 @@ export class TerminalHelpers {
     const child = matches[0];
     if (action === "messages" && args.length === 2 && child && !self) {
       const [tab, job] = child;
-      return { name: job.name, queued: this.inbox.get(tab)?.length ?? 0, received: job.received ?? 0,
+      return { name: job.name, messagingFailed: job.messagingFailed, queued: this.inbox.get(tab)?.length ?? 0, received: job.received ?? 0,
         replied: job.replied ?? 0, draft: !!job.draft, saved: !!job.savedDraft,
         lastQueuedAt: job.lastQueuedAt, lastReceivedAt: job.lastReceivedAt, lastRepliedAt: job.lastRepliedAt };
     }
@@ -402,6 +405,10 @@ export class TerminalHelpers {
       }
       return { queued: true };
     }
+    if (self && (action === "receive" || action === "send" && name === "parent")) {
+      self.messagingFailed = true;
+      throw new Error("Expected receive or send parent with a message of 1–4096 characters");
+    }
     let seconds = 30;
     if (action === "wait") {
       if (args.length === 4 && text === "--timeout") seconds = Number(args[3]);
@@ -417,7 +424,7 @@ export class TerminalHelpers {
             if (interrupted.length) return { reason: "attention", jobs: [...group, ...interrupted] };
           }
           const finished = group.every(job => job.state === "exited");
-          const attention = group.some(job => job.activity === "blocked" || job.activity === "error" || job.exitCode || (job.exitCode === 0 && !job.reported));
+          const attention = group.some(job => job.activity === "blocked" || job.activity === "error" || (job.state === "exited" && runOutcome(job) !== "done"));
           const unread = !!this.inbox.get(id)?.length;
           const reason = group.length !== jobs.length ? "closed" : !group.length ? (unread && name !== "--all" ? "report" : "empty")
             : name === "--all" ? finished && "all"
@@ -589,16 +596,18 @@ export class TerminalHelpers {
     job.exitCode = code;
     job.output = result?.output;
     job.session = result?.session ?? job.session;
+    // A successful final answer cannot acknowledge an unread parent message
+    // or undo a failed tool call. Keep the report available for review.
+    if (result?.messagingFailed || this.inbox.get(id)?.length) job.messagingFailed = true;
     if (!job.reported && result?.report && code === 0) {
       try { this.report(job, result.report); }
       catch { this.notify?.(job.name, true); }
     }
-    this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, exitCode: code });
+    this.events(job.parent).send({ type: "exit", name: job.name, runId: job.runId, exitCode: code, messagingFailed: job.messagingFailed });
     this.remember(job);
     job.wake?.();
     this.inbox.delete(id);
-    // A CLI can exit successfully after denying its own tool request.
-    return job.reported;
+    return runOutcome(job);
   }
 
   close(id: string, detach = false) {
