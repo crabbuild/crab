@@ -130,7 +130,7 @@ function WorktreeViewInner({
   const capabilities = useRepoCapabilities();
   const scrollRef = useSessionScroll("worktrees");
   const [worktrees, setWorktrees] = useState<HydratedWorktreeEntry[] | null>(null);
-  const [lifecycle, setLifecycle] = useState(new Map<string, string>());
+  const [lifecycle, setLifecycle] = useState(new Map<string, { label: string; eligible: boolean }>());
   const [estimateMap, setEstimateMap] = useState<Map<string, PushEstimate>>(new Map());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -204,8 +204,10 @@ function WorktreeViewInner({
       if (!run) return [];
       const complete = run.exitCode !== undefined && run.tip === tree.head;
       const eligible = complete && tree.merged && !tree.active && !tree.protectedTree;
-      const label = tree.active ? "Active" : !complete ? "Needs review" : tree.merged ? "Merged" : run.exitCode ? "Failed" : "Finished";
-      return [{ ...tree, eligible, label: run.name + " · " + label }];
+      const label = tree.active ? "Active" : run.exitCode === undefined ? "Interrupted" :
+        !complete ? "Branch changed" : tree.merged ? "Merged" : run.exitCode ? "Failed" : "Finished";
+      const agent = run.agent === "codex" ? "Codex" : "Claude Code";
+      return [{ ...tree, eligible, label: agent + " · " + run.name + " · " + label + (tree.protectedTree ? " · Protected" : "") }];
     });
   }, [repo.is_remote, repo.path, repo.repo_id]);
 
@@ -221,7 +223,7 @@ function WorktreeViewInner({
     }
     setLoading(true);
     setError(null);
-    void inspectAgents().then(rows => setLifecycle(new Map(rows.map(row => [row.path, row.label]))))
+    void inspectAgents().then(rows => setLifecycle(new Map(rows.map(row => [row.path, row]))))
       .catch(() => setLifecycle(new Map()));
     rpc
       .worktreeList(repo.repo_id)
@@ -305,7 +307,7 @@ function WorktreeViewInner({
       }
       if (!clean.length) throw new Error("No clean, inactive merged agent worktrees.");
       if (!await requestConfirmation("Remove these merged worktrees and keep their branches?\n" +
-        clean.map(row => row.branch + " · " + row.path).join("\n"))) return;
+        clean.map(row => row.label + " · " + row.branch + " · " + row.path).join("\n"))) return;
       for (const { path, head, branch, target } of clean) {
         await rpc.gitWorktreeRemove(repo.repo_id, path, { merged: { head, branch, target } });
       }
@@ -602,6 +604,7 @@ function WorktreeViewInner({
   }
 
   // Compute summary stats for the status row
+  const cleanupCount = [...lifecycle].filter(([path, row]) => row.eligible && statusMap.get(path)?.dirty_count === 0).length;
   const dirtyWorktreeCount = Array.from(statusMap.values()).filter(
     (s) => s.dirty_count > 0,
   ).length;
@@ -743,8 +746,9 @@ function WorktreeViewInner({
             <FolderTree size={11} /> Worktrees
           </span>
           <div className="flex items-center gap-1">
-            {[...lifecycle.values()].some(label => label.endsWith(" · Merged")) &&
-              <Button variant="ghost" size="compact" disabled={busy} onClick={cleanupMerged}>Clean up merged…</Button>}
+            {[...lifecycle.values()].some(row => row.eligible) &&
+              <Button variant="ghost" size="compact" disabled={busy} onClick={cleanupMerged}
+                title="Review merged agent worktrees. Branches are kept.">Clean up merged…{cleanupCount > 0 && " (" + cleanupCount + ")"}</Button>}
             <Button
               variant="ghost"
               size="compact"
@@ -849,7 +853,7 @@ function WorktreeViewInner({
               <WorktreeCard
                 key={wt.path}
                 wt={wt}
-                lifecycle={lifecycle.get(wt.path)}
+                lifecycle={lifecycle.get(wt.path)?.label}
                 status={statusMap.get(wt.path)}
                 estimate={estimateMap.get(wt.path)}
                 isActive={wt.path === repo.path}

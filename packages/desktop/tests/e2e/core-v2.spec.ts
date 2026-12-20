@@ -981,6 +981,11 @@ exit 1
     await expect(page.getByRole("button", { name: "Agent runs 1 unread" })).toBeVisible();
     const attentionButton = page.getByRole("button", { name: "Terminal", exact: true }).filter({ hasText: "Needs input" });
     await expect(attentionButton).toBeVisible();
+    const notification = page.locator("[data-sonner-toast]").filter({ hasText: "Needs input · audit" });
+    await expect(notification).toHaveCount(1);
+    await notification.getByRole("button", { name: "Open task" }).click();
+    await expect(page.getByRole("navigation", { name: "Agent task" })).toContainText("audit");
+    await page.locator('[data-tab-id]').first().click();
     await attentionButton.click();
     await expect(page.locator('[data-tab-id]').filter({ hasText: "audit" })).toBeVisible();
     await page.locator('[data-tab-id]').first().click();

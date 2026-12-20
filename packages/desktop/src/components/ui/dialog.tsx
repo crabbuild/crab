@@ -55,6 +55,10 @@ const DialogContent = React.forwardRef<
           }}
           onCloseAutoFocus={(event) => {
             onCloseAutoFocus?.(event);
+            // Radix defers focus restoration. A follow-up dialog may already own it.
+            if (document.activeElement?.closest('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) {
+              event.preventDefault();
+            }
             if (!event.defaultPrevented && owner.current) {
               event.preventDefault();
               owner.current.focus();

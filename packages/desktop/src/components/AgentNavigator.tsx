@@ -4,6 +4,7 @@ import type { LeafTab } from "../lib/terminal-split-tree";
 import { programLabels } from "../lib/terminal-program-status";
 import { runOutcome } from "../lib/terminal-runs";
 import { cn } from "../lib/utils";
+import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRun } from "./TerminalRuns";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -46,6 +47,7 @@ export function AgentNavigator({ tabs, tasks, active, folded, onFold, onFocus, o
           {children.map(task => {
             const state = task.state === "running" ? task.activity ?? "working" : runOutcome(task);
             const minutes = Math.floor((Date.now() - task.startedAt) / 60000);
+            const snapshot = task.state === "exited" && task.tip ? task.tasks?.at(-1) : undefined;
             return <li key={task.tabId} className={cn("group rounded-md px-1 py-1 hover:bg-muted", active === task.tabId && "bg-accent")}>
               <div className="flex items-center">
                 <Button size="xs" variant="ghost" className="min-w-0 flex-1 justify-start px-1" onClick={() => onFocus(task.tabId)}
@@ -69,8 +71,15 @@ export function AgentNavigator({ tabs, tasks, active, folded, onFold, onFocus, o
                 {task.state === "running" && <span>{minutes > 0 ? minutes + "m" : "<1m"}</span>}
                 <span className="ml-auto truncate">{task.durableId ? "Durable · " : ""}{task.agent === "codex" ? "Codex" : "Claude Code"}</span>
               </div>
-              {task.branch && <Button size="xs" variant="ghost" className="max-w-full px-1 text-muted-foreground" title={"Visit " + task.branch}
-                disabled={!onVisit} onClick={() => onVisit?.(task)}><GitBranch /><span className="truncate font-mono text-[11px]">{task.branch}</span></Button>}
+              {task.branch && <div className="flex items-center gap-1">
+                <Button size="xs" variant="ghost" className="min-w-0 max-w-full px-1 text-muted-foreground" title={"Visit " + task.branch}
+                disabled={!onVisit} onClick={() => onVisit?.(task)}><GitBranch /><span className="truncate font-mono text-[11px]">{task.branch}</span></Button>
+                {snapshot && (snapshot.files.length > 0 || task.base !== task.tip) &&
+                  <Button size="xs" variant="ghost" className="ml-auto shrink-0 px-1 text-[11px] text-muted-foreground"
+                    title="Review changes at exit" onClick={() => onReview(task)}>
+                    {task.base !== task.tip && "Commits"}{snapshot.files.length > 0 && ` ${snapshot.files.length}${snapshot.truncated ? "+" : ""} local`}
+                  </Button>}
+              </div>}
             </li>;
           })}
         </ul>}
@@ -79,11 +88,34 @@ export function AgentNavigator({ tabs, tasks, active, folded, onFold, onFocus, o
   </aside>;
 }
 
-export function AgentPeek({ run, owner, onClose, onFocus, onPin, onVisit, onReview, onMessage }: {
+export function AgentPeek({ run, owner, onClose, onFocus, onPin, onVisit, onReview, onMessage, onResume, mailbox }: {
+  mailbox?: TerminalHelpers;
+  onResume?: (text?: string) => void;
   onMessage?: () => void;
   run: OpenRun; owner: string; onClose: () => void; onFocus: () => void; onPin: () => void;
   onVisit?: () => void; onReview: () => void;
 }) {
+  const [mail, setMail] = useState<Awaited<ReturnType<TerminalHelpers["delivery"]>>>();
+  const [lost, setLost] = useState(false);
+  useEffect(() => {
+    if (!mailbox) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      try {
+        const result = await mailbox?.delivery(run.tabId, run.ownerTabId);
+        if (!live) return;
+        setMail(result);
+        setLost(false);
+      } catch {
+        if (live) setLost(true);
+      }
+      if (live && run.state === "running") timer = setTimeout(check, 1500);
+    }
+    void check();
+    return () => { live = false; clearTimeout(timer); };
+  }, [mailbox, run.tabId, run.ownerTabId, run.state, run.unread]);
+  const retry = mail?.deliveries.slice().reverse().find(item => item.state === "Undelivered")?.text;
   const [output, setOutput] = useState("");
   const view = useRef<HTMLPreElement>(null);
   useEffect(() => {
@@ -111,7 +143,19 @@ export function AgentPeek({ run, owner, onClose, onFocus, onPin, onVisit, onRevi
     <DialogContent aria-describedby={undefined} className="max-w-2xl p-4">
       <DialogTitle className="truncate pr-7 text-sm">{run.name} · {run.branch ?? "Shared checkout"}</DialogTitle>
       <pre ref={view} className="max-h-[50vh] min-h-28 select-text overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{output || "Waiting for output…"}</pre>
+      {mailbox && lost && <p role="status" className="text-xs text-warning">Interrupted · cannot verify delivery</p>}
+      {mailbox && mail && !lost && (mail.deliveries.length > 0 || mail.repliedAt) &&
+        <div className="max-h-36 space-y-1 overflow-auto text-xs" aria-label="Message delivery">
+          {mail.deliveries.slice().reverse().map(item => <div key={item.id} className="flex gap-2">
+            <span className={cn("shrink-0", item.state === "Undelivered" ? "text-warning" : "text-muted-foreground")}>
+              {item.state} · {new Date(item.at).toLocaleTimeString()}
+            </span>
+            <span className="truncate" title={item.text}>{item.text}</span>
+          </div>)}
+          {mail.repliedAt && <p className="break-words"><span className="text-muted-foreground">Replied · {new Date(mail.repliedAt).toLocaleTimeString()}</span> {mail.reply}</p>}
+        </div>}
       <div className="flex flex-wrap gap-2">
+        {onResume && <Button size="xs" onClick={() => onResume(retry)}>Resume with message</Button>}
         <Button size="xs" variant="default" onClick={onFocus}>Open terminal</Button>
         {onMessage && <Button size="xs" onClick={onMessage}>Message</Button>}
         <Button size="xs" onClick={onPin}><SplitSquareHorizontal />Pin in split</Button>

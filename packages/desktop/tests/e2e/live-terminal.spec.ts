@@ -116,6 +116,9 @@ test("installed agent CLIs report from separate background worktrees", async () 
     await run(cli + "peek check-codex");
     const preview = page.getByRole("dialog", { name: /check-codex/ });
     await expect(preview.getByRole("button", { name: "Pin in split" })).toBeVisible();
+    await expect(preview).toContainText("Retrieved");
+    await expect(preview).toContainText("Replied");
+    await expect(preview.getByRole("button", { name: "Resume with message" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(preview).toBeHidden();
     await page.keyboard.press("Meta+Shift+j");
@@ -168,6 +171,15 @@ test("installed agent CLIs report from separate background worktrees", async () 
     expect(handed.cwd).not.toBe(jobs[0].cwd);
     expect(existsSync(path.join(handed.cwd, "unrelated"))).toBe(false);
     expect(JSON.parse(await run(cli + "receive"))).toMatchObject([{ text: selectedWord }]);
+    const provenance = async () => JSON.parse(await run(cli + "review check-codex --summary")).review;
+    expect(await provenance()).toMatchObject({ reviewerId: handed.runId, agent: "claude", status: "Reported", scope: "Working patch", file: "marker.txt" });
+    writeFileSync(path.join(jobs[0].cwd, "marker.txt"), "different patch\n");
+    expect(await provenance()).toMatchObject({ status: "Outdated" });
+    await run(cli + "review check-codex");
+    await expect(firstReview).toContainText("Claude Code review · Outdated");
+    await expect(firstReview.getByRole("button", { name: "Request re-review" })).toBeVisible();
+    await firstReview.screenshot({ path: test.info().outputPath("outdated-review.png") });
+    await page.keyboard.press("Escape");
     await transfer.hover();
     await transfer.getByRole("button", { name: "Close terminal" }).click();
     await expect(transfer).toHaveCount(0);

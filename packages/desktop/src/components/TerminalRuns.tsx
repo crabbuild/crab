@@ -4,9 +4,10 @@ import { cn } from "../lib/utils";
 import type { LeafTab } from "../lib/terminal-split-tree";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { failurePrompt } from "../lib/terminal-context";
 import { reviewReadiness, checkResults } from "../lib/terminal-checks";
 import { rpc } from "../ipc";
-import { rangeFor, runOutcome, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
+import { reviewEvidence, rangeFor, runOutcome, runChanges, type AgentRun, type Integration } from "../lib/terminal-runs";
 import { programLabels } from "../lib/terminal-program-status";
 import type { TerminalHelpers } from "../lib/terminal-helpers";
 import type { OpenRepo } from "../state";
@@ -28,7 +29,7 @@ interface Props {
   reports: ReturnType<TerminalHelpers["reports"]>;
   onRead: (id: string) => void;
   onCheck?: (path: string) => Promise<void>;
-  onContinue?: (run: AgentRun, resume?: boolean, clear?: boolean) => void;
+  onContinue?: (run: AgentRun, resume?: boolean, clear?: boolean, prompt?: string) => void;
   onIntegrate?: (action: Integration, sha?: string) => void;
   onSelect: (run: AgentRun | null) => void;
   onClose: () => void;
@@ -139,7 +140,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
           {selected ? `${selected.name} · ${selected.agent} · ${selected.branch ?? "Shared checkout"}` : "Agent runs"}
         </DialogTitle>
         {selected ? (
-          <RunReview onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
+          <RunReview onContinue={onContinue} onHandoff={onHandoff} runs={all} key={selected.runId} run={selected} repo={repo} onCheck={onCheck} integrate={selected.branch && selected.tip && selected.exitCode !== undefined ? onIntegrate : undefined} back={() => onSelect(null)} />
         ) : (
           <div className="max-h-[70vh] space-y-3 overflow-auto px-4 pb-4">
             <input autoFocus type="search" aria-label="Search agent runs" placeholder="Search tasks, branches, parents or agents…"
@@ -189,7 +190,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
   );
 }
 
-function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
+function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff, onContinue }: { onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; back: () => void; integrate?: Props["onIntegrate"] }) {
   const peers = useRef(runs);
   peers.current = runs;
   const [latest, setLatest] = useState(false);
@@ -212,6 +213,14 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { o
     return () => { disposed = true; if (owned) release(owned); };
   }, [repo.repo_id, repo.native_session_id, run, revision, latest]);
 
+  const [review, setReview] = useState<Awaited<ReturnType<typeof reviewEvidence>>>();
+  useEffect(() => {
+    let live = true;
+    setReview(undefined);
+    if (result) void reviewEvidence(result.handle?.repo_id ?? repo.repo_id, rangeFor(run, latest), result.changes.current, peers.current)
+      .then(value => { if (live) setReview(value); });
+    return () => { live = false; };
+  }, [result, repo.repo_id, run, latest]);
   const [checks, setChecks] = useState<Awaited<ReturnType<typeof checkResults>>>();
   const [workflows, setWorkflows] = useState<string[]>([]);
   const [file, setFile] = useState("");
@@ -236,6 +245,7 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { o
     return () => { live = false; window.removeEventListener("crab:workflow-progress", update); };
   }, [result, repo.repo_id, run.cwd, canCheck]);
 
+  const canResume = !!(integrate && onContinue && run.session && result && run.tip === result.changes.current);
   const target = result?.handle ? { ...result.handle, path: run.cwd, label: run.name, openedAt: run.startedAt } : repo;
   return (
     <>
@@ -269,7 +279,19 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { o
         <strong className="text-foreground">{reviewReadiness(result.changes, checks)}</strong>
         <span>{run.agent} · {run.exitCode === undefined ? "Exit unverified" : "Exit " + run.exitCode}
           {run.reported ? " · Agent report received" : ""} · Checks {checks?.status ?? "unverified"}</span>
-        {checks?.checks.map(check => <span key={check.id} title={check.head}>{check.path} · {check.stages.join(", ")} · {check.status}</span>)}
+        {review && <span className={cn("break-all", review.status === "Outdated" && "text-warning")}
+          title={review.reviewerId + " · " + new Date(review.startedAt).toLocaleString()}>
+          {review.agent === "codex" ? "Codex" : "Claude Code"} review · {review.status} · {review.scope} {review.file} at {review.head.slice(0, 8)}
+          {review.status === "Outdated" && onHandoff && run.tip === result.changes.current &&
+            <Button variant="link" size="compact" onClick={() => onHandoff(run, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
+        </span>}
+        {checks?.checks.map(check => <span key={check.id} title={check.head}>
+          {check.path} · {check.failedStage ?? check.stages.join(", ")} · {check.status}
+          {check.status === "failed" && canResume && check.head === run.tip &&
+            <Button variant="link" size="compact" onClick={() => onContinue?.(run, true, false, failurePrompt(repo.repo_id, check))}>
+              Ask {run.agent === "codex" ? "Codex" : "Claude Code"} to fix
+            </Button>}
+        </span>)}
         {!!workflows.length && onCheck && integrate && <>
           {workflows.length > 1 && <select aria-label="Check workflow" className="max-w-44 bg-background"
             value={file || workflows[0]} onChange={event => setFile(event.target.value)}>
@@ -286,6 +308,16 @@ function RunReview({ repo, run, runs, back, integrate, onCheck, onHandoff }: { o
         <span>Git {result.changes.summary.storage.git} · LFS {result.changes.summary.storage.lfs} · Crab/Xet {result.changes.summary.storage.crab}
           {" · "}{result.changes.summary.storage.pointerBytes.toLocaleString()} logical pointer bytes
           {!!result.changes.summary.storage.unknown && " · " + result.changes.summary.storage.unknown + " unknown"}</span>
+        {!!result.changes.warnings.length && <details className="max-h-32 basis-full overflow-auto">
+          <summary className="cursor-pointer text-warning">Inspect storage · {result.changes.warnings.length} warnings</summary>
+          {result.changes.warnings.map(({ path, message, committed }) => <div key={path + committed + message} className="flex items-center gap-2">
+            <Button variant="link" size="compact" className="min-w-0 break-all" onClick={() => select({ path, committed })}>{path}</Button>
+            <span>{message}</span>
+            {canResume && <Button variant="ghost" size="compact" onClick={() => onContinue?.(run, true, false,
+              ("Check tracking for " + JSON.stringify(path) + " at " + run.tip + ". " + message +
+              ". Fix the tracking issue if needed. Preserve local content. Do not publish or hydrate files.").slice(0, 600))}>Ask agent to fix</Button>}
+          </div>)}
+        </details>}
         {result.changes.overlaps.map(peer => <span key={peer.branch} className="text-warning">
           Overlaps {peer.name} ({peer.branch}) on {peer.paths.slice(0, 5).join(", ")}</span>)}
         <span>{result.changes.staged.length} staged · {result.changes.unstaged.length} unstaged · {result.changes.untracked.length} untracked</span>
