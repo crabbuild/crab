@@ -334,6 +334,11 @@ peer_certificate = {json.dumps(str(root / 'peer.crt'))}
 peer_private_key = {json.dumps(str(root / 'peer.key'))}
 peer_ca = {json.dumps(str(root / 'ca.crt'))}
 """)
+        # Check the binary before creating a repository or publishing a ref.
+        # The independently supplied source already matched the signed catalog.
+        runtime = json.loads(execute(*server, "cells", "runtime"))
+        if runtime["build"]["source_revision"] != args.source:
+            raise RuntimeError("crab-server build revision does not match the signed Actions catalog")
         execute(*server, "repository", "create", "--owner", "team", "--name", "project",
                 "--prefix", "team/project", env=storage)
         with serve() as repo:

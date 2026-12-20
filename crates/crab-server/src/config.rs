@@ -593,7 +593,11 @@ impl Config {
                 ));
             }
         }
-        validate_cells(&self.cells, self.management_listen)?;
+        validate_cells(
+            &self.cells,
+            self.management_listen,
+            env!("CRAB_SERVICE_SOURCE_SHA"),
+        )?;
         validate_import(&self.import)?;
         let storage = crab_git::url::ObjectUrl::parse(&self.storage.url)
             .map_err(|_| Error::Config("storage.url must be a valid raw cloud URL"))?;
@@ -814,7 +818,26 @@ fn root_url(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn validate_cells(cells: &CellsConfig, management_listen: SocketAddr) -> Result<()> {
+fn validate_cells(
+    cells: &CellsConfig,
+    management_listen: SocketAddr,
+    build_source: &str,
+) -> Result<()> {
+    // Enrollment independently matches the signed catalog to this pin. A
+    // controller without Docker must run the same revision as its runners.
+    if let Some(executor) = &cells.actions_executor {
+        // service_metadata emits lowercase hex (40 or 64 digits) or "unknown".
+        if build_source.len() != 40 {
+            return Err(Error::Config(
+                "Actions requires crab-server built with GIT_SHA set to the full 40-digit server commit",
+            ));
+        }
+        if executor.server_source != build_source {
+            return Err(Error::Config(
+                "cells.actions_executor.server_source must match the crab-server build revision",
+            ));
+        }
+    }
     if !cells.data_dir.is_absolute()
         || !cells.peer_certificate.is_absolute()
         || !cells.peer_private_key.is_absolute()

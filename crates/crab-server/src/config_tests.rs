@@ -9,13 +9,9 @@ fn local_config(storage_url: &str) -> Config {
     .unwrap()
 }
 
-#[test]
-fn only_local_enrollment_reserves_sandbox_capacity() {
-    let mut config = local_config("s3://bucket/repositories");
-    assert!(!config.cells.hosts_actions());
-    let enrollment = r#"
+const ENROLLMENT: &str = r#"
         release_key = "release"
-        server_source = "revision"
+        server_source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         catalog = "catalog"
         catalog_signature = "catalog.sig"
         issuer = "issuer"
@@ -23,19 +19,50 @@ fn only_local_enrollment_reserves_sandbox_capacity() {
         signature = "policy.sig"
         signing_key = "signer"
     "#;
+
+#[test]
+fn only_local_enrollment_reserves_sandbox_capacity() {
+    let mut config = local_config("s3://bucket/repositories");
+    assert!(!config.cells.hosts_actions());
     for (placement, local) in [
         ("", true),
         ("placement = 'local'", true),
         ("placement = 'remote'", false),
     ] {
         config.cells.actions_executor =
-            Some(toml::from_str(&format!("{enrollment}{placement}")).unwrap());
+            Some(toml::from_str(&format!("{ENROLLMENT}{placement}")).unwrap());
         assert_eq!(config.cells.hosts_actions(), local, "{placement}");
     }
     assert!(
-        toml::from_str::<ActionsExecutorConfig>(&format!("{enrollment}placement = 'auto'"))
+        toml::from_str::<ActionsExecutorConfig>(&format!("{ENROLLMENT}placement = 'auto'"))
             .is_err()
     );
+}
+
+#[test]
+fn both_actions_placements_require_the_exact_server_build() {
+    let mut config = local_config("s3://bucket/repositories");
+    let listen = config.management_listen;
+    assert!(validate_cells(&config.cells, listen, "unknown").is_ok());
+    for placement in [ActionsPlacement::Local, ActionsPlacement::Remote] {
+        for (pin, build, valid) in [
+            ("a".repeat(40), "a".repeat(40), true),
+            ("a".repeat(40), "b".repeat(40), false),
+            ("unknown".into(), "unknown".into(), false),
+            ("a".repeat(64), "a".repeat(64), false),
+        ] {
+            config.cells.actions_executor = Some(ActionsExecutorConfig {
+                placement,
+                server_source: pin,
+                ..toml::from_str(ENROLLMENT).unwrap()
+            });
+            assert_eq!(
+                validate_cells(&config.cells, listen, &build).is_ok(),
+                valid,
+                "{placement:?} {build}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
