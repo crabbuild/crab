@@ -70,7 +70,10 @@ function DropdownMenuContent({
           className,
         )}
         {...props}
-        onCloseAutoFocus={preserveOutsideFocus(onCloseAutoFocus)}
+        onCloseAutoFocus={(event) => {
+          onCloseAutoFocus?.(event);
+          preserveOutsideFocus(event);
+        }}
       />
     </DropdownMenuPortal>
   );

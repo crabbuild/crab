@@ -1,10 +1,6 @@
 import * as React from "react";
 import { OverlayContainer } from "./overlay-container";
-import {
-  OverlayVisibility,
-  preserveOutsideFocus,
-  useOverlayState,
-} from "./use-overlay-state";
+import { OverlayVisibility, useOverlayState } from "./use-overlay-state";
 import { cn } from "@/lib/utils";
 import { Popover as PopoverPrimitive } from "radix-ui";
 
@@ -26,7 +22,6 @@ function PopoverContent({
   align = "center",
   container,
   sideOffset = 4,
-  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Content> &
   Pick<React.ComponentProps<typeof PopoverPrimitive.Portal>, "container">) {
@@ -46,7 +41,6 @@ function PopoverContent({
           className,
         )}
         {...props}
-        onCloseAutoFocus={preserveOutsideFocus(onCloseAutoFocus)}
       />
     </PopoverPrimitive.Portal>
   );
