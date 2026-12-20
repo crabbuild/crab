@@ -4,6 +4,7 @@ import type { DeployProgress } from "../services/ssh-deployer";
 import type { KnownHost } from "../services/ssh-known-hosts";
 import { parseRepoId } from "../services/ssh-types";
 import type { StorageConnectionInfo, StorageConnectionInput, StorageConnectionStatus } from "../services/storage-connection-types";
+import type { GitPreview, Checkpoint } from "../services/git-workspace";
 import { requestConfirmation, requestPrompt } from "./lib/application-dialogs";
 export type { ProgressTransfer } from "../services/file-transfers";
 // Typed wrapper around the `window.crab` bridge exposed by
@@ -654,6 +655,7 @@ export interface LspInstallProgress {
 declare global {
   interface Window {
     nsh?: { postMessage(message: string): void };
+    crabPauseHydration?: boolean;
     crab: {
       updater: {
         state: () => Promise<import("../services/updater").UpdateState>;
@@ -1104,7 +1106,30 @@ export function nextJobId(op: string): string {
   return `${op}-${crypto.randomUUID()}`;
 }
 
+async function reviewGit<T>(method: "git_checkout" | "git_push_branch" | "git_push_remote" | "crab_push_structured", repo_id: string,
+  target: string, options: { job_id?: string; remote?: string; detach?: boolean; force?: boolean; force_with_lease?: boolean; set_upstream?: boolean }) {
+  const checkout = method === "git_checkout";
+  const publish = method === "crab_push_structured";
+  const args = checkout ? { ref_name: target } : publish ? {} : { branch: target };
+  const payload = { repo_id, ...args, ...options };
+  // Local refs belong to the machine running Git. Never inspect a same-named
+  // local path for an SSH checkout.
+  if (parseRepoId(repo_id)) return call<T>(method, payload);
+  const kind = checkout ? "checkout" : publish ? "publish" : "push";
+  const preview = await call<GitPreview & { session: string }>("workspace_preview", { repo_id, target, kind, remote: options.remote });
+  const action = checkout ? "Check out" : options.force || options.force_with_lease ? "Force push to" : "Push to";
+  if (!await requestConfirmation(action + " " + preview.target + "?", preview)) {
+    throw Object.assign(new Error("Operation cancelled"), { code: OP_CANCELLED_RPC_CODE });
+  }
+  return call<T>(method, { ...payload, native_session_id: preview.session, preview: { tip: preview.tip, base: preview.base, target: preview.target } });
+}
+
 export const rpc = {
+  checkpoint: (repo_id: string, agent = false) => call<void>("workspace_checkpoint", { repo_id, agent }),
+  recovery: (repo_id: string) => call<Checkpoint[]>("workspace_recovery", { repo_id }),
+  compareRecovery: (repo_id: string, ref: string, other?: string) =>
+    call<Array<{ status: string; path: string }>>("workspace_compare", { repo_id, ref, other }),
+  restoreRecovery: (repo_id: string, ref: string, path: string) => call<void>("workspace_restore", { repo_id, ref, path }),
   fileTransferHistory: () => call<FileTransferActivity>("activity_file_transfers", {}),
   fileTransferSources: (jobId: string, start: number, limit: number) => call<FileTransferSource[]>("activity_file_sources", { job_id: jobId, start, limit }),
   recoverFileTransferHistory: () => call<FileTransferActivity>("activity_file_transfers_recover", {}),
@@ -1462,7 +1487,7 @@ export const rpc = {
   // ---- Git write actions ----
 
   gitCheckout: (repo_id: string, target: string, opts: { detach?: boolean } = {}) =>
-    call<{ ref_name: string; detached: boolean }>("git_checkout", { repo_id, ref_name: target, ...opts }),
+    reviewGit<{ ref_name: string; detached: boolean }>("git_checkout", repo_id, target, opts),
 
   gitBranchCreate: (repo_id: string, name: string, opts: { start_point?: string; track?: boolean } = {}) =>
     call<{ status: number; stdout: string; stderr: string }>("git_branch_create", { repo_id, name, ...opts }),
@@ -1510,7 +1535,7 @@ export const rpc = {
     call<{ status: number; stdout: string; stderr: string }>("git_pull_branch", { repo_id, branch, ...opts }),
 
   gitPushBranch: (repo_id: string, branch: string, opts: { remote?: string; set_upstream?: boolean } = {}) =>
-    call<{ status: number; stdout: string; stderr: string }>("git_push_branch", { repo_id, branch, ...opts }),
+    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_branch", repo_id, branch, opts),
 
   gitFetchAll: (repo_id: string) =>
     call<{ status: number; stdout: string; stderr: string }>("git_fetch_all", { repo_id }),
@@ -1523,7 +1548,7 @@ export const rpc = {
     branch: string,
     opts: { force?: boolean; force_with_lease?: boolean; set_upstream?: boolean } = {},
   ) =>
-    call<{ status: number; stdout: string; stderr: string }>("git_push_remote", { repo_id, branch, ...opts }),
+    reviewGit<{ status: number; stdout: string; stderr: string }>("git_push_remote", repo_id, branch, opts),
 
   gitCommit: (
     repo_id: string,
@@ -1786,9 +1811,8 @@ export const rpc = {
     repo_id: string,
     opts: { remote?: string; force?: boolean; job_id?: string } = {},
   ) =>
-    call<{ status: number; job_id: string; summary: PushFlowSummary | null }>(
-      "crab_push_structured",
-      { repo_id, job_id: crypto.randomUUID(), ...opts },
+    reviewGit<{ status: number; job_id: string; summary: PushFlowSummary | null }>(
+      "crab_push_structured", repo_id, "HEAD", { job_id: crypto.randomUUID(), ...opts },
     ),
 
   stagingStats: (repo_id: string) =>

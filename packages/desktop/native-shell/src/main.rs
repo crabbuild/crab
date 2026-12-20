@@ -83,6 +83,17 @@ fn Desktop() -> impl IntoElement {
                     web.inject_java_script("window.dispatchEvent(new Event('crab:wake'))");
                 }
             });
+            // Subscribe through Native Shell once the page can receive the initial route.
+            let loaded = signal(false);
+            effect(move || {
+                if loaded.get() {
+                    let route = network();
+                    let pause = !route.online() || route.expensive || route.constrained;
+                    web.inject_java_script(format!(
+                        "window.crabPauseHydration={pause};window.dispatchEvent(new Event('crab:network'))"
+                    ));
+                }
+            });
             let edges = signal([0u16; 4]);
             let drag = move |i: usize| {
                 view()
@@ -96,7 +107,6 @@ fn Desktop() -> impl IntoElement {
                     .h(px(TITLE_HEIGHT))
                     .window_drag(true)
             };
-            let loaded = signal(false);
             effect(move || {
                 if loaded.get() {
                     let area = title_bar();

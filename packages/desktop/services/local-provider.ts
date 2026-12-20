@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { shell } from "./host";
 
 import { fullCapabilities, noCapabilities, type CapabilitySet, type RepositoryRuntime } from "./repo-capabilities";
+import { GitWorkspace, checkpointReason } from "./git-workspace";
 import { Agent } from "./agent";
 import { captureFilePublications, writeTextAtomically } from "./file-write";
 import { readTextFile } from "./file-read";
@@ -46,8 +47,41 @@ export class LocalProvider extends BaseProvider {
   // ── Core RPC dispatch ──────────────────────────────────────────
 
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
-    const root = method === "git_status_porcelain" ? this.agent.worktreePath(String(params.repo_id)) : undefined;
-    if (!root) return this.agent.request(method, params);
+    const repoId = String(params.repo_id);
+    const root = this.agent.worktreePath(repoId);
+    const reason = checkpointReason(method, params);
+    if (root && (reason || method.startsWith("workspace_") || params.preview)) {
+      const session = this.agent.repositorySession(repoId);
+      if (!session || (params.native_session_id && params.native_session_id !== session)) throw new Error("Reopen this repository.");
+      const git = new GitWorkspace(root);
+      switch (method) {
+        case "workspace_preview": {
+          const kind = params.kind === "publish" || params.kind === "push" ? params.kind : "checkout";
+          const preview = await git.preview(kind, String(params.target), String(params.remote ?? "origin"));
+          return { ...preview, session };
+        }
+        case "workspace_checkpoint": return git.checkpoint(params.agent ? "agent" : "manual");
+        case "workspace_recovery": return git.checkpoints();
+        case "workspace_compare": return git.compare(String(params.ref), params.other ? String(params.other) : undefined);
+        case "workspace_restore": {
+          await git.restore(String(params.ref), String(params.path));
+          this.emit("fs/changed", { type: "fs/changed", repoPath: repoId });
+          return { restored: params.path };
+        }
+      }
+      if (params.preview) {
+        const { preview, ...payload } = params;
+        const expected = preview as { tip: string; base: string; target: string };
+        const kind = method === "git_checkout" ? "checkout" : method === "crab_push_structured" ? "publish" : "push";
+        const name = kind === "publish" ? "HEAD" : String(params.ref_name ?? params.branch);
+        const tips = await git.tips(kind, name, String(params.remote ?? "origin"));
+        if (tips.tip !== expected.tip || tips.base !== expected.base || tips.target !== expected.target) throw new Error("The branch moved. Review the preview again.");
+        params = payload;
+      }
+      if (reason) await git.checkpoint(reason, reason === "delete" ? String(params.name) : undefined);
+      params = { ...params, native_session_id: session };
+    }
+    if (method !== "git_status_porcelain" || !root) return this.agent.request(method, params);
     const physical = await fs.promises.realpath(root);
     const snapshot = captureFilePublications(physical);
     let owned: Set<string>;

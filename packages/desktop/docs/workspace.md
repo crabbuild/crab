@@ -46,6 +46,47 @@ app and sessions running when closing the workspace. Use **Quit Crab** to exit.
 
 Worktrees separate files and indexes but share Git history and user permissions.
 
+## Preview a push or checkout
+
+In a local repository, choose **Push** or **Checkout**. Review commits,
+changed paths, large objects, estimated Git bytes and pointer content before
+confirming. Checkout also checks for conflicts with local edits and compares
+the estimate with free disk space. Cancel leaves the checkout and remote alone.
+
+Estimates use local tracking refs. Fetch first for a current comparison.
+Missing objects, compression, cached content and deduplication can change the
+transfer size. The preview shows up to 20 commits and 100 paths and inspects
+up to 50,000 objects and 2,048 small blobs for pointers. If a reviewed ref moves, review again.
+
+## Recover tracked changes
+
+1. Open **Recovery** in the local status bar. Choose a checkpoint or select
+   **Save checkpoint** after the first commit.
+2. Compare it with the working tree or another checkpoint. **Preview in new
+   worktree** opens a detached sibling checkout with large files as pointers.
+3. **Restore file** replaces one working copy and leaves the index intact.
+   **Recover as branch** creates a branch at the saved commit.
+
+Crab retains the latest 30 checkpoints per worktree in local Git refs under
+`refs/worktree/crab-recovery/`. Desktop saves tracked changes before checkout,
+pull, merge, rebase, discard, restore and CLI preset launches. Deleting a
+branch saves its tip. Untracked files, unsaved editor buffers and commands
+typed directly into a shell are outside automatic recovery. A mirror push
+can include private refs. Review them before mirroring.
+
+## Keep files offline
+
+Open **Offline files** in the local status bar, pin files or folders and
+select **Save offline settings**. Check **Activity** for transfers. Pins apply
+to the active worktree and resume after wake or reconnection. Downloads pause
+on offline connections and when the OS reports a metered or constrained route.
+
+The budget covers hydrated content in this worktree. Zero means unlimited.
+When space is tight, raise the budget, unpin files or opt in to freeing space.
+Crab replaces the largest eligible unpinned files with pointers first and
+verifies content before replacement. Modified files are skipped. Unpinning
+alone does not delete local content.
+
 ## Crab Server as a Git remote
 
 Desktop works in a local checkout. Open an existing folder or choose **Clone

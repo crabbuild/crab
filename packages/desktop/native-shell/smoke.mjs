@@ -107,6 +107,7 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   const page = await browser.newPage();
   page.on("pageerror", error => console.error(error.message));
   await page.addInitScript(() => {
+    window.crabPauseHydration = false;
     window.shellMessages = [];
     window.nsh = { postMessage(message) {
       if (!message.startsWith("titlebar:")) window.shellMessages.push(message);
@@ -226,11 +227,26 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   await expect.poll(() => git("rev-parse", "HEAD")).toBe(incoming);
   git(...identity, "commit", "--allow-empty", "-qm", "Outgoing");
   await action("git.push");
+  await expect(page.getByRole("alertdialog")).toContainText("Outgoing");
   await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click({ timeout: 5000 });
   assert.equal(git("-C", remote, "rev-parse", "main"), incoming);
   await action("git.push");
   await confirm.click({ timeout: 5000 });
   await expect.poll(() => git("-C", remote, "rev-parse", "main")).toBe(git("rev-parse", "HEAD"));
+  git("branch", "review-checkout", incoming);
+  await action("branch:review-checkout");
+  await page.getByRole("button", { name: "Checkout", exact: true }).first().click({ timeout: 8000 });
+  await expect(page.getByRole("alertdialog")).toContainText("Check out review-checkout");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click();
+  assert.equal(git("branch", "--show-current"), "main");
+  await page.getByRole("button", { name: "Checkout", exact: true }).first().click({ timeout: 5000 });
+  await confirm.click({ timeout: 5000 });
+  await expect.poll(() => git("branch", "--show-current")).toBe("review-checkout");
+  await action("branch:main");
+  await page.getByRole("button", { name: "Checkout", exact: true }).first().click({ timeout: 5000 });
+  await confirm.click({ timeout: 5000 });
+  await expect.poll(() => git("branch", "--show-current")).toBe("main");
+  await action("view:explorer");
   await action("quick");
   await expect(terminalPage).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Primary", exact: true })).toBeHidden();
@@ -258,6 +274,8 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
   assert.match(readFileSync(path.join(repo, "shell-proof.txt"), "utf8"), /working/);
   await page.evaluate(() => window.crab.rpc("git_add_paths", { repo_id: "smoke", paths: ["shell-proof.txt"] }));
   assert.equal(git("diff", "--cached", "--name-only"), "shell-proof.txt");
+  // The shell creates the redirected file before writing the proof.
+  const proofText = file => existsSync(file) ? readFileSync(file, "utf8").trim() : "";
   if (platform !== "win") {
     const tasks = [["one", "Claude Code"], ["two", "OpenAI Codex"]];
     for (const [branch, cli] of tasks) {
@@ -272,9 +290,8 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
       const checkout = repo + "-" + branch;
       await expect.poll(async () => {
         const error = await page.getByRole("dialog").getByRole("alert").first().textContent({ timeout: 100 }).catch(() => "");
-        return error || existsSync(path.join(checkout, "started.txt"));
-      }, { timeout: 15000 }).toBe(true);
-      assert.equal(readFileSync(path.join(checkout, "started.txt"), "utf8").trim(), checkout);
+        return error || proofText(path.join(checkout, "started.txt"));
+      }, { timeout: 15000 }).toBe(checkout);
       assert.equal(git("-C", checkout, "branch", "--show-current"), branch);
     }
     for (const [branch, cli] of tasks) {
@@ -286,15 +303,98 @@ test("packaged WebKit renderer uses local Git, media and the terminal", { timeou
       await page.keyboard.type(branch);
       await page.keyboard.press("Enter");
       const proof = path.join(repo + "-" + branch, "finished.txt");
-      await expect.poll(() => existsSync(proof)).toBe(true);
-      assert.equal(readFileSync(proof, "utf8").trim(), branch);
+      await expect.poll(() => proofText(proof)).toBe(branch);
     }
     await action("repo:smoke");
     await expect(page.getByRole("banner")).toContainText("repo");
     await action("preset:builtin-codex");
-    await expect.poll(() => existsSync(path.join(repo, "started.txt"))).toBe(true);
-    assert.equal(readFileSync(path.join(repo, "started.txt"), "utf8").trim(), repo);
+    await expect.poll(() => proofText(path.join(repo, "started.txt"))).toBe(repo);
     assert.equal(git("branch", "--show-current"), "main");
     assert.equal(git("diff", "--cached", "--name-only"), "shell-proof.txt");
+    const points = await page.evaluate(() => window.crab.rpc("workspace_recovery", { repo_id: "smoke" }));
+    assert.ok(points.some(entry => entry.reason === "agent"));
   }
+  await action("view:explorer");
+  const recovery = page.getByRole("button", { name: "Recovery", exact: true });
+  await recovery.click({ timeout: 5000 });
+  await expect(page.getByRole("dialog")).toContainText("Before pull");
+  await expect(page.getByRole("dialog")).toContainText("Before checkout");
+  await page.keyboard.press("Escape");
+
+  const source = path.join(root, "offline");
+  git("init", "-q", "-b", "main", source);
+  const local = (...args) => git("-C", source, ...args);
+  mkdirSync(path.join(source, ".crab"));
+  mkdirSync(path.join(source, "models"));
+  const binary = path.join(resources, "agent", "crab" + extension).replaceAll("\\", "/").replaceAll("'", "'\\''");
+  local("config", "filter.crab.process", "'" + binary + "' filter-process");
+  local("config", "filter.crab.required", "true");
+  writeFileSync(path.join(source, ".crab/config.toml"), "[cache]\nchunk_cache_dir = " + JSON.stringify(path.join(root, "cache/chunks")) + "\n");
+  writeFileSync(path.join(source, ".gitignore"), ".crab/\n");
+  writeFileSync(path.join(source, ".gitattributes"), "*.bin filter=crab -text\n");
+  const weights = path.join(source, "models", "weights.bin");
+  const data = Buffer.alloc(4 * 1024 ** 2, 0x42);
+  writeFileSync(weights, data);
+  const tracked = path.join(source, "notes.txt");
+  writeFileSync(tracked, "original");
+  local("add", ".");
+  local(...identity, "commit", "-qm", "Track weights");
+  const pointer = execFileSync(path.join(resources, "agent/git/bin/git" + extension), ["show", ":models/weights.bin"], { cwd: source, env, encoding: "utf8" });
+  assert.match(pointer, /^version https:\/\/crab/);
+  writeFileSync(weights, pointer);
+  // Record the pointer's stat size, as a pointer-only checkout would.
+  local("add", "models/weights.bin");
+  assert.equal(local("status", "--porcelain"), "");
+  await page.evaluate(async path => {
+    const handle = await window.crab.rpc("open_local", { repo_id: "offline", path });
+    window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail: { handle, path } }));
+  }, source);
+  await expect(page.getByRole("banner")).toContainText("offline");
+  const estimate = await page.evaluate(() => window.crab.rpc("workspace_preview", { repo_id: "offline", kind: "publish", target: "HEAD" }));
+  assert.equal(estimate.hydration, data.length);
+  assert.equal(estimate.target, "origin/main");
+  await recovery.click();
+  writeFileSync(tracked, "checkpointed");
+  await page.getByRole("button", { name: "Save checkpoint" }).click();
+  await expect(page.getByText("No tracked differences.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  writeFileSync(tracked, "later");
+  await recovery.click();
+  await page.getByRole("button", { name: "Restore file" }).click({ timeout: 5000 });
+  await confirm.click();
+  await expect.poll(() => readFileSync(tracked, "utf8")).toBe("checkpointed");
+  await expect(page.getByText("Restored notes.txt")).toBeVisible();
+  await page.getByRole("combobox", { name: /Compare with/ }).selectOption({ index: 2 }, { timeout: 5000 });
+  await expect(page.getByRole("button", { name: "Restore file" })).toHaveCount(0);
+  await expect(page.getByText("M notes.txt", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const offline = page.getByRole("button", { name: "Offline files", exact: true });
+  await page.evaluate(() => {
+    window.crabPauseHydration = true;
+    window.dispatchEvent(new Event("crab:network"));
+  });
+  await offline.click();
+  const folder = page.getByRole("checkbox", { name: "models/", exact: true });
+  await folder.check({ timeout: 5000 });
+  await expect(page.getByRole("status").filter({ hasText: "unrestricted" })).toBeVisible();
+  await page.getByRole("button", { name: "Save offline settings" }).click();
+  assert.equal(readFileSync(weights, "utf8"), pointer);
+  await page.evaluate(() => {
+    window.crabPauseHydration = false;
+    window.dispatchEvent(new Event("crab:wake"));
+  });
+  await offline.click();
+  await expect.poll(async () => readFileSync(weights).equals(data) || await page.getByRole("dialog").innerText(), { timeout: 15000 }).toBe(true);
+  await expect(folder).toBeChecked();
+  await folder.uncheck();
+  await page.getByLabel(/Hydrated storage budget/).fill("1");
+  await page.getByLabel(/Free space automatically/).check();
+  await page.getByRole("button", { name: "Save offline settings" }).click();
+  await expect.poll(() => readFileSync(weights).equals(Buffer.from(pointer)), { timeout: 15000 }).toBe(true);
+  assert.equal(local("show", ":models/weights.bin"), pointer.trim());
+  await recovery.click();
+  await page.getByRole("button", { name: "Preview in new worktree" }).click({ timeout: 5000 });
+  await expect.poll(async () => local("worktree", "list").includes("-preview-") || await page.getByRole("dialog").innerText(), { timeout: 10000 }).toBe(true);
+  await expect(page.getByRole("banner")).toContainText("offline-preview-");
+  assert.equal(readFileSync(tracked, "utf8"), "checkpointed");
 });

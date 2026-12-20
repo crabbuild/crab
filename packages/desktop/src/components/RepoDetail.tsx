@@ -32,6 +32,8 @@ import { MergeEditor } from "./MergeEditor";
 import { EditorPane, EditorTab } from "./EditorPane";
 import { DiffView } from "../views/DiffView";
 import { QuickOpen } from "./QuickOpen";
+import { Recovery } from "./Recovery";
+import { OfflineFiles } from "./OfflineFiles";
 import { StatusBar } from "./StatusBar";
 import { useHydrationStatus } from "../hooks/useHydrationStatus";
 import { useFileWatcherRoot, useFileWatcher, getWatchPath } from "../hooks/useFileWatcher";
@@ -1035,6 +1037,10 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
 
       <div className={activeView === "terminal" ? "hidden" : undefined}>
         <StatusBar
+          controls={repo.path && !repo.is_remote && !repo.deferred && repo.native_session_id && <>
+            <Recovery repo={repo} />
+            <OfflineFiles repo={repo} hydration={hydration} status={gitStatus} />
+          </>}
           storageSnapshot={hydration.storageSnapshot}
           summary={hydration.summary}
           loading={hydration.loading}

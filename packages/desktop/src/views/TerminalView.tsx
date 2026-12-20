@@ -1,3 +1,4 @@
+import { rpc } from "../ipc";
 import { parseRepoId } from "../../services/ssh-types";
 import { terminalSnapshot } from "../../services/terminal-snapshot";
 import { tabVariants } from "@/components/ui/tabs";
@@ -1064,6 +1065,9 @@ export function TerminalView({ repo, persistenceKey, visible = true, defaultSess
       ...(profile?.env || {}),
     };
     try {
+      if (profile?.startupCommand && !repo.is_remote && repo.path && repo.native_session_id) {
+        await rpc.checkpoint(repo.repo_id, true);
+      }
       const result = await ptyIpc.spawn(cwd, shellPath, extraEnv, sessionTypeOverride ?? requestedSessionType, persistenceKey, profile?.startupCommand);
       const { id, resolvedSessionType } = result;
       pendingSpawnPaneIdsRef.current.delete(paneId);

@@ -137,7 +137,7 @@ export function useDesktopLauncher(
         const item = items.find(row => row[0] === id);
         if (!item) return;
         // The transfer service already confirms large selections with the byte count.
-        if (id === "git.push" || id === "git.pull") {
+        if ((id === "git.push" && repo.is_remote) || id === "git.pull") {
           const target = repo.label + (id === "git.push" ? " (" + context.currentBranch + ")" : "");
           if (!await mainProcess.dialogConfirm(item[1] + " in " + target + "?")) return;
         }
