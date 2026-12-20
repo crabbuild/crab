@@ -200,10 +200,7 @@ impl Mutation for ExecutorPermit {
                 }
                 schedule(ctx)?;
             }
-            (
-                Some(Evidence::Open),
-                Evidence::OpenRefused(SandboxFailureKind::Capacity | SandboxFailureKind::Refused),
-            ) => {}
+            (Some(Evidence::Open), Evidence::OpenRefused(SandboxFailureKind::Refused)) => {}
             (Some(Evidence::Open), Evidence::NotStarted)
                 if run.enrollment.is_some()
                     && (row.stop.is_some()

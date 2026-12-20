@@ -282,13 +282,16 @@ impl Cell for Parent {
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
                     "lose" => {
-                        let error = executor::open(&ctx, name).await.unwrap_err();
+                        let error = executor::open(&ctx, name, None).await.unwrap_err();
                         assert_eq!(
                             error.downcast_ref::<SandboxFailure>().unwrap().kind,
                             SandboxFailureKind::Unknown
                         );
                         let child = catalog.get(&ctx, name)?.unwrap();
                         assert_eq!(child.state, SandboxAllocationState::Reserved);
+                        assert!(storage
+                            .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
+                            .is_none());
                         serde_json::to_value(child)?
                     }
                     "open" | "recover" => {
@@ -297,7 +300,7 @@ impl Cell for Parent {
                         storage
                             .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
                         storage.sync().await?;
-                        let child = executor::open(&ctx, name).await?;
+                        let child = executor::open(&ctx, name, None).await?;
                         let child = if action == "recover" {
                             let mut stale = child.clone();
                             stale.execution_scope.push('0');
@@ -314,7 +317,7 @@ impl Cell for Parent {
                             child
                         };
                         assert_eq!(child.state, SandboxAllocationState::Ready);
-                        assert_eq!(executor::open(&ctx, name).await?, child);
+                        assert_eq!(executor::open(&ctx, name, None).await?, child);
                         if action == "recover" {
                             serde_json::to_value(child)?
                         } else {
@@ -413,7 +416,7 @@ impl Cell for Parent {
             let child = if matches!(action, "open" | "interrupt" | "deadline") {
                 // The fixed fixture assigns one name per job. Charge the executor
                 // before crossing the start gate, including a lost allocation reply.
-                storage.transaction_sync(|tx| {
+                let retry = storage.transaction_sync(|tx| {
                     let mut permits = tx.get_json("permits")?.unwrap_or_else(|| json!({}));
                     if permits[name].is_null() {
                         assert!(permits.as_object().unwrap().len() < 2);
@@ -422,17 +425,16 @@ impl Cell for Parent {
                     } else {
                         assert_eq!(permits[name]["executor"], self.executor);
                     }
-                    Ok(())
+                    executor::take_capacity_retry(tx, name)
                 })?;
                 storage.sync().await?;
-                let result = catalog
-                    .start_child(
-                        &ctx,
-                        name,
-                        "SANDBOXES",
-                        json!({"options":{"enable_internet":false}}),
-                    )
-                    .await;
+                if let Some(reserved) = &retry {
+                    assert_eq!(catalog.get(&ctx, name)?.as_ref(), Some(reserved));
+                    assert!(storage
+                        .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
+                        .is_none());
+                }
+                let result = executor::open(&ctx, name, retry.clone()).await;
                 if action == "open"
                     && result.as_ref().is_err_and(|error| {
                         error
@@ -440,16 +442,14 @@ impl Cell for Parent {
                             .is_some_and(|failure| failure.kind == SandboxFailureKind::Capacity)
                     })
                 {
-                    // Only a refused open can release a slot without a tombstone.
-                    // A command refusal on a ready child must keep its permit.
+                    // Keep the charge across placement retries. A replacement
+                    // generation must never inherit the refusal.
                     let reserved = catalog.get(&ctx, name)?.unwrap();
                     assert_eq!(reserved.state, SandboxAllocationState::Reserved);
-                    storage.transaction_sync(|tx| {
-                        let mut permits = tx.get_json("permits")?.unwrap();
-                        assert!(permits[name]["target"].is_null());
-                        permits.as_object_mut().unwrap().remove(name).unwrap();
-                        tx.put_json("permits", &permits)
-                    })?;
+                    assert_eq!(reserved.generation, 1);
+                    let permits = storage.get_json("permits")?.unwrap();
+                    assert_eq!(permits[name]["executor"], self.executor);
+                    assert!(permits[name]["target"].is_null());
                     storage.sync().await?;
                     return Ok(Output::Http(
                         http::Response::from_json(&SandboxFailureKind::Capacity)?
@@ -475,6 +475,11 @@ impl Cell for Parent {
                     exit_owner(&observed);
                 }
                 let allocation = result?;
+                if let Some(reserved) = retry {
+                    assert!(executor::same_child(reserved, &allocation));
+                    assert_eq!(allocation.state, SandboxAllocationState::Ready);
+                    println!("placement retry recovered original reservation");
+                }
                 if action == "interrupt" {
                     // Exit before replying. The observer's file is never used for recovery.
                     assert_eq!(fs::read_to_string("fault")?, "open");
@@ -897,6 +902,7 @@ async fn exercise(
     address: &str,
     name: &str,
     image: &str,
+    instance: &str,
     logs: &Path,
     budget: Duration,
 ) -> Result<Option<Value>, (String, &'static str)> {
@@ -906,7 +912,7 @@ async fn exercise(
     // whose collector may stop the sandbox before the first observation.
     let only = jobs(image);
     assert_eq!(only.len(), 64);
-    let allocation = profile(&only, image);
+    let allocation = check_profile(&only, image, instance);
     if matches!(name, "cancel" | "timeout" | "retired") {
         // After the stop there is no PID to locate the original cgroup.
         // Save the observer's cleanup evidence before arming the alarm.
@@ -1431,6 +1437,7 @@ async fn observer_timeout_retires_the_child_without_a_result() {
         &address,
         "lost",
         &image,
+        "basic",
         directory.path(),
         Duration::ZERO,
     )
@@ -1456,7 +1463,17 @@ async fn managed_runsc() {
         "workflow", "failure", "cancel", "timeout", "pressure", "oom", "node", "broken",
         "overflow", "tasks",
     ] {
-        match exercise(&client, &address, name, &image, logs.path(), SETTLE_BUDGET).await {
+        match exercise(
+            &client,
+            &address,
+            name,
+            &image,
+            "basic",
+            logs.path(),
+            SETTLE_BUDGET,
+        )
+        .await
+        {
             Ok(Some(result)) => receipts.push((name, result)),
             Ok(None) => {}
             Err((host, reason)) => {
@@ -1576,6 +1593,7 @@ async fn interrupted_owner() {
                 &address,
                 &fault,
                 &image,
+                "basic",
                 Path::new("."),
                 SETTLE_BUDGET,
             )

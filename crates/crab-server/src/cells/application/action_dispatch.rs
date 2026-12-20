@@ -183,6 +183,7 @@ async fn stage_checkout(
 
 pub(super) async fn drive(
     context: &Context,
+    opening: &tokio::sync::Mutex<()>,
     host: &Enrollment,
     run: &actions::Run,
     job: usize,
@@ -260,32 +261,42 @@ pub(super) async fn drive(
     let child = match evidence {
         Evidence::Open => {
             let name = assignment.name()?;
-            storage
+            let guard = opening.try_lock().map_err(|_| Error::Unavailable)?;
+            let retry = storage
                 .transaction_sync(|s| {
-                    Ok(actions::begin_open(
-                        &Transaction::alarm(s, now),
-                        job,
-                        &name,
-                    )?)
+                    actions::begin_open(&Transaction::alarm(s, now), job, &name)?;
+                    executor::take_capacity_retry(s, &name)
                 })
                 .map_err(Error::sdk)?;
             storage.sync().await.map_err(Error::sdk)?;
-            if lease.until <= unix_now_ms()? {
+            // A cancellation can commit during sync. Keep the last permit
+            // check and open together so retirement cannot certify absence
+            // while this activation can still create the named child.
+            let now = unix_now_ms()?;
+            if lease.until <= now
+                || !storage
+                    .transaction_sync(|s| {
+                        Ok(actions::permits(&Transaction::alarm(s, now))?.contains(&job))
+                    })
+                    .map_err(Error::sdk)?
+            {
                 return Ok(());
             }
-            let child = match executor::open(context, &name).await {
+            let result = executor::open(context, &name, retry).await;
+            drop(guard);
+            let child = match result {
                 Ok(child) => child,
                 Err(error) => {
-                    if let Some(failure) = error.downcast_ref::<SandboxFailure>()
-                        && matches!(
-                            failure.kind,
-                            SandboxFailureKind::Capacity | SandboxFailureKind::Refused
-                        )
-                    {
-                        record(Evidence::OpenRefused(failure.kind)).await?;
-                        return Ok(());
+                    match error.downcast_ref::<SandboxFailure>().map(|f| f.kind) {
+                        // The next alarm rechecks authority. Do not renew the
+                        // lease or release a slot while waiting for placement.
+                        Some(SandboxFailureKind::Capacity) => return Ok(()),
+                        Some(SandboxFailureKind::Refused) => {
+                            record(Evidence::OpenRefused(SandboxFailureKind::Refused)).await?;
+                            return Ok(());
+                        }
+                        _ => return Err(Error::sdk(error)),
                     }
-                    return Err(Error::sdk(error));
                 }
             };
             record(Evidence::Catalog(child)).await?;

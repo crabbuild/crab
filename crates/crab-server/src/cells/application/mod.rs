@@ -416,7 +416,9 @@ pub(crate) struct RepositoryHost {
     pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
 
+#[derive(Default)]
 struct ApplicationCell {
+    opening: tokio::sync::Mutex<()>,
     class: &'static str,
     owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
@@ -455,6 +457,7 @@ impl Cell for ApplicationCell {
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {
                     action_recovery::run(
                         &context,
+                        &self.opening,
                         self.owner.as_ref().and_then(|h| h.executor.as_deref()),
                     )
                     .await?;
@@ -863,15 +866,14 @@ pub(crate) fn compiled_with_xet_limit(
         Ok(Arc::new(ApplicationCell {
             class: repository::CLASS,
             owner: owner.clone(),
-            database_budget: None,
+            ..Default::default()
         }))
     })
     .map_err(Error::sdk)?
     .cell(directory::CLASS, |_, _| {
         Ok(Arc::new(ApplicationCell {
             class: directory::CLASS,
-            owner: None,
-            database_budget: None,
+            ..Default::default()
         }))
     })
     .map_err(Error::sdk)?;
@@ -879,40 +881,36 @@ pub(crate) fn compiled_with_xet_limit(
         .cell(tenant::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: tenant::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(organization::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: catalog::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(xet_index::CLASS, move |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: xet_index::CLASS,
-                owner: None,
                 database_budget: Some(xet_limit),
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(package_registry_catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry_catalog::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
@@ -920,15 +918,14 @@ pub(crate) fn compiled_with_xet_limit(
             Ok(Arc::new(ApplicationCell {
                 class: actions::CLASS,
                 owner: run_owner.clone(),
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?
         .cell(package_registry::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry::CLASS,
-                owner: None,
-                database_budget: None,
+                ..Default::default()
             }))
         })
         .map_err(Error::sdk)?;

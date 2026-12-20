@@ -4,8 +4,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use cellar::sdk::{
-    Context, HandlerFuture,
-    containers::{SandboxAllocation, SandboxAllocationState, SandboxCatalog},
+    Context, HandlerFuture, Storage,
+    containers::{
+        SandboxAllocation, SandboxAllocationState, SandboxCatalog, SandboxFailure,
+        SandboxFailureKind,
+    },
 };
 
 pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
@@ -82,24 +85,71 @@ pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
     ])
 }
 
-// Never start a second generation after an ambiguous reply. If an
-// allocation already exists the caller must reconcile its catalog state.
-pub(super) fn open(context: &Context, name: &str) -> HandlerFuture<SandboxAllocation> {
+// Consume the exact refusal in the transaction that arms the next open.
+// Sync it before calling Cellar so a lost reply cannot reuse a prior refusal.
+pub(super) fn take_capacity_retry(
+    storage: &Storage,
+    name: &str,
+) -> <HandlerFuture<Option<SandboxAllocation>> as std::future::Future>::Output {
+    let key = format!("actions/v1/capacity/{name}");
+    let Some(saved) = storage.get_json(&key)? else {
+        return Ok(None);
+    };
+    let reserved = serde_json::from_value(saved)?;
+    storage.delete(&key)?;
+    Ok(Some(reserved))
+}
+
+pub(super) fn open(
+    context: &Context,
+    name: &str,
+    retry: Option<SandboxAllocation>,
+) -> HandlerFuture<SandboxAllocation> {
     let context = context.clone();
     let name = name.to_owned();
     Box::pin(async move {
         let catalog = SandboxCatalog::open(&context)?;
-        if let Some(current) = catalog.get(&context, &name)? {
+        let current = catalog.get(&context, &name)?;
+        if let Some(retry) = retry {
+            if retry.generation != 1
+                || retry.binding != super::sandbox::BINDING
+                || retry.state != SandboxAllocationState::Reserved
+                || current.as_ref() != Some(&retry)
+            {
+                return Err(std::io::Error::other("Sandbox capacity reservation changed").into());
+            }
+        } else if let Some(current) = current {
+            // Without proof of pre-submission refusal, only inspect the
+            // original reservation. Never repeat an ambiguous create.
             return Ok(current);
         }
-        catalog
+        let result = catalog
             .start_child(
                 &context,
                 &name,
                 super::sandbox::BINDING,
                 json!({"options":{"enable_internet":false}}),
             )
-            .await
+            .await;
+        let Err(error) = result else {
+            return result;
+        };
+        if error.downcast_ref::<SandboxFailure>().map(|f| f.kind)
+            != Some(SandboxFailureKind::Capacity)
+        {
+            return Err(error);
+        }
+        // Cellar proves no provider submission only for this specific start.
+        // A dropped or uncheckpointed response must fall back to inspection.
+        if let Some(reserved) = catalog.get(&context, &name)?.filter(|child| {
+            child.state == SandboxAllocationState::Reserved && child.generation == 1
+        }) {
+            context.storage()?.put_json(
+                &format!("actions/v1/capacity/{name}"),
+                &serde_json::to_value(reserved)?,
+            )?;
+        }
+        Err(error)
     })
 }
 

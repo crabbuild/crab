@@ -210,7 +210,7 @@ pub(super) struct Grant {
     pub jobs: BTreeSet<usize>,
 }
 
-fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
+pub(super) fn permits(ctx: &Transaction<'_>) -> Result<BTreeSet<usize>> {
     ctx.document(PERMITS)?.ok_or(Error::NotInitialized)
 }
 
@@ -233,7 +233,10 @@ pub(super) fn begin_open(ctx: &Transaction<'_>, job: usize, name: &str) -> Resul
     }
 }
 
-pub(super) fn opening(ctx: &Transaction<'_>, job: usize) -> Result<Option<String>> {
+pub(super) fn revoked_opening(ctx: &Transaction<'_>, job: usize) -> Result<Option<String>> {
+    if permits(ctx)?.contains(&job) {
+        return Err(Error::RequestConflict);
+    }
     ctx.document(&opening_key(job))
 }
 

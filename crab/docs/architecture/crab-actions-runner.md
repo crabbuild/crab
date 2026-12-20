@@ -1739,17 +1739,36 @@ retired the child after cancellation. The memory and output overflow
 cases also retired before the next allocation. Unpaced bursts and
 fleet-wide output storage remain unqualified.
 
+On 2026-12-20 the Cellar 0.2.4 Linux ARM64 managed probe passed in
+89.70 seconds. It hit the PID cap at 493 children and recovered success,
+failure, cancellation, timeout and output overflow after restart. The
+separate owner-loss probe passed all nine interruption points in 147.32
+seconds. Both used the same host and retained its disk. Neither covers
+permanent host loss.
+
 #### Fleet placement and disk contention
 
-The split-role qualification uses Crab's 10-second serving lease, default
-log publication timeout, 30-second replica durability budget and on-demand
-paging. It leaves batching and wake scheduling at SDK defaults. The test
-still requires admission in 10 seconds. A cold refresh can hold the shared
+Both split-role probes use Crab's 10-second serving lease, default log
+publication timeout, 30-second replica durability budget and on-demand
+paging. They leave batching and wake scheduling at SDK defaults. They
+stop retrying explicit capacity refusals after 10 seconds. A single
+start request can take longer. A cold refresh can hold the shared
 [capacity claim](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/fleet/ownership.rs#L67-L90)
-for three sample intervals without a previous answer. The fixture samples
-once a second, allowing takeover within that window while reducing offered
-scans from 20 per second. This is a fixture setting. The server retains the
-five-second SDK interval.
+for three sample intervals without a previous answer. The basic fixture
+samples once a second, allowing takeover inside the retry window while
+reducing offered scans from 20 per second. The compute probe keeps the
+SDK sample period and handler budget used by Crab Server.
+
+| Profile | Host capacity | Fleet sample | Handler | Peer operation |
+| --- | --- | --- | --- | --- |
+| `basic` | Two slots sharing 1 GiB | 1 s | 10 s | 15 s |
+| `compute-2` | One slot with 4 GiB | 5 s | 300 s | 30 s |
+
+The compute probe also uses the server's 90-second shutdown budget.
+Both profiles verify the exact CPU, memory and PID limits on both jobs,
+refusal at capacity, streamed output and deletion after handoff. They
+use two nodes on one VM with a SQLite bucket and a fixture parent.
+Neither exercises HTTP workflow admission or real object storage.
 
 On a disposable Linux VM with the two pinned images above, stage
 [qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
@@ -1759,16 +1778,68 @@ scratch directory. Run one probe at a time.
 ```sh
 mkdir scratch
 TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-2 --trials 3
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
-default is one trial. Repeated trials run serially and stop on the first
+default is one trial. The harness rejects a missing or ignored test before
+accessing Docker. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
+
 The writer reuses 8 MiB and syncs 64 KiB per iteration with a 25 ms pause.
+A separate thread watches the 150-second probe deadline so a stalled sync
+cannot prevent termination. A writer error or a writer still blocked
+five seconds after the probe exits fails the trial. Even on failure,
+the harness compares container and network IDs with the starting set.
+Check the disposable host for leftover resources before retrying.
 The report measures the share of elapsed time when at least one task in
 the guest was stalled on I/O. Check the exit code, both node log seals,
 the surviving peer's exact deletion record and the empty Docker inventory.
+
+On 2026-12-19 three separate Cellar 0.2.4 `basic` pressure invocations
+on a 2-vCPU, 3 GiB ARM64 VM failed at the first open. Each returned
+HTTP 500 at the 10-second handler deadline. Guest I/O stalls occupied
+71.0%, 67.2% and 68.8% of the respective trials. Two left an exited
+fence helper and one left a created job container. Each also left two
+empty bridges. The operator verified each image, host label and resource
+ID before cleanup. The same binary without the writer passed in 95.63 s
+and restored the initial inventory. The shared host had concurrent builds.
+These are fixture failures. The production handler has a longer deadline.
+
+On 2026-12-20, the first `compute-2` run with Cellar 0.2.4 on a
+3-vCPU, 6 GiB ARM64 VM passed in 112.88 s with 72.1% I/O pressure.
+The next run hit the capacity retry limit while the fleet sample
+was refreshing. It left the Docker inventory unchanged. A five-second
+sample can hold a refresh claim for 15 seconds, beyond the ten-second
+probe window. Keep cold placement open.
+
+After sharing the server's capacity retry code with the probe, three
+consecutive trials on that VM passed. The second job first received
+a capacity refusal while the first occupied the slot. Once the first
+job retired, each retry consumed its refusal and reused the exact
+reservation. Both jobs had 2 vCPUs, 4 GiB and a 1,024 PID cap. Each
+trial streamed output, sealed both logs, recovered the same deletion
+receipt on the surviving peer and restored the initial Docker inventory.
+
+| Elapsed | I/O PSI some | Disk syncs | Acknowledged cursor |
+| ---: | ---: | ---: | ---: |
+| 39.09 s | 34.9% | 776 | 53 |
+| 36.10 s | 44.4% | 601 | 53 |
+| 37.56 s | 45.3% | 515 | 54 |
+
+The probe retried typed refusals every 100 ms. The server retries on
+its dispatch alarm and rechecks its own lease. These runs do not
+establish a latency improvement or a production placement guarantee.
+
+On the same VM the first `basic` trial retired the first job but
+missed the second placement deadline after the fleet sample expired
+during refresh. I/O pressure reached 51.1%. No containers remained.
+The operator checked the host labels and removed the two empty test
+bridges by ID. Three repeats passed in 31.95, 61.42 and 26.46 seconds
+at 20.6%, 48.5% and 4.8% I/O pressure. All three recovered the original
+reservation and restored the Docker inventory. The second repeat waited
+for a refresh. The failures under heavier load remain unresolved.
 
 With released Cellar 0.2.2 on a two-CPU ARM64 VM, two initial trials
 with the default sample period and the old shorter lease and log budgets
@@ -2041,24 +2112,36 @@ A private Repository command binds an acknowledged reservation to the
 immutable attempt, job, executor and manifest before open. Retries
 reconcile the same name. The ledger keeps one charge while either the
 queue or the executor holds the job. An unknown outcome retains it.
-A typed open refusal before allocation or a newer Deleted record for
-the exact bound generation clears the executor claim. A terminal receipt
+A permanent refusal before provider submission or a newer Deleted
+record for the exact bound generation clears the executor claim. A terminal receipt
 waits for cleanup. These state transitions use the native Repository.
 ActionRun binds the first generation in the configured sandbox class.
+A typed capacity refusal keeps the slot charged while the 60-second
+lease runs down. The next dispatch alarm must consume the stored refusal
+before trying the exact same reservation. This uses the open checkpoint
+and the existing three-second dispatch alarm. A second retry needs
+another capacity refusal. No waiting job renews its placement lease.
 After an ambiguous start it records the original reservation. While
 the lease remains live, the next alarm can inspect that same child.
 Recovery from a reservation requires both a ready child and a running
 provider, even when the parent already saved Ready. The alarm records
 the exact allocation and checks Repository authority again before
-submission. It never repeats create to resolve a reservation. A stopped
+submission. It never repeats create after an ambiguous reply. A stopped
 provider leaves the charge pending until retirement.
 
 When the open intent exists but the named reservation is absent, only
 a terminal attempt can close admission for all its children. ActionRun
 awaits both Cellar retirement checkpoints and checks the name again.
 Cellar retains deleted allocation names, so a reservation racing closure
-cannot pass as an unstarted job. A partial cancellation leaves admission
-open and the unresolved slot charged. See the
+cannot pass as an unstarted job.
+
+Partial cancellation leaves sibling admission open. After durable
+revocation, the parent checks the original assignment name while
+excluding an in-flight open. A busy open retries on the existing alarm.
+A delayed opener rechecks its permit under the same lock. An absent
+reservation releases only the unbound claim for that revoked job.
+This requires Cellar to fence previous activations and persist a
+reservation before any provider request. See the
 [executor claim lifecycle](../../../crates/crab-server/CELLAR.md#cell-classes).
 
 On 2026-12-19 the [signed enrollment test](../../../crates/crab-server/src/cells/native_tests.rs)
@@ -2070,6 +2153,12 @@ an empty executor claim set and a grant for the waiting run. The test
 used the native Repository and ActionRun without a container service.
 It covers an interrupted open before provider contact. It does not
 prove recovery after losing a runner disk.
+
+The two-leg variant also replaces only the first job after restart.
+It checks that the sibling holds the sole claim and reaches the open
+checkpoint on the same parent while the replaced job stays cancelled.
+Then it cancels the remaining job and checks that the next signed run
+receives the slot after the parent reaches Deleted.
 
 A writer may cancel the whole attempt through the manual API. This shares
 the durable delivery queue with replacements, even while waiting for
@@ -2694,8 +2783,9 @@ fixture has one timed job, synthetic logs and a fixed command list.
 The parent saves a permit against the registered executor digest before
 opening a child. It binds the original parent incarnation, allocation
 generation and execution scope, then fixes the command digest at submission.
-An ambiguous open keeps its charge. Only a proven open refusal before
-allocation or a matching deletion record releases it. A lost retirement
+An ambiguous open keeps its charge. A capacity refusal also retains
+the charge across retries. A permanent pre-submission refusal or a
+matching deletion record releases it. A lost retirement
 reply can be reconciled from that record before returning the saved result.
 The two fixture slots remain local to the trusted parent. The Repository
 has a separate durable executor claim. The

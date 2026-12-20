@@ -403,6 +403,15 @@ fn fleet(
 
 #[test]
 fn api_routes_to_runner_and_retires_at_capacity() {
+    split_roles(BASIC);
+}
+
+#[test]
+fn compute_runner_retires_at_capacity_with_server_deadlines() {
+    split_roles(COMPUTE);
+}
+
+fn split_roles(resources: sandbox::Resources) {
     let runtime = |threads| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -415,12 +424,23 @@ fn api_routes_to_runner_and_retires_at_capacity() {
     runtime(4).block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let profile = Profile::load();
+        let mut profile = Profile::load();
+        profile.resources = resources;
         let bucket = cellar::bucket::Bucket::open_dev(&root.join("fleet.sqlite")).unwrap();
         let mut runner = profile.prepare(&root.join("runner"), "runner", false).await;
         let mut api = profile.prepare(&root.join("api"), "api", false).await;
-        fleet(&mut runner, &bucket, &core);
-        fleet(&mut api, &bucket, &core);
+        for host in [&mut runner, &mut api] {
+            let sample = host.config.maintenance.fleet_sample_period;
+            fleet(host, &bucket, &core);
+            if profile.resources.instance == COMPUTE.instance {
+                // Mirror the server's cold restore and handoff budgets. Keep
+                // the shorter basic probe independent for latency regressions.
+                host.config.maintenance.fleet_sample_period = sample;
+                host.config.runtime.handler_budget = RuntimePolicy::default().handler_budget;
+                host.config.actor.core.operation_deadline_ms = Some(30_000);
+                host.config.shutdown.total_ms = 90_000;
+            }
+        }
         profile.attach_engine(&mut runner);
         assert!(api.services.containers.is_none());
         assert!(api.graph.primary.containers.is_empty());
@@ -430,7 +450,7 @@ fn api_routes_to_runner_and_retires_at_capacity() {
         admit(&client, &address, "lost").await;
         let id = jobs(&profile.image);
         assert_eq!(id.len(), 64);
-        let allocation = super::profile(&id, &profile.image);
+        let allocation = check_profile(&id, &profile.image, profile.resources.instance);
         assert_eq!(
             docker(&[
                 "inspect",
@@ -455,6 +475,7 @@ fn api_routes_to_runner_and_retires_at_capacity() {
             &address,
             "node",
             &profile.image,
+            profile.resources.instance,
             logs.path(),
             SETTLE_BUDGET,
         )

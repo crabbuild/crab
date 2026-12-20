@@ -120,9 +120,18 @@ until ActionRun confirms removal or delivers a terminal receipt. The ledger
 counts the union of queued reservations and executor claims. The private
 executor command binds an acknowledged job to the frozen run, executor and
 manifest before open. A second request reconciles the same name. Release
-requires proof that a revoked claim never started, a definite open
-refusal before allocation or a later Deleted record for the same catalog
-generation. A terminal receipt retries while any claim remains.
+requires proof that a revoked claim never started, a permanent open
+refusal before provider submission or a later Deleted record for the same
+catalog generation. A terminal receipt retries while any claim remains.
+
+A typed Cellar `Capacity` refusal keeps the charge and the original
+60-second lease. The next alarm rechecks Repository authority, records
+consumption of the refusal and checks the local permit after the write
+is durable. Only an unchanged first-generation reservation can retry
+the start. Each retry needs a fresh refusal. If the reply is lost, the
+parent can only inspect an existing reservation. Waiting for capacity
+does not renew the lease or increase idle fleet sampling.
+
 On a partial cancellation ActionRun schedules
 retirement for the cancelled grants. On timeout or terminal delivery it
 checks every active claim for that attempt. Only the original parent can
@@ -141,13 +150,19 @@ running provider. The alarm records that allocation and checks authority
 again before submission. It never starts a replacement to resolve a
 reservation. Cleanup can bind the same generation after revocation.
 
-An open intent can survive a crash before Cellar reserves a child. If the
-whole run has ended and the matching name is absent, ActionRun closes
-its catalog permanently. It waits for Cellar to confirm that every child
-has retired, then checks the name again. Only a still-absent name proves
-the job never started. A failed checkpoint, a concurrent reservation or
-partial cancellation keeps the claim pending. Other jobs in the same
-attempt may still need to open sandboxes after partial cancellation.
+An open intent can survive a crash before Cellar reserves a child.
+ActionRun rechecks the job permit after persisting the intent. Each
+activation serializes this last check and open against partial cleanup.
+After durable revocation, a cancelled job cannot regain a permit. If
+the open is still in flight, cleanup retries. Otherwise the parent can
+release an unbound claim when the matching name is absent. This relies
+on Cellar fencing retired activations and persisting the reservation
+before any provider request. Sibling jobs retain catalog access.
+
+When the whole run has ended and the matching name is absent, ActionRun
+closes its catalog permanently. It waits for Cellar to confirm that
+every child has retired, then checks the name again. A failed checkpoint
+or concurrent reservation keeps the claim pending.
 
 Opening a claim starts a 60-second lease capped by the job timeout and
 the run and queue deadlines. The trusted assignment contains a hex Ed25519

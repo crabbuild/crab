@@ -107,6 +107,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
 
 pub(super) async fn run(
     context: &Context,
+    opening: &tokio::sync::Mutex<()>,
     executor: Option<&crate::cells::enrollment::Enrollment>,
 ) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
@@ -119,7 +120,8 @@ pub(super) async fn run(
         actions::Work::Dispatch(run, job) => {
             storage.sync().await.map_err(Error::sdk)?;
             if let Some(executor) = executor
-                && let Err(error) = action_dispatch::drive(context, executor, run, *job).await
+                && let Err(error) =
+                    action_dispatch::drive(context, opening, executor, run, *job).await
             {
                 tracing::warn!(run=%run.key.run, job, %error, "Actions dispatch pending");
             }
@@ -130,7 +132,7 @@ pub(super) async fn run(
     };
     // A local timeout must be durable before crossing the sandbox boundary.
     storage.sync().await.map_err(Error::sdk)?;
-    if let Err(error) = retire(context, run, jobs).await {
+    if let Err(error) = retire(context, opening, run, jobs).await {
         tracing::warn!(run=%run.key.run, %error, "Actions executor retirement pending");
         return Ok(());
     }
@@ -162,6 +164,7 @@ pub(super) async fn run(
 // Missing evidence for a bound child always keeps the Repository charge.
 async fn retire(
     context: &Context,
+    opening: &tokio::sync::Mutex<()>,
     run: &actions::Run,
     jobs: Option<&std::collections::BTreeSet<usize>>,
 ) -> Result<()> {
@@ -186,27 +189,34 @@ async fn retire(
             Evidence::Open if run.enrollment.is_some() => {
                 let job = permit.assignment.job;
                 let now = unix_now_ms()?;
-                let opening = context
+                let intent = context
                     .storage()
                     .map_err(Error::sdk)?
-                    .transaction_sync(|s| Ok(actions::opening(&Transaction::alarm(s, now), job)?))
+                    .transaction_sync(|s| {
+                        Ok(actions::revoked_opening(&Transaction::alarm(s, now), job)?)
+                    })
                     .map_err(Error::sdk)?;
-                let child = if let Some(name) = opening {
+                let child = if let Some(name) = intent {
                     if name != permit.assignment.name()? {
                         pending = true;
                         continue;
                     }
                     let catalog = cellar::sdk::containers::SandboxCatalog::open(context)
                         .map_err(Error::sdk)?;
-                    let child = catalog.get(context, &name).map_err(Error::sdk)?;
-                    // Partial cancellation must leave sibling admission open.
-                    if child.is_none()
-                        && (jobs.is_some() || !close_unreserved(context, &catalog, &name).await?)
-                    {
-                        pending = true;
-                        continue;
+                    if jobs.is_some() {
+                        // Revocation is durable and Grant rejects cancelled jobs.
+                        // Exclude an earlier open here. Cellar fences retired
+                        // activations and checkpoints reservations before I/O.
+                        let _guard = opening.try_lock().map_err(|_| Error::Unavailable)?;
+                        catalog.get(context, &name).map_err(Error::sdk)?
+                    } else {
+                        let child = catalog.get(context, &name).map_err(Error::sdk)?;
+                        if child.is_none() && !close_unreserved(context, &catalog, &name).await? {
+                            pending = true;
+                            continue;
+                        }
+                        child
                     }
-                    child
                 } else {
                     None
                 };

@@ -608,15 +608,17 @@ jobs:
             .output,
         Receipt::Reconcile(name.clone())
     );
-    assert!(matches!(
-        update(
-            &node.client,
-            assignment.clone(),
-            Evidence::OpenRefused(SandboxFailureKind::Unknown)
-        )
-        .await,
-        Err(Error::RequestConflict)
-    ));
+    for kind in [SandboxFailureKind::Unknown, SandboxFailureKind::Capacity] {
+        assert!(matches!(
+            update(
+                &node.client,
+                assignment.clone(),
+                Evidence::OpenRefused(kind)
+            )
+            .await,
+            Err(Error::RequestConflict)
+        ));
+    }
     let mut allocation = SandboxAllocation {
         name,
         parent_incarnation: "e".repeat(32),
@@ -1141,11 +1143,14 @@ impl cellar::sdk::Cell for WatchOpen {
         Box::pin(async move {
             let alarm = matches!(event, cellar::sdk::Invocation::Alarm { .. });
             let output = self.cell.clone().invoke(context.clone(), event).await?;
-            if alarm
-                && let Some(name) = context
-                    .storage()?
-                    .get_json(&super::actions::opening_key(0))?
-            {
+            if !alarm {
+                return Ok(output);
+            }
+            let storage = context.storage()?;
+            for job in 0..2 {
+                let Some(name) = storage.get_json(&super::actions::opening_key(job))? else {
+                    continue;
+                };
                 let name: String = serde_json::from_value(name)?;
                 let catalog = SandboxCatalog::open(&context)?;
                 assert!(catalog.get(&context, &name)?.is_none());
@@ -1167,8 +1172,16 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use std::time::Duration;
 
     let repository = Uuid::now_v7();
-    let source =
-        "on: workflow_dispatch\njobs: {build: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}";
+    let source = r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix: {variant: [a, b]}
+    concurrency: 'build-${{ matrix.variant }}'
+    steps: [{run: echo hi}]
+"#;
     let plan = crate::actions::plan::fixture(source).unwrap();
     let local = tempfile::tempdir().unwrap();
     let issuer = SigningKey::from_bytes(&[11; 32]);
@@ -1239,7 +1252,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     .await;
     let client = &node.client;
     client.initialize(repository).await.unwrap();
-    let other = submit(client, repository, &source.replace("hi", "different")).await;
+    let other = submit(client, repository, &source.replace("build-", "different-")).await;
     assert!(other.run.enrollment.is_none());
     // Planning must not consume the only physical execution slot.
     assert_eq!(other.permitted, [0].into());
@@ -1344,7 +1357,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     ));
     assert!(
         client
-            .query::<Active>(repository, None, other.run)
+            .query::<Active>(repository, None, other.run.clone())
             .await
             .unwrap()
             .output
@@ -1364,24 +1377,62 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     .await;
     let client = &restarted.client;
     let run = row.run.key.run;
+    let cancel = async |run| {
+        assert!(matches!(
+            client
+                .command::<CancelRun>(
+                    repository,
+                    identity(),
+                    CancelRun {
+                        repository,
+                        owner_epoch: 1,
+                        run
+                    }
+                )
+                .await
+                .unwrap()
+                .output,
+            CancelResult::Accepted
+        ));
+    };
+    cancel(other.run.key.run).await;
+    // Displace only the open leg. Its sibling needs the same parent's
+    // catalog and the sole enrolled slot after the interrupted open.
+    let replacement = submit(client, repository,
+        "on: workflow_dispatch\njobs: {work: {concurrency: build-a, runs-on: ubuntu-latest, steps: [{run: echo hi}]}}",
+    ).await;
+    let sibling = tokio::time::timeout(Duration::from_secs(45), async {
+        while let Some((target, state)) = witness.recv().await {
+            if target != name {
+                assert_eq!(state, None);
+                return target;
+            }
+        }
+        panic!("missing sibling open");
+    })
+    .await
+    .unwrap();
+    let active = client
+        .query::<Active>(repository, None, row.run.clone())
+        .await
+        .unwrap()
+        .output;
+    let [active] = active.as_slice() else {
+        panic!("expected only the sibling claim");
+    };
+    assert_eq!(active.assignment.job, 1);
+    assert_eq!(active.assignment.name().unwrap(), sibling);
+    assert!(matches!(active.evidence, Evidence::Open));
+    let view = client
+        .query::<super::actions::Inspect>(Address::ActionRun(row.run.key), None, row.run.clone())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(view.jobs[0].superseded_by, Some(replacement.run.key.run));
+    assert_eq!(view.permits, [1].into());
     let queued = submit(client, repository, source).await;
     assert!(queued.permitted.is_empty());
-    assert!(matches!(
-        client
-            .command::<CancelRun>(
-                repository,
-                identity(),
-                CancelRun {
-                    repository,
-                    owner_epoch: 1,
-                    run
-                }
-            )
-            .await
-            .unwrap()
-            .output,
-        CancelResult::Accepted
-    ));
+    cancel(run).await;
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let prior = client
@@ -1409,7 +1460,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some((target, state)) = witness.recv().await {
-            if target == name && state == Some(SandboxParentState::Deleted) {
+            if target == sibling && state == Some(SandboxParentState::Deleted) {
                 return;
             }
         }
