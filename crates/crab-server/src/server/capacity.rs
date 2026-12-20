@@ -147,7 +147,7 @@ impl CellCapacityReport {
     pub(crate) fn measure(cells: &crate::CellsConfig) -> Result<Self> {
         let resources =
             crate::resources::local_resources(&cells.data_dir, cells.local_disk_limit_bytes)?;
-        Self::from_resources(resources, cells.actions_executor.is_some())
+        Self::from_resources(resources, cells.hosts_actions())
     }
 
     pub(crate) fn from_resources(

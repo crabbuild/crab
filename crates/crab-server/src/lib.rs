@@ -43,15 +43,16 @@ pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
 pub use config::{
-    ActionsExecutorConfig, AuthProvider, BranchProtection, BuildkiteBinding, BuildkiteJob,
-    CellDurabilityMode, CellsConfig, Config, DownloadConfig, ExternalBinding, ExternalJob,
-    GitHubActionsBinding, GitHubActionsJob, GitHubConfig, HuggingFaceConfig, ImportConfig,
-    NotificationEmailConfig, OidcConfig, PipelineBinding, RepositoryAccess, RepositoryConfig,
-    RepositoryGroup, RepositoryMember, S3Config, StorageConfig, WebhookDestination,
+    ActionsExecutorConfig, ActionsPlacement, AuthProvider, BranchProtection, BuildkiteBinding,
+    BuildkiteJob, CellDurabilityMode, CellsConfig, Config, DownloadConfig, ExternalBinding,
+    ExternalJob, GitHubActionsBinding, GitHubActionsJob, GitHubConfig, HuggingFaceConfig,
+    ImportConfig, NotificationEmailConfig, OidcConfig, PipelineBinding, RepositoryAccess,
+    RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config, StorageConfig,
+    WebhookDestination,
 };
 pub use server::organization_membership::OrganizationMembershipStatus;
-pub use server::serve;
 pub use server::storage::probe_storage;
+pub use server::{runner, serve};
 
 /// Returns the resource-derived Cell admission envelope for this process.
 pub fn cell_capacity(config: &Config) -> Result<Vec<u8>> {

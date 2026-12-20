@@ -311,10 +311,29 @@ pub struct CellsConfig {
     pub durability: CellDurabilityMode,
 }
 
+impl CellsConfig {
+    pub(crate) fn hosts_actions(&self) -> bool {
+        self.actions_executor
+            .as_ref()
+            .is_some_and(|executor| executor.placement == ActionsPlacement::Local)
+    }
+}
+
+/// Whether this peer advertises native sandbox capacity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionsPlacement {
+    #[default]
+    Local,
+    Remote,
+}
+
 /// Local trust root and key material for one signed Actions deployment.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionsExecutorConfig {
+    #[serde(default)]
+    pub placement: ActionsPlacement,
     pub release_key: String,
     pub server_source: String,
     pub catalog: PathBuf,

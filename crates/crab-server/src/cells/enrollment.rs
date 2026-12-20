@@ -1,4 +1,4 @@
-//! Operator authority for a pinned workflow and a local Cellar executor.
+//! Operator authority for a pinned workflow and a Cellar executor.
 use super::{Error, Result, actions::Run, unix_now_ms};
 use crate::ActionsExecutorConfig;
 use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
@@ -300,7 +300,15 @@ impl Enrollment {
         services: &mut ExternalNodeServices,
         graph: &mut DeploymentGraph,
         application: Arc<dyn Application>,
+        local: bool,
     ) -> Result<Arc<dyn Application>> {
+        if !local {
+            super::sandbox::declare(graph);
+            return Ok(super::sandbox::application(
+                application,
+                Arc::new(Remote(self.digest.clone())),
+            ));
+        }
         if !cfg!(target_os = "linux") {
             return Err(Error::Invalid(
                 "Actions execution requires Linux with runsc",
@@ -328,5 +336,34 @@ impl Enrollment {
         )
         .await?;
         Ok(super::sandbox::application(application, executor))
+    }
+}
+
+// Cellar reads the parent's executor digest and native capacity requirement
+// to authorize placement. A controller never owns an engine, even for cleanup.
+struct Remote(String);
+
+impl cellar::sdk::containers::SandboxExecutor for Remote {
+    fn configuration_digest(&self) -> &str {
+        &self.0
+    }
+
+    fn requires_native_capacity(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        _: cellar::sdk::Context,
+        _: String,
+        _: serde_json::Value,
+    ) -> cellar::sdk::HandlerFuture<serde_json::Value> {
+        use cellar::sdk::containers::{SandboxFailure, SandboxFailureKind};
+        Box::pin(async {
+            Err(SandboxFailure {
+                kind: SandboxFailureKind::Refused,
+            }
+            .into())
+        })
     }
 }

@@ -15,6 +15,7 @@ pub(crate) fn signed(
 ) -> crate::ActionsExecutorConfig {
     let release = SigningKey::from_bytes(&rand::random());
     let config = crate::ActionsExecutorConfig {
+        placement: crate::ActionsPlacement::Local,
         server_source: "c".repeat(40),
         release_key: public(&release),
         catalog: dir.join("catalog.json"),

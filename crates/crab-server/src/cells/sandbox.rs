@@ -16,18 +16,20 @@ pub(super) struct Resources {
     pub memory_bytes: u64,
 }
 
+pub(super) fn declare(graph: &mut DeploymentGraph) {
+    let options = &mut graph.primary.options;
+    options.do_classes.push(CLASS.into());
+    options.bindings.push((BINDING.into(), CLASS.into()));
+}
+
 pub(super) fn engine(
     graph: &mut DeploymentGraph,
     image: String,
     fence: String,
     resources: Resources,
 ) -> SdkResult<cellar::container::EngineOptions> {
+    declare(graph);
     let deployment = &mut graph.primary;
-    deployment.options.do_classes.push(CLASS.into());
-    deployment
-        .options
-        .bindings
-        .push((BINDING.into(), CLASS.into()));
     deployment
         .containers
         .push(cellar::container::ContainerSpec {

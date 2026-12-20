@@ -321,7 +321,12 @@ pub(crate) async fn start_with_buckets(
     };
     if let Some(enrollment) = &executor {
         application = enrollment
-            .install(&mut services, &mut graph, application)
+            .install(
+                &mut services,
+                &mut graph,
+                application,
+                config.cells.hosts_actions(),
+            )
             .await?;
     }
     let applications = CompiledApplications::default()
@@ -464,7 +469,7 @@ async fn start_test_node(
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let budget = crate::server::capacity::CellCapacityReport::from_resources(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
-        config.cells.actions_executor.is_some(),
+        config.cells.hosts_actions(),
     )
     .unwrap()
     .admission;

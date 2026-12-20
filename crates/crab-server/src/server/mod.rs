@@ -478,6 +478,31 @@ impl Config {
 
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
+    run(config, Role::Server).await
+}
+
+/// Host enrolled Actions sandboxes on a private Cellar peer.
+pub async fn runner(config: Config) -> Result<()> {
+    if !config.cells.hosts_actions() {
+        return Err(crate::Error::Config(
+            "runner requires a local cells.actions_executor enrollment",
+        ));
+    }
+    if config.s3.is_some() || config.s3_gateway.is_some() || config.huggingface.is_some() {
+        return Err(crate::Error::Config(
+            "runner cannot host S3, S3 gateway or Hugging Face listeners",
+        ));
+    }
+    run(config, Role::Runner).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Server,
+    Runner,
+}
+
+async fn run(config: Config, role: Role) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
     let root = crate::storage_root::StorageRoot::build(&config.storage)?;
@@ -586,9 +611,17 @@ pub async fn serve(config: Config) -> Result<()> {
     )?);
     let tls = crate::peer::tls::LoadedPeerTls::load(&config.cells)?;
     let node_name = config.cell_node_name();
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let public_address = listener.local_addr()?;
     let management_listener = tokio::net::TcpListener::bind(config.management_listen).await?;
+    // Cellar requires a bound ingress address distinct from its internal
+    // listener. Only authenticated peers can reach a runner's ingress.
+    let (listener, public_address) = match role {
+        Role::Server => {
+            let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            let address = listener.local_addr()?;
+            (Some(listener), address)
+        }
+        Role::Runner => (None, management_listener.local_addr()?),
+    };
     // Bind before Cell startup so a taken port fails fast; accept only after
     // verification, like the public listener.
     let mut s3_listener = match &config.s3 {
@@ -795,9 +828,17 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public = async move {
-        axum::serve(listener, public_app)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
+        match listener {
+            Some(listener) => {
+                axum::serve(listener, public_app)
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+            }
+            None => {
+                stop.cancelled().await;
+                Ok(())
+            }
+        }
     };
     tokio::pin!(public);
     let mut management_ended = false;
@@ -827,6 +868,18 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
+                  // Either peer can own Repository and ActionRun Cells. Keep
+                  // catalog and Actions outboxes live without starting public
+                  // services or unrelated maintenance on runner nodes.
+                  let refresh = server.clone();
+                  let (updates, discovery) = tokio::sync::watch::channel(None);
+                  background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
+                  if let Some(work) = source_work.take() {
+                      background.spawn(management::action_sources::run(server.clone(), work));
+                  }
+                  if role == Role::Runner {
+                      continue;
+                  }
                   if let Some(billing) = server.billing.clone() {
                       let service = server.clone();
                       let capture = billing.clone();
@@ -875,12 +928,6 @@ pub async fn serve(config: Config) -> Result<()> {
                           cancellation.clone().cancelled_owned(),
                       )))
                   });
-                  let refresh = server.clone();
-                  let (updates, discovery) = tokio::sync::watch::channel(None);
-                  background.spawn(async move { background::refresh_catalog(refresh, updates).await; Ok(()) });
-                  if let Some(work) = source_work.take() {
-                      background.spawn(management::action_sources::run(server.clone(), work));
-                  }
                   background.spawn(background::sweep_git_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });

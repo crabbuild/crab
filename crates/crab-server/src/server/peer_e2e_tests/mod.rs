@@ -122,7 +122,7 @@ impl Host {
         let budget = crate::server::capacity::CellCapacityReport::from_resources(
             crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes)
                 .unwrap(),
-            config.cells.actions_executor.is_some(),
+            config.cells.hosts_actions(),
         )
         .unwrap()
         .admission;

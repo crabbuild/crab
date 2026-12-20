@@ -10,6 +10,46 @@ fn local_config(storage_url: &str) -> Config {
 }
 
 #[test]
+fn only_local_enrollment_reserves_sandbox_capacity() {
+    let mut config = local_config("s3://bucket/repositories");
+    assert!(!config.cells.hosts_actions());
+    let enrollment = r#"
+        release_key = "release"
+        server_source = "revision"
+        catalog = "catalog"
+        catalog_signature = "catalog.sig"
+        issuer = "issuer"
+        policy = "policy"
+        signature = "policy.sig"
+        signing_key = "signer"
+    "#;
+    for (placement, local) in [
+        ("", true),
+        ("placement = 'local'", true),
+        ("placement = 'remote'", false),
+    ] {
+        config.cells.actions_executor =
+            Some(toml::from_str(&format!("{enrollment}{placement}")).unwrap());
+        assert_eq!(config.cells.hosts_actions(), local, "{placement}");
+    }
+    assert!(
+        toml::from_str::<ActionsExecutorConfig>(&format!("{enrollment}placement = 'auto'"))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn runner_refuses_missing_enrollment_before_accessing_storage() {
+    let config = local_config("s3://bucket/repositories");
+    assert!(matches!(
+        crate::runner(config).await,
+        Err(Error::Config(
+            "runner requires a local cells.actions_executor enrollment"
+        ))
+    ));
+}
+
+#[test]
 fn signing_region_is_explicit_and_s3_only() {
     for (url, region, valid) in [
         ("s3://bucket/repositories", "eu-central-1", true),
