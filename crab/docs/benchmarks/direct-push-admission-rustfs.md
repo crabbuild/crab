@@ -184,8 +184,10 @@ succeeded and a second collection and restart preserved Git, Xet and LFS.
 ## Sequential updates under a shared pin
 
 Compare the previous release build from `11d0c636c15` (the code merged in
-#991) with `3e01bb62af2` built on `3de7c2246ce`. Both used the no-FUSE
-release features above and the same local RustFS version. The stream is
+#991) with the stream change on `3de7c2246ce`. The benchmark ran before
+lint cleanup and rebase. The changed source files matched `14778787df9`
+byte for byte. Both builds used the no-FUSE release features above and
+the same local RustFS version. The stream is
 [opt-in](../../../crates/crab-cli/docs/storage.md#stream-consecutive-git-updates).
 Ordinary one-shot pushes still acquire and release their own pin.
 
