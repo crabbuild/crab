@@ -31,13 +31,16 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 
 - commit_edits requires a snapshot captured under every edited ref lease; callers retain authorization, dependency checks, uploads, and lease renewal.
   Source: `crates/crab-write/src/journal.rs`.
+- Only a direct Git fast-forward captured under `PinnedGitRoot` can skip the final ref epoch read. Drain the CAS before releasing the pin. Preserve it on uncertain completion.
 - Cancellation-sensitive capsule callers use `prepare_publication`, check their
   lease token, then await `publish_prepared` through commit resolution. Do not
   drop publication on renewal loss or reinterpret committed success as cleanup
   failure. Source: `crates/crab-write/src/capsule_protocol/mod.rs`.
 - Foreground compaction preserves large historical runs, bounds ordinary input
   bytes, and respects the persisted 64-segment/512-capsule ceilings. Selected
-  windows may precede the new leaf; load each selected source by identity.
+  windows may precede the new leaf. Load each selected source by identity.
+  Pinned direct pushes may omit the standalone leaf only when absent from
+  the final frontier. Coordinated repair always needs its descriptor leaf.
   Policy, I/O and tests: `crates/crab-write/src/capsule_protocol/compaction.rs`.
 - Only use `publish_initial_streamed` for an exclusively leased, unpublished
   destination with a pristine root and no ref heads. Keep ordinary writers on

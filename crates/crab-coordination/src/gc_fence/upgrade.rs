@@ -78,6 +78,7 @@ pub async fn upgrade_gc_fence(
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
         epoch: retired.epoch - retired.writer_epoch,
         writer_epoch: retired.writer_epoch,
+        direct_epoch: 0,
         ready: true,
         sweep: None,
         acquisition: None,

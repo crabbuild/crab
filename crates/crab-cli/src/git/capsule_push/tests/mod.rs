@@ -66,6 +66,7 @@ mod cancellation {
                 capsule,
                 &[],
                 &BTreeMap::new(),
+                None,
                 &cancel,
             )
             .await;
@@ -312,6 +313,7 @@ async fn active_active_capsule_commit_materializes_local_ref_and_retains_repair_
         capsule,
         &[],
         &BTreeMap::new(),
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -383,6 +385,7 @@ async fn active_active_mirror_commit_publishes_receipt_and_replicates_intent() {
         capsule,
         &[],
         &BTreeMap::new(),
+        None,
         &CancellationToken::new(),
     )
     .await
@@ -1608,7 +1611,7 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     config
         .expected_refs
         .insert("refs/heads/main".to_owned(), Some(first.clone()));
-    let before_second = observer.count();
+    backend.reset();
     let (result, committed) = run(
         &config,
         &[spec],
@@ -1625,12 +1628,9 @@ async fn real_git_incremental_push_round_trips_with_bounded_requests() {
     .expect("incremental push");
     assert!(result.all_ok());
     assert!(committed.is_none());
-    check_claim();
-    let second_requests = observer.count() - before_second - CLAIM;
-    assert_eq!(
-        second_requests, 6,
-        "incremental push should reuse the admitted ref-head snapshot"
-    );
+    // Count below the storage facade so direct admission, cleanup and any
+    // clock probes cannot silently escape the ordinary push budget.
+    assert_eq!(backend.request_count(), 8, "{:?}", backend.requests());
     let committed = crab_read::capsule_protocol::open_view(&layout, limits)
         .await
         .expect("open committed second push");

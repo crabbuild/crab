@@ -131,18 +131,151 @@ impl GcFenceLease {
     }
 }
 
-pub(super) async fn ensure_empty(store: &Arc<dyn ObjectStore>, domain: &str) -> Result<()> {
+// Keep transient claims under the existing barrier. Already deployed sweep
+// and handoff readers must also refuse admission while a direct push is live.
+const DIRECT: &str = "git-";
+
+/// Private claim for one short, repository-only ref update.
+#[must_use]
+pub struct DirectGitPin {
+    store: Arc<dyn ObjectStore>,
+    key: Path,
+    started: std::time::Instant,
+    wall: std::time::SystemTime,
+}
+
+impl DirectGitPin {
+    /// Publish before checking control. A closed gate either sees the pin
+    /// in its post-close LIST or prevents this writer from entering.
+    /// Uninitialized domains and occupied gates use normal ledger admission.
+    pub async fn acquire(
+        store: &Arc<dyn ObjectStore>,
+        repo: &str,
+        global: &str,
+    ) -> Result<Option<Self>> {
+        let path = gc_fence_path(repo)?;
+        let key = Path::from(format!("{}/{DIRECT}{}", prefix(repo)?, Uuid::now_v7()));
+        let pin = Self {
+            store: Arc::clone(store),
+            key,
+            started: std::time::Instant::now(),
+            wall: std::time::SystemTime::now(),
+        };
+        create_strict(store, &pin.key, Bytes::new())
+            .await
+            .map_err(|source| store_error(pin.key.as_ref(), source))?;
+        let admission = pin.admit(&path, global).await;
+        if matches!(admission, Ok(true)) {
+            return Ok(Some(pin));
+        }
+        pin.release().await?;
+        admission.map(|_| None)
+    }
+
+    async fn admit(&self, path: &str, global: &str) -> Result<bool> {
+        for _ in 0..GC_FENCE_MAX_CAS_ATTEMPTS {
+            let (mut control, version) = match load_control(&self.store, path).await {
+                Ok(pair) => pair,
+                Err(CoordinationError::ObjectStore {
+                    source: object_store::Error::NotFound { .. },
+                    ..
+                }) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if !control.ready || control.sweep.is_some() {
+                return Ok(false);
+            }
+            if let Some(root) = &control.publication {
+                root.require(global)?;
+            }
+            if control.epoch == u64::MAX || control.slot_limit() < 2 {
+                return Err(malformed(path, "fence history exhausted"));
+            }
+            if control.direct_epoch == control.epoch {
+                return Ok(self.live());
+            }
+            // Pin removal must not hide a push from a paused GC journal.
+            // One CAS invalidates every plan sealed before this open interval.
+            // A competing gate or writer requires a fresh authority check.
+            control.direct_epoch = control.epoch;
+            match update(
+                &self.store,
+                &Path::from(path),
+                encode(path, &control)?,
+                version,
+            )
+            .await
+            {
+                Ok(_) => return Ok(self.live()),
+                Err(error) if conditional_conflict(&error) => continue,
+                Err(source) => return Err(store_error(path, source)),
+            }
+        }
+        Err(conflict(path))
+    }
+
+    /// Bound admission from before creation, including a delayed PUT response.
+    /// A suspended or cancelled publisher must not start a late ref CAS.
+    pub fn live(&self) -> bool {
+        self.started.elapsed() < DEFAULT_GC_FENCE_TTL
+            && self
+                .wall
+                .elapsed()
+                .is_ok_and(|age| age < DEFAULT_GC_FENCE_TTL)
+    }
+
+    /// Retire only this attempt, after all started writes have drained.
+    pub async fn release(self) -> Result<()> {
+        match self.store.delete(&self.key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(source) => Err(store_error(self.key.as_ref(), source)),
+        }
+    }
+}
+
+pub(super) async fn ensure_empty(
+    store: &Arc<dyn ObjectStore>,
+    domain: &str,
+    epoch: u64,
+    backend_now: i64,
+) -> Result<()> {
     let path = Path::from(prefix(domain)?);
-    if let Some(object) = store
-        .list(Some(&path))
+    let direct = format!("{path}/{DIRECT}");
+    let mut entries = store.list(Some(&path));
+    while let Some(object) = entries
         .try_next()
         .await
         .map_err(|source| store_error(path.as_ref(), source))?
     {
-        return Err(CoordinationError::Configuration {
-            key: object.location.to_string(),
-            origin: "GC is blocked by an unresolved publication".into(),
-        });
+        let key = object.location.as_ref();
+        // Cellar decisions never expire. Only an empty, single-use direct
+        // claim can be retired after its entire backend-clock quarantine.
+        if object.size != 0
+            || !key.strip_prefix(&direct).is_some_and(|id| {
+                Uuid::try_parse(id)
+                    .is_ok_and(|uuid| uuid.get_version_num() == 7 && uuid.to_string() == id)
+            })
+        {
+            return Err(CoordinationError::Configuration {
+                key: key.to_owned(),
+                origin: "GC is blocked by an unresolved publication".into(),
+            });
+        }
+        let writer = Holder::new(key, object.last_modified.timestamp(), DEFAULT_GC_FENCE_TTL)?;
+        // A forward jump on just the backend must not let a sweeper evict
+        // an active publisher. Local time can only delay cleanup.
+        let modified = std::time::SystemTime::from(object.last_modified);
+        if writer.blocks(backend_now)
+            || !modified
+                .elapsed()
+                .is_ok_and(|age| age >= DEFAULT_GC_FENCE_TTL + DEFAULT_GC_FENCE_QUARANTINE)
+        {
+            return Err(held(domain, &writer, false, epoch));
+        }
+        match store.delete(&object.location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(source) => return Err(store_error(key, source)),
+        }
     }
     Ok(())
 }

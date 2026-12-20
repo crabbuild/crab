@@ -743,7 +743,7 @@ impl CatalogStore {
                         .observation
                         .writer_epoch
                         .as_ref()
-                        .is_some_and(|value| value.epoch == 0);
+                        .is_some_and(|value| value.epoch == 0 && value.direct_epoch == 0);
             if !history_matches {
                 return Err(CatalogError::Conflict);
             }

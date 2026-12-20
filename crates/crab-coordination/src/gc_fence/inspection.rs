@@ -318,13 +318,17 @@ fn classify(
         recognized.insert(relative.to_owned());
         if let Some(lease) = exclusive {
             let Claim::Sweep {
-                epoch, acquisition, ..
+                epoch,
+                direct_epoch,
+                acquisition,
+                ..
             } = &lease.inner.claim
             else {
                 return Ok(None);
             };
             if control.incarnation != lease.inner.incarnation
                 || control.epoch != *epoch
+                || control.direct_epoch != *direct_epoch
                 || control.acquisition.as_ref() != Some(acquisition)
                 || control
                     .sweep
@@ -370,6 +374,7 @@ fn classify(
         Some(GcWriterEpoch {
             incarnation: control.incarnation,
             epoch: history,
+            direct_epoch: control.direct_epoch,
         })
     } else {
         if exclusive.is_some() {

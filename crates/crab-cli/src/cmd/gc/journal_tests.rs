@@ -338,6 +338,7 @@ async fn delete_batch_rejects_a_writer_epoch_crossing() {
     let identity = GcWriterEpoch {
         incarnation: Uuid::now_v7().to_string(),
         epoch: 10,
+        direct_epoch: 0,
     };
     journal.seal_fence_epoch(identity.clone()).await.unwrap();
 
@@ -345,7 +346,14 @@ async fn delete_batch_rejects_a_writer_epoch_crossing() {
     assert!(matches!(
         journal.ensure_next_fence_epoch(GcWriterEpoch {
             incarnation: Uuid::now_v7().to_string(),
-            epoch: identity.epoch
+            ..identity.clone()
+        }),
+        Err(CrabError::Configuration { .. })
+    ));
+    assert!(matches!(
+        journal.ensure_next_fence_epoch(GcWriterEpoch {
+            direct_epoch: 2,
+            ..identity.clone()
         }),
         Err(CrabError::Configuration { .. })
     ));

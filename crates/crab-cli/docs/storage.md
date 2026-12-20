@@ -84,6 +84,21 @@ sequenceDiagram
 A push must leave the remote branch unchanged if required content fails to
 upload. To follow the reverse path, see [hydration](workflows.md#lazy-clone).
 
+## Direct push admission
+
+Upgrade all clients and services that read GC control before enabling
+direct pushes with this version. Older strict readers reject the new
+writer history after a sweep. Grant write, LIST and delete access to
+repository publication pins. Use storage with strongly consistent LIST.
+Never manually remove pins during a handoff.
+
+An ordinary single-branch `crab push` that proves a Git-only fast-forward
+uses a short-lived repository pin. An interrupted push or uncertain
+commit can delay a switch or collection for up to five minutes plus a
+24-hour quarantine, longer with clock skew. Retry after that window.
+See [direct Git publication](../../crab-coordination/docs/leases.md#direct-git-publication)
+for the recovery rules.
+
 ## Hand off a live repository
 
 Crab Server and the standalone CLI can switch publication in place when

@@ -1703,25 +1703,25 @@ async fn stale_same_ref_cannot_publish_over_a_winner() {
     );
 }
 
-#[tokio::test]
-async fn source_retention_conflict_retries_before_ref_visibility() {
-    let inner = Arc::new(InMemory::new());
-    let seed = StoreLayout::new(Store::new(inner.clone()), "repositories/test".to_owned());
-    let mut base = initialize(&seed, &"1".repeat(64), "refs/heads/main")
+async fn before_first_compaction() -> (StoreLayout<Store>, RootSnapshot, Arc<LostHeadReplyStore>) {
+    let store = Arc::new(InMemory::new());
+    let seed = StoreLayout::new(Store::new(store.clone()), "repositories/direct".to_owned());
+    let base = initialize(&seed, &"1".repeat(64), "refs/heads/main")
         .await
         .unwrap();
     let mut previous = None;
     for sequence in 1..=3 {
         let next = format!("{sequence:040x}");
         let edit = transaction(&base, previous.as_deref(), &next);
-        base = publish(&seed, base, &edit, capsule(&edit)).await.unwrap();
+        publish(&seed, base.clone(), &edit, capsule(&edit))
+            .await
+            .unwrap();
         previous = Some(next);
     }
+    let source = seed.capsule_source_head_path(&blake3::hash(b"refs/heads/main").to_hex());
     let fault = Arc::new(LostHeadReplyStore {
-        inner,
-        head_path: seed
-            .capsule_source_head_path(&blake3::hash(b"refs/heads/main").to_hex())
-            .to_string(),
+        inner: store,
+        head_path: source.to_string(),
         lost: AtomicBool::new(false),
         reject: AtomicBool::new(false),
         reject_once: AtomicBool::new(false),
@@ -1737,7 +1737,85 @@ async fn source_retention_conflict_retries_before_ref_visibility() {
         ),
         seed.repo_prefix().to_owned(),
     );
-    let edit = transaction(&base, previous.as_deref(), &format!("{:040x}", 4));
+    (router, base, fault)
+}
+
+#[tokio::test]
+async fn pinned_compaction_requires_retention_and_publishes_only_the_folded_run() {
+    use crab_coordination::PublicationHandoff;
+    let (router, base, fault) = before_first_compaction().await;
+    let previous = format!("{:040x}", 3);
+    fault.lost.store(true, Ordering::Release);
+    fault.reject.store(true, Ordering::Release);
+    PublicationHandoff::acquire(router.store().inner(), router.repo_prefix())
+        .await
+        .unwrap()
+        .abort()
+        .await
+        .unwrap();
+    let edit = transaction(&base, Some(&previous), &format!("{:040x}", 4));
+    let body = capsule(&edit);
+    let leaf = capsule_leaf_run(body.clone()).unwrap();
+    let publish_direct = || async {
+        let pin = PinnedGitRoot::open(router.clone()).await.unwrap().unwrap();
+        let result = pin
+            .publish(
+                &edit,
+                body.clone(),
+                &Default::default(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        pin.release().await.unwrap();
+        result
+    };
+    assert!(publish_direct().await.is_err());
+    let current = read_ref_head(&router, base.record().root(), "refs/heads/main")
+        .await
+        .unwrap();
+    assert_eq!(current.visible.oid(), Some(previous.as_str()));
+    // Each publication has a fresh identity. Compare the stored inputs
+    // byte for byte, including those identities, after the retry.
+    let mut expected = Vec::new();
+    for source in current.visible.frontier() {
+        let run = crab_metadata::capsule_protocol::load_capsule_run(&router, source)
+            .await
+            .unwrap();
+        expected.extend(run.capsules().iter().map(|item| item.bytes().clone()));
+    }
+    expected.push(body.bytes().clone());
+    fault.reject.store(false, Ordering::Release);
+    publish_direct().await.unwrap();
+    let current = read_ref_head(&router, base.record().root(), "refs/heads/main")
+        .await
+        .unwrap();
+    let frontier = current.visible.frontier();
+    assert_eq!(frontier.len(), 1);
+    let folded = crab_metadata::capsule_protocol::load_capsule_run(&router, &frontier[0])
+        .await
+        .unwrap();
+    assert_eq!(folded.capsules().len(), 4);
+    assert!(
+        folded
+            .capsules()
+            .iter()
+            .map(|item| item.bytes())
+            .eq(expected.iter())
+    );
+    assert!(matches!(
+        router
+            .store()
+            .get_with_etag(&router.capsule_path(leaf.hash()))
+            .await,
+        Err(StorageError::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn source_retention_conflict_retries_before_ref_visibility() {
+    let (router, base, fault) = before_first_compaction().await;
+    let previous = format!("{:040x}", 3);
+    let edit = transaction(&base, Some(&previous), &format!("{:040x}", 4));
     let error = publish(&router, base.clone(), &edit, capsule(&edit))
         .await
         .expect_err("lost source-head creation reply must stop preparation");
@@ -1746,7 +1824,7 @@ async fn source_retention_conflict_retries_before_ref_visibility() {
     let visible = read_ref_head(&router, base.record().root(), "refs/heads/main")
         .await
         .unwrap();
-    assert_eq!(visible.visible.oid(), previous.as_deref());
+    assert_eq!(visible.visible.oid(), Some(previous.as_str()));
     let published = publish(&router, base, &edit, capsule(&edit)).await.unwrap();
     let visible = read_ref_head(&router, published.record().root(), "refs/heads/main")
         .await
@@ -2371,8 +2449,7 @@ async fn retried_lost_ref_creation_reply_reconciles_as_committed_success() {
     );
 }
 
-#[tokio::test]
-async fn rejected_ref_head_update_is_commit_uncertain() {
+async fn rejecting_ref_head_router() -> StoreLayout<Store> {
     let inner = Arc::new(InMemory::new());
     let seed_store = Store::new(inner.clone());
     let seed_router = StoreLayout::new(seed_store.clone(), "repositories/test".to_owned());
@@ -2397,7 +2474,38 @@ async fn rejected_ref_head_update_is_commit_uncertain() {
             cap: std::time::Duration::ZERO,
         },
     );
-    let router = StoreLayout::new(fault_store, "repositories/test".to_owned());
+    StoreLayout::new(fault_store, "repositories/test".to_owned())
+}
+
+#[tokio::test]
+async fn uncertain_direct_ref_commit_keeps_the_publication_gate_closed() {
+    use crab_coordination::{CoordinationError, PublicationHandoff};
+
+    let router = rejecting_ref_head_router().await;
+    let gate = || PublicationHandoff::acquire(router.store().inner(), router.repo_prefix());
+    gate().await.unwrap().abort().await.unwrap();
+    let pin = PinnedGitRoot::open(router.clone()).await.unwrap().unwrap();
+    let change = transaction(pin.root(), None, &"2".repeat(40));
+    assert!(matches!(
+        pin.publish(
+            &change,
+            capsule(&change),
+            &Default::default(),
+            &tokio_util::sync::CancellationToken::new()
+        )
+        .await,
+        Err(WriteError::CapsuleCommitUncertain { .. })
+    ));
+    pin.release().await.unwrap();
+    assert!(matches!(
+        gate().await,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+}
+
+#[tokio::test]
+async fn rejected_ref_head_update_is_commit_uncertain() {
+    let router = rejecting_ref_head_router().await;
     let base = open_root(&router).await.unwrap();
     let transaction = transaction(&base, None, &"2".repeat(40));
 

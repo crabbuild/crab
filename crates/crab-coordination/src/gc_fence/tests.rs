@@ -701,3 +701,72 @@ async fn expired_handoff_cannot_commit_after_another_owner_takes_over() {
         Some(current)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_git_pins_exclude_sweeps_and_handoffs_until_the_last_release() {
+    let store = memory_store();
+    ready_control(&store, &gc_fence_path("repo").unwrap())
+        .await
+        .unwrap();
+    let pin = || DirectGitPin::acquire(&store, "repo", ".crab");
+    let (a, b) = tokio::try_join!(pin(), pin()).unwrap();
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(matches!(
+        GcFenceLease::acquire_sweep(&store, "repo", TTL).await,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+    a.release().await.unwrap();
+    assert!(matches!(
+        PublicationHandoff::acquire(&store, "repo").await,
+        Err(CoordinationError::GcFenceHeld { sweep: false, .. })
+    ));
+    b.release().await.unwrap();
+    let gate = PublicationHandoff::acquire(&store, "repo").await.unwrap();
+    assert!(pin().await.unwrap().is_none());
+    gate.commit(None, "host/.crab").await.unwrap();
+    assert!(matches!(
+        pin().await,
+        Err(CoordinationError::Configuration { .. })
+    ));
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert!(
+        DirectGitPin::acquire(&store, "repo", "host/.crab")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sweep.release().await.unwrap();
+    DirectGitPin::acquire(&store, "repo", "host/.crab")
+        .await
+        .unwrap()
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_direct_push_invalidates_paused_gc_but_read_only_resumption_does_not() {
+    let store = memory_store();
+    let seal = || async {
+        let lease = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+            .await
+            .unwrap();
+        let history = lease.writer_epoch().unwrap();
+        lease.release().await.unwrap();
+        history
+    };
+    let before = seal().await;
+    assert_eq!(seal().await, before);
+    let pin = || DirectGitPin::acquire(&store, "repo", ".crab");
+    let (a, b) = tokio::try_join!(pin(), pin()).unwrap();
+    a.unwrap().release().await.unwrap();
+    b.unwrap().release().await.unwrap();
+    let after = seal().await;
+    assert_ne!(after, before);
+    assert_eq!(seal().await, after);
+    pin().await.unwrap().unwrap().release().await.unwrap();
+    assert_ne!(seal().await, after);
+}
