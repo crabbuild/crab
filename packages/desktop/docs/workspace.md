@@ -85,7 +85,9 @@ up to 50,000 objects and 2,048 small blobs for pointers. If a reviewed ref moves
 Crab retains the latest 30 checkpoints per worktree in local Git refs under
 `refs/worktree/crab-recovery/`. Desktop saves tracked changes before checkout,
 pull, merge, rebase, discard, restore and CLI preset launches. Deleting a
-branch saves its tip. Untracked files, unsaved editor buffers and commands
+branch saves its tip. During a merge conflict, launching a preset saves the
+tracked working files with their conflict markers and leaves the index unresolved.
+Untracked files, unsaved editor buffers and commands
 typed directly into a shell are outside automatic recovery. A mirror push
 can include private refs. Review them before mirroring.
 

@@ -104,7 +104,10 @@ test("installed agent CLIs report from separate background worktrees", async () 
       expect.soft(reports).toContainEqual({ from: job.name, text: committed + "-" + job.word });
     }
     // A different parent can see conflicting paths, never another parent's inbox.
+    const tabs = page.locator("[data-tab-id][data-session-type]");
+    const before = await tabs.count();
     await page.getByRole("button", { name: "New terminal", exact: true }).click();
+    await expect(tabs).toHaveCount(before + 1);
     expect(JSON.parse(await run(cli + "list"))).toEqual([]);
     const peer = JSON.parse(await run(cli + "run --bg --name reviewer claude 'Respond exactly ready. Do not edit or use tools.'", true));
     await expect(finished).toHaveCount(3, { timeout: 90000 });

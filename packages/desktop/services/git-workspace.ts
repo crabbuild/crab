@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { statfs } from "node:fs/promises";
+import { constants, copyFile, rm, statfs } from "node:fs/promises";
 import { withGitLfs } from "./native-binaries";
 
 const prefix = "refs/worktree/crab-recovery/";
@@ -54,11 +54,12 @@ export class GitWorkspace {
 
   // All inspection is local, including in partial clones. Batched input keeps
   // paths and object lists out of the command line and bounds process count.
-  private run(args: string[], input = ""): Promise<Buffer> {
+  private run(args: string[], input = "", index?: string): Promise<Buffer> {
     const env = withGitLfs({ ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0",
       GIT_AUTHOR_NAME: "Crab Desktop", GIT_AUTHOR_EMAIL: "desktop@crab.invalid",
       GIT_COMMITTER_NAME: "Crab Desktop", GIT_COMMITTER_EMAIL: "desktop@crab.invalid" });
     for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[name];
+    if (index) env.GIT_INDEX_FILE = index;
     return new Promise((resolve, reject) => {
       const child = execFile("git", ["--literal-pathspecs", ...args], {
         cwd: this.cwd, env, encoding: "buffer", timeout: 60_000, maxBuffer: 16 * 1024 ** 2, windowsHide: true,
@@ -101,6 +102,33 @@ export class GitWorkspace {
     });
   }
 
+  private async snapshot(head: string, reason: string) {
+    // Git cannot stash unmerged entries. Capture tracked working copies,
+    // including conflict markers, without resolving the user's index.
+    if (reason === "agent" && await this.git("ls-files", "--unmerged", "-z")) {
+      const index = await this.git("rev-parse", "--path-format=absolute", "--git-path", "index");
+      const scratch = index + ".crab-" + randomUUID();
+      await copyFile(index, scratch, constants.COPYFILE_EXCL);
+      try {
+        await this.run(["add", "--update"], "", scratch);
+        const tree = (await this.run(["write-tree"], "", scratch)).toString().trim();
+        return await this.git("commit-tree", tree, "-p", head, "-m", "Crab Desktop", "--no-gpg-sign");
+      } finally {
+        await rm(scratch);
+      }
+    }
+    // Stash create leaves the working files and user's stash stack intact.
+    try { return await this.git("stash", "create", "Crab Desktop") || head; }
+    catch (error) {
+      // Bundled Git can exit 1 after refreshing a file restored byte-for-byte.
+      // Use HEAD only when both the index and worktree still match that commit.
+      if ((error as { code?: number }).code !== 1) throw error;
+      await this.git("diff", "--cached", "--quiet", "--no-ext-diff", head, "--");
+      await this.git("diff", "--quiet", "--no-ext-diff", "--");
+      return head;
+    }
+  }
+
   async checkpoint(reason: string, deleted?: string) {
     const branch = deleted ?? await this.git("branch", "--show-current");
     const head = deleted ? await this.resolve("refs/heads/" + deleted) : await this.optionalCommit("HEAD");
@@ -108,9 +136,7 @@ export class GitWorkspace {
       if (reason === "manual" || !branch) throw new Error("Commit once before saving a checkpoint.");
       return;
     }
-    // stash create writes only Git objects. It never resets the index or
-    // worktree and never pushes to the user's stash stack.
-    const sha = deleted ? head : await this.git("stash", "create", "Crab Desktop") || head;
+    const sha = deleted ? head : await this.snapshot(head, reason);
     const id = Date.now() + "-" + randomUUID();
     const ref = prefix + id + "/" + reason + (branch ? "/" + branch : "");
     await this.git("update-ref", ref, sha, "");
