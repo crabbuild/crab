@@ -2,6 +2,7 @@
 """Exercise installed Actions media and a server binary on a disposable Linux host."""
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import hashlib
 import io
@@ -500,6 +501,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
     with serve() as current, ExitStack() as peers:
         assert current == repo
         if interrupted or resuming:
+            # Separate the outage and startup from the actual recovery
+            # reads, replacement run and completed-run replay.
+            recovery_offset = os.fstat(log.fileno()).st_size
             assert request(WORKFLOW + "/dispatch", repo, lost_body) == lost
             stopped = terminal(previous, 120)
             assert stopped["status"] == "cancelled" and not stopped["artifacts"]
@@ -596,7 +600,31 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         assert state["child"] not in starts
     assert len(starts) == len(set(starts)) == len(expected_jobs) + len(lost_children), starts
     assert set(starts[:len(lost_children)]) == set(lost_children)
+    if interrupted or resuming:
+        with (root / "events.log").open("rb") as events:
+            events.seek(recovery_offset)
+            print("Cell ingress failures after restart", ingress_failures(events), flush=True)
     print("Verified", len(expected_jobs), "jobs, artifact replay and bridge reuse", len(payload), "ZIP bytes")
+
+
+def ingress_failures(events):
+    # A successful request can include a lost Cell response. Retain only
+    # numeric counts from the diagnostic, never raw provider or job output.
+    counts = Counter()
+    for line in events:
+        if b"cell_ingress_unavailable" not in line:
+            continue
+        line = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
+        if b'event="cell_ingress_unavailable"' not in line:
+            continue
+        counts["total"] += 1
+        for field in (b"replay", b"overloaded", b"retry_after"):
+            if field + b"=true" in line:
+                counts[field.decode()] += 1
+        for name in (b"Repository", b"ActionRun"):
+            if b'class="' + name + b'"' in line:
+                counts[name.decode()] += 1
+    return dict(counts)
 
 
 def main():
@@ -640,8 +668,13 @@ def main():
     else:
         root = Path(tempfile.mkdtemp(dir=scratch))
     try:
-        with (root / "events.log").open("ab") as log:
-            qualify(args, root, log)
+        with (root / "events.log").open("a+b") as log:
+            offset = log.tell()
+            try:
+                qualify(args, root, log)
+            finally:
+                log.seek(offset)
+                print("Cell ingress failures", ingress_failures(log), flush=True)
     except BaseException:
         print("Private test state retained at", root, file=sys.stderr)
         raise

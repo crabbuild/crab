@@ -2736,6 +2736,57 @@ and a separate 300-descriptor trial. These limits apply to the server
 process. The Docker daemon ran outside its cgroup. These results do
 not establish survival under contention or cross-host recovery.
 
+#### Run detail after storage recovery
+
+The [read policy](../../../crates/crab-server/CELLAR.md#receipts-and-retries)
+limits replay to the Repository lookup and ActionRun inspection. The
+[native restart test](../../../crates/crab-server/src/cells/native_tests.rs)
+discards the first reply from each owner after it succeeds. It checks
+the admitted run, permit, queued job and eventual terminal receipt.
+The [client tests](../../../crates/crab-server/src/cells/client_tests.rs)
+cover a second failure, explicit overload, backoff, closed admission,
+denied access, other status codes and ordinary reads.
+
+Run `--parallel --storage-partition` as above. Check the process
+summary for failed ingress replies during the whole trial and separately
+from the first restart's readiness through final replay. A replay count
+counts failed second calls. It does not count successful retries.
+Keep raw process logs private.
+
+Debug build `6cbe1f79e98` used the same four-CPU Linux ARM64 profile,
+Cellar 0.2.4 and disposable signing keys. The first trial passed in
+532.0 seconds with 66.1 seconds offline. Both original sandboxes
+stopped before restart and both replacement commands overlapped.
+All three jobs, eight redacted pages and the 300,206-byte ZIP replayed.
+The first summary counted 23 unavailable Repository responses across
+all stages. Separate post-restart counters were added for the later trials.
+
+One bucket creation returned 503 before the server started. The local
+test controller then waited for an authenticated bucket listing before
+creation. On the next trial Docker started two containers 19 seconds
+apart. Two persistent commands did not appear within the 60-second
+window. The probe stopped before disconnecting storage. Ten-second
+I/O pressure peaked at 38.1% during that window, with two ambiguous
+node lease renewals. Both containers were removed. Keep concurrent
+startup under pressure open.
+
+The next trial passed in 423.4 seconds, with 66.0 seconds offline and
+27 unavailable ingress replies in total. None occurred between the
+first restart's readiness and final replay. Both completed trials had
+five distinct starts, including the two interrupted jobs. Neither proves
+the upstream cause of the earlier run-detail 503. Neither observed
+unexpected outbound DNS, forwarded traffic or other outbound packets.
+
+The same loopback counter recorded the following requests and payload
+bytes. GET includes ranges. Storage 502s count responses at the counter,
+separate from Cell ingress failures and public HTTP status codes.
+
+| Trial | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received | Storage 502s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First outage | 3,335 (74) | 46 | 580 | 1,789 | 255 | 11 | 2,901,639 | 4,742,518 | 9 |
+| Startup timeout | 948 (29) | 28 | 242 | 648 | 51 | 6 | 982,857 | 728,433 | 7 |
+| Repeat outage | 2,875 (73) | 44 | 507 | 1,636 | 239 | 11 | 2,807,289 | 3,401,133 | 1 |
+
 #### Private runner qualification
 
 Append one option below to the [signed process trial](#signed-media-through-process-restart)

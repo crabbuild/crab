@@ -622,7 +622,17 @@ ready matrix ranges and their digest changes with that representation.
   without duplicating application writes.
 - A second failure stays pending. Admission closure and terminal request errors
   do not trigger replay.
-- Reads keep Cellar's native routing policy.
+- The Actions repository run lookup and ActionRun inspection may each
+  repeat one identical read after a one-second delay. This applies only
+  to HTTP 503 without `x-cellar-overload` or `Retry-After`. Admission
+  must remain open. Both attempts share the original 30-second budget
+  and the same minimum revision. A second refusal reaches the caller.
+  Other reads keep Cellar's native routing policy.
+- For an unavailable reply, `cell_ingress_unavailable` identifies the
+  Cell class, operation, HTTP status, elapsed time, overload and retry
+  headers, and whether this was a replay. It omits request and response
+  bodies. For run detail, check Repository operation 6102 and ActionRun
+  operation 1 separately.
 
 ### Time budgets
 

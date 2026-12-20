@@ -722,6 +722,11 @@ permit still leaves the job `queued`. It grants no credentials or permission
 to start a sandbox. `executor_jobs` lists jobs with outstanding executor
 claims. These remain charged during cleanup, even after cancellation.
 
+On a temporary 503, the server can [repeat a run metadata read](../CELLAR.md#receipts-and-retries)
+once. The run detail handler rechecks the authorized repository and
+owner epoch after each read. If polling still returns 503, keep the
+original run ID and poll again after backoff. Do not resubmit the workflow.
+
 Crab records the selected commit under two hidden Git refs for the source
 and workflow definition. Both use the selected revision, including local
 workflow calls. The default branch determines eligibility. HTTP 202
