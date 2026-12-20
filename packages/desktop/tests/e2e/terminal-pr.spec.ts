@@ -52,7 +52,7 @@ if [ "$1" = exec ]; then
   echo '{"type":"item.completed","item":{"type":"agent_message","text":"checked"}}'
   echo '{"type":"turn.completed"}'
 else
-  crab terminal context --pr > ../review-context
+  crab agent context --pr > ../review-context
 fi
 `, { mode: 0o755 });
     writeFileSync(path.join(root, ".zshrc"), "unset HISTFILE\n");
@@ -70,7 +70,7 @@ fi
       await page.evaluate(detail => window.dispatchEvent(new CustomEvent("crab:repo-opened", { detail })), { handle, path: repo });
       await page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: "Terminal", exact: true }).click();
       await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
-      await page.keyboard.type("crab terminal show pr 7 > ../show 2>&1");
+      await page.keyboard.type("crab agent show pr 7 > ../show 2>&1");
       await page.keyboard.press("Enter");
       const result = (name: string) => existsSync(path.join(root, name)) && readFileSync(path.join(root, name), "utf8");
       await expect.poll(() => result("show"), { timeout: 15000 }).toContain("requested");
@@ -82,7 +82,7 @@ fi
       expect(JSON.parse(context)).toMatchObject({ number: 7, status: "closed", head_sha: head, paths: ["model.bin"] });
       expect(context).not.toContain("private");
       await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
-      await page.keyboard.type("crab terminal show pr 7");
+      await page.keyboard.type("crab agent show pr 7");
       await page.keyboard.press("Enter");
       await button("Ask agent").click();
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();
@@ -97,7 +97,7 @@ fi
       git("add", "selected.txt");
       writeFileSync(file, "working version\n");
       await page.locator("textarea[aria-label='Terminal input']:visible").first().focus();
-      await page.keyboard.type("crab terminal show changes");
+      await page.keyboard.type("crab agent show changes");
       await page.keyboard.press("Enter");
       await button("Ask agent").first().click({ timeout: 10000 });
       await page.getByRole("menuitem", { name: "Work in isolated worktree" }).hover();

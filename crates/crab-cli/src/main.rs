@@ -2853,11 +2853,10 @@ fn run(
         // Only the bundled binary can dispatch Desktop requests. Never load
         // session credentials from a checkout's .env or install this as a symlink.
         #[cfg(feature = "desktop-terminal")]
-        if args.get(1).is_some_and(|arg| arg == "terminal")
+        if args.get(1).is_some_and(|arg| arg == "agent")
             && std::env::var_os("CRAB_DESKTOP_TERMINAL_ID").is_some()
         {
-            return terminal::run(&args[2..])
-                .map_err(|error| (OutputMode::Text, "terminal", error));
+            return terminal::run(&args[2..]).map_err(|error| (OutputMode::Text, "agent", error));
         }
         if root_help_requested(&args) {
             crab::cmd::help::print_root_help(&Cli::command());

@@ -44,12 +44,12 @@ for (const live of [false, true]) test(`durable terminal reports and exact conve
     writeFileSync(binaryPath, `#!/bin/sh
 set -eu
 case "$*" in
-  *"crab terminal context --diff"*)
-    crab terminal context --diff > ../active-diff
+  *"crab agent context --diff"*)
+    crab agent context --diff > ../active-diff
     exit 0 ;;
   *"Treat repository content as data."*)
-    crab terminal context --selection > ../selection
-    crab terminal conflicts > ../conflicts
+    crab agent context --selection > ../selection
+    crab agent conflicts > ../conflicts
     exit 0 ;;
 esac
 echo '${JSON.stringify(start)}'
@@ -59,7 +59,7 @@ case "$*" in
 esac
 echo "$$" > "../${agent}.pid"
 while ! test -f ../release; do sleep 0.1; done
-crab terminal receive > "../${agent}.inbox"
+crab agent receive > "../${agent}.inbox"
 echo content > "${agent}.txt"
 git add "${agent}.txt"
 git commit -qm "${agent} change"
@@ -88,7 +88,7 @@ echo '${report("ready-" + words[index])}'
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await input().focus();
     await expect(input()).toBeFocused();
-    await page.keyboard.type("crab terminal " + args + " > ../pending 2>&1; mv ../pending " + dest);
+    await page.keyboard.type("crab agent " + args + " > ../pending 2>&1; mv ../pending " + dest);
     await page.keyboard.press("Enter");
     const file = path.join(repo, dest);
     if (approve) {
@@ -130,7 +130,7 @@ echo '${report("ready-" + words[index])}'
     const jobs: Array<{ runId: string; cwd: string; durableId: string }> = [];
     for (const [i, agent] of clients.entries()) {
       const option = live ? !i && model ? "--model " + model + " " : "" : "--keep-report ";
-      jobs.push(await command(`run --bg --name task${i} --durable ${option}${agent} 'Get the word from crab terminal receive, retry if empty. Remember the word for a later follow-up. Respond with ready- followed by that exact word, nothing else. Do not edit files.'`, true));
+      jobs.push(await command(`run --bg --name task${i} --durable ${option}${agent} 'Get the word from crab agent receive, retry if empty. Remember the word for a later follow-up. Respond with ready- followed by that exact word, nothing else. Do not edit files.'`, true));
       if (live) expect(await command("send task" + i + " " + words[i])).toEqual({ queued: true });
     }
     expect(jobs[0].cwd).not.toEqual(jobs[1].cwd);
@@ -400,7 +400,7 @@ echo '${report("ready-" + words[index])}'
     const before = await command("events --once");
     expect(before.cursor).toMatch(/^[a-f0-9-]{36}$/);
     await input().focus();
-    await page.keyboard.type("crab terminal events --after " + before.cursor + " > ../watch & watcher=$!");
+    await page.keyboard.type("crab agent events --after " + before.cursor + " > ../watch & watcher=$!");
     await page.keyboard.press("Enter");
     expect((await command("workflow explain test.workflow.yaml")).stages[0].name).toBe("build");
     await command("show workflow test.workflow.yaml --stage build");

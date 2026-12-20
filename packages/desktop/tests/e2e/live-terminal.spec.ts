@@ -67,15 +67,15 @@ test("installed agent CLIs report from separate background worktrees", async () 
       return output;
     }
     expect(await run("crab status --help")).toContain("crab status");
-    const cli = "crab terminal ";
-    expect(await run(cli + "--skill")).toContain("crab terminal run --bg");
+    const cli = "crab agent ";
+    expect(await run(cli + "--skill")).toContain("crab agent run --bg");
     const jobs: Array<{name: string; word: string; cwd: string}> = [];
     for (const client of clients) {
       const name = "check-" + client;
       const word = randomUUID().slice(0, 8);
       const selected = client === "codex" && model ? "--model " + model + " " : "";
       const job = JSON.parse(await run(cli + "run --bg --name " + name + " " + selected + client +
-        " 'This is a messaging test. Read marker.txt here and the word from parent via crab terminal receive (retry if empty). Use crab terminal send parent to send exactly MARKER-WORD, replacing both placeholders. On success, return only sent in your final answer. Do not edit anything. If a command fails, state the error and finish.'", true));
+        " 'This is a messaging test. Read marker.txt here and the word from parent via crab agent receive (retry if empty). Use crab agent send parent to send exactly MARKER-WORD, replacing both placeholders. On success, return only sent in your final answer. Do not edit anything. If a command fails, state the error and finish.'", true));
       expect(git(job.cwd, "branch", "--show-current")).toEqual(job.branch);
       expect(readFileSync(path.join(job.cwd, "marker.txt"), "utf8")).toBe(committed);
       expect(JSON.parse(await run(cli + "send " + name + " " + word))).toEqual({ queued: true });
