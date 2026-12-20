@@ -356,9 +356,13 @@ or removing the profile. Never give a job the Docker socket or host keys.
    require a new signature for each new commit. Replaying a submission
    keeps the original captured commit and approval decision.
 
-The ActionRun alarm rotates among granted jobs and pending retirements.
-It saves the next turn before contacting the executor. Each launch
-rechecks the Repository grant, owner, signed policy and lease after open.
+The ActionRun alarm advances both granted jobs concurrently. It alternates
+that work with pending retirements, saving the next turn before executor
+I/O. A failed open leaves the sibling in progress. Partial retirement
+excludes an in-flight open for the same job. A confirmed reservation can
+proceed to open and submission in the same alarm. Each launch rechecks
+the Repository grant, owner, signed policy, allocation and lease after
+open and before submission.
 The `crab-steps-v6` profile runs up to eight steps in a shared workspace.
 Use fresh development Cells. Drain peers and sign a new approval before
 enabling v6. It increases checkout limits and allows bounded renewal

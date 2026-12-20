@@ -1,6 +1,7 @@
 """Run serial fleet or HTTP probes with a bounded writer on the Linux scratch disk."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -33,7 +34,8 @@ def inventory():
     return set(containers.splitlines()), set(networks.splitlines())
 
 
-def trial(binary, case):
+@contextmanager
+def disk_pressure():
     scratch = os.environ["TMPDIR"]
     stop = threading.Event()
     count = 0
@@ -63,19 +65,11 @@ def trial(binary, case):
     writer = threading.Thread(target=write, daemon=True)
     before = stalls()
     start = time.monotonic()
-    # Only the HTTP case is opt-in. It opens and closes a complete host
-    # twice, once per filter, with the normal serving lease in both trials.
-    flags = ["--ignored"] if case == PUSH_FILTER else []
-    deadline = PROBE_SECONDS * (2 if case == PUSH_FILTER else 1)
-    probe = subprocess.Popen([binary, *flags, "--exact", case, "--test-threads=1", "--nocapture"])
     try:
         writer.start()
-        result = probe.wait(timeout=deadline)
+        yield
     finally:
         stop.set()
-        if probe.poll() is None:
-            probe.kill()
-            probe.wait(timeout=STOP_SECONDS)
         elapsed = time.monotonic() - start
         pressure = (stalls() - before) / (elapsed * 1_000_000)
         if writer.is_alive():
@@ -86,9 +80,29 @@ def trial(binary, case):
         raise TimeoutError("disk pressure writer failed to stop")
     if failure:
         raise failure
-    if result == 0 and (not count or pressure <= 0):
+    if not count or pressure <= 0:
         raise SystemExit("no measured disk pressure during the probe")
-    return result
+
+
+def trial(binary, case):
+    # Only the HTTP case is opt-in. It opens and closes a complete host
+    # twice, once per filter, with the normal serving lease in both trials.
+    flags = ["--ignored"] if case == PUSH_FILTER else []
+    deadline = PROBE_SECONDS * (2 if case == PUSH_FILTER else 1)
+    try:
+        with disk_pressure():
+            probe = subprocess.Popen([binary, *flags, "--exact", case, "--test-threads=1", "--nocapture"])
+            try:
+                result = probe.wait(timeout=deadline)
+                if result:
+                    raise subprocess.CalledProcessError(result, probe.args)
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+                    probe.wait(timeout=STOP_SECONDS)
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    return 0
 
 
 def main():

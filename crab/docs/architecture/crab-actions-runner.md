@@ -2787,6 +2787,85 @@ separate from Cell ingress failures and public HTTP status codes.
 | Startup timeout | 948 (29) | 28 | 242 | 648 | 51 | 6 | 982,857 | 728,433 | 7 |
 | Repeat outage | 2,875 (73) | 44 | 507 | 1,636 | 239 | 11 | 2,807,289 | 3,401,133 | 1 |
 
+#### Concurrent startup under disk pressure
+
+The [ActionRun alarm](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+advances the whole grant, bounded at two jobs. A fresh claim can reach
+submission in one alarm. The [dispatcher](../../../crates/crab-server/src/cells/application/action_dispatch.rs)
+reads back the committed lease and allocation before submitting. Each
+job has its own open guard. Retirement still takes a separate turn.
+The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
+checks both durable opening records after the first open attempts fail
+without a provider.
+
+On a disposable two-slot host, add `--startup-pressure` to
+`--parallel --storage-partition`. Use the same scratch disk for
+`TMPDIR` and the Cellar directory. The [writer](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+reuses 8 MiB, syncing 64 KiB at a time. It runs from dispatch through
+confirmation of both HTTP claims on each attempt. Require completed
+syncs and measurable Linux I/O stalls. The probe reports the time from
+dispatch acknowledgement to observing both Docker execs across the same
+two samples. An inspect call that returns after 60 seconds fails the
+trial. Only the downstream workflow checks actual shell overlap.
+
+Check Docker create and start events as well as final inventory. Each
+created sandbox must have one start, in any order across siblings. A
+startup timeout reports cumulative counts for the trial, including
+children that never started. The report omits IDs and command arguments.
+
+Debug build `31234463631` used the four-CPU ARM64 VM, Cellar 0.2.4,
+gVisor and disposable signing keys. Each trial used a fresh local
+RustFS bucket. The two startup columns show elapsed seconds and the
+fraction of the writer interval with at least one task stalled on I/O.
+
+| Fault | Initial pair | Replacement pair | Outcome |
+| --- | --- | --- | --- |
+| Storage offline 65.5 s, writer off | 13.42 s | 12.42 s | Passed in 376.8 s |
+| Storage offline 65.7 s | 15.74 s, 19.7% | 8.51 s, 17.2% | Passed in 357.8 s |
+| Worker killed | 22.33 s, 28.8% | Timed out, 55.8% | Failed before replacement commands |
+| Worker killed again | 25.34 s, 38.0% | 14.20 s, 33.3% | Passed in 383.3 s |
+
+Both original sandboxes stopped before every restart. The three
+completed fault trials had five distinct starts, a cancelled first
+attempt, a successful three-job replacement and exact replay of eight
+redacted pages and the 300,206-byte ZIP. The storage trials counted
+22 and 23 unavailable Repository replies respectively. Neither recorded
+a failed ingress reply after restart. The completed worker trial recorded
+none. The VM recorded no unexpected outbound DNS, other outbound or
+forwarded packets.
+
+On the failed trial Docker recorded two replacement creates in the same
+second and no starts. Both were destroyed. The server recorded five
+ambiguous node renewals, one rejected renewal and two cancelled network
+startups requiring cleanup. No containers or volumes remained after
+shutdown. The history check added after this failure identified both
+unmatched creates and verified all five starts on the repeat. Keep
+sustained pressure and ambiguous creation open. These measurements do
+not isolate a cause or establish a safe operating threshold.
+
+Two additional `--parallel --startup-pressure --cold-replay` trials
+restored all three jobs, eight pages and the ZIP from object storage
+after clean shutdown. Each had three matched creates and starts.
+The first observed the pair in 35.52 seconds at 40.0% I/O stall time.
+The application passed in 280.9 seconds but the firewall check failed.
+One dropped 317-byte outbound packet matched the independent DHCP
+counter (UDP 68 to 67). A fresh VM with the unchanged rules observed
+the pair in 8.15 seconds at 33.3% and passed in 220.7 seconds, with
+zero unexpected packets. Keep long-lived VM network evidence open.
+
+The loopback counter recorded the following totals. GET includes ranges.
+Sent and received are payload bytes. The last column counts storage
+responses with status 502 or 503.
+
+| Trial | GET (ranges) | HEAD | LIST | PUT | DELETE | Batch delete | Sent | Received | 502 / 503 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Outage, writer off | 2,675 (68) | 48 | 481 | 1,477 | 190 | 11 | 2,492,423 | 3,220,308 | 1 / 0 |
+| Outage, writer on | 2,668 (74) | 39 | 448 | 1,408 | 198 | 11 | 2,474,228 | 3,235,173 | 0 / 0 |
+| Worker timeout | 1,722 (49) | 46 | 375 | 1,032 | 102 | 8 | 1,549,917 | 1,527,868 | 5 / 0 |
+| Worker repeat | 2,918 (72) | 40 | 485 | 1,560 | 205 | 11 | 2,619,976 | 3,348,263 | 2 / 1 |
+| Cold replay | 2,166 (47) | 27 | 358 | 1,131 | 139 | 7 | 1,951,626 | 3,327,084 | 3 / 2 |
+| Cold repeat | 2,216 (43) | 29 | 356 | 1,128 | 139 | 7 | 1,952,322 | 3,363,877 | 0 / 0 |
+
 #### Private runner qualification
 
 Append one option below to the [signed process trial](#signed-media-through-process-restart)

@@ -1143,12 +1143,54 @@ jobs:
     stop(node.node).await;
 }
 
+type OpenBatch = (
+    Vec<String>,
+    Option<cellar::sdk::containers::SandboxParentState>,
+);
+
+fn watch_opens(
+    executor: Arc<enrollment::Enrollment>,
+    observed: tokio::sync::mpsc::Sender<OpenBatch>,
+) -> Arc<dyn cellar::sdk::Application> {
+    let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
+    let host = application::RepositoryHost {
+        executor: Some(executor),
+        node: application::OwnerNode {
+            name: "runner".into(),
+            advertise: "localhost".into(),
+            generation: "1".into(),
+        },
+        source_work,
+    };
+    let cells = application::compiled(Some(Arc::new(host))).unwrap();
+    let forward = cells.clone();
+    let mut registry =
+        cellar::sdk::Registry::new(move |context, event| forward.clone().invoke(context, event));
+    for &(_, class) in runtime::CELL_BINDINGS {
+        let cells = cells.clone();
+        let observed = observed.clone();
+        registry = registry
+            .cell(class, move |context, identity| {
+                let cell = cells.create_cell(context, identity)?;
+                if class == super::actions::CLASS {
+                    Ok(Arc::new(WatchOpen {
+                        cell,
+                        observed: observed.clone(),
+                    }))
+                } else {
+                    Ok(cell)
+                }
+            })
+            .unwrap();
+    }
+    Arc::new(registry)
+}
+
 // Observe the real ActionRun alarm after it returns. A Repository claim
 // alone cannot distinguish a crash before open from a lost reservation.
 struct WatchOpen {
     cell: Arc<dyn cellar::sdk::Cell>,
-    observed:
-        tokio::sync::mpsc::Sender<(String, Option<cellar::sdk::containers::SandboxParentState>)>,
+    observed: tokio::sync::mpsc::Sender<OpenBatch>,
 }
 
 impl cellar::sdk::Cell for WatchOpen {
@@ -1165,19 +1207,86 @@ impl cellar::sdk::Cell for WatchOpen {
                 return Ok(output);
             }
             let storage = context.storage()?;
+            let mut names = Vec::new();
+            let catalog = SandboxCatalog::open(&context)?;
             for job in 0..2 {
                 let Some(name) = storage.get_json(&super::actions::opening_key(job))? else {
                     continue;
                 };
                 let name: String = serde_json::from_value(name)?;
-                let catalog = SandboxCatalog::open(&context)?;
                 assert!(catalog.get(&context, &name)?.is_none());
+                names.push(name);
+            }
+            if !names.is_empty() {
                 let state = catalog.parent(&context)?.map(|parent| parent.state);
-                self.observed.try_send((name, state)).unwrap();
+                self.observed.try_send((names, state)).unwrap();
             }
             Ok(output)
         })
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_enrollment_opens_both_granted_jobs_in_one_alarm_without_a_provider() {
+    use super::repository::actions::permits::Active;
+    use ed25519_dalek::SigningKey;
+
+    let local = tempfile::tempdir().unwrap();
+    let repository = Uuid::now_v7();
+    let source = r#"on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: {variant: [a, b]}
+    steps: [{run: echo hi}]
+"#;
+    let plan = crate::actions::plan::fixture(source).unwrap();
+    let mut options = crate::tests::actions::signed(
+        local.path(),
+        &SigningKey::from_bytes(&[11; 32]),
+        &SigningKey::from_bytes(&[13; 32]),
+        serde_json::json!({
+            "repository":repository,"owner_epoch":1,"commit":"a".repeat(40),"slots":2,
+            "plan_digest":plan.digest().unwrap(),"image":format!("sha256:{}","5".repeat(64)),
+            "fence_image":format!("sha256:{}","6".repeat(64)),"expires_ms":unix_now_ms().unwrap()+120000
+        }),
+    );
+    options.slots = 2;
+    let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
+    let (observed, mut witness) = tokio::sync::mpsc::channel(32);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node_with_application(
+        local.path(),
+        listener.local_addr().unwrap(),
+        watch_opens(executor, observed),
+    )
+    .await;
+    let client = &node.client;
+    client.initialize(repository).await.unwrap();
+    let row = submit(client, repository, source).await;
+    assert_eq!(row.permitted, [0, 1].into());
+    // With no provider both opens fail. The first alarm must leave both
+    // intents durable even when one open returns an error first.
+    let (opened, parent) = tokio::time::timeout(std::time::Duration::from_secs(20), witness.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent, None);
+    assert_eq!(opened.len(), 2);
+    let active = client
+        .query::<Active>(repository, None, row.run)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(active.len(), 2);
+    for permit in active {
+        assert_eq!(
+            opened[permit.assignment.job],
+            permit.assignment.name().unwrap()
+        );
+    }
+    stop(node.node).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1229,39 +1338,8 @@ jobs:
     wrong.server_source = "0".repeat(40);
     assert!(enrollment::Enrollment::load(&wrong).await.is_err());
     let executor = Arc::new(enrollment::Enrollment::load(&options).await.unwrap());
-    let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
-    let host = application::RepositoryHost {
-        executor: Some(executor.clone()),
-        node: application::OwnerNode {
-            name: "runner".into(),
-            advertise: "localhost".into(),
-            generation: "1".into(),
-        },
-        source_work,
-    };
-    let cells = application::compiled(Some(Arc::new(host))).unwrap();
-    let forward = cells.clone();
     let (observed, mut witness) = tokio::sync::mpsc::channel(32);
-    let mut registry =
-        cellar::sdk::Registry::new(move |context, event| forward.clone().invoke(context, event));
-    for &(_, class) in runtime::CELL_BINDINGS {
-        let cells = cells.clone();
-        let observed = observed.clone();
-        registry = registry
-            .cell(class, move |context, identity| {
-                let cell = cells.create_cell(context, identity)?;
-                if class == super::actions::CLASS {
-                    Ok(Arc::new(WatchOpen {
-                        cell,
-                        observed: observed.clone(),
-                    }))
-                } else {
-                    Ok(cell)
-                }
-            })
-            .unwrap();
-    }
-    let application = Arc::new(registry);
+    let application = watch_opens(executor.clone(), observed);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     // No container service means the open intent commits before Cellar
     // can reserve a child. The Linux probe exercises provider operations.
@@ -1399,7 +1477,7 @@ jobs:
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(opened, (name.clone(), None));
+    assert_eq!(opened, (vec![name.clone()], None));
     stop(node.node).await;
     let restarted = runtime::test_node_with_application(
         local.path(),
@@ -1434,8 +1512,8 @@ jobs:
         "on: workflow_dispatch\njobs: {work: {concurrency: build-a, runs-on: ubuntu-latest, steps: [{run: echo hi}]}}",
     ).await;
     let sibling = tokio::time::timeout(Duration::from_secs(45), async {
-        while let Some((target, state)) = witness.recv().await {
-            if target != name {
+        while let Some((names, state)) = witness.recv().await {
+            if let Some(target) = names.into_iter().find(|target| target != &name) {
                 assert_eq!(state, None);
                 return target;
             }
@@ -1491,8 +1569,8 @@ jobs:
     .await
     .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some((target, state)) = witness.recv().await {
-            if target == sibling && state == Some(SandboxParentState::Deleted) {
+        while let Some((names, state)) = witness.recv().await {
+            if names.contains(&sibling) && state == Some(SandboxParentState::Deleted) {
                 return;
             }
         }

@@ -41,6 +41,11 @@ class Pressure(unittest.TestCase):
         finally:
             resume.set()
 
+    def test_failed_probe_preserves_exit_code_without_measured_pressure(self):
+        self.binary.write_text("#!/bin/sh\nexit 7\n")
+        with patch.object(pressure, "stalls", return_value=0), patch.object(os, "fdatasync", create=True):
+            self.assertEqual(pressure.trial(self.binary, "fleet"), 7)
+
     def test_successful_probe_requires_writer_to_stop(self):
         resume = threading.Event()
         self.enterContext(patch.object(pressure, "STOP_SECONDS", 0.1))

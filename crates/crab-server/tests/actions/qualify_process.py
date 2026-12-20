@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import io
 import json
@@ -24,7 +24,7 @@ import urllib.request
 import uuid
 import zipfile
 
-from qualify_pressure import inventory
+from qualify_pressure import disk_pressure, inventory
 
 
 HERE = Path(__file__).resolve().parent
@@ -77,7 +77,8 @@ def wait_storage(endpoint, online):
 def running_jobs(count):
     # Wait for a persistent exec, not just the container's idle entrypoint
     # or a short-lived lease writer. Never request command arguments.
-    deadline = time.monotonic() + 60
+    start = time.monotonic()
+    deadline = start + 60
     previous = {}
     while time.monotonic() < deadline:
         children = subprocess.check_output([
@@ -91,6 +92,10 @@ def running_jobs(count):
             ], timeout=5))
             current[child] = set(ids or [])
         if len(current) == count and all(ids & previous.get(child, set()) for child, ids in current.items()):
+            elapsed = time.monotonic() - start
+            if elapsed >= 60:
+                break
+            print(f"Observed {count} persistent sandbox execs after {elapsed:.2f}s", flush=True)
             return children
         previous = current
         time.sleep(1)
@@ -148,13 +153,26 @@ def await_power_cut(root, state):
     raise TimeoutError("host stayed online")
 
 
-def starts_since(since):
-    # Provider history catches short-lived duplicates invisible to inventory.
-    return subprocess.check_output([
+def sandbox_history(since):
+    # A cancelled provider create can disappear before the next inventory
+    # and leave no start event. Request only lifecycle events and IDs.
+    lines = subprocess.check_output([
         *DOCKER, "events", "--since", str(since), "--until", str(int(time.time()) + 1),
         "--filter", "type=container", "--filter", "label=cellar.class=ActionSandbox",
-        "--filter", "event=start", "--format", "{{.Actor.ID}}",
+        "--filter", "event=create", "--filter", "event=start", "--format", "{{.Action}} {{.Actor.ID}}",
     ], text=True, timeout=10).splitlines()
+    created, started = [], []
+    for line in lines:
+        event, child = line.split()
+        assert event in ("create", "start")
+        (created if event == "create" else started).append(child)
+    return created, started
+
+
+def verified_starts(since):
+    created, started = sandbox_history(since)
+    assert Counter(created) == Counter(started), "unmatched sandbox create or start"
+    return started
 
 
 def qualify(args, root, log):
@@ -404,7 +422,17 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     def active_jobs(detail):
         expected = {"build[0]", "check[0]"} if args.parallel else {"build[0]"}
-        children = running_jobs(len(expected))
+        try:
+            children = running_jobs(len(expected))
+        except TimeoutError:
+            # Keep the startup failure even if Docker stopped responding.
+            try:
+                created, started = sandbox_history(since)
+                print("Trial sandbox creates", len(created), "starts", len(started),
+                      "never started", len(set(created) - set(started)), flush=True)
+            except (OSError, subprocess.SubprocessError):
+                print("Sandbox history unavailable", flush=True)
+            raise
         assert set(request(detail)["executor_jobs"]) == expected
         return children
 
@@ -454,8 +482,9 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
     if interrupted or args.host_loss:
         with serve(crash=args.worker_loss, partition=args.storage_partition) as current:
             assert current == repo
-            lost_body, lost, previous = dispatch()
-            lost_children = active_jobs(previous)
+            with disk_pressure() if args.startup_pressure else nullcontext():
+                lost_body, lost, previous = dispatch()
+                lost_children = active_jobs(previous)
             if args.storage_partition:
                 offset = os.fstat(log.fileno()).st_size
                 wait_storage(endpoint, False)
@@ -472,7 +501,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
                 # Docker's event journal does not survive a VM power cut.
                 # Save the live witness and replay inputs before signalling.
                 child, = lost_children
-                assert starts_since(since) == [child]
+                assert verified_starts(since) == [child]
                 active, retained = inventory()
                 assert active == {child}
                 assert networks < retained and len(retained - networks) == 2
@@ -512,10 +541,11 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         if args.runtime_outage:
             wait_runtime(False)
         start = time.monotonic()
-        body, accepted, detail = dispatch()
-        if args.parallel:
-            active_jobs(detail)
-            print("Two sandbox commands running concurrently", flush=True)
+        with disk_pressure() if args.startup_pressure else nullcontext():
+            body, accepted, detail = dispatch()
+            if args.parallel:
+                active_jobs(detail)
+                print("Two sandbox commands running concurrently", flush=True)
         if interrupted or resuming:
             assert detail != previous
         if args.runtime_outage or args.split:
@@ -528,7 +558,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             assert request(detail)["executor_jobs"] == ["build[0]"]
             assert not inventory()[0]
         if args.split:
-            assert not starts_since(since)
+            assert not verified_starts(since)
             print("Controller held the original claim without an engine", flush=True)
             start_runner(peers, crash=args.split == "restart")
             if args.split in ("cancel", "restart"):
@@ -595,7 +625,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
         assert logs(detail, replay["jobs"]) == pages
         print("Restored completed jobs and", len(pages), "log pages after restart", flush=True)
     assert inventory() == (set(), retained)
-    starts = starts_since(since)
+    starts = verified_starts(since)
     if resuming:
         assert state["child"] not in starts
     assert len(starts) == len(set(starts)) == len(expected_jobs) + len(lost_children), starts
@@ -641,6 +671,8 @@ def main():
                        help="serve without the Docker socket and run a private runner (requires mount namespaces)")
     parser.add_argument("--parallel", action="store_true",
                         help="prove two signed slots overlap through lease renewal and a downstream job")
+    parser.add_argument("--startup-pressure", action="store_true",
+                        help="run a bounded scratch writer during parallel dispatch until both commands start")
     fault.add_argument("--cold-replay", action="store_true",
                        help="restart a completed workflow with an empty local Cellar directory")
     fault.add_argument("--worker-loss", action="store_true", help="kill the serving process during the first job")
@@ -651,6 +683,8 @@ def main():
     fault.add_argument("--replace-host", metavar="TRIAL",
                        help="resume on a clean replacement after externally fencing the lost host")
     args = parser.parse_args()
+    if args.startup_pressure and not args.parallel:
+        parser.error("--startup-pressure requires --parallel")
     if args.parallel and any((args.runtime_outage, args.split, args.host_loss, args.resume_host, args.replace_host)):
         parser.error("--parallel supports combined execution, worker loss, storage partition and cold replay")
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):

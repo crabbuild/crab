@@ -2,8 +2,9 @@
 
 import io
 import unittest
+from unittest.mock import patch
 
-from qualify_process import ingress_failures
+from qualify_process import ingress_failures, running_jobs, verified_starts
 
 
 class ProcessEvidence(unittest.TestCase):
@@ -18,3 +19,35 @@ class ProcessEvidence(unittest.TestCase):
             "total": 3, "Repository": 1, "ActionRun": 1,
             "retry_after": 1, "replay": 1, "overloaded": 1,
         })
+
+    def test_both_execs_must_persist_across_the_same_samples(self):
+        samples = [
+            "first\nsecond\n", '["a"]', '["b"]',
+            "first\nsecond\n", '["a"]', '["c"]',
+            "first\nsecond\n", '["d"]', '["c"]',
+            "first\nsecond\n", '["d"]', '["c"]',
+        ]
+        with patch("qualify_process.subprocess.check_output", side_effect=samples) as docker, \
+                patch("qualify_process.time.sleep"), patch("sys.stdout", new=io.StringIO()) as output:
+            self.assertEqual(running_jobs(2), ["first", "second"])
+        self.assertEqual(docker.call_count, len(samples))
+        self.assertRegex(output.getvalue(), r"^Observed 2 persistent sandbox execs after [0-9.]+s\n$")
+
+    def test_late_inspect_cannot_extend_startup_deadline(self):
+        samples = ["first\n", '["a"]'] * 2
+        with patch("qualify_process.subprocess.check_output", side_effect=samples), \
+                patch("qualify_process.time.sleep"), \
+                patch("qualify_process.time.monotonic", side_effect=[0, 0, 59, 61]):
+            with self.assertRaisesRegex(TimeoutError, "running sandbox command"):
+                running_jobs(1)
+
+    def test_unstarted_or_duplicate_create_fails_replay_verification(self):
+        for extra in ("create lost", "create a", "start orphan"):
+            with self.subTest(extra=extra), patch("qualify_process.subprocess.check_output",
+                                                  return_value=f"create a\nstart a\n{extra}\n"):
+                with self.assertRaisesRegex(AssertionError, "unmatched sandbox"):
+                    verified_starts(0)
+
+    def test_concurrent_starts_can_reverse_creation_order(self):
+        with patch("qualify_process.subprocess.check_output", return_value="create a\ncreate b\nstart b\nstart a\n"):
+            self.assertEqual(verified_starts(0), ["b", "a"])
