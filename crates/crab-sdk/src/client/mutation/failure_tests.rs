@@ -3,6 +3,21 @@ use crab_coordination::CoordinationError as C;
 use std::sync::Arc;
 
 #[test]
+fn ref_grant_failures_keep_their_metadata_category() {
+    use crab_metadata::{capsule_protocol::CapsuleRefHead, error::MetadataError};
+
+    let malformed = CapsuleRefHead::decode(b"broken").unwrap_err();
+    let serialization = MetadataError::Internal("ref-head serialization failed".into());
+    for (source, expected) in [
+        (malformed, ErrorKind::Corruption),
+        (serialization, ErrorKind::Io),
+    ] {
+        let failure = Failure::Publication(C::RefGrant { source }.into());
+        assert_eq!(Error::from(failure).kind(), expected);
+    }
+}
+
+#[test]
 fn retention_failures_keep_their_category_across_mutation_boundaries() {
     let boundaries: [fn(C) -> Failure; 3] = [
         |source| Failure::Publication(source.into()),
