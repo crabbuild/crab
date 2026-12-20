@@ -1388,6 +1388,7 @@ async fn exercise_group(recover: bool) {
             .await
             .unwrap()
             .output
+            .pending
     };
     let mut stale = vec![member(0), member(1)];
     stale[0].decision.policy = Some(cell::PolicyVersion {

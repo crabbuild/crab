@@ -486,16 +486,25 @@ impl Read for Get {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Recovery {
+    pub(crate) pending: Vec<Decision>,
+    pub(crate) cleanup: Option<Cleanup>,
+}
+
 pub(crate) struct GetPending;
 
 impl Read for GetPending {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 514;
     type Input = ();
-    type Output = Vec<Decision>;
+    type Output = Recovery;
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
-        pending(context)
+        Ok(Recovery {
+            pending: pending(context)?,
+            cleanup: context.document(CLEANUP)?,
+        })
     }
 }
 

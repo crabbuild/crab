@@ -57,7 +57,10 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
                         continue;
                     }
                 };
+                // An active local leader still holds the plan leases. Leave its
+                // pins to that turn or the next sweep after an interrupted commit.
                 if let Some(repo) = server.repositories.by_id(id)
+                    && repo.git_publication.try_lock().is_ok()
                     && let Err(error) = crate::git::receive::fence::recover_on_owner(
                         &server,
                         &repo,

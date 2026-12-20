@@ -259,14 +259,6 @@ pub(crate) async fn recover_on_owner(
     let client = server.cells().ok_or_else(unavailable)?;
     let proof = client.repository_owner(repo.id).await.map_err(authority)?;
     if server.owns_repository(&proof) {
-        let admission = client
-            .query::<git_publication::Admit>(repo.id, None, ())
-            .await
-            .map_err(authority)?
-            .output;
-        if let Some(cleanup) = admission.cleanup {
-            retire_completed(repo, cleanup).await?;
-        }
         recover_and_reap(server, repo, proof.epoch, cancel).await?;
     }
     Ok(())
@@ -345,12 +337,17 @@ pub(crate) async fn recover(
             .await
             .map_err(authority)?;
     }
-    let pending = client
+    let recovery = client
         .query::<git_publication::GetPending>(repo.id, None, ())
         .await
         .map_err(authority)?
         .output;
-    match pending.as_slice() {
+    // One Cell snapshot covers the cleanup token and any pending decision.
+    // The owner sweep needs neither a policy read nor the activation cache.
+    if let Some(cleanup) = recovery.cleanup {
+        retire_completed(repo, cleanup).await?;
+    }
+    match recovery.pending.as_slice() {
         [] => Ok(()),
         [one] => recover_one(server, repo, one.clone(), cancel).await,
         group => Box::pin(recover_group(server, repo, group, cancel)).await,
@@ -423,6 +420,7 @@ async fn recover_group(
                     .await
                     .map_err(authority)?
                     .output
+                    .pending
                     != group
                 {
                     return Ok(());
@@ -808,6 +806,7 @@ fn activation_observer(
                 .await
                 .map_err(authority)?
                 .output
+                .pending
                 .into_iter()
                 .find(|pending| {
                     pending.attempt == attempt

@@ -103,6 +103,7 @@ unused.
 | `PROMOTE` (6) | none | Requires every member layer `ready`, publishes the epoch, then runs one collection step. | `Ready { pending }` |
 | `SUPERSEDE` (7) | none | Retires a building epoch. | `Applied` |
 | `COLLECT` (8) | none | One bounded collection step. | `Collected { pending }` |
+| `PROMOTE_WITH_REFS` (9) | At most 256 ref rows | Insert the last refs and promote in one transaction. A failed seal check rolls back the refs. | `Ready { pending }` |
 
 `pending` reports whether retired rows remain, so the builder knows whether to
 send `COLLECT` without another state read.
@@ -113,13 +114,15 @@ The builder (`crates/crab-server/src/repository/projection.rs`):
    it only resumes pending collection.
 2. Loads the commit graph and `PathStateReader` for a non-empty repository.
 3. Sends `BEGIN` with the descriptor layers.
-4. Sends refs, 128 per batch.
+4. Sends refs in batches of 128, reserving the last batch for promotion.
 5. For each position that is not ready, scans only that layer
    (`PathStateReader::scan(store, graph, p..p + 1)`) and streams its nodes,
    edges and commits into `LAYER` batches. Batches also stay under 640 KiB of
    JSON. The last batch carries the seal with the streamed counts.
 6. Rechecks the object-store snapshot. It sends `SUPERSEDE` if the source
-   moved, otherwise `PROMOTE`.
+   moved. Otherwise it sends `PROMOTE_WITH_REFS` or, for an empty ref set,
+   `PROMOTE`. A separate operation number prevents an older peer from
+   ignoring the final refs when it promotes an epoch.
 7. Sends `COLLECT` while the last reply reports pending work.
 
 Rows within a layer may arrive in any order and any batch split: validation
@@ -202,7 +205,7 @@ Invariants:
 
 | Push | Earlier layout | Format 2 |
 | --- | --- | --- |
-| One new commit | About 144,000 rows, 82-83 MB of LTX, 255-285 transactions on ripgrep | One layer: one commit, one node per changed path component, one edge per entry of each changed directory. Four transactions: `BEGIN`, `REFS`, `LAYER`, `PROMOTE` with the first collection step. |
+| One new commit | About 144,000 rows, 82-83 MB of LTX, 255-285 transactions on ripgrep | One layer: one commit, one node per changed path component, one edge per entry of each changed directory. Up to 128 refs and a single layer batch need three transactions, `BEGIN`, `LAYER` and `PROMOTE_WITH_REFS` including the first collection step. |
 | Compaction | Same as above | Re-imports the compacted layer only, then collects the retired suffix. |
 | Unchanged source | One state read | One state read |
 

@@ -756,7 +756,9 @@ Cell snapshot. Independent validation can overlap a publication turn.
 When admission finds pending work it waits for the turn, then rereads
 the decision before recovery.
 The [owner sweep](src/server/background.rs) checks for displaced pins every
-ten seconds. Deployment-wide HTTP capacity still covers all transfer types.
+ten seconds. It skips a busy publication turn and reads the cleanup token
+and pending decisions in one Cell snapshot. The next sweep retries work
+left by an interrupted leader. Deployment-wide HTTP capacity still covers all transfer types.
 
 | Operation | Owner reuse | Required origin evidence |
 | --- | --- | --- |

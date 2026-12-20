@@ -427,10 +427,15 @@ async fn layer_imports_reject_foreign_references_and_incomplete_seals() {
         send(child_sealed.clone()).await.is_err(),
         "the parent was unsealed"
     );
+    let refs = [RefRow {
+        name: b"refs/heads/main".to_vec(),
+        target_oid: vec![7; 20],
+        peeled_oid: None,
+    }];
+    let source_identity = source(1);
+    let promote = |rows| submit(&cell, &source_identity, OP_PROMOTE_WITH_REFS, epoch, rows);
     assert!(
-        submit(&cell, &source(1), OP_PROMOTE, epoch, vec![])
-            .await
-            .is_err(),
+        promote(serde_json::to_vec(&refs).unwrap()).await.is_err(),
         "layers were unsealed"
     );
     // A rejected seal rolls back its whole batch, so the retry resends it
@@ -446,7 +451,15 @@ async fn layer_imports_reject_foreign_references_and_incomplete_seals() {
     .unwrap();
     send(sealed).await.unwrap();
     send(child_sealed).await.unwrap();
-    apply(&cell, &source(1), OP_PROMOTE, epoch, vec![]).await;
+    assert!(
+        promote(serde_json::to_vec(&vec![refs[0].clone(); MAX_BATCH_ROWS + 1]).unwrap())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        promote(serde_json::to_vec(&refs).unwrap()).await.unwrap(),
+        ProjectionAck::Ready { .. }
+    ));
     started.node.shutdown(ShutdownMode::Preserve).await.unwrap();
 }
 
