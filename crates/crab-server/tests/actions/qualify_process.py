@@ -37,6 +37,21 @@ def ports():
         return public.getsockname()[1], private.getsockname()[1]
 
 
+def wait_runtime(available):
+    # The test never reconfigures a daemon. An operator controls the
+    # outage on the dedicated host and the probe checks the live result.
+    print("Restore runsc" if available else "Withdraw runsc", flush=True)
+    deadline = time.monotonic() + (30 if available else 90)
+    while time.monotonic() < deadline:
+        runtimes = json.loads(subprocess.check_output([
+            "docker", "--host", "unix:///var/run/docker.sock", "info", "--format", "{{json .Runtimes}}",
+        ], timeout=5))
+        if ("runsc" in runtimes) == available:
+            return
+        time.sleep(1)
+    raise TimeoutError("Docker runtime registration")
+
+
 def qualify(args, root, log):
     media = args.media.resolve()
     binary = args.binary.resolve()
@@ -104,6 +119,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             req.add_header("X-Crab-Repository-Id", repository)
             req.data = json.dumps(data).encode()
         with http.open(req, timeout=45) as response:
+            if response.status == 202 and path.endswith("/cancel"):
+                return response.status
             return response.read() if binary else json.load(response)
 
     @contextmanager
@@ -170,20 +187,53 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 """)
     report = json.loads(execute(*server, "cells", "capacity", "--json", env=storage))
     print("Resident Cell limit", report["admission"]["max_active_cells"], flush=True)
-    body = {"expected_commit": commit, "submission_id": str(uuid.uuid4())}
-    with serve() as current:
-        assert current == repo
+    def dispatch():
+        body = {"expected_commit": commit, "submission_id": str(uuid.uuid4())}
         accepted = request(WORKFLOW + "/dispatch", repo, body)
         assert accepted["execution_enabled"]
-        detail = ACTIONS + "/runs/" + accepted["run"]["key"]["run"]
-        deadline = time.monotonic() + 360
+        return body, accepted, ACTIONS + "/runs/" + accepted["run"]["key"]["run"]
+
+    def terminal(detail, timeout):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             view = request(detail)
             if view["status"] not in ("pending", "queued", "cancelling") and not view["executor_jobs"]:
-                break
+                return view
             time.sleep(3)
-        else:
-            raise TimeoutError("workflow execution")
+        raise TimeoutError("workflow execution")
+
+    with serve() as current:
+        assert current == repo
+        if args.runtime_outage:
+            wait_runtime(False)
+        start = time.monotonic()
+        body, accepted, detail = dispatch()
+        if args.runtime_outage:
+            while request(detail).get("executor_jobs") != ["build[0]"]:
+                if time.monotonic() - start > 30:
+                    raise TimeoutError("executor claim")
+                time.sleep(1)
+            # Span multiple dispatch alarms with the same lease and no provider.
+            time.sleep(8)
+            assert request(detail)["executor_jobs"] == ["build[0]"]
+            assert not inventory()[0]
+            if args.runtime_outage != "recover":
+                if args.runtime_outage == "cancel":
+                    assert request(detail + "/cancel", repo, {}) == 202
+                stopped = terminal(detail, 120)
+                assert stopped["status"] == "cancelled" and not stopped["artifacts"]
+                assert not inventory()[0]
+                if args.runtime_outage == "expire":
+                    assert time.monotonic() - start >= 60
+                print("Claim released during outage", args.runtime_outage, flush=True)
+            wait_runtime(True)
+            if args.runtime_outage != "recover":
+                # A fresh submission must be able to use the one released slot.
+                assert request(WORKFLOW + "/dispatch", repo, body) == accepted
+                previous = detail
+                body, accepted, detail = dispatch()
+                assert detail != previous
+        view = terminal(detail, 360)
         assert view["status"] == "success", view["status"]
         assert [job["state"] for job in view["jobs"]] == ["success", "success"]
         artifact, = view["artifacts"]
@@ -211,6 +261,8 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--bucket", required=True, help="dedicated local S3 bucket name")
+    parser.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
+                        help="coordinate a live runsc registration outage on a disposable host")
     args = parser.parse_args()
     if not __debug__ or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", args.bucket):
         parser.error("enable Python assertions and use a simple local bucket name")

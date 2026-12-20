@@ -1,7 +1,10 @@
 //! The container owner enforces the committed lease even if the guest stops responding.
 use super::{Error, Result, sandbox::CLASS, unix_now_ms};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cellar::sdk::{Context, HandlerFuture, containers::SandboxExecutor};
+use cellar::sdk::{
+    Context, HandlerFuture,
+    containers::{SandboxExecutor, SandboxFailure, SandboxFailureKind},
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -133,6 +136,8 @@ pub(super) struct Watchdog {
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
+    fence: String,
+    platform: &'static str,
     timers: Mutex<BTreeMap<String, Timer>>,
 }
 
@@ -163,27 +168,42 @@ impl Watchdog {
         key: VerifyingKey,
         image: &str,
         fence: &str,
-        platform: &str,
+        platform: &'static str,
     ) -> Result<Arc<Self>> {
-        let docker = engine()?;
-        check_host(&inspect(docker.get("http://localhost/info")).await?)?;
-        for id in [image, fence] {
-            let info = inspect(docker.get(format!("http://localhost/images/{id}/json"))).await?;
-            if info["Id"] != id || info["Os"] != "linux" || info["Architecture"] != platform {
+        let inner =
+            cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
+        let host = Arc::new(Self {
+            inner: Arc::new(inner),
+            docker: engine()?,
+            key,
+            image: image.to_owned(),
+            fence: fence.to_owned(),
+            platform,
+            timers: Default::default(),
+        });
+        host.check_capacity().await?;
+        Ok(host)
+    }
+
+    async fn check_capacity(&self) -> Result<()> {
+        let image = |id: &str| {
+            self.docker
+                .get(format!("http://localhost/images/{id}/json"))
+        };
+        let (host, runner, fence) = tokio::try_join!(
+            inspect(self.docker.get("http://localhost/info")),
+            inspect(image(&self.image)),
+            inspect(image(&self.fence)),
+        )?;
+        check_host(&host)?;
+        for (info, id) in [(runner, &self.image), (fence, &self.fence)] {
+            if info["Id"] != *id || info["Os"] != "linux" || info["Architecture"] != self.platform {
                 return Err(Error::Invalid(
                     "Actions image identity or platform mismatch",
                 ));
             }
         }
-        let inner =
-            cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
-        Ok(Arc::new(Self {
-            inner: Arc::new(inner),
-            docker,
-            key,
-            image: image.to_owned(),
-            timers: Default::default(),
-        }))
+        Ok(())
     }
 
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {
@@ -370,6 +390,17 @@ impl SandboxExecutor for Watchdog {
         input: Value,
     ) -> HandlerFuture<Value> {
         Box::pin(async move {
+            // Only a refusal before entering the provider permits a retry.
+            // A degraded host must still accept cancellation and destruction.
+            if operation == "container.start"
+                && let Err(error) = self.check_capacity().await
+            {
+                tracing::warn!(%error, "Actions host unavailable before sandbox start");
+                return Err(SandboxFailure {
+                    kind: SandboxFailureKind::Capacity,
+                }
+                .into());
+            }
             // The parent routes through Cellar so this runs on the child host.
             // Only the fixed lease writer carries an executor-signed deadline.
             let cmd = &input["options"]["cmd"];
