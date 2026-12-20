@@ -38,7 +38,12 @@ crab terminal list
 crab terminal status <name>
 crab terminal signal <working|blocked|idle|clear>
 crab terminal changes <name|run-id> [--latest|--all|--storage]
-crab terminal review <name|run-id>
+crab terminal tree
+crab terminal attention --json
+crab terminal focus <name|run-id|parent>
+crab terminal peek <name|run-id>
+crab terminal worktree open <name|run-id>
+crab terminal review <name|run-id> [--summary]
 crab terminal read <name> [--lines <1-500>]
 crab terminal events [--once] [--after <cursor>]
 crab terminal commits <name|run-id>
@@ -108,6 +113,63 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode> {
         .block_on(request(&args))
 }
 
+// Workspace-write can deny loopback. Publish only complete requests, bound
+// to this terminal and a unique reply name, without persisting its token.
+async fn mailbox(dir: &std::path::Path, token: &str, args: &[&str]) -> Result<ExitCode> {
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let body = json!(args).to_string();
+    if body.len() > 8192 {
+        eprintln!(
+            "{}",
+            json!({"code":"REQUEST_FAILED","message":"Message too large","retryable":false})
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+    let tag = ring::hmac::sign(&key, format!("{id}{body}").as_bytes());
+    let proof = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, tag);
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{proof}")?;
+    file.write_all(body.as_bytes())?;
+    let request = dir.join(format!("{id}.request"));
+    let reply = dir.join(format!("{id}.reply"));
+    file.persist_noclobber(&request).map_err(|e| e.error)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    loop {
+        match options.open(&reply).await {
+            Ok(file) => {
+                use tokio::io::AsyncReadExt;
+
+                let _ = tokio::fs::remove_file(&reply).await;
+                // A receive batch has at most 32 messages of at most 8 KiB each.
+                let mut bytes = Vec::new();
+                file.take(512 * 1024).read_to_end(&mut bytes).await?;
+                let result: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if let Some(value) = result.get("value") {
+                    writeln!(io::stdout(), "{value}")?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                eprintln!("{}", result["error"]);
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = tokio::fs::remove_file(request).await;
+            return Err(
+                io::Error::new(io::ErrorKind::TimedOut, "Desktop mailbox timed out").into(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn request(args: &[&str]) -> Result<ExitCode> {
     // Even help and context require a live tab. A daemon shell can outlive
     // the Desktop process that issued its terminal credentials.
@@ -123,7 +185,11 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             "show",
             view @ ("changes" | "history" | "branches" | "worktrees" | "large-files"),
         ] => *view,
-        ["context" | "history"]
+        ["context" | "history" | "tree"]
+        | ["attention", "--json"]
+        | ["focus" | "peek", _]
+        | ["review", _, "--summary"]
+        | ["worktree", "open", _]
         | ["capabilities", "--json"]
         | ["messages", _]
         | ["follow-up", _, _, ..]
@@ -145,6 +211,11 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         }
     };
     let mut token = session("CRAB_DESKTOP_TOKEN")?;
+    if matches!(args, ["receive"] | ["send", "parent", _])
+        && let Some(dir) = std::env::var_os("CRAB_DESKTOP_MAILBOX")
+    {
+        return mailbox(std::path::Path::new(&dir), &token, args).await;
+    }
     let mut port = session("CRAB_DESKTOP_PORT")?;
     // A surviving daemon shell keeps its private key in memory. The profile
     // contains only the current public port and launch nonce.
@@ -267,7 +338,10 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
             "events" => "ndjson: cursor, reset, events",
             "checks" => "object: checks, status",
             "diff" => "object: paths or path with patch, truncated or large file kind",
-            "messages" => "object: queued, received, replied, draft, lastQueuedAt, lastReceivedAt, lastRepliedAt",
+            "tree" => "object: parent, children",
+            "attention" => "array of children needing attention",
+            "review" => "object: opened or readiness, checks, changes summary",
+            "messages" => "object: deliveries, queued, received, replied, messagingFailed, draft, lastQueuedAt, lastReceivedAt, lastRepliedAt",
             "receive" | "history" | "commits" | "list" => "array",
             "show" if syntax.starts_with("show <") => "text",
             _ => "json",
@@ -275,7 +349,7 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
         let scope = match name {
             "context" if syntax.starts_with("context ") => "caller or selected parent for options",
             "signal" | "receive" | "send" | "schema" | "help" => "caller",
-            "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
+            "tree" | "attention" | "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
             _ => "selected parent",
         };
         Some(json!({"name":name,"syntax":syntax,"result":result,"scope":scope,"confirmation":confirmed}))

@@ -647,6 +647,15 @@ function Shell() {
                 repos={state.repos}
                 activeRepoId={terminalActive ? (active?.repo_id ?? null) : null}
                 maxKeptAlive={effectiveKeepAliveLimit}
+                openWorktree={async path => {
+                  const existing = state.repos.find(r => !r.deferred && r.path === path);
+                  const handle = existing ?? await rpc.openLocal(path);
+                  if (existing) dispatch({ type: "set-active", repo_id: existing.repo_id });
+                  else addRepo({ ...handle, path, worktreeParent: active?.label,
+                    label: "↳ worktree:" + localPathName(path), openedAt: Date.now() });
+                  setTerminalTarget(handle.repo_id);
+                  return handle.repo_id;
+                }}
                 startupRequest={startup?.repoId === active?.repo_id ? startup?.preset : null}
                 onStartupRequestHandled={() => setStartup(null)}
                 sshRequest={sshTerminalRequest}

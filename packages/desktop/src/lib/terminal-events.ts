@@ -4,7 +4,7 @@ export function workflowEvent(repoId: string, event: Omit<WorkflowEvent, "type">
   window.dispatchEvent(new CustomEvent("crab:workflow-progress", { detail: { repoId, event: { type: "workflow", ...event } } }));
 }
 
-type RunEvent = WorkflowEvent | { type: "closed" | "activity" | "report" | "exit"; name: string; runId: string; activity?: string; text?: string; exitCode?: number };
+type RunEvent = WorkflowEvent | { deliveries?: string[]; branch?: string; reported?: boolean; type: "assistance" | "received" | "closed" | "activity" | "report" | "exit"; name: string; runId: string; activity?: string; text?: string; exitCode?: number; messagingFailed?: boolean };
 
 // Long polls replay a bounded, parent-local stream. Observing a report
 // must not drain the inbox or race another subscriber for delivery.

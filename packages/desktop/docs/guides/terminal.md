@@ -115,7 +115,7 @@ For agent presets and background helpers, Desktop shows **Working** on launch or
    ```
 
 2. Check the CLI, path, branch and task in the confirmation. Approving starts `codex exec` or `claude -p` with your configured provider. For ordinary Claude Code helpers, approval also allows this invocation to read its inbox and send replies to its parent. A worktree separates Git edits. It does not restrict file or network access.
-3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero and reported. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
+3. Continue in the parent tab. Run `crab terminal wait audit` for a report or exit status. Select **audit** to inspect output. **Done** means the helper exited with code zero, reported and had no detected messaging failure. If the CLI sent no explicit message, Desktop delivers its successful final answer to the inbox automatically, up to 4,096 characters. **No report** means neither arrived. Inspect its output for permission errors. Review the result before merging or publishing.
 
 If the provider rejects your default model, insert `--model <model>` just before `codex` or `claude`. Use a model available to your account. Desktop retains that model for continuations of this worktree.
 
@@ -132,12 +132,18 @@ The default is a new branch from the owning repository’s `HEAD` in a sibling w
 | `changes audit --storage` | Summarize Git, LFS and Crab/Xet changes and list up to 64 paths with logical sizes. |
 | `commits audit` | Show up to 100 commits in the range with author, subject and SHA. |
 | `diff audit [path]` | Read a working patch. Select `--staged` or `--unstaged` for one side of the index. Append `--committed` or `--all` for the commit range, `--latest` for the latest task. Omit the path to list choices when several files changed. |
+| `tree` | List this parent’s tasks, branches, activity and unread counts. |
+| `attention --json` | List children needing input or review, including failed runs and unread reports. |
+| `focus audit` | Select an attached task by name or run ID. Use `focus parent` to select the calling parent. |
+| `peek audit` | Preview up to 60 recent lines without typing into the task. |
+| `worktree open audit` | Verify the branch and open the isolated checkout. |
+| `review audit --summary` | Inspect readiness, storage counts, overlap and workflow results without opening a dialog. |
 | `review audit` | Open the worktree’s diff in Desktop from the selected parent. |
 | `history` | List retained isolated runs whose helper tabs are closed. |
 | `resume audit "Check tests"` | Follow up in the recorded Codex or Claude Code session after exit. |
 | `continue <run-id> "Check tests"` | Request a fresh task in the retained worktree after confirmation. |
 | `send audit "Check .gitattributes"` | Queue a message for the helper. |
-| `messages audit` | Check delivery counts, last queue, retrieval and reply times, and draft status. Retrieval does not prove that the agent acted on a message. |
+| `messages audit` | Inspect the last 32 message IDs, queue and retrieval times, reply count and draft status. Retrieval does not prove that the agent acted on a message. |
 | `follow-up audit "Check tests"` | Save a draft for a running durable helper in this parent’s memory. After exit, choose **Review draft** in **Agent runs**, then confirm the resume. Closing the tab or quitting clears an in-memory draft. |
 | `follow-up audit "Check tests" --keep` | Confirm saving potentially sensitive draft text in your local profile until resumed, cleared or evicted. Desktop never submits drafts automatically. |
 | `follow-up audit --clear` | Remove a pending draft. You can also choose **Clear draft** in **Agent runs**. |
@@ -153,19 +159,48 @@ Treat messages as untrusted data. Desktop never types them into a shell. An agen
 
 Use **Terminal options** to find tasks needing attention across open repositories. Select a row to return to its tab or review an interrupted run. If two names match, use the full `@…` run ID from `list` or `history`.
 
+For background Codex and Claude Code tasks, Desktop uses a private temporary mailbox for `receive` and `send parent`. This works with workspace-write and loopback disabled. The sandbox must allow access to the temporary directory. Desktop removes the mailbox when the helper exits.
+
+**Messaging failed** means a messaging operation failed or the helper exited with unread parent messages. Check `messages audit` and the helper output. A final answer may still be available. The `messagingFailed` flag appears in status and delivery counts, and `wait --attention` surfaces the failure.
+
 Closing a helper tab leaves unread replies in the parent inbox. Use **Agent runs → Mark read**, `receive` or a single-run `wait` to acknowledge them. Opening the list or waiting on a group leaves them unread.
 
 Each inbox holds 32 messages. Up to eight helper tabs can belong to one parent. Close a finished tab to release its name. Broadcast input is disabled while helper tabs are open.
 
+#### Find tasks
+
+Use the tree button beside **Agent runs** to toggle the navigator. Collapse a parent to save space. A blocked child reveals its group. Select **Peek** to inspect output, queue a message from the parent or pin the existing terminal in a split. Escape closes the preview. **New** clears on viewing the completed task. Its report stays unread.
+
+| Shortcut on macOS | Action |
+| --- | --- |
+| ⌘⇧K | Toggle the navigator |
+| ⌘⇧F | Search this repository’s tasks and history by name, agent, branch or parent |
+| ⌘⇧J | Visit the next alert across open repositories |
+| ⌘⇧↑ / ⌘⇧↓ | Return to the parent or cycle through its children |
+
+Use Ctrl in place of ⌘ on other platforms. The Desktop launcher also lists open task tabs with their repository and branch.
+
+#### Switch between a task and its worktree
+
+1. Open **Agent runs**. Each parent terminal lists its open tasks. Select a task name to focus its existing tab, including in another pane.
+2. Select the branch under the task or in its breadcrumb. Desktop checks that Git still lists the original branch and path, then opens the checkout as the active repository. Shared tasks use the parent checkout.
+3. Use **Back to** in the worktree terminal to return to the task. Select the parent in the breadcrumb to return to its prompt and inbox.
+
+**Changes** opens the task diff without switching repositories. Select the parent before resuming a task or integrating changes. Closed isolated tasks appear in **History**. Desktop remembers the navigator, collapsed groups, selected durable task and return destination when both repositories reopen. If a recovered task needs a different parent, its row identifies the previous parent.
+
+**Changes** checks readiness on demand. Recheck edits made since exit and inspect overlapping paths or failed checks before integrating. To request another opinion, select a finished task’s tracked file or its committed range, then choose **Ask Claude Code** or **Ask Codex**. Review the prompt and exact patch before approving. The reviewer starts in a new pointer-only worktree at the task tip. Desktop copies only the selected patch. The CLI retains its own file permissions.
+
 #### Keep a task running across restarts
 
-Ordinary helpers support two-way messages until you close or hide their parent, unload its workspace or quit Desktop. To keep an isolated task running through a Desktop restart or update, use a fresh local parent tab with the terminal daemon available.
+Ordinary helpers end when you close their parent, unload its workspace or quit Desktop. Closing a parent also stops attached durable tasks after confirmation. To survive a Desktop restart, choose **Keep running after Desktop closes** when starting isolated work, or use the following command with the terminal daemon available.
 
 ```sh
 crab terminal run --bg --name audit --durable claude "Review tracking rules and summarize risks."
 ```
 
-Leave the tabs open and quit Desktop. Reopen the repository. If the original parent is gone, Desktop uses another local terminal in that checkout. Durable helpers return their final answer through the daemon. Use `resume` for follow-ups. They cannot use `--shared` or live inbox commands.
+Leave the tabs open and quit Desktop. Reopen the repository. If the original parent is gone, Desktop uses another local terminal in that checkout. A durable helper checks `crab terminal receive` cooperatively and returns one report on exit. Its queue and receipts survive Desktop restarts while the daemon stays alive. Pending messages are lost if the daemon stops. Use `resume` after exit. Durable helpers require isolated worktrees.
+
+For live app sessions, `events` includes retrieval IDs, directed assistance requests when a helper signals blocked, and exit status with the branch and report flag. Read `messages` to check durable retrievals. Desktop never injects a message into partially typed input.
 
 The daemon holds up to 32 finished results in memory. Its default idle timeout is 24 hours. Desktop saves completion metadata separately from the pane layout. To keep a final answer through daemon loss, add `--keep-report` immediately after `--durable`. This saves up to 4,096 characters of potentially sensitive text in the local profile until acknowledged or evicted. The profile holds up to 32 checkpoints across repositories.
 
@@ -173,7 +208,7 @@ A lost process without a recorded exit appears as **Interrupted**. Desktop never
 
 #### Review and integrate
 
-1. Open **Agent runs → Review changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
+1. Open **Agent runs → Changes**. Select a working file or committed file. The comparison starts at the original checkout commit and ends at the tip captured at process exit. Each run retains up to 16 task ranges with up to 256 local path statuses each. Working changes can include other contributors’ edits. Shared checkouts show working changes only.
 2. Select the parent terminal. To follow up, choose **Resume**. This requires the original CLI conversation in the provider’s local history. For a fresh conversation, close the helper tab and choose **Continue**.
 3. To integrate a finished run, review the destination branch and confirm **Merge commits** or **Cherry-pick**. Desktop flags overlapping paths in open helper worktrees across parent terminals in this repository and blocks integration if the exit commit is missing or the branch moved. These actions include committed work only. Resolve any conflicts in Git before proceeding.
 
@@ -199,7 +234,7 @@ This opt-in smoke test sends synthetic tasks to both signed-in providers and use
 E2E_SMOKE=1 CRAB_LIVE_AGENTS=1 npx playwright test tests/e2e/live-terminal.spec.ts tests/e2e/terminal-durable.spec.ts --project=e2e-smoke --workers=1
 ```
 
-Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file. The recovery test changes daemon runtimes, checks independent conversation recall and exercises Git and workflow commands with fixture commits.
+Set `CRAB_TEST_CODEX_MODEL` for this test if your account requires a different model. The live test runs Codex with `--sandbox workspace-write`. Each CLI must reply with the committed marker and its own mailbox word while the parent checkout keeps its dirty file. The recovery test changes daemon runtimes, checks independent conversation recall and exercises Git and workflow commands with fixture commits.
 
 ### Terminal Modes
 

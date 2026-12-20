@@ -263,6 +263,7 @@ export class DaemonServer {
 
     this.clearIdleTimer();
     this.batcher.flushAll();
+    for (const agent of this.agents.values()) agent.closeMailbox?.();
     this.batcher.dispose();
     this.metrics.dispose();
 
@@ -627,6 +628,11 @@ export class DaemonServer {
     payload: Buffer | null,
   ): unknown {
     switch (request.type) {
+      case "agentMessage": {
+        const stream = this.agents.get(request.payload.sessionId);
+        if (!stream) throw new Error("Agent unavailable");
+        return stream.message(request.payload.text);
+      }
       case "agentResult": {
         const { sessionId, attach } = request.payload;
         const stream = this.agents.get(sessionId);
@@ -656,19 +662,31 @@ export class DaemonServer {
           this.hooks.beforeSpawn?.();
         }
 
-        const result = this.host.createOrAttach({
-          sessionId: p.sessionId,
-          cols: p.cols,
-          rows: p.rows,
-          cwd: p.cwd,
-          env: p.env,
-          command: p.command,
-          agent: stream && "args" in p ? { args: p.args, transform: data => stream.feed(data) } : undefined,
-          shell: p.shell,
-          startupCommand: p.startupCommand,
-          shellReadySupported: p.shellReadySupported,
-          streamClient,
-        });
+        const env = { ...p.env };
+        if (stream) {
+          // The bundled CLI requires a terminal ID even for file-only messaging.
+          env.CRAB_DESKTOP_TERMINAL_ID = p.sessionId;
+          stream.startMailbox(env);
+        }
+        let result;
+        try {
+          result = this.host.createOrAttach({
+            sessionId: p.sessionId,
+            cols: p.cols,
+            rows: p.rows,
+            cwd: p.cwd,
+            env: stream ? env : p.env,
+            command: p.command,
+            agent: stream && "args" in p ? { args: p.args, transform: data => stream.feed(data) } : undefined,
+            shell: p.shell,
+            startupCommand: p.startupCommand,
+            shellReadySupported: p.shellReadySupported,
+            streamClient,
+          });
+        } catch (error) {
+          stream?.closeMailbox?.();
+          throw error;
+        }
 
         // Track attachment
         const token = Symbol(`attach:${client.clientId}:${p.sessionId}`);

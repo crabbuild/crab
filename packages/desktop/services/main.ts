@@ -1860,6 +1860,12 @@ startServices(async () => {
   termRouter.register();
 
   const resultRoot = path.join(app.getPath("userData"), "daemon");
+  ipcMain.handle("crab:term-agent-message", (_event, id: string, owner: string, text?: string) => {
+    if (!/^term-a-[a-f0-9-]{36}$/.test(id) || !owner || !daemonSubsystem?.daemonClient.isConnected) {
+      throw new Error("Durable terminal service unavailable");
+    }
+    return daemonSubsystem.daemonClient.request("agentMessage", { sessionId: owner + "@@" + id, text });
+  });
   ipcMain.handle("crab:term-agent-ack", (_event, id: string, owner: string) => forgetResult(resultRoot, owner + "@@" + id));
   ipcMain.handle("crab:term-agent-result", async (_event, id: string, ownerPath: string, attach: boolean) => {
     if (id.startsWith("term-l-")) return inProcessBridge.agentOutputs.get(id)?.read();

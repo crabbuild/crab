@@ -49,6 +49,7 @@ export interface TerminalKeepAliveProps {
   activeRepoId: string | null;
   /** Maximum number of repos whose terminals are kept alive simultaneously. */
   maxKeptAlive: number;
+  openWorktree?: (path: string) => Promise<string>;
 }
 
 export interface TerminalKeepAliveHandle {
@@ -76,7 +77,7 @@ export interface TerminalKeepAliveHandle {
  * Repository IDs change on workspace reopen, so they cannot own terminal lifetime.
  */
 export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKeepAliveProps>(
-  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
+  function TerminalKeepAlive({ repos, activeRepoId, maxKeptAlive, openWorktree, startupRequest, onStartupRequestHandled, sshRequest, onSshRequestHandled }, ref) {
     // LRU order: index 0 = most recently used, last = least recently used.
     const [lruOrder, setLruOrder] = useState<string[]>([]);
 
@@ -227,13 +228,38 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
       return () => clearInterval(intervalId);
     }, []);
 
+    type Visit = { source: string; target: string; runId: string; name: string };
+    const visitKey = "crab.terminal.taskVisit";
+    const [visit, setVisit] = useState<Visit | undefined>(() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(visitKey) ?? "null");
+        if (saved && typeof saved.source === "string" && typeof saved.target === "string" &&
+            typeof saved.name === "string" && typeof saved.runId === "string" && /^@[a-f0-9-]{36}$/.test(saved.runId)) return saved;
+      } catch { /* Navigation is optional when profile storage is unavailable. */ }
+    });
+    // A direct trip into a checkout must not evict the originating PTY,
+    // even when the normal terminal cache holds only one repository.
+    const source = visit && repos.find(r => r.path === visit.source && !r.is_remote);
+    const target = visit && repos.find(r => r.path === visit.target && !r.is_remote);
+    const origin = source && target ? source.path : undefined;
+    useEffect(() => {
+      if (target && activeRepoId && activeRepoId !== target.repo_id) setVisit(undefined);
+      else if (origin) setLruOrder(prev => prev.includes(origin) ? prev : [...prev, origin]);
+    }, [activeRepoId, target, origin]);
+    useEffect(() => {
+      try {
+        if (visit) localStorage.setItem(visitKey, JSON.stringify(visit));
+        else localStorage.removeItem(visitKey);
+      } catch { /* In-memory return still works. */ }
+    }, [visit]);
+
     // Enforce the cap: keep all pinned repos plus the first `effectiveCap`
     // unpinned entries from the LRU list. Pinned repos are never evicted.
     const keptAlive = (() => {
       const pinned: string[] = [];
       const unpinned: string[] = [];
       for (const repoId of lruOrder) {
-        if (pinnedRepos.has(repoId)) {
+        if (repoId === origin || pinnedRepos.has(repoId)) {
           pinned.push(repoId);
         } else {
           unpinned.push(repoId);
@@ -245,14 +271,14 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
 
     // If trimming happened, update state so evicted entries are truly gone.
     // We compare lengths to avoid running on every render.
-    const unpinnedCount = lruOrder.filter((id) => !pinnedRepos.has(id)).length;
+    const unpinnedCount = lruOrder.filter((id) => id !== origin && !pinnedRepos.has(id)).length;
     useEffect(() => {
       if (unpinnedCount > effectiveCap) {
         setLruOrder((prev) => {
           const pinned: string[] = [];
           const unpinned: string[] = [];
           for (const id of prev) {
-            if (pinnedRepos.has(id)) {
+            if (id === origin || pinnedRepos.has(id)) {
               pinned.push(id);
             } else {
               unpinned.push(id);
@@ -262,7 +288,7 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
         });
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [unpinnedCount, effectiveCap, pinnedRepos]);
+    }, [unpinnedCount, effectiveCap, pinnedRepos, origin]);
 
     return (
       <>
@@ -284,6 +310,11 @@ export const TerminalKeepAlive = forwardRef<TerminalKeepAliveHandle, TerminalKee
                 repo={repo}
                 persistenceKey={repo.path ?? repo.repo_id}
                 visible={isActive}
+                taskReturn={source && visit && target?.repo_id === repo.repo_id ? { repoId: source.repo_id, tab: visit.runId, name: visit.name } : undefined}
+                onVisitTask={openWorktree && (async (run) => {
+                  await openWorktree(run.cwd);
+                  if (repo.path) setVisit({ source: repo.path, target: run.cwd, runId: run.runId, name: run.name });
+                })}
                 startupRequest={isActive ? startupRequest : null}
                 onStartupRequestHandled={onStartupRequestHandled}
                 sshRequest={isActive ? sshRequest : null}

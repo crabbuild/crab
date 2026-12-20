@@ -5,7 +5,7 @@ export type ProgramState = typeof priority[number];
 
 export const programLabels = {
   blocked: "Needs input", error: "Failed", working: "Working", done: "Done",
-  idle: "Idle", quiet: "Quiet", unreported: "No report",
+  idle: "Idle", quiet: "Quiet", unreported: "No report", messagingFailed: "Messaging failed",
 };
 
 function displayText(value: string, limit: number): string | undefined {

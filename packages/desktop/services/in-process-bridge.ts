@@ -10,6 +10,7 @@
  */
 
 import * as path from "node:path";
+import { openMailbox } from "./terminal-mailbox";
 import { AgentOutput } from "./terminal-agent-output";
 import { helperLaunch } from "./terminal-agent-command";
 
@@ -88,6 +89,7 @@ export class InProcessBridge {
   readonly terminalPaths = new Map<string, string>();
   private readonly terminals = new Map<string, IPty>();
   readonly agentOutputs = new Map<string, AgentOutput>();
+  private mailboxes = new Map<string, () => void>();
   private helpers = new Set<string>();
   private termCounter = 0;
   private shuttingDown = false;
@@ -185,13 +187,23 @@ export class InProcessBridge {
     // and the prompt never passes through a shell or its startup scripts.
     const shellArgs = cli?.args ?? this.getLoginShellArgs(requestedShell);
     const stream = helper && new AgentOutput(helper.agent, requestedCwd);
-    const term = pty.spawn(cli?.file ?? requestedShell, shellArgs, {
-      name: "xterm-256color",
-      cols: 120,
-      rows: 30,
-      cwd: requestedCwd,
-      env: termEnv,
-    });
+    delete termEnv.CRAB_DESKTOP_MAILBOX;
+    if (stream && termEnv.CRAB_DESKTOP_TOKEN) {
+      this.mailboxes.set(id, openMailbox(termEnv, () => { stream.result.messagingFailed = true; }));
+    }
+    let term: IPty;
+    try {
+      term = pty.spawn(cli?.file ?? requestedShell, shellArgs, {
+        name: "xterm-256color",
+        cols: 120,
+        rows: 30,
+        cwd: requestedCwd,
+        env: termEnv,
+      });
+    } catch (error) {
+      this.closeMailbox(id);
+      throw error;
+    }
 
     this.terminals.set(id, term);
     this.terminalPaths.set(id, requestedCwd);
@@ -233,6 +245,7 @@ export class InProcessBridge {
     });
 
     term.onExit(({ exitCode, signal }) => {
+      this.closeMailbox(id);
       owner.delete(id);
       if (helper && signal) exitCode = 128 + signal;
       if (stream) {
@@ -339,9 +352,16 @@ export class InProcessBridge {
     for (const id of previous) this.handleKill(null, id);
   }
 
+  private closeMailbox(id: string) {
+    const close = this.mailboxes.get(id);
+    this.mailboxes.delete(id);
+    close?.();
+  }
+
   /** Kill all active terminals and release resources. */
   dispose(): void {
     this.shuttingDown = true;
+    for (const id of this.mailboxes.keys()) this.closeMailbox(id);
     for (const [id, term] of this.terminals) {
       try {
         term.kill();

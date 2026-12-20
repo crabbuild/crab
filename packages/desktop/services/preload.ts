@@ -123,6 +123,7 @@ const api = {
   termStorage: (id: string, file: string) => ipcRenderer.invoke("crab:term-storage", id, file),
   termPatch: (id: string, selection: unknown, apply?: unknown) => ipcRenderer.invoke("crab:term-patch", id, selection, apply),
   termReview: (id: string, base?: string, head?: string) => ipcRenderer.invoke("crab:term-review", id, base, head),
+  termAgentMessage: (id: string, owner: string, text?: string) => ipcRenderer.invoke("crab:term-agent-message", id, owner, text),
   termAgentAck: (id: string, owner: string) => ipcRenderer.invoke("crab:term-agent-ack", id, owner),
   termAgentResult: (id: string, owner: string, attach = false) => ipcRenderer.invoke("crab:term-agent-result", id, owner, attach),
   termAgentList: () => ipcRenderer.invoke("crab:term-agent-list"),

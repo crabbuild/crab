@@ -75,6 +75,9 @@ export function TopBar({
     ? activeRepo!.label.replace(/^↳\s*(?:worktree:|wt:)?/, "")
     : null;
 
+  const origin = activeRepo?.worktreeParent ?? activeRepo?.url.split("/").filter(Boolean).pop();
+  const parentName = origin !== worktreeName ? origin : undefined;
+
   // Workspace repo dropdown state.
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement>(null);
@@ -103,16 +106,9 @@ export function TopBar({
       document.title = "Crab Desktop";
       return;
     }
-    if (isWorktree && worktreeName) {
-      // Extract parent repo name from the URL or path for context.
-      const parentName = activeRepo.url
-        ? (activeRepo.url.split("/").filter(Boolean).pop() ?? "repo")
-        : "repo";
-      document.title = `Crab Desktop — ${parentName} / ${worktreeName}`;
-    } else {
-      document.title = `Crab Desktop — ${activeRepo.label}`;
-    }
-  }, [activeRepo, isWorktree, worktreeName]);
+    const label = worktreeName && parentName ? `${parentName} / ${worktreeName}` : worktreeName || activeRepo.label;
+    document.title = `Crab Desktop — ${label}`;
+  }, [activeRepo, parentName, worktreeName]);
 
   return (
     <header
@@ -285,12 +281,10 @@ export function TopBar({
             )}
             {isWorktree && worktreeName ? (
               <>
-                <span className="shrink-0 text-muted-foreground text-[11px]">
-                  {activeRepo.url
-                    ? (activeRepo.url.split("/").filter(Boolean).pop() ?? "repo")
-                    : "repo"}
-                </span>
-                <ChevronRight size={10} className="shrink-0 text-muted-foreground/60" />
+                {parentName && <>
+                  <span className="max-w-[40%] truncate text-[11px] text-muted-foreground">{parentName}</span>
+                  <ChevronRight size={10} className="shrink-0 text-muted-foreground/60" />
+                </>}
                 <span className="min-w-0 truncate font-medium text-primary">
                   {worktreeName}
                 </span>
