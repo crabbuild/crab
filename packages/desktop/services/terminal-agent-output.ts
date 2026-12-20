@@ -1,3 +1,4 @@
+import { validSession, type Provider } from "./terminal-providers";
 import { DeliveryQueue } from "./terminal-delivery";
 import { openMailbox } from "./terminal-mailbox";
 import { stripVTControlCharacters } from "node:util";
@@ -27,8 +28,6 @@ function text(value: unknown) {
 // direct commands in structured tool events, never report or output text.
 const messagingCommand = /^(?:(?:\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"])?(?:\S*\/)?crab\s+agent\s+(?:receive|send\s+parent)(?:\s|['"]|$)/;
 
-export const sessionIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-
 // Consume the CLI's machine-readable envelope, never infer a session ID
 // from a command, model response, or the user's most recent conversation.
 export class AgentOutput {
@@ -40,7 +39,7 @@ export class AgentOutput {
   private messagingTools = new Set<string>();
 
   private finalizing?: Promise<AgentResult>;
-  constructor(private readonly agent: "codex" | "claude", private readonly cwd?: string,
+  constructor(private readonly agent: Provider, private readonly cwd?: string,
     private readonly save?: (result: AgentResult) => void) {}
 
   private queue?: DeliveryQueue;
@@ -106,22 +105,95 @@ export class AgentOutput {
     if (!this.result.report && !code && this.completed && this.answer) this.result.report = this.answer;
   }
 
+  private session(id: unknown) {
+    if (!this.result.session && validSession(id, this.agent)) {
+      this.result.session = id;
+      this.save?.(this.result);
+      return "Session started";
+    }
+    return "";
+  }
+
+  private pi(event: Record<string, unknown>) {
+    if (event.type === "session") return this.session(event.id);
+    if (event.type === "tool_execution_start") {
+      const command = text(object(event.args).command);
+      if (event.toolName === "bash" && messagingCommand.test(command)) this.messagingTools.add(text(event.toolCallId));
+      return command || text(event.toolName);
+    }
+    if (event.type === "tool_execution_end" && this.messagingTools.delete(text(event.toolCallId)) && event.isError) {
+      this.result.messagingFailed = true;
+    }
+    if (event.type === "agent_start") this.completed = false;
+    if (event.type !== "agent_end" || !Array.isArray(event.messages)) return "";
+    const last = object(event.messages.at(-1));
+    this.completed = last.role === "assistant" && last.stopReason === "stop";
+    if (!this.completed || !Array.isArray(last.content)) return text(last.errorMessage);
+    const answer = last.content.map(object).filter(p => p.type === "text").map(p => text(p.text)).join("");
+    this.answer = answer.trim().slice(0, 4096);
+    return answer;
+  }
+
+  private openCode(event: Record<string, unknown>) {
+    const part = object(event.part);
+    if (event.type === "step_start") {
+      this.completed = false;
+      this.answer = "";
+      return this.session(event.sessionID);
+    }
+    if (event.type === "tool_use") {
+      const state = object(part.state);
+      const command = text(object(state.input).command);
+      if (part.tool === "bash" && state.status === "error" && messagingCommand.test(command)) this.result.messagingFailed = true;
+      return command || text(part.tool);
+    }
+    if (event.type === "text") {
+      const answer = text(part.text);
+      this.answer = (this.answer + answer).slice(0, 4096);
+      return answer;
+    }
+    if (event.type === "step_finish") {
+      this.completed = part.reason === "stop";
+      this.answer = this.answer.trim();
+    }
+    return "";
+  }
+
+  private antigravity(event: Record<string, unknown>) {
+    if (event.event === "init") return this.session(event.conversation_id);
+    if (event.event === "step_update") {
+      const step = object(event.step_update);
+      const tool = object(step.tool_info);
+      const command = text(object(tool.parameters).CommandLine);
+      if (tool.name === "run_command" && tool.error && messagingCommand.test(command)) this.result.messagingFailed = true;
+      return step.state === "DONE" ? command || text(step.tool_name) : "";
+    }
+    if (event.event !== "result") return "";
+    const result = object(event.result);
+    this.session(result.conversation_id);
+    this.completed = result.status === "SUCCESS";
+    if (!this.completed) return text(result.error) || text(result.status) || "Agent error";
+    const answer = text(result.response);
+    this.answer = answer.trim().slice(0, 4096);
+    return answer;
+  }
+
   private line(line: string): string {
     if (!line.startsWith("{")) return line;
     let event: Record<string, unknown>;
     try { event = object(JSON.parse(line)); } catch { return line; }
-    const codex = this.agent === "codex";
-    const start = codex ? event.type === "thread.started" : event.type === "system" && event.subtype === "init";
-    const session = codex ? event.thread_id : event.session_id;
-    if (start && typeof session === "string" && sessionIdPattern.test(session)) {
-      if (!this.result.session) { this.result.session = session; this.save?.(this.result); }
-      return "Session started";
-    }
-    const item = object(event.item);
     if (event.type === "turn.failed" || event.is_error || event.type === "error") {
       this.completed = false;
-      return text(event.message) || text(object(event.error).message) || text(event.result) || "Agent error";
+      const error = object(event.error);
+      return text(event.message) || text(error.message) || text(object(error.data).message) || text(event.result) || "Agent error";
     }
+    if (this.agent === "antigravity") return this.antigravity(event);
+    if (this.agent === "pi") return this.pi(event);
+    if (this.agent === "opencode") return this.openCode(event);
+    const codex = this.agent === "codex";
+    if (codex && event.type === "thread.started") return this.session(event.thread_id);
+    if (!codex && event.type === "system" && event.subtype === "init") return this.session(event.session_id);
+    const item = object(event.item);
     if (codex && event.type === "turn.completed") this.completed = true;
     const answer = codex
       ? event.type === "item.completed" && item.type === "agent_message" && text(item.text)

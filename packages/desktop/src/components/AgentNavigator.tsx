@@ -1,3 +1,4 @@
+import { providers } from "../../services/terminal-providers";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Eye, FileDiff, GitBranch, GitCommitHorizontal, MessageSquare, PanelLeftClose, SendToBack, SplitSquareHorizontal, Terminal } from "lucide-react";
 import type { LeafTab } from "../lib/terminal-split-tree";
@@ -69,7 +70,7 @@ export function AgentNavigator({ tabs, tasks, active, folded, onFold, onFocus, o
                   <span className="size-1.5 rounded-full bg-current" />{programLabels[state]}
                 </span>
                 {task.state === "running" && <span className="tabular-nums">{minutes > 0 ? minutes + "m" : "<1m"}</span>}
-                <span className="ml-auto truncate">{task.agent === "codex" ? "Codex" : "Claude Code"}</span>
+                <span className="ml-auto truncate">{providers[task.agent].name}</span>
                 {task.durableId && <span title="Keeps running when Desktop closes"><SendToBack size={13} /><span className="sr-only">Durable</span></span>}
               </div>
               {task.branch && <div className="mt-0.5 flex items-center gap-1">

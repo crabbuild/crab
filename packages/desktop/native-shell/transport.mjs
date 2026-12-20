@@ -1,3 +1,4 @@
+import { maxBytes, schema, terminalArgs } from "./terminal-api.mjs";
 import { createHmac, randomBytes } from "node:crypto";
 import { createReadStream, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, watch } from "node:fs";
 import { createServer } from "node:http";
@@ -103,23 +104,45 @@ export async function serve({ directory, profile, invoke, media, disconnected })
     if (request.method === "POST") {
       if (client?.readyState !== WebSocket.OPEN || request.headers.origin !== undefined ||
           request.headers["sec-fetch-site"] !== undefined) return refuse();
-      if (request.url === "/terminal/helper") {
+      const api = request.url === "/terminal/v1";
+      if (api || request.url === "/terminal/helper") {
         const id = request.headers["x-crab-terminal"];
         const size = Number(request.headers["content-length"]);
-        if (!id || request.headers.authorization !== "Bearer " + terminalToken(id) ||
-            !(size > 0 && size <= 8192)) return refuse();
+        if (!id || request.headers.authorization !== "Bearer " + terminalToken(id)) return refuse();
+        if (api) {
+          response.setHeader("Content-Type", "application/json");
+          response.setHeader("Cache-Control", "no-store");
+        }
+        const reject = (status, code, message) => api
+          ? response.writeHead(status).end(JSON.stringify({ code, message, retryable: status === 429 }))
+          : refuse();
+        if (!(size > 0 && size <= maxBytes)) return reject(400, "INVALID_REQUEST", "Expected 1–8192 bytes of JSON");
         let args;
+        let discovery = false;
         try {
           const chunks = [];
           for await (const chunk of request) chunks.push(chunk);
           args = JSON.parse(Buffer.concat(chunks).toString());
-        } catch { return refuse(); }
+        } catch { return reject(400, "INVALID_REQUEST", "Invalid JSON"); }
+        if (api) {
+          try { args = terminalArgs(args); }
+          catch (error) { return reject(400, "INVALID_REQUEST", error.message); }
+          // Require a live owning tab even for discovery, just like --skill.
+          discovery = !args;
+          if (discovery) args = ["context"];
+        }
         if (!Array.isArray(args) || !args.length || args.length > 12 ||
-            args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg)) ||
-            (["focus", "peek", "worktree", "checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) || pending.size >= 64 ||
-            client?.readyState !== WebSocket.OPEN) return refuse();
+            args.some(arg => typeof arg !== "string" || /[\p{Cc}\p{Bidi_Control}]/u.test(arg))) {
+          return reject(400, "INVALID_REQUEST", "Invalid terminal arguments");
+        }
+        if (["focus", "peek", "worktree", "checks", "capabilities", "follow-up", "run", "continue", "resume", "history", "review", "merge", "cherry-pick", "discard", "show", "workflow", "storage", "conflicts"].includes(args[0]) && id !== foreground) {
+          return reject(409, "NOT_SELECTED", "Select the local parent terminal");
+        }
+        if (pending.size >= 64) return reject(429, "BUSY", "Too many pending requests");
+        if (client?.readyState !== WebSocket.OPEN) return refuse();
         const key = ++nextRequest;
-        const timer = setTimeout(() => response.writeHead(408).end("Terminal unavailable or timed out"),
+        const timer = setTimeout(() => api ? reject(408, "TIMEOUT", "Check status before retrying") :
+          response.writeHead(408).end("Terminal unavailable or timed out"),
           ["follow-up", "run", "continue", "resume", "merge", "cherry-pick", "discard"].includes(args[0]) || (args[0] === "workflow" && args[1] === "run") ? 180000 :
             args[0] === "wait" ? 605000 : ["checks", "context", "conflicts", "storage", "events", "changes", "review", "commits", "diff", "show", "workflow"].includes(args[0]) ? 35000 : 5000);
         const renderer = client;
@@ -133,7 +156,7 @@ export async function serve({ directory, profile, invoke, media, disconnected })
         });
         pending.set(key, result => {
           if (result.error !== undefined) response.writeHead(400).end(result.error);
-          else response.writeHead(200).end(JSON.stringify(result.value));
+          else response.writeHead(200).end(JSON.stringify(discovery ? schema : result.value ?? null));
         });
         client.send(JSON.stringify({ channel: "crab:term-helper", args: [key, id, args] }));
         return;

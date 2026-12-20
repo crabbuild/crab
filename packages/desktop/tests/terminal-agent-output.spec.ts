@@ -70,3 +70,32 @@ it("matches Claude Code messaging failures to their Bash tool IDs", () => {
   stream.finish(0);
   expect(stream.result).toMatchObject({ messagingFailed: true, exitCode: 0, report: "fallback" });
 });
+
+it("accepts only the final OpenCode step and never an intermediate tool explanation", () => {
+  const stream = new AgentOutput("opencode");
+  const session = "ses_0123456789abcdef";
+  const step = JSON.stringify({ type: "step_start", sessionID: session }) + "\n";
+  stream.feed(step + '{"type":"text","part":{"text":"partial"}}\n{"type":"step_finish","part":{"reason":"tool-calls"}}\n');
+  stream.feed(step + '{"type":"text","part":{"text":"final"}}\n{"type":"step_finish","part":{"reason":"stop"}}');
+  stream.finish(0);
+  expect(stream.result).toMatchObject({ session, report: "final" });
+});
+
+it("keeps Pi reasoning and tool results out of reports", () => {
+  const stream = new AgentOutput("pi");
+  stream.feed(JSON.stringify({ type: "agent_end", messages: [{ role: "toolResult", content: [{ type: "text", text: "tool" }] },
+    { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "done" }] }] }));
+  stream.finish(0);
+  expect(stream.result).toEqual({ output: "done\r\n", exitCode: 0, report: "done" });
+});
+
+it.each([
+  ["opencode", { type: "step_finish", part: { reason: "length" } }],
+  ["pi", { type: "agent_end", messages: [{ role: "assistant", stopReason: "error", content: [{ type: "text", text: "partial" }] }] }],
+  ["antigravity", { event: "result", result: { response: "partial", status: "ERROR", conversation_id: "../file" } }],
+] as const)("does not publish unfinished %s output as a successful report", (agent, event) => {
+  const stream = new AgentOutput(agent);
+  stream.feed('{"type":"text","part":{"text":"partial"}}\n' + JSON.stringify(event));
+  stream.finish(0);
+  expect([stream.result.session, stream.result.report]).toEqual([undefined, undefined]);
+});

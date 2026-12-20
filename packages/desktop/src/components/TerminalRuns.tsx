@@ -1,3 +1,4 @@
+import { installedProviders, providers, type Provider } from "../../services/terminal-providers";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowUpRight, ChevronRight, CircleAlert, Eye, FileDiff, GitBranch, GitMerge,
   History, ListChecks, MessageSquare, Network, Play, RefreshCw, Search, SendToBack, Terminal, Trash2 } from "lucide-react";
@@ -23,7 +24,7 @@ interface Props {
   active?: string | null;
   onFocus: (id: string) => void;
   onPeek: (run: OpenRun) => void;
-  onHandoff?: (run: AgentRun, file?: string, committed?: boolean) => void;
+  onHandoff?: (run: AgentRun, agent: Provider, file?: string, committed?: boolean) => void;
   onVisit?: (run: OpenRun) => void;
   repo: OpenRepo;
   runs: Run[];
@@ -82,7 +83,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
       : runOutcome(run);
     const status = state === "interrupted" ? "Interrupted"
       : state === "error" && run.exitCode !== undefined ? `Exit ${run.exitCode}` : programLabels[state];
-    const agent = run.agent === "codex" ? "Codex" : "Claude Code";
+    const agent = providers[run.agent].name;
     return (
       <li key={run.runId} className={cn("relative flex flex-wrap items-center gap-x-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/60",
         current && "bg-accent", open && "before:absolute before:-left-4 before:top-0 before:h-[1.375rem] before:w-4 before:rounded-bl-lg before:border-b before:border-l before:border-border after:absolute after:-left-4 after:inset-y-0 after:border-l after:border-border last:after:hidden")}>
@@ -144,7 +145,7 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
           {selected ? <span className="flex items-center gap-2">
             <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => onSelect(null)}><ArrowLeft />All runs</Button>
             <span className="truncate">{selected.name}</span>
-            <span className="shrink-0 text-xs font-normal text-muted-foreground">{selected.agent === "codex" ? "Codex" : "Claude Code"}</span>
+            <span className="shrink-0 text-xs font-normal text-muted-foreground">{providers[selected.agent].name}</span>
             <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs font-normal text-muted-foreground" title={selected.cwd}>
               <GitBranch size={14} className="shrink-0" /><span className="truncate">{selected.branch ?? "Shared checkout"}</span>
             </span>
@@ -205,6 +206,16 @@ export function TerminalRuns({ repo, tabs, active, onFocus, onVisit, onPeek, onH
 }
 
 function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onContinue }: { onContinue?: Props["onContinue"]; onHandoff?: Props["onHandoff"]; onCheck?: Props["onCheck"]; runs: Props["runs"]; repo: OpenRepo; run: AgentRun; integrate?: Props["onIntegrate"] }) {
+  const [reviewers, setReviewers] = useState<Provider[]>([]);
+  const [choice, setChoice] = useState<Provider>();
+  const reviewer = choice && reviewers.includes(choice) ? choice : reviewers[0];
+  const canHandoff = !!onHandoff && !!run.tip;
+  useEffect(() => {
+    if (!canHandoff) return;
+    void window.crab.termAgentList().then(list => {
+      setReviewers(installedProviders(list).filter(id => id !== run.agent));
+    }).catch(() => setReviewers([]));
+  }, [run.agent, canHandoff]);
   const peers = useRef(runs);
   peers.current = runs;
   const [latest, setLatest] = useState(false);
@@ -288,12 +299,17 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onContinue 
             </>}
             {result && run.branch && run.tip && run.exitCode !== undefined && result.changes.current === run.tip &&
               (selection || result.changes.committed.length > 0) &&
+              reviewer && <>
+              {reviewers.length > 1 && <select aria-label="Review provider" className="max-w-32 bg-background"
+                value={reviewer} onChange={event => setChoice(event.target.value as Provider)}>
+                {reviewers.map(id => <option key={id} value={id}>{providers[id].name}</option>)}
+              </select>}
               <Button size="xs" variant="default"
-                aria-label={`Ask ${run.agent === "codex" ? "Claude Code" : "Codex"} to review ${selection ? "file" : "commits"}`} disabled={!onHandoff}
+                aria-label={`Ask ${providers[reviewer].name} to review ${selection ? "file" : "commits"}`} disabled={!onHandoff}
                 title={!onHandoff ? "Select the parent terminal first" : selection?.path ?? "Committed changes only"}
-                onClick={() => onHandoff?.(rangeFor(run, latest), selection?.path, selection?.committed)}>
-                <MessageSquare />Ask {run.agent === "codex" ? "Claude Code" : "Codex"}
-              </Button>}
+                onClick={() => onHandoff?.(rangeFor(run, latest), reviewer, selection?.path, selection?.committed)}>
+                <MessageSquare />{reviewers.length > 1 ? "Ask" : "Ask " + providers[reviewer].name}
+              </Button></>}
             {result && !latest && integrate && result.changes.current === result.changes.head && <>
               {!!result.changes.commits.length && <Button size="xs" variant="outline" onClick={() => integrate("merge")}><GitMerge />Merge commits</Button>}
               <Button variant="ghost" size="icon-xs" title="Remove worktree" disabled={!!result.changes.working.length}
@@ -322,16 +338,16 @@ function RunReview({ repo, run, runs, integrate, onCheck, onHandoff, onContinue 
             Overlaps {peer.name} ({peer.branch}) on {peer.paths.slice(0, 5).join(", ")}</span>)}
           {review && <span className={cn("flex flex-wrap items-center gap-x-2 break-all", review.status === "Outdated" && "text-warning")}
             title={review.reviewerId + " · " + new Date(review.startedAt).toLocaleString()}>
-            {review.agent === "codex" ? "Codex" : "Claude Code"} review · {review.status}
+            {providers[review.agent].name} review · {review.status}
             <span className="text-muted-foreground">{review.scope} {review.file} · {review.head.slice(0, 8)}</span>
             {review.status === "Outdated" && onHandoff && run.tip === result.changes.current &&
-              <Button variant="link" size="compact" onClick={() => onHandoff(run, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
+              <Button variant="link" size="compact" onClick={() => onHandoff(run, review.agent, review.file, review.scope !== "Working patch")}>Request re-review</Button>}
           </span>}
           {checks?.checks.filter(check => check.status === "failed").map(check => <span key={check.id} title={check.head}>
             {check.path} · {check.failedStage ?? check.stages.join(", ")} · {check.status}
             {canResume && check.head === run.tip &&
               <Button variant="link" size="compact" onClick={() => onContinue?.(run, true, false, failurePrompt(repo.repo_id, check))}>
-                Ask {run.agent === "codex" ? "Codex" : "Claude Code"} to fix
+                Ask {providers[run.agent].name} to fix
               </Button>}
           </span>)}
           <details className="ml-auto open:ml-0 open:w-full">

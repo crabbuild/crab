@@ -1,7 +1,7 @@
 //! Local client for the terminal that launched this process in Crab Desktop.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use tokio::runtime::Builder;
 use crab::core::error::{CrabError, Result};
 
 const GUIDE: &str = r#"crab agent schema --json
+crab agent api
 crab agent help <command> --json
 crab agent capabilities --json
 crab agent context [--repo|--selection|--changes|--storage|--workflows|--pr|--diff]
@@ -33,7 +34,7 @@ crab agent workflow runs
 crab agent workflow run <path> [--stage <name>] [--agent <name|run-id>]
 crab agent checks <name|run-id> [--failed]
 crab agent workflow logs <run-id> [--stage <name>]
-crab agent run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude> "<task>"
+crab agent run --bg --name <name> [--durable [--keep-report]] [--worktree <branch>|--shared] [--model <model>] <codex|claude|antigravity|opencode|pi> "<task>"
 crab agent list
 crab agent status <name>
 crab agent signal <working|blocked|idle|clear>
@@ -62,6 +63,7 @@ crab agent receive
 crab agent wait <name|--any|--all|--attention> [--timeout <seconds>]
 crab agent stop <name>
 
+API reads one v1 JSON request from stdin. Send {"method":"schema"} for methods and parameters.
 Verify the checkout against git rev-parse --show-toplevel before edits.
 Review git status --short --branch, git diff and git diff --cached. Preserve unrelated work.
 Use git check-attr filter -- <path> to distinguish Crab (filter=crab) from LFS (filter=lfs).
@@ -181,6 +183,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
     let guide = schema.is_some() || matches!(args, [] | ["--skill" | "--help" | "-h"]);
     let args = if guide { &["context"][..] } else { args };
     let route = match args {
+        ["api"] => "v1",
         [
             "show",
             view @ ("changes" | "history" | "branches" | "worktrees" | "large-files"),
@@ -211,10 +214,37 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         }
     };
     let mut token = session("CRAB_DESKTOP_TOKEN")?;
-    if matches!(args, ["receive"] | ["send", "parent", _])
-        && let Some(dir) = std::env::var_os("CRAB_DESKTOP_MAILBOX")
-    {
-        return mailbox(std::path::Path::new(&dir), &token, args).await;
+    let mut body = Vec::new();
+    if route == "v1" {
+        io::stdin().take(8193).read_to_end(&mut body)?;
+        if body.is_empty() || body.len() > 8192 {
+            eprintln!(
+                r#"{{"code":"INVALID_REQUEST","message":"Expected 1–8192 bytes of JSON on stdin","retryable":false}}"#
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    if let Some(dir) = std::env::var_os("CRAB_DESKTOP_MAILBOX") {
+        let dir = std::path::Path::new(&dir);
+        if matches!(args, ["receive"] | ["send", "parent", _]) {
+            return mailbox(dir, &token, args).await;
+        }
+        // Durable helpers have a private mailbox even while Desktop is closed.
+        // Match the complete envelope so unknown parameters cannot drain it.
+        if route == "v1"
+            && let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body)
+        {
+            if request == json!({"method":"receive"})
+                || request == json!({"method":"receive","params":{}})
+            {
+                return mailbox(dir, &token, &["receive"]).await;
+            }
+            if let Some(text) = request["params"]["text"].as_str()
+                && request == json!({"method":"send","params":{"target":"parent","text":text}})
+            {
+                return mailbox(dir, &token, &["send", "parent", text]).await;
+            }
+        }
     }
     let mut port = session("CRAB_DESKTOP_PORT")?;
     // A surviving daemon shell keeps its private key in memory. The profile
@@ -242,7 +272,7 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             }
             "context" | "storage" | "conflicts" | "changes" | "review" | "workflow" | "diff"
             | "commits" | "events" | "show" => 40,
-            "wait" => 610,
+            "wait" | "api" => 610,
             "checks" => 40,
             _ => 10,
         }))
@@ -258,10 +288,15 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
         let mut request = client
             .post(format!("http://127.0.0.1:{port}/terminal/{route}"))
             .bearer_auth(&token);
-        if route == "helper" {
-            request = request
-                .header("x-crab-terminal", session("CRAB_DESKTOP_TERMINAL_ID")?)
-                .json(args);
+        if matches!(route, "helper" | "v1") {
+            request = request.header("x-crab-terminal", session("CRAB_DESKTOP_TERMINAL_ID")?);
+            request = if route == "v1" {
+                request
+                    .header("content-type", "application/json")
+                    .body(std::mem::take(&mut body))
+            } else {
+                request.json(args)
+            };
         }
         let response = request.send().await.map_err(io::Error::other)?;
         let mut out = io::stdout();
@@ -304,7 +339,10 @@ async fn request(args: &[&str]) -> Result<ExitCode> {
             StatusCode::OK => {
                 writeln!(out, "{}", response.text().await.map_err(io::Error::other)?)?
             }
-            StatusCode::BAD_REQUEST | StatusCode::REQUEST_TIMEOUT => {
+            StatusCode::BAD_REQUEST
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::CONFLICT
+            | StatusCode::TOO_MANY_REQUESTS => {
                 let timeout = response.status() == StatusCode::REQUEST_TIMEOUT;
                 let message = response.text().await.map_err(io::Error::other)?;
                 let error = serde_json::from_str::<serde_json::Value>(&message).ok().filter(|v| v["code"].is_string()).unwrap_or_else(|| json!({
@@ -348,6 +386,7 @@ fn command_schema(filter: Option<&str>) -> Vec<serde_json::Value> {
         };
         let scope = match name {
             "context" if syntax.starts_with("context ") => "caller or selected parent for options",
+            "api" => "method-specific",
             "signal" | "receive" | "send" | "schema" | "help" => "caller",
             "tree" | "attention" | "list" | "messages" | "wait" | "stop" | "events" | "read" | "status" | "changes" | "diff" | "commits" => "parent",
             _ => "selected parent",

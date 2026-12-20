@@ -1,3 +1,4 @@
+import { isProvider, validSession, type Provider } from "../../services/terminal-providers";
 import { requestConfirmation } from "./application-dialogs";
 import { fileDiffCancellable, rpc, type RepoHandle } from "../ipc";
 
@@ -19,7 +20,7 @@ export interface AgentRun {
   savedDraft?: string;
   runId: string;
   name: string;
-  agent: "codex" | "claude";
+  agent: Provider;
   model?: string;
   session?: string;
   durableId?: string;
@@ -63,12 +64,12 @@ export function readRuns(value: unknown): AgentRun[] {
   for (const item of value.slice(0, runLimit)) {
     if (!item || typeof item !== "object") continue;
     const { runId, name, agent, model, session, durableId, parentId, cwd, branch, base, tip, startedAt, exitCode, reported } = item;
-    if ((session !== undefined && (typeof session !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(session))) ||
+    if (!isProvider(agent) || (session !== undefined && !validSession(session, agent)) ||
         (durableId !== undefined && (typeof durableId !== "string" || !/^term-a-[a-f0-9-]{36}$/.test(durableId))) ||
         (parentId !== undefined && typeof parentId !== "string") ||
         typeof runId !== "string" || !/^@[a-f0-9-]{36}$/.test(runId) ||
         typeof name !== "string" || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent" ||
-        (agent !== "codex" && agent !== "claude") || typeof cwd !== "string" || !cwd ||
+        typeof cwd !== "string" || !cwd ||
         (model !== undefined && (typeof model !== "string" || !modelName.test(model))) ||
         !validBranch(branch) || (tip !== undefined && !isCommit(tip)) || (base !== undefined && !isCommit(base)) ||
         !Number.isSafeInteger(startedAt) || startedAt < 0 || startedAt > 8.64e15 ||

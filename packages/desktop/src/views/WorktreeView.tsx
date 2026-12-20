@@ -1,3 +1,4 @@
+import { providers } from "../../services/terminal-providers";
 import { readRuns } from "../lib/terminal-runs";
 import { requestConfirmation } from "../lib/application-dialogs";
 import { Button } from "@/components/ui/button";
@@ -206,7 +207,7 @@ function WorktreeViewInner({
       const eligible = complete && tree.merged && !tree.active && !tree.protectedTree;
       const label = tree.active ? "Active" : run.exitCode === undefined ? "Interrupted" :
         !complete ? "Branch changed" : tree.merged ? "Merged" : run.exitCode ? "Failed" : "Finished";
-      const agent = run.agent === "codex" ? "Codex" : "Claude Code";
+      const agent = providers[run.agent].name;
       return [{ ...tree, eligible, label: agent + " · " + run.name + " · " + label + (tree.protectedTree ? " · Protected" : "") }];
     });
   }, [repo.is_remote, repo.path, repo.repo_id]);

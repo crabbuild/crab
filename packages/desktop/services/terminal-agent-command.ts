@@ -2,18 +2,15 @@ import { constants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { sessionIdPattern } from "./terminal-agent-output";
+import { isProvider, providers, validSession, type Provider } from "./terminal-providers";
 import { getExpandedEnv } from "./env/userShellEnv";
 
 const agents = [
-  { type: "claude-code", binary: "claude", name: "Claude Code" },
-  { type: "codex", binary: "codex", name: "OpenAI Codex" },
+  ...Object.values(providers),
   { type: "aider", binary: "aider", name: "Aider" },
   { type: "gemini-cli", binary: "gemini", name: "Gemini CLI" },
   { type: "amazon-q", binary: "q", name: "Amazon Q Developer CLI" },
   { type: "kiro-cli", binary: "kiro-cli", name: "Kiro CLI" },
-  { type: "opencode", binary: "opencode", name: "OpenCode" },
-  { type: "pi", binary: "pi", name: "Pi" },
   { type: "qwen-code", binary: "qwen-code", name: "Qwen Code" },
 ];
 
@@ -26,7 +23,7 @@ export interface DetectedAgent {
 }
 
 export interface TerminalHelperCommand {
-  agent: "codex" | "claude";
+  agent: Provider;
   task: string;
   session?: string;
   keepReport?: boolean;
@@ -80,17 +77,25 @@ export async function resolveTerminalAgent(type: unknown) {
 }
 
 export async function helperLaunch(helper: TerminalHelperCommand, durable: boolean) {
-  if (helper.session !== undefined && !sessionIdPattern.test(helper.session)) throw new Error("Invalid CLI session");
-  const cli = await resolveTerminalAgent(helper.agent === "codex" ? "codex" : "claude-code");
+  if (!isProvider(helper.agent)) throw new Error("Unsupported background provider");
+  if (helper.session !== undefined && !validSession(helper.session, helper.agent)) throw new Error("Invalid CLI session");
+  const cli = await resolveTerminalAgent(providers[helper.agent].type);
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(cli.file)) {
     throw new Error("Configure a native executable for background tasks on Windows");
   }
   const args = [...(cli.config?.extraArgs ?? [])];
+  if (helper.agent === "opencode") args.push("run", "--format", "json");
   if (helper.model) args.push("--model", helper.model);
   if (helper.agent === "codex") {
     args.push("exec", "--json");
     if (helper.session) args.push("resume", helper.session);
-  } else {
+  } else if (helper.agent === "antigravity") {
+    if (helper.session) args.push("--conversation", helper.session);
+    args.push("--output-format", "stream-json", "-p");
+  } else if (helper.agent === "opencode" || helper.agent === "pi") {
+    if (helper.session) args.push("--session", helper.session);
+    if (helper.agent === "pi") args.push("--mode", "json", "-p");
+  } else if (helper.agent === "claude") {
     args.push("--allowedTools", "Bash(crab agent receive)", "Bash(crab agent send parent *)");
     if (helper.session) args.push("--resume", helper.session);
     args.push("--verbose", "--output-format", "stream-json", "-p");

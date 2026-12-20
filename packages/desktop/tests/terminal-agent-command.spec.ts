@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getExpandedEnv } from "../services/env/userShellEnv";
-import { registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
+import { helperLaunch, registerTerminalAgentCommand, type DetectedAgent } from "../services/terminal-agent-command";
 
 vi.mock("../services/env/userShellEnv", () => ({ getExpandedEnv: vi.fn() }));
 
@@ -76,6 +76,23 @@ describe.skipIf(process.platform === "win32")("local terminal CLI presets", () =
     configure({ binaryPath: override });
     const result = await terminal(shell).launch("--resume");
     expect(result.command).toBe(shell === "cmd.exe" ? '"' + override + '" "--resume"' : "& '" + override + "' '--resume'");
+  });
+
+  it.each([
+    ["antigravity", "agy", "--conversation", ["--output-format", "stream-json", "-p"]],
+    ["opencode", "opencode", "--session", ["run", "--format", "json"]],
+    ["pi", "pi", "--session", ["--mode", "json", "-p"]],
+  ] as const)("launches %s with its exact session and one literal prompt", async (agent, file, resume, mode) => {
+    writeFileSync(path.join(root, file), readFileSync(binary), { mode: 0o755 });
+    const session = agent === "opencode" ? "ses_0123456789abcdef" : crypto.randomUUID();
+    const command = { agent, session, model: "provider/model", task: "inspect; echo $(test)" };
+    const result = await helperLaunch(command, true);
+    const options = ["--model", command.model, resume, session];
+    expect(result.file).toBe(path.join(root, file));
+    expect(result.args).toEqual([...(agent === "opencode" ? [...mode, ...options] : [...options, ...mode]),
+      expect.stringContaining(command.task)]);
+    const invalid = agent === "opencode" ? crypto.randomUUID() : "ses_0123456789abcdef";
+    await expect(helperLaunch({ ...command, session: invalid }, true)).rejects.toThrow("Invalid CLI session");
   });
 
   it("rejects terminal control characters in a single argument", async () => {

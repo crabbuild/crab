@@ -1,3 +1,4 @@
+import { providerFor, type Provider } from "../../services/terminal-providers";
 import { detach, dragOut } from "../lib/detach";
 import { ExternalLink } from "lucide-react";
 import { rpc } from "../ipc";
@@ -1257,8 +1258,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
       return;
     }
     onStartupRequestHandled?.();
-    const agent = startupRequest.agentType === "codex" ? "codex" : "claude";
     void (async () => {
+      const agent = providerFor(startupRequest.agentType);
+      if (!agent) throw new Error("Choose a background provider");
       const { kind, context } = source;
       const diff = ["diff", "worktree", "largeFile", "commit"].includes(kind) ? context.diff : undefined;
       const pr = kind === "pr" ? context.pr : diff?.pr ? await rpc.forgePrDetail(repo.repo_id, diff.pr) : undefined;
@@ -1530,10 +1532,9 @@ export function TerminalView({ repo, persistenceKey, onVisitTask, taskReturn, vi
     tabMruRef.current.set(leaf.id, [tabId, ...mru.filter(id => id !== tabId)]);
   }
 
-  async function handoff(run: AgentRun, file?: string, committed = true) {
+  async function handoff(run: AgentRun, agent: Provider, file?: string, committed = true) {
     if (!foreground || !run.tip || !run.base) return;
     setRunReview(undefined);
-    const agent = run.agent === "codex" ? "claude" : "codex";
     let durable = false;
     const change = committed ? "commits " + run.base + ".." + run.tip : "the working patch against HEAD";
     const task = await requestPrompt("Review " + run.name + " with " + agent,

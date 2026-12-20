@@ -39,6 +39,14 @@ it("recovers the provider session after interruption without persisting transcri
   expect(JSON.parse(readFileSync(path.join(dir, readdirSync(dir)[0]), "utf8"))).toEqual({ session, exitCode: 0 });
 });
 
+it("recovers OpenCode checkpoints without interpreting a session as a path", () => {
+  const session = "ses_0123456789abcdef";
+  saveResult(root, "owner", { session, output: "" }, false);
+  expect(readResult(root, "owner")?.session).toBe(session);
+  saveResult(root, "owner", { session: "ses_../another", output: "" }, false);
+  expect(() => readResult(root, "owner")).toThrow("Invalid agent checkpoint");
+});
+
 it("retains a messaging failure independently of the saved answer", () => {
   saveResult(root, "owner", { exitCode: 0, messagingFailed: true, report: "fallback", output: "" }, true);
   expect(readResult(root, "owner")).toMatchObject({ exitCode: 0, messagingFailed: true, report: "fallback" });

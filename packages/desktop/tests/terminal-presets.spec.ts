@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   createPresetManager,
   availableAgentPresets,
+  preparePreset,
   BUILTIN_PRESET_LIST,
   LS_PRESETS_KEY,
   type StartupCommand,
@@ -38,9 +39,22 @@ describe("terminal-presets", () => {
     expect(availableAgentPresets(manager.getAll(), agents).map(preset => preset.agentType)).toEqual(["codex", "custom"]);
   });
 
+  it.each([
+    ["antigravity", "agy", ["-i"]],
+    ["opencode", "opencode", ["--prompt"]],
+    ["pi", "pi", []],
+  ] as const)("passes a review prompt to interactive %s as one argument", async (agentType, command, flags) => {
+    const termAgentCommand = vi.fn().mockResolvedValue({ command: "prepared" });
+    vi.stubGlobal("window", { crab: { termAgentCommand } });
+    const preset = BUILTIN_PRESET_LIST.find(item => item.command === command)!;
+    const prompt = "Review these changes; do not edit";
+    await preparePreset({ ...preset, agentType }, prompt);
+    expect(termAgentCommand).toHaveBeenCalledWith(agentType, [...flags, prompt]);
+  });
+
   describe("built-in presets", () => {
-    it("includes 7 built-in agent presets", () => {
-      expect(BUILTIN_PRESET_LIST).toHaveLength(7);
+    it("includes Pi and Antigravity presets", () => {
+      expect(BUILTIN_PRESET_LIST.map(p => p.command)).toEqual(expect.arrayContaining(["pi", "agy"]));
     });
 
     it("has Claude Code preset with 'claude' command", () => {
@@ -111,7 +125,7 @@ describe("terminal-presets", () => {
     it("returns all built-in presets when no custom commands exist", () => {
       const pm = createPresetManager();
       const all = pm.getAll();
-      expect(all.length).toBe(7);
+      expect(all.length).toBe(BUILTIN_PRESET_LIST.length);
       expect(all.every((p) => p.category === "builtin")).toBe(true);
     });
 
@@ -119,7 +133,7 @@ describe("terminal-presets", () => {
       const pm = createPresetManager();
       pm.addCustom({ name: "My Tool", command: "mytool", visible: true });
       const all = pm.getAll();
-      expect(all.length).toBe(8);
+      expect(all.length).toBe(BUILTIN_PRESET_LIST.length + 1);
     });
   });
 
@@ -128,7 +142,7 @@ describe("terminal-presets", () => {
       const pm = createPresetManager();
       pm.addCustom({ name: "Custom1", command: "cmd1", visible: true });
       const grouped = pm.getGrouped();
-      expect(grouped.builtin.length).toBe(7);
+      expect(grouped.builtin.length).toBe(BUILTIN_PRESET_LIST.length);
       expect(grouped.custom.length).toBe(1);
       expect(grouped.builtin.every((p) => p.category === "builtin")).toBe(true);
       expect(grouped.custom.every((p) => p.category === "custom")).toBe(true);
@@ -138,7 +152,7 @@ describe("terminal-presets", () => {
       const pm = createPresetManager();
       pm.setVisibility("builtin-claude", false);
       const grouped = pm.getGrouped();
-      expect(grouped.builtin.length).toBe(6);
+      expect(grouped.builtin.length).toBe(BUILTIN_PRESET_LIST.length - 1);
       expect(grouped.builtin.find((p) => p.id === "builtin-claude")).toBeUndefined();
     });
   });
@@ -185,7 +199,7 @@ describe("terminal-presets", () => {
     it("does nothing for non-existent id", () => {
       const pm = createPresetManager();
       pm.updateCustom("nonexistent", { name: "Nope" });
-      expect(pm.getAll().length).toBe(7); // only builtins
+      expect(pm.getAll().length).toBe(BUILTIN_PRESET_LIST.length); // only builtins
     });
 
     it("cannot override id or category", () => {

@@ -1,3 +1,4 @@
+import { installedProviders, isProvider, providers } from "../../services/terminal-providers";
 import { attentionReason, priority } from "./terminal-attention";
 import { DeliveryQueue } from "../../services/terminal-delivery";
 import { checkResults, reviewReadiness, terminalCheck } from "./terminal-checks";
@@ -309,7 +310,9 @@ export class TerminalHelpers {
     if (action === "capabilities" && name === "--json" && args.length === 2 && selectedParent) {
       const [agents, caps, mode] = await Promise.all([window.crab.termAgentList(),
         window.crab.getCapabilities(owner.repoId), window.crab.getPtyMode()]);
-      return { version: 1, agents: agents.filter(a => a.available && ["codex", "claude"].includes(a.binary)).map(a => a.binary),
+      return { version: 1, agents: installedProviders(agents),
+        providers: Object.entries(providers).map(([id, { name, binary }]) => ({ id, name, binary,
+          available: agents.some(a => a.available && a.binary === binary) })),
         worktrees: caps.canWorktree, durable: caps.canWorktree && mode.resolvedMode === "daemon",
         navigation: ["tree", "focus", "peek", "worktree open", "review --summary", "attention --json"],
         messaging: ["send", "receive", "messages", "follow-up"], storage: ["inspect", "changes", "estimate", "compare"], checks: true, schema: true,
@@ -574,7 +577,7 @@ export class TerminalHelpers {
   private async run(parent: string, args: string[], owner: Owner, retained?: AgentRun) {
     const [, bg, flag, name, ...rest] = args;
     if (bg !== "--bg" || flag !== "--name" || !name || !/^[a-zA-Z0-9][\w-]{0,31}$/.test(name) || name === "parent") {
-      throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] <codex|claude> <task>");
+      throw new Error("Expected run --bg --name <name> [--worktree <branch>|--shared] [--model <model>] <provider> <task>");
     }
     for (const job of this.children.values()) {
       if (job.parent === parent && job.name === name && job.runId !== retained?.runId) throw new Error("Helper name already in use");
@@ -593,11 +596,9 @@ export class TerminalHelpers {
     let branch: string | undefined;
     if (retained) branch = retained.branch;
     else if (shared) rest.shift();
-    else {
-      branch = rest[0] === "--worktree" ? rest.splice(0, 2)[1] : "codex/" + suffix;
-      if (!validBranch(branch)) {
-        throw new Error("Invalid worktree branch");
-      }
+    else if (rest[0] === "--worktree") {
+      branch = rest.splice(0, 2)[1];
+      if (!validBranch(branch)) throw new Error("Invalid worktree branch");
     }
     let model = retained?.model;
     if (rest[0] === "--model") {
@@ -605,15 +606,16 @@ export class TerminalHelpers {
       if (!model || !modelName.test(model)) throw new Error("Invalid model name");
     }
     const [agent, task] = rest;
-    if (rest.length !== 2 || (agent !== "codex" && agent !== "claude") ||
+    if (rest.length !== 2 || !isProvider(agent) ||
         !task.trim() || task.length > 600 || /[\p{Cc}\p{Bidi_Control}]/u.test(task)) {
-      throw new Error("Choose codex or claude and quote a task of up to 600 characters");
+      throw new Error("Choose a provider from capabilities --json and quote a task of up to 600 characters");
     }
+    if (!shared && !retained) branch ??= agent + "/" + suffix;
     const check = () => {
       if (owner.controller.signal.aborted || !owner.foreground()) throw new Error("Parent terminal no longer active");
     };
     const agents = await window.crab.termAgentList();
-    if (!agents.some(a => a.binary === agent && a.available)) throw new Error(agent + " CLI unavailable");
+    if (!installedProviders(agents).includes(agent)) throw new Error(agent + " CLI unavailable");
     if (branch && !(await window.crab.getCapabilities(owner.repoId)).canWorktree) throw new Error("Worktrees unavailable");
     let base = retained?.base;
     let cwd = retained ? retained.cwd : shared ? owner.root : owner.root.replace(/[\\/]+$/, "") + "-crab-" + suffix;
@@ -622,7 +624,7 @@ export class TerminalHelpers {
     const label = model ? agent + " (" + model + ")" : agent;
     const permissions = durable ? "This task keeps running after Desktop closes. The agent can receive messages and return one report on exit." : agent === "claude"
       ? "Allow Claude Code to receive messages and reply to this parent without further prompts."
-      : "Codex uses its configured permissions and provider.";
+      : providers[agent].name + " uses its configured permissions and provider.";
     const retention = keepReport ? "\nSave the final report locally until read. It may contain sensitive data." : "";
     const source = owner.isolated;
     const preview = source ? "\nRevision " + source.head + (source.patch ? "\nCopy this patch into the new worktree only?\n" + source.patch.text : "") : "";

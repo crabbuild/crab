@@ -20,6 +20,7 @@ start at the [agent request dispatcher](agent/src/main.rs).
 | Compare dataset changes | [Dataset metadata](docs/workspace.md#compare-dataset-metadata) |
 | Mount a snapshot | [On-demand mounts](docs/workspace.md#open-committed-files-in-another-app) |
 | Launch a CLI agent | [Terminal](docs/workspace.md#terminal) |
+| Automate agent tasks | [Terminal API v1](docs/guides/terminal-api.md) |
 | Find Git sources and licenses | [Bundled Git](docs/native-build.md#bundled-git-and-licenses) |
 | Add storage credentials | [Storage connections](docs/storage-connections.md) |
 | Edit or run a pipeline | [Data workflows](docs/workspace.md#data-workflows) |

@@ -2,7 +2,7 @@
  * Terminal preset manager for agent CLI startup commands.
  *
  * Manages built-in presets (Claude Code, OpenAI Codex, Aider, Gemini CLI,
- * Amazon Q Developer CLI, Kiro CLI, OpenCode) and user-defined custom commands.
+ * Amazon Q Developer CLI, Kiro CLI, OpenCode, Pi, Antigravity) and user-defined custom commands.
  * Each preset can have sub-options representing popular flags/modes.
  * Persists configuration to localStorage.
  */
@@ -55,7 +55,11 @@ export interface StartupCommand {
 export async function preparePreset(command: StartupCommand, value?: string): Promise<StartupCommand> {
   if (!command.agentType) return command;
   const args = command.command.trim().split(/\s+/).slice(1);
-  if (value !== undefined) args.push(value);
+  if (value !== undefined) {
+    if (!args.length && command.agentType === "opencode") args.push("--prompt");
+    if (!args.length && command.agentType === "antigravity") args.push("-i");
+    args.push(value);
+  }
   const prepared = await window.crab.termAgentCommand(command.agentType, args);
   return { ...command, command: prepared.command, env: { ...command.env, ...prepared.env } };
 }
@@ -249,22 +253,22 @@ const BUILTIN_PRESETS: StartupCommand[] = [
     order: 6,
     visible: true,
     subOptions: [
-      { id: "opencode-non-interactive", label: "Non-interactive", command: "opencode -n", description: "Run without TUI" },
-      { id: "opencode-quiet", label: "Quiet mode", command: "opencode -q", description: "Minimal output" },
-      {
-        id: "opencode-provider", label: "Choose provider", command: "opencode --provider ", description: "Specify provider",
-        needsInput: true, inputPlaceholder: "provider name",
-        choices: [
-          { id: "opencode-anthropic", label: "Anthropic", value: "anthropic", description: "Claude models" },
-          { id: "opencode-openai", label: "OpenAI", value: "openai", description: "GPT models" },
-          { id: "opencode-google", label: "Google", value: "google", description: "Gemini models" },
-          { id: "opencode-aws", label: "AWS Bedrock", value: "aws", description: "AWS Bedrock models" },
-        ],
-      },
-      {
-        id: "opencode-model", label: "Choose model", command: "opencode --model ", description: "Specify model",
-        needsInput: true, inputPlaceholder: "model name",
-      },
+      { id: "opencode-run", label: "Run once", command: "opencode run ", needsInput: true, inputPlaceholder: "your prompt" },
+      { id: "opencode-model", label: "Choose model", command: "opencode --model ", needsInput: true, inputPlaceholder: "provider/model" },
+    ],
+  },
+  {
+    id: "builtin-pi", name: "Pi", command: "pi", category: "builtin", order: 7, visible: true,
+    subOptions: [
+      { id: "pi-resume", label: "Resume session", command: "pi --resume" },
+      { id: "pi-model", label: "Choose model", command: "pi --model ", needsInput: true, inputPlaceholder: "provider/model" },
+    ],
+  },
+  {
+    id: "builtin-antigravity", name: "Antigravity", command: "agy", category: "builtin", order: 8, visible: true,
+    subOptions: [
+      { id: "agy-conversation", label: "Resume session", command: "agy --conversation ", needsInput: true, inputPlaceholder: "conversation ID" },
+      { id: "agy-model", label: "Choose model", command: "agy --model ", needsInput: true, inputPlaceholder: "model name" },
     ],
   },
 ];

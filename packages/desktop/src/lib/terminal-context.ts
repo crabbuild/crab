@@ -148,6 +148,11 @@ export async function terminalViewCommand(args: string[], owner: Owner, jobs: Ag
       return { run_id: target, stage, lines, error: (stage ? run.stages.find(item => item.name === stage)?.error : run.error)?.slice(-1024) };
     }
   }
+  if (action === "show" && args.length === 2 && ["changes", "branches", "history", "worktrees", "large-files"].includes(name)) {
+    check();
+    window.dispatchEvent(new CustomEvent("crab:terminal-show", { detail: { path: owner.root, view: name } }));
+    return { requested: name };
+  }
   if (target) checkPath(target);
   if (target && (action === "workflow" || (action === "show" && name === "workflow"))) {
     if (!(await rpc.workflowList(id)).files.includes(target)) throw new Error("Choose a listed workflow");
