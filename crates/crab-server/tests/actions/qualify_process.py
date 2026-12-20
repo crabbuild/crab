@@ -27,7 +27,6 @@ from qualify_pressure import inventory
 
 
 HERE = Path(__file__).resolve().parent
-VERIFY = HERE.parents[3] / "crab/scripts/release/verify_actions_catalog.py"
 ACTIONS = "/api/repos/team/project/actions"
 WORKFLOW = ACTIONS + "/workflows/check.yml"
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
@@ -160,8 +159,12 @@ def qualify(args, root, log):
     media = args.media.resolve()
     binary = args.binary.resolve()
     target = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[platform.machine()]
+    if args.installer:
+        verifier = ["-I", args.installer]
+    else:
+        verifier = ["-B", HERE.parents[3] / "crab/scripts/release/verify_actions_catalog.py"]
     receipt = json.loads(subprocess.check_output([
-        sys.executable, "-B", VERIFY, media, "--key", args.key,
+        sys.executable, *verifier, media, "--key", args.key,
         "--source", args.source, "--platform", target,
     ]))
     containers, networks = inventory()
@@ -578,6 +581,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "media", "key"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--installer", type=Path, help="independently authenticated crab-actions.pyz")
     parser.add_argument("--source", required=True)
     parser.add_argument("--bucket", required=True, help="dedicated local S3 bucket name")
     fault = parser.add_mutually_exclusive_group()

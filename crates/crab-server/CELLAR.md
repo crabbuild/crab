@@ -232,6 +232,8 @@ Before enabling the executor, [verify both OCI archives and the action
 inventory](../../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
 with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
 on a drained host to import the selected images and check their Docker IDs.
+Hosts without a source checkout can use the
+[standalone offline installer](../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
 `/bin/bash`, `/bin/sh`, `/probe/runtime/bin/node`, a writable `/tmp/job`
 and an idle entrypoint. Checkout needs `/usr/bin/git`. For Node jobs install

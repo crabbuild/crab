@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from crab.scripts.release import verify_actions_catalog as verifier
 from crab.scripts.release.actions_image import DOCKER_GZIP, LAYER
+from crab.scripts.release.package_actions import package
 
 
 def sha(data):
@@ -121,6 +123,109 @@ class ReleaseCatalog(unittest.TestCase):
         with patch.object(verifier, "PINS", self.inventory):
             return verifier.verify(self.media, self.public, self.source, "linux/arm64", socket)
 
+    def package(self, output):
+        with patch.object(verifier, "PINS", self.inventory):
+            return package(self.media, output, self.public, self.source, "linux/arm64")
+
+    def test_standalone_release_is_repeatable_and_installs_without_source_or_build_inputs(self):
+        # Other platforms contribute to the inventory digest but require no
+        # distribution files on this builder or the target host.
+        with self.inventory.open("a") as pins:
+            pins.write("a" * 64 + "  node-v22.24.0-linux-x64.tar.gz\n")
+        self.sign(inventory_sha256=sha(self.inventory.read_bytes()))
+        root = self.media.parent
+        (self.media / "unrelated").write_text("private build data")
+        release = root / "release"
+        receipt = self.package(release)
+        self.assertEqual(self.package(root / "repeat"), receipt)
+        for name in ("crab-actions.pyz", "media.tar"):
+            self.assertEqual(sha((release / name).read_bytes()), receipt.pop(name))
+        self.assertEqual(receipt, self.verify())
+        self.inventory.unlink()
+        self.media.rename(root / "removed")
+        host = root / "host"
+        host.mkdir()
+        (host / "actions_image.py").write_text("raise RuntimeError('unexpected local import')")
+        installed = subprocess.check_output([
+            sys.executable, "-I", release / "crab-actions.pyz", release / "media.tar",
+            "--key", self.public, "--source", self.source, "--platform", "linux/arm64",
+            "--unpack-to", "verified",
+        ], cwd=host)
+        self.assertEqual(json.loads(installed), receipt)
+        files = {p.name for p in (host / "verified").iterdir()}
+        self.assertEqual(files, {p.name for p in (root / "removed").iterdir()} - {"unrelated"})
+
+    def test_incomplete_or_untrusted_distribution_never_publishes_or_imports(self):
+        self.sign()
+        root = self.media.parent
+        release = root / "release"
+        self.package(release)
+        archive = (release / "media.tar").read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            runner = bundle.getmember("runner.tar")
+            signature = bundle.getmember("catalog.sig")
+        changed = bytearray(archive)
+        changed[signature.offset_data] ^= 1
+        corrupted = bytearray(archive)
+        corrupted[runner.offset_data + runner.size - 1] ^= 1
+        link = tarfile.TarInfo("catalog.json")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../file"
+        for case, data in {
+            "untrusted": changed, "changed image": corrupted, "link": link.tobuf() + archive[512:],
+            "truncated": archive[:runner.offset_data + 1], "missing trailer": archive[:-1],
+            "trailing data": archive + b"extra",
+            "duplicate": archive[:runner.offset] + archive,
+        }.items():
+            path = root / "broken.tar"
+            path.write_bytes(data)
+            with (self.subTest(case=case), patch.object(verifier, "PINS", self.inventory),
+                  patch.object(verifier, "install") as install):
+                with self.assertRaises((ValueError, subprocess.CalledProcessError, tarfile.TarError)):
+                    verifier.unpack(path, root / "verified", self.public, self.source, "linux/arm64", Path("/unused"))
+                install.assert_not_called()
+                self.assertFalse((root / "verified").exists())
+
+    def test_distribution_requires_matching_platform_and_successful_import_before_publication(self):
+        self.sign()
+        release = self.media.parent / "release"
+        self.package(release)
+        destination = self.media.parent / "verified"
+        args = (release / "media.tar", destination, self.public, self.source)
+        with (patch.object(verifier, "PINS", self.inventory),
+              patch.object(verifier, "install", side_effect=OSError("Docker unavailable")) as install):
+            with self.assertRaisesRegex(ValueError, "requested release"):
+                verifier.unpack(*args, "linux/amd64", Path("/unused"))
+            install.assert_not_called()
+            with self.assertRaisesRegex(OSError, "Docker unavailable"):
+                verifier.unpack(*args, "linux/arm64", Path("/unused"))
+            self.assertFalse(destination.exists())
+            destination.mkdir()
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                verifier.unpack(*args, "linux/arm64", Path("/unused"))
+            install.assert_called_once()
+
+    def test_package_rejects_bad_signature_before_publishing_release(self):
+        self.sign()
+        (self.media / "catalog.sig").write_bytes(bytes(64))
+        release = self.media.parent / "release"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.package(release)
+        self.assertFalse(release.exists())
+
+    def test_package_refuses_a_link_or_existing_destination(self):
+        self.sign()
+        release = self.media.parent / "release"
+        release.mkdir()
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.package(release)
+        release.rmdir()
+        (self.media / self.action).unlink()
+        (self.media / self.action).symlink_to(self.key)
+        with self.assertRaisesRegex(ValueError, "expected regular file"):
+            self.package(release)
+        self.assertFalse(release.exists())
+
     def test_verified_config_and_manifest_bound_to_release(self):
         self.sign()
         receipt = self.verify()
@@ -161,9 +266,31 @@ class ReleaseCatalog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "archive mismatch"):
             self.verify()
 
+    def test_changed_runner_bytes_never_reach_oci_parser(self):
+        self.sign()
+        (self.media / "runner.tar").write_bytes(b"changed")
+        with patch.object(verifier, "verify_image") as parse:
+            with self.assertRaisesRegex(ValueError, "archive mismatch for runner.tar"):
+                self.verify()
+            parse.assert_not_called()
+
+    def test_expiry_during_import_prevents_publication(self):
+        self.sign()
+        release = self.media.parent / "release"
+        self.package(release)
+        destination = self.media.parent / "verified"
+        with (patch.object(verifier, "PINS", self.inventory),
+              patch.object(verifier.time, "time", return_value=1) as clock,
+              patch.object(verifier, "install",
+                           side_effect=lambda *_: setattr(clock, "return_value", self.record["expires"]))):
+            with self.assertRaisesRegex(ValueError, "release expired"):
+                verifier.unpack(release / "media.tar", destination, self.public,
+                                self.source, "linux/arm64", Path("/unused"))
+        self.assertFalse(destination.exists())
+
     def test_changed_layer_in_signed_media_is_refused(self):
         self.image("fence", corrupt=True)
-        self.sign()
+        self.sign(fence_sha256=sha((self.media / "fence.tar").read_bytes()))
         with patch.object(verifier, "install") as install:
             with self.assertRaisesRegex(ValueError, "OCI content mismatch"):
                 self.verify(Path("/unused"))

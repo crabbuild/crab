@@ -2463,6 +2463,91 @@ fixtures sign synthetic catalog descriptors for the installed image IDs.
 Neither HTTP trial triggered memory shedding. Both still logged missing
 wake sources during shutdown.
 
+#### Standalone offline installation
+
+For qualification, build from the trusted release checkout after signing
+the catalog. Use Python 3.11 or later and OpenSSL 3. Set `source` to the
+full commit from the server build record. Use a new `release` directory
+and keep `receipt` outside it. Run from the repository root.
+
+```sh
+set -eu
+python3 -B crab/scripts/release/package_actions.py "$media" \
+  --output "$release" --key "$trusted_key" --source "$source" \
+  --platform linux/arm64 > "$receipt"
+openssl pkeyutl -sign -rawin -inkey "$installer_signing_key" \
+  -in "$release/crab-actions.pyz" -out "$release/installer.sig"
+```
+
+The [packager](../../scripts/release/package_actions.py) checks the finished
+archive with the packaged verifier before publishing the directory. The
+receipt includes both SHA-256 digests. The installer carries the verifier
+and input pins. The archive contains only the catalog, signature, two OCI
+archives, pinned actions and target Node distributions. Leave room for
+the archive, its unpacked copy and temporary layer data. Import also needs
+space for the staged graphs and Docker storage. Packaging and installation
+make no object-store requests.
+
+Keep the separate Ed25519 installer signing key offline. Transfer only
+`crab-actions.pyz`, `installer.sig` and `media.tar` to a protected directory.
+Obtain the installer public key (`installer_key`), catalog public key
+(`trusted_key`), expected commit and platform independently. Authenticate
+the executable before running it. On a drained Linux executor with the
+runtime above, run from the transfer directory. Set `new_media` to an
+unused path under an operator-owned directory.
+
+```sh
+set -eu
+openssl pkeyutl -verify -pubin -inkey "$installer_key" -rawin \
+  -in crab-actions.pyz -sigfile installer.sig
+python3 -I crab-actions.pyz media.tar --unpack-to "$new_media" \
+  --key "$trusted_key" --source "$source" --platform linux/arm64 \
+  --install-socket /var/run/docker.sock
+```
+
+Omit `--install-socket` for verification and unpacking on a controller.
+The installer accepts only the packager's fixed USTAR layout. Limits are
+4 GiB per OCI archive and 256 MiB per pinned input. It checks signed
+archive digests before inspecting image contents and rechecks expiry
+after import. The new directory appears only on success.
+If import fails, keep the host drained and inspect both image IDs
+before retrying. Compare the receipt with the build record before pointing
+`catalog` and `catalog_signature` at the new directory's `catalog.json` and
+`catalog.sig`. Retain previous media and images for outstanding jobs and
+cleanup. Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+before admitting work.
+
+On 2026-12-20, two ARM64 builds from the same signed inputs produced
+identical bytes for both files. The disposable catalog named the debug
+server source `eceb385ff31` before rebase. The build tree's Rust sources,
+manifests, lockfile and pins matched that revision.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `crab-actions.pyz` | 23,997 | `8f2a1cda14f90a1a0d81b50feb8f47e2ef938543d3ce25ac20a19221c843076b` |
+| `media.tar` | 705,525,760 | `1fd83f119b1929c378770e2673d4f3cfc8b482ff3f3f641d88fc985fc6820e17` |
+
+An initial installer on an empty ARM64 daemon loaded both images from
+test media for `981ae4f886a`. It rejected the replacement catalog under
+the old public key, then accepted it with the new key. With the replacement
+media, `--split late` held the original claim until the private runner
+joined. Both jobs, eight log pages and the ZIP replayed after restart
+in 273 seconds. The controller and runner shared one VM.
+
+The installer listed above reloaded the same two image IDs on the drained
+host. The old installer key and stale server source failed verification.
+A repeat unpack preserved the active directory. With the replacement
+catalog and `--cold-replay`, the [process test](#signed-media-through-process-restart)
+finished in 244.5 seconds. It restored both jobs, the 300,206-byte ZIP
+and eight sealed pages without another sandbox launch. Direct RustFS
+inspection found 3,236 bytes across eight log objects. The host had no
+remaining containers or volumes.
+
+These trials used disposable keys and a separately supplied debug binary.
+Only the install client ran in an empty network namespace. Release signing,
+AMD64, whole-host DNS and connection evidence, and reruns across an action
+revision change remain open.
+
 #### Signed media through process restart
 
 Use a disposable Linux VM with the images installed above, an otherwise
@@ -2477,6 +2562,10 @@ python3 -B crates/crab-server/tests/actions/qualify_process.py \
   --binary "$server" --bucket "$bucket" --media "$media" \
   --key "$trusted_key" --source "$source"
 ```
+
+On a host without a checkout, copy the process script, `qualify_pressure.py`
+and `artifact-context.yml` together. Pass `--installer /path/to/crab-actions.pyz`
+after authenticating it as above and set `media` to the verified directory.
 
 The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
 verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
