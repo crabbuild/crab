@@ -180,14 +180,22 @@ test("states and filters share one row on both discussion lists", async ({
       else await expect(density).toHaveCount(0);
       await expect
         .poll(async () => {
-          const status = (await closed.boundingBox())!;
-          const firstFilter = (await filters
-            .getByRole("button")
-            .first()
-            .boundingBox())!;
-          const order = (await sort.boundingBox())!;
-          const densityBounds =
-            width >= 768 ? await density.boundingBox() : null;
+          const [status, firstFilter, order, densityBounds] = await Promise.all(
+            [
+              closed.boundingBox(),
+              filters.getByRole("button").first().boundingBox(),
+              sort.boundingBox(),
+              width >= 768 ? density.boundingBox() : null,
+            ],
+          );
+          // A breakpoint can replace the first filter during measurement.
+          if (
+            !status ||
+            !firstFilter ||
+            !order ||
+            (width >= 768 && !densityBounds)
+          )
+            return false;
           const center = (box: { y: number; height: number }) =>
             box.y + box.height / 2;
           return (

@@ -39,23 +39,11 @@ export default defineConfig({
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
-  // Pre-bundle the worker and chart runtimes so first use in dev doesn't
-  // reload the page and discard the user's current query or dataset view.
+  // Workers load independently of the page. Discover their imports up front
+  // so opening a preview cannot invalidate modules in another tab.
   optimizeDeps: {
+    entries: ["index.html", "src/**/*worker.ts"],
     exclude: ["pyodide"],
-    include: [
-      "ag-psd",
-      "fzstd",
-      "@margoengine/brep",
-      "web-ifc",
-      "sql.js",
-      "three/addons/loaders/usd/USDAParser.js",
-      "three/addons/loaders/usd/USDCParser.js",
-      "web-tree-sitter",
-      "vega",
-      "vega-interpreter",
-      "vega-lite",
-    ],
   },
   // Preserve the browser Host and Origin: authenticated development uses Vite
   // as Crab's canonical public origin, including the OIDC callback.
