@@ -9581,6 +9581,7 @@ test("file command retains original bytes after lost reply and reload without au
 }) => {
   const requests: string[] = [];
   const result = "7".repeat(40);
+  const name = page.getByLabel("File name", { exact: true });
   await page.route(
     (url) => url.pathname.endsWith("/contents"),
     async (route) => {
@@ -9606,7 +9607,7 @@ test("file command retains original bytes after lost reply and reload without au
     },
   );
   await page.goto("/team/project/new/main");
-  await page.getByLabel("File name", { exact: true }).fill("retained.md");
+  await name.fill("retained.md");
   await page
     .getByLabel("File content", { exact: true })
     .fill("Exact original content\n");
@@ -9624,16 +9625,35 @@ test("file command retains original bytes after lost reply and reload without au
     .getByRole("button", { name: "Cancel changes", exact: true })
     .click();
   const recovery = await openRecovery(page, "Saved file command");
-  await expect(
-    recovery.getByRole("button", { name: "Retry original file command" }),
-  ).toBeEnabled();
+  const retry = recovery.getByRole("button", {
+    name: "Retry original file command",
+  });
+  await expect(retry).toBeEnabled();
   expect(requests).toHaveLength(1);
-  await page.reload();
-  await openRecovery(page, "Saved file command");
+  // A slow branch lookup can mount the editor after the user opens recovery.
+  let releaseRefs!: () => void;
+  const refs = new Promise<void>((resolve) => {
+    releaseRefs = resolve;
+  });
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/refs",
+    async (route) => {
+      await refs;
+      await route.fallback();
+    },
+  );
+  try {
+    await page.reload();
+    await openRecovery(page, "Saved file command");
+    await retry.focus();
+    await expect(name).toHaveCount(0);
+  } finally {
+    releaseRefs();
+  }
+  await expect(name).toBeVisible();
+  await expect(retry).toBeFocused();
   expect(requests).toHaveLength(1);
-  await recovery
-    .getByRole("button", { name: "Retry original file command" })
-    .click();
+  await retry.click();
   await expect(recovery.getByRole("alert")).toContainText(
     "Repository not found",
   );
@@ -9641,12 +9661,8 @@ test("file command retains original bytes after lost reply and reload without au
     .getByRole("link", { name: "Export file command" })
     .getAttribute("href");
   expect(decodeURIComponent(exported!)).toContain("Exact original content");
-  await expect(
-    recovery.getByRole("button", { name: "Retry original file command" }),
-  ).toBeEnabled();
-  await recovery
-    .getByRole("button", { name: "Retry original file command" })
-    .click();
+  await expect(retry).toBeEnabled();
+  await retry.click();
   await expect(recovery.getByRole("status")).toContainText(result);
   expect(requests).toEqual([requests[0], requests[0], requests[0]]);
 });
